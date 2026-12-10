@@ -8,9 +8,10 @@ export SQLX_OFFLINE := "true"
 build-ffi-test-dylib:
     cargo build -p app-runtime --features test-ffi-harness --offline
 
-# Run all Stage 3 Rust tests offline (CoreProtocolEngine, Custody, BlossomSecurity, PdfWorker, RelaySync, AppRuntime, Relay, NEG-01..NEG-14)
+# Run all Stage 3 Rust tests offline (default features + test-ffi-harness parity suite)
 test-rust:
     cargo test --workspace --offline
+    cargo test -p app-runtime --features test-ffi-harness --offline
 
 # Run Clippy offline with zero warnings allowed (enforces DAG-01 disallowed-methods, DAG-05 no prints & FFI harness lint parity)
 lint-rust:
@@ -20,6 +21,11 @@ lint-rust:
 # Assert SEC-P3-03 zero lopdf dependency inside services/relay-server (cross-platform Linux/macOS/Windows)
 check-zero-lopdf:
     node -e "const cp=require('child_process');const out=cp.execFileSync('cargo',['tree','--offline','-p','relay-server'],{encoding:'utf8'});if(/\blopdf\b/i.test(out)){console.error('FATAL: lopdf found in relay-server');process.exit(1);}console.log('PASS: 0 lopdf deps in services/relay-server (SEC-P3-03)');"
+
+# Assert SEC-P4S3-01/SEC-P4S3-10 zero test-harness FFI symbols exported in production default-feature cdylib
+check-prod-ffi-exports:
+    cargo build -p app-runtime --offline --target-dir target/prod-verify
+    node -e "const fs=require('fs'),path=require('path');const dir=path.join('target','prod-verify','debug');const candidates=['app_runtime.dll','libapp_runtime.so','libapp_runtime.dylib'].map(f=>path.join(dir,f)).filter(p=>fs.existsSync(p));if(candidates.length===0){console.error('FATAL: production app-runtime cdylib not found in '+dir);process.exit(1);}const forbidden=['pca_runtime_new_with_virtual_clock','pca_runtime_advance_virtual_clock','pca_runtime_credit_settled_receive_for_test','pca_runtime_set_settlement_mode_for_test'];for(const bin of candidates){const buf=fs.readFileSync(bin);if(!buf.includes(Buffer.from('pca_runtime_new'))){console.error('FATAL: expected production symbol pca_runtime_new missing in '+bin);process.exit(1);}const leaked=forbidden.filter(s=>buf.includes(Buffer.from(s)));if(leaked.length>0){console.error('FATAL: test-harness FFI symbols leaked into production cdylib '+bin+': '+leaked.join(', '));process.exit(1);}console.log('PASS: 0 test-harness FFI symbols in production cdylib '+bin);}"
 
 # Run Antigravity lifecycle hook guard self-tests
 test-hooks:
@@ -39,7 +45,7 @@ lint-flutter:
     dart analyze --fatal-infos
 
 # Full 3x repeated zero-flake R3 verification gate (Pillar R3.5 — explicit 3x execution in body!)
-verify-r3-gate: test-hooks lint-rust check-zero-lopdf build-ffi-test-dylib lint-flutter
+verify-r3-gate: test-hooks lint-rust check-zero-lopdf check-prod-ffi-exports build-ffi-test-dylib lint-flutter
     just test-rust
     just test-rust
     just test-rust

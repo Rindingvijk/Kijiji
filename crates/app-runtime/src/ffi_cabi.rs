@@ -11,6 +11,7 @@
 
 #![allow(unsafe_code)]
 
+use crate::queries::WalletSnapshotDto;
 use crate::{AppRuntime, RuntimeCommand, RuntimeCommandResponse};
 use core_ports::{ClockPort, EntropyPort};
 use core_types::{DomainError, ErrorCode, WALLET_BACKUP_QUIZ_WORDS};
@@ -22,6 +23,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
+#[cfg(feature = "test-ffi-harness")]
+use adapter_wallet_spark::SparkSettlementMode;
 #[cfg(feature = "test-ffi-harness")]
 use std::sync::Mutex;
 
@@ -69,6 +72,13 @@ pub struct PcaRuntimeHandle {
 struct BackupWordsJson<'a> {
     status: &'static str,
     words: &'a [String],
+}
+
+/// Read-only serialization wrapper for Wallet Snapshot DTO (zero intermediate `serde_json::Value` copies).
+#[derive(Serialize)]
+struct WalletSnapshotResponseJson {
+    status: &'static str,
+    wallet: WalletSnapshotDto,
 }
 
 /// # Safety
@@ -387,7 +397,150 @@ pub unsafe extern "C" fn pca_runtime_dispatch_json(
     })
 }
 
-/// Drops the `AppRuntime` handle, immediately zeroizing any loaded in-memory vault keys.
+/// Projects a read-only Wallet Snapshot JSON envelope (`backup_state`, `balance_sats`,
+/// `fiat_currency`, `sats_per_fiat_major_x100`, `community_name`, Zero-GPS `city_weather_code`,
+/// and `activities`).
+///
+/// # Safety
+/// `handle` must be a live `PcaRuntimeHandle` and `trace_utf8` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn pca_runtime_query_wallet_snapshot_json(
+    handle: *mut PcaRuntimeHandle,
+    trace_utf8: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_response_json(ErrorCode::KeystoreUnavailable, "ffi-null", "null handle");
+        }
+        // SAFETY: Validated non-null handle and caller-owned C string.
+        let trace_id = unsafe { cstr_to_str(trace_utf8) }.unwrap_or("ffi-wallet-snapshot");
+        let h = unsafe { &*handle };
+        let wallet = h.runtime.query_wallet_snapshot();
+        match serde_json::to_string(&WalletSnapshotResponseJson {
+            status: "ok",
+            wallet,
+        }) {
+            Ok(payload) => json_to_cstr(payload),
+            Err(_) => err_response_json(
+                ErrorCode::KeystoreUnavailable,
+                trace_id,
+                "failed to serialize wallet snapshot",
+            ),
+        }
+    }));
+    outcome.unwrap_or_else(|_| {
+        err_response_json(
+            ErrorCode::KeystoreUnavailable,
+            "ffi-panic",
+            "panic caught across FFI boundary",
+        )
+    })
+}
+
+/// Test-harness-only incoming settled sats helper for deterministic host parity tests.
+/// Strictly absent from production default-feature builds!
+///
+/// # Safety
+/// `handle` must be a live `PcaRuntimeHandle` and string pointers must be valid NUL-terminated UTF-8 C strings.
+#[cfg(feature = "test-ffi-harness")]
+#[no_mangle]
+pub unsafe extern "C" fn pca_runtime_credit_settled_receive_for_test(
+    handle: *mut PcaRuntimeHandle,
+    idempotency_key_utf8: *const c_char,
+    label_utf8: *const c_char,
+    amount_sats: u64,
+    trace_utf8: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_response_json(ErrorCode::KeystoreUnavailable, "ffi-null", "null handle");
+        }
+        // SAFETY: Validated non-null handle and caller-owned C strings.
+        let trace_id = unsafe { cstr_to_str(trace_utf8) }.unwrap_or("ffi-credit-test");
+        let Some(idem_key) = (unsafe { cstr_to_str(idempotency_key_utf8) }) else {
+            return err_response_json(
+                ErrorCode::WalletInvoiceMalformed,
+                trace_id,
+                "invalid idempotency_key UTF-8",
+            );
+        };
+        let label = unsafe { cstr_to_str(label_utf8) }.unwrap_or("");
+        let h = unsafe { &*handle };
+        let resp = match h
+            .runtime
+            .credit_settled_receive(idem_key, label, amount_sats, trace_id)
+        {
+            Ok(receipt) => match serde_json::to_string(&receipt) {
+                Ok(msg) => RuntimeCommandResponse::Ok { message: msg },
+                Err(_) => RuntimeCommandResponse::Err {
+                    error: DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime::ffi_cabi",
+                        trace_id,
+                    )
+                    .with_detail("failed to encode PaymentReceipt JSON"),
+                },
+            },
+            Err(error) => RuntimeCommandResponse::Err { error },
+        };
+        json_to_cstr(serde_json::to_string(&resp).unwrap_or_default())
+    }));
+    outcome.unwrap_or_else(|_| {
+        err_response_json(
+            ErrorCode::KeystoreUnavailable,
+            "ffi-panic",
+            "panic caught across FFI boundary",
+        )
+    })
+}
+
+/// Test-harness-only settlement mode setter for deterministic offline pending/reconciliation parity tests.
+/// Strictly absent from production default-feature builds (`SEC-P4S3-01`)!
+///
+/// # Safety
+/// `handle` must be a live `PcaRuntimeHandle` and `trace_utf8` must be a valid NUL-terminated UTF-8 C string.
+#[cfg(feature = "test-ffi-harness")]
+#[no_mangle]
+pub unsafe extern "C" fn pca_runtime_set_settlement_mode_for_test(
+    handle: *mut PcaRuntimeHandle,
+    mode: u8,
+    trace_utf8: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_response_json(ErrorCode::KeystoreUnavailable, "ffi-null", "null handle");
+        }
+        // SAFETY: Validated non-null handle and caller-owned C string.
+        let trace_id = unsafe { cstr_to_str(trace_utf8) }.unwrap_or("ffi-settlement-mode");
+        let parsed_mode = match mode {
+            0 => SparkSettlementMode::Immediate,
+            1 => SparkSettlementMode::PendingThenSettle,
+            2 => SparkSettlementMode::PendingThenFail,
+            _ => {
+                return err_response_json(
+                    ErrorCode::WalletInvoiceMalformed,
+                    trace_id,
+                    "unknown SparkSettlementMode (expected 0=Immediate, 1=PendingThenSettle, 2=PendingThenFail)",
+                );
+            }
+        };
+        let h = unsafe { &*handle };
+        h.runtime.set_wallet_settlement_mode_for_test(parsed_mode);
+        let resp = RuntimeCommandResponse::Ok {
+            message: format!("{parsed_mode:?}"),
+        };
+        json_to_cstr(serde_json::to_string(&resp).unwrap_or_default())
+    }));
+    outcome.unwrap_or_else(|_| {
+        err_response_json(
+            ErrorCode::KeystoreUnavailable,
+            "ffi-panic",
+            "panic caught across FFI boundary",
+        )
+    })
+}
+
+/// Drops the `AppRuntime` handle, immediately zeroizing any loaded in-memory vault keys and volatile wallet state.
 ///
 /// # Safety
 /// `handle` must originate from `pca_runtime_new*` and must not be dropped more than once.
@@ -400,6 +553,306 @@ pub unsafe extern "C" fn pca_runtime_drop(handle: *mut PcaRuntimeHandle) {
         // SAFETY: Caller transfers ownership back from `pca_runtime_new*`.
         let h = unsafe { Box::from_raw(handle) };
         h.runtime.security().lock_and_wipe_session();
+        h.runtime.wallet().wipe_session_state();
         drop(h);
     }));
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    unsafe fn read_and_free(ptr: *mut c_char) -> serde_json::Value {
+        assert!(!ptr.is_null());
+        let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+        unsafe { pca_runtime_free_string(ptr) };
+        serde_json::from_str(&s).unwrap()
+    }
+
+    #[test]
+    fn ffi_query_wallet_snapshot_returns_zero_gps_json_and_handles_null() {
+        let trace = CString::new("t-ffi-snap").unwrap();
+
+        // Null handle fails closed cleanly
+        let null_resp = unsafe {
+            read_and_free(pca_runtime_query_wallet_snapshot_json(
+                std::ptr::null_mut(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(null_resp["status"], "err");
+        assert_eq!(null_resp["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        // Live native handle returns exact expected snapshot contract
+        let handle = pca_runtime_new(0);
+        assert!(!handle.is_null());
+        let snap = unsafe {
+            read_and_free(pca_runtime_query_wallet_snapshot_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(snap["status"], "ok");
+        assert_eq!(snap["wallet"]["backup_state"], "LOCKED_UNBACKED");
+        assert_eq!(snap["wallet"]["balance_sats"], 0);
+        assert_eq!(snap["wallet"]["available_balance_sats"], 0);
+        assert_eq!(snap["wallet"]["fiat_currency"], "KES");
+        assert_eq!(snap["wallet"]["sats_per_fiat_major_x100"], 1000);
+        assert!(snap["wallet"]["rate_fetched_at_unix"].as_i64().unwrap() > 0);
+        assert!(
+            snap["wallet"]["now_unix"].as_i64().unwrap()
+                >= snap["wallet"]["rate_fetched_at_unix"].as_i64().unwrap()
+        );
+        assert_eq!(
+            snap["wallet"]["community_name"],
+            "Bitcoin Babies · Kimbo, Ruiru"
+        );
+        assert_eq!(snap["wallet"]["city_weather_code"], "rainy");
+        assert_eq!(snap["wallet"]["activities"].as_array().unwrap().len(), 0);
+
+        unsafe { pca_runtime_drop(handle) };
+    }
+
+    #[cfg(feature = "test-ffi-harness")]
+    #[test]
+    fn ffi_test_harness_end_to_end_credit_send_and_wallet_snapshot() {
+        let handle = pca_runtime_new_with_virtual_clock(0, 1_700_000_000);
+        assert!(!handle.is_null());
+        let trace = CString::new("t-ffi-e2e").unwrap();
+        let pin = CString::new("246810").unwrap();
+
+        let prov = unsafe {
+            read_and_free(pca_runtime_provision_native(
+                handle,
+                pin.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(prov["status"], "ok");
+
+        let words_resp =
+            unsafe { read_and_free(pca_runtime_get_backup_words_json(handle, trace.as_ptr())) };
+        let words: Vec<String> = words_resp["words"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let w0 = CString::new(words[0].as_str()).unwrap();
+        let w1 = CString::new(words[5].as_str()).unwrap();
+        let w2 = CString::new(words[11].as_str()).unwrap();
+        let quiz = unsafe {
+            read_and_free(pca_runtime_complete_backup_quiz(
+                handle,
+                0,
+                5,
+                11,
+                w0.as_ptr(),
+                w1.as_ptr(),
+                w2.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(quiz["status"], "ok");
+
+        let idem = CString::new("ffi-in-1").unwrap();
+        let lbl = CString::new("Demo Market Settlement").unwrap();
+        let credit = unsafe {
+            read_and_free(pca_runtime_credit_settled_receive_for_test(
+                handle,
+                idem.as_ptr(),
+                lbl.as_ptr(),
+                124_500,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(credit["status"], "ok");
+
+        let unlock_cmd = CString::new(r#"{"command":"unlock_spend_pin","pin":"246810"}"#).unwrap();
+        let unlock = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                unlock_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(unlock["status"], "ok");
+
+        let send_cmd = CString::new(
+            r#"{"command":"execute_send_payment","idempotency_key":"ffi-send-1","target":"mama@kibera.example","amount_sats":4500,"label":"Mama Grace"}"#,
+        )
+        .unwrap();
+        let send = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                send_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(send["status"], "ok");
+
+        let snap = unsafe {
+            read_and_free(pca_runtime_query_wallet_snapshot_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(snap["status"], "ok");
+        assert_eq!(snap["wallet"]["backup_state"], "ACTIVE");
+        assert_eq!(snap["wallet"]["balance_sats"], 120_000);
+        assert_eq!(snap["wallet"]["available_balance_sats"], 120_000);
+        assert_eq!(snap["wallet"]["rate_fetched_at_unix"], 1_700_000_000);
+        assert_eq!(snap["wallet"]["now_unix"], 1_700_000_000);
+        assert_eq!(snap["wallet"]["activities"].as_array().unwrap().len(), 2);
+
+        // Advance authoritative virtual clock and assert now_unix moves while rate_fetched_at_unix stays anchored
+        assert_eq!(unsafe { pca_runtime_advance_virtual_clock(handle, 45) }, 1);
+        let snap_later = unsafe {
+            read_and_free(pca_runtime_query_wallet_snapshot_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(snap_later["wallet"]["rate_fetched_at_unix"], 1_700_000_000);
+        assert_eq!(snap_later["wallet"]["now_unix"], 1_700_000_045);
+
+        // Verify pca_runtime_set_settlement_mode_for_test guards null handle & invalid mode, then exercises pending->settle & pending->fail
+        let null_mode = unsafe {
+            read_and_free(pca_runtime_set_settlement_mode_for_test(
+                std::ptr::null_mut(),
+                1,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(null_mode["status"], "err");
+        assert_eq!(null_mode["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        let bad_mode = unsafe {
+            read_and_free(pca_runtime_set_settlement_mode_for_test(
+                handle,
+                3,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(bad_mode["status"], "err");
+        assert_eq!(bad_mode["error"]["code"], "WALLET_INVOICE_MALFORMED");
+
+        let set_pend = unsafe {
+            read_and_free(pca_runtime_set_settlement_mode_for_test(
+                handle,
+                1,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(set_pend["status"], "ok");
+
+        let send_pend_cmd = CString::new(
+            r#"{"command":"execute_send_payment","idempotency_key":"ffi-pend-1","target":"spark1qpzry9x8gf2tvdw0s3jn54khce6mua7l","amount_sats":5000,"label":"Coop Escrow"}"#,
+        )
+        .unwrap();
+        let send_pend = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                send_pend_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(send_pend["status"], "ok");
+        let pend_receipt: serde_json::Value =
+            serde_json::from_str(send_pend["message"].as_str().unwrap()).unwrap();
+        assert_eq!(pend_receipt["status"], "PENDING_VERIFICATION");
+
+        let snap_pend = unsafe {
+            read_and_free(pca_runtime_query_wallet_snapshot_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(snap_pend["wallet"]["balance_sats"], 120_000);
+        assert_eq!(snap_pend["wallet"]["available_balance_sats"], 115_000);
+
+        let rec_cmd = CString::new(
+            r#"{"command":"reconcile_pending_payment","idempotency_key":"ffi-pend-1"}"#,
+        )
+        .unwrap();
+        let rec = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                rec_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(rec["status"], "ok");
+        let rec_receipt: serde_json::Value =
+            serde_json::from_str(rec["message"].as_str().unwrap()).unwrap();
+        assert_eq!(rec_receipt["status"], "SETTLED");
+
+        let snap_settled = unsafe {
+            read_and_free(pca_runtime_query_wallet_snapshot_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(snap_settled["wallet"]["balance_sats"], 115_000);
+        assert_eq!(snap_settled["wallet"]["available_balance_sats"], 115_000);
+
+        // Mode 2 (PendingThenFail) reserves available_balance_sats then releases on DefinitelyFailed
+        let set_fail = unsafe {
+            read_and_free(pca_runtime_set_settlement_mode_for_test(
+                handle,
+                2,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(set_fail["status"], "ok");
+        let send_fail_cmd = CString::new(
+            r#"{"command":"execute_send_payment","idempotency_key":"ffi-pend-fail","target":"spark1qpzry9x8gf2tvdw0s3jn54khce6mua7l","amount_sats":3000,"label":"Timeout Stall"}"#,
+        )
+        .unwrap();
+        let send_fail = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                send_fail_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(send_fail["status"], "ok");
+        let rec_fail_cmd = CString::new(
+            r#"{"command":"reconcile_pending_payment","idempotency_key":"ffi-pend-fail"}"#,
+        )
+        .unwrap();
+        let rec_fail = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                rec_fail_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(rec_fail["status"], "ok");
+        let fail_receipt: serde_json::Value =
+            serde_json::from_str(rec_fail["message"].as_str().unwrap()).unwrap();
+        assert_eq!(fail_receipt["status"], "DEFINITELY_FAILED");
+        let snap_after_fail = unsafe {
+            read_and_free(pca_runtime_query_wallet_snapshot_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(snap_after_fail["wallet"]["balance_sats"], 115_000);
+        assert_eq!(snap_after_fail["wallet"]["available_balance_sats"], 115_000);
+
+        // Reset back to Immediate (mode=0)
+        let reset_imm = unsafe {
+            read_and_free(pca_runtime_set_settlement_mode_for_test(
+                handle,
+                0,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(reset_imm["status"], "ok");
+
+        unsafe { pca_runtime_drop(handle) };
+    }
 }

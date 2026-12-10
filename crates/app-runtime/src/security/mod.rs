@@ -262,6 +262,29 @@ impl RuntimeSecurityBoundary {
         vault.verify_spend_pin_with_trace(pin, self.clock.now_unix(), trace_id)
     }
 
+    /// Enforces native-surface custody boundary and Decision A2 `Active` backup state
+    /// without requiring a synthetic positive amount (e.g. `ReconcilePendingPayment`).
+    pub fn guard_wallet_native_active(&self, trace_id: &str) -> Result<(), DomainError> {
+        if self.is_web_surface {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail(
+                "Web Companion has zero wallet seed custody; wallet operations disabled on web",
+            ));
+        }
+        if self.wallet_backup_state() != WalletBackupState::Active {
+            return Err(DomainError::new(
+                ErrorCode::WalletBackupRequired,
+                "app-runtime::security",
+                trace_id,
+            ));
+        }
+        Ok(())
+    }
+
     /// Enforces Decision A2 + Web seed prohibition BEFORE any Receive invoice generation.
     pub fn guard_wallet_receive(&self, amount_sats: u64, trace_id: &str) -> Result<(), DomainError> {
         if self.is_web_surface {

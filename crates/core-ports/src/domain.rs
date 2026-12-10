@@ -134,6 +134,25 @@ pub struct PaymentReceipt {
     pub amount_sats: u64,
 }
 
+/// Direction of a wallet activity ledger entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityDirection {
+    Receive,
+    Send,
+}
+
+/// Deterministic ledger entry projected to the Wallet & Home activity timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalletActivityRecord {
+    pub idempotency_key: String,
+    pub direction: ActivityDirection,
+    pub label: String,
+    pub amount_sats: u64,
+    pub status: PaymentStatus,
+    pub timestamp_unix: i64,
+}
+
 pub trait WalletPaymentPort: Send + Sync {
     fn create_receive_invoice(&self, amount_sats: u64, now_unix: i64)
         -> Result<String, DomainError>;

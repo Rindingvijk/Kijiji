@@ -45,6 +45,12 @@ class AppStrings {
         AppLanguage.sw: 'Uwanja',
         AppLanguage.ur: 'ٹاؤن اسکوائر',
       },
+      'workshop': <AppLanguage, String>{
+        AppLanguage.en: 'Workshop',
+        AppLanguage.fr: 'Atelier',
+        AppLanguage.sw: 'Warsha',
+        AppLanguage.ur: 'ورکشاپ',
+      },
       'wallet': <AppLanguage, String>{
         AppLanguage.en: 'Wallet',
         AppLanguage.fr: 'Portefeuille',
@@ -56,6 +62,12 @@ class AppStrings {
         AppLanguage.fr: 'Paramètres',
         AppLanguage.sw: 'Mipangilio',
         AppLanguage.ur: 'ترتیبات',
+      },
+      'notifications': <AppLanguage, String>{
+        AppLanguage.en: 'Notifications',
+        AppLanguage.fr: 'Notifications',
+        AppLanguage.sw: 'Arifa',
+        AppLanguage.ur: 'اطلاعات',
       },
       'wallet_locked': <AppLanguage, String>{
         AppLanguage.en: 'Wallet Locked (Backup Required)',

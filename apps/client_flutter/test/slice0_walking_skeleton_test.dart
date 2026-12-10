@@ -8,7 +8,7 @@ import 'package:project_communty_app/presentation/app_shell.dart';
 
 void main() {
   testWidgets(
-      '320px narrow Android 6-icon Pubky dock & Show Dock Labels mode keep >= 44px hit targets',
+      '320px narrow Android 7-icon Pubky dock & Show Dock Labels mode keep >= 44px hit targets',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(320, 640);
     tester.view.devicePixelRatio = 1.0;
@@ -21,14 +21,16 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('pubky_mobile_dock')), findsOneWidget);
-    for (final String key in const <String>[
+    const List<String> allSevenTabs = <String>[
       'home',
       'market',
       'classroom',
       'townsquare',
+      'workshop',
       'wallet',
       'settings',
-    ]) {
+    ];
+    for (final String key in allSevenTabs) {
       final Size size = tester.getSize(find.byKey(Key('dock_tab_$key')));
       expect(size.width, greaterThanOrEqualTo(44.0),
           reason: 'tab $key width >= 44px');
@@ -36,15 +38,19 @@ void main() {
           reason: 'tab $key height >= 48px');
     }
 
-    // Enable Show Dock Labels and verify >= 56px height without overflow
+    // Enable Show Dock Labels and verify all 7 tabs keep >= 44x56px hit targets without overflow
     await tester.tap(find.byKey(const Key('dock_tab_settings')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('toggle_dock_labels')));
     await tester.pumpAndSettle();
-    expect(
-      tester.getSize(find.byKey(const Key('dock_tab_home'))).height,
-      greaterThanOrEqualTo(56.0),
-    );
+    for (final String key in allSevenTabs) {
+      final Size size = tester.getSize(find.byKey(Key('dock_tab_$key')));
+      expect(size.width, greaterThanOrEqualTo(44.0),
+          reason: 'labeled tab $key width >= 44px');
+      expect(size.height, greaterThanOrEqualTo(56.0),
+          reason: 'labeled tab $key height >= 56px');
+    }
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(

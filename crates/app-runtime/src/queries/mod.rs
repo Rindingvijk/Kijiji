@@ -3,10 +3,67 @@
 //! Mirrors `apps/client_flutter/lib/application/app_runtime_facade.dart` strictly via
 //! fixed-point integer math (`SatsFiatCalculator`) and zero floating-point drift.
 
-use core_ports::ExchangeRateSnapshot;
+use core_ports::{ExchangeRateSnapshot, WalletActivityRecord};
 use core_protocol_engine::commerce::{classify_rate_freshness, convert_sats_to_fiat_minor};
 use core_types::{DomainError, RateFreshnessBand, WalletBackupState};
 use serde::{Deserialize, Serialize};
+
+/// Strictly Zero-GPS city-level ambient weather code (`NEG-05` — never stores GPS/lat/lon).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CityWeatherCode {
+    Sunny,
+    PartlyCloudy,
+    Cloudy,
+    Rainy,
+    Windy,
+    ClearNight,
+}
+
+/// Read-only Wallet & Atmospheric Home snapshot DTO returned over C-ABI FFI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalletSnapshotDto {
+    pub backup_state: WalletBackupState,
+    pub balance_sats: u64,
+    pub available_balance_sats: u64,
+    pub fiat_currency: String,
+    pub sats_per_fiat_major_x100: u64,
+    pub rate_fetched_at_unix: i64,
+    pub now_unix: i64,
+    pub community_name: String,
+    pub city_weather_code: CityWeatherCode,
+    pub activities: Vec<WalletActivityRecord>,
+}
+
+/// Projects a read-only `WalletSnapshotDto` with strictly Zero-GPS city-level weather metadata
+/// and authoritative Rust `ClockPort` timestamps (`SEC-P4S3-02`, `CR-P4S3-02`).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_wallet_snapshot(
+    backup_state: WalletBackupState,
+    balance_sats: u64,
+    available_balance_sats: u64,
+    fiat_currency: &str,
+    sats_per_fiat_major_x100: u64,
+    rate_fetched_at_unix: i64,
+    now_unix: i64,
+    community_name: &str,
+    city_weather_code: CityWeatherCode,
+    activities: Vec<WalletActivityRecord>,
+) -> WalletSnapshotDto {
+    WalletSnapshotDto {
+        backup_state,
+        balance_sats,
+        available_balance_sats,
+        fiat_currency: fiat_currency.to_string(),
+        sats_per_fiat_major_x100,
+        rate_fetched_at_unix,
+        now_unix,
+        community_name: community_name.to_string(),
+        city_weather_code,
+        activities,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeSnapshotDto {

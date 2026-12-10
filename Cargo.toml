@@ -9,6 +9,7 @@ members = [
     "crates/core-redaction",
     "crates/core-protocol-engine",
     "crates/core-custody",
+    "crates/adapter-wallet-spark",
     "crates/adapter-push-allowlist",
     "crates/adapter-blossom-security",
     "crates/adapter-relay-sync",

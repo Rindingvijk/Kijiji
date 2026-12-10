@@ -1,0 +1,461 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:project_communty_app/application/app_runtime_facade.dart';
+import 'package:project_communty_app/presentation/app_shell.dart';
+import 'package:project_communty_app/presentation/theme.dart';
+import 'package:project_communty_app/presentation/widgets/handsaw_icon.dart';
+import 'package:project_communty_app/presentation/widgets/master_chrome.dart';
+
+void main() {
+  const List<String> allSevenTabs = <String>[
+    'home',
+    'market',
+    'classroom',
+    'townsquare',
+    'workshop',
+    'wallet',
+    'settings',
+  ];
+
+  testWidgets(
+      'All 7 tabs render cleanly at 320x640 (>= 44x48 WCAG dock hit targets) and 390x844 with zero overflow',
+      (WidgetTester tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    for (final Size viewport in const <Size>[Size(320, 640), Size(390, 844)]) {
+      tester.view.physicalSize = viewport;
+
+      await tester.pumpWidget(
+        SovereignCommunityApp(
+          facade: FakeAppRuntimeFacade(
+            walletBackupState: WalletBackupState.active,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Verify Cappuccino floating dock exists with ZERO hard black border
+      final Container dockContainer = tester.widget<Container>(
+        find.byKey(const Key('pubky_mobile_dock')),
+      );
+      final BoxDecoration dockDec = dockContainer.decoration! as BoxDecoration;
+      expect(dockDec.color, BitcoinBabiesTokens.surfaceCappuccino);
+      expect(dockDec.border, isNull);
+
+      for (final String tab in allSevenTabs) {
+        final Finder tabFinder = find.byKey(Key('dock_tab_$tab'));
+        expect(tabFinder, findsOneWidget, reason: 'dock tab $tab visible');
+        final Size size = tester.getSize(tabFinder);
+        expect(
+          size.width,
+          greaterThanOrEqualTo(44.0),
+          reason: '$tab at ${viewport.width}px width >= 44px',
+        );
+        expect(
+          size.height,
+          greaterThanOrEqualTo(48.0),
+          reason: '$tab at ${viewport.width}px height >= 48px',
+        );
+
+        await tester.tap(tabFinder);
+        await tester.pumpAndSettle();
+        expect(
+          tester.takeException(),
+          isNull,
+          reason: 'Zero overflow on $tab at ${viewport.width}x${viewport.height}',
+        );
+      }
+    }
+  });
+
+  testWidgets(
+      'Uniform Espresso header (#1E1512), Bitcoin Orange weather icon (#F7931A) & notification bell appear on ALL 7 tabs and open Notifications Empty State',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      SovereignCommunityApp(
+        facade: FakeAppRuntimeFacade(
+          walletBackupState: WalletBackupState.active,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    for (final String tab in allSevenTabs) {
+      await tester.tap(find.byKey(Key('dock_tab_$tab')));
+      await tester.pumpAndSettle();
+
+      final ColoredBox headerBox = tester.widget<ColoredBox>(
+        find.byKey(const Key('espresso_master_header')),
+      );
+      expect(headerBox.color, BitcoinBabiesTokens.surfaceEspresso);
+
+      final Icon weatherIcon = tester.widget<Icon>(
+        find.byKey(const Key('header_weather_icon')),
+      );
+      expect(weatherIcon.color, BitcoinBabiesTokens.accentBitcoin);
+
+      expect(find.byKey(const Key('header_notifications_btn')), findsOneWidget);
+    }
+
+    // Open Notifications Empty State screen via white outlined notification bell
+    await tester.tap(find.byKey(const Key('header_notifications_btn')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('notifications_screen')), findsOneWidget);
+    expect(find.text('All caught up in Kimbo'), findsOneWidget);
+
+    final Image sticker = tester.widget<Image>(
+      find.descendant(
+        of: find.byKey(const Key('notifications_empty_sticker_view')),
+        matching: find.byType(Image),
+      ),
+    );
+    expect(
+      (sticker.image as AssetImage).assetName,
+      'assets/stickers/notifications_empty.png',
+    );
+
+    // Tapping "Explore Townsquare" returns and opens Townsquare tab
+    await tester.tap(find.byKey(const Key('notifications_explore_townsquare_btn')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('townsquare_scope_switcher')), findsOneWidget);
+  });
+
+  testWidgets(
+      'Active dock medallion renders #1E1512 dark espresso outlined icon on #F7931A (never white) & Workshop uses HandsawIcon CustomPaint',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      SovereignCommunityApp(facade: FakeAppRuntimeFacade()),
+    );
+    await tester.pumpAndSettle();
+
+    // Verify Home active medallion color & icon color (#1E1512 on #F7931A)
+    final Finder homeMedallionFinder =
+        find.byKey(const Key('dock_active_medallion_home'));
+    expect(homeMedallionFinder, findsOneWidget);
+    final Container homeMedallion =
+        tester.widget<Container>(homeMedallionFinder);
+    final BoxDecoration homeDec = homeMedallion.decoration! as BoxDecoration;
+    expect(homeDec.color, BitcoinBabiesTokens.accentBitcoin);
+    expect(homeDec.shape, BoxShape.circle);
+
+    final Icon homeActiveIcon = tester.widget<Icon>(
+      find.descendant(of: homeMedallionFinder, matching: find.byType(Icon)),
+    );
+    expect(homeActiveIcon.color, BitcoinBabiesTokens.surfaceEspresso);
+    expect(homeActiveIcon.color, isNot(Colors.white));
+
+    // Verify Workshop dock tab uses custom HandsawIcon + CustomPaint
+    final Finder workshopTabFinder = find.byKey(const Key('dock_tab_workshop'));
+    expect(
+      find.descendant(of: workshopTabFinder, matching: find.byType(HandsawIcon)),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(HandsawIcon),
+        matching: find.byType(CustomPaint),
+      ),
+      findsOneWidget,
+    );
+
+    // Activate Workshop and assert active medallion uses #1E1512 HandsawIcon on #F7931A
+    await tester.tap(workshopTabFinder);
+    await tester.pumpAndSettle();
+    final Finder workshopMedallionFinder =
+        find.byKey(const Key('dock_active_medallion_workshop'));
+    expect(workshopMedallionFinder, findsOneWidget);
+    final HandsawIcon activeSaw = tester.widget<HandsawIcon>(
+      find.descendant(
+        of: workshopMedallionFinder,
+        matching: find.byType(HandsawIcon),
+      ),
+    );
+    expect(activeSaw.color, BitcoinBabiesTokens.surfaceEspresso);
+
+    // Quick prompt in Workshop header populates SEC-EXP-03 plain-text AI answer
+    await tester.tap(find.byKey(const Key('workshop_prompt_How do sats work?')));
+    await tester.pumpAndSettle();
+    final Finder aiPlain = find.byKey(const Key('workshop_ai_plain_text'));
+    expect(aiPlain, findsOneWidget);
+    expect(tester.widget<Text>(aiPlain).textSpan, isNull);
+  });
+
+  testWidgets(
+      'Townsquare displays multi-kind borderless cards (Discount, Note, Event, Article), vector Icons.bolt_outlined (zero emojis), DMs empty sticker & International warning',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 960);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      SovereignCommunityApp(facade: FakeAppRuntimeFacade()),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
+    await tester.pumpAndSettle();
+
+    // Discount & Note visible initially; scroll down to inspect Event & Article
+    expect(
+      find.byKey(const Key('townsquare_card_discount_ts_discount_1')),
+      findsOneWidget,
+    );
+    expect(find.text('15% OFF · SATS'), findsOneWidget);
+    expect(find.text('Claim Deal'), findsOneWidget);
+    expect(
+      find.byKey(const Key('townsquare_card_note_ts_note_1')),
+      findsOneWidget,
+    );
+
+    // Vector Icons.bolt_outlined present; ZERO emoji lightning bolts
+    expect(find.byIcon(Icons.bolt_outlined), findsWidgets);
+    expect(find.textContaining('⚡'), findsNothing);
+
+    // Scroll to verify Event & Article cards
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('townsquare_card_article_ts_article_1')),
+      300,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const Key('townsquare_card_event_ts_event_1')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const Key('townsquare_card_article_ts_article_1')),
+      findsOneWidget,
+    );
+    expect(find.text('ARTICLE · 4 MIN READ'), findsOneWidget);
+
+    // DMs scope shows direct_messages_empty.png sticker
+    await tester.tap(find.text('DMs'));
+    await tester.pumpAndSettle();
+    final Image dmSticker = tester.widget<Image>(
+      find.descendant(
+        of: find.byKey(const Key('townsquare_dms_empty')),
+        matching: find.byType(Image),
+      ),
+    );
+    expect(
+      (dmSticker.image as AssetImage).assetName,
+      'assets/stickers/direct_messages_empty.png',
+    );
+
+    // International scope displays non-dismissible banner
+    await tester.tap(find.text('International'));
+    await tester.pumpAndSettle();
+    final Finder intlBanner =
+        find.byKey(const Key('international_public_warning_banner'));
+    expect(intlBanner, findsOneWidget);
+    expect(
+      find.descendant(of: intlBanner, matching: find.byType(IconButton)),
+      findsNothing,
+    );
+  });
+
+  testWidgets(
+      'Wallet tab serves non-merchant members, enforces Decision A2 lock, shows wallet_empty.png & executes interactive Receive/Send when active',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    // 1. Non-merchant member (isMerchantOrStaff == false) starts locked
+    final FakeAppRuntimeFacade lockedMember = FakeAppRuntimeFacade(
+      isMerchantOrStaff: false,
+      walletBackupState: WalletBackupState.lockedUnbacked,
+    );
+    await tester.pumpWidget(SovereignCommunityApp(facade: lockedMember));
+    await tester.pumpAndSettle();
+
+    // Non-merchant does not see My Shop tile on Home, but DOES get full Wallet tab
+    expect(find.byKey(const Key('home_my_shop_tile')), findsNothing);
+    await tester.tap(find.byKey(const Key('dock_tab_wallet')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('wallet_tab_a2_lock')), findsOneWidget);
+    expect(find.byKey(const Key('wallet_empty_activity')), findsOneWidget);
+
+    final Image walletSticker = tester.widget<Image>(
+      find.descendant(
+        of: find.byKey(const Key('wallet_empty_activity')),
+        matching: find.byType(Image),
+      ),
+    );
+    expect(
+      (walletSticker.image as AssetImage).assetName,
+      'assets/stickers/wallet_empty.png',
+    );
+
+    // Attempting Receive while locked fails closed with WALLET_BACKUP_REQUIRED
+    await tester.tap(find.byKey(const Key('wallet_action_receive_btn')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('wallet_operation_status_card')), findsOneWidget);
+    expect(lockedMember.loadWalletActivities(), isEmpty);
+
+    // Attempting Wallet QR sheet while locked MUST fail closed (Decision A2 — CR-P4S3-03)
+    await tester.tap(find.byKey(const Key('wallet_action_qr_btn')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('wallet_qr_deposit_sheet')), findsNothing);
+    expect(find.byIcon(Icons.qr_code_2), findsNothing);
+    expect(find.byKey(const Key('wallet_qr_locked_snackbar')), findsOneWidget);
+
+    // 2. Settings Sovereign Backup Kit unlocks wallet cleanly via AppRuntimeFacade
+    await tester.tap(find.byKey(const Key('dock_tab_settings')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const Key('settings_complete_backup_btn')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const Key('settings_complete_backup_btn')));
+    await tester.pumpAndSettle();
+    expect(lockedMember.walletBackupState, WalletBackupState.active);
+    expect(find.text('Sovereign Backup Verified'), findsOneWidget);
+
+    // 3. Return to Wallet: lock banner gone; interactive Receive & Send succeed and update balance
+    await tester.tap(find.byKey(const Key('dock_tab_wallet')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('wallet_tab_a2_lock')), findsNothing);
+
+    await tester.tap(find.byKey(const Key('wallet_action_receive_btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('wallet_confirm_receive_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('127,000 sats'), findsOneWidget);
+    expect(lockedMember.loadWalletActivities().length, 1);
+
+    await tester.tap(find.byKey(const Key('wallet_action_send_btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('wallet_confirm_send_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('125,500 sats'), findsOneWidget);
+    expect(lockedMember.loadWalletActivities().length, 2);
+  });
+
+  testWidgets('ViewState.empty renders transparent die-cut sticker cleanly',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(
+      SovereignCommunityApp(
+        facade: FakeAppRuntimeFacade(),
+        initialViewState: ViewState.empty,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final Finder emptyFinder = find.byKey(const Key('view_state_empty'));
+    expect(emptyFinder, findsOneWidget);
+    final Image sticker = tester.widget<Image>(
+      find.descendant(of: emptyFinder, matching: find.byType(Image)),
+    );
+    expect(
+      (sticker.image as AssetImage).assetName,
+      'assets/stickers/townsquare_empty.png',
+    );
+  });
+
+  test('weatherIconForCode maps all 6 canonical Rust CityWeatherCodes accurately', () {
+    expect(weatherIconForCode('sunny'), Icons.wb_sunny_outlined);
+    expect(weatherIconForCode('partly_cloudy'), Icons.wb_cloudy_outlined);
+    expect(weatherIconForCode('cloudy'), Icons.cloud_outlined);
+    expect(weatherIconForCode('overcast'), Icons.cloud_outlined);
+    expect(weatherIconForCode('cloudy'), isNot(Icons.cloudy_snowing));
+    expect(weatherIconForCode('rainy'), Icons.water_drop_outlined);
+    expect(weatherIconForCode('windy'), Icons.air);
+    expect(weatherIconForCode('clear_night'), Icons.nights_stay_outlined);
+  });
+
+  test('FakeAppRuntimeFacade emits canonical ErrorCodes for malformed invoice & insufficient balance', () {
+    final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
+      walletBackupState: WalletBackupState.active,
+      balanceSats: 1000,
+    );
+    expect(facade.supportsDemoBackupUnlock, isTrue);
+
+    final WalletOperationResult badRecv = facade.createReceiveInvoice(0);
+    expect(badRecv.success, isFalse);
+    expect(badRecv.errorCode, 'WALLET_INVOICE_MALFORMED');
+
+    final WalletOperationResult emptyTarget = facade.executeSendPayment('   ', 500);
+    expect(emptyTarget.success, isFalse);
+    expect(emptyTarget.errorCode, 'WALLET_INVOICE_MALFORMED');
+
+    final WalletOperationResult zeroSend = facade.executeSendPayment('Mama Grace', 0);
+    expect(zeroSend.success, isFalse);
+    expect(zeroSend.errorCode, 'WALLET_INVOICE_MALFORMED');
+
+    final WalletOperationResult overBalance = facade.executeSendPayment('Mama Grace', 5000);
+    expect(overBalance.success, isFalse);
+    expect(overBalance.errorCode, 'WALLET_INSUFFICIENT_BALANCE');
+  });
+
+  testWidgets(
+      'WalletTabBody renders explicit non-color status badges (Settled, Pending Verification, Failed) cleanly at 320px',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(320, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
+      walletBackupState: WalletBackupState.active,
+      initialActivities: const <WalletActivityItem>[
+        WalletActivityItem(
+          id: 'tx_pend',
+          title: 'Solar Deposit',
+          counterparty: 'Spark Outbound',
+          amountSats: 5000,
+          timestampLabel: 'Just now',
+          isIncoming: false,
+          status: 'PENDING_VERIFICATION',
+        ),
+        WalletActivityItem(
+          id: 'tx_fail',
+          title: 'Stale Invoice Attempt',
+          counterparty: 'Spark Outbound',
+          amountSats: 1200,
+          timestampLabel: '2m ago',
+          isIncoming: false,
+          status: 'DEFINITELY_FAILED',
+        ),
+        WalletActivityItem(
+          id: 'tx_ok',
+          title: 'Fresh Mangoes',
+          counterparty: 'Mama Grace',
+          amountSats: 2500,
+          timestampLabel: '5m ago',
+          isIncoming: false,
+          status: 'SETTLED',
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(SovereignCommunityApp(facade: facade));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('dock_tab_wallet')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('wallet_activity_status_tx_pend')), findsOneWidget);
+    expect(find.text('Pending Verification'), findsOneWidget);
+    expect(find.byKey(const Key('wallet_activity_status_tx_fail')), findsOneWidget);
+    expect(find.text('Failed'), findsOneWidget);
+    expect(find.byKey(const Key('wallet_activity_status_tx_ok')), findsOneWidget);
+    expect(find.text('Settled'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}

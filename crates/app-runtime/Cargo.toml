@@ -10,9 +10,13 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = []
-# Test-only FFI harness enabling deterministic VirtualClock & fast scrypt strictly for local/CI host parity tests.
+# Test-only FFI harness enabling deterministic VirtualClock, fast scrypt & Spark settlement fault injection
+# strictly for local/CI host parity tests.
 # Production builds MUST compile with default features (real OS SystemClock + production scrypt log_n >= 16).
-test-ffi-harness = ["core-custody/test-fast-kdf"]
+test-ffi-harness = [
+    "core-custody/test-fast-kdf",
+    "adapter-wallet-spark/test-fault-injection",
+]
 
 [dependencies]
 core-types = { path = "../core-types" }
@@ -20,6 +24,7 @@ core-ports = { path = "../core-ports" }
 core-redaction = { path = "../core-redaction" }
 core-protocol-engine = { path = "../core-protocol-engine" }
 core-custody = { path = "../core-custody" }
+adapter-wallet-spark = { path = "../adapter-wallet-spark" }
 getrandom = "0.2"
 serde.workspace = true
 serde_json.workspace = true

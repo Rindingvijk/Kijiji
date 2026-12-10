@@ -1,0 +1,497 @@
+/// Master-Shell v2 Uniform Chrome (`docs/design/DESIGN.md` §1):
+/// - Adaptive Deep Espresso Header (`#1E1512`) identical on all 7 tabs
+/// - Uniform 7-Tab Floating Cappuccino Dock (`#E2D2BE`, zero black border, 320px-safe WCAG targets)
+/// - Desktop Sidebar (`>= 900px`) preserving `desktop_sidebar` & `desktop_workshop_reserved_slot`
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../application/app_runtime_facade.dart';
+import '../../l10n/app_strings.dart';
+import '../theme.dart';
+import 'handsaw_icon.dart';
+
+/// Maps Zero-GPS community-level weather codes (`SEC-P1-002`) to clean vector icons.
+IconData weatherIconForCode(String cityWeatherCode) {
+  switch (cityWeatherCode.toLowerCase()) {
+    case 'sunny':
+    case 'clear':
+      return Icons.wb_sunny_outlined;
+    case 'partly_cloudy':
+      return Icons.wb_cloudy_outlined;
+    case 'cloudy':
+    case 'overcast':
+      return Icons.cloud_outlined;
+    case 'windy':
+      return Icons.air;
+    case 'clear_night':
+      return Icons.nights_stay_outlined;
+    case 'storm':
+    case 'stormy':
+    case 'thunderstorm':
+      return Icons.thunderstorm_outlined;
+    case 'rainy':
+    default:
+      return Icons.water_drop_outlined;
+  }
+}
+
+/// Builds the strictly OUTLINED icon widget for any of the 7 canonical tabs.
+Widget buildTabOutlinedIcon({
+  required AppTab tab,
+  required Color color,
+  required double size,
+}) {
+  switch (tab) {
+    case AppTab.home:
+      return Icon(Icons.home_outlined, size: size, color: color);
+    case AppTab.market:
+      return Icon(Icons.storefront_outlined, size: size, color: color);
+    case AppTab.classroom:
+      return Icon(Icons.school_outlined, size: size, color: color);
+    case AppTab.townsquare:
+      return Icon(Icons.campaign_outlined, size: size, color: color);
+    case AppTab.workshop:
+      return HandsawIcon(size: size, color: color);
+    case AppTab.wallet:
+      return Icon(
+        Icons.account_balance_wallet_outlined,
+        size: size,
+        color: color,
+      );
+    case AppTab.settings:
+      return Icon(Icons.settings_outlined, size: size, color: color);
+  }
+}
+
+/// Uniform Adaptive Deep Espresso Header (`#1E1512`) shared identically across all 7 tabs.
+class EspressoMasterHeader extends StatelessWidget {
+  const EspressoMasterHeader({
+    super.key,
+    required this.activeTab,
+    required this.snapshot,
+    required this.language,
+    required this.isWebSurface,
+    required this.onLanguageSelected,
+    required this.onNotificationsPressed,
+    this.onLockAndWipeWebSession,
+    this.adaptiveContent,
+  });
+
+  final AppTab activeTab;
+  final HomeSnapshot snapshot;
+  final AppLanguage language;
+  final bool isWebSurface;
+  final ValueChanged<AppLanguage> onLanguageSelected;
+  final VoidCallback onNotificationsPressed;
+  final VoidCallback? onLockAndWipeWebSession;
+  final Widget? adaptiveContent;
+
+  @override
+  Widget build(BuildContext context) {
+    final String headerTitle = activeTab == AppTab.home
+        ? snapshot.communityName
+        : AppStrings.tabLabel(language, activeTab.name);
+
+    return ColoredBox(
+      key: const Key('espresso_master_header'),
+      color: BitcoinBabiesTokens.surfaceEspresso,
+      child: SafeArea(
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 12, 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              // Fixed Top Row (100% uniform position across all 7 tabs)
+              Row(
+                children: <Widget>[
+                  Icon(
+                    weatherIconForCode(snapshot.cityWeatherCode),
+                    key: const Key('header_weather_icon'),
+                    size: 20,
+                    color: BitcoinBabiesTokens.accentBitcoin,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      headerTitle,
+                      key: const Key('header_title'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFFFFFFFF),
+                        letterSpacing: -0.1,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  _LanguageCompactMenu(
+                    language: language,
+                    onSelected: onLanguageSelected,
+                  ),
+                  const SizedBox(width: 2),
+                  SizedBox(
+                    width: 36,
+                    height: 36,
+                    child: IconButton(
+                      key: const Key('header_notifications_btn'),
+                      tooltip: AppStrings.tabLabel(language, 'notifications'),
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 36,
+                        minHeight: 36,
+                      ),
+                      icon: const Icon(
+                        Icons.notifications_outlined,
+                        size: 22,
+                        color: Color(0xFFFFFFFF),
+                      ),
+                      onPressed: onNotificationsPressed,
+                    ),
+                  ),
+                  if (isWebSurface && onLockAndWipeWebSession != null)
+                    SizedBox(
+                      width: 36,
+                      height: 36,
+                      child: IconButton(
+                        key: const Key('lock_and_wipe_web_session'),
+                        tooltip: 'Lock & Wipe Web Session',
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 36,
+                          minHeight: 36,
+                        ),
+                        icon: const Icon(
+                          Icons.lock_outline,
+                          size: 20,
+                          color: BitcoinBabiesTokens.inkOnEspresso,
+                        ),
+                        onPressed: onLockAndWipeWebSession,
+                      ),
+                    ),
+                ],
+              ),
+              if (adaptiveContent != null) ...<Widget>[
+                const SizedBox(height: 12),
+                adaptiveContent!,
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LanguageCompactMenu extends StatelessWidget {
+  const _LanguageCompactMenu({
+    required this.language,
+    required this.onSelected,
+  });
+
+  final AppLanguage language;
+  final ValueChanged<AppLanguage> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    return PopupMenuButton<AppLanguage>(
+      key: const Key('language_switcher'),
+      tooltip: 'Language',
+      onSelected: onSelected,
+      itemBuilder: (BuildContext context) => AppLanguage.values
+          .map(
+            (AppLanguage lang) => PopupMenuItem<AppLanguage>(
+              value: lang,
+              child: Text(lang.code.toUpperCase()),
+            ),
+          )
+          .toList(),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        decoration: BoxDecoration(
+          color: BitcoinBabiesTokens.surfaceEspressoElevated,
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Text(
+          language.code.toUpperCase(),
+          maxLines: 1,
+          softWrap: false,
+          style: const TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w800,
+            color: BitcoinBabiesTokens.accentBitcoin,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Uniform 7-Tab Floating Cappuccino Dock (`#E2D2BE`, ZERO black border, 320px-safe!).
+///
+/// Hit-target proof at `320px` narrow Android viewport:
+/// `outerPadding = 4px left + 4px right => 312px / 7 = 44.57px >= 44.0px`!
+/// `minHeight = showLabels ? 56.0 : 52.0 (>= 48.0px)`!
+class FloatingCappuccinoDock extends StatelessWidget {
+  const FloatingCappuccinoDock({
+    super.key,
+    required this.activeTab,
+    required this.language,
+    required this.showLabels,
+    required this.onSelectTab,
+  });
+
+  final AppTab activeTab;
+  final AppLanguage language;
+  final bool showLabels;
+  final ValueChanged<AppTab> onSelectTab;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      child: LayoutBuilder(
+        builder: (BuildContext context, BoxConstraints constraints) {
+          final bool isNarrow = constraints.maxWidth < 356;
+          final EdgeInsets outerMargin = isNarrow
+              ? const EdgeInsets.fromLTRB(4, 12, 4, 6)
+              : const EdgeInsets.fromLTRB(12, 14, 12, 14);
+          final EdgeInsets innerPadding = isNarrow
+              ? EdgeInsets.zero
+              : const EdgeInsets.symmetric(horizontal: 6);
+          final double dockHeight = showLabels ? 62.0 : 58.0;
+          final double medallionSize = showLabels
+              ? (isNarrow ? 34.0 : 38.0)
+              : (isNarrow ? 42.0 : 48.0);
+          final double medallionRise = showLabels ? -4.0 : -11.0;
+
+          return Padding(
+            padding: outerMargin,
+            child: Container(
+              key: const Key('pubky_mobile_dock'),
+              height: dockHeight,
+              padding: innerPadding,
+              decoration: BoxDecoration(
+                color: BitcoinBabiesTokens.surfaceCappuccino,
+                borderRadius: BorderRadius.circular(999),
+                boxShadow: BitcoinBabiesTokens.dockShadow,
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: AppTab.values.map((AppTab tab) {
+                  final bool selected = activeTab == tab;
+                  final String label = AppStrings.tabLabel(language, tab.name);
+                  final double iconSize = selected
+                      ? (isNarrow ? 21.0 : 23.0)
+                      : 21.0;
+
+                  return Expanded(
+                    child: Semantics(
+                      button: true,
+                      selected: selected,
+                      label: label,
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          key: Key('dock_tab_${tab.name}'),
+                          onTap: () => onSelectTab(tab),
+                          borderRadius: BorderRadius.circular(999),
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              minWidth: 44,
+                              minHeight: showLabels ? 56 : 48,
+                            ),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              mainAxisSize: MainAxisSize.max,
+                              children: <Widget>[
+                                if (selected)
+                                  Transform.translate(
+                                    offset: Offset(0, medallionRise),
+                                    child: Container(
+                                      key: Key(
+                                        'dock_active_medallion_${tab.name}',
+                                      ),
+                                      width: medallionSize,
+                                      height: medallionSize,
+                                      decoration: const BoxDecoration(
+                                        color:
+                                            BitcoinBabiesTokens.accentBitcoin,
+                                        shape: BoxShape.circle,
+                                        boxShadow:
+                                            BitcoinBabiesTokens.medallionShadow,
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: buildTabOutlinedIcon(
+                                        tab: tab,
+                                        // Strict DESIGN.md invariant: #1E1512 dark espresso on #F7931A orange!
+                                        color: BitcoinBabiesTokens
+                                            .surfaceEspresso,
+                                        size: iconSize,
+                                      ),
+                                    ),
+                                  )
+                                else
+                                  SizedBox(
+                                    height: showLabels ? 34 : 36,
+                                    child: Center(
+                                      child: buildTabOutlinedIcon(
+                                        tab: tab,
+                                        color: BitcoinBabiesTokens
+                                            .dockIconInactive,
+                                        size: iconSize,
+                                      ),
+                                    ),
+                                  ),
+                                if (showLabels)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 1),
+                                    child: Text(
+                                      label,
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        height: 1.1,
+                                        fontWeight: selected
+                                            ? FontWeight.w800
+                                            : FontWeight.w600,
+                                        color:
+                                            BitcoinBabiesTokens.surfaceEspresso,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Desktop (`>= 900px`) Sidebar preserving `desktop_sidebar` & `desktop_workshop_reserved_slot`.
+class DesktopMasterSidebar extends StatelessWidget {
+  const DesktopMasterSidebar({
+    super.key,
+    required this.activeTab,
+    required this.language,
+    required this.communityShortName,
+    required this.onSelectTab,
+  });
+
+  final AppTab activeTab;
+  final AppLanguage language;
+  final String communityShortName;
+  final ValueChanged<AppTab> onSelectTab;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      key: const Key('desktop_sidebar'),
+      width: 236,
+      child: Material(
+        color: BitcoinBabiesTokens.surfaceCardWhite,
+        child: Column(
+          children: <Widget>[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(18, 22, 18, 18),
+              color: BitcoinBabiesTokens.surfaceEspresso,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Text(
+                    'Bitcoin Babies',
+                    style: TextStyle(
+                      color: Color(0xFFFFFFFF),
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    communityShortName,
+                    style: const TextStyle(
+                      color: BitcoinBabiesTokens.accentBitcoin,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 12,
+                ),
+                children: AppTab.values.map((AppTab tab) {
+                  final bool selected = activeTab == tab;
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: ListTile(
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      selected: selected,
+                      selectedTileColor: BitcoinBabiesTokens.surfaceCappuccino
+                          .withValues(alpha: 0.55),
+                      leading: buildTabOutlinedIcon(
+                        tab: tab,
+                        color: selected
+                            ? BitcoinBabiesTokens.surfaceEspresso
+                            : BitcoinBabiesTokens.dockIconInactive,
+                        size: 21,
+                      ),
+                      title: Text(
+                        AppStrings.tabLabel(language, tab.name),
+                        style: TextStyle(
+                          fontWeight:
+                              selected ? FontWeight.w800 : FontWeight.w600,
+                          color: BitcoinBabiesTokens.inkPrimary,
+                        ),
+                      ),
+                      onTap: () => onSelectTab(tab),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ),
+            const Divider(height: 1),
+            ListTile(
+              key: const Key('desktop_workshop_reserved_slot'),
+              enabled: true,
+              leading: const HandsawIcon(
+                size: 20,
+                color: BitcoinBabiesTokens.inkSecondary,
+              ),
+              title: const Text(
+                'Workshop · R1.1 Sandbox',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: BitcoinBabiesTokens.inkSecondary,
+                ),
+              ),
+              onTap: () => onSelectTab(AppTab.workshop),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

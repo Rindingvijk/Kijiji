@@ -16,25 +16,72 @@ class WorkshopReservedPlaceholder extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.all(16),
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFFFFF),
+        borderRadius: BorderRadius.circular(22),
+        boxShadow: const <BoxShadow>[
+          BoxShadow(
+            color: Color(0x0D1E1512),
+            blurRadius: 10,
+            offset: Offset(0, 2),
+          ),
+        ],
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          const Text(
-            'Workshop · Coming in Release 1.1',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+          const Row(
+            children: <Widget>[
+              Icon(
+                Icons.shield_outlined,
+                size: 18,
+                color: Color(0xFFF7931A),
+              ),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Workshop · Community AI Helper (R1.1 Sandbox)',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF1E1512),
+                  ),
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 8),
           const Text(
-            'Sandboxed community tools & opt-in privacy-first assistant (disabled in MVP 1.0).',
+            'Sandboxed community tools & opt-in privacy-first assistant. Zero custody, wallet, or DM access (DAG-02).',
+            style: TextStyle(
+              fontSize: 13,
+              height: 1.4,
+              color: Color(0xFF5D4B43),
+            ),
           ),
           if (samplePlainTextAiAnswer != null) ...<Widget>[
-            const SizedBox(height: 12),
-            // SEC-EXP-03: non-clickable plain Text only (zero GestureDetector / Link / SelectableLinkify)
-            Text(
-              samplePlainTextAiAnswer!,
-              key: const Key('workshop_ai_plain_text'),
+            const SizedBox(height: 14),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFDFBF7),
+                borderRadius: BorderRadius.circular(16),
+              ),
+              // SEC-EXP-03: non-clickable plain Text only (zero GestureDetector / InkWell / Linkify)
+              child: Text(
+                samplePlainTextAiAnswer!,
+                key: const Key('workshop_ai_plain_text'),
+                style: const TextStyle(
+                  fontSize: 14,
+                  height: 1.45,
+                  color: Color(0xFF1E1512),
+                ),
+              ),
             ),
           ],
         ],

@@ -40,6 +40,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "adapter-wallet-spark"
+version = "0.1.0"
+dependencies = [
+ "adapter-wallet-spark",
+ "bech32",
+ "core-ports",
+ "core-protocol-engine",
+ "core-types",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "test-doubles",
+ "zeroize",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -76,6 +93,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 name = "app-runtime"
 version = "0.1.0"
 dependencies = [
+ "adapter-wallet-spark",
  "core-custody",
  "core-ports",
  "core-protocol-engine",
