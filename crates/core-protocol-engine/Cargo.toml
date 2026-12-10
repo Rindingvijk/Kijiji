@@ -1,0 +1,20 @@
+[package]
+name = "core-protocol-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+core-types = { path = "../core-types" }
+core-ports = { path = "../core-ports" }
+core-redaction = { path = "../core-redaction" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hex.workspace = true
+subtle.workspace = true
+
+[lints]
+workspace = true

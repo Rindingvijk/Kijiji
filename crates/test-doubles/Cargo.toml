@@ -1,0 +1,18 @@
+[package]
+name = "test-doubles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+core-types = { path = "../core-types" }
+core-ports = { path = "../core-ports" }
+core-redaction = { path = "../core-redaction" }
+core-protocol-engine = { path = "../core-protocol-engine" }
+adapter-push-allowlist = { path = "../adapter-push-allowlist" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

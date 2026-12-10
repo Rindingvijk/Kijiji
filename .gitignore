@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Flutter / Dart build artifacts
+apps/client_flutter/.dart_tool/
+apps/client_flutter/.flutter-plugins
+apps/client_flutter/.flutter-plugins-dependencies
+apps/client_flutter/build/
+apps/client_flutter/.packages
+
+# Secrets & local environment overrides (10-security-invariants.md #1)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+*.minisig.key
+key.properties
+local.properties
+mcp_config.json
+
+# OS / Editor clutter
+.DS_Store
+Thumbs.db
+*.swp

@@ -1,0 +1,651 @@
+//! Tier-1 Pillar R3.3 16-Class Pre-Egress PII/Secret Scrubber & Halt-on-Leak Breaker (`INT-07`).
+//!
+//! Enforces `PHASE_2_INTEGRATION_CONTRACTS.md` §2 (`INT-07` — 16 mandatory deny-list classes)
+//! with linear-time, ReDoS-immune deterministic scanning and zero external I/O (`DAG-01`, `DAG-05`).
+//! Remediates `SEC-P4S0-04` & `QA-S0-02`: embedded BIP-39 mnemonics, `=`/`/` delimiters on email/IP,
+//! raw 64-hex private key context, and enforcing `TELEMETRY_REDACTION_HALT` on subsequent emits.
+
+use core_ports::{StructuredTelemetryRecord, TelemetryAndRedactionPort};
+use core_types::{DomainError, ErrorCode};
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+
+pub const REDACTED_TOKEN: &str = "<REDACTED_R3_3>";
+
+/// Canonical 16 Pillar R3.3 Deny-List Classes (`INT-07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RedactionClass {
+    /// 1. BIP-39 12/24-word mnemonics & raw wallet seeds
+    Bip39MnemonicOrSeed = 1,
+    /// 2. Spark key shares & recovery bundles
+    SparkKeyShareOrRecoveryBundle = 2,
+    /// 3. Nostr `nsec1...`, `ncryptsec1...`, raw 64-hex private keys, passphrases, Spend PINs
+    NostrSecretOrPin = 3,
+    /// 4. `NIP-42` (`kind:22242`) & `NIP-98` (`kind:27235`) signatures & challenge strings
+    Nip42OrNip98Auth = 4,
+    /// 5. `BOLT11` (`lnbc...`/`lntb...`/`lnbcrt...`) invoices, preimages, payment memos
+    Bolt11OrPreimageOrMemo = 5,
+    /// 6. `LNURL` (`lnurl1...`) secrets & callback tokens
+    LnurlSecret = 6,
+    /// 7. `NIP-43` invite codes/tokens & Merchant POS pairing codes
+    InviteOrPosPairingCode = 7,
+    /// 8. Push device registration tokens
+    PushDeviceToken = 8,
+    /// 9. Raw GPS coordinates (`lat`/`lon`) & fine geohashes (`< 10 km`)
+    GpsOrFineGeohash = 9,
+    /// 10. Photo `EXIF`/`IPTC`/`XMP` metadata segments
+    MediaExifMetadata = 10,
+    /// 11. Plaintext or ciphertext `NIP-17`/`NIP-59` DMs
+    Nip17OrNip59Dm = 11,
+    /// 12. `NIP-78` self-encrypted learner progress plaintexts
+    Nip78LearnerProgress = 12,
+    /// 13. `NIP-56` reporter pubkeys, report notes & blind HMAC bucket keys
+    Nip56ReporterOrHmacKey = 13,
+    /// 14. Member legal names, phones, emails, home addresses & baby birthdates
+    MemberPersonalPii = 14,
+    /// 15. Member IPv4/IPv6 addresses
+    IpAddress = 15,
+    /// 16. `NIP-47` NWC connection URIs (`nostr+walletconnect://`) & NWC shared secrets
+    Nip47NwcSecret = 16,
+}
+
+/// Result of scanning a field or text payload against all 16 R3.3 deny-list classes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrubOutcome {
+    pub scrubbed: String,
+    pub matched_classes: Vec<RedactionClass>,
+}
+
+impl ScrubOutcome {
+    #[must_use]
+    pub fn had_leak(&self) -> bool {
+        !self.matched_classes.is_empty()
+    }
+}
+
+/// Checks if a structured context key name directly identifies one of the 16 forbidden R3.3 classes.
+#[must_use]
+pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
+    let k = key.to_ascii_lowercase();
+    if matches_any(&k, &["mnemonic", "seed_phrase", "wallet_seed", "bip39"]) {
+        return Some(RedactionClass::Bip39MnemonicOrSeed);
+    }
+    if matches_any(&k, &["spark_key", "spark_share", "recovery_bundle"]) {
+        return Some(RedactionClass::SparkKeyShareOrRecoveryBundle);
+    }
+    if matches_any(
+        &k,
+        &[
+            "nsec",
+            "ncryptsec",
+            "private_key",
+            "privkey",
+            "spend_pin",
+            "passphrase",
+            "secret_key",
+        ],
+    ) {
+        return Some(RedactionClass::NostrSecretOrPin);
+    }
+    if matches_any(
+        &k,
+        &[
+            "nip42_challenge",
+            "nip42_sig",
+            "nip98_auth",
+            "auth_challenge",
+            "kind_22242",
+            "kind_27235",
+        ],
+    ) {
+        return Some(RedactionClass::Nip42OrNip98Auth);
+    }
+    if matches_any(
+        &k,
+        &["bolt11", "invoice", "preimage", "payment_memo", "pay_memo"],
+    ) {
+        return Some(RedactionClass::Bolt11OrPreimageOrMemo);
+    }
+    if matches_any(&k, &["lnurl", "lnurl_callback", "lnurl_secret"]) {
+        return Some(RedactionClass::LnurlSecret);
+    }
+    if matches_any(
+        &k,
+        &["invite_code", "claim_code", "pairing_code", "pos_pairing"],
+    ) {
+        return Some(RedactionClass::InviteOrPosPairingCode);
+    }
+    if matches_any(
+        &k,
+        &[
+            "push_token",
+            "device_token",
+            "fcm_token",
+            "apns_token",
+            "unifiedpush_endpoint",
+        ],
+    ) {
+        return Some(RedactionClass::PushDeviceToken);
+    }
+    if matches_any(
+        &k,
+        &[
+            "latitude",
+            "longitude",
+            "gps_lat",
+            "gps_lon",
+            "geohash",
+            "geo_coords",
+        ],
+    ) || k == "lat"
+        || k == "lon"
+        || k == "lng"
+    {
+        return Some(RedactionClass::GpsOrFineGeohash);
+    }
+    if matches_any(&k, &["exif", "iptc", "xmp_meta", "gps_ifd"]) {
+        return Some(RedactionClass::MediaExifMetadata);
+    }
+    if matches_any(
+        &k,
+        &[
+            "dm_body",
+            "dm_ciphertext",
+            "nip17",
+            "nip59_payload",
+            "homework_body",
+        ],
+    ) {
+        return Some(RedactionClass::Nip17OrNip59Dm);
+    }
+    if matches_any(&k, &["nip78", "learner_progress"]) {
+        return Some(RedactionClass::Nip78LearnerProgress);
+    }
+    if matches_any(
+        &k,
+        &[
+            "reporter_pubkey",
+            "report_note",
+            "blind_hmac_secret",
+            "hmac_bucket_key",
+            "nip56_reporter",
+        ],
+    ) {
+        return Some(RedactionClass::Nip56ReporterOrHmacKey);
+    }
+    if matches_any(
+        &k,
+        &[
+            "legal_name",
+            "full_name",
+            "email",
+            "phone",
+            "home_address",
+            "baby_dob",
+            "birthdate",
+            "national_id",
+        ],
+    ) {
+        return Some(RedactionClass::MemberPersonalPii);
+    }
+    if matches_any(
+        &k,
+        &["client_ip", "remote_ip", "source_ip", "ipv4", "ipv6", "ip_address"],
+    ) || k == "ip"
+    {
+        return Some(RedactionClass::IpAddress);
+    }
+    if matches_any(&k, &["nwc_uri", "nwc_secret", "walletconnect", "nip47"]) {
+        return Some(RedactionClass::Nip47NwcSecret);
+    }
+    None
+}
+
+fn matches_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
+/// Scans free-text input against all 16 Pillar R3.3 value signatures (linear time, zero ReDoS).
+#[must_use]
+pub fn scrub_text_value(value: &str) -> ScrubOutcome {
+    let lower = value.to_ascii_lowercase();
+    let mut matched = Vec::new();
+
+    // Class 16: NIP-47 NWC URI / secret
+    if lower.contains("nostr+walletconnect://") || lower.contains("nwc_secret=") {
+        push_unique(&mut matched, RedactionClass::Nip47NwcSecret);
+    }
+
+    // Class 3: Nostr secret bech32 prefixes, Spend PIN / passphrase / raw 64-hex private key patterns
+    if lower.contains("nsec1")
+        || lower.contains("ncryptsec1")
+        || lower.contains("passphrase=")
+        || lower.contains("spend_pin=")
+        || lower.contains("privkey=")
+        || lower.contains("private_key=")
+        || contains_secret_hex64(&lower)
+    {
+        push_unique(&mut matched, RedactionClass::NostrSecretOrPin);
+    }
+
+    // Class 5: BOLT11 invoices, preimages, payment memos
+    if contains_token_with_prefix(&lower, "lnbc", 20)
+        || contains_token_with_prefix(&lower, "lntb", 20)
+        || contains_token_with_prefix(&lower, "lnbcrt", 20)
+        || lower.contains("preimage=")
+        || lower.contains("preimage:")
+    {
+        push_unique(&mut matched, RedactionClass::Bolt11OrPreimageOrMemo);
+    }
+
+    // Class 6: LNURL bech32 strings
+    if contains_token_with_prefix(&lower, "lnurl1", 16) {
+        push_unique(&mut matched, RedactionClass::LnurlSecret);
+    }
+
+    // Class 2: Spark key shares / recovery bundles
+    if lower.contains("spark_share")
+        || lower.contains("spark_recovery_bundle")
+        || lower.contains("spark1")
+    {
+        push_unique(&mut matched, RedactionClass::SparkKeyShareOrRecoveryBundle);
+    }
+
+    // Class 4: NIP-42 / NIP-98 raw auth envelopes & HTTP NIP-98 Authorization headers
+    if contains_json_kind(&lower, "22242")
+        || contains_json_kind(&lower, "27235")
+        || lower.contains("authorization: nostr ")
+        || lower.contains("authorization:nostr ")
+    {
+        push_unique(&mut matched, RedactionClass::Nip42OrNip98Auth);
+    }
+
+    // Class 7: Invite / POS pairing URIs
+    if (lower.contains("nostr+community://") && lower.contains("invite="))
+        || lower.contains("pos_pair:")
+        || lower.contains("invite_code=")
+    {
+        push_unique(&mut matched, RedactionClass::InviteOrPosPairingCode);
+    }
+
+    // Class 8: Push device registration tokens
+    if lower.contains("fcm_token:")
+        || lower.contains("apns_token:")
+        || lower.contains("up_endpoint:")
+        || lower.contains("push_token=")
+    {
+        push_unique(&mut matched, RedactionClass::PushDeviceToken);
+    }
+
+    // Class 9: GPS coordinate URLs, raw decimal lat,lon pairs, or fine geohashes
+    if contains_gps_pattern(&lower)
+        || lower.contains("geohash=")
+        || lower.contains("[\"g\",")
+    {
+        push_unique(&mut matched, RedactionClass::GpsOrFineGeohash);
+    }
+
+    // Class 10: EXIF / IPTC / XMP markers
+    if lower.contains("exif\0")
+        || lower.contains("gpslatitude")
+        || lower.contains("<x:xmpmeta")
+        || lower.contains("iptc:")
+    {
+        push_unique(&mut matched, RedactionClass::MediaExifMetadata);
+    }
+
+    // Class 11: NIP-17/59 DM envelopes (kind 1059, kind 14, kind 13)
+    if contains_json_kind(&lower, "1059")
+        || contains_json_kind(&lower, "14")
+        || contains_json_kind(&lower, "13")
+    {
+        push_unique(&mut matched, RedactionClass::Nip17OrNip59Dm);
+    }
+
+    // Class 12: NIP-78 learner progress payloads
+    if contains_json_kind(&lower, "30078") {
+        push_unique(&mut matched, RedactionClass::Nip78LearnerProgress);
+    }
+
+    // Class 13: NIP-56 report rumor markers & blind HMAC bucket keys
+    if contains_json_kind(&lower, "1984")
+        || lower.contains("reporter_pubkey=")
+        || lower.contains("blind_hmac_secret=")
+    {
+        push_unique(&mut matched, RedactionClass::Nip56ReporterOrHmacKey);
+    }
+
+    // Class 14: Email addresses or international phone numbers
+    if contains_email(value) || contains_phone_number(value) {
+        push_unique(&mut matched, RedactionClass::MemberPersonalPii);
+    }
+
+    // Class 15: IPv4 or IPv6 addresses
+    if contains_ip_address(value) {
+        push_unique(&mut matched, RedactionClass::IpAddress);
+    }
+
+    // Class 1: BIP-39 12/24-word mnemonics (standalone OR embedded in longer messages, any case)
+    if lower.contains("mnemonic=")
+        || lower.contains("seed_phrase=")
+        || contains_embedded_bip39_mnemonic(&lower)
+    {
+        push_unique(&mut matched, RedactionClass::Bip39MnemonicOrSeed);
+    }
+
+    if matched.is_empty() {
+        ScrubOutcome {
+            scrubbed: value.to_string(),
+            matched_classes: matched,
+        }
+    } else {
+        ScrubOutcome {
+            scrubbed: REDACTED_TOKEN.to_string(),
+            matched_classes: matched,
+        }
+    }
+}
+
+fn push_unique(list: &mut Vec<RedactionClass>, item: RedactionClass) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+fn contains_json_kind(lower: &str, kind_digits: &str) -> bool {
+    let compact = format!("\"kind\":{kind_digits}");
+    let spaced = format!("\"kind\": {kind_digits}");
+    for pat in [&compact, &spaced] {
+        let mut start = 0usize;
+        while let Some(pos) = lower[start..].find(pat.as_str()) {
+            let after_idx = start + pos + pat.len();
+            let boundary_ok = lower
+                .as_bytes()
+                .get(after_idx)
+                .is_none_or(|b| !b.is_ascii_digit());
+            if boundary_ok {
+                return true;
+            }
+            start = after_idx;
+        }
+    }
+    false
+}
+
+fn contains_secret_hex64(lower: &str) -> bool {
+    // Detects raw 64-hex private key material when preceded by secret/key/sk markers
+    let markers = ["priv", "secret", "sk=", "sk:", "nsec_hex", "seed="];
+    if !markers.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .any(|tok| tok.len() == 64)
+}
+
+fn contains_token_with_prefix(lower: &str, prefix: &str, min_len: usize) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok.starts_with(prefix) && tok.len() >= min_len)
+}
+
+fn contains_email(s: &str) -> bool {
+    // Delimits on whitespace AND common key=value / URL / markup separators (`SEC-P4S0-04`)
+    s.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '=' | '/' | '?' | '&' | '<' | '>' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | ':'
+            )
+    })
+    .any(|tok| {
+        if let Some((local, domain)) = tok.split_once('@') {
+            !local.is_empty()
+                && !domain.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && local
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+                && domain
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        } else {
+            false
+        }
+    })
+}
+
+fn contains_phone_number(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'+' {
+            let mut digits = 0usize;
+            for &next in &bytes[i + 1..] {
+                if next.is_ascii_digit() {
+                    digits += 1;
+                } else if matches!(next, b'-' | b' ') {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            if digits >= 9 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_ip_address(s: &str) -> bool {
+    // Delimits on whitespace AND `=`, `/`, `?`, `&`, `<`, `>` while preserving IPv6 colons (`SEC-P4S0-04`)
+    for raw in s.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '=' | '/' | '?' | '&' | '<' | '>' | ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
+    }) {
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.parse::<Ipv4Addr>().is_ok() {
+            return true;
+        }
+        // Handle `ipv4:port`
+        if let Some((host, port)) = raw.rsplit_once(':') {
+            if !host.contains(':')
+                && port.chars().all(|c| c.is_ascii_digit())
+                && !port.is_empty()
+                && host.parse::<Ipv4Addr>().is_ok()
+            {
+                return true;
+            }
+        }
+        if raw.contains(':') && raw.parse::<Ipv6Addr>().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects `geo:`, `maps.google.com`, `openstreetmap.org/#map=`, or decimal `lat,lon` pairs.
+#[must_use]
+pub fn contains_gps_pattern(lower: &str) -> bool {
+    if lower.contains("geo:")
+        || lower.contains("maps.google.com")
+        || lower.contains("goo.gl/maps")
+        || lower.contains("openstreetmap.org/#map=")
+    {
+        return true;
+    }
+    let tokens: Vec<&str> = lower.split(',').collect();
+    for pair in tokens.windows(2) {
+        let left = pair[0]
+            .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .rfind(|s| !s.is_empty());
+        let right = pair[1]
+            .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .find(|s| !s.is_empty());
+        if let (Some(l), Some(r)) = (left, right) {
+            if l.contains('.') && r.contains('.') {
+                if let (Ok(lat), Ok(lon)) = (l.parse::<f64>(), r.parse::<f64>()) {
+                    if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Sliding-window embedded BIP-39 mnemonic detector (`SEC-P4S0-04` & `QA-S0-02`).
+/// Detects any contiguous run of `>= 12` ASCII alphabetic 3..=8-letter tokens (case-insensitive),
+/// catching both standalone AND embedded mnemonics inside error messages (e.g. `"backup failed: <12 words>"`)
+/// while cleanly allowing normal structured telemetry scalars.
+fn contains_embedded_bip39_mnemonic(lower: &str) -> bool {
+    let mut consecutive = 0usize;
+    for raw in lower.split_whitespace() {
+        let trimmed = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | ':' | ';' | '(' | ')' | '[' | ']'));
+        let is_bip39_word_shape =
+            (3..=8).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_lowercase());
+        if is_bip39_word_shape {
+            consecutive += 1;
+            if consecutive >= 12 {
+                return true;
+            }
+        } else {
+            consecutive = 0;
+        }
+    }
+    false
+}
+
+/// Thread-safe in-process Pillar R3.3 Redaction Gate & enforcing Halt-on-Leak circuit breaker (`INT-07`).
+pub struct RedactionGate {
+    halted: AtomicBool,
+    intercept_count: AtomicU64,
+    captured: Mutex<Vec<StructuredTelemetryRecord>>,
+}
+
+impl Default for RedactionGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RedactionGate {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            halted: AtomicBool::new(false),
+            intercept_count: AtomicU64::new(0),
+            captured: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[must_use]
+    pub fn intercept_count(&self) -> u64 {
+        self.intercept_count.load(Ordering::SeqCst)
+    }
+
+    /// Returns a snapshot of all sanitized records emitted so far (for `assertZeroDenyListLeaks`).
+    #[must_use]
+    pub fn captured_records(&self) -> Vec<StructuredTelemetryRecord> {
+        self.captured
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Verifies that zero captured telemetry records contain any raw R3.3 deny-list payload.
+    pub fn assert_zero_deny_list_leaks(&self) -> Result<(), DomainError> {
+        for rec in self.captured_records() {
+            for (k, v) in &rec.sanitized_context {
+                if v == REDACTED_TOKEN {
+                    continue;
+                }
+                if classify_forbidden_key(k).is_some() || scrub_text_value(v).had_leak() {
+                    return Err(DomainError::new(
+                        ErrorCode::TelemetryRedactionBreach,
+                        "core-redaction",
+                        rec.trace_id.clone(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TelemetryAndRedactionPort for RedactionGate {
+    fn emit(&self, record: StructuredTelemetryRecord) -> Result<(), DomainError> {
+        // SEC-P4S0-04: Enforce TELEMETRY_REDACTION_HALT breaker actively on all subsequent emits
+        // once a redaction breach has occurred!
+        let mut breach_detected = false;
+        let mut clean_context = BTreeMap::new();
+
+        for (k, v) in &record.sanitized_context {
+            if classify_forbidden_key(k).is_some() {
+                breach_detected = true;
+                clean_context.insert(k.clone(), REDACTED_TOKEN.to_string());
+                continue;
+            }
+            let outcome = scrub_text_value(v);
+            if outcome.had_leak() {
+                breach_detected = true;
+            }
+            clean_context.insert(k.clone(), outcome.scrubbed);
+        }
+
+        if self.halted.load(Ordering::SeqCst) && !breach_detected {
+            return Err(DomainError::new(
+                ErrorCode::TelemetryRedactionBreach,
+                record.module_boundary,
+                record.trace_id,
+            )
+            .with_detail("TELEMETRY_REDACTION_HALT active: egress halted pending audit"));
+        }
+
+        let sanitized_record = StructuredTelemetryRecord {
+            timestamp_unix: record.timestamp_unix,
+            level: record.level,
+            module_boundary: record.module_boundary.clone(),
+            trace_id: record.trace_id.clone(),
+            error_code: if breach_detected {
+                Some(ErrorCode::TelemetryRedactionBreach)
+            } else {
+                record.error_code
+            },
+            build_commit_sha: record.build_commit_sha,
+            component: record.component,
+            sanitized_context: clean_context,
+        };
+
+        if let Ok(mut guard) = self.captured.lock() {
+            guard.push(sanitized_record);
+        }
+
+        if breach_detected {
+            self.intercept_count.fetch_add(1, Ordering::SeqCst);
+            self.halted.store(true, Ordering::SeqCst);
+            return Err(DomainError::new(
+                ErrorCode::TelemetryRedactionBreach,
+                record.module_boundary,
+                record.trace_id,
+            )
+            .with_detail("TELEMETRY_REDACTION_HALT breaker tripped"));
+        }
+
+        Ok(())
+    }
+
+    fn is_redaction_halt_tripped(&self) -> bool {
+        self.halted.load(Ordering::SeqCst)
+    }
+}

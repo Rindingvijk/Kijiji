@@ -1,0 +1,18 @@
+[package]
+name = "neg-suites"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dev-dependencies]
+core-types = { path = "../../crates/core-types" }
+core-ports = { path = "../../crates/core-ports" }
+core-redaction = { path = "../../crates/core-redaction" }
+core-protocol-engine = { path = "../../crates/core-protocol-engine" }
+adapter-push-allowlist = { path = "../../crates/adapter-push-allowlist" }
+test-doubles = { path = "../../crates/test-doubles" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

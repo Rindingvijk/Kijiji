@@ -1,0 +1,10 @@
+# DAG-01 Zero-I/O Determinism Clippy Policy (`BOUNDED_CONTEXTS_AND_TIER_MAP.md` §2.1)
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "DAG-01/R3.2: inject ClockPort instead of raw OS wall clock" },
+    { path = "std::time::Instant::now", reason = "DAG-01/R3.2: inject ClockPort instead of raw monotonic clock" },
+    { path = "std::fs::read", reason = "DAG-01: zero direct filesystem reads inside pure protocol/domain crates" },
+    { path = "std::fs::read_to_string", reason = "DAG-01: zero direct filesystem reads inside pure protocol/domain crates" },
+    { path = "std::fs::write", reason = "DAG-01: zero direct filesystem writes inside pure protocol/domain crates" },
+    { path = "std::fs::File::open", reason = "DAG-01: zero direct filesystem I/O inside pure protocol/domain crates" },
+    { path = "std::fs::File::create", reason = "DAG-01: zero direct filesystem I/O inside pure protocol/domain crates" },
+]

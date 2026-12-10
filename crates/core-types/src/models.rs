@@ -1,0 +1,320 @@
+//! Canonical Domain Models shared across Client, Relay, and Deterministic Harnesses.
+
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// Community-scoped RBAC roles (`NIP-43` `kind:13534` & Decision A1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommunityRole {
+    Owner,
+    BoardAdmin,
+    Moderator,
+    Educator,
+    VerifiedMerchant,
+    ShopManager,
+    CashierPos,
+    ProgramMember,
+    Neighbor,
+    ProbationMember,
+}
+
+impl CommunityRole {
+    #[must_use]
+    pub const fn is_steward(self) -> bool {
+        matches!(self, Self::Owner | Self::BoardAdmin | Self::Moderator)
+    }
+
+    #[must_use]
+    pub const fn can_publish_community_news(self) -> bool {
+        matches!(self, Self::Owner | Self::BoardAdmin | Self::Educator)
+    }
+
+    #[must_use]
+    pub const fn can_publish_announcements(self) -> bool {
+        matches!(
+            self,
+            Self::Owner | Self::BoardAdmin | Self::Moderator | Self::Educator
+        )
+    }
+
+    #[must_use]
+    pub const fn is_merchant_staff(self) -> bool {
+        matches!(self, Self::ShopManager | Self::CashierPos)
+    }
+}
+
+/// Decision A3 Hybrid Blossom Media Storage Classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MediaClass {
+    /// Class A: Public Classroom / explicit public International (`BUD-04` mirror allowed).
+    #[serde(rename = "A")]
+    ClassA,
+    /// Class B-1: Auth-gated Community Blossom (`NIP-42`/`BUD-11` on GET & PUT, mirror blocked).
+    #[serde(rename = "B-1")]
+    ClassB1,
+    /// Class B-2: Client-side E2EE (DMs, Reports, Homework; `uploader_pubkey: null`, mirror blocked).
+    #[serde(rename = "B-2")]
+    ClassB2,
+}
+
+/// Canonical 8 `NIP-56` (`kind:1984`) Confidential Report Categories (`INT-06`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportCategory {
+    ScamPayment,
+    PhysicalSafety,
+    Impersonation,
+    Harassment,
+    Spam,
+    DoxxingPii,
+    MisleadingOffer,
+    IllegalCsam,
+}
+
+impl ReportCategory {
+    /// Post-decryption deterministic `P0_URGENT` triage promotion (`PHASE_2_INTEGRATION_CONTRACTS.md` §0.2.5).
+    #[must_use]
+    pub const fn is_p0_urgent(self) -> bool {
+        matches!(
+            self,
+            Self::ScamPayment | Self::PhysicalSafety | Self::IllegalCsam
+        )
+    }
+}
+
+/// Decision A2 Hard Wallet-Activation Backup State.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WalletBackupState {
+    LockedUnbacked,
+    Active,
+}
+
+/// Payment reconciliation terminal/transient states (`INT-04` / `NEG-07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PaymentStatus {
+    Settled,
+    PendingVerification,
+    DefinitelyFailed,
+}
+
+/// `NIP-99` (`kind:30402`/`30403`) mandatory `listing_type` discriminator (§0.2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListingType {
+    VerifiedMerchantDiscount,
+    MemberP2p,
+}
+
+/// Relay routing scope (`INT-05` / `NEG-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RelayScope {
+    LocalCommunity,
+    PublicInternational,
+}
+
+/// Bitcoin network for L1 prefix validation (`ADR-0003` §4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BitcoinNetwork {
+    Mainnet,
+    Testnet,
+    Signet,
+    Regtest,
+}
+
+/// Exchange-rate freshness band (`INT-04` / `SEC-EXP-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RateFreshnessBand {
+    Fresh,
+    StaleAmberWarn,
+    #[serde(rename = "SUPPRESSED_SATS_ONLY_24H")]
+    SuppressedSatsOnly24h,
+}
+
+/// Orthogonal UI View State (`PHASE_1_UX_AND_FLOWS.md` §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ViewState {
+    Default,
+    Loading,
+    Empty,
+    Error,
+    PermissionDenied,
+    RateLimited,
+    PendingVerification,
+}
+
+/// Orthogonal Connectivity State (`PHASE_1_UX_AND_FLOWS.md` §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectivityState {
+    Online,
+    Degraded,
+    Offline,
+}
+
+/// Exact 7-Field Non-PII Public Community Directory Card (`PHASE_2_INTEGRATION_CONTRACTS.md` §0.2.1).
+/// `deny_unknown_fields` fails closed on any injected PII or GPS coordinate field!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryCard7Fields {
+    pub name: String,
+    pub welcome_summary: String,
+    pub approx_member_count: u64,
+    pub verified_merchant_count: u64,
+    pub supported_languages: Vec<String>,
+    pub local_currency: String,
+    #[serde(default)]
+    pub public_classroom_preview_refs: Vec<String>,
+}
+
+/// Decision A5 Board Policy Summary advertised in `NIP-11`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardPolicySummary {
+    pub merchant_max_active_discounts: u32,
+    pub merchant_broadcast_max_per_24h: u32,
+    pub merchant_discount_max_expiry_seconds: u64,
+}
+
+/// Minimal `NIP-11` Limitation block required to verify closed auth posture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nip11Limitation {
+    pub auth_required: bool,
+    pub restricted_writes: bool,
+}
+
+/// Circular-Economy `NIP-11` Profile v1.0 (§0.2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircularEconomyProfileV1 {
+    pub version: String,
+    pub relay_auth_mode: String,
+    pub nip42_max_skew_seconds: i64,
+    pub admission_modes: Vec<String>,
+    pub blossom_url: String,
+    pub blossom_private_class: String,
+    pub steward_report_delivery: String,
+    pub directory_card: DirectoryCard7Fields,
+    pub board_policy_summary: BoardPolicySummary,
+}
+
+/// Full parsed `NIP-11` circular-economy document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CircularEconomyNip11V1 {
+    pub supported_nips: Vec<u16>,
+    pub limitation: Nip11Limitation,
+    pub circular_economy_profile: CircularEconomyProfileV1,
+}
+
+/// Minimal Nostr Event representation for zero-I/O `CoreProtocolEngine` policy validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NostrEventEnvelope {
+    pub id: String,
+    pub pubkey: String,
+    pub created_at: i64,
+    pub kind: u16,
+    pub tags: Vec<Vec<String>>,
+    pub content: String,
+    pub sig: String,
+}
+
+impl NostrEventEnvelope {
+    /// Returns true if the event carries the `NIP-70` protected tag `["-"]`.
+    #[must_use]
+    pub fn has_nip70_protected_tag(&self) -> bool {
+        self.tags
+            .iter()
+            .any(|t| t.len() == 1 && t.first().map(String::as_str) == Some("-"))
+    }
+
+    /// Returns the first value for a given single-key tag (e.g., `"h"`, `"d"`, `"listing_type"`).
+    #[must_use]
+    pub fn first_tag_value(&self, key: &str) -> Option<&str> {
+        self.tags
+            .iter()
+            .find(|t| t.first().map(String::as_str) == Some(key) && t.len() >= 2)
+            .and_then(|t| t.get(1))
+            .map(String::as_str)
+    }
+
+    /// Returns all values matching a given tag key.
+    #[must_use]
+    pub fn tag_values(&self, key: &str) -> Vec<&str> {
+        self.tags
+            .iter()
+            .filter(|t| t.first().map(String::as_str) == Some(key) && t.len() >= 2)
+            .filter_map(|t| t.get(1).map(String::as_str))
+            .collect()
+    }
+}
+
+/// Structured Offline Self-Check Quiz Schema (`FE-02` `quiz_schema_v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuizChoice {
+    pub id: String,
+    pub text_plain_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuizQuestion {
+    pub id: String,
+    pub prompt_plain_text: String,
+    pub choices: Vec<QuizChoice>,
+    pub correct_choice_id: String,
+    pub explanation_plain_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuizSchemaV1 {
+    pub schema_version: String,
+    pub quiz_id: String,
+    pub questions: Vec<QuizQuestion>,
+    pub pass_threshold_pct: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuizQuestionResult {
+    pub question_id: String,
+    pub correct: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuizEvaluationResult {
+    pub quiz_id: String,
+    pub score_pct: u8,
+    pub passed: bool,
+    pub per_question_results: Vec<QuizQuestionResult>,
+}
+
+/// Release 1.1 Reserved `AiAssistantPort` strict opt-in context reference (`FE-05` / `NEG-14`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AiContextRef {
+    PublicClassroomLesson {
+        addressable_coord: String,
+        sanitized_text: String,
+    },
+    CommunityCalendarEvent {
+        event_id: String,
+        sanitized_summary: String,
+        is_cohort_private: bool,
+    },
+    VerifiedMerchantDirectoryEntry {
+        shop_name: String,
+        coarse_area_label: String,
+        categories: Vec<String>,
+    },
+}
+
+/// Zeroizing secret capability token wrapper for Class B-2 Homework zero-correlation deletion (`SEC-P3-01`).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct DeleteCapabilityToken(pub [u8; 32]);

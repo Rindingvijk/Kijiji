@@ -1,0 +1,13 @@
+[package]
+name = "core-redaction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+core-types = { path = "../core-types" }
+core-ports = { path = "../core-ports" }
+
+[lints]
+workspace = true

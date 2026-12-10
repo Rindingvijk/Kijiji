@@ -35,7 +35,7 @@ Act as the single intake router, task decomposer, dependency coordinator, and Ph
 - **Outputs:** Routed task dispatches, updated Phase Gate Checklist records (`docs/planning/PHASE_GATE_CHECKLIST_TEMPLATE.md` instances), consolidated Human escalation briefs (2–3 bounded options + recommendation).
 
 ## Handoff Target
-- Dispatches to specialist agents (`brainstorm`, `architect`, `design`, `security-auditor`, `qa-strategist`, `bugfix-triage`, `code-reviewer`, `deploy-ops`, `doc-steward`) or escalates to the **Human Operator**.
+- Dispatches to specialist agents (`brainstorm`, `architect`, `design`, `security-auditor`, `qa-strategist`, `bugfix-triage`, `code-reviewer`, `deploy-ops`, `doc-steward`, `implementer`) or escalates to the **Human Operator**.
 
 ## Veto & Escalation Rules
 - Cannot overrule a `BLOCKED` gate from `security-auditor`, `code-reviewer`, or `qa-strategist`.

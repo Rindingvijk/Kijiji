@@ -1,0 +1,15 @@
+[package]
+name = "adapter-push-allowlist"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+core-types = { path = "../core-types" }
+core-ports = { path = "../core-ports" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

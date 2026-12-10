@@ -1,6 +1,6 @@
 # Multi-Agent Role Matrix & Ownership Charter (R1)
 
-This charter defines all **10 Phase 0–5 governance and specialist roles** plus the **scoped future-phase Implementer** boundary. Every role has non-overlapping write ownership, explicit exclusions, least-privilege Antigravity tools, and clear escalation paths.
+This charter defines all **10 governance and specialist roles** plus the active Phase 4+ **`implementer`** role. Every role has non-overlapping write ownership, explicit exclusions, least-privilege Antigravity tools, and clear escalation paths.
 
 ---
 
@@ -18,7 +18,7 @@ This charter defines all **10 Phase 0–5 governance and specialist roles** plus
 | `bugfix-triage` | Proposed Essential (R3) | Defect normalization into deterministic Reproduction Packets, PII check, Tier 1–3 classification | `.agents/agents/bugfix-triage.md` • `/bugfix-triage-prep` |
 | `deploy-ops` | Requested | Environment parity, CI/CD release gates, observability baselines, canary & rollback readiness | `.agents/agents/deploy-ops.md` • `/deploy-readiness` |
 | `doc-steward` | Proposed Essential | Rule budgets (< 24 KB / 20k tokens), schema hygiene, link/consistency audits, review archiving | `.agents/agents/doc-steward.md` • `/doc-audit` |
-| `implementer` *(Inactive Phase 0–3)* | Future Execution Role | Scoped Phase 4+ code/test authoring inside isolated workspaces strictly against accepted ADRs | Activated in Phase 4 (`author != verifier` enforced) |
+| `implementer` *(Active Phase 4+)* | Phase 4+ Execution Role | Scoped Phase 4+ code/test authoring inside isolated workspaces strictly against accepted ADRs (`ADR-0002`–`ADR-0005`) | `.agents/agents/implementer.md` (`author != verifier` enforced) |
 
 ---
 
@@ -36,7 +36,7 @@ This charter defines all **10 Phase 0–5 governance and specialist roles** plus
 | `bugfix-triage` | Triage & Repro Author (`read_file`, `write_file`, `edit_file`, `run_command`) | `docs/qa/` repro packets & triage logs (jointly governed with `qa-strategist`) | Build Phase 0 auto-fix bots, push unreviewed fixes, process unredacted PII | `security-auditor` / `architect` / `coordinator` |
 | `deploy-ops` | Ops Author & Gatekeeper (`read_file`, `write_file`, `edit_file`, `run_command`) | `docs/ops/**` | Choose cloud/CI vendors pre-Phase 3, deploy without upstream `PASS`, run unapproved prod cuts | `coordinator` -> **Human** |
 | `doc-steward` | Governance Author (`read_file`, `write_file`, `edit_file`, `run_command`) | `README.md`, `AGENTS.md`, `GEMINI.md`, `.agents/rules/60-antigravity-hygiene.md`, `docs/workflow/ANTIGRAVITY_ARCHITECTURE.md`, `docs/reviews/*.md` archives | Alter technical/security decisions without ADR/specialist sign-off | `coordinator` |
-| `implementer` *(Phase 4+)* | Scoped Builder (Phase 4+ isolated `branch`/`share` only) | Assigned `src/` and co-located `tests/` per work order | Run in Phases 0–3; modify `.agents/rules/`, CI security gates, or self-approve reviews | `qa-strategist` + `code-reviewer` + `security-auditor` |
+| `implementer` *(Active Phase 4+)* | Scoped Builder (`read_file`, `write_file`, `edit_file`, `run_command` in `branch`/`share`) | Assigned `crates/`, `services/`, `apps/client_flutter/`, and `tests/` paths per work order | Modify `.agents/rules/`, `.agents/agents/`, `.agents/skills/`, CI security gates, or unapproved Tier-1 paths; self-approve reviews | `qa-strategist` + `code-reviewer` + `security-auditor` |
 
 ---
 
@@ -57,7 +57,7 @@ This charter defines all **10 Phase 0–5 governance and specialist roles** plus
 | `bugfix-triage` | **R** (R3 Intake/Tier Spec) | I | C (Error taxonomy) | **C** (R3 seam check) | **R** (R3 dry-run/triage) | **R** (Post-launch triage) |
 | `deploy-ops` | **R** (Ops Baseline) | I | **C** (SLAs/Limits) | **C** (Ops/Cost fit) | **R** (CI/CD & Observability) | **R / Veto** (Release Gate) |
 | `doc-steward` | **R** (Hygiene/Budgets) | C | C | C (ADR index) | C (Doc drift) | C (Runbook hygiene) |
-| `implementer` *(Future)* | *Inactive* | *Inactive* | *Inactive* | *Inactive* | **R** (Code + Tests) | **R** (Hotfix support) |
+| `implementer` *(Active Phase 4+)* | *Inactive* | *Inactive* | *Inactive* | *Inactive* | **R** (Code + Tests) | **R** (Hotfix support) |
 
 ---
 
@@ -74,4 +74,4 @@ Any `BLOCKED` verdict from a veto-holding role halts progression at the active P
 | `design` | WCAG accessibility failures or unsafe/deceptive moderation UX | Flow updated and re-verified (`security-auditor` consulted if friction changes). |
 | `bugfix-triage` | Missing deterministic repro packet, unredacted PII in logs, or ineligible Tier-1/P0 auto-fix routing | Repro packet completed, PII redacted, or ticket routed to Human. |
 | `deploy-ops` | Missing rollback procedure, missing health/observability baseline, or failed upstream QA/Security/Review gates | Operational gap closed & staging checks verified. |
-| `doc-steward` | Rule file >= 24 KB, `always_on` budget overflow, reserved agent name collision, deprecated `.agents/workflows/`, or Phase 0 code/stack violations | Hygiene violation removed and `/doc-audit` passes. |
+| `doc-steward` | Rule file >= 24 KB, `always_on` budget overflow, reserved agent name collision, deprecated `.agents/workflows/`, or Phase-scope/ADR hygiene violations | Hygiene violation removed and `/doc-audit` passes. |
