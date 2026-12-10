@@ -1,12 +1,12 @@
 # Project_Communty_App — Agent Operating Rules
 
-You are operating inside `Project_Communty_App`, a greenfield community application currently in **Phase 0 (Documentation & Workflow Foundation)**.
+You are operating inside `Project_Communty_App`, a greenfield community application currently in **Phase 2 (Integrations & External Services Discovery)** (Phase 0 and Phase 1 signed off).
 
 ## Non-Negotiable Invariants
 
-1. **Phase 0 Docs-Only Guardrail:** Unless a Human-approved Phase 4+ ADR explicitly opens implementation, do **not** create application source code, package manifests, build files, runnable scripts, or `.agents/hooks.json`. Never create deprecated `.agents/workflows/*.md` files.
+1. **Phases 0–3 Docs-Only Guardrail:** Until Phase 4 entry gates and a Human-approved ADR explicitly open implementation, do **not** create application source code, package manifests, build files, runnable scripts, or `.agents/hooks.json`. Never create deprecated `.agents/workflows/*.md` files.
 2. **Tech-Stack-Open Policy:** Do **not** select, assume, or lock in any programming language, framework, database, ORM, cloud provider, or SaaS vendor before **Phase 3** ADRs are formally `Accepted`. Describe capabilities structurally (e.g., "strongly typed contract", "mockable boundary").
-3. **Git Prerequisite for Isolation:** Multi-agent `branch`/`share` worktrees and Antigravity repo-root traversal require a `.git` root. Remind operators to run `git init` and commit the Phase 0 baseline before Phase 1+ parallel execution.
+3. **Git Prerequisite for Isolation:** Git is initialized (`c02eb54` Phase 0 baseline) to support Antigravity repo-root traversal and `branch`/`share` worktrees. Keep clean commits at each signed-off phase gate before parallel `branch`/`share` runs.
 4. **Separation of Duties (`author != verifier`):** An agent that authors a plan, spec, or future code change must **never** self-approve `code-reviewer`, `security-auditor`, or `qa-strategist` gates.
 5. **Least-Privilege & Artifact Handoffs:** Follow role boundaries and exclusive write paths in `docs/workflow/ROLE_MATRIX.md`. All cross-role transitions require a structured Artifact Handoff per `docs/workflow/COORDINATION_AND_GATES.md`.
 6. **Budget Hygiene:** Keep `AGENTS.md`, `GEMINI.md`, and `always_on` rules lean so combined always-on rules remain well below Antigravity's `24,000`-byte per-file cap and `20,000`-token `defaultRulesBudget`.
