@@ -3,6 +3,7 @@
 //! Injects `Arc<dyn ClockPort>` strictly inside the runtime (`SEC-P4S1-03`) so untrusted UI/FFI
 //! callers can NEVER spoof Spend PIN or rate-freshness timestamps.
 
+pub mod ffi_cabi;
 pub mod queries;
 pub mod security;
 
@@ -12,6 +13,7 @@ use queries::{build_home_snapshot, HomeSnapshotDto};
 use security::{RuntimeSecurityBoundary, RuntimeWebAuthMode};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use zeroize::Zeroize;
 
 /// Canonical JSON command envelope for FFI / host-parity dispatch across Flutter and Rust.
 /// Zero caller-supplied clock parameters (`SEC-P4S1-03`).
@@ -103,8 +105,10 @@ impl AppRuntime {
                 .security
                 .guard_wallet_send(amount_sats, trace_id)
                 .map(|()| format!("send-allowed-{amount_sats}")),
-            RuntimeCommand::UnlockSpendPin { pin } => {
-                self.security.unlock_spend_pin(&pin, trace_id)
+            RuntimeCommand::UnlockSpendPin { mut pin } => {
+                let res = self.security.unlock_spend_pin(&pin, trace_id);
+                pin.zeroize();
+                res
             }
             RuntimeCommand::PairWebNip46 { encryption_scheme } => self
                 .security

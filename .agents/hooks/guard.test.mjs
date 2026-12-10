@@ -31,6 +31,7 @@ test("Tier-1 explicit paths, case-variant NTFS protection & Default-Deny unmappe
     "crates/adapter-push-allowlist/src/lib.rs",
     "crates/tools-sandbox/src/lib.rs",
     "crates/app-runtime/src/lib.rs",
+    "crates/app-runtime/src/ffi_cabi.rs",
     "services/pdf-sanitizer-worker/src/main.rs",
     "apps/client_flutter/pubspec.yaml",
     "apps/client_flutter/PUBSPEC.YAML",

@@ -11,6 +11,7 @@ core-ports = { path = "../../crates/core-ports" }
 core-protocol-engine = { path = "../../crates/core-protocol-engine" }
 core-redaction = { path = "../../crates/core-redaction" }
 core-custody = { path = "../../crates/core-custody" }
+adapter-blossom-security = { path = "../../crates/adapter-blossom-security" }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "signal", "time"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }

@@ -1,0 +1,26 @@
+[package]
+name = "adapter-relay-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+core-types = { path = "../core-types" }
+core-ports = { path = "../core-ports" }
+core-protocol-engine = { path = "../core-protocol-engine" }
+core-custody = { path = "../core-custody" }
+tokio = { version = "1", features = ["sync", "time", "net", "macros", "rt"] }
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+core-custody = { path = "../core-custody", features = ["test-fast-kdf"] }
+relay-server = { path = "../../services/relay-server" }
+test-doubles = { path = "../test-doubles" }
+axum = { version = "0.8", features = ["ws"] }
+
+[lints]
+workspace = true

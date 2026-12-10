@@ -56,6 +56,8 @@ fn sample_config(owner_pk: &str) -> RelayServerConfig {
         blossom_url: "https://media.kibera.communities.example".to_string(),
         max_connections_per_pubkey: 5,
         events_per_minute_per_pubkey: 60,
+        pre_auth_timeout_secs: 15,
+        enforce_blossom_host_header: false,
         allow_shop_manager_in_merchants: true,
         directory_card: DirectoryCard7Fields {
             name: "Bitcoin Babies Kibera".to_string(),
@@ -119,6 +121,33 @@ fn flip_first_hex_char(s: &str) -> String {
     }
 }
 
+/// Builds a structurally valid minimal JPEG (`img-parts` compliant), optionally carrying an `APP1` EXIF GPS segment.
+fn build_valid_test_jpeg(pixel_seed: u8, with_exif_gps: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    // SOI
+    out.extend_from_slice(&[0xFF, 0xD8]);
+    // APP0 JFIF
+    out.extend_from_slice(&[
+        0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00,
+        0x01, 0x00, 0x00,
+    ]);
+    if with_exif_gps {
+        let payload = b"Exif\0\0GPS=-1.3125,36.7875";
+        let seg_len = (payload.len() + 2) as u16;
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    // SOF0 (1x1 grayscale)
+    out.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+    ]);
+    // SOS + 1 byte entropy + EOI
+    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, pixel_seed]);
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    out
+}
+
 #[tokio::test]
 async fn fail_closed_boot_all_gates_origin_isolation_owner_bootstrap_and_health() {
     let rng = Arc::new(SeededDeterministicRng::new(11));
@@ -137,6 +166,8 @@ async fn fail_closed_boot_all_gates_origin_isolation_owner_bootstrap_and_health(
     let mut c = cfg.clone(); c.boot.owner_pubkey_hex64 = owner.nostr_pubkey_hex64().to_ascii_uppercase(); bad_cases.push(c);
     let mut c = cfg.clone(); c.community_slug = "BAD_SLUG!".to_string(); bad_cases.push(c);
     let mut c = cfg.clone(); c.max_connections_per_pubkey = 6; bad_cases.push(c);
+    let mut c = cfg.clone(); c.pre_auth_timeout_secs = 0; bad_cases.push(c);
+    let mut c = cfg.clone(); c.pre_auth_timeout_secs = 61; bad_cases.push(c);
     // Identical Blossom host == WSS host rejected fail-closed (`SEC-P4S1-12`)!
     let mut c = cfg.clone(); c.blossom_url = "https://kibera.communities.example".to_string(); bad_cases.push(c);
 
@@ -871,7 +902,7 @@ async fn embedded_blossom_security_matrix_and_stale_export_tombstone_non_resurre
     let app = build_router(state.clone());
 
     // 1. SEC-P4S1-01: Cross-origin NIP-98 replay, payload SHA mismatch, and single-use event.id replay ALL rejected!
-    let clean_jpg = b"\xFF\xD8\xFF\xDBclean-community-photo".to_vec();
+    let clean_jpg = build_valid_test_jpeg(0x11, false);
     let jpg_sha = sha256_hex(&clean_jpg);
 
     let cross_origin_put = app
@@ -986,7 +1017,7 @@ async fn embedded_blossom_security_matrix_and_stale_export_tombstone_non_resurre
     assert_eq!(collision_resp.status(), StatusCode::CONFLICT);
 
     // 2. SEC-P4S1-07: Class A role gate + SEC-P4S1-06 Fail-Closed Raw PDF Quarantine!
-    let pub_jpg = b"\xFF\xD8\xFF\xDBpublic-classroom-diagram".to_vec();
+    let pub_jpg = build_valid_test_jpeg(0x22, false);
     let pub_jpg_sha = sha256_hex(&pub_jpg);
     let learner_class_a = app
         .clone()
@@ -1444,4 +1475,454 @@ async fn embedded_blossom_security_matrix_and_stale_export_tombstone_non_resurre
     assert!(is_tombstoned(&pool, TombstoneArtifactType::Blob, &b2_ttl_sha, "t-gc-tomb")
         .await
         .unwrap());
+}
+
+#[tokio::test]
+async fn slice2_followups_shop_tag_host_header_exif_guard_replay_acl_and_pdf_promotion() {
+    let rng = Arc::new(SeededDeterministicRng::new(909));
+    let clock = Arc::new(VirtualClock::new(1_700_050_000));
+    let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-s2-own").unwrap();
+    let merchant_a = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-s2-ma").unwrap();
+    let merchant_b = SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-s2-mb").unwrap();
+    let manager_a = SeparatedKeyVault::generate_new(rng.as_ref(), "444444", "t-s2-mgr").unwrap();
+    let stranger = SeparatedKeyVault::generate_new(rng.as_ref(), "555555", "t-s2-str").unwrap();
+
+    let mut cfg = sample_config(owner.nostr_pubkey_hex64());
+    cfg.enforce_blossom_host_header = true;
+    let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+    let state = RelayAppState::try_new(pool, cfg.clone(), clock.clone(), rng.clone(), "t-s2-boot")
+        .await
+        .unwrap();
+
+    state
+        .upsert_member(
+            owner.nostr_pubkey_hex64(),
+            &[CommunityRole::Owner, CommunityRole::Educator],
+            &[],
+            false,
+            "t-s2-o",
+        )
+        .await
+        .unwrap();
+    state
+        .upsert_member_full(
+            merchant_a.nostr_pubkey_hex64(),
+            &[CommunityRole::VerifiedMerchant],
+            &[],
+            Some("https://pay.merchant-a.example/lnurl"),
+            None,
+            false,
+            "t-s2-ma-up",
+        )
+        .await
+        .unwrap();
+    state
+        .upsert_member_full(
+            merchant_b.nostr_pubkey_hex64(),
+            &[CommunityRole::VerifiedMerchant],
+            &[],
+            Some("https://pay.merchant-b.example/lnurl"),
+            None,
+            false,
+            "t-s2-mb-up",
+        )
+        .await
+        .unwrap();
+    state
+        .upsert_member_full(
+            manager_a.nostr_pubkey_hex64(),
+            &[CommunityRole::ShopManager],
+            &[],
+            None,
+            Some(merchant_a.nostr_pubkey_hex64()),
+            false,
+            "t-s2-mgr-up",
+        )
+        .await
+        .unwrap();
+
+    let app = build_router(state.clone());
+
+    // 1. SEC-P4S1-FU3: Host-header isolation on `/blossom/*` rejects relay WSS host (`421 Misdirected Request`)!
+    let clean_jpg = build_valid_test_jpeg(0x44, false);
+    let clean_sha = sha256_hex(&clean_jpg);
+    let wrong_host_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/blossom/upload")
+                .header(header::HOST, "kibera.communities.example")
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header("x-blossom-class", "B-1")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(&owner, "PUT", "/blossom/upload", Some(&clean_sha), "n-wh", clock.now_unix()),
+                )
+                .body(Body::from(clean_jpg.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_host_resp.status(), StatusCode::MISDIRECTED_REQUEST);
+
+    // 2. SEC-P4S1-FU2: Stranger `x-nostr-auth` rejected BEFORE inserting into `blossom_auth_replay` (`0` cache pollution!)
+    let stranger_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/blossom/upload")
+                .header(header::HOST, "media.kibera.communities.example")
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header("x-blossom-class", "B-1")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(&stranger, "PUT", "/blossom/upload", Some(&clean_sha), "n-str", clock.now_unix()),
+                )
+                .body(Body::from(clean_jpg.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stranger_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(state.blossom_auth_replay_len(), 0);
+
+    // 3. SEC-P4S1-FU3 & NEG-05: Unstripped EXIF/GPS JPEG rejected with `400 BLOSSOM_EXIF_STRIP_FAILED`; stripped JPEG accepted `201`!
+    let dirty_jpg = build_valid_test_jpeg(0x55, true);
+    let dirty_sha = sha256_hex(&dirty_jpg);
+    let dirty_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/blossom/upload")
+                .header(header::HOST, "media.kibera.communities.example")
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header("x-blossom-class", "B-1")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(&owner, "PUT", "/blossom/upload", Some(&dirty_sha), "n-dirty", clock.now_unix()),
+                )
+                .body(Body::from(dirty_jpg.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dirty_resp.status(), StatusCode::BAD_REQUEST);
+    let dirty_body = dirty_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&dirty_body).contains(ErrorCode::BlossomExifStripFailed.as_str()));
+
+    let stripped = adapter_blossom_security::strip_image_metadata_strict(&dirty_jpg, "image/jpeg", "t-s2-strip").unwrap();
+    let stripped_sha = sha256_hex(&stripped.bytes);
+    let stripped_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/blossom/upload")
+                .header(header::HOST, "media.kibera.communities.example")
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header("x-blossom-class", "B-1")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(&owner, "PUT", "/blossom/upload", Some(&stripped_sha), "n-clean", clock.now_unix()),
+                )
+                .body(Body::from(stripped.bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stripped_resp.status(), StatusCode::CREATED);
+
+    // 4. SEC-P4S1-FU3: Raw Educator PDF -> QUARANTINED -> `promote_sanitized_pdf_to_clean` -> `200 OK` + `Content-Disposition: attachment`!
+    let raw_pdf = b"%PDF-1.7\n%raw-educator-handout".to_vec();
+    let raw_pdf_sha = sha256_hex(&raw_pdf);
+    let put_pdf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/blossom/upload")
+                .header(header::HOST, "media.kibera.communities.example")
+                .header(header::CONTENT_TYPE, "application/pdf")
+                .header("x-blossom-class", "A")
+                .header("x-blossom-surface", "classroom")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(&owner, "PUT", "/blossom/upload", Some(&raw_pdf_sha), "n-pdf-raw", clock.now_unix()),
+                )
+                .body(Body::from(raw_pdf))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_pdf.status(), StatusCode::CREATED);
+    let sanitized_pdf = b"%PDF-1.5\n%flattened-clean-by-jailed-worker".to_vec();
+    let promoted_sha = state
+        .promote_sanitized_pdf_to_clean(&raw_pdf_sha, &sanitized_pdf, "t-s2-promote")
+        .await
+        .unwrap();
+    let get_clean_pdf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/blossom/{promoted_sha}"))
+                .header(header::HOST, "media.kibera.communities.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_clean_pdf.status(), StatusCode::OK);
+    assert_eq!(
+        get_clean_pdf.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+        "attachment"
+    );
+    assert_eq!(
+        get_clean_pdf.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+
+    // 5. SEC-P4S1-FU1 & SEC-P4S1-FU2: Live WS ShopManager cross-merchant `shop` tag forgery blocked + `unauth_socket_count == 0`!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app_srv = app.clone();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app_srv).await;
+    });
+
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    let challenge = match ws.next().await.unwrap().unwrap() {
+        WsMessage::Text(t) => serde_json::from_str::<Vec<Value>>(&t).unwrap()[1].as_str().unwrap().to_string(),
+        other => panic!("expected AUTH, got {other:?}"),
+    };
+    let auth_ev = manager_a
+        .sign_nip42_auth_with_trace(
+            &cfg.boot.canonical_wss_url,
+            &cfg.boot.canonical_wss_url,
+            &challenge,
+            clock.now_unix(),
+            "t-s2-ws-auth",
+        )
+        .unwrap();
+    ws.send(WsMessage::Text(serde_json::json!(["AUTH", auth_ev]).to_string().into()))
+        .await
+        .unwrap();
+    let ok_auth: Vec<Value> = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ok_auth[2], Value::Bool(true));
+
+    // Forged `["shop", merchant_b]` by manager_a MUST be blocked with `MERCHANT_DELEGATION_REVOKED`!
+    let forged_shop_ev = manager_a
+        .sign_nostr_event(
+            clock.now_unix(),
+            30402,
+            vec![
+                vec!["-".to_string()],
+                vec!["h".to_string(), "discounts".to_string()],
+                vec!["listing_type".to_string(), "verified_merchant_discount".to_string()],
+                vec!["shop".to_string(), merchant_b.nostr_pubkey_hex64().to_string()],
+                vec!["delegation_ref".to_string(), "del-01".to_string()],
+                vec!["payout_target".to_string(), "https://pay.merchant-a.example/lnurl".to_string()],
+                vec!["expiration".to_string(), (clock.now_unix() + 3600).to_string()],
+            ],
+            "Forged cross-merchant listing".to_string(),
+            "t-s2-forged-shop",
+        )
+        .unwrap();
+    ws.send(WsMessage::Text(serde_json::json!(["EVENT", forged_shop_ev]).to_string().into()))
+        .await
+        .unwrap();
+    let forged_resp: Vec<Value> = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(forged_resp[2], Value::Bool(false));
+    assert!(forged_resp[3].as_str().unwrap().contains(ErrorCode::MerchantDelegationRevoked.as_str()));
+
+    // Matching `["shop", merchant_a]` with merchant_a's pinned payout_target succeeds!
+    let valid_shop_ev = manager_a
+        .sign_nostr_event(
+            clock.now_unix(),
+            30402,
+            vec![
+                vec!["-".to_string()],
+                vec!["h".to_string(), "discounts".to_string()],
+                vec!["listing_type".to_string(), "verified_merchant_discount".to_string()],
+                vec!["shop".to_string(), merchant_a.nostr_pubkey_hex64().to_string()],
+                vec!["delegation_ref".to_string(), "del-01".to_string()],
+                vec!["payout_target".to_string(), "https://pay.merchant-a.example/lnurl".to_string()],
+                vec!["expiration".to_string(), (clock.now_unix() + 3600).to_string()],
+            ],
+            "Valid delegated listing".to_string(),
+            "t-s2-valid-shop",
+        )
+        .unwrap();
+    ws.send(WsMessage::Text(serde_json::json!(["EVENT", valid_shop_ev]).to_string().into()))
+        .await
+        .unwrap();
+    let valid_resp: Vec<Value> = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(valid_resp[2], Value::Bool(true));
+
+    assert_eq!(state.unauth_socket_count(), 0);
+    let _ = ws.close(None).await;
+
+    // 6. SEC-P4S2-02 & CR-P4S2-01: Tombstone non-resurrection, strict_quarantine promotion block & superseded raw row deletion!
+    // Verify raw_pdf_sha was removed upon promotion (`404 NOT_FOUND` when authenticated)
+    let get_old_raw = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/blossom/{raw_pdf_sha}"))
+                .header(header::HOST, "media.kibera.communities.example")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(&owner, "GET", &format!("/blossom/{raw_pdf_sha}"), None, "n-old-raw", clock.now_unix()),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_old_raw.status(), StatusCode::NOT_FOUND);
+
+    // Upload a fresh raw PDF, tombstone its target sanitized hash, and assert promotion is BLOCKED (`BlossomHashDenylisted`)!
+    let raw_pdf_2 = b"%PDF-1.7\n%raw-pdf-for-tombstone-check".to_vec();
+    let raw_pdf_2_sha = sha256_hex(&raw_pdf_2);
+    let put_pdf_2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/blossom/upload")
+                .header(header::HOST, "media.kibera.communities.example")
+                .header(header::CONTENT_TYPE, "application/pdf")
+                .header("x-blossom-class", "A")
+                .header("x-blossom-surface", "classroom")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(&owner, "PUT", "/blossom/upload", Some(&raw_pdf_2_sha), "n-pdf2", clock.now_unix()),
+                )
+                .body(Body::from(raw_pdf_2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_pdf_2.status(), StatusCode::CREATED);
+
+    let tomb_target_bytes = b"%PDF-1.5\n%previously-deleted-tombstoned-pdf".to_vec();
+    let tomb_target_sha = sha256_hex(&tomb_target_bytes);
+    record_tombstone(&state.pool, TombstoneArtifactType::Blob, &tomb_target_sha, clock.now_unix(), "DELETE", "t-s2-tb")
+        .await
+        .unwrap();
+    assert_eq!(
+        state
+            .promote_sanitized_pdf_to_clean(&raw_pdf_2_sha, &tomb_target_bytes, "t-s2-prom-tomb")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::BlossomHashDenylisted
+    );
+
+    // Strict quarantine (`FF_INT06_STRICT_QUARANTINE`) blocks promotion to CLEAN (`ModerationScanQuarantined`)!
+    state.set_strict_quarantine(true);
+    let fresh_sanitized = b"%PDF-1.5\n%fresh-clean-pdf".to_vec();
+    assert_eq!(
+        state
+            .promote_sanitized_pdf_to_clean(&raw_pdf_2_sha, &fresh_sanitized, "t-s2-prom-quar")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ModerationScanQuarantined
+    );
+    state.set_strict_quarantine(false);
+
+    // 7. SEC-P4S2-09: Multi-Host header & malformed `:port` on `/blossom/*` rejected `421 Misdirected Request`!
+    let mut bad_host_req = Request::builder()
+        .uri(format!("/blossom/{promoted_sha}"))
+        .header(header::HOST, "media.kibera.communities.example:notaport")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(bad_host_req).await.unwrap().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    bad_host_req = Request::builder()
+        .uri(format!("/blossom/{promoted_sha}"))
+        .header(header::HOST, "media.kibera.communities.example")
+        .header(header::HOST, "evil.example")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(bad_host_req).await.unwrap().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+
+    // 8. SEC-P4S2-09: `VerifiedMerchant` forging `["shop", merchant_b]` on discount MUST be blocked!
+    let (mut ws_ma, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    let ch_ma = match ws_ma.next().await.unwrap().unwrap() {
+        WsMessage::Text(t) => serde_json::from_str::<Vec<Value>>(&t).unwrap()[1].as_str().unwrap().to_string(),
+        other => panic!("expected AUTH, got {other:?}"),
+    };
+    let auth_ma = merchant_a
+        .sign_nip42_auth_with_trace(&cfg.boot.canonical_wss_url, &cfg.boot.canonical_wss_url, &ch_ma, clock.now_unix(), "t-ma-a")
+        .unwrap();
+    ws_ma.send(WsMessage::Text(serde_json::json!(["AUTH", auth_ma]).to_string().into())).await.unwrap();
+    let _ = ws_ma.next().await.unwrap().unwrap();
+    let forged_by_merchant = merchant_a
+        .sign_nostr_event(
+            clock.now_unix(),
+            30402,
+            vec![
+                vec!["-".to_string()],
+                vec!["h".to_string(), "discounts".to_string()],
+                vec!["listing_type".to_string(), "verified_merchant_discount".to_string()],
+                vec!["shop".to_string(), merchant_b.nostr_pubkey_hex64().to_string()],
+                vec!["payout_target".to_string(), "https://pay.merchant-a.example/lnurl".to_string()],
+                vec!["expiration".to_string(), (clock.now_unix() + 3600).to_string()],
+            ],
+            "Merchant A impersonating Merchant B shop tag".to_string(),
+            "t-ma-forge",
+        )
+        .unwrap();
+    ws_ma.send(WsMessage::Text(serde_json::json!(["EVENT", forged_by_merchant]).to_string().into())).await.unwrap();
+    let forged_ma_resp: Vec<Value> = serde_json::from_str(ws_ma.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(forged_ma_resp[2], Value::Bool(false));
+    assert!(forged_ma_resp[3].as_str().unwrap().contains(ErrorCode::MerchantDelegationRevoked.as_str()));
+
+    // Verify REQ SQL WHERE pushdown (`authors` + `since` + `until`) returns exact valid_shop_ev!
+    ws_ma
+        .send(WsMessage::Text(
+            serde_json::json!([
+                "REQ",
+                "sub-pushdown",
+                {
+                    "#h": ["discounts"],
+                    "authors": [manager_a.nostr_pubkey_hex64()],
+                    "since": clock.now_unix() - 10,
+                    "until": clock.now_unix() + 10
+                }
+            ])
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let push_ev: Vec<Value> = serde_json::from_str(ws_ma.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(push_ev[0], Value::String("EVENT".to_string()));
+    assert_eq!(push_ev[2]["id"], Value::String(valid_shop_ev.id.clone()));
+    let push_eose: Vec<Value> = serde_json::from_str(ws_ma.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(push_eose[0], Value::String("EOSE".to_string()));
+    let _ = ws_ma.close(None).await;
+
+    // 9. SEC-P4S2-05: Unauthenticated WS spamming > 4 frames before AUTH is forcibly terminated & slot drops to 0!
+    let (mut ws_spam, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    let _ = ws_spam.next().await.unwrap().unwrap(); // AUTH challenge
+    for _ in 0..6 {
+        let _ = ws_spam.send(WsMessage::Text("[]".to_string().into())).await;
+    }
+    // Drain until server closes the abusive pre-AUTH connection
+    while let Some(Ok(_)) = ws_spam.next().await {}
+    // Briefly yield to allow Drop guard to execute
+    tokio::task::yield_now().await;
+    assert_eq!(state.unauth_socket_count(), 0);
+
+    server_handle.abort();
 }

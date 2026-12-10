@@ -14,9 +14,10 @@
 use crate::{
     live_revocation::LiveSubscriptionRegistry,
     sovereign_export::parse_nip40_expiration,
-    startup_preflight::{run_startup_preflight, RelayServerConfig},
+    startup_preflight::{extract_strict_origin_host, run_startup_preflight, RelayServerConfig},
     tombstone_ledger::{is_tombstoned, record_tombstone_in_tx, TombstoneArtifactType},
 };
+use adapter_blossom_security::assert_image_metadata_clean;
 use axum::{
     body::Bytes,
     extract::{
@@ -40,7 +41,7 @@ use core_protocol_engine::{
     directory_and_gps::enforce_zero_gps_on_event,
     moderation_and_blossom::{
         is_class_b2_hard_ttl_expired, sha256_hex, validate_media_bytes_and_mime,
-        verify_delete_capability_token,
+        validate_static_pdf_no_active_objects, verify_delete_capability_token,
     },
     nip42::verify_nip42_auth_event,
     scope_firewall::validate_outbound_scope,
@@ -56,9 +57,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-    Row, SqlitePool,
+    QueryBuilder, Row, Sqlite, SqlitePool,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -76,16 +77,32 @@ const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 const WS_OUTBOUND_CHANNEL_CAPACITY: usize = 64;
 /// Cap on simultaneous unauthenticated sockets pending `NIP-42` `AUTH`.
 const MAX_UNAUTH_SOCKETS: usize = 100;
+/// Maximum total frames allowed before completing `NIP-42` `AUTH` (`SEC-P4S2-05`).
+const MAX_PRE_AUTH_FRAMES: usize = 4;
 /// Single-use `NIP-98`/`BUD-11` auth event replay TTL (`120s`, covers `±60s` clock window).
 const BLOSSOM_AUTH_REPLAY_TTL_SECONDS: i64 = 120;
+/// Hard entry cap on `blossom_auth_replay` (fail-closed when saturated with unexpired tokens — `SEC-P4S2-08`).
+const MAX_BLOSSOM_AUTH_REPLAY_ENTRIES: usize = 10_000;
+/// Per-pubkey Blossom HTTP rate cap per 60s window (`SEC-P4S2-08`).
+const BLOSSOM_HTTP_MAX_REQ_PER_MIN: usize = 60;
+/// Maximum items in any `REQ` filter array (`kinds`/`authors`/`ids`) preventing SQLite variable-limit DoS (`CR-P4S2-08`).
+const MAX_REQ_FILTER_ITEMS: usize = 256;
 /// Maximum events returned by a single `REQ` backfill query.
 const MAX_REQ_LIMIT: usize = 500;
 const DEFAULT_REQ_LIMIT: usize = 200;
+
+/// O(1)-amortized FIFO replay cache (`SEC-P4S2-08`). Never evicts unexpired single-use auth tokens.
+#[derive(Default)]
+struct BlossomReplayCache {
+    order: VecDeque<(i64, String)>,
+    seen: HashSet<String>,
+}
 
 /// Shared server state for the Community Relay + Embedded Blossom router.
 pub struct RelayAppState {
     pub pool: SqlitePool,
     pub config: RelayServerConfig,
+    pub blossom_host: String,
     pub nip11: CircularEconomyNip11V1,
     pub clock: Arc<dyn ClockPort>,
     pub entropy: Arc<dyn EntropyPort>,
@@ -94,8 +111,10 @@ pub struct RelayAppState {
     unauth_socket_count: AtomicUsize,
     active_sockets_per_pubkey: Mutex<BTreeMap<String, usize>>,
     event_window_per_pubkey: Mutex<BTreeMap<String, Vec<i64>>>,
-    /// Single-use `kind:27235` `event.id` -> `seen_at_unix` replay guard (`SEC-P4S1-01`).
-    blossom_auth_replay: Mutex<HashMap<String, i64>>,
+    /// Per-pubkey Blossom HTTP 60s rate limiter (`SEC-P4S2-08`).
+    blossom_rate_window_per_pubkey: Mutex<HashMap<String, Vec<i64>>>,
+    /// Single-use `kind:27235` `event.id` replay guard (`SEC-P4S1-01`, `SEC-P4S2-08`).
+    blossom_auth_replay: Mutex<BlossomReplayCache>,
     /// Volatile per-learner Class B-2 rolling 24h upload timestamps & cumulative bytes (zero DB pubkey link!).
     homework_quota_tracker: Mutex<HashMap<String, (Vec<i64>, u64)>>,
     strict_quarantine: Mutex<bool>,
@@ -112,9 +131,11 @@ impl RelayAppState {
         trace_id: &str,
     ) -> Result<Arc<Self>, DomainError> {
         let nip11 = run_startup_preflight(&config, trace_id)?;
+        let blossom_host = extract_strict_origin_host(&config.blossom_url, "https://", trace_id)?;
         let state = Arc::new(Self {
             pool,
             config,
+            blossom_host,
             nip11,
             clock,
             entropy,
@@ -123,7 +144,8 @@ impl RelayAppState {
             unauth_socket_count: AtomicUsize::new(0),
             active_sockets_per_pubkey: Mutex::new(BTreeMap::new()),
             event_window_per_pubkey: Mutex::new(BTreeMap::new()),
-            blossom_auth_replay: Mutex::new(HashMap::new()),
+            blossom_rate_window_per_pubkey: Mutex::new(HashMap::new()),
+            blossom_auth_replay: Mutex::new(BlossomReplayCache::default()),
             homework_quota_tracker: Mutex::new(HashMap::new()),
             strict_quarantine: Mutex::new(false),
         });
@@ -177,19 +199,61 @@ impl RelayAppState {
         true
     }
 
-    /// Single-use `kind:27235` replay cache (`SEC-P4S1-01`), fail-closed on lock failure.
-    fn try_record_blossom_auth_id(&self, event_id: &str, now_unix: i64) -> bool {
-        let Ok(mut guard) = self.blossom_auth_replay.lock() else {
+    /// Per-pubkey Blossom HTTP 60s rate limiter (`SEC-P4S2-08`, `ClockPort`-driven).
+    fn try_consume_blossom_http_quota(&self, pubkey: &str, now_unix: i64) -> bool {
+        let Ok(mut guard) = self.blossom_rate_window_per_pubkey.lock() else {
             return false;
         };
-        guard.retain(|_, &mut seen_at| {
-            now_unix.saturating_sub(seen_at) <= BLOSSOM_AUTH_REPLAY_TTL_SECONDS
-        });
-        if guard.contains_key(event_id) {
+        let window = guard.entry(pubkey.to_string()).or_default();
+        window.retain(|&ts| now_unix.saturating_sub(ts) < 60);
+        if window.len() >= BLOSSOM_HTTP_MAX_REQ_PER_MIN {
             return false;
         }
-        guard.insert(event_id.to_string(), now_unix);
+        window.push(now_unix);
         true
+    }
+
+    /// O(1)-amortized single-use `kind:27235` replay cache (`SEC-P4S1-01`, `SEC-P4S2-08`).
+    /// Prunes ONLY expired entries from the front and fails CLOSED if saturated with unexpired tokens.
+    fn try_record_blossom_auth_id(&self, event_id: &str, now_unix: i64) -> bool {
+        let Ok(mut cache) = self.blossom_auth_replay.lock() else {
+            return false;
+        };
+        while let Some((seen_at, _)) = cache.order.front() {
+            if now_unix.saturating_sub(*seen_at) > BLOSSOM_AUTH_REPLAY_TTL_SECONDS {
+                if let Some((_, expired_id)) = cache.order.pop_front() {
+                    cache.seen.remove(&expired_id);
+                }
+            } else {
+                break;
+            }
+        }
+        if cache.seen.contains(event_id) {
+            return false;
+        }
+        // Fail closed instead of evicting unexpired single-use auth tokens!
+        if cache.seen.len() >= MAX_BLOSSOM_AUTH_REPLAY_ENTRIES {
+            return false;
+        }
+        let id_owned = event_id.to_string();
+        cache.seen.insert(id_owned.clone());
+        cache.order.push_back((now_unix, id_owned));
+        true
+    }
+
+    /// Exposes current replay-cache size for deterministic security-gate testing (`SEC-P4S1-FU2`).
+    #[must_use]
+    pub fn blossom_auth_replay_len(&self) -> usize {
+        self.blossom_auth_replay
+            .lock()
+            .map(|g| g.seen.len())
+            .unwrap_or(0)
+    }
+
+    /// Exposes current unauthenticated WS slot counter for RAII drop verification (`SEC-P4S1-FU2`).
+    #[must_use]
+    pub fn unauth_socket_count(&self) -> usize {
+        self.unauth_socket_count.load(Ordering::SeqCst)
     }
 
     /// Volatile Class B-2 per-learner rate (`5 / 24h`) & active-byte (`25 MB`) quota tracker (`SEC-P4S1-09`).
@@ -445,12 +509,12 @@ impl RelayAppState {
         Ok(())
     }
 
-    /// Resolves the Owner-pinned payout target & delegation active status for `NIP-99` (`SEC-P4S1-02`).
+    /// Resolves `(owner_pinned_payout_target, expected_shop_pubkey, delegation_active)` for `NIP-99` (`SEC-P4S1-02`, `SEC-P4S1-FU1`).
     async fn resolve_merchant_pin_for_signer(
         &self,
         signer_pk: &str,
         signer_roles: &[CommunityRole],
-    ) -> Result<(Option<String>, bool), DomainError> {
+    ) -> Result<(Option<String>, Option<String>, bool), DomainError> {
         let row = sqlx::query(
             "SELECT pinned_payout_target, delegated_shop_pubkey FROM community_members \
              WHERE pubkey_hex64 = ?1 AND is_banned = 0 LIMIT 1",
@@ -466,18 +530,18 @@ impl RelayAppState {
             )
         })?;
         let Some(row) = row else {
-            return Ok((None, false));
+            return Ok((None, None, false));
         };
 
         if signer_roles.contains(&CommunityRole::VerifiedMerchant) {
             let pin: Option<String> = row.get("pinned_payout_target");
-            return Ok((pin, true));
+            return Ok((pin, Some(signer_pk.to_string()), true));
         }
 
         if signer_roles.contains(&CommunityRole::ShopManager) {
             let shop_pk: Option<String> = row.get("delegated_shop_pubkey");
             let Some(owner_pk) = shop_pk else {
-                return Ok((None, false));
+                return Ok((None, None, false));
             };
             let owner_row = sqlx::query(
                 "SELECT roles_json, pinned_payout_target, is_banned FROM community_members \
@@ -494,21 +558,21 @@ impl RelayAppState {
                 )
             })?;
             let Some(owner_row) = owner_row else {
-                return Ok((None, false));
+                return Ok((None, None, false));
             };
             let banned: i64 = owner_row.get("is_banned");
             let owner_roles_json: String = owner_row.get("roles_json");
             let owner_roles: Vec<CommunityRole> =
                 serde_json::from_str(&owner_roles_json).unwrap_or_default();
             if banned != 0 || !owner_roles.contains(&CommunityRole::VerifiedMerchant) {
-                return Ok((None, false));
+                return Ok((None, None, false));
             }
             let pin: Option<String> = owner_row.get("pinned_payout_target");
             let has_pin = pin.is_some();
-            return Ok((pin, has_pin));
+            return Ok((pin, Some(owner_pk), has_pin));
         }
 
-        Ok((None, false))
+        Ok((None, None, false))
     }
 
     fn try_acquire_pubkey_socket(&self, pubkey: &str) -> bool {
@@ -682,6 +746,176 @@ impl RelayAppState {
         })?;
         Ok(())
     }
+
+    /// Atomically promotes a `QUARANTINED` raw `application/pdf` blob to `CLEAN` using the verified
+    /// output bytes produced by the jailed `--network=none` `services/pdf-sanitizer-worker`
+    /// (`SEC-P3-03`, `SEC-P4S1-FU3`, `SEC-P4S2-02`, `CR-P4S2-01`).
+    ///
+    /// Enforces `FF_INT06_STRICT_QUARANTINE`, defense-in-depth static PDF inspection, rejects Class B-2,
+    /// AND checks BOTH `blossom_denylist` and immutable `backup_tombstone_ledger` (`0` Tombstone resurrections)!
+    pub async fn promote_sanitized_pdf_to_clean(
+        &self,
+        quarantined_sha256: &str,
+        sanitized_pdf_bytes: &[u8],
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        if self.is_strict_quarantine() {
+            return Err(DomainError::new(
+                ErrorCode::ModerationScanQuarantined,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            )
+            .with_detail("FF_INT06_STRICT_QUARANTINE active; PDF promotion to CLEAN blocked fail-closed"));
+        }
+
+        let orig_sha = quarantined_sha256.to_ascii_lowercase();
+        if !is_canonical_lower_hex(&orig_sha, 64)
+            || !sanitized_pdf_bytes.starts_with(b"%PDF-")
+            || (sanitized_pdf_bytes.len() as u64) > MEDIA_PDF_MAX_BYTES
+        {
+            return Err(DomainError::new(
+                ErrorCode::BlossomMimeRejected,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            ));
+        }
+
+        // Defense-in-depth zero-lopdf static PDF check on worker output (`SEC-P4S2-02`)
+        validate_static_pdf_no_active_objects(sanitized_pdf_bytes, trace_id)?;
+
+        let new_sha = sha256_hex(sanitized_pdf_bytes);
+        let new_size = i64::try_from(sanitized_pdf_bytes.len()).map_err(|_| {
+            DomainError::new(
+                ErrorCode::BlossomQuotaExceeded,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            )
+        })?;
+
+        let mut tx = self.pool.begin().await.map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            )
+        })?;
+
+        let existing = sqlx::query(
+            "SELECT storage_class, mime, uploader_pubkey, scan_status, created_at_unix \
+             FROM blossom_blobs WHERE sha256 = ?1 LIMIT 1",
+        )
+        .bind(&orig_sha)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            )
+        })?;
+        let Some(row) = existing else {
+            return Err(DomainError::new(
+                ErrorCode::BlossomHashMismatch,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            ));
+        };
+        let storage_class: String = row.get("storage_class");
+        let mime: String = row.get("mime");
+        let scan_status: String = row.get("scan_status");
+        if mime != "application/pdf" || scan_status != "QUARANTINED" || storage_class == "B-2" {
+            return Err(DomainError::new(
+                ErrorCode::BlossomMimeRejected,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            ));
+        }
+
+        // Reject promotion if either the original or sanitized hash is in `blossom_denylist`
+        // OR `backup_tombstone_ledger` (`NEG-11`, `SEC-P4S2-02`, `CR-P4S2-01`)!
+        let denied: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM blossom_denylist WHERE lower(sha256) IN (?1, ?2) LIMIT 1",
+        )
+        .bind(&orig_sha)
+        .bind(&new_sha)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            )
+        })?;
+        let tombstoned: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM backup_tombstone_ledger \
+             WHERE artifact_type = 'blob' AND lower(artifact_id) IN (?1, ?2) LIMIT 1",
+        )
+        .bind(&orig_sha)
+        .bind(&new_sha)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            )
+        })?;
+        if denied.is_some() || tombstoned.is_some() {
+            return Err(DomainError::new(
+                ErrorCode::BlossomHashDenylisted,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            ));
+        }
+
+        let uploader_pubkey: Option<String> = row.get("uploader_pubkey");
+        let created_at_unix: i64 = row.get("created_at_unix");
+
+        sqlx::query("DELETE FROM blossom_blobs WHERE sha256 = ?1")
+            .bind(&orig_sha)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "relay-server::blossom_pdf_promote",
+                    trace_id,
+                )
+            })?;
+
+        sqlx::query(
+            "INSERT INTO blossom_blobs \
+             (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
+             VALUES (?1, ?2, 'application/pdf', ?3, ?4, NULL, 'CLEAN', ?5, ?6)",
+        )
+        .bind(&new_sha)
+        .bind(&storage_class)
+        .bind(new_size)
+        .bind(&uploader_pubkey)
+        .bind(created_at_unix)
+        .bind(sanitized_pdf_bytes)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::BlossomHashMismatch,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            )
+        })?;
+
+        tx.commit().await.map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            )
+        })?;
+        Ok(new_sha)
+    }
 }
 
 /// Initializes a SQLite WAL (or `sqlite::memory:`) pool with per-connection `PRAGMA`s and
@@ -778,18 +1012,50 @@ async fn ws_upgrade_handler(
     accept_ws_upgrade(ws, state)
 }
 
+/// RAII guard for an unauthenticated WS slot allocated BEFORE `on_upgrade`, guaranteeing zero
+/// counter leaks even if an HTTP WebSocket upgrade is aborted prior to `handle_ws_connection` (`SEC-P4S1-FU2`).
+struct UnauthSlotGuard {
+    state: Arc<RelayAppState>,
+    active: bool,
+}
+
+impl UnauthSlotGuard {
+    fn try_acquire(state: Arc<RelayAppState>) -> Option<Self> {
+        let prev = state.unauth_socket_count.fetch_add(1, Ordering::SeqCst);
+        if prev >= MAX_UNAUTH_SOCKETS {
+            state.unauth_socket_count.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self {
+            state,
+            active: true,
+        })
+    }
+
+    fn release_now(&mut self) {
+        if self.active {
+            self.state.unauth_socket_count.fetch_sub(1, Ordering::SeqCst);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for UnauthSlotGuard {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
 fn accept_ws_upgrade(ws: WebSocketUpgrade, state: Arc<RelayAppState>) -> Response {
-    let current_unauth = state.unauth_socket_count.fetch_add(1, Ordering::SeqCst);
-    if current_unauth >= MAX_UNAUTH_SOCKETS {
-        state.unauth_socket_count.fetch_sub(1, Ordering::SeqCst);
+    let Some(unauth_guard) = UnauthSlotGuard::try_acquire(state.clone()) else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({ "error": ErrorCode::RelayRateLimited.as_str() })),
         )
             .into_response();
-    }
+    };
     ws.max_message_size(MAX_WS_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_ws_connection(socket, state))
+        .on_upgrade(move |socket| handle_ws_connection(socket, state, unauth_guard))
 }
 
 async fn health_live() -> impl IntoResponse {
@@ -813,29 +1079,24 @@ async fn health_ready(State(state): State<Arc<RelayAppState>>) -> impl IntoRespo
     }
 }
 
-/// RAII cleanup guard ensuring socket counters and active subscriptions NEVER leak on panic/abort (`SEC-P4S1-13`).
+/// RAII cleanup guard ensuring socket counters and active subscriptions NEVER leak on panic/abort (`SEC-P4S1-13`, `SEC-P4S1-FU2`).
 struct WsConnectionGuard {
     state: Arc<RelayAppState>,
     conn_id: u64,
-    counted_as_unauth: bool,
+    unauth_guard: UnauthSlotGuard,
     authed_pubkey: Option<String>,
 }
 
 impl WsConnectionGuard {
     fn promote_to_authed(&mut self, pubkey: String) {
-        if self.counted_as_unauth {
-            self.state.unauth_socket_count.fetch_sub(1, Ordering::SeqCst);
-            self.counted_as_unauth = false;
-        }
+        self.unauth_guard.release_now();
         self.authed_pubkey = Some(pubkey);
     }
 }
 
 impl Drop for WsConnectionGuard {
     fn drop(&mut self) {
-        if self.counted_as_unauth {
-            self.state.unauth_socket_count.fetch_sub(1, Ordering::SeqCst);
-        }
+        self.unauth_guard.release_now();
         if let Some(ref pk) = self.authed_pubkey {
             self.state.subscriptions.unregister_connection(
                 &self.state.config.community_slug,
@@ -938,6 +1199,9 @@ fn parse_req_filters(filters: &[Value]) -> Result<ParsedReqFilter, ErrorCode> {
             let vec = kinds_acc.get_or_insert_with(Vec::new);
             for k in arr {
                 if let Some(n) = k.as_u64().and_then(|u| u16::try_from(u).ok()) {
+                    if vec.len() >= MAX_REQ_FILTER_ITEMS {
+                        return Err(ErrorCode::RelayRateLimited);
+                    }
                     vec.push(n);
                 }
             }
@@ -946,6 +1210,9 @@ fn parse_req_filters(filters: &[Value]) -> Result<ParsedReqFilter, ErrorCode> {
             let vec = authors_acc.get_or_insert_with(Vec::new);
             for a in arr {
                 if let Some(s) = a.as_str() {
+                    if vec.len() >= MAX_REQ_FILTER_ITEMS {
+                        return Err(ErrorCode::RelayRateLimited);
+                    }
                     vec.push(s.to_string());
                 }
             }
@@ -954,6 +1221,9 @@ fn parse_req_filters(filters: &[Value]) -> Result<ParsedReqFilter, ErrorCode> {
             let vec = ids_acc.get_or_insert_with(Vec::new);
             for id in arr {
                 if let Some(s) = id.as_str() {
+                    if vec.len() >= MAX_REQ_FILTER_ITEMS {
+                        return Err(ErrorCode::RelayRateLimited);
+                    }
                     vec.push(s.to_string());
                 }
             }
@@ -980,22 +1250,29 @@ fn parse_req_filters(filters: &[Value]) -> Result<ParsedReqFilter, ErrorCode> {
     })
 }
 
-async fn handle_ws_connection(socket: WebSocket, state: Arc<RelayAppState>) {
+async fn handle_ws_connection(
+    socket: WebSocket,
+    state: Arc<RelayAppState>,
+    unauth_guard: UnauthSlotGuard,
+) {
     let conn_id = state.next_conn_id.fetch_add(1, Ordering::SeqCst);
     let mut conn_guard = WsConnectionGuard {
         state: state.clone(),
         conn_id,
-        counted_as_unauth: true,
+        unauth_guard,
         authed_pubkey: None,
     };
 
     let challenge = hex::encode(state.entropy.random_32_bytes());
     let mut challenge_used = false;
+    let pre_auth_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(state.config.pre_auth_timeout_secs);
+    let mut pre_auth_frames: usize = 0;
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(WS_OUTBOUND_CHANNEL_CAPACITY);
 
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             if ws_sender.send(Message::Text(frame.into())).await.is_err() {
                 break;
@@ -1006,10 +1283,61 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<RelayAppState>) {
     // Immediately emit NIP-42 AUTH challenge on connect (`ADR-0004` §4.1)
     let _ = tx.try_send(serde_json::json!(["AUTH", challenge]).to_string());
 
-    while let Some(Ok(msg)) = ws_receiver.next().await {
+    loop {
+        let next_msg = if conn_guard.authed_pubkey.is_none() {
+            // SEC-P4S2-05: Explicit wall-deadline check BEFORE polling receiver defeats continuous tiny-frame DoS!
+            if tokio::time::Instant::now() >= pre_auth_deadline {
+                let _ = tx.try_send(
+                    serde_json::json!([
+                        "NOTICE",
+                        format!(
+                            "auth-timeout: {}",
+                            ErrorCode::RelayAuthChallengeFailed.as_str()
+                        )
+                    ])
+                    .to_string(),
+                );
+                break;
+            }
+            match tokio::time::timeout_at(pre_auth_deadline, ws_receiver.next()).await {
+                Ok(frame) => frame,
+                Err(_) => {
+                    let _ = tx.try_send(
+                        serde_json::json!([
+                            "NOTICE",
+                            format!(
+                                "auth-timeout: {}",
+                                ErrorCode::RelayAuthChallengeFailed.as_str()
+                            )
+                        ])
+                        .to_string(),
+                    );
+                    break;
+                }
+            }
+        } else {
+            ws_receiver.next().await
+        };
+        let Some(Ok(msg)) = next_msg else {
+            break;
+        };
+        if conn_guard.authed_pubkey.is_none() {
+            pre_auth_frames = pre_auth_frames.saturating_add(1);
+            if pre_auth_frames > MAX_PRE_AUTH_FRAMES {
+                let _ = tx.try_send(
+                    serde_json::json!([
+                        "NOTICE",
+                        format!("rate-limited: {}", ErrorCode::RelayRateLimited.as_str())
+                    ])
+                    .to_string(),
+                );
+                break;
+            }
+        }
         let text = match msg {
             Message::Text(t) => t.to_string(),
             Message::Close(_) => break,
+            _ if conn_guard.authed_pubkey.is_none() => break,
             _ => continue,
         };
         let Ok(parsed) = serde_json::from_str::<Vec<Value>>(&text) else {
@@ -1150,17 +1478,55 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<RelayAppState>) {
                     }
                 };
 
-                // Query newest non-expired events from SQLite WAL (`CR-P4S1-04`: fails closed on DB error!)
+                // Query newest non-expired events from SQLite WAL with SQL WHERE pushdown (`CR` carry-forward)
+                // and fail-closed DB error handling (`CR-P4S1-04`).
                 let now = state.clock.now_unix();
-                let db_rows = sqlx::query(
+                let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
                     "SELECT id, pubkey, created_at, kind, tags_json, content, sig \
                      FROM nostr_events \
-                     WHERE expiration_unix IS NULL OR expiration_unix > ?1 \
-                     ORDER BY created_at DESC, id ASC",
-                )
-                .bind(now)
-                .fetch_all(&state.pool)
-                .await;
+                     WHERE (expiration_unix IS NULL OR expiration_unix > ",
+                );
+                qb.push_bind(now);
+                qb.push(")");
+                if let Some(ref kinds) = filter.kinds {
+                    if !kinds.is_empty() {
+                        qb.push(" AND kind IN (");
+                        let mut sep = qb.separated(", ");
+                        for &k in kinds {
+                            sep.push_bind(i64::from(k));
+                        }
+                        qb.push(")");
+                    }
+                }
+                if let Some(ref authors) = filter.authors {
+                    if !authors.is_empty() {
+                        qb.push(" AND pubkey IN (");
+                        let mut sep = qb.separated(", ");
+                        for a in authors {
+                            sep.push_bind(a);
+                        }
+                        qb.push(")");
+                    }
+                }
+                if let Some(ref ids) = filter.ids {
+                    if !ids.is_empty() {
+                        qb.push(" AND id IN (");
+                        let mut sep = qb.separated(", ");
+                        for id in ids {
+                            sep.push_bind(id);
+                        }
+                        qb.push(")");
+                    }
+                }
+                if let Some(since) = filter.since {
+                    qb.push(" AND created_at >= ").push_bind(since);
+                }
+                if let Some(until) = filter.until {
+                    qb.push(" AND created_at <= ").push_bind(until);
+                }
+                qb.push(" ORDER BY created_at DESC, id ASC");
+
+                let db_rows = qb.build().fetch_all(&state.pool).await;
 
                 let Ok(rows) = db_rows else {
                     state.subscriptions.unregister_subscription(
@@ -1400,9 +1766,10 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<RelayAppState>) {
                     continue;
                 }
 
-                // SEC-P4S1-02: Wire NIP-99 (`kind:30402`/`30403`) Decision A1 anti-swap & Decision A5 caps on relay!
+                // SEC-P4S1-02 & SEC-P4S1-FU1: Wire NIP-99 (`kind:30402`/`30403`) Decision A1 anti-swap,
+                // delegated `ShopManager` `shop`-tag ownership binding, & Decision A5 caps on relay!
                 if matches!(ev.kind, 30402 | 30403) {
-                    let (owner_pin, delegation_active) = match state
+                    let (owner_pin, expected_shop_pk, delegation_active) = match state
                         .resolve_merchant_pin_for_signer(authed_pk, &roles)
                         .await
                     {
@@ -1420,6 +1787,39 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<RelayAppState>) {
                             continue;
                         }
                     };
+                    // SEC-P4S1-FU1 & SEC-P4S2-09: Enforce strict `shop`-tag ownership binding across ALL merchant roles!
+                    // - `VerifiedMerchant` (including dual-role): `shop` tags must be empty OR single `[authed_pk]`.
+                    // - Delegated `ShopManager` (only): `shop` tags must be single `[expected_shop_pk]`.
+                    let is_verified_merchant_discount =
+                        ev.first_tag_value("listing_type") == Some("verified_merchant_discount");
+                    if is_verified_merchant_discount {
+                        let shop_tags = ev.tag_values("shop");
+                        let shop_valid = if roles.contains(&CommunityRole::VerifiedMerchant) {
+                            shop_tags.is_empty()
+                                || (shop_tags.len() == 1 && shop_tags[0] == authed_pk.as_str())
+                        } else if roles.contains(&CommunityRole::ShopManager) {
+                            expected_shop_pk
+                                .as_deref()
+                                .is_some_and(|exp| shop_tags.len() == 1 && shop_tags[0] == exp)
+                        } else {
+                            true
+                        };
+                        if !shop_valid {
+                            let _ = tx.try_send(
+                                serde_json::json!([
+                                    "OK",
+                                    ev.id,
+                                    false,
+                                    format!(
+                                        "blocked: {}",
+                                        ErrorCode::MerchantDelegationRevoked.as_str()
+                                    )
+                                ])
+                                .to_string(),
+                            );
+                            continue;
+                        }
+                    }
                     let active_discounts: i64 = sqlx::query_scalar(
                         "SELECT COUNT(*) FROM nostr_events \
                          WHERE pubkey = ?1 AND kind IN (30402, 30403) \
@@ -1546,7 +1946,13 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<RelayAppState>) {
 
     drop(conn_guard);
     drop(tx);
-    let _ = writer_task.await;
+    // SEC-P4S2-05: Bound writer flush wait on disconnect so TCP zero-window tarpit peers cannot leak tasks/FDs!
+    if tokio::time::timeout(Duration::from_millis(250), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 }
 
 // =========================================================================
@@ -1569,11 +1975,66 @@ fn auth_err(status: StatusCode, code: ErrorCode) -> (StatusCode, Json<Value>) {
     (status, Json(serde_json::json!({ "error": code.as_str() })))
 }
 
+/// Enforces dedicated isolated media `Host` header when `enforce_blossom_host_header` is active
+/// (`SEC-P4S1-FU3`, `SEC-P4S2-09`, `CR-P4S2-08`): requires exactly one `Host` header, rejects
+/// whitespace/control chars/`@`/`\`, and validates optional `:port` as numeric `u16`.
+fn verify_blossom_host_header(
+    headers: &HeaderMap,
+    state: &RelayAppState,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if !state.config.enforce_blossom_host_header {
+        return Ok(());
+    }
+    let mut host_iter = headers.get_all(header::HOST).iter();
+    let Some(first_val) = host_iter.next() else {
+        return Err(auth_err(
+            StatusCode::MISDIRECTED_REQUEST,
+            ErrorCode::RelayFailClosedMisconfigured,
+        ));
+    };
+    if host_iter.next().is_some() {
+        return Err(auth_err(
+            StatusCode::MISDIRECTED_REQUEST,
+            ErrorCode::RelayFailClosedMisconfigured,
+        ));
+    }
+    let raw_host = first_val.to_str().unwrap_or("");
+    if raw_host.is_empty()
+        || raw_host
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'@')
+    {
+        return Err(auth_err(
+            StatusCode::MISDIRECTED_REQUEST,
+            ErrorCode::RelayFailClosedMisconfigured,
+        ));
+    }
+    let host_part = if let Some((h, port_str)) = raw_host.rsplit_once(':') {
+        if port_str.parse::<u16>().is_err() {
+            return Err(auth_err(
+                StatusCode::MISDIRECTED_REQUEST,
+                ErrorCode::RelayFailClosedMisconfigured,
+            ));
+        }
+        h
+    } else {
+        raw_host
+    };
+    let bare_host = host_part.trim_end_matches('.').to_ascii_lowercase();
+    if bare_host != state.blossom_host {
+        return Err(auth_err(
+            StatusCode::MISDIRECTED_REQUEST,
+            ErrorCode::RelayFailClosedMisconfigured,
+        ));
+    }
+    Ok(())
+}
+
 /// Strictly authenticates `X-Nostr-Auth` (`kind:27235` `NIP-98` / `BUD-11`) bound to:
 /// 1. Exact canonical `state.config.blossom_url + expected_path` (zero cross-origin replay / query smuggling)
 /// 2. Exact single `method` & single `u` tag (zero duplicate-tag smuggling)
 /// 3. Optional body SHA-256 binding (`payload` or `x` tag on `PUT`)
-/// 4. `±60s` clock skew + real BIP-340 Schnorr signature + single-use 120s `event.id` replay cache!
+/// 4. `±60s` clock skew + real BIP-340 Schnorr signature + membership ACL BEFORE bounded 120s replay cache (`SEC-P4S1-FU2`)!
 async fn authenticate_blossom_member(
     headers: &HeaderMap,
     state: &RelayAppState,
@@ -1655,7 +2116,24 @@ async fn authenticate_blossom_member(
     verify_nostr_event_signature(&auth_ev, "blossom-auth-sig")
         .map_err(|_| auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed))?;
 
-    // Single-use `event.id` replay protection within 120s TTL (`SEC-P4S1-01`)
+    // SEC-P4S1-FU2: Verify closed membership ACL BEFORE inserting into `blossom_auth_replay`
+    // so non-members can NEVER pollute or churn the bounded replay cache!
+    let Some((roles, _)) = state.subscriptions.get_member_acl(&auth_ev.pubkey) else {
+        return Err(auth_err(
+            StatusCode::FORBIDDEN,
+            ErrorCode::RelayMembershipDenied,
+        ));
+    };
+
+    // SEC-P4S2-08: Per-pubkey 60s Blossom HTTP rate limit preventing replay-table saturation DoS!
+    if !state.try_consume_blossom_http_quota(&auth_ev.pubkey, now) {
+        return Err(auth_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RelayRateLimited,
+        ));
+    }
+
+    // Single-use `event.id` replay protection within 120s TTL (`SEC-P4S1-01`, `SEC-P4S2-08`)
     if !state.try_record_blossom_auth_id(&auth_ev.id, now) {
         return Err(auth_err(
             StatusCode::UNAUTHORIZED,
@@ -1663,12 +2141,6 @@ async fn authenticate_blossom_member(
         ));
     }
 
-    let Some((roles, _)) = state.subscriptions.get_member_acl(&auth_ev.pubkey) else {
-        return Err(auth_err(
-            StatusCode::FORBIDDEN,
-            ErrorCode::RelayMembershipDenied,
-        ));
-    };
     Ok((auth_ev.pubkey, roles))
 }
 
@@ -1689,6 +2161,9 @@ async fn blossom_upload_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(err) = verify_blossom_host_header(&headers, &state) {
+        return err.into_response();
+    }
     let sha256 = sha256_hex(&body);
     let (caller_pk, roles) = match authenticate_blossom_member(
         &headers,
@@ -1770,6 +2245,14 @@ async fn blossom_upload_handler(
         "blossom-put",
     ) {
         return auth_err(StatusCode::BAD_REQUEST, err.code).into_response();
+    }
+
+    // SEC-P4S1-FU3 & NEG-05: Structural EXIF/GPS/IPTC/XMP/comment verification on image uploads
+    // (clients MUST strip via `adapter-blossom-security` before content-addressed hashing & upload!).
+    if media_class != MediaClass::ClassB2 && mime.starts_with("image/") {
+        if let Err(err) = assert_image_metadata_clean(&body, &mime, "blossom-put-exif") {
+            return auth_err(StatusCode::BAD_REQUEST, err.code).into_response();
+        }
     }
 
     let now = state.clock.now_unix();
@@ -1876,6 +2359,9 @@ async fn blossom_get_handler(
     Path(raw_sha256): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(err) = verify_blossom_host_header(&headers, &state) {
+        return err.into_response();
+    }
     if !is_canonical_lower_hex(&raw_sha256, 64) {
         return auth_err(StatusCode::BAD_REQUEST, ErrorCode::BlossomHashMismatch).into_response();
     }
@@ -1988,6 +2474,9 @@ async fn blossom_delete_handler(
     Path(raw_sha256): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(err) = verify_blossom_host_header(&headers, &state) {
+        return err.into_response();
+    }
     if !is_canonical_lower_hex(&raw_sha256, 64) {
         return auth_err(StatusCode::BAD_REQUEST, ErrorCode::BlossomHashMismatch).into_response();
     }

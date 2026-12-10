@@ -111,6 +111,7 @@ const TIER_1_EXPLICIT_GLOBS = [
   "crates/adapter-ai-firewall/**",
   "crates/tools-sandbox/**",
   "crates/app-runtime/src/lib.rs",
+  "crates/app-runtime/src/ffi_cabi.rs",
   "crates/app-runtime/src/security/**",
   "migrations/**",
   "services/pdf-sanitizer-worker/**",

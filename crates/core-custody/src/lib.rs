@@ -534,7 +534,7 @@ impl SeparatedKeyVault {
         })?;
 
         if let Some(locked_until) = guard.pin_locked_until {
-            if now_unix < locked_until {
+            if locked_until == i64::MAX || now_unix < locked_until {
                 return Err(DomainError::new(
                     ErrorCode::PinLockedCooldown,
                     "core-custody",

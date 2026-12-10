@@ -1,0 +1,19 @@
+[package]
+name = "pdf-sanitizer-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+core-types = { path = "../../crates/core-types" }
+# CR-P4S2-02 & SEC-P4S2-03: lopdf >= 0.42 closes RUSTSEC-2026-0187; default-features = false removes rayon thread-pool
+# so the worker runs strictly single-threaded inside `infra/seccomp/pdf-worker.json` (clone/clone3 blocked)!
+lopdf = { version = "0.42", default-features = false }
+flate2 = "1"
+tokio = { version = "1", features = ["sync", "rt", "macros"] }
+sha2.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

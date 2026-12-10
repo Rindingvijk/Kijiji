@@ -23,6 +23,8 @@ pub struct RelayServerConfig {
     pub blossom_url: String,
     pub max_connections_per_pubkey: usize,
     pub events_per_minute_per_pubkey: usize,
+    pub pre_auth_timeout_secs: u64,
+    pub enforce_blossom_host_header: bool,
     pub allow_shop_manager_in_merchants: bool,
     pub directory_card: DirectoryCard7Fields,
 }
@@ -138,14 +140,17 @@ pub fn run_startup_preflight(
         .with_detail("community_slug must be 3..=48 lowercase alphanumeric/hyphen chars"));
     }
 
-    // 3. CGNAT-safe per-pubkey concurrency ceiling (`1..=5` sockets per pubkey per ADR-0004 §7 #4)
-    if !(1..=5).contains(&cfg.max_connections_per_pubkey) || cfg.events_per_minute_per_pubkey == 0 {
+    // 3. CGNAT-safe per-pubkey concurrency ceiling (`1..=5` sockets per pubkey per ADR-0004 §7 #4) & pre-AUTH timeout (`1..=60s`, `SEC-P4S1-FU2`)
+    if !(1..=5).contains(&cfg.max_connections_per_pubkey)
+        || cfg.events_per_minute_per_pubkey == 0
+        || !(1..=60).contains(&cfg.pre_auth_timeout_secs)
+    {
         return Err(DomainError::new(
             ErrorCode::RelayFailClosedMisconfigured,
             "relay-server::startup_preflight",
             trace_id,
         )
-        .with_detail("rate-limiter or per-pubkey socket cap out of safe bounds (1..=5)"));
+        .with_detail("rate-limiter, pre-AUTH timeout (1..=60s), or per-pubkey socket cap out of safe bounds (1..=5)"));
     }
 
     // 4. Isolated Blossom HTTPS origin (`ADR-0004` §4.2 #5 & `SEC-P4S1-12`: distinct host from relay WSS host!)

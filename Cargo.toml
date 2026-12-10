@@ -10,9 +10,12 @@ members = [
     "crates/core-protocol-engine",
     "crates/core-custody",
     "crates/adapter-push-allowlist",
+    "crates/adapter-blossom-security",
+    "crates/adapter-relay-sync",
     "crates/app-runtime",
     "crates/test-doubles",
     "services/relay-server",
+    "services/pdf-sanitizer-worker",
     "tests/neg_suites",
 ]
 

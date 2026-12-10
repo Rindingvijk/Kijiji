@@ -258,6 +258,31 @@ fn spend_pin_clock_abuse_backoff_reset_and_real_bip340_schnorr_forgery() {
         ErrorCode::PinLockedCooldown
     );
 
+    // CR-P4S2-05: Wrong PIN near `i64::MAX` saturates `pin_locked_until = Some(i64::MAX)` and stays
+    // permanently locked even when the valid PIN is later supplied at `i64::MAX` or an earlier clock!
+    let overflow_vault = SeparatedKeyVault::generate_new(&rng, "987654", "t-ovf").unwrap();
+    assert_eq!(
+        overflow_vault
+            .verify_spend_pin("000000", i64::MAX - 1)
+            .unwrap_err()
+            .code,
+        ErrorCode::PinLockedCooldown
+    );
+    assert_eq!(
+        overflow_vault
+            .verify_spend_pin("987654", i64::MAX)
+            .unwrap_err()
+            .code,
+        ErrorCode::PinLockedCooldown
+    );
+    assert_eq!(
+        overflow_vault
+            .verify_spend_pin("987654", 1_700_000_000)
+            .unwrap_err()
+            .code,
+        ErrorCode::PinLockedCooldown
+    );
+
     // Verify all 5 exponential backoff steps `[30, 60, 120, 300, 900]` + 6th attempt stays capped at 900s!
     for &expected_backoff in SPEND_PIN_BACKOFF_SECONDS
         .iter()

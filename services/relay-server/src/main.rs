@@ -88,6 +88,8 @@ async fn main() -> ExitCode {
         blossom_url: env::var("PCA_BLOSSOM_URL").unwrap_or_default(),
         max_connections_per_pubkey: 5,
         events_per_minute_per_pubkey: 60,
+        pre_auth_timeout_secs: 15,
+        enforce_blossom_host_header: true,
         allow_shop_manager_in_merchants: true,
         directory_card: DirectoryCard7Fields {
             name: env::var("PCA_COMMUNITY_NAME").unwrap_or_else(|_| "Community".to_string()),
