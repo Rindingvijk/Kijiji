@@ -11,6 +11,10 @@ pub const KIND_NIP52_DATE_EVENT: u16 = 31922;
 pub const KIND_NIP52_TIME_EVENT: u16 = 31923;
 pub const KIND_NIP52_CALENDAR: u16 = 31924;
 pub const KIND_NIP52_RSVP: u16 = 31925;
+pub const KIND_NIP59_GIFT_WRAP: u16 = 1059;
+pub const KIND_NIP43_MEMBERSHIP_LIST: u16 = 13534;
+pub const KIND_NIP58_BADGE_AWARD: u16 = 8;
+pub const KIND_NIP58_BADGE_DEFINITION: u16 = 30009;
 
 /// Policy toggles configurable by the Community Board within safe bounds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +134,64 @@ pub fn can_read_event(
     scopes
         .iter()
         .all(|scope| can_read_channel(scope, roles, policy))
+}
+
+/// Evaluates read permission for an authenticated `caller_pubkey`, enforcing strict single-recipient
+/// isolation on `kind:1059` (`NIP-17`/`NIP-59` gift wraps for DMs, Confidential Reports & Homework — `SEC-P4S1-04`)
+/// in addition to all `h`/`d`/`cohort` channel ACLs.
+#[must_use]
+pub fn can_read_event_for_pubkey(
+    event: &NostrEventEnvelope,
+    caller_pubkey: &str,
+    roles: &[CommunityRole],
+    policy: &ChannelAclPolicy,
+) -> bool {
+    if roles.is_empty() || caller_pubkey.is_empty() {
+        return false;
+    }
+    if event.kind == KIND_NIP59_GIFT_WRAP {
+        let p_tags = event.tag_values("p");
+        return p_tags.len() == 1 && p_tags[0] == caller_pubkey;
+    }
+    can_read_event(event, roles, policy)
+}
+
+/// Enforces privileged write gates for community governance and credential kinds (`SEC-P4S1-02`):
+/// - `kind:39000..=39003` (`NIP-29` group metadata/admins/members/roles): Steward (`Owner`/`BoardAdmin`/`Moderator`) only
+/// - `kind:13534` (`NIP-43` membership roster): Steward only
+/// - `kind:8` & `kind:30009` (`NIP-58` badge definitions/awards): `Owner`/`BoardAdmin`/`Educator` only
+pub fn check_governance_kind_write(
+    event: &NostrEventEnvelope,
+    author_roles: &[CommunityRole],
+    trace_id: &str,
+) -> Result<(), DomainError> {
+    if ((39000..=39003).contains(&event.kind) || event.kind == KIND_NIP43_MEMBERSHIP_LIST)
+        && !author_roles.iter().any(|r| r.is_steward())
+    {
+        return Err(DomainError::new(
+            ErrorCode::RelayChannelAclDenied,
+            "core-protocol-engine::channel_acl",
+            trace_id,
+        )
+        .with_detail("NIP-29/NIP-43 governance events strictly restricted to Stewards"));
+    }
+    if matches!(event.kind, KIND_NIP58_BADGE_AWARD | KIND_NIP58_BADGE_DEFINITION) {
+        let allowed = author_roles.iter().any(|r| {
+            matches!(
+                r,
+                CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
+            )
+        });
+        if !allowed {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "core-protocol-engine::channel_acl",
+                trace_id,
+            )
+            .with_detail("NIP-58 badge events restricted to Owner, BoardAdmin, or Educator"));
+        }
+    }
+    Ok(())
 }
 
 /// Evaluates whether a caller holding `roles` may `EVENT` (write) into a single channel scope (`FE-03`, `NEG-13`).

@@ -1004,23 +1004,28 @@ fn neg_12_multi_steward_report_audit_chain_push_ssrf_and_16_class_r33_fuzz() {
         IpAddr::V6("64:ff9b::10.0.0.1".parse().unwrap()), // NAT64
         IpAddr::V6("2002:7f00:0001::1".parse().unwrap()), // 6to4 tunneling 127.0.0.1 (`SEC-P4S0-05`)
         IpAddr::V6("2001:db8::1".parse().unwrap()),       // Doc range
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),          // RFC 5737 TEST-NET-1 (`SEC-P4S1-13`)
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),      // RFC 5737 TEST-NET-2 (`SEC-P4S1-13`)
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),        // RFC 5737 TEST-NET-3 (`SEC-P4S1-13`)
         IpAddr::V6("::".parse().unwrap()),
         IpAddr::V6("ff02::1".parse().unwrap()),
     ];
     for ip in forbidden_ips {
         assert_eq!(validate_resolved_dial_ip(ip, "s-ip").unwrap_err().code, ErrorCode::PushSsrfBlocked, "expected SSRF block for {ip}");
     }
+    // IPv6 zone-ID smuggling & unbracketed IPv6 blocked (`SEC-P4S1-13` / `CR-P4S1-12`)
+    assert_eq!(validate_unifiedpush_url("https://[fe80::1%25eth0]/up", "s-zone").unwrap_err().code, ErrorCode::PushSsrfBlocked);
     // Mixed DNS resolution set (1 public + 1 private) fails closed!
     assert_eq!(
         validate_resolved_dial_ips(
-            &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))],
+            &[IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))],
             "s-mixed"
         ).unwrap_err().code,
         ErrorCode::PushSsrfBlocked
     );
 
     let push = MockPushBridgeAdapter::new(&rng);
-    push.mock_dns("ntfy.community.example", vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))]);
+    push.mock_dns("ntfy.community.example", vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
     push.register_endpoint("alice", "https://ntfy.community.example/up-topic", clock.now_unix()).unwrap();
     assert!(push.enqueue_blind_wake("alice", "bob", clock.now_unix()).unwrap().is_some());
     assert!(push.enqueue_blind_wake("alice", "bob", clock.now_unix() + 45).unwrap().is_none());
@@ -1033,7 +1038,7 @@ fn neg_12_multi_steward_report_audit_chain_push_ssrf_and_16_class_r33_fuzz() {
     push.mock_dns("ntfy.community.example", vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))]);
     assert_eq!(push.enqueue_blind_wake("alice", "bob", clock.now_unix() + 180).unwrap_err().code, ErrorCode::PushSsrfBlocked);
     assert_eq!(push.dial_attempt_count(), dials_before);
-    push.mock_dns("ntfy.community.example", vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))]);
+    push.mock_dns("ntfy.community.example", vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
     push.simulate_upstream_410_gone("alice");
     assert!(!push.has_binding("alice"));
     push.register_endpoint("carol", "https://ntfy.community.example/carol", clock.now_unix()).unwrap();

@@ -1,4 +1,4 @@
-# Project_Communty_App — Rust Cargo Workspace (Phase 4 Slice 0 Walking Skeleton)
+# Project_Communty_App — Rust Cargo Workspace (Phase 4 Vertical-Slice Implementation)
 # Governed by ADR-0002, ADR-0003, ADR-0004, ADR-0005 & BOUNDED_CONTEXTS_AND_TIER_MAP.md
 
 [workspace]
@@ -8,8 +8,11 @@ members = [
     "crates/core-ports",
     "crates/core-redaction",
     "crates/core-protocol-engine",
+    "crates/core-custody",
     "crates/adapter-push-allowlist",
+    "crates/app-runtime",
     "crates/test-doubles",
+    "services/relay-server",
     "tests/neg_suites",
 ]
 

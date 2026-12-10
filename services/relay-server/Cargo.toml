@@ -1,0 +1,33 @@
+[package]
+name = "relay-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+core-types = { path = "../../crates/core-types" }
+core-ports = { path = "../../crates/core-ports" }
+core-protocol-engine = { path = "../../crates/core-protocol-engine" }
+core-redaction = { path = "../../crates/core-redaction" }
+core-custody = { path = "../../crates/core-custody" }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "signal", "time"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+futures-util = "0.3"
+getrandom = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+subtle.workspace = true
+
+[dev-dependencies]
+core-custody = { path = "../../crates/core-custody", features = ["test-fast-kdf"] }
+test-doubles = { path = "../../crates/test-doubles" }
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[lints]
+workspace = true

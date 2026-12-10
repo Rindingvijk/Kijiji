@@ -1,0 +1,35 @@
+[package]
+name = "core-custody"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Dev/test-only low-cost Scrypt parameter bound (`log_n >= 10`) for sub-second offline R3 tests.
+# Production builds MUST keep default features (`log_n` strictly `16..=18`).
+test-fast-kdf = []
+
+[dependencies]
+core-types = { path = "../core-types" }
+core-ports = { path = "../core-ports" }
+core-protocol-engine = { path = "../core-protocol-engine" }
+bip39 = { version = "2.1", default-features = false, features = ["std", "zeroize"] }
+k256 = { version = "0.13", default-features = false, features = ["schnorr", "ecdsa", "sha256"] }
+chacha20poly1305 = "0.10"
+scrypt = { version = "0.11", default-features = false }
+bech32 = "0.11"
+unicode-normalization = "0.1"
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+core-custody = { path = ".", features = ["test-fast-kdf"] }
+test-doubles = { path = "../test-doubles" }
+
+[lints]
+workspace = true

@@ -45,6 +45,14 @@ pub fn serialize_blind_wake(
         .with_detail("wake_id must be a short opaque ASCII token"));
     }
 
+    if now_unix < 0 {
+        return Err(DomainError::new(
+            ErrorCode::PushPayloadPiiViolation,
+            "adapter-push-allowlist",
+            trace_id,
+        )
+        .with_detail("now_unix must be non-negative"));
+    }
     let issued_at_bucket = now_unix - now_unix.rem_euclid(60);
     let frame = BlindWakeFrame {
         r#type: "wake".to_string(),
@@ -189,8 +197,8 @@ pub fn validate_unifiedpush_url(
         .with_detail("local/internal hostname blocked"));
     }
 
-    // Reject direct literal IPs that are non-global before attempting DNS resolution
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    // Reject direct literal IPs that are non-global before attempting DNS resolution (use normalized lower_host)
+    if let Ok(ip) = lower_host.parse::<IpAddr>() {
         validate_resolved_dial_ip(ip, trace_id)?;
     }
 
@@ -211,6 +219,15 @@ fn parse_host_and_port(authority: &str, trace_id: &str) -> Result<(String, u16),
             )
         })?;
         let host = &stripped[..close];
+        // Strict IPv6 literal parsing rejects zone-ID smuggling (`[fe80::1%25eth0]`) (`SEC-P4S1-13`)
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err(DomainError::new(
+                ErrorCode::PushSsrfBlocked,
+                "adapter-push-allowlist",
+                trace_id,
+            )
+            .with_detail("bracketed host must be a valid bare IPv6 address"));
+        }
         let tail = &stripped[close + 1..];
         let port = if tail.is_empty() {
             UNIFIEDPUSH_DEFAULT_PORT
@@ -231,6 +248,15 @@ fn parse_host_and_port(authority: &str, trace_id: &str) -> Result<(String, u16),
         };
         Ok((host.to_string(), port))
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        // Reject unbracketed IPv6 or extra colons (`CR-P4S1-12`)
+        if h.contains(':') {
+            return Err(DomainError::new(
+                ErrorCode::PushSsrfBlocked,
+                "adapter-push-allowlist",
+                trace_id,
+            )
+            .with_detail("unbracketed IPv6 literal forbidden"));
+        }
         let port = p_str.parse::<u16>().map_err(|_| {
             DomainError::new(
                 ErrorCode::PushSsrfBlocked,
@@ -309,12 +335,16 @@ fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
         || (o[0] == 169 && o[1] == 254)
         // 172.16.0.0/12 (RFC1918)
         || (o[0] == 172 && (16..=31).contains(&o[1]))
-        // 192.0.0.0/24 (IETF protocol assignments)
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // 192.0.0.0/24 (IETF protocol assignments) & 192.0.2.0/24 (TEST-NET-1)
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        // 192.88.99.0/24 (6to4 relay anycast)
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
         // 192.168.0.0/16 (RFC1918)
         || (o[0] == 192 && o[1] == 168)
-        // 198.18.0.0/15 (benchmarking)
-        || (o[0] == 198 && (18..=19).contains(&o[1]))
+        // 198.18.0.0/15 (benchmarking) & 198.51.100.0/24 (TEST-NET-2)
+        || (o[0] == 198 && ((18..=19).contains(&o[1]) || (o[1] == 51 && o[2] == 100)))
+        // 203.0.113.0/24 (TEST-NET-3)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
         // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved + broadcast 255.255.255.255)
         || o[0] >= 224
 }

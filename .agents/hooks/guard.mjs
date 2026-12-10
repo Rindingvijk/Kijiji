@@ -90,6 +90,7 @@ const TIER_1_EXPLICIT_GLOBS = [
   "Cargo.lock",
   "deny.toml",
   "clippy.toml",
+  "**/clippy.toml",
   "**/pubspec.yaml",
   "pubspec.yaml",
   "**/pubspec.lock",

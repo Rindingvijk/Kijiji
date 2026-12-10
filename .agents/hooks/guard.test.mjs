@@ -19,6 +19,8 @@ test("Tier-1 explicit paths, case-variant NTFS protection & Default-Deny unmappe
     "Cargo.lock",
     "deny.toml",
     "clippy.toml",
+    "crates/core-custody/clippy.toml",
+    "crates/test-doubles/CLIPPY.TOML",
     "justfile",
     "crates/core-types/Cargo.toml",
     // SEC-P4S0-03 / CR-S0-01 regression: lowercase cargo.toml inside Tier-2 crate MUST stay Tier 1!

@@ -146,7 +146,7 @@ pub fn validate_relay_boot_preflight(
         && cfg
             .owner_pubkey_hex64
             .bytes()
-            .all(|b| b.is_ascii_hexdigit());
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     let valid_url = canonicalize_wss_relay_url(&cfg.canonical_wss_url, trace_id).is_ok();
 
     if !(cfg.require_relay_membership
