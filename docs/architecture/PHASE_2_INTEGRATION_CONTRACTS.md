@@ -48,7 +48,7 @@ Served at `GET https://<community-host>/` (`Accept: application/nostr+json`) and
 
 | Top-Level / Nested Field | Type & Validation Rule | Required | Security & Privacy Invariant |
 |---|---|---|---|
-| `supported_nips` | `int[]` — MUST be a superset of `[1, 9, 10, 11, 17, 22, 23, 25, 29, 40, 42, 43, 44, 50, 51, 56, 57, 58, 59, 65, 70, 78, 86, 92, 98, 99]` | Yes | Missing mandatory NIP fails onboarding with `RELAY_NIP11_NON_COMPLIANT`. |
+| `supported_nips` | `int[]` — MUST be a superset of `[1, 9, 10, 11, 17, 22, 23, 25, 29, 40, 42, 43, 44, 50, 51, 52, 56, 57, 58, 59, 65, 70, 78, 86, 92, 98, 99]` | Yes | Missing mandatory NIP fails onboarding with `RELAY_NIP11_NON_COMPLIANT` *(includes `NIP-52` per §5.1 `FE-01`)*. |
 | `limitation.auth_required` | `boolean` — MUST equal `true` | Yes | Closed pre-admission fail-closed check; `false` rejected (`RELAY_NIP11_NON_COMPLIANT`). |
 | `limitation.restricted_writes` | `boolean` — MUST equal `true` | Yes | Rejects open unauthenticated write relays. |
 | `circular_economy_profile.version` | `string` — `"1.0"` (SemVer major.minor) | Yes | Deterministic schema versioning for zero-code onboarding (`FR-009` AC 1). |
@@ -167,6 +167,7 @@ Every failure crossing a module or integration seam emits one stable code below 
 - **Media & Safety (`INT-03`, `INT-06`):** `BLOSSOM_HASH_MISMATCH`, `BLOSSOM_MIME_REJECTED`, `BLOSSOM_EXIF_STRIP_FAILED`, `BLOSSOM_QUOTA_EXCEEDED`, `BLOSSOM_PRIVATE_MIRROR_BLOCKED`, `BLOSSOM_CLASS_B2_PLAINTEXT_BLOCKED`, `BLOSSOM_HASH_DENYLISTED`, `BLOSSOM_SSRF_BLOCKED`, `BLOSSOM_ORIGIN_INSECURE`, `MODERATION_SCAN_QUARANTINED`, `MODERATION_SCAN_MATCH_BLOCKED`, `MODERATION_SCAN_UNAVAILABLE`, `MODERATION_AUDIT_CHAIN_BROKEN`, `MODERATION_LAST_OWNER_BLOCKED`
 - **Marketplace & Classroom (`INT-05`):** `MARKETPLACE_LISTING_TYPE_INVALID`, `MARKETPLACE_DISCOUNT_EXPIRED`, `MARKETPLACE_EXPIRY_OUT_OF_BOUNDS`, `CLASSROOM_UNTRUSTED_EDUCATOR`, `CLASSROOM_CURRICULUM_MISSING_LESSON`, `CLASSROOM_UPSTREAM_UPDATED`, `CLASSROOM_DRAFT_LEAK_BLOCKED`, `CLASSROOM_RAW_HTML_REJECTED`
 - **Push, Telemetry & Provisioning (`INT-02`, `INT-07`, `INT-08`):** `PUSH_OS_PERMISSION_DENIED`, `PUSH_REGISTRATION_UNAVAILABLE`, `PUSH_PAYLOAD_PII_VIOLATION`, `PUSH_RATE_LIMITED`, `TELEMETRY_REDACTION_BREACH` *(triggers runtime `TELEMETRY_REDACTION_HALT` breaker halting automated R3 triage ingestion pending `security-auditor` + Human sign-off)*, `PROVISION_TENANT_SLUG_TAKEN`, `PROVISION_RATE_LIMITED`, `EXPORT_BUNDLE_INTEGRITY_FAILED`
+- **Feature Expansion Addendum (§5 `FE-01`–`FE-05`):** `RELAY_NEWS_WRITE_DENIED`, `RELAY_CHANNEL_ACL_DENIED`, `CLASSROOM_HOMEWORK_RECIPIENT_INVALID`, `CLASSROOM_QUIZ_SCHEMA_INVALID`, `CLASSROOM_DRIP_LOCKED`, `WALLET_ONCHAIN_ADDRESS_INVALID`, `WALLET_ONCHAIN_DUST_BELOW_MIN`, `AI_PRIVACY_FIREWALL_BLOCKED`, `AI_PROVIDER_UNAVAILABLE`, `TOOLS_SANDBOX_BRIDGE_DENIED`
 
 ---
 
@@ -612,22 +613,22 @@ Per `docs/AUTOMATED_BUGFIX_PREREQUISITES.md` (Pillars R3.2 & R3.3) and `docs/qa/
 
 ### 4.2 Complete Domain Port Ownership, Acyclic Dependency Graph & Blast-Radius Tier 1–3 Map
 
-All 11 Domain Ports + Zero-I/O `CoreProtocolEngine` + 4 Cross-Cutting Ports strictly obey an **acyclic layered dependency DAG** (UI -> Application Use-Cases -> `CoreProtocolEngine` + Domain Ports -> Infrastructure Adapters -> Cross-Cutting Ports; **zero** cyclic imports, **zero** direct UI-to-network/keystore access):
+All **12 Domain Ports** (**11 MVP 1.0 Domain Ports** + **1 Reserved Release 1.1 Domain Port: `AiAssistantPort`** per §5.5 `FE-05`) + Zero-I/O `CoreProtocolEngine` + **4 Cross-Cutting Determinism Ports** strictly obey an **acyclic layered dependency DAG** (UI -> Application Use-Cases -> `CoreProtocolEngine` + Domain Ports -> Infrastructure Adapters -> Cross-Cutting Ports; **zero** cyclic imports, **zero** direct UI-to-network/keystore access, and **zero** dependency edge from `AiAssistantPort` or Sandboxed Tools Hub into Tier-1 Custody, Wallet, DM, or Homework stores):
 
 ```mermaid
 flowchart TD
     subgraph UI["Tier 3: UI Presentation & 6-State / Orthogonal Connectivity Views"]
-        Views["Onboarding / Townsquare / Wallet & POS / Marketplace / Classroom / Steward Desk / Notifications"]
+        Views["Home / Onboarding / Townsquare Channels / Wallet & POS / Marketplace / Classroom LMS / Steward Desk / Notifications / Tools Hub (R1.1)"]
     end
 
     subgraph Core["Tier 1: Zero-I/O CoreProtocolEngine (Pure Functions — Buzz Pattern)"]
-        Engine["NIP Validation | Dual-Scope NIP-70 Firewall | NIP-04 Ban | Educator & Merchant Verify | Audit-Chain Verify | Listing Discriminator"]
+        Engine["NIP Validation | Dual-Scope NIP-70 Firewall | NIP-04 Ban | Educator & Merchant Verify | Audit-Chain Verify | Listing Discriminator | Quiz & Drip Eval | SatsFiatCalculator | AI Privacy Firewall"]
     end
 
-    subgraph DomainPorts["Domain Integration Ports (INT-01 .. INT-09)"]
+    subgraph DomainPorts["Domain Integration Ports (INT-01 .. INT-09 + FE-01 .. FE-05)"]
         direction LR
-        T1Ports["Tier 1 Ports: SignerAndKeyCustodyPort (INT-01) | AdmissionPort (INT-01) | WalletPaymentPort (INT-04/09) | MerchantDelegationPort (INT-04/05) | ModerationSafetyPort (INT-06)"]
-        T2Ports["Tier 1/2 Hybrid Ports: MediaBlobPort (INT-03) | RelayTransportPort (INT-05/08) | ClassroomSyncPort (INT-05) | ExchangeRatePort (INT-04) | PushNotificationPort (INT-02) | CommunityDirectoryPort (INT-01/08/09)"]
+        T1Ports["Tier 1 Ports: SignerAndKeyCustodyPort (INT-01) | AdmissionPort (INT-01) | WalletPaymentPort (INT-04/09/FE-04) | MerchantDelegationPort (INT-04/05) | ModerationSafetyPort (INT-06)"]
+        T2Ports["Tier 1/2 Hybrid Ports: MediaBlobPort (INT-03/FE-02) | RelayTransportPort (INT-05/08/FE-01..03) | ClassroomSyncPort (INT-05/FE-02) | ExchangeRatePort (INT-04/FE-04) | PushNotificationPort (INT-02) | CommunityDirectoryPort (INT-01/08/09) | AiAssistantPort (R1.1 Reserved — FE-05)"]
     end
 
     subgraph CrossCut["Cross-Cutting R3.2 / R3.3 Determinism Ports"]
@@ -641,22 +642,23 @@ flowchart TD
     DomainPorts --> CrossCut
 ```
 
-| Layer / Port | Primary `INT-XX` | Blast-Radius Tier (`R3.4` / `R3.7`) | R3 Future Automated Bug-Fix Policy |
+| Layer / Port | Primary `INT-XX` / `FE-XX` | Blast-Radius Tier (`R3.4` / `R3.7`) | R3 Future Automated Bug-Fix Policy |
 |---|---|---|---|
-| `CoreProtocolEngine` *(Zero-I/O Pure Core)* | `INT-01`–`INT-09` | **Tier 1 (Immutable)** | `HITL_REQUIRED` always (zero autonomous edits). |
-| `SignerAndKeyCustodyPort` | `INT-01` | **Tier 1 (Immutable)** | `HITL_REQUIRED` always. |
+| `CoreProtocolEngine` *(Zero-I/O Pure Core — incl. `quiz_schema_v1`, Drip Eval, `SatsFiatCalculator`, AI Privacy Firewall)* | `INT-01`–`INT-09`, `FE-01`–`FE-05` | **Tier 1 (Immutable)** | `HITL_REQUIRED` always (zero autonomous edits). |
+| `SignerAndKeyCustodyPort` | `INT-01`, `FE-04`, `FE-06` | **Tier 1 (Immutable)** | `HITL_REQUIRED` always. |
 | `AdmissionPort` | `INT-01` | **Tier 1 (Immutable)** | `HITL_REQUIRED` always. |
-| `WalletPaymentPort` | `INT-04`, `INT-09` *(NWC)* | **Tier 1 (Immutable)** | `HITL_REQUIRED` always. |
+| `WalletPaymentPort` *(Spark L2, LNURL, NWC, Advanced L1 On-Chain)* | `INT-04`, `INT-09`, `FE-04` | **Tier 1 (Immutable)** | `HITL_REQUIRED` always. |
 | `MerchantDelegationPort` | `INT-04`, `INT-05` | **Tier 1 (Immutable)** | `HITL_REQUIRED` always. |
 | `ModerationSafetyPort` | `INT-06` | **Tier 1 (Immutable)** | `HITL_REQUIRED` always. |
-| `TelemetryAndRedactionPort` *(R3.3 Gate)* | `INT-07` | **Tier 1 (Immutable)** | `HITL_REQUIRED` always. |
-| `MediaBlobPort` *(EXIF/MIME/E2EE/PDF/SSRF/Hash)* | `INT-03`, `INT-06` | **Tier 1** *(Security pipeline)* / **Tier 2** *(Offline cache)* | Security pipeline `HITL_REQUIRED`; cache adapters Tier 2 multi-agent + Human review. |
-| `RelayTransportPort` *(Auth/Policy vs. Sync)* | `INT-05`, `INT-08` | **Tier 1** *(NIP-42/RBAC/Firewall/Provision Auth)* / **Tier 2** *(Sync/Reconnect)* | Auth/firewall `HITL_REQUIRED`; reconnect/backfill Tier 2 multi-agent + Human review. |
-| `ClassroomSyncPort` | `INT-05` | **Tier 1** *(Educator Allowlist Verify)* / **Tier 2** *(Mirror/Alert Sync)* | Signature verification `HITL_REQUIRED`; mirror & translation diff sync Tier 2. |
+| `TelemetryAndRedactionPort` *(R3.3 Gate & AI Pre-Egress Scrubber)* | `INT-07`, `FE-05` | **Tier 1 (Immutable)** | `HITL_REQUIRED` always. |
+| `MediaBlobPort` *(EXIF/MIME/E2EE Class B-2 Homework & Reports/PDF/SSRF/Hash)* | `INT-03`, `INT-06`, `FE-02` | **Tier 1** *(Security pipeline)* / **Tier 2** *(Offline cache)* | Security pipeline `HITL_REQUIRED`; cache adapters Tier 2 multi-agent + Human review. |
+| `RelayTransportPort` *(Auth/Policy/NIP-29 Channel ACLs vs. Sync)* | `INT-05`, `INT-08`, `FE-01`–`FE-03` | **Tier 1** *(NIP-42/RBAC/Channel `REQ`+`EVENT` ACL/Firewall/Provision Auth)* / **Tier 2** *(Sync/Reconnect)* | Auth/ACL/firewall `HITL_REQUIRED`; reconnect/backfill Tier 2 multi-agent + Human review. |
+| `ClassroomSyncPort` *(Lessons, Homework E2EE Queue, `NIP-58` Badges, Drip Syllabi)* | `INT-05`, `FE-02` | **Tier 1** *(Educator Allowlist & Homework Recipient Verify)* / **Tier 2** *(Mirror/Alert/Queue Sync)* | Signature & recipient verification `HITL_REQUIRED`; mirror & review queue sync Tier 2. |
 | `CommunityDirectoryPort` | `INT-01`, `INT-08`, `INT-09` | **Tier 1** *(Zero-GPS & PII Schema Guard)* / **Tier 2** *(Fetch/Cache)* | Schema/GPS guard `HITL_REQUIRED`; directory fetch/cache Tier 2. |
 | `PushNotificationPort` | `INT-02` | **Tier 1** *(Blind-Payload Allowlist)* / **Tier 2** *(Coalesce/Register)* | Payload allowlist `HITL_REQUIRED`; registration/coalescing Tier 2. |
-| `ExchangeRatePort` | `INT-04` | **Tier 2 (Core Domain)** | Scoped `branch`/`share` proposal + QA + CR + Security + Human merge. |
-| `ClockPort`, `EntropyPort`, `LocalPersistencePort` | All (`INT-01`–`INT-09`) | **Tier 1** *(Forbidden-storage boundary / CSPRNG)* / **Tier 2** *(Cache/Index)* | CSPRNG & keystore boundary `HITL_REQUIRED`; index/cache Tier 2. |
+| `ExchangeRatePort` | `INT-04`, `FE-04` | **Tier 2 (Core Domain)** | Scoped `branch`/`share` proposal + QA + CR + Security + Human merge. |
+| `AiAssistantPort` *(Reserved — Release 1.1 Opt-In Only)* | `FE-05` | **Tier 1** *(Privacy Firewall & R3.3 Pre-Egress Gate)* / **Tier 2** *(Provider Adapter)* | Privacy Firewall `HITL_REQUIRED`; provider adapter Tier 2 multi-agent + Human review; disabled in MVP 1.0. |
+| `ClockPort`, `EntropyPort`, `LocalPersistencePort` *(incl. `WalletContacts` & Channel Filter Index)* | All (`INT-01`–`INT-09`, `FE-01`–`FE-05`) | **Tier 1** *(Forbidden-storage boundary / CSPRNG)* / **Tier 2** *(Cache/Index)* | CSPRNG & keystore boundary `HITL_REQUIRED`; index/cache Tier 2. |
 | Formatting utilities, 6-state UI views, `en/fr/sw/ur` strings, test fixtures | UI / Docs | **Tier 3 (Isolated Leaf)** | Eligible for bounded R3 PRs under diff caps + deterministic CI + QA/CR `PASS`. |
 
 ---
@@ -681,6 +683,8 @@ All Phase 1 deterministic Tier-1 negative tests (`NEG-01`–`NEG-07` from [`PHAS
 | **`NEG-11`** *(Phase 2 — A5 & `INT-08`)* | `NIP-99` Discriminator, Merchant Anti-Spam Quotas, Admission Rate Limits, Sovereign Export, Tombstone Restore & Partial Rollback | `INT-01`, `INT-05`, `INT-08` • `RelayTransportPort`, `AdmissionPort`, `MockRelayControlPlaneAdapter` | `verified_merchant_discount` rejected for `neighbor` (`RELAY_MEMBERSHIP_DENIED`); `4th` active discount & `2nd` 24h broadcast rejected (`RELAY_RATE_LIMITED`); `NIP-40 > 30d` rejected (`MARKETPLACE_EXPIRY_OUT_OF_BOUNDS`); expired/revoked/replayed invites all emit uniform wire `ADMISSION_INVITE_INVALID` while logging distinct internal codes; **`ADMISSION_RATE_LIMITED`** (`6th` claim in `15m`) + Lobby `requestStewardAdmission`; `VOUCHER_IN_PROBATION` & `VOUCHER_ACCOUNTABILITY_PAUSED` blocked; `RELAY_MIGRATING` read-only cutover preserves drafts; sovereign export (`events.jsonl`, `blossom/<sha256>`, `blossom_index.json` [B-2 `uploader_pubkey: null`], `denylist_sha256.json`, `governance_state.json`, `audit_log_chain.jsonl`, `manifest.json` + `manifest.sig`) -> clean BYOR re-import passes `100%` sig/hash/audit checks; **`BACKUP_RESTORE_TOMBSTONE_NON_RESURRECTION`** (`0` resurrected purged events/blobs on historical restore); **`PROVISION_PARTIAL_ROLLBACK_CLEANUP`** (`0` orphaned DNS/storage prefixes on failed provision). |
 | **`NEG-12`** *(Phase 2 — `OQ-007`, `SEC-P2-001`, `SEC-P2-002` & R3.3)* | Multi-Steward Fan-Out Forward Secrecy + Double-Ephemeral Reporter-Blind Gift-Wrap + Blind Rate Bucket + Audit Tamper + Blind Push + R3.3 Redaction Fuzz Suite | `INT-02`, `INT-03`, `INT-06`, `INT-07` • `ModerationSafetyPort`, `MediaBlobPort`, `PushNotificationPort`, `TelemetryAndRedactionPort`, `CoreProtocolEngine` | **Zero-Shared-Key Multi-Steward Fan-Out** (`steward_pubkeys[]`, `0` host-escrowed Steward keys, instant forward secrecy on Steward removal); `NIP-56`-in-`NIP-17`/`59` auto-prioritizes `scam_payment`/`physical_safety`/`illegal_csam` post-decryption AND asserts **`reporter_real_pubkey` appears `0` times across decrypted `kind:1059`, `kind:13`, and `kind:1984`** (`0` real reporter `nsec` sigs) + Class B-2 evidence `uploader_pubkey == null`; `6th` logical report/hr throttled by blind HMAC bucket; `10th` Steward bulk ban in `10m` (`>= 10`) trips velocity pause; audit entry `k` edit trips `MODERATION_AUDIT_CHAIN_BROKEN`; push spy enforces `0` PII/content, `60s` coalescing & **`UPSTREAM_410_TOKEN_PURGE`**; **R3.3 redaction fuzz suite** injects **all 16 deny-list classes** (incl. `nostr+walletconnect://` / NWC secrets), asserts `0` leaked bytes, and confirms `TELEMETRY_REDACTION_BREACH` trips the runtime `TELEMETRY_REDACTION_HALT` breaker. |
 
+> **Feature Expansion Negative Suites (§5 Addendum):** The deterministic suite extends to **14 Tier-1 negative suites (`NEG-01`–`NEG-14`)** with **`NEG-13`** (*Role-Gated `NIP-29` Townsquare & Classroom Channel `REQ`+`EVENT` ACL Enforcement*, §5.3) and **`NEG-14`** (*`AiAssistantPort` Tier-1 Privacy Firewall, Pre-Egress Redaction & Sandboxed Tools Hub Isolation*, §5.5) — see §5.7.
+
 ---
 
 ### 4.4 Phase 1 Carry-Forward Closure Traceability Ledger
@@ -691,15 +695,143 @@ All Phase 1 deterministic Tier-1 negative tests (`NEG-01`–`NEG-07` from [`PHAS
 | **`P1-COND-04`** / **`COND-SEC-P1-02`** | [`PHASE_1_GATE_CHECKLIST.md:49`](../planning/PHASE_1_GATE_CHECKLIST.md), [`sec-phase1-gate.md:41-47`](../reviews/sec-phase1-gate.md) | **RESOLVED (Integration Contracts Complete)** | §0.1 (A1–A5), `INT-02` (Blind Push `ARCH-Q4`), `INT-03` (Hybrid Class B-1/B-2 `OQ-006`/`ARCH-Q6`), `INT-04` (Spark/LNURL/dust-exit `ARCH-Q3`/`OQ-009` + `MerchantDelegationPort` `OQ-001`), `INT-05` (Federated Classroom `OQ-004`), `INT-06` (Abuse/CSAM scanning + `OQ-007`), §4.1 (4 Cross-Cutting Determinism Ports). |
 | **`QA-P1-01`** | [`PHASE_1_TESTABILITY_REVIEW.md:131`](../qa/PHASE_1_TESTABILITY_REVIEW.md) | **RESOLVED** | §0.3 Master Canonical Constants Registry (every boundary threshold, timeout, TTL, quota, ratio, bitrate, DoS retention, and BYOR node envelope pinned). |
 | **`QA-P1-02`** | [`PHASE_1_TESTABILITY_REVIEW.md:132`](../qa/PHASE_1_TESTABILITY_REVIEW.md) | **RESOLVED (Protocol Side)** | §0.2.1–§0.2.7 & §0.3 resolve all cross-doc schema/protocol conflicts *(note: companion prose sync in `PHASE_1_DISCOVERY.md` / `PHASE_1_UX_AND_FLOWS.md` belongs to `brainstorm`/`design` under `P1-COND-01`/`P1-COND-03`)*. |
-| **`QA-P1-04`** | [`PHASE_1_TESTABILITY_REVIEW.md:134`](../qa/PHASE_1_TESTABILITY_REVIEW.md) | **RESOLVED** | §4.1 (4 Cross-Cutting Determinism Ports), §2 `INT-01`–`INT-09` Offline Mock Interfaces (every requested fault mode explicitly specified), §4.3 (`NEG-01`–`NEG-12`). |
+| **`QA-P1-04`** | [`PHASE_1_TESTABILITY_REVIEW.md:134`](../qa/PHASE_1_TESTABILITY_REVIEW.md) | **RESOLVED** | §4.1 (4 Cross-Cutting Determinism Ports), §2 `INT-01`–`INT-09` Offline Mock Interfaces (every requested fault mode explicitly specified), §4.3 (`NEG-01`–`NEG-12`) + §5 (`NEG-13`–`NEG-14`). |
 | **`COND-SEC-P1-01`** *(Moderation Envelope)* | [`sec-phase1-gate.md:39`](../reviews/sec-phase1-gate.md) | **RESOLVED** | §0.2.5 & `INT-06` explicitly bind `NIP-17`/`NIP-59` gift-wrapping to `NIP-56` (`kind:1984`) reports with Steward Desk auto-prioritization. |
-| **`P1-COND-05`** / **`COND-SEC-P1-03`** / **`OQ-008`** / **`ARCH-Q5`** | [`PHASE_1_GATE_CHECKLIST.md:50`](../planning/PHASE_1_GATE_CHECKLIST.md) | **Intentionally Deferred to Phase 3** | Tech-stack-open invariant preserved; Phase 3 Stack Evaluation Matrix will score OS hardware keystore vs. Web/PWA `IndexedDB` (`OQ-008`), Spark SDK/Operator diversity/recovery bundles (`SEC-P1-007`), push transports (`OQ-005`), scanning providers (`INT-06`), and lightweight relay candidates (`ARCH-Q5`). |
+| **`P1-COND-05`** / **`COND-SEC-P1-03`** / **`OQ-008`** / **`ARCH-Q5`** | [`PHASE_1_GATE_CHECKLIST.md:50`](../planning/PHASE_1_GATE_CHECKLIST.md) | **`OQ-008` Direction Locked (§5.6 `FE-06`); Concrete Stack Selection Deferred to Phase 3** | Tech-stack-open invariant preserved; §5.6 (`FE-06`) locks the Human-confirmed multi-surface distribution & keystore posture entering [`PHASE_3_STACK_EVALUATION_MATRIX.md`](../planning/PHASE_3_STACK_EVALUATION_MATRIX.md) (zero raw browser `IndexedDB` wallet seed custody), while concrete frameworks, languages, Spark SDK/Operator diversity (`SEC-P1-007`), push transports (`OQ-005`), scanning providers (`INT-06`), and lightweight relay candidates (`ARCH-Q5`) remain formally **`Deferred` to Phase 3 ADRs**. |
+
+---
+
+## 5. Feature Expansion Protocol & Port Addendum (`FE-01`–`FE-06`)
+
+This addendum integrates the Human Operator's confirmed `/grill-me` MVP 1.0 and Release 1.1 capability expansions into the vendor-neutral protocol contracts, acyclic R3 ports, and deterministic offline negative suites without disturbing `INT-01`–`INT-09` or `NEG-01`–`NEG-12` and while maintaining strict **docs-only** and **tech-stack-open** compliance prior to Phase 3 Stack Selection.
+
+---
+
+### 5.1 `FE-01` (`INT-05` Extension — Home `NIP-52` Calendar Events/Agenda & `NIP-23` Community News)
+
+- **Release Scope & Boundary:** **MVP 1.0** • `RelaySyncAndFederationContext` -> `RelayTransportPort`, `CoreProtocolEngine`, `ClockPort`, `LocalPersistencePort` • **Blast-Radius Tier:** **Tier 1** (`NIP-70` Scope Firewall, relay `EVENT` write-policy RBAC, raw-HTML/GPS rejection) / **Tier 2** (Agenda query projection, RSVP aggregation & offline cache).
+- **Home Events & Agenda (`NIP-52` on Community Relay):**
+  - Extends `NIP-11` `supported_nips` (§0.2.1) with **`52`**.
+  - Supports date-based (`kind:31922`, `["start", "YYYY-MM-DD"]`) and time-based (`kind:31923`, `["start", "<unix_ts>"]`, optional `["end", "<unix_ts>"]`) calendar events plus member RSVPs (`kind:31925` referencing `["a", "31922|31923:<pubkey>:<d>"]` with `["status", "accepted"|"declined"|"tentative"]`).
+  - **Scope & Privacy Invariants:** Mandatory **`NIP-70` `["-"]`** protection on all community calendar events and RSVPs (egress onto `PublicRelayPool` fails closed with `RELAY_SCOPE_LEAK_BLOCKED`, `0` wire frames). Event location tags carry coarse community venue labels only (**zero** precise GPS coordinates or `< 10 km` geohashes — `ZERO_GPS_VIOLATION`).
+  - **Write Policy & Deterministic Agenda:** `kind:31922`/`31923` writes gated to `owner`, `board_admin`, `moderator`, `educator`, and Board-permitted `verified_merchant` (`probation_member` write-denied); `kind:31925` RSVPs permitted for any admitted non-banned `NIP-43` member (idempotent addressable replace on `(pubkey, event_a_tag)`). Home **Events** and **Agenda** widgets project deterministically from `LocalPersistencePort` using `ClockPort` (`start >= now_unix`, sorted `(start ASC, event_id ASC)`, `p95 <= 50 ms` offline).
+- **Home Community News (`NIP-23` Write-Gated Feed):**
+  - Addressable `NIP-23` (`kind:30023`) events on the Community Relay carrying mandatory **`["-"]` (`NIP-70`)** and **`["t", "community-news"]`** (optional `["l", "<iso_639_1>", "ISO-639-1"]`).
+  - **Strict Relay Write Gate:** Community Relay `EVENT` policy restricts `kind:30023` events tagged `["t", "community-news"]` exclusively to active **`board_admin`**, **`educator`**, or **`owner`** roles in `NIP-43` (`kind:13534`). Unauthorized roles (`neighbor`, `probation_member`, `verified_merchant`, `shop_manager`, `cashier_pos`) fail closed with **`RELAY_NEWS_WRITE_DENIED`**.
+  - **Content & Media Hygiene:** Pure Markdown/plain structured blocks only (raw HTML/SVG/JS rejected at relay & `CoreProtocolEngine` with `CLASSROOM_RAW_HTML_REJECTED`); attached images use Class B-1 Blossom (EXIF stripped, auth-gated, no auto-mirror).
+- **Offline Mock Verification:** `InMemoryFakeRelay` + `ClockPort` assert `NIP-52` `["-"]` firewall (`NEG-01`), idempotent `kind:31925` RSVP updates, deterministic Agenda rollover across `ClockPort` advance, and `RELAY_NEWS_WRITE_DENIED` on non-privileged `community-news` publish.
+
+---
+
+### 5.2 `FE-02` (`INT-05` + `INT-03` + `INT-06` Extension — Full LMS Classroom in MVP 1.0)
+
+- **Release Scope & Boundary:** **MVP 1.0** • `ClassroomSyncPort`, `RelayTransportPort`, `MediaBlobPort`, `CoreProtocolEngine`, `ClockPort`, `LocalPersistencePort` • **Blast-Radius Tier:** **Tier 1** (E2EE homework encryption & verified educator recipient gate, Class B-2 `uploader_pubkey: null` & EXIF strip, `NIP-29` classroom `REQ`+`EVENT` ACL, raw-HTML quiz rejection) / **Tier 2** (Educator Review Queue sync, drip countdown display, offline quiz progress cache).
+- **1. Private Homework Submissions & Educator Review Queue:**
+  - **E2EE `NIP-17`/`NIP-59` Wire Envelope:** Learner submits text, photo, or audio homework wrapped strictly in **E2EE `NIP-17`/`NIP-59`** (`NIP-44` AEAD; `NIP-04` unconditionally forbidden) carrying `NIP-70` `["-"]` on the Community Relay and addressed **exclusively** to the Classroom's Board-allowlisted, course-assigned **`educator_pubkeys[]`** (verified locally via `CoreProtocolEngine` against the authenticated `NIP-43` / Trusted Educator allowlist). Attempting to address unverified pubkeys or publish homework plaintext onto any public or community feed fails closed with **`CLASSROOM_HOMEWORK_RECIPIENT_INVALID`** / `RELAY_SCOPE_LEAK_BLOCKED` (**zero leakage to public or community plaintext feeds**).
+  - **Class B-2 Blossom Homework Media (`INT-03` + `SEC-P2-002` Parity):** Homework photos (`<= 5 MB`) and audio (`<= 32 kbps`, max `15 MB`) MUST undergo client-side **EXIF/IPTC/XMP stripping** followed by client-side `NIP-44`/AEAD encryption *before* `SHA-256` hashing and Class B-2 Blossom upload (**auto-mirroring strictly disabled**; **`uploader_pubkey: null`** in Blossom metadata and `blossom_index.json`). Decryption key, nonce, `sha256`, and `mime` travel exclusively inside the encrypted `NIP-17` submission payload.
+  - **Educator Feedback & `NIP-58` Completion Badge:** Assigned Educator decrypts submissions locally in the Educator Review Queue, replies with structured encrypted review/pass/revision feedback over **`NIP-17`/`NIP-59`** addressed back to the learner, and upon `"PASS"` issues a signed **`NIP-58`** completion badge (`kind:30009` definition + `kind:8` award, `NIP-70` `["-"]` community-scoped unless learner explicitly opts into portable display) verifiable purely in `CoreProtocolEngine`.
+  - **Telemetry Redaction:** Homework plaintexts, attachments, and review notes are strictly excluded from logs and R3 telemetry (`0 bytes`, Pillar R3.3).
+- **2. Deterministic Self-Check Quizzes (`quiz_schema_v1`):**
+  - Structured non-HTML multiple-choice schema (`quiz_schema_v1`: `{ schema_version: "1", quiz_id, questions: [{ id, prompt_plain_text, choices: [{ id, text_plain_text }], correct_choice_id, explanation_plain_text? }], pass_threshold_pct }`) embedded in or referenced by an allowlisted Educator-signed `NIP-23` (`kind:30023`) lesson.
+  - Malformed or HTML/script-bearing quiz blocks fail closed at ingest and client parse (`CLASSROOM_QUIZ_SCHEMA_INVALID` / `CLASSROOM_RAW_HTML_REJECTED`).
+  - Evaluated **100% deterministically offline on-device inside zero-I/O `CoreProtocolEngine`** (`evaluateQuiz(quiz_schema_v1, answers[]) -> { score_pct, passed, per_question_results[] }`); completion state persists locally and syncs privately via self-encrypted `NIP-78` (`kind:30078`).
+- **3. Per-Classroom `NIP-29` Q&A Channel:**
+  - Each Classroom binds a dedicated `NIP-29` channel via `["h", "classroom-<course_slug>"]` (`NIP-70` `["-"]` mandatory).
+  - Community Relay enforces enrollment/role ACLs on **BOTH `REQ` (reads) AND `EVENT` (writes)**: cohort classrooms restrict access strictly to enrolled `program_member` + course `educator`/`owner`/`board_admin`; open courses allow `neighbor`+ (`probation_member` read-only or Board-configured). Unauthorized `REQ`/`EVENT` fails closed with **`RELAY_CHANNEL_ACL_DENIED`** (`0` leaked events, covered by `NEG-13`).
+- **4. Deterministic Week-by-Week Drip Schedule & Manual Unlock Override:**
+  - `NIP-51` (`kind:30004`) course syllabi encode per-lesson unlock rules via explicit UTC epoch `["unlock_at", "<unix_ts>"]` OR relative `["cohort_week_offset", "<int >= 0>"]` anchored to `cohort_start_unix` (`effective_unlock_at = cohort_start_unix + cohort_week_offset * 604800`).
+  - Evaluated purely via injected **`ClockPort`** in `CoreProtocolEngine`: when `now_unix < effective_unlock_at`, lesson state resolves deterministically to **`CLASSROOM_DRIP_LOCKED`** with exact countdown (zero real-time sleeps in CI).
+  - Allowlisted course `educator` (or `owner`/`board_admin`) may publish an updated addressable `NIP-51` (`kind:30004`) syllabus carrying `["unlock_override", "<lesson_a_tag>", "unlocked"]` (or an earlier `unlock_at`), deterministically unlocking the lesson immediately upon sync without breaking offline playback of previously unlocked lessons.
+
+---
+
+### 5.3 `FE-03` (`INT-05` Extension — Discord/Buzz-Style Role-Gated `NIP-29` Townsquare Channels & `NEG-13`)
+
+- **Release Scope & Boundary:** **MVP 1.0** • `RelayTransportPort`, `CoreProtocolEngine`, `LocalPersistencePort` • **Blast-Radius Tier:** **Tier 1** (Per-channel `NIP-29` `REQ`+`EVENT` role ACL enforcement & wildcard-`REQ` filtering) / **Tier 2** (Channel directory sync & client-side filter chips).
+- **Canonical Starter Channel Topology (Reconciled Across BYOR & Managed Relay-in-a-Box `INT-08`):**
+  Community Townsquare is organized into explicit `NIP-29` `h`-tagged channels (`NIP-70` `["-"]` mandatory) plus Board-created custom channels (`kind:39000` metadata via `NIP-86`):
+
+| Channel `h`-tag | Purpose | `REQ` (Read) Allowed Roles | `EVENT` (Write) Allowed Roles |
+|---|---|---|---|
+| `#general` | Main neighbor Townsquare discussion | All admitted `NIP-43` members (`probation_member`+) | `neighbor`+ (`probation_member` capped `5/hr`) |
+| `#announcements` | Official community notices & Steward updates | All admitted `NIP-43` members (`probation_member`+) | `owner`, `board_admin`, `moderator`, `educator` only |
+| `#discounts` | Verified Merchant deal broadcasts (Decision A5: `<= 1/24h/shop`) | All admitted `NIP-43` members (`probation_member`+) | `verified_merchant`, active delegated `shop_manager`, `owner`, `board_admin` |
+| `#program-mothers` | Private cohort channel (e.g., Mothers' Program) | Enrolled `program_member`, assigned `educator`, `owner`, `board_admin` | Enrolled `program_member`, assigned `educator`, `owner`, `board_admin` |
+| `#merchants` | Private Verified Merchant coordination space | `verified_merchant`, `owner`, `board_admin` *(optional `shop_manager` per Board policy; **never** `neighbor`/`cashier_pos`)* | `verified_merchant`, `owner`, `board_admin` |
+| `#board-private` & Board-created channels | Governance & custom community/cohort spaces | Explicit per-channel role ACL (`kind:39000` + relay policy) | Explicit per-channel role ACL (`kind:39000` + relay policy) |
+
+- **Dual-Side `REQ` + `EVENT` ACL Enforcement Invariant:**
+  - The Community Relay MUST enforce per-channel role ACLs on **BOTH `REQ` (live subscriptions, historical backfill, and relay `NIP-50` queries) AND `EVENT` (writes, replies, and reactions)** using the `NIP-42`-authenticated session's active `NIP-43` role set.
+  - Explicit `REQ` targeting a restricted `h`-tag by an unauthorized role returns `CLOSED` with **`RELAY_CHANNEL_ACL_DENIED`** (`0` events delivered); broad/wildcard `REQ`s without an `#h` filter deterministically exclude every event whose `h`-tag the caller lacks `REQ` access to. Unauthorized `EVENT` submissions return `OK false` with **`RELAY_CHANNEL_ACL_DENIED`**.
+- **In-Channel Filter Chips (Zero-Server Deterministic Projection):**
+  - Inside any permitted channel, `LocalPersistencePort` + `CoreProtocolEngine` evaluate instant offline filter chips (**`Discounts`** [`kind:30402` / `verified_merchant_discount` refs], **`Photos`** [verified `NIP-92` `imeta` image refs], and **`Pinned`** [Steward/Board-signed channel pin references]) within `p95 <= 50 ms`.
+- **Deterministic Negative Test — `NEG-13` (Role-Gated `NIP-29` `REQ`+`EVENT` ACL Enforcement):**
+  - Verified offline via `InMemoryFakeRelay`: an authenticated `neighbor` attempting (a) explicit `REQ` on `#program-mothers`, `#merchants`, or a cohort Classroom Q&A channel (`FE-02`), (b) wildcard `REQ` (no `#h` filter) seeking private-channel leakage, or (c) `EVENT` publish/reply to `#program-mothers`, `#merchants`, or `#announcements` receives **`0` private events** and fails closed with **`RELAY_CHANNEL_ACL_DENIED`**; cross-role probes confirm `program_member` accesses `#program-mothers` only (`#merchants` denied) and `verified_merchant` accesses `#merchants` only (`#program-mothers` denied).
+
+---
+
+### 5.4 `FE-04` (`INT-04` + `INT-09` Extension — Full Wallet Contacts, Sats/Fiat Calculator & Advanced L1 On-Chain)
+
+- **Release Scope & Boundary:** **MVP 1.0** • `WalletPaymentPort`, `LocalPersistencePort`, `ExchangeRatePort`, `CoreProtocolEngine`, `SignerAndKeyCustodyPort`, `ClockPort` • **Blast-Radius Tier:** **Tier 1** (Verified Merchant anti-swap contact binding, Decision A2 Backup Gate & Spend PIN enforcement on L1 deposit/withdraw, `SatsFiatCalculator` exact arithmetic & `> 24h` stale suppression) / **Tier 2** (`WalletContacts` local search index).
+- **1. Deterministic Local `WalletContacts` Index (`LocalPersistencePort`):**
+  - Derived **100% locally on-device** (zero cloud contact sync, zero OS phonebook upload) by merging three authenticated local projections: (a) active Community `NIP-43` members' `kind:0` payment targets (`lud16`/`lud06`), (b) active **Verified Merchants** bound strictly to their Owner-signed pinned payout target, and (c) user's `NIP-02` follows' `kind:0` payment targets.
+  - **Anti-Swap Protection for Verified Merchants:** Every Verified Merchant entry MUST pass `CoreProtocolEngine` cross-verification against the shop's Owner-signed pinned payout target and `MERCHANT_PAYOUT_TARGET_CHANGED_WARN_HOURS = 72` (`NEG-03` / `SEC-P2-004`). Conflicting or unverified `kind:0` target swaps fail closed (`WALLET_PAYMENT_TARGET_MISMATCH` / `WALLET_PAYOUT_TARGET_RECENTLY_CHANGED`); plaintext `http://` LNURL targets remain blocked (`WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED`). Wiped cleanly on sign-out/community leave (`INT-09`).
+- **2. Pure Client-Side `SatsFiatCalculator` (`CoreProtocolEngine`):**
+  - Zero-I/O pure arithmetic module inside `CoreProtocolEngine` (`convertSatsToFiat`, `convertFiatToSats`) consuming `ExchangeRatePort` snapshots + `ClockPort` via deterministic integer/fixed-point math (zero cross-platform floating-point drift).
+  - Enforces §0.3 / `INT-04` rate guards: fresh `<= 3600s`, amber stale warning `3600s < age <= 86400s` (`EXCHANGE_RATE_STALE`), **`> 86400s` (`> 24h`) hard fiat suppression (`EXCHANGE_RATE_SUPPRESSED_24H` -> sats-only mode disabling fiat entry/conversion)**, and `> 5%` divergence hold (`EXCHANGE_RATE_DIVERGENCE_GUARD`).
+- **3. Advanced L1 On-Chain Deposit & Withdraw (`WalletPaymentPort`):**
+  - Routed exclusively through `WalletPaymentPort` behind an explicit `"Advanced / On-Chain Bitcoin"` wallet seam:
+    - `generateOnChainDepositAddress(account_ref, now_unix) -> { bip21_uri, bech32_address, min_confirmations_hint } | WALLET_BACKUP_REQUIRED`
+    - `estimateOnChainWithdrawFee(destination_address, amount_sats, fee_tier: "economy"|"standard"|"priority") -> { fee_sats, fee_ratio, dust_warning: boolean } | WALLET_ONCHAIN_ADDRESS_INVALID | WALLET_ONCHAIN_DUST_BELOW_MIN`
+    - `executeOnChainWithdraw(idempotency_key, destination_address, amount_sats, max_fee_sats, spend_unlock_token) -> { txid, status: "BROADCAST"|"PENDING_VERIFICATION"|"DEFINITELY_FAILED" }`
+  - **Mandatory Dual Security Gate:** BOTH L1 Deposit address generation (Receive) AND L1 Withdraw (Send) fail closed with **`WALLET_BACKUP_REQUIRED`** until Decision A2's 3-word BIP-39 backup check succeeds; L1 Withdraw additionally requires **mandatory Spend PIN / Biometric unlock** (`SignerAndKeyCustodyPort`, **never** eligible for `QUICK_ZAP_CAP_SATS` bypass), enforces `L1_EXIT_FEE_RATIO_WARN = 0.20` (`WALLET_DUST_EXIT_WARNING`), rejects malformed addresses (`WALLET_ONCHAIN_ADDRESS_INVALID`) and sub-dust outputs `< 546 sats` (`WALLET_ONCHAIN_DUST_BELOW_MIN`), persists `idempotency_key` prior to broadcast (`NEG-07` parity), and redacts raw addresses/txids/memos per Pillar R3.3.
+
+---
+
+### 5.5 `FE-05` (Release 1.1 Reserved Seam — `AiAssistantPort`, Tier-1 Privacy Firewall, Sandboxed Tools Hub & `NEG-14`)
+
+- **Release Scope & Boundary:** **Reserved Seam — Release 1.1 (Strictly Opt-In; Disabled/Unwired in MVP 1.0)** • `AssistantAndToolsContext` -> **`AiAssistantPort`** *(12th Domain Port, Reserved R1.1)* + **`CoreProtocolEngine`** *(Tier-1 AI Privacy Firewall)* + **`TelemetryAndRedactionPort`** *(Pre-Egress Scrubber)* • **Blast-Radius Tier:** **Tier 2** (`AiAssistantPort` provider adapter & Tools Hub launcher) guarded by **Tier 1 (Immutable — `HITL_REQUIRED` Always)** Privacy Firewall & R3.3 Pre-Egress Scrubber.
+- **1. Reserved `AiAssistantPort` Contract (Zero Provider Lock-In; Runtime/Provider Deferred to Release 1.1 ADR):**
+  - Contract: `queryCommunityAssistant({ trace_id, language_code, user_prompt_sanitized, opt_in_context_refs: ("public_classroom_lesson"|"community_calendar_event"|"verified_merchant_directory_entry")[], max_tokens }) -> { answer_plain_text, cited_context_refs[], status: "OK" | "AI_PRIVACY_FIREWALL_BLOCKED" | "AI_PROVIDER_UNAVAILABLE" }`.
+  - **Hard Acyclic Isolation & Zero-Secret Prohibition:**
+    - `AiAssistantPort` has **ZERO** architectural dependency or read access to `SignerAndKeyCustodyPort`, `WalletPaymentPort`, `MerchantDelegationPort`, `ModerationSafetyPort`, `NIP-17`/`NIP-59` DM stores, or `FE-02` private Classroom homework stores.
+    - Explicitly **FORBIDS** passing any key material, wallet balances/invoices/seeds, NWC secrets, `NIP-17` DMs, confidential reports, or private learner homework to any AI provider.
+    - **Strict Context Allowlist + Mandatory Pre-Egress Scrubber:** Permits **ONLY** user-opted-in sanitized community Classroom lessons, `NIP-52` community events, and Verified Merchant directory cards plus the user's explicit prompt, routed synchronously through **`TelemetryAndRedactionPort`'s 16-class Pillar R3.3 pre-egress scrubber** (plus private-DM/homework boundary guards) before any byte leaves the runtime. Any violation fails closed with **`AI_PRIVACY_FIREWALL_BLOCKED`** (`0 bytes` transmitted to any AI provider).
+  - **Graceful Degradation:** Disabled in MVP 1.0; when unavailable (`AI_PROVIDER_UNAVAILABLE`) in Release 1.1, 100% of core app workflows remain completely unaffected.
+- **2. Reserved Sandboxed Community Tools Hub (Zero Key/Wallet Bridge):**
+  - Curated directory of community-configured external utility links and isolated sandboxed webviews (e.g., town-centered BTCmap merchant discovery scoped to the community's coarse city/region viewport with **zero user GPS**, or community video-call rooms such as Jitsi/Meet links).
+  - **Hard Sandbox Boundary:** Launched strictly behind an external-link confirmation interstitial or isolated sandbox container with **zero bridge access** to `SignerAndKeyCustodyPort` (`NIP-07` injection disabled), `WalletPaymentPort`, `LocalPersistencePort`, or device geolocation APIs. Any bridge or geolocation probe fails closed with **`TOOLS_SANDBOX_BRIDGE_DENIED`** / `ZERO_GPS_VIOLATION`.
+- **Deterministic Negative Test — `NEG-14` (`AiAssistantPort` Tier-1 Privacy Firewall & Sandboxed Tools Hub Isolation):**
+  - Verified offline via `MockAiAssistantAdapter` + `WireEgressSpy` + `TelemetryAndRedactionPort` + `MockToolsSandboxSpy`: injecting (a) `BIP-39` mnemonic, `nsec1...`, `nostr+walletconnect://`, `BOLT11` invoice, `NIP-17` DM, or `FE-02` private homework context into `AiAssistantPort`, (b) any of the 16 Pillar R3.3 deny-list classes inside the user prompt, or (c) a keystore-signing, wallet-spend, or GPS-read bridge call from the Sandboxed Tools Hub container asserts **`0 bytes`** egress to the AI provider (`AI_PRIVACY_FIREWALL_BLOCKED`), **`0`** keystore/wallet/GPS accesses (`TOOLS_SANDBOX_BRIDGE_DENIED` / `ZERO_GPS_VIOLATION`), and **`0`** leaked R3.3 telemetry bytes — while sanitized opt-in lesson/event/merchant context + benign prompt succeeds deterministically.
+
+---
+
+### 5.6 `FE-06` (Phase 3 Platform Distribution Input — Resolves `OQ-008` Direction)
+
+Records the Human Operator's locked multi-surface distribution and key-custody posture entering [`PHASE_3_STACK_EVALUATION_MATRIX.md`](../planning/PHASE_3_STACK_EVALUATION_MATRIX.md) while keeping all concrete programming languages, cross-platform/native frameworks, databases, and SDK vendors strictly **`Deferred` until Phase 3 ADRs**:
+
+| Client Surface | Locked Distribution Posture | Mandatory Key Custody & Wallet Boundary (`OQ-008` Direction Resolved) | Phase 3 Stack Evaluation Constraint |
+|---|---|---|---|
+| **1. Installable Native Mobile App *(Primary)*** | **Android (direct APK sideload + Play Store)** & **iOS (App Store)**; emerging-market low-RAM & 2G/3G first. | Full non-custodial key custody strictly inside **OS Hardware-Backed Keystore (Android Keystore / StrongBox) & iOS Secure Enclave** behind `SignerAndKeyCustodyPort` + `WalletPaymentPort` (Decision A2 Hard Backup Gate mandatory). | Candidate stack MUST support native OS hardware keystore bindings, `FLAG_SECURE`, offline local persistence, deterministic CI harnesses, and lean APK/binary footprint. |
+| **2. Shared-Architecture Desktop App** | Native installable Desktop build sharing `CoreProtocolEngine` & Domain Port contracts with Mobile. | Separated Nostr & Wallet keys stored strictly inside **OS Native Keychain / Credential Vault** (zero plaintext disk storage; Decision A2 Hard Backup Gate mandatory). | Candidate stack MUST maximize shared zero-I/O `CoreProtocolEngine` & port reuse without duplicating Tier-1 protocol or wallet logic. |
+| **3. Shared-Architecture Web App** | Browser client sharing UI/application architecture with Mobile/Desktop (Steward Desk, Educator Studio, low-friction desktop web access). | **STRICT ZERO RAW BROWSER `IndexedDB` / `localStorage` WALLET SEED CUSTODY:** Web surface MUST authenticate and sign via **Paired Mobile Companion / `NIP-46` Remote Signer** (or external signer) with paired/remote wallet confirmation (`NIP-47` NWC over `NIP-44` or Mobile Companion approval) — **`0 bytes`** of raw `BIP-39` wallet seeds or unencrypted `nsec` ever persisted in browser storage. | Formally resolves the `OQ-008` Web/PWA `IndexedDB` wallet custody blocker; any Phase 3 candidate proposing raw browser wallet seed storage is automatically **`BLOCKED`**. |
+
+---
+
+### 5.7 Consolidated Feature Expansion Negative Tests (`NEG-13`–`NEG-14`) & Reconciled Port Inventory
+
+| Test ID | Scenario / Attack Vector | Target `FE-XX` / `INT-XX` & Ports | Key Deterministic Fault Modes Verified Offline |
+|---|---|---|---|
+| **`NEG-13`** *(Phase 2 Addendum — `FE-02`, `FE-03`)* | Role-Gated `NIP-29` Townsquare & Classroom Channel `REQ`+`EVENT` ACL Enforcement | `FE-02`, `FE-03`, `INT-05` • `RelayTransportPort` (`InMemoryFakeRelay`), `CoreProtocolEngine`, `LocalPersistencePort` | `neighbor` explicit `REQ` AND wildcard `REQ` return **`0`** events from `#program-mothers`, `#merchants`, and restricted cohort Classroom Q&A channels (`RELAY_CHANNEL_ACL_DENIED`); unauthorized `EVENT` to `#program-mothers`, `#merchants`, `#announcements`, or `NIP-23` `community-news` (`RELAY_NEWS_WRITE_DENIED`) fails closed; cross-role isolation (`program_member` vs. `verified_merchant`); homework addressed to unverified pubkey or plaintext feed fails closed (`CLASSROOM_HOMEWORK_RECIPIENT_INVALID`, `RELAY_SCOPE_LEAK_BLOCKED`) with Class B-2 `uploader_pubkey == null` & EXIF stripped; `quiz_schema_v1` HTML rejected (`CLASSROOM_QUIZ_SCHEMA_INVALID`) & drip locked via `ClockPort` (`CLASSROOM_DRIP_LOCKED`). |
+| **`NEG-14`** *(Phase 2 Addendum — `FE-05`)* | `AiAssistantPort` Tier-1 Privacy Firewall, Pre-Egress Redaction & Sandboxed Tools Hub Isolation | `FE-05`, `INT-07` • `AiAssistantPort` (`MockAiAssistantAdapter` + `WireEgressSpy`), `CoreProtocolEngine`, `TelemetryAndRedactionPort`, `MockToolsSandboxSpy` | Any attempt to pass `SignerAndKeyCustodyPort` secrets, `WalletPaymentPort` balances/invoices/NWC URIs, `NIP-17` DMs, `FE-02` private homework, or any of the 16 Pillar R3.3 deny-list classes into `AiAssistantPort` fails closed with **`AI_PRIVACY_FIREWALL_BLOCKED`** (`0 bytes` egress on wire spy); sanitized opt-in lesson/event/merchant context + benign prompt passes; Sandboxed Tools Hub webview/external link probes for keystore, wallet, or GPS fail closed with **`TOOLS_SANDBOX_BRIDGE_DENIED`** / `ZERO_GPS_VIOLATION` (`0` bridge accesses). |
+
+- **Reconciled Architecture Seam Totals Entering Phase 3:** **12 Domain Ports** (**11 MVP 1.0 Domain Ports** + **1 Reserved Release 1.1 Domain Port: `AiAssistantPort`**) + **Zero-I/O `CoreProtocolEngine`** + **4 Cross-Cutting Determinism Ports (`ClockPort`, `EntropyPort`/`IdGeneratorPort`, `LocalPersistencePort`, `TelemetryAndRedactionPort`)** + **14 Deterministic Offline Tier-1 Negative Suites (`NEG-01`–`NEG-14`)**.
 
 ---
 
 ### 4.5 Phase 2 Multi-Role Review Sign-Off (`author != verifier`)
 
-- **`architect` Contract Check *(Author)*:** **`PASS`** — Complete vendor-neutral contracts authored for `INT-01`–`INT-09`, all 11 domain ports + `CoreProtocolEngine` + 4 cross-cutting determinism ports, Decisions A1–A5 & Managed Relay-in-a-Box locked, Phase 2 Gate remediation sweep (`SEC-P2-001`, `SEC-P2-002`, `SEC-P2-004`, `SEC-P2-005`, `CR-P2-01`, `CR-P2-03`, `QA-P2-01`, `QA-P2-02`) applied and reconciled with `docs/ops/PHASE_2_INTEGRATION_OPS_AND_SLAS.md`, zero premature stack lock-in.
+- **`architect` Contract Check *(Author)*:** **`PASS`** — Complete vendor-neutral contracts authored for `INT-01`–`INT-09` plus §5 Feature Expansion Addendum (`FE-01`–`FE-06`), 12 domain ports (11 MVP 1.0 + 1 Reserved Release 1.1 `AiAssistantPort`) + `CoreProtocolEngine` + 4 cross-cutting determinism ports, Decisions A1–A5 & Managed Relay-in-a-Box locked, `NEG-01`–`NEG-14` specified, Phase 2 Gate remediation sweep (`SEC-P2-001`, `SEC-P2-002`, `SEC-P2-004`, `SEC-P2-005`, `CR-P2-01`, `CR-P2-03`, `QA-P2-01`, `QA-P2-02`) applied and reconciled with `docs/ops/PHASE_2_INTEGRATION_OPS_AND_SLAS.md`, zero premature stack lock-in (`FE-06` locks `OQ-008` platform posture cleanly into Phase 3).
 - **`security-auditor` PII, Auth & Abuse Review *(Independent Verifier — Veto Holder)*:** `PENDING`
 - **`qa-strategist` Mockability, Determinism & Constants Review *(Independent Verifier — Veto Holder)*:** `PENDING`
 - **`deploy-ops` SLA, Backup, Secret & Ops Review *(Independent Verifier)*:** `PENDING`

@@ -1,6 +1,6 @@
 # Phase 1 UX Architecture, Core User Flows & Community Safety Spec
 
-- **Status:** `Updated — Phase 2 Policy Decisions Locked (A1, A2, A3, A4, A5), OQ-UX-05 Closed & QA-P1-03 Closed`
+- **Status:** `Updated — Phase 2 Policy Decisions Locked (A1–A5), OQ-UX-05 & QA-P1-03 Closed, Pre-Phase-3 6-Tab Shell & Feature Expansion (§6) Locked`
 - **Owner:** `design` (Exclusive Write Path: `docs/design/**`)
 - **Reviewers Required:** `architect` (feasibility & API/relay state needs), `security-auditor` (re-verification of `SEC-P1-001` through `SEC-P1-008` & Phase 2 policy UX controls), `qa-strategist` (closure verification of `QA-P1-03` & observable orthogonal state acceptance criteria), **Human Operator** (confirmed Phase 1 & Phase 2 policy decisions locked below)
 - **Policy Compliance:** Strictly **tech-stack-open** (zero UI frameworks, CSS libraries, component kits, or vendor SDKs locked prior to Phase 3 ADRs). Aligns with [`PHASE_1_DISCOVERY.md`](../planning/PHASE_1_DISCOVERY.md), [`DESIGN_AND_SAFETY_PRINCIPLES.md`](DESIGN_AND_SAFETY_PRINCIPLES.md), [`SECURITY_BASELINES.md`](../security/SECURITY_BASELINES.md), [`PHASE_1_THREAT_MODEL.md`](../security/PHASE_1_THREAT_MODEL.md), and insights from [`LEGACY_AUDIT_BITCOIN_BABIES_DASHBOARD.md`](../planning/LEGACY_AUDIT_BITCOIN_BABIES_DASHBOARD.md).
@@ -34,6 +34,8 @@
 ## 1. Mobile-First & Desktop Information Architecture (IA)
 
 ### 1.1 Responsive Navigation Blueprint
+
+> **Pre-Phase-3 Superseding Navigation Baseline:** The earlier 5-slot mobile thumb bar (`Townsquare | Market | Pay/Scan | Classroom | Wallet`) documented below is **superseded** by the locked **6-Tab Pubky-Style Mobile Icon-Only Dock + Desktop Sidebar** (`Home | Market | Classroom | Townsquare | Wallet | Settings`, plus reserved 7th slot `Workshop` for Release 1.1) specified in **[§6 Updated 6-Tab Shell & Feature Expansion UX Spec (Pre-Phase-3 Baseline)](#6-updated-6-tab-shell--feature-expansion-ux-spec-pre-phase-3-baseline)**. All security, role-isolation (`A1`–`A5`), privacy, and accessibility contracts established in §§1–5 carry forward unchanged into §6.
 
 ```mermaid
 flowchart TD
@@ -605,3 +607,248 @@ Per `.agents/rules/30-design-and-ux.md`, the following friction checkpoints MUST
 ### 5.3 Remaining Open Questions Requiring Resolution
 
 *None (`0` open UX questions remaining for Phase 2 — `OQ-UX-05` is resolved and locked in §5.1 above per `OQ-007`, alongside all prior Phase 1 & Phase 2 UX decisions).*
+
+---
+
+## 6. Updated 6-Tab Shell & Feature Expansion UX Spec (Pre-Phase-3 Baseline)
+
+> **Superseding Pre-Phase-3 Baseline:** This section locks the **9 Pre-Phase-3 Product & UX Decisions** into a stack-agnostic, WCAG 2.1 AA compliant specification. It supersedes the earlier 5-slot mobile thumb bar in §1.1 with a **Pubky-Style 6-Tab Mobile Icon-Only Dock + Desktop Sidebar** while preserving **100% of locked Phase 1–2 security, privacy, and role-isolation invariants** (`A1`–`A5`, `SEC-P1-001`–`SEC-P1-008`, `OQ-007` strict reporter-blind moderation, and `QA-P1-03` orthogonal `view-state` + `connectivity-state` observability).
+
+### 6.1 Pubky-Style 6-Tab Mobile Icon-Only Dock, Consistent `+` FAB & Desktop Sidebar (+ Reserved 7th Tab `Workshop`)
+
+```mermaid
+flowchart TD
+    Shell["Active Community Context Anchor (Community Switcher + Relay Health + Blind Push Bell)"]
+    Shell --> MobDock["Mobile Bottom Dock (6 Icon-Only Slots, Safe-Area Aware, >= 44x44px Targets)"]
+    Shell --> DeskRail["Desktop Persistent Left Sidebar (Icons + Labels + Role Workspaces)"]
+
+    MobDock --> T1["1. Home (Role-Adaptive 6-Card Grid)"]
+    MobDock --> T2["2. Market (3 Sub-Tabs + Unified Search + Consistent '+' FAB)"]
+    MobDock --> T3["3. Classroom (Full LMS: Drip Locks, Quiz, E2EE Homework, Q&A, NIP-58)"]
+    MobDock --> T4["4. Townsquare (Community Channels + International + NIP-17 DMs + '+' FAB)"]
+    MobDock --> T5["5. Wallet (Scan/Pay, Receive, Contacts, History, Calculator, POS, L1)"]
+    MobDock --> T6["6. Settings (7 Sections + WCAG AA Themes & Widget Toggles)"]
+
+    DeskRail --> DT["Primary 6 MVP Tabs (Home | Market | Classroom | Townsquare | Wallet | Settings)"]
+    DeskRail --> DRes["Reserved 7th Slot (Release 1.1): Workshop (Community Tools Hub + Opt-In AI)"]
+    DeskRail --> DWork["Multi-Pane Role Workspaces: Educator Studio & Review Queue | Merchant Dashboard & POS | Steward Desk"]
+```
+
+#### Mobile Bottom Dock Contract (Pubky-Style 6-Tab Shell)
+- **Six Side-by-Side Icon-Only Slots (Fixed Order, Left-to-Right in LTR / Automatically Mirrored in RTL `ur`):**
+  1. `Home` — Role-adaptive Nostr-native dashboard card grid.
+  2. `Market` — Unified search + `Deals / Discounts`, `Products Grid`, and `Merchants` sub-tabs.
+  3. `Classroom` — Full LMS courses, drip-locked lessons, quizzes, E2EE homework, Q&A, and `NIP-58` certificates.
+  4. `Townsquare` — Discord/Buzz-style `NIP-29` Community Channels, `International` feed, and `NIP-17` E2EE `DMs`.
+  5. `Wallet` — Circular-economy Lightning/Spark wallet, Contacts, History/Receipts, Calculator, POS toggle, and L1 On-Chain.
+  6. `Settings` — Profile, Backup Kit, Relays/Communities, Owner-Only Merchant Settings, Localization/Widgets, Blind Push/Privacy, and WCAG AA Appearance.
+- **Ergonomics & WCAG 2.1 AA Compliance for Icon-Only Navigation:**
+  - **Safe-Area Inset Awareness:** Dock padding dynamically clears bottom OS gesture bars and rounded screen corners without shrinking touch targets.
+  - **Touch Targets:** Every icon slot enforces **`>= 44x44` logical px** (`touch.targetMin`) across narrow viewports (`320px–390px`), with clean horizontal distribution and zero hit-target overlap.
+  - **Accessible Naming & Optional Label Aid:** Every icon-only slot MUST expose an explicit localized accessible name (`aria-label` equivalent, e.g., `"Home"`, `"Market"`, `"Classroom"`, `"Townsquare"`, `"Wallet"`, `"Settings"`, appending unread/alert state such as `"Townsquare, 3 unread messages"`). Users who prefer visible labels can enable `"Show Dock Labels"` in `Settings -> Appearance`.
+  - **Non-Color Active Indicator Pill (`nav.activePill`):** Active tab combines a distinct rounded pill container behind the icon, filled/bold icon weight (vs. outline for inactive tabs), and semantic `aria-current="page"` state—100% distinguishable in grayscale.
+  - **Counter-Pay Ergonomics Preserved:** With the center quick-scan slot retired in favor of the clean 6-tab dock, 1-tap `Scan / Pay` remains immediately reachable from the **Home** `Wallet Widget`, the **Wallet** tab header, and any Verified Merchant card in **Market** (all enforcing Decision `A2` Wallet-Activation Gate).
+- **Consistent Floating `+` Primary Create FAB:**
+  - Rendered at the exact same anchored screen position (`inline-end` above the mobile bottom dock, safe-area aware, automatically mirrored to the left edge in RTL `ur`, `>= 48x48` logical px touch target with `aria-label` describing the exact contextual action) on:
+    - **`Market` Tab:** `aria-label="Add Product or Offer"` — opens `Add Product / Offer` composer (Residents create P2P `Member Listing`; `merchant_owner` and `shop_manager` choose P2P Listing, Shop Catalog Product, or Merchant Discount Campaign subject to `A5` quotas; hidden/disabled for `cashier_pos`).
+    - **`Townsquare` Tab:** `aria-label="New Note or Post"` — opens context-scoped composer locked strictly to the active view (`Community` writable channel, `International` public feed with public-scope gate, or `New Encrypted Message` when on `DMs`). Hidden/disabled with an accessible notice when viewing read-only `#announcements` as a non-Steward.
+  - Focus traps cleanly inside the opened create sheet and restores focus to the `+` FAB on close/cancel.
+
+#### Desktop Persistent Left Sidebar & Multi-Pane Role Workspaces
+- **Persistent Left Sidebar (Collapsible to Icon Rail on Medium Viewports):**
+  - Top: **Community Switcher** (active community context anchor, unread badges, currency tag, `+ Join / Launch Community`).
+  - Primary Nav: Icons **plus** visible text labels for all **6 MVP Tabs** (`Home`, `Market`, `Classroom`, `Townsquare`, `Wallet`, `Settings`).
+  - Reserved 7th Navigation Slot (Release 1.1): Visual architectural placeholder for **`Workshop`** (hidden or cleanly disabled behind a feature flag in MVP 1.0 so navigation stays uncluttered).
+  - Role Workspace Shortcuts (rendered only when granted in the active community): **Educator Studio** (with integrated **Educator Review Queue**), **Merchant Dashboard / POS** (`merchant_owner`, `shop_manager`, `cashier_pos` scoped strictly per `A1`), and **Steward Desk**.
+- **Multi-Pane Adaptive Layouts (Desktop):**
+  - **Educator Studio:** 3-pane workspace — Course/Cohort Outline & Review Queue Switcher (`inline-start`) + Block Lesson Editor or Homework Submission List (`center`) + Translation/Upstream Diff Preview OR Student Homework Grading Inspector (`inline-end`).
+  - **Merchant Dashboard:** Storefront/POS Controls (`inline-start`) + Active Offers/Listings/Staff Management (`center`) + Live Settlement Feed / Counter Receipt Preview (`inline-end`).
+  - **Steward Desk:** Reporter-Blind Queue / Invites / Audit Log (`inline-start`) + Ticket Inspection & High-Friction Confirmation Pane (`inline-end`).
+- **Updated Desktop Keyboard Shortcuts (Discoverable via `?`):** `G` then `H` (Home), `M` (Market), `C` (Classroom), `T` (Townsquare), `W` (Wallet), `S` (Settings); `N` invokes context-aware `+` FAB create; `/` focuses search; `Esc` closes sheets/modals with focus restoration.
+
+---
+
+### 6.2 Home Tab (Role-Adaptive Card Grid — No Drag-and-Drop in MVP)
+
+- **Layout Contract:** Clean, predictable responsive card grid (single-column stack with compact 2-up paired summary cards where space allows on mobile; 2–3 column masonry-free grid on desktop). **Strictly no drag-and-drop card reordering in MVP 1.0**—card ordering is deterministic and accessibility-safe, while every card is individually toggleable on/off inside `Settings -> Language, Currency & Home Widget Toggles`.
+- **6 Nostr-Native Home Cards:**
+  1. **`Wallet Widget`:** Displays dual Local Fiat + Sats balance, **1-Tap Hide Balance** (`privacy.balanceHidden`, `aria-pressed`), backup status pill (or persistent **`Wallet Locked (Backup Required)`** activation prompt when `A2` is incomplete), and two 1-tap action buttons: **`Quick Scan / Pay`** and **`Receive`** (both routed through the Hard Non-Skippable Wallet-Activation Gate if locked).
+  2. **`My Shop` (Role-Adaptive Visibility — Zero Privilege Bleed):** Rendered **exclusively** for `merchant_owner`, `shop_manager`, and `cashier_pos` in the active community (completely omitted from the rendered view hierarchy for Residents, Probation Members, and Unjoined Visitors):
+     - *`merchant_owner`:* 1-tap **Open Merchant POS**, active discount campaign count (`e.g., 2/3 active`), quick links to **Manage Shop Staff** & Shop Catalog.
+     - *`shop_manager`:* Persistent `Shop Manager · No Spend Access` pill, 1-tap **Receive-Only POS**, and quick links to Shop Listings & Merchant Discounts (zero treasury totals, spend controls, payout edits, or staff controls).
+     - *`cashier_pos`:* Persistent `Receive-Only POS` pill, 1-tap **Open Cashier POS**, and current-shift incoming payment count only.
+  3. **`Events Widget` (`NIP-52`):** Displays next 2–3 upcoming local community meetups, workshops, and market days published as `NIP-52` calendar events on the active Community Relay (locale-formatted date/time, neighborhood/area text tag with zero GPS, RSVP status pill, and 1-tap `"View All Events"`).
+  4. **`Agenda Widget` (`NIP-52`):** Personal chronological schedule combining the member's RSVP'd `NIP-52` events with upcoming enrolled Classroom **drip-schedule unlock dates** and **homework target dates**. Strictly local/private to the user (never broadcasts private program cohort enrollment to public relays).
+  5. **`Bitcoin Price Widget`:** Shows `1 BTC` and a practical everyday unit (e.g., `1,000 sats`) in the active Local Fiat Currency with clear rate-age timestamp (`"Updated 4m ago"`), 1-tap shortcut into Wallet's **Sats <-> Local Fiat Calculator**, and non-color amber `degraded` caution badge if cached rate is `> 60 min` old.
+  6. **`News Widget` (`NIP-23`):** Displays recent local Community Relay `NIP-23` long-form announcements, newsletters, and featured Educator literacy articles with verified publisher/author attribution and offline cached preview.
+
+---
+
+### 6.3 Market Tab (3 Sub-Tabs + Unified Search + `+` FAB)
+
+- **Unified Top Search Bar:** Single persistent search input pinned above the sub-tabs that queries **both products/deals AND merchants** simultaneously, returning clearly grouped sections (`Deals`, `Products`, `Verified Merchants`), clear-query button (`aria-label="Clear search"`), and optional neighborhood/area text filter chips (**strictly zero GPS proximity search** per `SEC-P1-002`).
+- **3 Clean Sub-Tabs (Accessible `tablist` with Keyboard Arrow Support & Non-Color Active Underline):**
+  1. **`Deals / Discounts`:** Verified Merchant discount campaigns featuring live **`NIP-40` countdown badges** (clock icon + human-readable remaining time, e.g., `"Ends in 2d 6h"`; transitions deterministically to `"Offer Ended"` offline via local clock), dual Local Fiat + Sats pricing, protected `Verified Merchant` badge, and relay-enforced `A5` anti-spam quotas (default 3 active/shop, 1 Townsquare broadcast / 24h, max 30 days).
+  2. **`Products Grid`:** Responsive 2-column mobile / multi-column desktop grid combining Peer-to-Peer (`Member Listing`) and Merchant shop catalog items. Includes:
+     - Horizontal **Category Filter Chips** (`All`, `Food & Groceries`, `Baby & Family`, `Crafts & Goods`, `Services`, `Favorites`).
+     - **`Available` / `Sold` Status Filter** plus non-color card badges (`market.statusAvailable` checkmark + `"Available"` vs. `market.statusSold` strikethrough/tag + `"Sold"`).
+     - Client-side EXIF-stripped photos respecting Low-Bandwidth tap-to-load placeholders.
+  3. **`Merchants`:** Directory of Steward-verified local shops operating under decoupled Business Nostr Identities (`A1`). Each card displays the protected `Verified Merchant` badge, business area tag, category, catalog preview count, and taps into the full **Merchant Storefront** (catalog + active `NIP-40` deals + business hours).
+- **Direct Card & Detail Actions:**
+  - **1-Tap `NIP-17` DM:** Launches an end-to-end encrypted `NIP-17 / NIP-59` private chat with the seller or merchant pre-contexted with the listing/deal reference (retains first-contact unverified shield for P2P sellers and strictly bans `NIP-04`).
+  - **Direct Anti-Swap `Pay` Button (Verified Merchants Only):** Available directly on Verified Merchant cards, Merchant Storefronts, and Deal details—launches the **Anti-Swap Checkout Gate** (`SEC-P1-004`) bound to the merchant's Steward-signed HTTPS `LNURL` / Spark payout target (never exposed for unverified P2P listings without explicit manual invoice review; strictly routed through `A2` Wallet-Activation Gate if wallet is locked).
+  - **Favorites (`NIP-51`):** Accessible 1-tap bookmark toggle (`aria-pressed`, non-color filled vs. outline star/heart icon) persisted in the member's private/encrypted **`NIP-51` Favorites list** so saved merchants, deals, and products sync privately across devices without revealing shopping habits publicly.
+- **Consistent `+` Primary Create FAB:** Opens `Add Product / Offer` (P2P Listing for Residents; choice of P2P Listing, Shop Product, or Merchant Discount Campaign for `merchant_owner` and `shop_manager`; hidden/blocked for `cashier_pos`).
+
+---
+
+### 6.4 Classroom Tab (Full LMS UX in MVP 1.0 + Educator Review Queue)
+
+MVP 1.0 elevates Classroom from a simple content viewer into a complete, offline-resilient, privacy-preserving **Federated LMS**:
+
+- **Classroom Cards Home View:**
+  - Grouped clearly into **My Enrolled Cohorts (Role-Gated)** (e.g., *Bitcoin Babies* cohort, scoped strictly to Community Relay + cohort role, never leaked publicly) and **Open Community Courses** (available to all joined members; approved samples optionally exposed as `Public Classroom Preview` on the 7-Field Directory Card).
+  - Every card displays protected **Verified Publisher Attribution** (`Canonical Curriculum Publisher` vs. `Verified Local Educator`), non-color completion progress bar + text (`"3 of 8 lessons · 38%"`), offline download pill (`"Saved Offline"`), and (for Educators) the `status.upstreamUpdated` badge (`A4`).
+- **Inside Each Classroom (3 Inner Tabs: `Lessons`, `Q&A`, `Certificate / Progress`):**
+  1. **Lesson List with Week-by-Week Drip-Schedule Lock Badges:**
+     - Organized into weekly/module sections (`Week 1`, `Week 2`, ...).
+     - Unlocked lessons show completion checkmark, audio duration, offline status, and homework status pill.
+     - Upcoming drip-scheduled lessons display a prominent non-color **drip-schedule lock badge** (`lms.dripLocked` — padlock icon + explicit unlock schedule, e.g., `"Unlocks Week 3 · Mar 18"`). Locked lessons remain keyboard-focusable and announce their exact unlock date/week to screen readers without dead taps or cryptic errors.
+  2. **Offline-First Lesson Reader (`SHA-256` Verified):**
+     - **Offline Download Toggle:** Downloads lesson text, EXIF-stripped images, compressed audio, and **flattened static PDF handouts** with deterministic **SHA-256** integrity verification (`SEC-P1-005` / `INT-03`; active/scripted PDFs, SVG, HTML, JS, and video blocked fail-closed).
+     - **Persistent Audio Player:** Local-language voice-over with play/pause, `-15s`/`+15s` skip, playback speed, transcript drawer, and strictly **LTR timeline scrubber** (even in RTL `ur`).
+     - **Static PDF Viewer:** Built-in accessible reader for flattened static non-scripted PDF handouts with zoom, page navigation, and offline support.
+  3. **Inline Self-Check Multiple-Choice Quiz:**
+     - Embedded directly inside the lesson flow using accessible radio-group semantics (`fieldset`/`legend` equivalents).
+     - Provides instant non-color feedback (`[Correct]` checkmark + explanation OR `[Try Again]` caution icon + hint) via a `polite` screen-reader live region; supports unlimited offline retries and syncs completion automatically on reconnect.
+  4. **Homework Submission Sheet (`Submitted -> Reviewed -> Passed`):**
+     - Accessible from lessons requiring educator-verified practice/reflection.
+     - Supports **three safe input modalities** (single or combined):
+       - **Text Response** (continuously autosaved locally while offline/online),
+       - **EXIF-Stripped Photo** (client-side EXIF stripping + inline `safety.exifStripped` cue + safe raster MIME check, encrypted client-side via **Blossom Class B-2** per `A3`), and/or
+       - **Voice Recording** (built-in mic recorder with live timer, pause/play review, retake, and compressed audio upload encrypted client-side via **Blossom Class B-2**).
+     - **End-to-End Encrypted Delivery (`NIP-17 / NIP-59` + Blossom Class B-2):** Homework submissions are encrypted directly to the Cohort Educator key(s)—never posted to public feeds or unencrypted relay logs, protecting learner and family privacy.
+     - **Deterministic Learner Status Tracker (Non-Color Icon + Text):**
+       - `Draft` (saved locally) -> `Submitted` (`lms.homeworkSubmitted` — sent E2EE to Educator Review Queue) -> `Reviewed` (`lms.homeworkReviewed` — private E2EE Educator feedback received; if revision requested, allows clean resubmission) -> `Passed` (`lms.homeworkPassed` — educator verified).
+  5. **Per-Classroom `NIP-29` Q&A Tab:**
+     - Dedicated course/cohort discussion feed bound strictly to that Classroom's `NIP-29` group (role-gated cohorts remain strictly closed to cohort learners & educators; zero 1-click cross-posting to International).
+     - Educator responses carry protected `Verified Local Educator` badges and support pinned `"Helpful Answer"` markers plus confidential `NIP-17` moderation reporting.
+  6. **`NIP-58` Certificate / Badge Award Screen:**
+     - Automatically unlocks once required lessons, quizzes, and homework statuses reach `Passed` and the Educator signs the completion award.
+     - Displays Course Title, Verified Issuer Attribution, Completion Date, cryptographic signature summary, and an accessible celebration view (static/zero-motion under OS Reduced Motion).
+     - **Privacy-First Visibility Control:** Defaults to **`Keep Private in My Classroom`** with an explicit opt-in toggle to **`Display on Community Profile`**—**never** auto-published to International public relays so maternal/program beneficiary status cannot leak globally.
+- **Educator Review Queue Pane (Desktop & Mobile Educator Studio):**
+  - Integrated directly inside **Educator Studio** alongside the Block Lesson Editor & Upstream Sync (`A4`).
+  - **Desktop Multi-Pane:** Cohort/Lesson Filter Rail (`inline-start`) -> Submission Queue List filtered by `Needs Review` / `Reviewed` / `Passed` (`center`) -> **Grading Inspector** (`inline-end`) displaying decrypted learner text, inline audio playback, EXIF-stripped photo preview, plain-language private E2EE feedback composer (text or voice), 1-tap **`Request Revision (Mark Reviewed)`** or **`Mark Passed`** controls, and **`Issue Signed NIP-58 Certificate`** action (single or cohort batch confirmation).
+  - **Mobile Parity:** Clean queue list -> full-screen Grading Inspector drill-down with keyboard and focus-restoration parity.
+
+---
+
+### 6.5 Townsquare Tab (Discord/Buzz-Style Channels + International + DMs)
+
+- **Persistent Top 3-Way Scope Switcher (High-Contrast Segmented Bar with Distinct Scope Icon + Label):**
+  1. **`Community` (Default — `scope.community.accent` + `scope.community.icon`):**
+     - **Discord/Buzz-Style `NIP-29` Channel Navigation:**
+       - *Mobile:* Active `#channel-name` header pill opens a clean slide-over **Channel Drawer** (`inline-start`, mirrored in RTL `ur`, trapping focus and restoring on close) showing unread indicators and channel lock icons.
+       - *Desktop:* Persistent collapsible **Channel Rail** (`inline-start`) beside the active channel timeline and thread detail pane.
+     - **Explicit Open vs. Role-Gated Private Channel Partitioning:**
+       - **Open Community Channels:** e.g., `#general`, `#announcements` (read-only for non-Stewards; displays `"Only Community Stewards can post in #announcements"`), and `#discounts` (syndicated Verified Merchant `NIP-40` offers).
+       - **Role-Gated Private Channels:** e.g., `#program-mothers` (Program Participants + Educators) and `#merchants` (Verified Merchants + `shop_manager` coordination)—indicated with a non-color padlock icon + role pill; hidden from unauthorized members, with unauthorized deep links returning neutral `permission-denied` without leaking channel topics, participant lists, or message snippets.
+     - **In-Channel Filter Chips:** Compact horizontally scrollable filter row pinned below the channel header: `All` | **`Discounts`** | **`Photos`** | **`Pinned`** (accessible toggle chips using `aria-pressed`, non-color active fill + checkmark, keyboard navigable, 1-tap reset to `All`).
+  2. **`International` (`scope.international.accent` + `scope.international.icon`):**
+     - Classic Nostr follow feed from configured public relays.
+     - **Persistent Public Warning Banner:** Slim non-dismissible scope header (`"International · Public Worldwide — Posts here are permanent and visible outside [Community Name]"`).
+     - **Zero 1-Click Private-to-Public Cross-Posting (`SEC-P1-003`):** Retains strict prohibition against 1-click sharing or quote-reposting from any `NIP-29` Community channel, cohort, or Classroom Q&A to International, alongside mandatory confirmation gates before first-time public text posts and every International media post.
+  3. **`DMs` (`NIP-17 / NIP-59` E2EE + Unread Badge):**
+     - Promoted directly into the Townsquare top switcher with a non-color **Unread Count Badge** (pill + numeric count + screen-reader label `"Direct Messages, 2 unread"`).
+     - Enforces `NIP-17 / NIP-59` E2EE exclusively (strict `NIP-04` ban), Blossom Class B-2 client-side E2EE media attachments, and first-contact unverified DM safety shield.
+- **Consistent `+` Primary Create FAB:**
+  - Anchored identically to `Market` (`inline-end` above dock): opens `New Note / Post` pre-locked to the current writable `NIP-29` channel (with scope indicator pill), `New Public Post` on `International`, or `New Encrypted Message` on `DMs`. Disabled/hidden on read-only channels (`#announcements` for non-Stewards).
+
+---
+
+### 6.6 Wallet Tab (Full Circular-Economy Wallet)
+
+- **Top Balance & Privacy Card:**
+  - Prominent dual **Local Fiat + Sats** balance (strict LTR numerals even in RTL `ur`), **1-Tap Hide Balance** toggle (`privacy.balanceHidden`, `aria-pressed`), Two-Part Sovereign Backup Kit pill, and persistent **`Wallet Locked (Backup Required)`** activation banner whenever Decision `A2` onboarding backup has not yet been completed.
+- **Primary Action Bar (`Scan / Pay` & `Receive`):**
+  - High-contrast `>= 48x48px` primary action buttons.
+  - **Hard Non-Skippable Wallet-Activation Gate (`A2`):** Tapping **either** `Scan / Pay` **or** `Receive` while locked immediately launches the 12-word + 3-word verification flow (zero sats receivable or sendable until completed).
+- **Contacts Tab / Strip (2-Tap Circular-Economy Pay):**
+  - Compact quick-pay horizontal strip on Wallet Home plus an expandable full **`Contacts`** sub-view grouped into **Verified Merchants** (protected `Verified Merchant` badge + bound payout target), **Community Neighbors**, and **Nostr Follows**.
+  - **2-Tap Pay Flow:** Tap Contact -> enter Local Fiat or Sats amount & confirm inside the **Anti-Swap Checkout Gate** (`SEC-P1-004`, showing verified vs. unverified status, fee cap, rate age, and Spend PIN prompt above micro-limits).
+- **Transaction & Zap History (Counter Receipts + `Pending Verification`):**
+  - Unified chronological ledger combining in-store payments, incoming/outgoing Lightning transfers, and **`NIP-57` Zaps** (linked context to Townsquare post/author when applicable; masked cleanly when Hide Balance is active).
+  - **1-Tap Counter Receipt:** Tapping any settled outgoing payment opens a high-contrast, full-screen **Counter Receipt** displaying Shop/Recipient Name, Verified Merchant badge, bold Local Fiat + Sats paid, exact timestamp, and settled checkmark—legible outdoors across a shop counter.
+  - **`Pending Verification` Rows (`view-state="pending-verification"`):** Any in-flight payment or Zap interrupted by network drop renders with a locked amber clock icon + `"Pending Verification — Checking status"` badge (blocking duplicate accidental resends) with manual `"Check Status"` and automatic reconciliation on reconnect.
+- **Built-In Sats <-> Local Fiat Calculator:**
+  - 1-tap accessible modal/drawer directly from Wallet (and linked from Home's `Bitcoin Price Widget`).
+  - Bidirectional real-time conversion between **Local Fiat**, **Sats**, and **BTC** (all numeric fields strictly LTR-isolated), displays rate timestamp + `> 60 min` stale-rate `degraded` caution, and provides 1-tap **`Use to Pay`** or **`Use to Request (Receive)`** handoff.
+- **Quick Merchant POS Toggle (Role-Gated per `A1`):**
+  - Rendered **exclusively** for `merchant_owner`, `shop_manager`, and `cashier_pos` as a clear mode switch in the Wallet header (`"Open Merchant POS"` / `"Open Receive-Only POS"`), enforcing strict role isolation (`cashier_pos` and `shop_manager` never view treasury spend controls or payout-target edits).
+- **Advanced On-Chain L1 Deposit / Withdraw (Spend PIN Gated):**
+  - Collapsed under an explicit **`Advanced · On-Chain (L1)`** disclosure section so everyday Lightning/Spark users are never overwhelmed by base-layer complexity.
+  - **Strict Security Gate:** Requires **both** `A2` Wallet-Activation Gate unlocked **AND** fresh **Separate Wallet Spend PIN / Biometric authentication** before revealing L1 Withdraw controls (and displays plain-language fee & confirmation guidance: *"On-chain L1 transactions take ~10–60 minutes and incur Bitcoin network mining fees"*).
+  - *L1 Deposit:* Displays LTR-isolated Bitcoin on-chain address + high-contrast QR (`surface.qrQuietZone`) + copy confirmation + minimum deposit guidance.
+  - *L1 Withdraw:* Validates Bitcoin address format, displays explicit network fee tier estimate (`Economy` / `Standard`) in Local Fiat + Sats, warns on dust/high-fee ratios, and requires a high-friction confirmation sheet before broadcast.
+
+---
+
+### 6.7 Settings Tab & Lightweight WCAG AA Themes/Backgrounds (MVP 1.0)
+
+Structured into **7 clear sections** (single-column grouped menu on mobile; left category rail + detail pane on desktop):
+
+1. **Profile:** Editable display name, optional client-side EXIF-stripped avatar, personal bio, protected role badges summary (read-only), and clear scope note distinguishing public Nostr profile fields (`kind: 0`) from private community attributes.
+2. **Wallet & Backup Kit:** Two-Part Sovereign Backup Kit health (`0/2`, `1/2`, `2/2` — Part 1: 12-Word Wallet Recovery behind Spend PIN + screenshot/clipboard block; Part 2: `NIP-49` `ncryptsec` QR/printable card), Separate Wallet Spend PIN / Biometric Lock settings, Default Hide Balance on Launch toggle, and micro-zap Spend PIN limit.
+3. **Nostr & Communities:** Relay status & custom `wss://` relay configuration (`NIP-11` capability check), **Switch Community**, **Join Community** (QR / Neighbor Vouch / 7-Field Directory Card), **Launch a New Community** wizard, External Signer pairing, and Role Workspace shortcuts (`Educator Studio`, `Steward Desk` when granted).
+4. **Merchant Settings (`merchant_owner` Only):** Strictly **hidden and inaccessible** (`permission-denied`) for `shop_manager`, `cashier_pos`, and Residents (`A1`). Houses Business Nostr Identity profile, Spend-PIN-gated **Payout Target** configuration, **Manage Shop Staff** (`cashier_pos` & `shop_manager` pairing + 1-tap revocation), and Merchant verification status.
+5. **Language, Currency & Home Widget Toggles:**
+   - Language picker (`en`, `fr`, `sw`, `ur` with immediate RTL flip for `ur`),
+   - Display Local Fiat Currency override (`KSH`, `BIF`, `PKR`, `USD`, `EUR`, `ZAR`, etc.),
+   - Low-Bandwidth / Data-Saver Mode toggle,
+   - **Home Widget Toggles:** Independent accessible switches (`role="switch"`, `aria-checked`) for all 6 Home cards (`Wallet Widget`, `My Shop` [visible only for merchant/staff roles], `Events Widget`, `Agenda Widget`, `Bitcoin Price Widget`, `News Widget`).
+6. **Notifications (Blind Push) & Privacy / Blocked:**
+   - Global **Blind Push Notifications** toggle (explaining zero-content lock-screen wakeups per `SEC-P1-006`) + per-community & category mute controls,
+   - **Muted & Blocked Accounts** list (with honest Nostr protocol scope explanation + 1-tap Unmute/Unblock),
+   - Confidential Moderation Notices & **Member Appeals** status log,
+   - Destructive **Sign Out / Wipe Local Device** (strictly gated behind explicit confirmation of both parts of the Two-Part Sovereign Backup Kit).
+7. **Appearance (Lightweight WCAG AA Themes & Static Backgrounds — MVP 1.0):**
+   - **Color Scheme Selector:** `Light` | `Dark` | `System`.
+   - **Curated Lightweight Contrast-Safe Themes & Static Backgrounds (`theme.surfaceContrastSafe`):** Small curated palette of stack-agnostic semantic themes and ultra-light static surface textures/patterns engineered so every text/card/button pairing mathematically maintains **WCAG 2.1 AA contrast (`>= 4.5:1` normal text, `>= 3.0:1` UI & large text)**.
+   - **Community Accent Toggle:** Optional `"Adapt to Active Community Accent"` switch applying safe community brand accents without ever compromising `scope.community` vs. `scope.international` distinction or QR contrast (**`surface.qrQuietZone` strictly remains dark-on-light across all themes and backgrounds**).
+   - **Navigation & Motion Accessibility Controls:** `"Show Labels on Mobile Dock"` toggle (optional text labels under the 6 mobile dock icons) and explicit reflection of OS Reduced Motion preference.
+   - **Explicit Deferral to Release 1.1:** Animated **"Living Backgrounds"** are **out of MVP 1.0** and deferred to **Release 1.1**. When introduced in Release 1.1, they MUST default to **automatic off** whenever OS **Reduced Motion**, **Low-Power / Battery Saver**, or **Low-Bandwidth Mode** is enabled.
+
+---
+
+### 6.8 Release 1.1 Reserved Tab (`Workshop`) — Visual & Privacy Placeholder Spec
+
+To keep MVP 1.0 uncluttered while reserving a clean architectural home for post-MVP circular-economy tools:
+- **Placement:** Reserved as the **7th navigation slot** (`Workshop`) in the Desktop Sidebar and Release 1.1 navigation evolution (not active in the MVP 1.0 6-icon mobile dock).
+- **Planned Surface 1 — Community Tools Hub:**
+  - **BTCmap Explorer:** Browse Bitcoin-accepting merchants by manually selected city/community area (**strictly zero mandatory user GPS**; preserves `SEC-P1-002`).
+  - **Live Calls (Coffee Corner / Audio Rooms):** Community-scoped live audio/call rooms with explicit host moderation controls and low-bandwidth audio-only default.
+- **Planned Surface 2 — Opt-In Privacy-First AI Assistant:**
+  - **Disabled by Default (Strictly Opt-In):** Zero background scraping, zero automatic feed/chat indexing, and zero obstruction of any core app workflow if declined.
+  - **Mandatory First-Use `"What AI Can / Cannot See"` Disclosure Card:** Before activation, displays a plain-language, high-contrast two-column contract requiring explicit user opt-in confirmation:
+    - **What AI Can See (Only When You Explicitly Share):** Only the prompt text you type or a specific public article / open Classroom excerpt you explicitly attach in that session.
+    - **What AI Can NEVER See (Hard Architectural Isolation):** Your Bitcoin wallet seed, balances, transaction/Zap history, `nsec`/`ncryptsec` keys, Spend PIN, `NIP-17` E2EE Direct Messages, confidential `NIP-56` moderation reports, E2EE Classroom homework submissions, or unshared private `NIP-29` cohort channels.
+  - Provides a persistent 1-tap **`Clear Session / Disable AI Assistant`** control in both the Workshop header and `Settings -> Privacy`.
+
+---
+
+### 6.9 Six-State, Accessibility & Security-Preservation Addendum (§6 Expansion Surfaces)
+
+All new §6 surfaces inherit the orthogonal **`view-state`** (`default | loading | empty | error | permission-denied | rate-limited | pending-verification`) and **`connectivity-state`** (`online | degraded | offline`) contract from §3.3, add semantic tokens `nav.activePill`, `lms.dripLocked`, `lms.homeworkSubmitted`, `lms.homeworkReviewed`, `lms.homeworkPassed`, `market.statusAvailable`, `market.statusSold`, and `theme.surfaceContrastSafe`, and satisfy the deterministic matrix below:
+
+| §6 Surface | `default` | `loading` | `empty` | `error` | `permission-denied` | `rate-limited` | `offline / degraded` |
+|---|---|---|---|---|---|---|---|
+| **Home Role-Adaptive Card Grid (6 Cards)** | Active enabled cards (`Wallet`, role-gated `My Shop`, `NIP-52` `Events`/`Agenda`, `Bitcoin Price`, `NIP-23` `News`) in stable non-draggable grid. | Dimension-matched card skeletons (static in reduced motion) preventing layout jump. | All widgets toggled off -> `"Home widgets hidden"` + 1-tap `"Customize Home Widgets"` button; zero upcoming events -> `"No upcoming events yet"`. | Individual card fetch failure isolates error to that single card (`"Couldn't load News"` + `"Retry"` + opaque `trace_id`) without breaking other cards. | `My Shop` card strictly omitted for non-merchant/non-staff roles; Wallet Widget `Scan`/`Receive` gated by `A2` when `Locked (Backup Required)`. | Rapid manual card refresh bursts throttled gracefully with cached timestamp preserved. | Displays cached events, agenda, news, and last-synced balance (respecting Hide Balance); `Bitcoin Price` card displays amber `degraded` caution if rate `> 60m` old. |
+| **Market 3-Sub-Tab + Unified Search + Favorites (`NIP-51`)** | Unified search bar + `Deals/Discounts` (`NIP-40` countdown), `Products Grid` (`Available`/`Sold` + category chips), `Merchants` directory, 1-tap `NIP-17` DM, Anti-Swap `Pay`, Favorites toggle, `+` FAB. | Grid/list skeletons with fixed aspect ratio; inline search debounce indicator. | Search zero-match -> `"No matching items or merchants"` + `"Clear Search"`; empty Favorites -> `"Tap the bookmark icon on any merchant or item to save it here"`. | Failed `NIP-51` favorite sync or listing publish -> inline retry preserving draft/state; rejected unsafe MIME shows accessible error. | `cashier_pos` blocked from `+` FAB / listing creation; `shop_manager` blocked from payout edits; direct Anti-Swap `Pay` gated by `A2` when wallet locked. | Merchant discount publishing enforces Board-configurable `A5` quotas (`3 active / 1 per 24h / 30d NIP-40`); P2P spam throttled cleanly. | Cached listings/favorites browsable offline; `NIP-40` deals expire locally to `"Offer Ended"`; `degraded` warns on stale fiat rates (`> 60m`) and defers remote images in Low-Bandwidth Mode. |
+| **Classroom Full LMS (Drip Locks, Quiz, E2EE Homework, Q&A, `NIP-58`, Educator Queue)** | Open & role-gated Classroom cards; drip-locked lesson badges; offline audio & static PDF viewer; inline quiz; E2EE homework tracker (`Submitted -> Reviewed -> Passed`); `NIP-29` Q&A; `NIP-58` award screen; Educator Review Queue. | Course/submission skeletons + SHA-256 verification progress bar; E2EE upload encryption progress indicator. | Learner zero enrollments -> `"Explore Community Courses"`; Educator Review Queue caught up -> `"No pending homework submissions"`; Q&A empty -> `"Ask the first question"`. | SHA-256 mismatch or active/scripted PDF blocked fail-closed; E2EE homework upload failure preserves local text/photo/voice draft + `"Retry Send"`. | Non-cohort member blocked from gated cohort & cohort Q&A; **drip-locked lessons** show non-color unlock date/week (`lms.dripLocked`); non-educator blocked from Educator Review Queue & `NIP-58` issuance. | Rapid Q&A posting or homework resubmission bursts show calm cooldown while preserving draft locally. | Downloaded SHA-256-verified lessons, audio, static PDFs, and self-check quizzes work 100% offline; homework drafts save locally (`"Connect to submit E2EE homework"`); Educator grading actions disabled offline. |
+| **Townsquare Discord/Buzz Channels + Filter Chips + `DMs` Tab** | Top switcher (`Community` / `International` / `DMs` with unread badge), Channel Drawer/Rail (open + role-gated channels), filter chips (`All` / `Discounts` / `Photos` / `Pinned`), persistent International public banner, `+` FAB. | Channel timeline skeletons + drawer channel-list loading placeholders. | Empty channel -> `"Start the conversation in #[channel]"`; empty filter match -> `"No matching [Photos/Pinned/Discounts] in #[channel]"` + `"Show All"`. | Relay fetch failure or blocked MIME -> inline recoverable error + `"Retry"` + opaque `trace_id`. | Unauthorized deep-link to private channel (`#program-mothers`, `#merchants`) -> neutral `"Limited to authorized members"` (zero leaked topic/count); `#announcements` write denied for non-Stewards; zero 1-click private-to-public cross-posting. | Probation/spam channel post or DM flood -> inline cooldown banner preserving composer draft. | Cached channel threads & decrypted `NIP-17` DMs readable offline; partial `degraded` banner isolates unreachable scope (`Community` vs. `International`); new posts save to Outbox Draft. |
+| **Wallet (Contacts, Counter Receipts, Calculator, POS Toggle, L1 On-Chain)** | Balance + Hide Balance, `Scan/Pay` & `Receive`, Contacts 2-tap pay, History + 1-tap Counter Receipt, Sats <-> Fiat Calculator, role-gated POS toggle, Spend-PIN-gated `Advanced · On-Chain (L1)`. | Balance/history skeleton; payment/L1 broadcast locked `"Sending..."` state preventing double-tap. | Zero contacts -> `"Neighbors and Verified Merchants you interact with appear here"`; zero transactions -> `"Ready for your first payment"`. | Invalid L1 address, dust/fee error, expired invoice, or price mismatch -> clear cause, `"Balance unchanged"`, safe retry. | **`A2` Hard Wallet-Activation Gate** blocks `Scan/Pay`, `Receive`, Contacts pay, POS, and L1 until 12-word + 3-word check passes; **L1 Withdraw** requires fresh Separate Spend PIN/Biometric; POS toggle hidden for non-merchant/non-staff roles. | Rapid failed Spend PIN or rapid payment retries enforce cooldown lock. | Last-synced balance (respecting Hide Balance), Counter Receipts, and Calculator (with `> 60m` stale-rate `degraded` badge) work offline; interrupted sends/Zaps enter **`pending-verification`**; new Lightning/L1 sends disabled offline. |
+| **Settings (7 Sections) & WCAG AA Appearance** | Grouped 7-section menu, `Light`/`Dark`/`System` + curated contrast-safe themes/static backgrounds, Community Accent toggle, Home Widget toggles, `en`/`fr`/`sw`/`ur` RTL switcher, Blind Push controls. | Inline busy state while validating custom `wss://` `NIP-11` relay profile or updating Blind Push registration. | Muted/Blocked list empty -> `"You haven't muted or blocked anyone"`; Appeals empty -> `"No moderation notices or appeals"`. | Non-compliant `NIP-11` relay or push registration failure -> inline error + `"Retry"` + opaque `trace_id` (foreground relay parity preserved). | **Merchant Settings** strictly hidden/denied for `shop_manager`, `cashier_pos`, and Residents (`A1`); Device Wipe gated behind Two-Part Backup Kit verification; Recovery Phrase reveal requires Spend PIN. | Repeated failed Spend PIN or relay-probe attempts throttled cleanly. | Appearance themes, RTL language switching, Hide Balance default, and Home Widget toggles apply **100% locally offline**; remote relay/push changes queue or prompt `"Connect to update"`. |
+
+- **Security-Friction Non-Regression Assertion:** None of the §6 enhancements weaken any locked anti-abuse or privacy guardrail (`A1` staff isolation & owner-only Merchant Settings, `A2` Hard Non-Skippable Wallet-Activation Gate across Home/Market/Wallet/L1, `A3` Blossom Class B-2 client-side E2EE for DMs/reports/homework + EXIF stripping, `A4` SHA-256 media & flattened static PDF verification, `A5` Board-configurable Merchant Discount quotas, `SEC-P1-002` zero GPS, `SEC-P1-003` zero 1-click private-to-public cross-posting, `SEC-P1-004` anti-swap checkout, `SEC-P1-006` Hide Balance + Spend PIN + Blind Push, or `OQ-007` strict reporter-blind moderation).
+
