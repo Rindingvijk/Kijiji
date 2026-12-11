@@ -25,6 +25,7 @@ core-redaction = { path = "../core-redaction" }
 core-protocol-engine = { path = "../core-protocol-engine" }
 core-custody = { path = "../core-custody" }
 adapter-wallet-spark = { path = "../adapter-wallet-spark" }
+adapter-merchant-delegation = { path = "../adapter-merchant-delegation" }
 getrandom = "0.2"
 serde.workspace = true
 serde_json.workspace = true

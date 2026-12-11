@@ -1,8 +1,10 @@
 /// Tier-2 Replaceable Dart Application Facade (`ADR-0002` §4 #1, `QA-P3-02`, `CR-S0-02`).
 ///
 /// Decouples 100% of Tier-3 Flutter Presentation (`lib/presentation/**`) from BOTH
-/// Tier-1 Security Guards (`lib/core/security/**`) AND future generated `flutter_rust_bridge` v2
-/// `crates/app-runtime` bindings so Presentation has ZERO direct Tier-1 imports (`DAG-03`).
+/// Tier-1 Security Guards (`lib/core/security/**`) AND live Rust `cdylib` (`crates/app-runtime`)
+/// bindings so Presentation has ZERO direct Tier-1 imports (`DAG-03`).
+
+import 'dart:convert';
 
 import '../core/security/security_guards.dart';
 import 'community_models.dart';
@@ -45,7 +47,9 @@ class HomeSnapshot {
     this.memberDisplayName = 'Grace Wanjiku',
     this.memberNpubShort = 'npub1q8x…9k4m',
     this.completedLessons = 3,
-    this.totalLessons = 8,
+    this.totalLessons = 5,
+    this.shopPubkey =
+        'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
   });
 
   final String communityName;
@@ -67,6 +71,7 @@ class HomeSnapshot {
   final int nowUnix;
   final bool isMerchantOrStaff;
   final String shopName;
+  final String shopPubkey;
   final String nextEventTitle;
   final String latestNewsTitle;
 
@@ -137,6 +142,9 @@ abstract class AppRuntimeFacade {
   bool get isWebSurface;
   WebAuthMode get webAuthMode;
 
+  /// Canonical owner shop pubkey (`SEC-P4S4-02`: real loaded vault pubkey on live FFI).
+  String get activeShopPubkey;
+
   HomeSnapshot loadHomeSnapshot();
   List<DirectoryCard7Fields> loadPublicDirectory();
   String? tryRequestReceiveInvoice(int amountSats);
@@ -151,16 +159,61 @@ abstract class AppRuntimeFacade {
     int amountSats, {
     String memo = '',
   });
+
   /// Whether one-tap demo backup unlock is permitted (`true` for offline fake only; `false` on live Rust FFI).
   bool get supportsDemoBackupUnlock => false;
   void completeDemoBackupUnlock();
 
+  /// Slice 4 Interactive 12-Word Sovereign Backup Kit, 3-Word Quiz & NIP-49 Card Export.
+  BackupWordsResult fetchBackupWords();
+  List<int> generateBackupQuizIndices();
+  WalletOperationResult submitBackupQuiz(List<int> indices, List<String> words);
+  WalletOperationResult unlockSpendPin(String pin);
+  WalletOperationResult exportNostrBackupCard(String passphrase);
+
   /// Read/write community feed, market, and classroom projections.
   List<TownsquarePostItem> loadTownsquareFeed({required TownsquareScope scope});
   void zapTownsquarePost(String postId, int sats);
+  TownsquarePublishResult publishTownsquarePost({
+    required TownsquareScope scope,
+    TownsquareScope? originScope,
+    String channelH = 'general',
+    required String content,
+    int? discountPercent,
+  });
   List<MarketProductItem> loadMarketProducts();
+  MarketProductItem addMarketProduct({
+    required String name,
+    required int priceSats,
+    required String category,
+    bool hasTenPercentDeal = false,
+  });
   List<MarketMerchantItem> loadMarketMerchants();
   List<ClassroomTrackItem> loadClassroomTracks();
+  void markClassroomLessonCompleted(String lessonId);
+
+  /// Slice 4 Merchant POS & Decision A1 Staff Delegation controls.
+  List<MerchantStaffMember> loadMerchantStaff();
+  StaffPairingResult issueStaffPairing({
+    required String shopPubkey,
+    String role = 'cashier_pos',
+  });
+  StaffPairingResult claimStaffPairing({
+    required String pairingCode,
+    required String staffPubkey,
+    String displayName = 'Cashier Device',
+  });
+  StaffPairingResult revokeStaffDelegation({
+    required String shopPubkey,
+    required String staffPubkey,
+    bool autoPauseOffers = true,
+  });
+  WalletOperationResult createMerchantPosInvoice({
+    required String shopPubkey,
+    String actorRole = 'merchant_owner',
+    String? staffPubkey,
+    required int amountSats,
+  });
 
   /// `OQ-EXP-04` Web Companion Session methods routed cleanly through Tier-2 Application layer.
   void pairWebViaNip46({required String encryptionScheme});
@@ -191,7 +244,29 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         ),
         _communityFeed = List<TownsquarePostItem>.of(_defaultCommunityFeed),
         _internationalFeed =
-            List<TownsquarePostItem>.of(_defaultInternationalFeed);
+            List<TownsquarePostItem>.of(_defaultInternationalFeed),
+        _products = List<MarketProductItem>.of(_defaultMarketProducts),
+        _classroomTracks = List<ClassroomTrackItem>.of(_defaultClassroomTracks);
+
+  static const String defaultShopPubkey =
+      'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  static const int staffPairingTtlSecs = 300;
+
+  /// Standard BIP-39 deterministic synthetic test vector words (zero real funds/keys).
+  static const List<String> _syntheticBackupWords = <String>[
+    'abandon',
+    'ability',
+    'able',
+    'about',
+    'above',
+    'absent',
+    'absorb',
+    'abstract',
+    'absurd',
+    'abuse',
+    'access',
+    'accident',
+  ];
 
   WalletBackupState walletBackupState;
   int balanceSats;
@@ -213,7 +288,59 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final List<WalletActivityItem> _activities;
   final List<TownsquarePostItem> _communityFeed;
   final List<TownsquarePostItem> _internationalFeed;
+  final List<MarketProductItem> _products;
+  final List<ClassroomTrackItem> _classroomTracks;
+  final List<MerchantStaffMember> _staffMembers = <MerchantStaffMember>[];
+  final Map<
+      String,
+      ({String shopPubkey, String role, int issuedAtUnix, bool claimed})>
+      _pendingPairings = <String,
+          ({String shopPubkey, String role, int issuedAtUnix, bool claimed})>{};
   int _txCounter = 1;
+  int _postCounter = 1;
+  int _productCounter = 10;
+  int _pairingCounter = 1;
+  int _traceCounter = 1;
+
+  String _nextTrace(String prefix) => 'fake-$prefix-${_traceCounter++}';
+
+  static bool _containsZeroGpsViolation(String input) {
+    final String lower = input.toLowerCase();
+    if (lower.contains('geo:') ||
+        lower.contains('maps.google.com') ||
+        lower.contains('goo.gl/maps') ||
+        lower.contains('openstreetmap.org/#map=')) {
+      return true;
+    }
+    final List<String> parts = lower.split(',');
+    final RegExp nonNum = RegExp(r'[^0-9.\-]+');
+    for (int i = 0; i + 1 < parts.length; i++) {
+      final List<String> leftTokens = parts[i]
+          .split(nonNum)
+          .where((String s) => s.isNotEmpty)
+          .toList();
+      final List<String> rightTokens = parts[i + 1]
+          .split(nonNum)
+          .where((String s) => s.isNotEmpty)
+          .toList();
+      if (leftTokens.isEmpty || rightTokens.isEmpty) continue;
+      final String left = leftTokens.last;
+      final String right = rightTokens.first;
+      if (left.contains('.') && right.contains('.')) {
+        final double? lat = double.tryParse(left);
+        final double? lon = double.tryParse(right);
+        if (lat != null &&
+            lon != null &&
+            lat >= -90.0 &&
+            lat <= 90.0 &&
+            lon >= -180.0 &&
+            lon <= 180.0) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 
   static const List<TownsquarePostItem> _defaultCommunityFeed =
       <TownsquarePostItem>[
@@ -310,8 +437,146 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     ),
   ];
 
+  static const List<MarketProductItem> _defaultMarketProducts =
+      <MarketProductItem>[
+    MarketProductItem(
+      id: 'prod_1',
+      name: 'Fresh Produce Basket (Sukuma & Mangoes)',
+      merchantName: 'Mama Grace',
+      priceSats: 2500,
+      category: 'Produce',
+      discountTag: '15% OFF · SATS',
+    ),
+    MarketProductItem(
+      id: 'prod_2',
+      name: 'Organic Maize Flour (2 kg Unga)',
+      merchantName: 'Ruiru Grain Mill',
+      priceSats: 1800,
+      category: 'Pantry',
+    ),
+    MarketProductItem(
+      id: 'prod_3',
+      name: 'Handwoven Baby Carrier Wrap',
+      merchantName: 'Kimbo Tailors Collective',
+      priceSats: 12000,
+      category: 'Craft',
+      discountTag: '10% OFF · SATS',
+    ),
+  ];
+
+  static const List<ClassroomTrackItem> _defaultClassroomTracks =
+      <ClassroomTrackItem>[
+    ClassroomTrackItem(
+      id: 'lesson_1',
+      title: 'Lesson 1 · Why Sats Stay Yours',
+      summary: 'Self-custody fundamentals for mothers & household savers.',
+      durationLabel: '6 min audio',
+      formatLabel: 'Offline Audio + PDF',
+      statusLabel: 'Completed',
+      isCompleted: true,
+      isDripLocked: false,
+      lessonBodyPlainText:
+          'Every Bitcoin divides into 100,000,000 satoshis (sats). With self-custody on Spark, your phone hardware chip holds your keys directly—no bank branch, no third-party freeze, and instant everyday payments across Kimbo Center.\n\nKey takeaway: When you verify your 12 recovery words on paper, only you control your family savings even if your phone is lost or replaced.',
+      quizQuestion: 'Who controls the signing keys in a self-custody Spark wallet?',
+      quizChoices: <String>[
+        'Only you, via your device hardware chip & 12 written words',
+        'A remote bank manager who approves each grocery purchase',
+        'Anyone connected to the same Wi-Fi hotspot',
+      ],
+      correctChoiceIndex: 0,
+      quizExplanation:
+          'Self-custody means your hardware-backed keys and paper backup stay exclusively in your hands.',
+    ),
+    ClassroomTrackItem(
+      id: 'lesson_2',
+      title: 'Lesson 2 · Guarding Your 12 Words',
+      summary: 'Paper backup rehearsal and zero-screenshot safety habits.',
+      durationLabel: '8 min audio',
+      formatLabel: 'Offline Quiz',
+      statusLabel: 'Completed',
+      isCompleted: true,
+      isDripLocked: false,
+      lessonBodyPlainText:
+          'Your 12 BIP-39 words can recreate your entire wallet on a new device. Never take a screenshot, never paste them into a chat or website, and never store them in browser storage.\n\nWrite all 12 words in ink on paper, seal them from moisture, and complete the 3-word rehearsal quiz before receiving your first sats.',
+      quizQuestion: 'Which backup habit keeps your 12 recovery words safest?',
+      quizChoices: <String>[
+        'Taking a quick screenshot for cloud photo sync',
+        'Writing them in ink on paper and keeping them offline',
+        'Sending them to yourself in a direct message',
+      ],
+      correctChoiceIndex: 1,
+      quizExplanation:
+          'Offline paper ink storage avoids cloud photo leaks and compromised web browsers.',
+    ),
+    ClassroomTrackItem(
+      id: 'lesson_3',
+      title: 'Lesson 3 · Paying Merchants with Spark',
+      summary: 'Instant QR scans, checking sats amounts, and receipts.',
+      durationLabel: '7 min audio',
+      formatLabel: 'Offline Audio + PDF',
+      statusLabel: 'Completed',
+      isCompleted: true,
+      isDripLocked: false,
+      lessonBodyPlainText:
+          'When buying produce at Kimbo Market, scan the merchant POS QR code, verify the exact sats amount (not just the fiat estimate), and confirm with your Spend PIN.\n\nIf connectivity drops mid-payment, the receipt enters Pending Verification—never pay a second time until reconciled.',
+      quizQuestion: 'What should you do if a payment shows Pending Verification?',
+      quizChoices: <String>[
+        'Immediately send the exact payment a second time',
+        'Wait and reconcile first so you never double-pay',
+        'Uninstall the app and create a brand-new wallet',
+      ],
+      correctChoiceIndex: 1,
+      quizExplanation:
+          'Reconciling pending payments first prevents accidental duplicate spends.',
+    ),
+    ClassroomTrackItem(
+      id: 'lesson_4',
+      title: 'Lesson 4 · Weekly Sats Savings Plan',
+      summary: 'Building an emergency household reserve week by week.',
+      durationLabel: '10 min audio',
+      formatLabel: 'In Progress',
+      statusLabel: 'In Progress',
+      isCompleted: false,
+      isDripLocked: false,
+      lessonBodyPlainText:
+          'Small weekly savings add up steadily across a circular economy. Setting aside even 2,000 sats each Saturday after market day builds a resilient family cushion for school fees, medical visits, or stall restocking.\n\nTip: Always compare prices in sats first—especially when offline and fiat rates are older than 60 minutes.',
+      quizQuestion: 'When the cached fiat rate is older than 24 hours, how does the app protect you?',
+      quizChoices: <String>[
+        'It guesses a random exchange rate from memory',
+        'It switches to Sats-Only safety mode and hides stale fiat estimates',
+        'It locks your phone until you travel to a city bank',
+      ],
+      correctChoiceIndex: 1,
+      quizExplanation:
+          'Sats-Only suppression after 24 hours protects families from mispricing goods using outdated fiat rates.',
+    ),
+    ClassroomTrackItem(
+      id: 'lesson_5',
+      title: 'Lesson 5 · Merchant Till & Staff Delegation',
+      summary: 'Setting cashier-only permissions without exposing seeds.',
+      durationLabel: '9 min audio',
+      formatLabel: 'Week 2 Drip',
+      statusLabel: 'Drip · Week 2',
+      isCompleted: false,
+      isDripLocked: true,
+      lessonBodyPlainText:
+          'Decision A1 Receive-Only Cashier delegation lets shop staff create POS invoices without ever holding spend keys or editing your payout address. Owners can revoke any staff device in one tap.',
+      quizQuestion: 'Can a Receive-Only Cashier spend funds from the shop wallet?',
+      quizChoices: <String>[
+        'No — cashiers can only generate POS receive invoices',
+        'Yes — any paired cashier shares the owner seed phrase',
+      ],
+      correctChoiceIndex: 0,
+      quizExplanation:
+          'Decision A1 enforces strict receive-only POS delegation with instant owner revocation.',
+    ),
+  ];
+
   @override
   WebAuthMode get webAuthMode => _webGuard.authMode;
+
+  @override
+  String get activeShopPubkey => defaultShopPubkey;
 
   @override
   HomeSnapshot loadHomeSnapshot() => HomeSnapshot(
@@ -326,8 +591,12 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         nowUnix: nowUnix,
         isMerchantOrStaff: isMerchantOrStaff,
         shopName: shopName,
+        shopPubkey: activeShopPubkey,
         nextEventTitle: nextEventTitle,
         latestNewsTitle: latestNewsTitle,
+        completedLessons:
+            _classroomTracks.where((ClassroomTrackItem t) => t.isCompleted).length,
+        totalLessons: _classroomTracks.length,
       );
 
   @override
@@ -480,6 +749,103 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
+  BackupWordsResult fetchBackupWords() => const BackupWordsResult(
+        success: true,
+        words: _syntheticBackupWords,
+        message: '12-word recovery phrase ready for offline paper backup.',
+      );
+
+  @override
+  List<int> generateBackupQuizIndices() => const <int>[1, 5, 10];
+
+  @override
+  WalletOperationResult submitBackupQuiz(List<int> indices, List<String> words) {
+    final String traceId = _nextTrace('backup-quiz');
+    if (indices.length != 3 || words.length != 3) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_BACKUP_REQUIRED',
+        message: 'Enter all 3 requested recovery words.',
+        traceId: traceId,
+      );
+    }
+    final Set<int> uniqueIndices = indices.toSet();
+    if (uniqueIndices.length != 3 ||
+        uniqueIndices.any((int idx) => idx < 0 || idx >= _syntheticBackupWords.length)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_BACKUP_REQUIRED',
+        message: 'Invalid backup quiz indices.',
+        traceId: traceId,
+      );
+    }
+    for (int i = 0; i < 3; i++) {
+      final String expected = _syntheticBackupWords[indices[i]];
+      if (words[i].trim().toLowerCase() != expected) {
+        return WalletOperationResult(
+          success: false,
+          errorCode: 'WALLET_BACKUP_REQUIRED',
+          message:
+              'Word #${indices[i] + 1} did not match your backup phrase. Check your written copy and retry.',
+          traceId: traceId,
+        );
+      }
+    }
+    walletBackupState = WalletBackupState.active;
+    return WalletOperationResult(
+      success: true,
+      message: 'Active',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult unlockSpendPin(String pin) {
+    final String traceId = _nextTrace('pin');
+    if (isWebSurface) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Spend PIN custody is unavailable on Web Companion.',
+        traceId: traceId,
+      );
+    }
+    if (pin.trim().length < 4) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Enter a valid Spend PIN (at least 4 digits).',
+        traceId: traceId,
+      );
+    }
+    return WalletOperationResult(
+      success: true,
+      message: 'Spend PIN unlocked for 300s.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult exportNostrBackupCard(String passphrase) {
+    final String traceId = _nextTrace('nip49');
+    if (passphrase.trim().length < 8) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_BACKUP_REQUIRED',
+        message: 'Enter a backup passphrase of at least 8 characters.',
+        traceId: traceId,
+      );
+    }
+    return WalletOperationResult(
+      success: true,
+      invoiceOrReceipt:
+          'ncryptsec1qgg9947rlpvke7h5y0demo0kimbo0backup0card0nip49',
+      message: 'Encrypted NIP-49 Nostr Backup Card ready to save offline.',
+      traceId: traceId,
+    );
+  }
+
+  @override
   List<TownsquarePostItem> loadTownsquareFeed({
     required TownsquareScope scope,
   }) {
@@ -515,31 +881,125 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
-  List<MarketProductItem> loadMarketProducts() => const <MarketProductItem>[
-        MarketProductItem(
-          id: 'prod_1',
-          name: 'Fresh Produce Basket (Sukuma & Mangoes)',
-          merchantName: 'Mama Grace',
-          priceSats: 2500,
-          category: 'Produce',
-          discountTag: '15% OFF · SATS',
-        ),
-        MarketProductItem(
-          id: 'prod_2',
-          name: 'Organic Maize Flour (2 kg Unga)',
-          merchantName: 'Ruiru Grain Mill',
-          priceSats: 1800,
-          category: 'Pantry',
-        ),
-        MarketProductItem(
-          id: 'prod_3',
-          name: 'Handwoven Baby Carrier Wrap',
-          merchantName: 'Kimbo Tailors Collective',
-          priceSats: 12000,
-          category: 'Craft',
-          discountTag: '10% OFF · SATS',
-        ),
-      ];
+  TownsquarePublishResult publishTownsquarePost({
+    required TownsquareScope scope,
+    TownsquareScope? originScope,
+    String channelH = 'general',
+    required String content,
+    int? discountPercent,
+  }) {
+    final String traceId = _nextTrace('ts-pub');
+    final String cleanContent = content.trim();
+    if (cleanContent.isEmpty || utf8.encode(cleanContent).length > 4096) {
+      return TownsquarePublishResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Townsquare post content must be 1..=4096 bytes.',
+        traceId: traceId,
+      );
+    }
+    if (scope == TownsquareScope.dms) {
+      return TownsquarePublishResult(
+        success: false,
+        errorCode: 'RELAY_KIND_UNSUPPORTED',
+        message: 'Switch to Community or International to publish a post.',
+        traceId: traceId,
+      );
+    }
+    if (discountPercent != null) {
+      if (scope == TownsquareScope.international) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+          message:
+              'Merchant discounts are restricted to Local Community scope.',
+          traceId: traceId,
+        );
+      }
+      if (discountPercent < 1 || discountPercent > 90) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+          message: 'Discount percentage must be within 1..=90.',
+          traceId: traceId,
+        );
+      }
+    }
+    final TownsquareScope effectiveOrigin = originScope ?? scope;
+    if (effectiveOrigin == TownsquareScope.community &&
+        scope == TownsquareScope.international) {
+      return TownsquarePublishResult(
+        success: false,
+        errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+        message:
+            'NIP-70 Scope Firewall blocked community-origin content from international relay.',
+        traceId: traceId,
+      );
+    }
+    if (_containsZeroGpsViolation(cleanContent)) {
+      return TownsquarePublishResult(
+        success: false,
+        errorCode: 'ZERO_GPS_VIOLATION',
+        message: 'Zero-GPS invariant blocked coordinates or map link in post.',
+        traceId: traceId,
+      );
+    }
+
+    final int seq = _postCounter++;
+    final bool isDiscount = discountPercent != null;
+    final TownsquarePostItem post = TownsquarePostItem(
+      id: 'ts_user_$seq',
+      kind: isDiscount ? TownsquarePostKind.discount : TownsquarePostKind.note,
+      authorName: isDiscount ? shopName : 'Grace Wanjiku',
+      authorInitials: isDiscount ? 'MG' : 'GW',
+      timestampLabel: 'Just now',
+      body: cleanContent,
+      repliesCount: 0,
+      repostsCount: 0,
+      zapsSats: 0,
+      discountBadge: isDiscount ? '$discountPercent% OFF · SATS' : null,
+      discountCtaLabel: isDiscount ? 'Pay & Claim' : null,
+      isInternational: scope == TownsquareScope.international,
+    );
+
+    if (scope == TownsquareScope.international) {
+      _internationalFeed.insert(0, post);
+    } else {
+      _communityFeed.insert(0, post);
+    }
+    return TownsquarePublishResult(
+      success: true,
+      post: post,
+      message: scope == TownsquareScope.international
+          ? 'Published to International · Public Worldwide'
+          : 'Published to $communityShortName · Community Relay',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  List<MarketProductItem> loadMarketProducts() =>
+      List<MarketProductItem>.unmodifiable(_products);
+
+  @override
+  MarketProductItem addMarketProduct({
+    required String name,
+    required int priceSats,
+    required String category,
+    bool hasTenPercentDeal = false,
+  }) {
+    final int id = _productCounter++;
+    final MarketProductItem item = MarketProductItem(
+      id: 'prod_$id',
+      name: name.trim(),
+      merchantName: shopName,
+      priceSats: priceSats,
+      category: category.trim().isEmpty ? 'Produce' : category.trim(),
+      discountTag: hasTenPercentDeal ? '10% OFF · SATS' : null,
+    );
+    _products.insert(0, item);
+    return item;
+  }
 
   @override
   List<MarketMerchantItem> loadMarketMerchants() => const <MarketMerchantItem>[
@@ -570,58 +1030,254 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       ];
 
   @override
-  List<ClassroomTrackItem> loadClassroomTracks() => const <ClassroomTrackItem>[
-        ClassroomTrackItem(
-          id: 'lesson_1',
-          title: 'Lesson 1 · Why Sats Stay Yours',
-          summary: 'Self-custody fundamentals for mothers & household savers.',
-          durationLabel: '6 min audio',
-          formatLabel: 'Offline Audio + PDF',
-          statusLabel: 'Completed',
+  List<ClassroomTrackItem> loadClassroomTracks() =>
+      List<ClassroomTrackItem>.unmodifiable(_classroomTracks);
+
+  @override
+  void markClassroomLessonCompleted(String lessonId) {
+    for (int i = 0; i < _classroomTracks.length; i++) {
+      if (_classroomTracks[i].id == lessonId &&
+          !_classroomTracks[i].isDripLocked) {
+        _classroomTracks[i] = _classroomTracks[i].copyWith(
           isCompleted: true,
-          isDripLocked: false,
-        ),
-        ClassroomTrackItem(
-          id: 'lesson_2',
-          title: 'Lesson 2 · Guarding Your 12 Words',
-          summary: 'Paper backup rehearsal and zero-screenshot safety habits.',
-          durationLabel: '8 min audio',
-          formatLabel: 'Offline Quiz',
           statusLabel: 'Completed',
-          isCompleted: true,
-          isDripLocked: false,
-        ),
-        ClassroomTrackItem(
-          id: 'lesson_3',
-          title: 'Lesson 3 · Paying Merchants with Spark',
-          summary: 'Instant QR scans, checking sats amounts, and receipts.',
-          durationLabel: '7 min audio',
-          formatLabel: 'Offline Audio + PDF',
-          statusLabel: 'Completed',
-          isCompleted: true,
-          isDripLocked: false,
-        ),
-        ClassroomTrackItem(
-          id: 'lesson_4',
-          title: 'Lesson 4 · Weekly Sats Savings Plan',
-          summary: 'Building an emergency household reserve week by week.',
-          durationLabel: '10 min audio',
-          formatLabel: 'In Progress',
-          statusLabel: 'In Progress',
-          isCompleted: false,
-          isDripLocked: false,
-        ),
-        ClassroomTrackItem(
-          id: 'lesson_5',
-          title: 'Lesson 5 · Merchant Till & Staff Delegation',
-          summary: 'Setting cashier-only permissions without exposing seeds.',
-          durationLabel: '9 min audio',
-          formatLabel: 'Week 2 Drip',
-          statusLabel: 'Drip · Week 2',
-          isCompleted: false,
-          isDripLocked: true,
-        ),
-      ];
+        );
+        return;
+      }
+    }
+  }
+
+  @override
+  List<MerchantStaffMember> loadMerchantStaff() =>
+      List<MerchantStaffMember>.unmodifiable(_staffMembers);
+
+  @override
+  StaffPairingResult issueStaffPairing({
+    required String shopPubkey,
+    String role = 'cashier_pos',
+  }) {
+    final String traceId = _nextTrace('staff-issue');
+    if (isWebSurface) {
+      return StaffPairingResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Merchant staff delegation requires native hardware custody.',
+        traceId: traceId,
+      );
+    }
+    final String? blockCode =
+        WalletActivationGuard.blockReasonCode(walletBackupState);
+    if (blockCode != null) {
+      return StaffPairingResult(
+        success: false,
+        errorCode: blockCode,
+        message: 'Complete Sovereign Backup Kit before issuing staff codes.',
+        traceId: traceId,
+      );
+    }
+    final int seq = _pairingCounter++;
+    final String code = 'KIMBO-POS-${seq.toString().padLeft(4, '0')}';
+    _pendingPairings[code] = (
+      shopPubkey: shopPubkey,
+      role: role,
+      issuedAtUnix: nowUnix,
+      claimed: false,
+    );
+    return StaffPairingResult(
+      success: true,
+      pairingCode: code,
+      message: 'Issued 5-minute Receive-Only Cashier pairing code.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  StaffPairingResult claimStaffPairing({
+    required String pairingCode,
+    required String staffPubkey,
+    String displayName = 'Cashier Device',
+  }) {
+    final String traceId = _nextTrace('staff-claim');
+    if (isWebSurface) {
+      return StaffPairingResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Merchant staff delegation requires native hardware custody.',
+        traceId: traceId,
+      );
+    }
+    final ({String shopPubkey, String role, int issuedAtUnix, bool claimed})?
+        entry = _pendingPairings[pairingCode];
+    if (entry == null) {
+      return StaffPairingResult(
+        success: false,
+        errorCode: 'MERCHANT_PAIRING_CODE_EXPIRED',
+        message: 'Pairing code not found or expired.',
+        traceId: traceId,
+      );
+    }
+    if (entry.claimed) {
+      return StaffPairingResult(
+        success: false,
+        errorCode: 'MERCHANT_PAIRING_CODE_REPLAYED',
+        message: 'Pairing code was already claimed.',
+        traceId: traceId,
+      );
+    }
+    if (nowUnix < entry.issuedAtUnix ||
+        (nowUnix - entry.issuedAtUnix) > staffPairingTtlSecs) {
+      return StaffPairingResult(
+        success: false,
+        errorCode: 'MERCHANT_PAIRING_CODE_EXPIRED',
+        message: 'Pairing code expired after 300 seconds.',
+        traceId: traceId,
+      );
+    }
+    _pendingPairings[pairingCode] = (
+      shopPubkey: entry.shopPubkey,
+      role: entry.role,
+      issuedAtUnix: entry.issuedAtUnix,
+      claimed: true,
+    );
+    final String token = 'deleg_${pairingCode.toLowerCase()}';
+    _staffMembers.removeWhere(
+      (MerchantStaffMember m) => m.staffPubkey == staffPubkey,
+    );
+    _staffMembers.insert(
+      0,
+      MerchantStaffMember(
+        shopPubkey: entry.shopPubkey,
+        staffPubkey: staffPubkey,
+        displayName: displayName,
+        role: entry.role,
+        delegationToken: token,
+      ),
+    );
+    return StaffPairingResult(
+      success: true,
+      delegationToken: token,
+      message: 'Receive-Only Cashier paired cleanly.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  StaffPairingResult revokeStaffDelegation({
+    required String shopPubkey,
+    required String staffPubkey,
+    bool autoPauseOffers = true,
+  }) {
+    final String traceId = _nextTrace('staff-revoke');
+    if (isWebSurface) {
+      return StaffPairingResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Merchant staff delegation requires native hardware custody.',
+        traceId: traceId,
+      );
+    }
+    final String? blockCode =
+        WalletActivationGuard.blockReasonCode(walletBackupState);
+    if (blockCode != null) {
+      return StaffPairingResult(
+        success: false,
+        errorCode: blockCode,
+        message: 'Complete Sovereign Backup Kit before revoking staff.',
+        traceId: traceId,
+      );
+    }
+    final int idx = _staffMembers.indexWhere(
+      (MerchantStaffMember m) =>
+          m.shopPubkey == shopPubkey && m.staffPubkey == staffPubkey,
+    );
+    if (idx < 0 || _staffMembers[idx].isRevoked) {
+      return StaffPairingResult(
+        success: true,
+        pausedOffersCount: 0,
+        message: 'No active staff delegation to revoke (0 offers paused).',
+        traceId: traceId,
+      );
+    }
+    final int pausedCount = autoPauseOffers ? 1 : 0;
+    _staffMembers[idx] = _staffMembers[idx].copyWith(
+      clearDelegationToken: true,
+      isRevoked: true,
+      pausedOffersCount: pausedCount,
+    );
+    return StaffPairingResult(
+      success: true,
+      pausedOffersCount: pausedCount,
+      message: autoPauseOffers
+          ? 'Cashier revoked immediately ($pausedCount staff offer paused).'
+          : 'Cashier revoked immediately.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult createMerchantPosInvoice({
+    required String shopPubkey,
+    String actorRole = 'merchant_owner',
+    String? staffPubkey,
+    required int amountSats,
+  }) {
+    final String traceId = _nextTrace('pos-inv');
+    if (isWebSurface) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'POS invoice generation requires native hardware custody.',
+        traceId: traceId,
+      );
+    }
+    final String? blockCode =
+        WalletActivationGuard.blockReasonCode(walletBackupState);
+    if (blockCode != null) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: blockCode,
+        message: 'Complete Sovereign Backup Kit before issuing POS invoices.',
+        traceId: traceId,
+      );
+    }
+    if (actorRole != 'merchant_owner') {
+      final MerchantStaffMember? staff = _staffMembers
+          .cast<MerchantStaffMember?>()
+          .firstWhere(
+            (MerchantStaffMember? m) =>
+                m != null &&
+                m.shopPubkey == shopPubkey &&
+                m.staffPubkey == staffPubkey &&
+                !m.isRevoked,
+            orElse: () => null,
+          );
+      if (staff == null) {
+        return WalletOperationResult(
+          success: false,
+          errorCode: 'MERCHANT_DELEGATION_REVOKED',
+          message: 'Staff delegation is revoked or inactive.',
+          traceId: traceId,
+        );
+      }
+    }
+    if (amountSats <= 0) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Enter a positive sats amount.',
+        traceId: traceId,
+      );
+    }
+    final int seq = _txCounter++;
+    final String invoice =
+        'lnbc${amountSats}0n1pposkimbo${seq.toString().padLeft(4, '0')}';
+    return WalletOperationResult(
+      success: true,
+      invoiceOrReceipt: invoice,
+      message: 'POS Invoice ready for ${formatGroupedInt(amountSats)} sats',
+      traceId: traceId,
+    );
+  }
 
   @override
   void pairWebViaNip46({required String encryptionScheme}) =>
@@ -632,5 +1288,9 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       _webGuard.connectNip07(extensionPresent: extensionPresent);
 
   @override
-  void lockAndWipeWebSession() => _webGuard.lockAndWipeWebSession();
+  void lockAndWipeWebSession() {
+    _pendingPairings.clear();
+    _staffMembers.clear();
+    _webGuard.lockAndWipeWebSession();
+  }
 }

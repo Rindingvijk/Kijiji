@@ -1,0 +1,519 @@
+/// Townsquare Multi-Kind Feed Body (`docs/design/DESIGN.md` v2 §3).
+///
+/// Rounded `22px` borderless `#FFFFFF` cards across Discount, Post/Photo, Event, and Article
+/// with strictly outlined vector action bar (ZERO emojis!) and non-dismissible International banner.
+/// Strictly Tier 3 (`DAG-03`): ZERO imports of `lib/core/security/` or `dart:ffi`.
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../application/app_runtime_facade.dart';
+import '../../l10n/app_strings.dart';
+import '../theme.dart';
+import '../widgets/empty_state_sticker.dart';
+
+class TownsquareTabBody extends StatelessWidget {
+  const TownsquareTabBody({
+    super.key,
+    required this.scope,
+    required this.filter,
+    required this.language,
+    required this.posts,
+    required this.savedPostIds,
+    required this.rsvpEventIds,
+    required this.onZapPost,
+    required this.onToggleSave,
+    required this.onToggleRsvp,
+    required this.onClaimDeal,
+    required this.onBackToCommunity,
+  });
+
+  final TownsquareScope scope;
+  final TownsquareFilter filter;
+  final AppLanguage language;
+  final List<TownsquarePostItem> posts;
+  final Set<String> savedPostIds;
+  final Set<String> rsvpEventIds;
+  final ValueChanged<String> onZapPost;
+  final ValueChanged<String> onToggleSave;
+  final ValueChanged<String> onToggleRsvp;
+  final ValueChanged<TownsquarePostItem> onClaimDeal;
+  final VoidCallback onBackToCommunity;
+
+  List<TownsquarePostItem> _applyFilter() {
+    switch (filter) {
+      case TownsquareFilter.all:
+        return posts;
+      case TownsquareFilter.discounts:
+        return posts
+            .where((TownsquarePostItem p) =>
+                p.kind == TownsquarePostKind.discount)
+            .toList();
+      case TownsquareFilter.photos:
+        return posts
+            .where((TownsquarePostItem p) =>
+                p.hasPhoto || p.photoAssetPath != null)
+            .toList();
+      case TownsquareFilter.events:
+        return posts
+            .where(
+                (TownsquarePostItem p) => p.kind == TownsquarePostKind.event)
+            .toList();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: <Widget>[
+        // Strictly non-dismissible warning banner (ZERO IconButton / close controls inside!)
+        if (scope == TownsquareScope.international)
+          Container(
+            key: const Key('international_public_warning_banner'),
+            width: double.infinity,
+            color: BitcoinBabiesTokens.statusCautionTint,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: Row(
+              children: <Widget>[
+                const Icon(
+                  Icons.public_outlined,
+                  size: 18,
+                  color: BitcoinBabiesTokens.statusCaution,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    AppStrings.tabLabel(language, 'international_banner'),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      color: BitcoinBabiesTokens.statusCaution,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        Expanded(child: _buildFeedBody()),
+      ],
+    );
+  }
+
+  Widget _buildFeedBody() {
+    if (scope == TownsquareScope.dms) {
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.only(bottom: 100),
+          child: EmptyStateStickerView(
+            key: const Key('townsquare_dms_empty'),
+            assetPath: 'assets/stickers/direct_messages_empty.png',
+            title: 'No direct messages yet',
+            subtitle:
+                'Private NIP-17 chats with neighbors and merchants stay end-to-end encrypted on your device.',
+            ctaLabel: 'Back to Community',
+            onCtaPressed: onBackToCommunity,
+          ),
+        ),
+      );
+    }
+
+    final List<TownsquarePostItem> visible = _applyFilter();
+    if (visible.isEmpty) {
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.only(bottom: 100),
+          child: EmptyStateStickerView(
+            assetPath: 'assets/stickers/townsquare_empty.png',
+            title: 'Nothing in this filter yet',
+            subtitle:
+                'Switch back to All posts or share a community update with Kimbo neighbors.',
+            ctaLabel: 'Show All Posts',
+            onCtaPressed: onBackToCommunity,
+          ),
+        ),
+      );
+    }
+
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 116),
+      itemCount: visible.length,
+      separatorBuilder: (BuildContext context, int index) =>
+          const SizedBox(height: 12),
+      itemBuilder: (BuildContext context, int index) {
+        final TownsquarePostItem post = visible[index];
+        return _buildPostCard(post);
+      },
+    );
+  }
+
+  Widget _buildPostCard(TownsquarePostItem post) {
+    final bool isSaved = savedPostIds.contains(post.id);
+    final bool isGoing = rsvpEventIds.contains(post.id);
+
+    final Widget cardInner = Padding(
+      padding: const EdgeInsets.all(15),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              CircleAvatar(
+                radius: 19,
+                backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                child: Text(
+                  post.authorInitials,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: BitcoinBabiesTokens.inkPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      post.authorName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w800,
+                        color: BitcoinBabiesTokens.inkPrimary,
+                      ),
+                    ),
+                    Text(
+                      post.timestampLabel,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: BitcoinBabiesTokens.inkMuted,
+                        fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (post.discountBadge != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: BitcoinBabiesTokens.surfaceSunGold,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    post.discountBadge!,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w800,
+                      color: BitcoinBabiesTokens.inkPrimary,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+
+          if (post.kind == TownsquarePostKind.event) ...<Widget>[
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: BitcoinBabiesTokens.surfaceEditorialTint,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Row(
+                children: <Widget>[
+                  Container(
+                    width: 48,
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    decoration: BoxDecoration(
+                      color: BitcoinBabiesTokens.surfaceEspresso,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      post.eventDayBadge ?? 'SAT 14',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        color: BitcoinBabiesTokens.accentBitcoin,
+                        fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      post.eventMeta ?? post.eventTitle ?? '',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                        color: BitcoinBabiesTokens.inkPrimary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    key: Key('event_rsvp_${post.id}'),
+                    onPressed: () => onToggleRsvp(post.id),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: isGoing
+                          ? BitcoinBabiesTokens.statusPositive
+                          : BitcoinBabiesTokens.surfaceEspresso,
+                      foregroundColor: const Color(0xFFFFFFFF),
+                      minimumSize: const Size(44, 34),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                    ),
+                    child: Text(
+                      isGoing ? 'Going ✓' : 'Going',
+                      maxLines: 1,
+                      softWrap: false,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+          ] else if (post.kind == TownsquarePostKind.article) ...<Widget>[
+            Container(
+              decoration: BoxDecoration(
+                color: BitcoinBabiesTokens.surfaceEditorialTint,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  if (post.photoAssetPath != null)
+                    SizedBox(
+                      width: double.infinity,
+                      height: 116,
+                      child: Image.asset(
+                        post.photoAssetPath!,
+                        fit: BoxFit.cover,
+                        alignment: Alignment.topCenter,
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          post.articleMeta ?? 'ARTICLE · 4 MIN READ',
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0.6,
+                            color: BitcoinBabiesTokens.accentBitcoin,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          post.articleHeadline ?? '',
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                            color: BitcoinBabiesTokens.inkPrimary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
+
+          Text(
+            post.body,
+            style: const TextStyle(
+              fontSize: 13.5,
+              height: 1.42,
+              color: BitcoinBabiesTokens.inkPrimary,
+            ),
+          ),
+
+          if (post.kind == TownsquarePostKind.note &&
+              post.photoAssetPath != null) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              height: 120,
+              decoration: BoxDecoration(
+                color: BitcoinBabiesTokens.surfaceEditorialTint,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              padding: const EdgeInsets.all(10),
+              child: Image.asset(
+                post.photoAssetPath!,
+                fit: BoxFit.contain,
+              ),
+            ),
+          ],
+
+          if (post.kind == TownsquarePostKind.discount) ...<Widget>[
+            const SizedBox(height: 10),
+            Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: FilledButton(
+                key: Key('claim_deal_${post.id}'),
+                onPressed: () => onClaimDeal(post),
+                style: FilledButton.styleFrom(
+                  backgroundColor: BitcoinBabiesTokens.surfaceEspresso,
+                  foregroundColor: const Color(0xFFFFFFFF),
+                  minimumSize: const Size(44, 36),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 6,
+                  ),
+                ),
+                child: Text(
+                  post.discountCtaLabel ?? 'Claim Deal',
+                  maxLines: 1,
+                  softWrap: false,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ),
+          ],
+
+          const SizedBox(height: 10),
+          // Strictly Outlined Vector Action Bar (ZERO emojis, zero 320px overflow!)
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Wrap(
+                  spacing: 12,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    _PostActionChip(
+                      icon: Icons.chat_bubble_outline,
+                      label: '${post.repliesCount}',
+                      onTap: () {},
+                    ),
+                    _PostActionChip(
+                      icon: Icons.repeat,
+                      label: '${post.repostsCount}',
+                      onTap: () {},
+                    ),
+                    _PostActionChip(
+                      key: Key('zap_post_${post.id}'),
+                      icon: Icons.bolt_outlined,
+                      iconColor: BitcoinBabiesTokens.accentBitcoin,
+                      label: formatGroupedInt(post.zapsSats),
+                      onTap: () => onZapPost(post.id),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 4),
+              InkWell(
+                key: Key('bookmark_post_${post.id}'),
+                onTap: () => onToggleSave(post.id),
+                borderRadius: BorderRadius.circular(999),
+                child: Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: Icon(
+                    isSaved ? Icons.bookmark : Icons.bookmark_border,
+                    size: 19,
+                    color: isSaved
+                        ? BitcoinBabiesTokens.accentBitcoin
+                        : BitcoinBabiesTokens.inkSecondary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    // Merchant discount cards feature a subtle 4px Sun-Gold left accent strip (DESIGN.md v2 §3)
+    if (post.kind == TownsquarePostKind.discount) {
+      return BorderlessCard(
+        key: Key('townsquare_card_${post.kind.name}_${post.id}'),
+        padding: EdgeInsets.zero,
+        child: IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              const SizedBox(
+                width: 4,
+                child: ColoredBox(color: BitcoinBabiesTokens.surfaceSunGold),
+              ),
+              Expanded(child: cardInner),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return BorderlessCard(
+      key: Key('townsquare_card_${post.kind.name}_${post.id}'),
+      padding: EdgeInsets.zero,
+      child: cardInner,
+    );
+  }
+}
+
+class _PostActionChip extends StatelessWidget {
+  const _PostActionChip({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.iconColor = BitcoinBabiesTokens.inkSecondary,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final Color iconColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(999),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(icon, size: 18, color: iconColor),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: BitcoinBabiesTokens.inkSecondary,
+                fontFeatures: BitcoinBabiesTokens.tabularFigures,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

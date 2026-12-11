@@ -619,3 +619,94 @@ fn insufficient_funds_checked_credit_redacted_debug_and_session_wipe() {
     assert!(wallet.pending_invoices().is_empty());
     assert!(wallet.activities().is_empty());
 }
+
+#[test]
+fn base58check_mainnet_l1_p2pkh_and_p2sh_validation_rejects_corrupt_testnet_and_dust() {
+    let clock = VirtualClock::new(1_700_000_000);
+    let wallet = SparkWalletAdapter::new(50_000);
+
+    // Canonical Bitcoin mainnet P2PKH (version 0x00, 1...) and P2SH (version 0x05, 3...) vectors
+    const MAINNET_P2PKH: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+    const MAINNET_P2SH: &str = "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy";
+    const MAINNET_P2PKH_ALL_ZERO_HASH: &str = "1111111111111111111114oLvT2";
+
+    let p2pkh = validate_bitcoin_payment_target(MAINNET_P2PKH, L1_DUST_MIN_SATS, "t-b58-p2pkh")
+        .unwrap();
+    assert_eq!(p2pkh.kind, PaymentTargetKind::BitcoinL1Mainnet);
+    assert_eq!(p2pkh.canonical_target, MAINNET_P2PKH);
+
+    let p2sh = validate_bitcoin_payment_target(MAINNET_P2SH, 2_000, "t-b58-p2sh").unwrap();
+    assert_eq!(p2sh.kind, PaymentTargetKind::BitcoinL1Mainnet);
+    assert_eq!(p2sh.canonical_target, MAINNET_P2SH);
+
+    let zero_hash =
+        validate_bitcoin_payment_target(MAINNET_P2PKH_ALL_ZERO_HASH, 1_000, "t-b58-zero").unwrap();
+    assert_eq!(zero_hash.kind, PaymentTargetKind::BitcoinL1Mainnet);
+    assert_eq!(zero_hash.canonical_target, MAINNET_P2PKH_ALL_ZERO_HASH);
+
+    // Execute real settlements against both P2PKH & P2SH mainnet addresses
+    let r_p2pkh = wallet
+        .execute_payment(
+            "idem-b58-1",
+            MAINNET_P2PKH,
+            1_000,
+            Some("spend-auth-ok"),
+            clock.now_unix(),
+        )
+        .unwrap();
+    assert_eq!(r_p2pkh.status, PaymentStatus::Settled);
+    let r_p2sh = wallet
+        .execute_payment(
+            "idem-b58-2",
+            MAINNET_P2SH,
+            2_000,
+            Some("spend-auth-ok"),
+            clock.now_unix() + 1,
+        )
+        .unwrap();
+    assert_eq!(r_p2sh.status, PaymentStatus::Settled);
+    assert_eq!(wallet.balance_sats(), 47_000);
+
+    // Dust (< 546 sats) strictly rejected with WalletOnchainDustBelowMin on both 1... and 3...
+    for valid_addr in [MAINNET_P2PKH, MAINNET_P2SH] {
+        assert_eq!(
+            validate_bitcoin_payment_target(valid_addr, L1_DUST_MIN_SATS - 1, "t-b58-dust")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletOnchainDustBelowMin,
+            "expected dust rejection for {valid_addr}"
+        );
+    }
+
+    // Corrupt checksums, testnet Base58Check (0x6f m/n, 0xc4 2...), invalid lengths (>64, >90),
+    // forbidden Base58 chars (0, O, I, l), and :pending suffixes strictly rejected with WalletOnchainAddressInvalid! (`QA-P4S4-01`)
+    let oversized_65 = "1".repeat(65);
+    let oversized_91 = "1".repeat(91);
+    let oversized_p2sh_95 = format!("3{}", "a".repeat(94));
+    for invalid_b58 in [
+        "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb", // corrupted checksum (last char flipped)
+        "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLz", // corrupted P2SH checksum
+        "1a1zp1ep5qgefi2dmptftl5slmv7divfna", // lowercased breaks checksum
+        "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa:pending", // forbidden suffix
+        "1short",                              // too short
+        "111111111111111111111111111111111111", // wrong decoded byte length
+        "1A1zP1eP5QGefi2DMPTfTL5SLmv7Div0Na", // forbidden '0' in Base58
+        "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivONa", // forbidden 'O' in Base58
+        "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivINa", // forbidden 'I' in Base58
+        "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivlNa", // forbidden 'l' in Base58
+        oversized_65.as_str(),                 // oversized (> 64 chars)
+        oversized_91.as_str(),                 // oversized (> 90 chars)
+        oversized_p2sh_95.as_str(),            // oversized P2SH (> 90 chars)
+        "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn", // canonical testnet P2PKH (version 0x6f, m...)
+        "n3GNqMveyvaPvUbH469vDRadqpJMPc84JA", // canonical testnet P2PKH (version 0x6f, n...)
+        "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc", // canonical testnet P2SH (version 0xc4, 2...)
+    ] {
+        assert_eq!(
+            validate_bitcoin_payment_target(invalid_b58, 2_000, "t-b58-invalid")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletOnchainAddressInvalid,
+            "expected WalletOnchainAddressInvalid for {invalid_b58}"
+        );
+    }
+}

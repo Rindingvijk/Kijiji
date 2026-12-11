@@ -3,10 +3,11 @@
 /// Strictly localized inside Tier-2 `lib/application/**` so Tier-3 `lib/presentation/**`
 /// retains ZERO direct `dart:ffi` or Tier-1 security imports (`DAG-03`).
 ///
-/// Every native custody, Decision A2 backup quiz, Spend PIN, Spark receive invoice,
-/// Spark/Lightning/L1 outbound payment, duplicate guard (`NEG-07`), and session wipe
-/// executes inside compiled Rust `crates/app-runtime` + `crates/core-custody` +
-/// `crates/adapter-wallet-spark`.
+/// Every native custody, Decision A2 backup quiz, NIP-49 export, Spend PIN, Spark receive
+/// invoice, Spark/Lightning/L1 outbound payment, BIP-340 Schnorr Townsquare post, NIP-70
+/// Scope Firewall check, Decision A1 Merchant POS / Staff Delegation, duplicate guard
+/// (`NEG-07`), and session wipe executes inside compiled Rust `crates/app-runtime` +
+/// `crates/core-custody` + `crates/adapter-wallet-spark` + `crates/core-protocol-engine`.
 
 import 'dart:convert';
 import 'dart:ffi';
@@ -94,6 +95,17 @@ typedef _WalletSnapDart = Pointer<Uint8> Function(
   Pointer<Uint8> trace,
 );
 
+typedef _QueryTownsquareNative = Pointer<Uint8> Function(
+  Pointer<Void> handle,
+  Pointer<Uint8> scope,
+  Pointer<Uint8> trace,
+);
+typedef _QueryTownsquareDart = Pointer<Uint8> Function(
+  Pointer<Void> handle,
+  Pointer<Uint8> scope,
+  Pointer<Uint8> trace,
+);
+
 typedef _CreditTestNative = Pointer<Uint8> Function(
   Pointer<Void> handle,
   Pointer<Uint8> idemKey,
@@ -167,6 +179,7 @@ class RustAppRuntimeLibrary {
   _AdvClockDart? _cachedAdvClock;
   _CreditTestDart? _cachedCreditTest;
   _SetSettlementModeDart? _cachedSetSettlementMode;
+  _QueryTownsquareDart? _cachedQueryTownsquare;
 
   @visibleForTesting
   static DynamicLibrary openWorkspaceDebugLibrary() {
@@ -392,6 +405,27 @@ class RustAppRuntimeLibrary {
       (Pointer<Uint8> tPtr) => _readAndFreeJson(_walletSnap(handle, tPtr)),
     );
   }
+
+  /// Queries live Rust-signed Townsquare Nostr events for `"local_community"` or `"public_international"`.
+  Map<String, dynamic> queryTownsquareFeed(
+    Pointer<Void> handle,
+    String scopeWire,
+    String trace,
+  ) {
+    _cachedQueryTownsquare ??= _lib
+        .lookupFunction<_QueryTownsquareNative, _QueryTownsquareDart>(
+      'pca_runtime_query_townsquare_feed_json',
+    );
+    return _withCString(
+      scopeWire,
+      (Pointer<Uint8> sPtr) => _withCString(
+        trace,
+        (Pointer<Uint8> tPtr) => _readAndFreeJson(
+          _cachedQueryTownsquare!(handle, sPtr, tPtr),
+        ),
+      ),
+    );
+  }
 }
 
 /// Live `AppRuntimeFacade` backed directly by compiled Rust `crates/app-runtime` via `dart:ffi`.
@@ -451,7 +485,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   final bool isMerchantOrStaff;
   WebAuthMode _webAuthMode = WebAuthMode.unauthenticatedGate;
   int _cmdCounter = 1;
+  String? _provisionedPubkey;
   final FakeAppRuntimeFacade _contentDelegate;
+  final List<MerchantStaffMember> _trackedStaff = <MerchantStaffMember>[];
+  final Map<String, ({String shopPubkey, String role})> _issuedPairingMeta =
+      <String, ({String shopPubkey, String role})>{};
+  final Map<String, int> _rustPostZapDeltas = <String, int>{};
 
   @override
   final bool isWebSurface;
@@ -460,7 +499,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   WebAuthMode get webAuthMode => _webAuthMode;
 
   @override
+  String get activeShopPubkey =>
+      _provisionedPubkey ?? FakeAppRuntimeFacade.defaultShopPubkey;
+
+  @override
   bool get supportsDemoBackupUnlock => false;
+
+  @visibleForTesting
+  int get pendingPairingMetaCountForTest => _issuedPairingMeta.length;
+
+  @visibleForTesting
+  int get rustPostZapDeltaCountForTest => _rustPostZapDeltas.length;
 
   void _ensureOpen() {
     if (_disposed || _handle == nullptr) {
@@ -468,8 +517,37 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
   }
 
-  /// Zeroizes and frees the native Rust `AppRuntime` handle.
+  static void _guardNoNul(String value, String fieldName) {
+    if (value.codeUnits.contains(0)) {
+      throw ArgumentError('$fieldName must not contain NUL bytes');
+    }
+  }
+
+  static ({String code, String message, String? traceId}) _extractError(
+    Map<String, dynamic> resp,
+  ) {
+    final Map<String, dynamic> err = resp['error'] as Map<String, dynamic>;
+    final String code = err['code'] as String;
+    final String? safeDetail = err['safe_detail'] as String?;
+    return (
+      code: code,
+      message: (safeDetail != null && safeDetail.isNotEmpty) ? safeDetail : code,
+      traceId: err['trace_id'] as String?,
+    );
+  }
+
+  static String _scopeToWire(TownsquareScope scope) {
+    return scope == TownsquareScope.international
+        ? 'public_international'
+        : 'local_community';
+  }
+
+  /// Zeroizes and frees the native Rust `AppRuntime` handle and wipes volatile Dart state.
   void dispose() {
+    _issuedPairingMeta.clear();
+    _trackedStaff.clear();
+    _rustPostZapDeltas.clear();
+    _provisionedPubkey = null;
     if (!_disposed && _handle != nullptr) {
       _lib.dropHandle(_handle);
       _handle = nullptr;
@@ -493,7 +571,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     String traceId = 'dart-ffi-prov',
   }) {
     _ensureOpen();
-    return _lib.provisionNative(_handle, initialSpendPin, traceId);
+    _guardNoNul(initialSpendPin, 'initialSpendPin');
+    final Map<String, dynamic> resp =
+        _lib.provisionNative(_handle, initialSpendPin, traceId);
+    if (resp['status'] == 'ok' && resp['message'] is String) {
+      _provisionedPubkey = resp['message'] as String;
+    }
+    return resp;
   }
 
   /// Retrieves the 12-word recovery phrase subject to Rust `SEC-P4S1-08` PIN gating.
@@ -509,22 +593,43 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     String traceId = 'dart-ffi-quiz',
   }) {
     _ensureOpen();
+    if (indices.length != 3 || words.length != 3) {
+      throw ArgumentError('Backup quiz requires exactly 3 indices and 3 words');
+    }
+    for (int i = 0; i < 3; i++) {
+      _guardNoNul(words[i], 'words[$i]');
+    }
     return _lib.completeBackupQuiz(_handle, indices, words, traceId);
   }
 
   /// Unlocks the 300s Spend PIN session inside Rust `core-custody`.
-  Map<String, dynamic> unlockSpendPin(
+  @override
+  WalletOperationResult unlockSpendPin(
     String pin, {
-    String traceId = 'dart-ffi-pin',
+    String? traceId,
   }) {
     _ensureOpen();
-    if (pin.codeUnits.contains(0)) {
-      throw ArgumentError('Spend PIN must not contain NUL bytes');
-    }
-    return _lib.dispatch(
+    _guardNoNul(pin, 'Spend PIN');
+    final String effectiveTraceId = traceId ?? 'dart-ffi-pin-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
       _handle,
       <String, dynamic>{'command': 'unlock_spend_pin', 'pin': pin},
-      traceId,
+      effectiveTraceId,
+    );
+    if (resp['status'] == 'ok') {
+      return WalletOperationResult(
+        success: true,
+        message: (resp['message'] as String?) ?? 'Spend PIN unlocked.',
+        traceId: effectiveTraceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return WalletOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? effectiveTraceId,
     );
   }
 
@@ -569,6 +674,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     String traceId = 'dart-ffi-reconcile',
   }) {
     _ensureOpen();
+    _guardNoNul(idempotencyKey, 'idempotencyKey');
     return _lib.dispatch(
       _handle,
       <String, dynamic>{
@@ -598,6 +704,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @override
   HomeSnapshot loadHomeSnapshot() {
     final Map<String, dynamic> w = _queryRawWalletSnapshot();
+    final HomeSnapshot contentSnap = _contentDelegate.loadHomeSnapshot();
     return HomeSnapshot(
       communityName: w['community_name'] as String,
       communityShortName: 'Kimbo, Ruiru',
@@ -610,8 +717,11 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       nowUnix: (w['now_unix'] as num).toInt(),
       isMerchantOrStaff: isMerchantOrStaff,
       shopName: 'Mama Grace',
+      shopPubkey: activeShopPubkey,
       nextEventTitle: '10:00 · Saturday Market · Kimbo Center',
       latestNewsTitle: 'Weekly Sats Savings',
+      completedLessons: contentSnap.completedLessons,
+      totalLessons: contentSnap.totalLessons,
     );
   }
 
@@ -695,14 +805,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final Map<String, dynamic> err = resp['error'] as Map<String, dynamic>;
-    final String code = err['code'] as String;
-    final String? safeDetail = err['safe_detail'] as String?;
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
     return WalletOperationResult(
       success: false,
-      errorCode: code,
-      message: (safeDetail != null && safeDetail.isNotEmpty) ? safeDetail : code,
-      traceId: err['trace_id'] as String?,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId,
     );
   }
 
@@ -714,7 +823,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     String? idempotencyKey,
   }) {
     _ensureOpen();
+    _guardNoNul(target, 'target');
+    _guardNoNul(memo, 'memo');
     final String key = idempotencyKey ?? 'dart-send-${_cmdCounter++}';
+    _guardNoNul(key, 'idempotencyKey');
     final String traceId = 'dart-ffi-send-$key';
     final Map<String, dynamic> resp = _lib.dispatch(
       _handle,
@@ -735,14 +847,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final Map<String, dynamic> err = resp['error'] as Map<String, dynamic>;
-    final String code = err['code'] as String;
-    final String? safeDetail = err['safe_detail'] as String?;
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
     return WalletOperationResult(
       success: false,
-      errorCode: code,
-      message: (safeDetail != null && safeDetail.isNotEmpty) ? safeDetail : code,
-      traceId: err['trace_id'] as String?,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId,
     );
   }
 
@@ -751,7 +862,262 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   void completeDemoBackupUnlock() {
     throw StateError(
       'Decision A2 cannot be bypassed on RustFfiRuntimeFacade; '
-      'use completeBackupQuiz() with verified words.',
+      'use submitBackupQuiz() / completeBackupQuiz() with verified words.',
+    );
+  }
+
+  @override
+  BackupWordsResult fetchBackupWords() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-words-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.getBackupWords(_handle, traceId);
+    if (resp['status'] == 'ok') {
+      final List<String> words =
+          (resp['words'] as List<dynamic>).cast<String>();
+      return BackupWordsResult(
+        success: true,
+        words: List<String>.unmodifiable(words),
+        message: '12-word recovery phrase loaded from hardware vault.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return BackupWordsResult(
+      success: false,
+      words: const <String>[],
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  List<int> generateBackupQuizIndices() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-quiz-idx-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{'command': 'generate_backup_quiz_indices'},
+      traceId,
+    );
+    if (resp['status'] != 'ok') {
+      final ({String code, String message, String? traceId}) err =
+          _extractError(resp);
+      throw StateError(
+        'generate_backup_quiz_indices failed (${err.code}): ${err.message} '
+        '[trace_id=${err.traceId ?? traceId}]',
+      );
+    }
+    final List<dynamic> decoded =
+        jsonDecode(resp['message'] as String) as List<dynamic>;
+    final List<int> indices =
+        decoded.map((dynamic v) => (v as num).toInt()).toList(growable: false);
+    if (indices.length != 3 ||
+        indices.toSet().length != 3 ||
+        indices.any((int i) => i < 0 || i >= 12)) {
+      throw StateError('Invalid Rust backup quiz indices: $indices');
+    }
+    return indices;
+  }
+
+  @override
+  WalletOperationResult submitBackupQuiz(List<int> indices, List<String> words) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-quiz-sub-${_cmdCounter++}';
+    if (indices.length != 3 || words.length != 3) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_BACKUP_REQUIRED',
+        message: 'Enter all 3 requested recovery words.',
+        traceId: traceId,
+      );
+    }
+    for (int i = 0; i < 3; i++) {
+      _guardNoNul(words[i], 'words[$i]');
+    }
+    final Map<String, dynamic> resp = _lib.completeBackupQuiz(
+      _handle,
+      indices,
+      words,
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      return WalletOperationResult(
+        success: true,
+        message: resp['message'] as String,
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return WalletOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult exportNostrBackupCard(String passphrase) {
+    _ensureOpen();
+    _guardNoNul(passphrase, 'passphrase');
+    final String traceId = 'dart-ffi-nip49-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'export_nostr_backup_card',
+        'passphrase': passphrase,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      return WalletOperationResult(
+        success: true,
+        invoiceOrReceipt: resp['message'] as String,
+        message: 'Encrypted NIP-49 Nostr Backup Card exported.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return WalletOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  /// Queries raw live Rust-signed `NostrEventEnvelope` JSON maps via `pca_runtime_query_townsquare_feed_json`.
+  List<Map<String, dynamic>> loadLiveTownsquareEvents(TownsquareScope scope) {
+    _ensureOpen();
+    if (scope == TownsquareScope.dms) {
+      return const <Map<String, dynamic>>[];
+    }
+    final String scopeWire = _scopeToWire(scope);
+    final String traceId = 'dart-ffi-ts-feed-${_cmdCounter++}';
+    final Map<String, dynamic> resp =
+        _lib.queryTownsquareFeed(_handle, scopeWire, traceId);
+    if (resp['status'] != 'ok') {
+      final ({String code, String message, String? traceId}) err =
+          _extractError(resp);
+      throw StateError(
+        'pca_runtime_query_townsquare_feed_json failed (${err.code}): '
+        '${err.message} [trace_id=${err.traceId ?? traceId}]',
+      );
+    }
+    final List<dynamic> events = resp['events'] as List<dynamic>;
+    return events
+        .map((dynamic e) => Map<String, dynamic>.from(e as Map<dynamic, dynamic>))
+        .toList(growable: false);
+  }
+
+  TownsquarePostItem _envelopeToPost(
+    Map<String, dynamic> env, {
+    required bool isInternational,
+  }) {
+    final String id = env['id'] as String;
+    final String pubkey = (env['pubkey'] as String?) ?? '';
+    final String content = (env['content'] as String?) ?? '';
+    final int kind = (env['kind'] as num?)?.toInt() ?? 1;
+    final List<dynamic> rawTags = (env['tags'] as List<dynamic>?) ?? <dynamic>[];
+
+    String? discountPct;
+    for (final dynamic rawTag in rawTags) {
+      if (rawTag is List<dynamic> && rawTag.length >= 2) {
+        final String key = rawTag[0].toString();
+        if (key == 'discount_pct') {
+          discountPct = rawTag[1].toString();
+          break;
+        }
+        if (discountPct == null &&
+            (key == 'discount_percent' || key == 'discount')) {
+          discountPct = rawTag[1].toString();
+        }
+      }
+    }
+
+    final bool isDiscount = kind == 30402 || discountPct != null;
+    final String shortKey =
+        pubkey.length >= 8 ? '${pubkey.substring(0, 8)}…' : 'Member';
+    final String initials =
+        pubkey.length >= 2 ? pubkey.substring(0, 2).toUpperCase() : 'NO';
+
+    return TownsquarePostItem(
+      id: id,
+      kind: isDiscount ? TownsquarePostKind.discount : TownsquarePostKind.note,
+      authorName: isDiscount ? 'Verified Shop ($shortKey)' : 'Member $shortKey',
+      authorInitials: initials,
+      timestampLabel: 'Signed · BIP-340',
+      body: content,
+      repliesCount: 0,
+      repostsCount: 0,
+      zapsSats: _rustPostZapDeltas[id] ?? 0,
+      discountBadge: isDiscount ? '${discountPct ?? '15'}% OFF · SATS' : null,
+      discountCtaLabel: isDiscount ? 'Pay & Claim' : null,
+      isInternational: isInternational,
+    );
+  }
+
+  @override
+  TownsquarePublishResult publishTownsquarePost({
+    required TownsquareScope scope,
+    TownsquareScope? originScope,
+    String channelH = 'general',
+    required String content,
+    int? discountPercent,
+  }) {
+    _ensureOpen();
+    _guardNoNul(channelH, 'channelH');
+    _guardNoNul(content, 'content');
+    final String traceId = 'dart-ffi-pub-post-${_cmdCounter++}';
+    if (scope == TownsquareScope.dms) {
+      return TownsquarePublishResult(
+        success: false,
+        errorCode: 'RELAY_KIND_UNSUPPORTED',
+        message: 'Switch to Community or International to publish a post.',
+        traceId: traceId,
+      );
+    }
+    final String scopeWire = _scopeToWire(scope);
+    final String originWire = _scopeToWire(originScope ?? scope);
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'publish_townsquare_post',
+        'scope': scopeWire,
+        'origin_scope': originWire,
+        'channel_h': channelH,
+        'content': content,
+        'discount_percent': discountPercent,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final String rawJson = resp['message'] as String;
+      final Map<String, dynamic> env =
+          jsonDecode(rawJson) as Map<String, dynamic>;
+      final TownsquarePostItem post = _envelopeToPost(
+        env,
+        isInternational: scope == TownsquareScope.international,
+      );
+      return TownsquarePublishResult(
+        success: true,
+        post: post,
+        rawEventJson: rawJson,
+        message: 'Signed & published via Rust BIP-340 Schnorr.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return TownsquarePublishResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
     );
   }
 
@@ -766,16 +1132,54 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @override
   List<TownsquarePostItem> loadTownsquareFeed({
     required TownsquareScope scope,
-  }) =>
-      _contentDelegate.loadTownsquareFeed(scope: scope);
+  }) {
+    if (scope == TownsquareScope.dms) {
+      return const <TownsquarePostItem>[];
+    }
+    final List<Map<String, dynamic>> liveRaw = loadLiveTownsquareEvents(scope);
+    final List<TownsquarePostItem> livePosts = liveRaw.reversed
+        .map(
+          (Map<String, dynamic> env) => _envelopeToPost(
+            env,
+            isInternational: scope == TownsquareScope.international,
+          ),
+        )
+        .toList();
+    final Set<String> liveIds =
+        livePosts.map((TownsquarePostItem p) => p.id).toSet();
+    final List<TownsquarePostItem> fallback = _contentDelegate
+        .loadTownsquareFeed(scope: scope)
+        .where((TownsquarePostItem p) => !liveIds.contains(p.id))
+        .toList();
+    return List<TownsquarePostItem>.unmodifiable(
+      <TownsquarePostItem>[...livePosts, ...fallback],
+    );
+  }
 
   @override
-  void zapTownsquarePost(String postId, int sats) =>
-      _contentDelegate.zapTownsquarePost(postId, sats);
+  void zapTownsquarePost(String postId, int sats) {
+    if (sats <= 0) return;
+    _rustPostZapDeltas[postId] = (_rustPostZapDeltas[postId] ?? 0) + sats;
+    _contentDelegate.zapTownsquarePost(postId, sats);
+  }
 
   @override
   List<MarketProductItem> loadMarketProducts() =>
       _contentDelegate.loadMarketProducts();
+
+  @override
+  MarketProductItem addMarketProduct({
+    required String name,
+    required int priceSats,
+    required String category,
+    bool hasTenPercentDeal = false,
+  }) =>
+      _contentDelegate.addMarketProduct(
+        name: name,
+        priceSats: priceSats,
+        category: category,
+        hasTenPercentDeal: hasTenPercentDeal,
+      );
 
   @override
   List<MarketMerchantItem> loadMarketMerchants() =>
@@ -786,8 +1190,209 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       _contentDelegate.loadClassroomTracks();
 
   @override
+  void markClassroomLessonCompleted(String lessonId) =>
+      _contentDelegate.markClassroomLessonCompleted(lessonId);
+
+  @override
+  List<MerchantStaffMember> loadMerchantStaff() =>
+      List<MerchantStaffMember>.unmodifiable(_trackedStaff);
+
+  @override
+  StaffPairingResult issueStaffPairing({
+    required String shopPubkey,
+    String role = 'cashier_pos',
+  }) {
+    _ensureOpen();
+    _guardNoNul(shopPubkey, 'shopPubkey');
+    _guardNoNul(role, 'role');
+    final String traceId = 'dart-ffi-staff-issue-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'issue_staff_pairing',
+        'shop_pubkey': shopPubkey,
+        'role': role,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final String code = resp['message'] as String;
+      _issuedPairingMeta[code] = (shopPubkey: shopPubkey, role: role);
+      return StaffPairingResult(
+        success: true,
+        pairingCode: code,
+        message: 'Issued 5-minute staff pairing code via Rust.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return StaffPairingResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  StaffPairingResult claimStaffPairing({
+    required String pairingCode,
+    required String staffPubkey,
+    String displayName = 'Cashier Device',
+  }) {
+    _ensureOpen();
+    _guardNoNul(pairingCode, 'pairingCode');
+    _guardNoNul(staffPubkey, 'staffPubkey');
+    final String traceId = 'dart-ffi-staff-claim-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'claim_staff_pairing',
+        'pairing_code': pairingCode,
+        'staff_pubkey': staffPubkey,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final String token = resp['message'] as String;
+      final ({String shopPubkey, String role})? meta =
+          _issuedPairingMeta.remove(pairingCode);
+      _trackedStaff.removeWhere(
+        (MerchantStaffMember m) => m.staffPubkey == staffPubkey,
+      );
+      _trackedStaff.insert(
+        0,
+        MerchantStaffMember(
+          shopPubkey: meta?.shopPubkey ?? activeShopPubkey,
+          staffPubkey: staffPubkey,
+          displayName: displayName,
+          role: meta?.role ?? 'cashier_pos',
+          delegationToken: token,
+        ),
+      );
+      return StaffPairingResult(
+        success: true,
+        delegationToken: token,
+        message: 'Staff delegation claimed via Rust Decision A1.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return StaffPairingResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  StaffPairingResult revokeStaffDelegation({
+    required String shopPubkey,
+    required String staffPubkey,
+    bool autoPauseOffers = true,
+  }) {
+    _ensureOpen();
+    _guardNoNul(shopPubkey, 'shopPubkey');
+    _guardNoNul(staffPubkey, 'staffPubkey');
+    final String traceId = 'dart-ffi-staff-revoke-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'revoke_staff_delegation',
+        'shop_pubkey': shopPubkey,
+        'staff_pubkey': staffPubkey,
+        'auto_pause_offers': autoPauseOffers,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final int paused = int.tryParse((resp['message'] as String).trim()) ?? 0;
+      for (int i = 0; i < _trackedStaff.length; i++) {
+        if (_trackedStaff[i].shopPubkey == shopPubkey &&
+            _trackedStaff[i].staffPubkey == staffPubkey) {
+          _trackedStaff[i] = _trackedStaff[i].copyWith(
+            clearDelegationToken: true,
+            isRevoked: true,
+            pausedOffersCount: paused,
+          );
+        }
+      }
+      return StaffPairingResult(
+        success: true,
+        pausedOffersCount: paused,
+        message: 'Staff delegation revoked ($paused offers paused).',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return StaffPairingResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult createMerchantPosInvoice({
+    required String shopPubkey,
+    String actorRole = 'merchant_owner',
+    String? staffPubkey,
+    required int amountSats,
+  }) {
+    _ensureOpen();
+    _guardNoNul(shopPubkey, 'shopPubkey');
+    _guardNoNul(actorRole, 'actorRole');
+    if (staffPubkey != null) {
+      _guardNoNul(staffPubkey, 'staffPubkey');
+    }
+    final String traceId = 'dart-ffi-pos-inv-${_cmdCounter++}';
+    if (amountSats < 0) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Enter a positive sats amount.',
+        traceId: traceId,
+      );
+    }
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'create_pos_invoice',
+        'shop_pubkey': shopPubkey,
+        'actor_role': actorRole,
+        'staff_pubkey': staffPubkey,
+        'amount_sats': amountSats,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      return WalletOperationResult(
+        success: true,
+        invoiceOrReceipt: resp['message'] as String,
+        message:
+            'POS invoice created for ${formatGroupedInt(amountSats)} sats.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return WalletOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
   void pairWebViaNip46({required String encryptionScheme}) {
     _ensureOpen();
+    _guardNoNul(encryptionScheme, 'encryptionScheme');
     final Map<String, dynamic> resp = _lib.dispatch(
       _handle,
       <String, dynamic>{
@@ -825,11 +1430,18 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @override
   void lockAndWipeWebSession() {
     _ensureOpen();
-    _lib.dispatch(
-      _handle,
-      <String, dynamic>{'command': 'lock_and_wipe_session'},
-      'dart-ffi-wipe',
-    );
-    _webAuthMode = WebAuthMode.unauthenticatedGate;
+    try {
+      _lib.dispatch(
+        _handle,
+        <String, dynamic>{'command': 'lock_and_wipe_session'},
+        'dart-ffi-wipe',
+      );
+    } finally {
+      _webAuthMode = WebAuthMode.unauthenticatedGate;
+      _issuedPairingMeta.clear();
+      _trackedStaff.clear();
+      _rustPostZapDeltas.clear();
+      _provisionedPubkey = null;
+    }
   }
 }

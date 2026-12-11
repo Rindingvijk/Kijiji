@@ -10,6 +10,7 @@ members = [
     "crates/core-protocol-engine",
     "crates/core-custody",
     "crates/adapter-wallet-spark",
+    "crates/adapter-merchant-delegation",
     "crates/adapter-push-allowlist",
     "crates/adapter-blossom-security",
     "crates/adapter-relay-sync",

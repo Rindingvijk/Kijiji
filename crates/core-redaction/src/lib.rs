@@ -113,7 +113,13 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
     }
     if matches_any(
         &k,
-        &["invite_code", "claim_code", "pairing_code", "pos_pairing"],
+        &[
+            "invite_code",
+            "claim_code",
+            "pairing_code",
+            "pos_pairing",
+            "delegation_token",
+        ],
     ) {
         return Some(RedactionClass::InviteOrPosPairingCode);
     }
@@ -262,10 +268,12 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         push_unique(&mut matched, RedactionClass::Nip42OrNip98Auth);
     }
 
-    // Class 7: Invite / POS pairing URIs
+    // Class 7: Invite / POS pairing URIs & raw pair_/del_ merchant delegation tokens (`SEC-P4S4-03`)
     if (lower.contains("nostr+community://") && lower.contains("invite="))
         || lower.contains("pos_pair:")
         || lower.contains("invite_code=")
+        || contains_hex_prefixed_token(&lower, "pair_", 16)
+        || contains_hex_prefixed_token(&lower, "del_", 16)
     {
         push_unique(&mut matched, RedactionClass::InviteOrPosPairingCode);
     }
@@ -389,6 +397,34 @@ fn contains_token_with_prefix(lower: &str, prefix: &str, min_len: usize) -> bool
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| tok.starts_with(prefix) && tok.len() >= min_len)
+}
+
+/// Linear-time, zero-ReDoS detector for hex-suffixed secret tokens (`pair_<hex>`, `del_<hex>` — `SEC-P4S4-03`).
+/// Requires a non-alphanumeric, non-underscore boundary (or start-of-string) immediately before `prefix`
+/// followed by at least `min_hex_len` ASCII hex digits.
+fn contains_hex_prefixed_token(lower: &str, prefix: &str, min_hex_len: usize) -> bool {
+    let bytes = lower.as_bytes();
+    let prefix_len = prefix.len();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(prefix) {
+        let pos = start + rel;
+        let before_ok = pos == 0 || {
+            let prev = bytes[pos - 1];
+            !prev.is_ascii_alphanumeric() && prev != b'_'
+        };
+        let after = pos + prefix_len;
+        if before_ok {
+            let hex_len = bytes[after..]
+                .iter()
+                .take_while(|b| b.is_ascii_hexdigit())
+                .count();
+            if hex_len >= min_hex_len {
+                return true;
+            }
+        }
+        start = after;
+    }
+    false
 }
 
 fn contains_email(s: &str) -> bool {
@@ -647,5 +683,104 @@ impl TelemetryAndRedactionPort for RedactionGate {
 
     fn is_redaction_halt_tripped(&self) -> bool {
         self.halted.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use core_ports::TelemetryLevel;
+
+    fn sample_record(key: &str, val: &str) -> StructuredTelemetryRecord {
+        let mut ctx = BTreeMap::new();
+        ctx.insert(key.to_string(), val.to_string());
+        StructuredTelemetryRecord {
+            timestamp_unix: 1_700_000_000,
+            level: TelemetryLevel::Info,
+            module_boundary: "adapter-merchant-delegation".to_string(),
+            trace_id: "t-red-s4".to_string(),
+            error_code: None,
+            build_commit_sha: "abc1234".to_string(),
+            component: "merchant-pos".to_string(),
+            sanitized_context: ctx,
+        }
+    }
+
+    #[test]
+    fn class7_redacts_merchant_pairing_codes_delegation_tokens_and_forbidden_key() {
+        let pair_32 = "pair_0123456789abcdef0123456789abcdef";
+        let del_32 = "del_fedcba9876543210fedcba9876543210";
+
+        // Key-name check for `delegation_token`
+        assert_eq!(
+            classify_forbidden_key("delegation_token"),
+            Some(RedactionClass::InviteOrPosPairingCode)
+        );
+        assert_eq!(
+            classify_forbidden_key("staff_delegation_token_raw"),
+            Some(RedactionClass::InviteOrPosPairingCode)
+        );
+
+        // Standalone, embedded, JSON-wrapped, and uppercase pair_/del_ values trigger Class 7
+        for leaked in [
+            pair_32,
+            del_32,
+            "PAIR_0123456789ABCDEF0123456789ABCDEF",
+            "DEL_FEDCBA9876543210FEDCBA9876543210",
+            "claim failed for code=pair_0123456789abcdef0123456789abcdef on POS",
+            r#"{"token":"del_fedcba9876543210fedcba9876543210"}"#,
+            "pair_0123456789abcdef",
+            "del_0123456789abcdef",
+        ] {
+            let outcome = scrub_text_value(leaked);
+            assert!(outcome.had_leak(), "expected leak detection for {leaked}");
+            assert_eq!(outcome.scrubbed, REDACTED_TOKEN);
+            assert!(
+                outcome
+                    .matched_classes
+                    .contains(&RedactionClass::InviteOrPosPairingCode),
+                "expected InviteOrPosPairingCode for {leaked}, got {:?}",
+                outcome.matched_classes
+            );
+
+            let gate = RedactionGate::new();
+            let err = gate.emit(sample_record("detail", leaked)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+            assert!(gate.assert_zero_deny_list_leaks().is_ok());
+        }
+
+        // `delegation_token` key trips TELEMETRY_REDACTION_BREACH even with benign value
+        let gate_key = RedactionGate::new();
+        let err_key = gate_key
+            .emit(sample_record("delegation_token", "opaque-placeholder"))
+            .unwrap_err();
+        assert_eq!(err_key.code, ErrorCode::TelemetryRedactionBreach);
+        assert!(gate_key.is_redaction_halt_tripped());
+    }
+
+    #[test]
+    fn class7_hex_prefixed_token_detector_avoids_false_positives_on_normal_prose() {
+        for benign in [
+            "repair_work scheduled for market stall",
+            "model_test passed with zero errors",
+            "repair_0123456789abcdef0123456789abcdef",
+            "model_0123456789abcdef0123456789abcdef",
+            "my_pair_0123456789abcdef0123456789abcdef",
+            "my_del_0123456789abcdef0123456789abcdef",
+            "pair_0123456789abcde", // only 15 hex chars (< 16)
+            "del_0123456789abcde",  // only 15 hex chars (< 16)
+            "pair_nothexstringhere12345",
+            "del_zzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let outcome = scrub_text_value(benign);
+            assert!(
+                !outcome.had_leak(),
+                "unexpected false positive on benign input {benign:?}: {:?}",
+                outcome.matched_classes
+            );
+            assert_eq!(outcome.scrubbed, benign);
+        }
     }
 }

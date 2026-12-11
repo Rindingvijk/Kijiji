@@ -14,7 +14,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../application/app_runtime_facade.dart';
 import '../l10n/app_strings.dart';
+import 'screens/classroom_lesson_sheet.dart';
+import 'screens/compose_sheets.dart';
+import 'screens/merchant_pos_sheet.dart';
 import 'screens/notifications_screen.dart';
+import 'screens/sovereign_backup_sheet.dart';
 import 'theme.dart';
 import 'widgets/empty_state_sticker.dart';
 import 'widgets/master_chrome.dart';
@@ -164,7 +168,13 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   tooltip: _activeTab == AppTab.market
                       ? 'Add Product or Discount'
                       : 'New Note',
-                  onPressed: () {},
+                  onPressed: () {
+                    if (_activeTab == AppTab.market) {
+                      _openMarketAddProductSheet(context);
+                    } else if (_activeTab == AppTab.townsquare) {
+                      _openTownsquareComposeSheet(context, snapshot);
+                    }
+                  },
                   child: const Icon(Icons.add, size: 26),
                 )
               : null,
@@ -233,35 +243,44 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           children: <Widget>[
             Expanded(
               child: locked
-                  ? Container(
-                      key: const Key('wallet_locked_a2_banner'),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: BitcoinBabiesTokens.surfaceEspressoElevated,
+                  ? Material(
+                      color: BitcoinBabiesTokens.surfaceEspressoElevated,
+                      borderRadius: BorderRadius.circular(14),
+                      child: InkWell(
+                        key: const Key('wallet_locked_a2_banner'),
+                        onTap: () => _openSovereignBackupSheet(context, snapshot),
                         borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: Row(
-                        children: <Widget>[
-                          const Icon(
-                            Icons.lock_outline,
-                            size: 18,
-                            color: BitcoinBabiesTokens.accentBitcoin,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
                           ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              AppStrings.tabLabel(_language, 'wallet_locked'),
-                              style: const TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w700,
-                                color: BitcoinBabiesTokens.inkOnEspresso,
+                          child: Row(
+                            children: <Widget>[
+                              const Icon(
+                                Icons.lock_outline,
+                                size: 18,
+                                color: BitcoinBabiesTokens.accentBitcoin,
                               ),
-                            ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  AppStrings.tabLabel(_language, 'wallet_locked'),
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: BitcoinBabiesTokens.inkOnEspresso,
+                                  ),
+                                ),
+                              ),
+                              const Icon(
+                                Icons.chevron_right,
+                                size: 18,
+                                color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                              ),
+                            ],
                           ),
-                        ],
+                        ),
                       ),
                     )
                   : Column(
@@ -963,11 +982,16 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           snapshot: snapshot,
           language: _language,
           connectivity: widget.initialConnectivity,
-          onOpenPos: () {
-            setState(() => _activeTab = AppTab.wallet);
-            _openReceiveSheet(context);
+          onOpenPos: () => _openMerchantPosSheet(context, snapshot),
+          onOpenClassroom: () {
+            final List<ClassroomTrackItem> tracks =
+                widget.facade.loadClassroomTracks();
+            final ClassroomTrackItem target = tracks.firstWhere(
+              (ClassroomTrackItem t) => t.id == 'lesson_4',
+              orElse: () => tracks.first,
+            );
+            _openClassroomLessonSheet(context, target);
           },
-          onOpenClassroom: () => setState(() => _activeTab = AppTab.classroom),
           onOpenTownsquare: () =>
               setState(() => _activeTab = AppTab.townsquare),
         );
@@ -994,6 +1018,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       case AppTab.classroom:
         return ClassroomTabBody(
           tracks: widget.facade.loadClassroomTracks(),
+          onOpenTrack: (ClassroomTrackItem lesson) =>
+              _openClassroomLessonSheet(context, lesson),
         );
       case AppTab.townsquare:
         return TownsquareTabBody(
@@ -1053,7 +1079,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           chunkedL1Address: sampleL1,
           activities: widget.facade.loadWalletActivities(),
           lastOperation: _lastWalletOperation,
-          onGoToBackupKit: () => setState(() => _activeTab = AppTab.settings),
+          onGoToBackupKit: () => _openSovereignBackupSheet(context, snapshot),
           onOpenReceive: () => _openReceiveSheet(context),
         );
       case AppTab.settings:
@@ -1062,6 +1088,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           showDockLabels: _showDockLabels,
           language: _language,
           onToggleDockLabels: (bool v) => setState(() => _showDockLabels = v),
+          onOpenBackupQuiz: () => _openSovereignBackupSheet(context, snapshot),
+          onOpenMerchantPos: () => _openMerchantPosSheet(context, snapshot),
           onCompleteBackupUnlock: () {
             if (widget.facade.supportsDemoBackupUnlock) {
               setState(() {
@@ -1085,6 +1113,96 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               setState(() => _language = lang),
         );
     }
+  }
+
+  void _openSovereignBackupSheet(BuildContext context, HomeSnapshot snapshot) {
+    showSovereignBackupSheet(
+      context: context,
+      facade: widget.facade,
+      initiallyUnlocked: snapshot.isWalletUnlocked,
+      onWalletUnlocked: () {
+        setState(() {
+          _lastWalletOperation = null;
+        });
+      },
+    ).ignore();
+  }
+
+  void _openMerchantPosSheet(BuildContext context, HomeSnapshot snapshot) {
+    showMerchantPosSheet(
+      context: context,
+      facade: widget.facade,
+      snapshot: snapshot,
+      onStateChanged: () => setState(() {}),
+    ).ignore();
+  }
+
+  void _openTownsquareComposeSheet(
+    BuildContext context,
+    HomeSnapshot snapshot,
+  ) {
+    final TownsquareScope targetScope = _townsquareScope == TownsquareScope.dms
+        ? TownsquareScope.community
+        : _townsquareScope;
+    showTownsquareComposeSheet(
+      context: context,
+      scope: targetScope,
+      communityShortName: snapshot.communityShortName,
+      onPublish: ({required String content, int? discountPercent}) {
+        final TownsquarePublishResult res = widget.facade.publishTownsquarePost(
+          scope: targetScope,
+          originScope: targetScope,
+          content: content,
+          discountPercent: discountPercent,
+        );
+        if (res.success) {
+          setState(() {
+            _townsquareScope = targetScope;
+            _townsquareFilter = TownsquareFilter.all;
+          });
+        }
+        return res;
+      },
+    ).ignore();
+  }
+
+  void _openMarketAddProductSheet(BuildContext context) {
+    showMarketAddProductSheet(
+      context: context,
+      onAddProduct: ({
+        required String name,
+        required int priceSats,
+        required String category,
+        required bool hasTenPercentDeal,
+      }) {
+        setState(() {
+          widget.facade.addMarketProduct(
+            name: name,
+            priceSats: priceSats,
+            category: category,
+            hasTenPercentDeal: hasTenPercentDeal,
+          );
+          _marketSection = MarketSection.products;
+          _marketQuery = '';
+          _marketSearchController.clear();
+        });
+      },
+    ).ignore();
+  }
+
+  void _openClassroomLessonSheet(
+    BuildContext context,
+    ClassroomTrackItem lesson,
+  ) {
+    showClassroomLessonSheet(
+      context: context,
+      lesson: lesson,
+      onLessonCompleted: (String lessonId) {
+        setState(() {
+          widget.facade.markClassroomLessonCompleted(lessonId);
+        });
+      },
+    ).ignore();
   }
 
   void _openReceiveSheet(BuildContext context) {

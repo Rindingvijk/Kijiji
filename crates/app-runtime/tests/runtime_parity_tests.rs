@@ -7,8 +7,12 @@ use app_runtime::{
     queries::CityWeatherCode, security::RuntimeWebAuthMode, AppRuntime, RedactedPin,
     RuntimeCommand, RuntimeCommandResponse,
 };
+use core_custody::{verify_nostr_event_signature, SeparatedKeyVault};
 use core_ports::{ActivityDirection, ClockPort, PaymentReceipt};
-use core_types::{ErrorCode, PaymentStatus, RateFreshnessBand, RelayScope, WalletBackupState};
+use core_types::{
+    CommunityRole, ErrorCode, NostrEventEnvelope, PaymentStatus, RateFreshnessBand, RelayScope,
+    WalletBackupState,
+};
 use std::sync::Arc;
 use test_doubles::{SeededDeterministicRng, VirtualClock};
 
@@ -186,6 +190,7 @@ fn native_runtime_enforces_clockport_decision_a2_pin_gated_seed_and_home_snapsho
                 1,
                 vec![vec!["-".to_string()], vec!["h".to_string(), "general".to_string()]],
                 "private note".to_string(),
+                &rng,
                 "t-scope-leak",
             )
             .unwrap_err()
@@ -708,4 +713,570 @@ fn spark_wallet_test_harness_pending_settlement_mode_and_reconcile_parity() {
     assert_eq!(rf_receipt.status, PaymentStatus::DefinitelyFailed);
     assert_eq!(rt.query_wallet_snapshot().balance_sats, 38_000);
     assert_eq!(rt.query_wallet_snapshot().available_balance_sats, 38_000);
+}
+
+#[test]
+fn slice4_backup_quiz_indices_nip49_townsquare_signing_merchant_pos_and_redaction() {
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let rng = Arc::new(SeededDeterministicRng::new(4040));
+    let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+
+    // 1. Pre-provision: GenerateBackupQuizIndices, ExportNostrBackupCard, PublishTownsquarePost all fail closed!
+    assert!(matches!(
+        rt.execute_command(RuntimeCommand::GenerateBackupQuizIndices, "t-s4-pre-idx"),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+    ));
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ExportNostrBackupCard {
+                passphrase: RedactedPin::from("kibera-passphrase-2026"),
+            },
+            "t-s4-pre-exp",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+    ));
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::PublishTownsquarePost {
+                scope: RelayScope::LocalCommunity,
+                channel_h: "general".to_string(),
+                content: "Hello".to_string(),
+                discount_percent: None,
+                origin_scope: None,
+            },
+            "t-s4-pre-post",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+    ));
+
+    // Web Companion ALSO fails closed across all new Slice 4 commands (`OQ-008` / `DAG-04`)
+    let web_rt = AppRuntime::new_with_entropy(true, clock.clone(), rng.clone());
+    assert!(matches!(
+        web_rt.execute_command(RuntimeCommand::GenerateBackupQuizIndices, "t-s4-web-idx"),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+    ));
+    assert!(matches!(
+        web_rt.execute_command(
+            RuntimeCommand::ExportNostrBackupCard {
+                passphrase: RedactedPin::from("kibera-passphrase-2026"),
+            },
+            "t-s4-web-exp",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+    ));
+    assert!(matches!(
+        web_rt.execute_command(
+            RuntimeCommand::IssueStaffPairing {
+                shop_pubkey: "a".repeat(64),
+                role: CommunityRole::CashierPos,
+            },
+            "t-s4-web-pair",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+    ));
+
+    // 2. Provision native vault -> GenerateBackupQuizIndices -> complete 3-word Decision A2 quiz
+    let shop_pk = rt
+        .provision_native_account(rng.as_ref(), "246810", "t-s4-prov")
+        .unwrap();
+    let idx_json = match rt.execute_command(RuntimeCommand::GenerateBackupQuizIndices, "t-s4-idx") {
+        RuntimeCommandResponse::Ok { message } => message,
+        RuntimeCommandResponse::Err { error } => panic!("unexpected error: {error}"),
+    };
+    let indices: [usize; 3] = serde_json::from_str(&idx_json).unwrap();
+    assert!(indices.iter().all(|&i| i < 12));
+    assert_ne!(indices[0], indices[1]);
+    assert_ne!(indices[1], indices[2]);
+    assert_ne!(indices[0], indices[2]);
+
+    let words = rt
+        .security()
+        .wallet_words_for_backup("t-s4-words")
+        .unwrap()
+        .words()
+        .to_vec();
+    let state = rt
+        .complete_backup_quiz(
+            indices,
+            [&words[indices[0]], &words[indices[1]], &words[indices[2]]],
+            "t-s4-quiz",
+        )
+        .unwrap();
+    assert_eq!(state, WalletBackupState::Active);
+
+    // 3. ExportNostrBackupCard: PIN-gated once Active, redacts Debug, produces canonical decryptable NIP-49!
+    let export_cmd = RuntimeCommand::ExportNostrBackupCard {
+        passphrase: RedactedPin::from("kibera-super-secret-pass"),
+    };
+    let export_dbg = format!("{export_cmd:?}");
+    assert!(export_dbg.contains("<REDACTED_PASSPHRASE>"));
+    assert!(!export_dbg.contains("kibera-super-secret-pass"));
+    assert!(matches!(
+        rt.execute_command(export_cmd.clone(), "t-s4-exp-locked"),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+    ));
+
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::UnlockSpendPin {
+                pin: RedactedPin::from("246810"),
+            },
+            "t-s4-unlock",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    let ncryptsec = match rt.execute_command(export_cmd, "t-s4-exp-ok") {
+        RuntimeCommandResponse::Ok { message } => message,
+        RuntimeCommandResponse::Err { error } => panic!("unexpected export error: {error}"),
+    };
+    assert!(ncryptsec.starts_with("ncryptsec1"));
+    let (_, decrypted_pk) =
+        SeparatedKeyVault::decrypt_nostr_card(&ncryptsec, "kibera-super-secret-pass", "t-s4-dec")
+            .unwrap();
+    assert_eq!(decrypted_pk, shop_pk);
+
+    // 4. PublishTownsquarePost: LocalCommunity (NIP-70 + h + discount) & PublicInternational + Scope Firewall + Zero-GPS!
+    // Empty content & out-of-range discount_percent (0 or 91) rejected fail-closed
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::PublishTownsquarePost {
+                scope: RelayScope::LocalCommunity,
+                channel_h: "general".to_string(),
+                content: "   ".to_string(),
+                discount_percent: None,
+                origin_scope: None,
+            },
+            "t-s4-empty",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletInvoiceMalformed
+    ));
+    for bad_pct in [0u8, 91u8, 255u8] {
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::PublishTownsquarePost {
+                    scope: RelayScope::LocalCommunity,
+                    channel_h: "discounts".to_string(),
+                    content: "Deal".to_string(),
+                    discount_percent: Some(bad_pct),
+                    origin_scope: None,
+                },
+                "t-s4-bad-pct",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::MarketplaceListingTypeInvalid
+        ));
+    }
+
+    // Valid LocalCommunity post with discount_percent = 20 -> real BIP-340 Schnorr signature + NIP-70 ["-"] + ["h", "discounts"]
+    let post_cmd = RuntimeCommand::PublishTownsquarePost {
+        scope: RelayScope::LocalCommunity,
+        channel_h: "discounts".to_string(),
+        content: "Mama Grace Maize Flour 20% off!".to_string(),
+        discount_percent: Some(20),
+        origin_scope: None,
+    };
+    let post_dbg = format!("{post_cmd:?}");
+    assert!(post_dbg.contains("<REDACTED_CONTENT>"));
+    assert!(!post_dbg.contains("Mama Grace Maize Flour"));
+    let local_env_json = match rt.execute_command(post_cmd, "t-s4-local-post") {
+        RuntimeCommandResponse::Ok { message } => message,
+        RuntimeCommandResponse::Err { error } => panic!("unexpected local post error: {error}"),
+    };
+    let local_env: NostrEventEnvelope = serde_json::from_str(&local_env_json).unwrap();
+    verify_nostr_event_signature(&local_env, "t-s4-verify-local").unwrap();
+    assert_eq!(local_env.pubkey, shop_pk);
+    assert!(local_env.has_nip70_protected_tag());
+    assert_eq!(local_env.first_tag_value("h"), Some("discounts"));
+    assert_eq!(local_env.first_tag_value("t"), Some("discount"));
+    assert_eq!(local_env.first_tag_value("discount_pct"), Some("20"));
+    assert!(local_env.first_tag_value("discount_percent").is_none());
+
+    // SEC-P4S4-09: discount_percent strictly rejected on PublicInternational scope!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::PublishTownsquarePost {
+                scope: RelayScope::PublicInternational,
+                channel_h: String::new(),
+                content: "Global discount not allowed".to_string(),
+                discount_percent: Some(15),
+                origin_scope: None,
+            },
+            "t-s4-pub-discount",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::MarketplaceListingTypeInvalid
+    ));
+
+    // Valid PublicInternational post -> NO ["-"] and NO ["h", ...]
+    let public_env_json = match rt.execute_command(
+        RuntimeCommand::PublishTownsquarePost {
+            scope: RelayScope::PublicInternational,
+            channel_h: String::new(),
+            content: "Bitcoin circular economy report from Ruiru".to_string(),
+            discount_percent: None,
+            origin_scope: None,
+        },
+        "t-s4-pub-post",
+    ) {
+        RuntimeCommandResponse::Ok { message } => message,
+        RuntimeCommandResponse::Err { error } => panic!("unexpected public post error: {error}"),
+    };
+    let public_env: NostrEventEnvelope = serde_json::from_str(&public_env_json).unwrap();
+    verify_nostr_event_signature(&public_env, "t-s4-verify-pub").unwrap();
+    assert!(!public_env.has_nip70_protected_tag());
+    assert!(public_env.first_tag_value("h").is_none());
+
+    // Cross-scope leak attempt (origin = LocalCommunity -> target = PublicInternational) BLOCKED fail-closed (`NEG-01`)!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::PublishTownsquarePost {
+                scope: RelayScope::PublicInternational,
+                channel_h: String::new(),
+                content: "Leaked private community note".to_string(),
+                discount_percent: None,
+                origin_scope: Some(RelayScope::LocalCommunity),
+            },
+            "t-s4-leak",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayScopeLeakBlocked
+    ));
+
+    // Zero-GPS check blocks coordinate leakage in Townsquare posts (`NEG-05`)
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::PublishTownsquarePost {
+                scope: RelayScope::PublicInternational,
+                channel_h: String::new(),
+                content: "Meet at -1.2921, 36.8219 right now".to_string(),
+                discount_percent: None,
+                origin_scope: None,
+            },
+            "t-s4-gps",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::ZeroGpsViolation
+    ));
+
+    assert_eq!(rt.query_townsquare_feed(RelayScope::LocalCommunity).len(), 1);
+    assert_eq!(
+        rt.query_townsquare_feed(RelayScope::PublicInternational).len(),
+        1
+    );
+
+    // 5. Merchant Staff Delegation + CreatePosInvoice + auto_pause_offers + instant NEG-08 revocation!
+    let manager_pk = "e".repeat(64);
+    let pairing_code = match rt.execute_command(
+        RuntimeCommand::IssueStaffPairing {
+            shop_pubkey: shop_pk.clone(),
+            role: CommunityRole::ShopManager,
+        },
+        "t-s4-issue",
+    ) {
+        RuntimeCommandResponse::Ok { message } => message,
+        RuntimeCommandResponse::Err { error } => panic!("unexpected issue error: {error}"),
+    };
+    assert!(pairing_code.starts_with("pair_"));
+    assert_eq!(pairing_code.len(), "pair_".len() + 32);
+
+    let claim_cmd = RuntimeCommand::ClaimStaffPairing {
+        pairing_code: pairing_code.clone(),
+        staff_pubkey: manager_pk.clone(),
+    };
+    let claim_dbg = format!("{claim_cmd:?}");
+    assert!(claim_dbg.contains("<REDACTED_PAIRING_CODE>"));
+    assert!(!claim_dbg.contains(&pairing_code));
+    let del_token = match rt.execute_command(claim_cmd, "t-s4-claim") {
+        RuntimeCommandResponse::Ok { message } => message,
+        RuntimeCommandResponse::Err { error } => panic!("unexpected claim error: {error}"),
+    };
+    assert!(del_token.starts_with("del_"));
+    assert_eq!(del_token.len(), "del_".len() + 32);
+
+    // Register 2 active offers for ShopManager via guarded runtime API and create a POS invoice
+    assert_eq!(
+        rt.register_active_staff_offer(&shop_pk, &manager_pk, "t-s4-offer-1")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        rt.register_active_staff_offer(&shop_pk, &manager_pk, "t-s4-offer-2")
+            .unwrap(),
+        2
+    );
+
+    let pos_inv = match rt.execute_command(
+        RuntimeCommand::CreatePosInvoice {
+            shop_pubkey: shop_pk.clone(),
+            actor_role: CommunityRole::ShopManager,
+            staff_pubkey: Some(manager_pk.clone()),
+            amount_sats: 1_500,
+        },
+        "t-s4-pos-ok",
+    ) {
+        RuntimeCommandResponse::Ok { message } => message,
+        RuntimeCommandResponse::Err { error } => panic!("unexpected pos error: {error}"),
+    };
+    assert!(pos_inv.starts_with("lnbc1500n1p"));
+
+    // Revoke with auto_pause_offers = true pauses 2 offers and IMMEDIATELY blocks CreatePosInvoice!
+    let paused = match rt.execute_command(
+        RuntimeCommand::RevokeStaffDelegation {
+            shop_pubkey: shop_pk.clone(),
+            staff_pubkey: manager_pk.clone(),
+            auto_pause_offers: true,
+        },
+        "t-s4-revoke",
+    ) {
+        RuntimeCommandResponse::Ok { message } => message,
+        RuntimeCommandResponse::Err { error } => panic!("unexpected revoke error: {error}"),
+    };
+    assert_eq!(paused, "2");
+
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::CreatePosInvoice {
+                shop_pubkey: shop_pk.clone(),
+                actor_role: CommunityRole::ShopManager,
+                staff_pubkey: Some(manager_pk.clone()),
+                amount_sats: 1_500,
+            },
+            "t-s4-pos-revoked",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::MerchantDelegationRevoked
+    ));
+
+    // VerifiedMerchant owner can still generate POS invoice without staff_pubkey
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::CreatePosInvoice {
+                shop_pubkey: shop_pk.clone(),
+                actor_role: CommunityRole::VerifiedMerchant,
+                staff_pubkey: None,
+                amount_sats: 2_000,
+            },
+            "t-s4-pos-owner",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    // 6. Base58Check L1 mainnet withdrawal works end-to-end through AppRuntime ExecuteSendPayment!
+    rt.credit_settled_receive("in-s4-l1", "Seed", 10_000, "t-s4-l1-in")
+        .unwrap();
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "idem-s4-b58".to_string(),
+                target: "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".to_string(),
+                amount_sats: 1_000,
+                label: "L1 Cold Storage".to_string(),
+            },
+            "t-s4-b58-ok",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "idem-s4-b58-testnet".to_string(),
+                target: "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn".to_string(),
+                amount_sats: 1_000,
+                label: "Testnet Rejected".to_string(),
+            },
+            "t-s4-b58-testnet",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletOnchainAddressInvalid
+    ));
+
+    // 7. LockAndWipeSession wipes feed, delegations, wallet, and vault!
+    assert!(matches!(
+        rt.execute_command(RuntimeCommand::LockAndWipeSession, "t-s4-wipe"),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(rt
+        .query_townsquare_feed(RelayScope::LocalCommunity)
+        .is_empty());
+    assert!(rt
+        .query_townsquare_feed(RelayScope::PublicInternational)
+        .is_empty());
+    assert!(rt
+        .merchant_delegation_snapshot(&shop_pk, &manager_pk)
+        .is_none());
+}
+
+#[test]
+fn slice4_sec_p4s4_02_caller_vault_ownership_blocks_spoofing_and_cross_actor_claims() {
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let rng = Arc::new(SeededDeterministicRng::new(9090));
+    let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+
+    // 1. Provision & activate Shop Owner vault (`shop_pk`)
+    let shop_pk = rt
+        .provision_native_account(rng.as_ref(), "246810", "t-sec02-owner-prov")
+        .unwrap();
+    let owner_words = rt
+        .security()
+        .wallet_words_for_backup("t-sec02-owner-words")
+        .unwrap()
+        .words()
+        .to_vec();
+    rt.complete_backup_quiz(
+        [0, 4, 8],
+        [&owner_words[0], &owner_words[4], &owner_words[8]],
+        "t-sec02-owner-quiz",
+    )
+    .unwrap();
+
+    // Owner pairs an active ShopManager (`manager_pk`) AND issues a second unclaimed pairing code (`unclaimed_code`)
+    let manager_pk = "e".repeat(64);
+    let mgr_code = match rt.execute_command(
+        RuntimeCommand::IssueStaffPairing {
+            shop_pubkey: shop_pk.clone(),
+            role: CommunityRole::ShopManager,
+        },
+        "t-sec02-issue-mgr",
+    ) {
+        RuntimeCommandResponse::Ok { message } => message,
+        RuntimeCommandResponse::Err { error } => panic!("unexpected issue error: {error}"),
+    };
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ClaimStaffPairing {
+                pairing_code: mgr_code,
+                staff_pubkey: manager_pk.clone(),
+            },
+            "t-sec02-claim-mgr",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    let unclaimed_code = match rt.execute_command(
+        RuntimeCommand::IssueStaffPairing {
+            shop_pubkey: shop_pk.clone(),
+            role: CommunityRole::CashierPos,
+        },
+        "t-sec02-issue-cashier",
+    ) {
+        RuntimeCommandResponse::Ok { message } => message,
+        RuntimeCommandResponse::Err { error } => panic!("unexpected issue error: {error}"),
+    };
+
+    // 2. Switch loaded vault to an independent non-owner member (`other_pk != shop_pk`) and activate it
+    let other_rng = SeededDeterministicRng::new(9191);
+    let other_pk = rt
+        .provision_native_account(&other_rng, "135790", "t-sec02-other-prov")
+        .unwrap();
+    assert_ne!(other_pk, shop_pk);
+    assert_ne!(other_pk, manager_pk);
+    let other_words = rt
+        .security()
+        .wallet_words_for_backup("t-sec02-other-words")
+        .unwrap()
+        .words()
+        .to_vec();
+    rt.complete_backup_quiz(
+        [1, 5, 9],
+        [&other_words[1], &other_words[5], &other_words[9]],
+        "t-sec02-other-quiz",
+    )
+    .unwrap();
+
+    // 2a. Non-owner CANNOT spoof `merchant_owner` (`VerifiedMerchant`) for `shop_pk`!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::CreatePosInvoice {
+                shop_pubkey: shop_pk.clone(),
+                actor_role: CommunityRole::VerifiedMerchant,
+                staff_pubkey: None,
+                amount_sats: 2_500,
+            },
+            "t-sec02-spoof-owner",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayMembershipDenied
+    ));
+
+    // 2b. Non-owner CANNOT call IssueStaffPairing for `shop_pk`!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::IssueStaffPairing {
+                shop_pubkey: shop_pk.clone(),
+                role: CommunityRole::CashierPos,
+            },
+            "t-sec02-spoof-issue",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayMembershipDenied
+    ));
+
+    // 2c. Non-owner CANNOT call RevokeStaffDelegation for `shop_pk`!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::RevokeStaffDelegation {
+                shop_pubkey: shop_pk.clone(),
+                staff_pubkey: manager_pk.clone(),
+                auto_pause_offers: true,
+            },
+            "t-sec02-spoof-revoke",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayMembershipDenied
+    ));
+
+    // 2d. Non-owner CANNOT spoof active `manager_pk` horizontally in CreatePosInvoice!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::CreatePosInvoice {
+                shop_pubkey: shop_pk.clone(),
+                actor_role: CommunityRole::ShopManager,
+                staff_pubkey: Some(manager_pk.clone()),
+                amount_sats: 1_500,
+            },
+            "t-sec02-spoof-staff",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayMembershipDenied
+    ));
+
+    // 2e. Non-owner CANNOT register offers for `(shop_pk, manager_pk)`!
+    assert_eq!(
+        rt.register_active_staff_offer(&shop_pk, &manager_pk, "t-sec02-spoof-offer")
+            .unwrap_err()
+            .code,
+        ErrorCode::RelayMembershipDenied
+    );
+
+    // 2f. Third-party CANNOT claim `unclaimed_code` on behalf of another `staff_pubkey` (`manager_pk`)
+    // AND the pairing code MUST NOT be burned!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ClaimStaffPairing {
+                pairing_code: unclaimed_code.clone(),
+                staff_pubkey: manager_pk.clone(),
+            },
+            "t-sec02-spoof-claim",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayMembershipDenied
+    ));
+
+    // 3. When `other_pk` claims `unclaimed_code` for ITSELF (`caller_pk == staff_pubkey`),
+    // it succeeds (proving the code was not burned) and can generate CashierPos invoices for itself!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ClaimStaffPairing {
+                pairing_code: unclaimed_code,
+                staff_pubkey: other_pk.clone(),
+            },
+            "t-sec02-self-claim",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(rt
+        .merchant_delegation_snapshot(&shop_pk, &other_pk)
+        .is_some_and(|s| s.active && s.role == CommunityRole::CashierPos));
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::CreatePosInvoice {
+                shop_pubkey: shop_pk.clone(),
+                actor_role: CommunityRole::CashierPos,
+                staff_pubkey: Some(other_pk),
+                amount_sats: 1_200,
+            },
+            "t-sec02-self-pos-ok",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
 }

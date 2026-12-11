@@ -722,10 +722,129 @@ pub fn validate_bitcoin_payment_target(
         });
     }
 
+    // 8. Mainnet Bitcoin L1 Base58Check P2PKH (`1...`, version 0x00) / P2SH (`3...`, version 0x05)
+    // with canonical double-SHA256 checksum verification & 546-sat dust floor (`CR-P4S3-08`).
+    if trimmed.starts_with('1') || trimmed.starts_with('3') {
+        validate_l1_address_network(trimmed, BitcoinNetwork::Mainnet, trace_id)?;
+        let Some(decoded) = decode_base58check_25(trimmed) else {
+            return Err(DomainError::new(
+                ErrorCode::WalletOnchainAddressInvalid,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("invalid mainnet L1 Base58Check address or checksum"));
+        };
+        let version = decoded[0];
+        let valid_mainnet_version = (trimmed.starts_with('1') && version == 0x00)
+            || (trimmed.starts_with('3') && version == 0x05);
+        if !valid_mainnet_version {
+            return Err(DomainError::new(
+                ErrorCode::WalletOnchainAddressInvalid,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("Base58Check version byte must be mainnet P2PKH (0x00) or P2SH (0x05)"));
+        }
+        if amount_sats < L1_DUST_MIN_SATS {
+            return Err(DomainError::new(
+                ErrorCode::WalletOnchainDustBelowMin,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("L1 on-chain withdrawal below 546 sats dust floor"));
+        }
+        return Ok(ValidatedPaymentTarget {
+            kind: PaymentTargetKind::BitcoinL1Mainnet,
+            canonical_target: trimmed.to_string(),
+        });
+    }
+
+    // 9. Explicit fail-closed rejection of Bitcoin testnet/signet Base58Check L1 (`m`/`n` 0x6f, `2` 0xc4).
+    if trimmed.starts_with('m') || trimmed.starts_with('n') || trimmed.starts_with('2') {
+        let is_testnet_base58 = decode_base58check_25(trimmed)
+            .is_some_and(|d| matches!(d[0], 0x6f | 0xc4))
+            || ((26..=35).contains(&trimmed.len())
+                && trimmed.bytes().all(|b| base58_digit(b).is_some()));
+        if is_testnet_base58 {
+            return Err(DomainError::new(
+                ErrorCode::WalletOnchainAddressInvalid,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("non-mainnet Base58Check L1 address rejected (Bitcoin mainnet only)"));
+        }
+    }
+
     Err(
         DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
             .with_detail("unsupported or non-Bitcoin payment target"),
     )
+}
+
+/// Panic-free pure-Rust Bitcoin Base58Check 25-byte decoder (`CR-P4S3-08`).
+/// Verifies `1B version + 20B payload + 4B double-SHA256 checksum` in constant time.
+fn decode_base58check_25(input: &str) -> Option<[u8; 25]> {
+    if input.is_empty() || input.len() > 64 {
+        return None;
+    }
+
+    let leading_zeros = input.bytes().take_while(|&b| b == b'1').count();
+    let mut digits: Vec<u8> = Vec::with_capacity(input.len());
+
+    for b in input.bytes() {
+        let mut carry = u32::from(base58_digit(b)?);
+        for slot in &mut digits {
+            carry += u32::from(*slot) * 58;
+            *slot = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            digits.push((carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+
+    if leading_zeros.checked_add(digits.len())? != 25 {
+        return None;
+    }
+
+    let mut out = [0u8; 25];
+    for (dst, src) in out[leading_zeros..].iter_mut().zip(digits.into_iter().rev()) {
+        *dst = src;
+    }
+
+    let payload = &out[..21];
+    let checksum = &out[21..25];
+    let first = Sha256::digest(payload);
+    let second = Sha256::digest(first);
+    if !ct_eq_4(checksum, &second[..4]) {
+        return None;
+    }
+
+    Some(out)
+}
+
+fn ct_eq_4(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != 4 || b.len() != 4 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..4 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+const fn base58_digit(b: u8) -> Option<u8> {
+    match b {
+        b'1'..=b'9' => Some(b - b'1'),
+        b'A'..=b'H' => Some(b - b'A' + 9),
+        b'J'..=b'N' => Some(b - b'J' + 17),
+        b'P'..=b'Z' => Some(b - b'P' + 22),
+        b'a'..=b'k' => Some(b - b'a' + 33),
+        b'm'..=b'z' => Some(b - b'm' + 44),
+        _ => None,
+    }
 }
 
 fn validate_idempotency_key(key: &str) -> Result<&str, DomainError> {

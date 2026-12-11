@@ -60,6 +60,98 @@ class WalletOperationResult {
   final String? traceId;
 }
 
+class BackupWordsResult {
+  const BackupWordsResult({
+    required this.success,
+    required this.words,
+    required this.message,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final List<String> words;
+  final String message;
+  final String? errorCode;
+  final String? traceId;
+}
+
+class TownsquarePublishResult {
+  const TownsquarePublishResult({
+    required this.success,
+    required this.message,
+    this.post,
+    this.rawEventJson,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final TownsquarePostItem? post;
+  final String? rawEventJson;
+  final String? errorCode;
+  final String? traceId;
+}
+
+class MerchantStaffMember {
+  const MerchantStaffMember({
+    required this.shopPubkey,
+    required this.staffPubkey,
+    required this.displayName,
+    required this.role,
+    this.delegationToken,
+    this.isRevoked = false,
+    this.pausedOffersCount = 0,
+  });
+
+  final String shopPubkey;
+  final String staffPubkey;
+  final String displayName;
+  final String role;
+  final String? delegationToken;
+  final bool isRevoked;
+  final int pausedOffersCount;
+
+  MerchantStaffMember copyWith({
+    String? delegationToken,
+    bool clearDelegationToken = false,
+    bool? isRevoked,
+    int? pausedOffersCount,
+  }) {
+    return MerchantStaffMember(
+      shopPubkey: shopPubkey,
+      staffPubkey: staffPubkey,
+      displayName: displayName,
+      role: role,
+      delegationToken:
+          clearDelegationToken ? null : (delegationToken ?? this.delegationToken),
+      isRevoked: isRevoked ?? this.isRevoked,
+      pausedOffersCount: pausedOffersCount ?? this.pausedOffersCount,
+    );
+  }
+}
+
+class StaffPairingResult {
+  const StaffPairingResult({
+    required this.success,
+    required this.message,
+    this.pairingCode,
+    this.delegationToken,
+    this.pausedOffersCount,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final String? pairingCode;
+  final String? delegationToken;
+  final int? pausedOffersCount;
+  final String? errorCode;
+  final String? traceId;
+}
+
 class TownsquarePostItem {
   const TownsquarePostItem({
     required this.id,
@@ -174,6 +266,11 @@ class ClassroomTrackItem {
     required this.statusLabel,
     required this.isCompleted,
     required this.isDripLocked,
+    this.lessonBodyPlainText = '',
+    this.quizQuestion = '',
+    this.quizChoices = const <String>[],
+    this.correctChoiceIndex = 0,
+    this.quizExplanation = '',
   });
 
   final String id;
@@ -184,4 +281,30 @@ class ClassroomTrackItem {
   final String statusLabel;
   final bool isCompleted;
   final bool isDripLocked;
+  final String lessonBodyPlainText;
+  final String quizQuestion;
+  final List<String> quizChoices;
+  final int correctChoiceIndex;
+  final String quizExplanation;
+
+  ClassroomTrackItem copyWith({
+    String? statusLabel,
+    bool? isCompleted,
+  }) {
+    return ClassroomTrackItem(
+      id: id,
+      title: title,
+      summary: summary,
+      durationLabel: durationLabel,
+      formatLabel: formatLabel,
+      statusLabel: statusLabel ?? this.statusLabel,
+      isCompleted: isCompleted ?? this.isCompleted,
+      isDripLocked: isDripLocked,
+      lessonBodyPlainText: lessonBodyPlainText,
+      quizQuestion: quizQuestion,
+      quizChoices: quizChoices,
+      correctChoiceIndex: correctChoiceIndex,
+      quizExplanation: quizExplanation,
+    );
+  }
 }

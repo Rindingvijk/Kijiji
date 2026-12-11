@@ -11,7 +11,7 @@ use core_protocol_engine::{
     commerce::{
         check_merchant_payout_target_change, check_merchant_staff_operation, MerchantOperation,
     },
-    directory_and_gps::validate_directory_card,
+    directory_and_gps::{enforce_zero_gps_on_event, validate_directory_card},
     moderation_and_blossom::validate_ai_assistant_egress,
     scope_firewall::{validate_encrypted_transport_version, validate_outbound_scope},
 };
@@ -163,6 +163,70 @@ impl RuntimeSecurityBoundary {
             .ok()
             .and_then(|g| g.as_ref().map(SignerAndKeyCustodyPort::wallet_backup_state))
             .unwrap_or(WalletBackupState::LockedUnbacked)
+    }
+
+    /// Generates 3 distinct 0-based word indices in `0..12` via `SeparatedKeyVault` (`SEC-P4S1-13`).
+    /// Requires a loaded native vault; strictly fails closed on Web (`KeystoreUnavailable`).
+    pub fn generate_backup_quiz_indices(
+        &self,
+        entropy: &dyn EntropyPort,
+        trace_id: &str,
+    ) -> Result<[usize; WALLET_BACKUP_QUIZ_WORDS], DomainError> {
+        self.guard_native_loaded_vault(trace_id)?;
+        Ok(SeparatedKeyVault::generate_backup_quiz_indices(entropy))
+    }
+
+    /// Enforces native surface + loaded session vault (fails closed on Web or post-wipe).
+    pub fn guard_native_loaded_vault(&self, trace_id: &str) -> Result<(), DomainError> {
+        let _ = self.loaded_vault_pubkey(trace_id)?;
+        Ok(())
+    }
+
+    /// Returns the loaded native vault's canonical 64-char hex pubkey, failing closed on Web or
+    /// unloaded/wiped vaults with `ErrorCode::KeystoreUnavailable` (`SEC-P4S4-02`).
+    pub fn loaded_vault_pubkey(&self, trace_id: &str) -> Result<String, DomainError> {
+        if self.is_web_surface {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Web Companion has zero local key custody"));
+        }
+        let slot = self.vault.lock().map_err(|_| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+        })?;
+        let vault = slot.as_ref().ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("native key vault is not provisioned or session was wiped")
+        })?;
+        Ok(vault.nostr_pubkey_hex64().to_string())
+    }
+
+    /// Enforces that the currently loaded native vault pubkey matches `shop_pubkey` (`SEC-P4S4-02`).
+    pub fn guard_vault_owner_pubkey(
+        &self,
+        shop_pubkey: &str,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        let loaded = self.loaded_vault_pubkey(trace_id)?;
+        if loaded != shop_pubkey {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("caller vault pubkey does not match target shop_pubkey"));
+        }
+        Ok(())
     }
 
     /// Reads the zeroizing 12-word recovery phrase (`WalletMnemonicWords` — `CR-P4S1-10` & `SEC-P4S1-08`).
@@ -372,7 +436,8 @@ impl RuntimeSecurityBoundary {
         )
     }
 
-    /// Pre-validates Scope Firewall rules (`NIP-70`, `NIP-04` ban) BEFORE signing (`CR-P4S1-10`).
+    /// Pre-validates Scope Firewall rules (`NIP-70`, `NIP-04` ban) BEFORE side-channel hardened
+    /// BIP-340 Schnorr signing with fresh `aux_rand` (`CR-P4S1-10`, `SEC-P4S4-07`).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_and_validate_egress_event(
         &self,
@@ -382,6 +447,7 @@ impl RuntimeSecurityBoundary {
         kind: u16,
         tags: Vec<Vec<String>>,
         content: String,
+        entropy: &dyn EntropyPort,
         trace_id: &str,
     ) -> Result<NostrEventEnvelope, DomainError> {
         let slot = self.vault.lock().map_err(|_| {
@@ -416,7 +482,8 @@ impl RuntimeSecurityBoundary {
             known_private_community_relays,
             trace_id,
         )?;
-        vault.sign_nostr_event(now, kind, tags, content, trace_id)
+        enforce_zero_gps_on_event(&unsigned_candidate, trace_id)?;
+        vault.sign_nostr_event_with_aux(now, kind, tags, content, entropy, trace_id)
     }
 
     /// Delegates Merchant POS action guard (`NEG-06`/`NEG-08`).

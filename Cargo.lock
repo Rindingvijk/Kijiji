@@ -12,6 +12,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "adapter-merchant-delegation"
+version = "0.1.0"
+dependencies = [
+ "core-ports",
+ "core-protocol-engine",
+ "core-types",
+ "hex",
+ "sha2",
+ "subtle",
+ "test-doubles",
+ "zeroize",
+]
+
+[[package]]
 name = "adapter-push-allowlist"
 version = "0.1.0"
 dependencies = [
@@ -93,6 +107,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 name = "app-runtime"
 version = "0.1.0"
 dependencies = [
+ "adapter-merchant-delegation",
  "adapter-wallet-spark",
  "core-custody",
  "core-ports",

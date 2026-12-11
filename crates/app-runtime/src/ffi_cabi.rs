@@ -12,9 +12,11 @@
 #![allow(unsafe_code)]
 
 use crate::queries::WalletSnapshotDto;
-use crate::{AppRuntime, RuntimeCommand, RuntimeCommandResponse};
-use core_ports::{ClockPort, EntropyPort};
-use core_types::{DomainError, ErrorCode, WALLET_BACKUP_QUIZ_WORDS};
+use crate::{
+    parse_relay_scope_compat, AppRuntime, OsCsprngEntropy, RuntimeCommand, RuntimeCommandResponse,
+};
+use core_ports::ClockPort;
+use core_types::{DomainError, ErrorCode, NostrEventEnvelope, WALLET_BACKUP_QUIZ_WORDS};
 use serde::Serialize;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -36,15 +38,6 @@ impl ClockPort for SystemClock {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0)
-    }
-}
-
-struct OsCsprngEntropy;
-impl EntropyPort for OsCsprngEntropy {
-    fn fill_bytes(&self, dest: &mut [u8]) {
-        if getrandom::getrandom(dest).is_err() {
-            std::process::abort();
-        }
     }
 }
 
@@ -79,6 +72,13 @@ struct BackupWordsJson<'a> {
 struct WalletSnapshotResponseJson {
     status: &'static str,
     wallet: WalletSnapshotDto,
+}
+
+/// Read-only serialization wrapper for scope-isolated Townsquare feed query.
+#[derive(Serialize)]
+struct TownsquareFeedResponseJson {
+    status: &'static str,
+    events: Vec<NostrEventEnvelope>,
 }
 
 /// # Safety
@@ -437,6 +437,60 @@ pub unsafe extern "C" fn pca_runtime_query_wallet_snapshot_json(
     })
 }
 
+/// Projects a read-only Townsquare feed JSON envelope strictly isolated to a single `RelayScope`
+/// (`"local_community"` or `"public_international"`), returning `{"status":"ok","events":[...]}`.
+///
+/// # Safety
+/// `handle` must be a live `PcaRuntimeHandle` and string pointers must be valid NUL-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn pca_runtime_query_townsquare_feed_json(
+    handle: *mut PcaRuntimeHandle,
+    scope_utf8: *const c_char,
+    trace_utf8: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_response_json(ErrorCode::KeystoreUnavailable, "ffi-null", "null handle");
+        }
+        // SAFETY: Validated non-null handle and caller-owned C strings.
+        let trace_id = unsafe { cstr_to_str(trace_utf8) }.unwrap_or("ffi-townsquare-feed");
+        let Some(scope_raw) = (unsafe { cstr_to_str(scope_utf8) }) else {
+            return err_response_json(
+                ErrorCode::RelayScopeLeakBlocked,
+                trace_id,
+                "invalid scope UTF-8",
+            );
+        };
+        let Some(scope) = parse_relay_scope_compat(scope_raw) else {
+            return err_response_json(
+                ErrorCode::RelayScopeLeakBlocked,
+                trace_id,
+                "invalid relay scope (expected local_community or public_international)",
+            );
+        };
+        let h = unsafe { &*handle };
+        let events = h.runtime.query_townsquare_feed(scope);
+        match serde_json::to_string(&TownsquareFeedResponseJson {
+            status: "ok",
+            events,
+        }) {
+            Ok(payload) => json_to_cstr(payload),
+            Err(_) => err_response_json(
+                ErrorCode::KeystoreUnavailable,
+                trace_id,
+                "failed to serialize townsquare feed",
+            ),
+        }
+    }));
+    outcome.unwrap_or_else(|_| {
+        err_response_json(
+            ErrorCode::KeystoreUnavailable,
+            "ffi-panic",
+            "panic caught across FFI boundary",
+        )
+    })
+}
+
 /// Test-harness-only incoming settled sats helper for deterministic host parity tests.
 /// Strictly absent from production default-feature builds!
 ///
@@ -554,6 +608,8 @@ pub unsafe extern "C" fn pca_runtime_drop(handle: *mut PcaRuntimeHandle) {
         let h = unsafe { Box::from_raw(handle) };
         h.runtime.security().lock_and_wipe_session();
         h.runtime.wallet().wipe_session_state();
+        h.runtime.merchant_delegation().wipe_session_state();
+        h.runtime.wipe_townsquare_feed();
         drop(h);
     }));
 }
@@ -852,6 +908,378 @@ mod tests {
             ))
         };
         assert_eq!(reset_imm["status"], "ok");
+
+        unsafe { pca_runtime_drop(handle) };
+    }
+
+    #[cfg(feature = "test-ffi-harness")]
+    #[test]
+    fn ffi_slice4_backup_quiz_nip49_townsquare_feed_and_merchant_pos_cabi() {
+        let handle = pca_runtime_new_with_virtual_clock(0, 1_700_000_000);
+        assert!(!handle.is_null());
+        let trace = CString::new("t-ffi-s4").unwrap();
+        let pin = CString::new("246810").unwrap();
+        let local_scope = CString::new("local_community").unwrap();
+        let public_scope = CString::new("public_international").unwrap();
+        let bad_scope = CString::new("evil_scope").unwrap();
+
+        // Null handle & invalid scope fail closed on pca_runtime_query_townsquare_feed_json
+        let null_feed = unsafe {
+            read_and_free(pca_runtime_query_townsquare_feed_json(
+                std::ptr::null_mut(),
+                local_scope.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(null_feed["status"], "err");
+        assert_eq!(null_feed["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        let bad_feed = unsafe {
+            read_and_free(pca_runtime_query_townsquare_feed_json(
+                handle,
+                bad_scope.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(bad_feed["status"], "err");
+        assert_eq!(bad_feed["error"]["code"], "RELAY_SCOPE_LEAK_BLOCKED");
+
+        // Provision native vault
+        let prov = unsafe {
+            read_and_free(pca_runtime_provision_native(
+                handle,
+                pin.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(prov["status"], "ok");
+        let shop_pubkey = prov["message"].as_str().unwrap().to_string();
+        assert_eq!(shop_pubkey.len(), 64);
+
+        // Generate 3 distinct 0..12 quiz indices via C-ABI dispatch
+        let idx_cmd = CString::new(r#"{"command":"generate_backup_quiz_indices"}"#).unwrap();
+        let idx_resp = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                idx_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(idx_resp["status"], "ok");
+        let indices: Vec<usize> =
+            serde_json::from_str(idx_resp["message"].as_str().unwrap()).unwrap();
+        assert_eq!(indices.len(), 3);
+        assert!(indices.iter().all(|&i| i < 12));
+        assert_ne!(indices[0], indices[1]);
+        assert_ne!(indices[1], indices[2]);
+        assert_ne!(indices[0], indices[2]);
+
+        // Fetch words & complete Decision A2 quiz using generated indices
+        let words_resp =
+            unsafe { read_and_free(pca_runtime_get_backup_words_json(handle, trace.as_ptr())) };
+        let words: Vec<String> = words_resp["words"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let w0 = CString::new(words[indices[0]].as_str()).unwrap();
+        let w1 = CString::new(words[indices[1]].as_str()).unwrap();
+        let w2 = CString::new(words[indices[2]].as_str()).unwrap();
+        let quiz = unsafe {
+            read_and_free(pca_runtime_complete_backup_quiz(
+                handle,
+                indices[0],
+                indices[1],
+                indices[2],
+                w0.as_ptr(),
+                w1.as_ptr(),
+                w2.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(quiz["status"], "ok");
+
+        // Export NIP-49 card is PIN-gated once Active -> unlock -> succeeds with ncryptsec1...
+        let export_cmd = CString::new(
+            r#"{"command":"export_nostr_backup_card","passphrase":"strong-kibera-passphrase"}"#,
+        )
+        .unwrap();
+        let export_locked = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                export_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(export_locked["status"], "err");
+        assert_eq!(export_locked["error"]["code"], "PIN_LOCKED_COOLDOWN");
+
+        let unlock_cmd = CString::new(r#"{"command":"unlock_spend_pin","pin":"246810"}"#).unwrap();
+        let unlock = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                unlock_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(unlock["status"], "ok");
+
+        let export_ok = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                export_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(export_ok["status"], "ok");
+        assert!(export_ok["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("ncryptsec1"));
+
+        // Publish LocalCommunity & PublicInternational posts and verify strict feed isolation + leak block
+        let local_post_cmd = CString::new(
+            r#"{"command":"publish_townsquare_post","scope":"local_community","channel_h":"discounts","content":"Fresh mangoes 15% off today!","discount_percent":15}"#,
+        )
+        .unwrap();
+        let local_post = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                local_post_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(local_post["status"], "ok");
+
+        let pub_post_cmd = CString::new(
+            r#"{"command":"publish_townsquare_post","scope":"public_international","content":"Hello Bitcoin circular economies worldwide!"}"#,
+        )
+        .unwrap();
+        let pub_post = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                pub_post_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(pub_post["status"], "ok");
+
+        let leak_cmd = CString::new(
+            r#"{"command":"publish_townsquare_post","scope":"public_international","origin_scope":"local_community","content":"Private board note attempt"}"#,
+        )
+        .unwrap();
+        let leak_resp = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                leak_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(leak_resp["status"], "err");
+        assert_eq!(leak_resp["error"]["code"], "RELAY_SCOPE_LEAK_BLOCKED");
+
+        // SEC-P4S4-09: discount_percent strictly rejected on PublicInternational scope
+        let pub_disc_cmd = CString::new(
+            r#"{"command":"publish_townsquare_post","scope":"public_international","content":"Global discount attempt","discount_percent":10}"#,
+        )
+        .unwrap();
+        let pub_disc_resp = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                pub_disc_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(pub_disc_resp["status"], "err");
+        assert_eq!(
+            pub_disc_resp["error"]["code"],
+            "MARKETPLACE_LISTING_TYPE_INVALID"
+        );
+
+        let local_feed = unsafe {
+            read_and_free(pca_runtime_query_townsquare_feed_json(
+                handle,
+                local_scope.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(local_feed["status"], "ok");
+        assert_eq!(local_feed["events"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            local_feed["events"][0]["content"],
+            "Fresh mangoes 15% off today!"
+        );
+        // CR-P4S4-05: canonical `["discount_pct", "15"]` tag emitted with zero redundant `discount_percent` tag
+        let local_tags = local_feed["events"][0]["tags"].as_array().unwrap();
+        assert!(local_tags
+            .iter()
+            .any(|t| t[0] == "discount_pct" && t[1] == "15"));
+        assert!(!local_tags.iter().any(|t| t[0] == "discount_percent"));
+
+        let public_feed = unsafe {
+            read_and_free(pca_runtime_query_townsquare_feed_json(
+                handle,
+                public_scope.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(public_feed["status"], "ok");
+        assert_eq!(public_feed["events"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            public_feed["events"][0]["content"],
+            "Hello Bitcoin circular economies worldwide!"
+        );
+
+        // Staff pairing -> claim -> CashierPos invoice -> instant revoke -> blocked!
+        let cashier_pk = "d".repeat(64);
+        let issue_cmd = CString::new(format!(
+            r#"{{"command":"issue_staff_pairing","shop_pubkey":"{shop_pubkey}","role":"cashier_pos"}}"#
+        ))
+        .unwrap();
+        let issue = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                issue_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(issue["status"], "ok");
+        let pairing_code = issue["message"].as_str().unwrap();
+
+        let claim_cmd = CString::new(format!(
+            r#"{{"command":"claim_staff_pairing","pairing_code":"{pairing_code}","staff_pubkey":"{cashier_pk}"}}"#
+        ))
+        .unwrap();
+        let claim = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                claim_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(claim["status"], "ok");
+
+        let pos_cmd = CString::new(format!(
+            r#"{{"command":"create_pos_invoice","shop_pubkey":"{shop_pubkey}","actor_role":"cashier_pos","staff_pubkey":"{cashier_pk}","amount_sats":3500}}"#
+        ))
+        .unwrap();
+        let pos_ok = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                pos_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(pos_ok["status"], "ok");
+        assert!(pos_ok["message"].as_str().unwrap().starts_with("lnbc3500n1p"));
+
+        let revoke_cmd = CString::new(format!(
+            r#"{{"command":"revoke_staff_delegation","shop_pubkey":"{shop_pubkey}","staff_pubkey":"{cashier_pk}","auto_pause_offers":true}}"#
+        ))
+        .unwrap();
+        let revoke = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                revoke_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(revoke["status"], "ok");
+        assert_eq!(revoke["message"], "0");
+
+        let pos_revoked = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                pos_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(pos_revoked["status"], "err");
+        assert_eq!(pos_revoked["error"]["code"], "MERCHANT_DELEGATION_REVOKED");
+
+        // Owner alias `"merchant_owner"` (and `"verified_merchant"`) succeeds for matching shop_pubkey
+        let owner_pos_cmd = CString::new(format!(
+            r#"{{"command":"create_pos_invoice","shop_pubkey":"{shop_pubkey}","actor_role":"merchant_owner","amount_sats":4200}}"#
+        ))
+        .unwrap();
+        let owner_pos = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                owner_pos_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(owner_pos["status"], "ok");
+        assert!(owner_pos["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("lnbc4200n1p"));
+
+        // SEC-P4S4-02 negative FFI checks: non-owner targeting a victim `shop_pubkey` fails closed with RELAY_MEMBERSHIP_DENIED
+        let victim_shop_pubkey = "f".repeat(64);
+        assert_ne!(victim_shop_pubkey, shop_pubkey);
+
+        let spoof_owner_pos_cmd = CString::new(format!(
+            r#"{{"command":"create_pos_invoice","shop_pubkey":"{victim_shop_pubkey}","actor_role":"merchant_owner","amount_sats":4200}}"#
+        ))
+        .unwrap();
+        let spoof_owner_pos = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                spoof_owner_pos_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(spoof_owner_pos["status"], "err");
+        assert_eq!(spoof_owner_pos["error"]["code"], "RELAY_MEMBERSHIP_DENIED");
+
+        let spoof_issue_cmd = CString::new(format!(
+            r#"{{"command":"issue_staff_pairing","shop_pubkey":"{victim_shop_pubkey}","role":"cashier_pos"}}"#
+        ))
+        .unwrap();
+        let spoof_issue = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                spoof_issue_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(spoof_issue["status"], "err");
+        assert_eq!(spoof_issue["error"]["code"], "RELAY_MEMBERSHIP_DENIED");
+
+        let spoof_revoke_cmd = CString::new(format!(
+            r#"{{"command":"revoke_staff_delegation","shop_pubkey":"{victim_shop_pubkey}","staff_pubkey":"{cashier_pk}","auto_pause_offers":true}}"#
+        ))
+        .unwrap();
+        let spoof_revoke = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                spoof_revoke_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(spoof_revoke["status"], "err");
+        assert_eq!(spoof_revoke["error"]["code"], "RELAY_MEMBERSHIP_DENIED");
+
+        // LockAndWipeSession wipes feed & delegations cleanly
+        let wipe_cmd = CString::new(r#"{"command":"lock_and_wipe_session"}"#).unwrap();
+        let wipe = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                wipe_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(wipe["status"], "ok");
+        let empty_local = unsafe {
+            read_and_free(pca_runtime_query_townsquare_feed_json(
+                handle,
+                local_scope.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(empty_local["events"].as_array().unwrap().len(), 0);
 
         unsafe { pca_runtime_drop(handle) };
     }

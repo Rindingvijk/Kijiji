@@ -495,3 +495,62 @@ class DesktopMasterSidebar extends StatelessWidget {
     );
   }
 }
+
+/// Compact pill button used inside Deep Espresso (`#1E1512`) adaptive headers.
+class EspressoActionPill extends StatelessWidget {
+  const EspressoActionPill({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onPressed,
+    this.isPrimary = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onPressed;
+  final bool isPrimary;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color bg = isPrimary
+        ? BitcoinBabiesTokens.accentBitcoin
+        : BitcoinBabiesTokens.surfaceEspressoElevated;
+    final Color fg = isPrimary
+        ? BitcoinBabiesTokens.surfaceEspresso
+        : const Color(0xFFFFFFFF);
+
+    return Material(
+      color: bg,
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(999),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              Icon(icon, size: 16, color: fg),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: fg,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
