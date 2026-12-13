@@ -11,12 +11,16 @@
 
 #![allow(unsafe_code)]
 
-use crate::queries::WalletSnapshotDto;
+use crate::queries::{
+    CommunityStateDto, PrivateDmRecordDto, ProfileSlotSnapshotDto, WalletSnapshotDto,
+};
 use crate::{
     parse_relay_scope_compat, AppRuntime, OsCsprngEntropy, RuntimeCommand, RuntimeCommandResponse,
 };
 use core_ports::ClockPort;
-use core_types::{DomainError, ErrorCode, NostrEventEnvelope, WALLET_BACKUP_QUIZ_WORDS};
+use core_types::{
+    DomainError, ErrorCode, NostrEventEnvelope, WalletBackupState, WALLET_BACKUP_QUIZ_WORDS,
+};
 use serde::Serialize;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -67,6 +71,13 @@ struct BackupWordsJson<'a> {
     words: &'a [String],
 }
 
+/// Serialization wrapper for Shop 3-word Decision A2 backup quiz completion (`SEC-P4S5-CODE-03`).
+#[derive(Serialize)]
+struct ShopBackupQuizResponseJson {
+    status: &'static str,
+    state: WalletBackupState,
+}
+
 /// Read-only serialization wrapper for Wallet Snapshot DTO (zero intermediate `serde_json::Value` copies).
 #[derive(Serialize)]
 struct WalletSnapshotResponseJson {
@@ -79,6 +90,23 @@ struct WalletSnapshotResponseJson {
 struct TownsquareFeedResponseJson {
     status: &'static str,
     events: Vec<NostrEventEnvelope>,
+}
+
+/// Read-only serialization wrapper for Profile & Multi-Community state query.
+#[derive(Serialize)]
+struct ProfileStateResponseJson {
+    status: &'static str,
+    personal_profile: ProfileSlotSnapshotDto,
+    shop_profile: ProfileSlotSnapshotDto,
+    active_community: CommunityStateDto,
+    communities: Vec<CommunityStateDto>,
+}
+
+/// Read-only serialization wrapper for volatile NIP-17 private DMs query.
+#[derive(Serialize)]
+struct PrivateDmsResponseJson {
+    status: &'static str,
+    dms: Vec<PrivateDmRecordDto>,
 }
 
 /// # Safety
@@ -354,6 +382,186 @@ pub unsafe extern "C" fn pca_runtime_complete_backup_quiz(
     })
 }
 
+/// Provisions an independent Shop Treasury vault using OS CSPRNG (`getrandom`), enforcing
+/// `shop_pubkey != personal_pubkey` and failing closed on Web with `KEYSTORE_UNAVAILABLE` (`SEC-P4S5-CODE-03`).
+///
+/// # Safety
+/// `handle` must be a live `PcaRuntimeHandle` and string pointers must be valid NUL-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn pca_runtime_provision_shop(
+    handle: *mut PcaRuntimeHandle,
+    initial_shop_pin_utf8: *const c_char,
+    trace_utf8: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_response_json(ErrorCode::KeystoreUnavailable, "ffi-null", "null handle");
+        }
+        // SAFETY: Validated non-null pointers from FFI caller.
+        let trace_id = unsafe { cstr_to_str(trace_utf8) }.unwrap_or("ffi-provision-shop");
+        let Some(pin_raw) = (unsafe { cstr_to_str(initial_shop_pin_utf8) }) else {
+            return err_response_json(
+                ErrorCode::PinLockedCooldown,
+                trace_id,
+                "invalid shop pin UTF-8",
+            );
+        };
+        let mut pin_buf = pin_raw.to_string();
+        let h = unsafe { &*handle };
+        let entropy = OsCsprngEntropy;
+        let resp = match h.runtime.provision_shop_account(&entropy, &pin_buf, trace_id) {
+            Ok(pubkey) => RuntimeCommandResponse::Ok { message: pubkey },
+            Err(error) => RuntimeCommandResponse::Err { error },
+        };
+        pin_buf.zeroize();
+        json_to_cstr(serde_json::to_string(&resp).unwrap_or_default())
+    }));
+    outcome.unwrap_or_else(|_| {
+        err_response_json(
+            ErrorCode::KeystoreUnavailable,
+            "ffi-panic",
+            "panic caught across FFI boundary",
+        )
+    })
+}
+
+/// Retrieves the dedicated Shop vault's 12 recovery words JSON array (`{"status":"ok","words":[...]}`),
+/// strictly PIN-gated once Shop is `Active`, zeroizing intermediate JSON buffers (`SEC-P4S5-CODE-03`).
+///
+/// # Safety
+/// `handle` must be a live `PcaRuntimeHandle` and `trace_utf8` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn pca_runtime_get_shop_backup_words_json(
+    handle: *mut PcaRuntimeHandle,
+    trace_utf8: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_response_json(ErrorCode::KeystoreUnavailable, "ffi-null", "null handle");
+        }
+        // SAFETY: Validated non-null handle and caller-owned C string.
+        let trace_id = unsafe { cstr_to_str(trace_utf8) }.unwrap_or("ffi-shop-words");
+        let h = unsafe { &*handle };
+        match h.runtime.security().shop_wallet_words_for_backup(trace_id) {
+            Ok(words) => {
+                let payload = serde_json::to_string(&BackupWordsJson {
+                    status: "ok",
+                    words: words.words(),
+                })
+                .unwrap_or_default();
+                json_to_cstr(payload)
+            }
+            Err(error) => {
+                let resp = RuntimeCommandResponse::Err { error };
+                json_to_cstr(serde_json::to_string(&resp).unwrap_or_default())
+            }
+        }
+    }));
+    outcome.unwrap_or_else(|_| {
+        err_response_json(
+            ErrorCode::KeystoreUnavailable,
+            "ffi-panic",
+            "panic caught across FFI boundary",
+        )
+    })
+}
+
+/// Executes Decision A2 3-word backup quiz for the dedicated Shop vault across FFI, returning
+/// `{"status":"ok","state":"ACTIVE"}` and promoting `self.shop_wallet` reserved handles (`SEC-P4S5-CODE-03`).
+///
+/// # Safety
+/// `handle` must be a live `PcaRuntimeHandle` and all string pointers must be valid NUL-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn pca_runtime_complete_shop_backup_quiz(
+    handle: *mut PcaRuntimeHandle,
+    indices_json_utf8: *const c_char,
+    words_json_utf8: *const c_char,
+    trace_utf8: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_response_json(ErrorCode::KeystoreUnavailable, "ffi-null", "null handle");
+        }
+        // SAFETY: Validated non-null handle and caller-owned C strings.
+        let trace_id = unsafe { cstr_to_str(trace_utf8) }.unwrap_or("ffi-shop-quiz");
+        let Some(indices_str) = (unsafe { cstr_to_str(indices_json_utf8) }) else {
+            return err_response_json(
+                ErrorCode::WalletBackupRequired,
+                trace_id,
+                "invalid shop quiz indices UTF-8",
+            );
+        };
+        let Some(words_str) = (unsafe { cstr_to_str(words_json_utf8) }) else {
+            return err_response_json(
+                ErrorCode::WalletBackupRequired,
+                trace_id,
+                "invalid shop quiz words UTF-8",
+            );
+        };
+        let Ok(indices) = serde_json::from_str::<[usize; WALLET_BACKUP_QUIZ_WORDS]>(indices_str)
+        else {
+            return err_response_json(
+                ErrorCode::WalletBackupRequired,
+                trace_id,
+                "malformed shop quiz indices JSON (expected [usize; 3])",
+            );
+        };
+        let Ok(mut words_vec) = serde_json::from_str::<Vec<String>>(words_str) else {
+            return err_response_json(
+                ErrorCode::WalletBackupRequired,
+                trace_id,
+                "malformed shop quiz words JSON (expected [string; 3])",
+            );
+        };
+        if words_vec.len() != WALLET_BACKUP_QUIZ_WORDS {
+            for w in &mut words_vec {
+                w.zeroize();
+            }
+            return err_response_json(
+                ErrorCode::WalletBackupRequired,
+                trace_id,
+                "shop quiz words JSON must contain exactly 3 words",
+            );
+        }
+        let h = unsafe { &*handle };
+        let word_refs: [&str; WALLET_BACKUP_QUIZ_WORDS] = [
+            words_vec[0].as_str(),
+            words_vec[1].as_str(),
+            words_vec[2].as_str(),
+        ];
+        let result = h
+            .runtime
+            .complete_shop_backup_quiz(indices, word_refs, trace_id);
+        for w in &mut words_vec {
+            w.zeroize();
+        }
+        match result {
+            Ok(state) => match serde_json::to_string(&ShopBackupQuizResponseJson {
+                status: "ok",
+                state,
+            }) {
+                Ok(payload) => json_to_cstr(payload),
+                Err(_) => err_response_json(
+                    ErrorCode::KeystoreUnavailable,
+                    trace_id,
+                    "failed to serialize shop backup quiz state",
+                ),
+            },
+            Err(error) => {
+                let resp = RuntimeCommandResponse::Err { error };
+                json_to_cstr(serde_json::to_string(&resp).unwrap_or_default())
+            }
+        }
+    }));
+    outcome.unwrap_or_else(|_| {
+        err_response_json(
+            ErrorCode::KeystoreUnavailable,
+            "ffi-panic",
+            "panic caught across FFI boundary",
+        )
+    })
+}
+
 /// Dispatches any typed `RuntimeCommand` JSON payload into `AppRuntime::execute_command`.
 ///
 /// # Safety
@@ -491,6 +699,83 @@ pub unsafe extern "C" fn pca_runtime_query_townsquare_feed_json(
     })
 }
 
+/// Projects a read-only Profile & Multi-Community state JSON envelope:
+/// `{"status":"ok","personal_profile":{...},"shop_profile":{...},"active_community":{...},"communities":[...]}`.
+///
+/// # Safety
+/// `handle` must be a live `PcaRuntimeHandle` and `trace_utf8` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn pca_runtime_query_profile_state_json(
+    handle: *mut PcaRuntimeHandle,
+    trace_utf8: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_response_json(ErrorCode::KeystoreUnavailable, "ffi-null", "null handle");
+        }
+        // SAFETY: Validated non-null handle and caller-owned C string.
+        let trace_id = unsafe { cstr_to_str(trace_utf8) }.unwrap_or("ffi-profile-state");
+        let h = unsafe { &*handle };
+        let snap = h.runtime.query_profile_state();
+        match serde_json::to_string(&ProfileStateResponseJson {
+            status: "ok",
+            personal_profile: snap.personal_profile,
+            shop_profile: snap.shop_profile,
+            active_community: snap.active_community,
+            communities: snap.communities,
+        }) {
+            Ok(payload) => json_to_cstr(payload),
+            Err(_) => err_response_json(
+                ErrorCode::KeystoreUnavailable,
+                trace_id,
+                "failed to serialize profile state",
+            ),
+        }
+    }));
+    outcome.unwrap_or_else(|_| {
+        err_response_json(
+            ErrorCode::KeystoreUnavailable,
+            "ffi-panic",
+            "panic caught across FFI boundary",
+        )
+    })
+}
+
+/// Projects a read-only volatile NIP-17 private DMs JSON envelope: `{"status":"ok","dms":[...]}`.
+///
+/// # Safety
+/// `handle` must be a live `PcaRuntimeHandle` and `trace_utf8` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn pca_runtime_query_private_dms_json(
+    handle: *mut PcaRuntimeHandle,
+    trace_utf8: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_response_json(ErrorCode::KeystoreUnavailable, "ffi-null", "null handle");
+        }
+        // SAFETY: Validated non-null handle and caller-owned C string.
+        let trace_id = unsafe { cstr_to_str(trace_utf8) }.unwrap_or("ffi-private-dms");
+        let h = unsafe { &*handle };
+        let dms = h.runtime.query_private_dms();
+        match serde_json::to_string(&PrivateDmsResponseJson { status: "ok", dms }) {
+            Ok(payload) => json_to_cstr(payload),
+            Err(_) => err_response_json(
+                ErrorCode::KeystoreUnavailable,
+                trace_id,
+                "failed to serialize private DMs",
+            ),
+        }
+    }));
+    outcome.unwrap_or_else(|_| {
+        err_response_json(
+            ErrorCode::KeystoreUnavailable,
+            "ffi-panic",
+            "panic caught across FFI boundary",
+        )
+    })
+}
+
 /// Test-harness-only incoming settled sats helper for deterministic host parity tests.
 /// Strictly absent from production default-feature builds!
 ///
@@ -606,10 +891,7 @@ pub unsafe extern "C" fn pca_runtime_drop(handle: *mut PcaRuntimeHandle) {
         }
         // SAFETY: Caller transfers ownership back from `pca_runtime_new*`.
         let h = unsafe { Box::from_raw(handle) };
-        h.runtime.security().lock_and_wipe_session();
-        h.runtime.wallet().wipe_session_state();
-        h.runtime.merchant_delegation().wipe_session_state();
-        h.runtime.wipe_townsquare_feed();
+        h.runtime.wipe_all_volatile_state();
         drop(h);
     }));
 }
@@ -1280,6 +1562,343 @@ mod tests {
             ))
         };
         assert_eq!(empty_local["events"].as_array().unwrap().len(), 0);
+
+        unsafe { pca_runtime_drop(handle) };
+    }
+
+    #[test]
+    fn ffi_query_profile_state_and_private_dms_work_on_default_production_abi() {
+        let trace = CString::new("t-ffi-s5").unwrap();
+
+        // Null handles fail closed cleanly
+        let null_prof = unsafe {
+            read_and_free(pca_runtime_query_profile_state_json(
+                std::ptr::null_mut(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(null_prof["status"], "err");
+        assert_eq!(null_prof["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        let null_dms = unsafe {
+            read_and_free(pca_runtime_query_private_dms_json(
+                std::ptr::null_mut(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(null_dms["status"], "err");
+        assert_eq!(null_dms["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        // Live native handle returns seeded Kimbo community & empty volatile DM list
+        let handle = pca_runtime_new(0);
+        assert!(!handle.is_null());
+
+        let prof = unsafe {
+            read_and_free(pca_runtime_query_profile_state_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(prof["status"], "ok");
+        assert_eq!(prof["active_community"]["community_id"], "kimbo-ruiru");
+        assert_eq!(prof["active_community"]["lnurl_domain"], "kijiji.app");
+        assert_eq!(prof["personal_profile"]["address_state"], "UNCLAIMED");
+        assert_eq!(prof["shop_profile"]["address_state"], "UNCLAIMED");
+        assert_eq!(prof["communities"].as_array().unwrap().len(), 1);
+
+        let dms = unsafe {
+            read_and_free(pca_runtime_query_private_dms_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(dms["status"], "ok");
+        assert_eq!(dms["dms"].as_array().unwrap().len(), 0);
+
+        unsafe { pca_runtime_drop(handle) };
+    }
+
+    #[test]
+    fn ffi_shop_vault_cabi_strict_isolation_quiz_promotion_and_unlock_shop_pin() {
+        let trace = CString::new("t-ffi-shop").unwrap();
+        let personal_pin = CString::new("135790").unwrap();
+        let shop_pin = CString::new("975310").unwrap();
+        let indices_ok = CString::new("[0,5,11]").unwrap();
+        let words_dummy = CString::new(r#"["a","b","c"]"#).unwrap();
+
+        // 1. Null handles fail closed on all 3 new Shop C-ABI exports
+        let null_prov = unsafe {
+            read_and_free(pca_runtime_provision_shop(
+                std::ptr::null_mut(),
+                shop_pin.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(null_prov["status"], "err");
+        assert_eq!(null_prov["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        let null_words = unsafe {
+            read_and_free(pca_runtime_get_shop_backup_words_json(
+                std::ptr::null_mut(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(null_words["status"], "err");
+        assert_eq!(null_words["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        let null_quiz = unsafe {
+            read_and_free(pca_runtime_complete_shop_backup_quiz(
+                std::ptr::null_mut(),
+                indices_ok.as_ptr(),
+                words_dummy.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(null_quiz["status"], "err");
+        assert_eq!(null_quiz["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        // 2. Web handle strictly refuses pca_runtime_provision_shop with KEYSTORE_UNAVAILABLE
+        let web_handle = pca_runtime_new(1);
+        let web_prov = unsafe {
+            read_and_free(pca_runtime_provision_shop(
+                web_handle,
+                shop_pin.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(web_prov["status"], "err");
+        assert_eq!(web_prov["error"]["code"], "KEYSTORE_UNAVAILABLE");
+        unsafe { pca_runtime_drop(web_handle) };
+
+        // 3. Native handle: provision & activate Personal + unlock Personal PIN; Shop MUST fail closed!
+        let handle = pca_runtime_new(0);
+        let p_prov = unsafe {
+            read_and_free(pca_runtime_provision_native(
+                handle,
+                personal_pin.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(p_prov["status"], "ok");
+        let personal_pk = p_prov["message"].as_str().unwrap().to_string();
+
+        let p_words_resp =
+            unsafe { read_and_free(pca_runtime_get_backup_words_json(handle, trace.as_ptr())) };
+        let p_words: Vec<String> = p_words_resp["words"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let pw0 = CString::new(p_words[0].as_str()).unwrap();
+        let pw1 = CString::new(p_words[5].as_str()).unwrap();
+        let pw2 = CString::new(p_words[11].as_str()).unwrap();
+        let p_quiz = unsafe {
+            read_and_free(pca_runtime_complete_backup_quiz(
+                handle,
+                0,
+                5,
+                11,
+                pw0.as_ptr(),
+                pw1.as_ptr(),
+                pw2.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(p_quiz["status"], "ok");
+
+        let p_unlock_cmd =
+            CString::new(r#"{"command":"unlock_spend_pin","pin":"135790"}"#).unwrap();
+        let p_unlock = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                p_unlock_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(p_unlock["status"], "ok");
+
+        // Shop slot pubkey is null & Shop operations fail closed with KEYSTORE_UNAVAILABLE before provision_shop!
+        let prof_before =
+            unsafe { read_and_free(pca_runtime_query_profile_state_json(handle, trace.as_ptr())) };
+        assert!(prof_before["shop_profile"]["pubkey_hex64"].is_null());
+
+        let shop_words_unprov = unsafe {
+            read_and_free(pca_runtime_get_shop_backup_words_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(shop_words_unprov["status"], "err");
+        assert_eq!(shop_words_unprov["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        let shop_byo_cmd = CString::new(
+            r#"{"command":"set_custom_byo_lightning_address","slot":"shop","lud16":"stall@pay.kimbo.example"}"#,
+        )
+        .unwrap();
+        let shop_byo_unprov = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                shop_byo_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(shop_byo_unprov["status"], "err");
+        assert_eq!(shop_byo_unprov["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        // 4. Provision independent Shop vault -> distinct pubkey, reserve handle, get words, pass 3-word quiz!
+        let s_prov = unsafe {
+            read_and_free(pca_runtime_provision_shop(
+                handle,
+                shop_pin.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(s_prov["status"], "ok");
+        let shop_pk = s_prov["message"].as_str().unwrap().to_string();
+        assert_eq!(shop_pk.len(), 64);
+        assert_ne!(shop_pk, personal_pk);
+
+        let reserve_shop_cmd = CString::new(
+            r#"{"command":"reserve_lightning_handle","slot":"shop","handle":"kibera_stall"}"#,
+        )
+        .unwrap();
+        let res_shop = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                reserve_shop_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(res_shop["status"], "ok");
+
+        let s_words_resp = unsafe {
+            read_and_free(pca_runtime_get_shop_backup_words_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(s_words_resp["status"], "ok");
+        let s_words: Vec<String> = s_words_resp["words"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(s_words.len(), 12);
+
+        // Malformed quiz JSON fails closed cleanly
+        let bad_words = CString::new(r#"["only","two"]"#).unwrap();
+        let bad_quiz = unsafe {
+            read_and_free(pca_runtime_complete_shop_backup_quiz(
+                handle,
+                indices_ok.as_ptr(),
+                bad_words.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(bad_quiz["status"], "err");
+        assert_eq!(bad_quiz["error"]["code"], "WALLET_BACKUP_REQUIRED");
+
+        // Correct 3-word Shop quiz returns {"status":"ok","state":"ACTIVE"} and promotes reserved Shop handle!
+        let quiz_words_json =
+            CString::new(serde_json::to_string(&[&s_words[0], &s_words[5], &s_words[11]]).unwrap())
+                .unwrap();
+        let s_quiz = unsafe {
+            read_and_free(pca_runtime_complete_shop_backup_quiz(
+                handle,
+                indices_ok.as_ptr(),
+                quiz_words_json.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(s_quiz["status"], "ok");
+        assert_eq!(s_quiz["state"], "ACTIVE");
+
+        let prof_active =
+            unsafe { read_and_free(pca_runtime_query_profile_state_json(handle, trace.as_ptr())) };
+        assert_eq!(prof_active["shop_profile"]["pubkey_hex64"], shop_pk);
+        assert_eq!(
+            prof_active["shop_profile"]["address_state"],
+            "ACTIVE_SPARK_BOUND"
+        );
+        assert_eq!(
+            prof_active["shop_profile"]["lud16"],
+            "kibera_stall@kijiji.app"
+        );
+
+        // 5. Once Shop is Active: Shop words, active Shop handle rename, and Shop BYO are gated by SHOP PIN!
+        let s_words_locked = unsafe {
+            read_and_free(pca_runtime_get_shop_backup_words_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(s_words_locked["status"], "err");
+        assert_eq!(s_words_locked["error"]["code"], "PIN_LOCKED_COOLDOWN");
+
+        let rename_shop_cmd = CString::new(
+            r#"{"command":"reserve_lightning_handle","slot":"shop","handle":"kibera_stall_v2"}"#,
+        )
+        .unwrap();
+        let ren_locked = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                rename_shop_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(ren_locked["status"], "err");
+        assert_eq!(ren_locked["error"]["code"], "PIN_LOCKED_COOLDOWN");
+
+        let byo_locked = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                shop_byo_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(byo_locked["status"], "err");
+        assert_eq!(byo_locked["error"]["code"], "PIN_LOCKED_COOLDOWN");
+
+        // Dispatch unlock_shop_spend_pin -> Shop words, active Shop rename, and Shop BYO all succeed!
+        let s_unlock_cmd =
+            CString::new(r#"{"command":"unlock_shop_spend_pin","pin":"975310"}"#).unwrap();
+        let s_unlock = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                s_unlock_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(s_unlock["status"], "ok");
+
+        let s_words_unlocked = unsafe {
+            read_and_free(pca_runtime_get_shop_backup_words_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(s_words_unlocked["status"], "ok");
+        assert_eq!(s_words_unlocked["words"].as_array().unwrap().len(), 12);
+
+        let ren_ok = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                rename_shop_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(ren_ok["status"], "ok");
+
+        let byo_ok = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                shop_byo_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(byo_ok["status"], "ok");
 
         unsafe { pca_runtime_drop(handle) };
     }

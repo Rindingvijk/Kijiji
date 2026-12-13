@@ -19,6 +19,7 @@ class MarketTabBody extends StatelessWidget {
     required this.merchants,
     required this.onPayProduct,
     required this.onClearSearch,
+    this.onOpenProfile,
   });
 
   final MarketSection section;
@@ -28,6 +29,7 @@ class MarketTabBody extends StatelessWidget {
   final List<MarketMerchantItem> merchants;
   final ValueChanged<MarketProductItem> onPayProduct;
   final VoidCallback onClearSearch;
+  final ValueChanged<String>? onOpenProfile;
 
   @override
   Widget build(BuildContext context) {
@@ -122,13 +124,41 @@ class MarketTabBody extends StatelessWidget {
                           ),
                         ),
                         const SizedBox(height: 3),
-                        Text(
-                          '${item.merchantName} · ${item.category}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: BitcoinBabiesTokens.inkSecondary,
+                        InkWell(
+                          key: Key('market_product_merchant_${item.id}'),
+                          onTap: item.merchantPubkey != null &&
+                                  onOpenProfile != null
+                              ? () => onOpenProfile!(item.merchantPubkey!)
+                              : null,
+                          borderRadius: BorderRadius.circular(8),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Flexible(
+                                  child: Text(
+                                    '${item.merchantName} · ${item.category}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: BitcoinBabiesTokens.inkSecondary,
+                                    ),
+                                  ),
+                                ),
+                                if (item.merchantPubkey != null &&
+                                    onOpenProfile != null) ...<Widget>[
+                                  const SizedBox(width: 2),
+                                  const Icon(
+                                    Icons.chevron_right,
+                                    size: 14,
+                                    color: BitcoinBabiesTokens.inkMuted,
+                                  ),
+                                ],
+                              ],
+                            ),
                           ),
                         ),
                         const SizedBox(height: 8),
@@ -238,51 +268,67 @@ class MarketTabBody extends StatelessWidget {
           (MarketMerchantItem m) => Padding(
             padding: const EdgeInsets.only(bottom: 12),
             child: BorderlessCard(
-              child: Row(
-                children: <Widget>[
-                  const CircleAvatar(
-                    backgroundColor: BitcoinBabiesTokens.surfacePaper,
-                    child: Icon(
-                      Icons.verified_outlined,
-                      color: BitcoinBabiesTokens.statusPositive,
-                    ),
+              padding: EdgeInsets.zero,
+              child: InkWell(
+                key: Key('market_merchant_card_${m.id}'),
+                onTap: m.merchantPubkey != null && onOpenProfile != null
+                    ? () => onOpenProfile!(m.merchantPubkey!)
+                    : null,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    children: <Widget>[
+                      const CircleAvatar(
+                        backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                        child: Icon(
+                          Icons.verified_outlined,
+                          color: BitcoinBabiesTokens.statusPositive,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              m.name,
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w800,
+                                color: BitcoinBabiesTokens.inkPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              m.specialty,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                color: BitcoinBabiesTokens.inkSecondary,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              m.neighborhood,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: BitcoinBabiesTokens.inkMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (m.merchantPubkey != null && onOpenProfile != null)
+                        const Icon(
+                          Icons.chevron_right,
+                          size: 18,
+                          color: BitcoinBabiesTokens.inkMuted,
+                        ),
+                    ],
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Text(
-                          m.name,
-                          style: const TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w800,
-                            color: BitcoinBabiesTokens.inkPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          m.specialty,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 12.5,
-                            color: BitcoinBabiesTokens.inkSecondary,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          m.neighborhood,
-                          style: const TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
-                            color: BitcoinBabiesTokens.inkMuted,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
           ),

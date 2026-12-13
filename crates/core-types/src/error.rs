@@ -120,6 +120,12 @@ pub enum ErrorCode {
     AiPrivacyFirewallBlocked,
     AiProviderUnavailable,
     ToolsSandboxBridgeDenied,
+
+    // Wallet-Bound Handles, Profiles & NIP-57 Zaps (Phase 4 Slice 5)
+    HandleFormatInvalid,
+    HandleReservedOrImpersonation,
+    HandleAlreadyTaken,
+    ProfileMetadataInvalid,
 }
 
 impl ErrorCode {
@@ -224,6 +230,10 @@ impl ErrorCode {
             Self::AiPrivacyFirewallBlocked => "AI_PRIVACY_FIREWALL_BLOCKED",
             Self::AiProviderUnavailable => "AI_PROVIDER_UNAVAILABLE",
             Self::ToolsSandboxBridgeDenied => "TOOLS_SANDBOX_BRIDGE_DENIED",
+            Self::HandleFormatInvalid => "HANDLE_FORMAT_INVALID",
+            Self::HandleReservedOrImpersonation => "HANDLE_RESERVED_OR_IMPERSONATION",
+            Self::HandleAlreadyTaken => "HANDLE_ALREADY_TAKEN",
+            Self::ProfileMetadataInvalid => "PROFILE_METADATA_INVALID",
         }
     }
 }

@@ -15,10 +15,16 @@ import 'package:material_ui/material_ui.dart';
 import '../application/app_runtime_facade.dart';
 import '../l10n/app_strings.dart';
 import 'screens/classroom_lesson_sheet.dart';
+import 'screens/communities_relays_sheet.dart';
 import 'screens/compose_sheets.dart';
 import 'screens/merchant_pos_sheet.dart';
 import 'screens/notifications_screen.dart';
+import 'screens/private_dms_sheet.dart';
+import 'screens/profiles_settings_sheet.dart';
+import 'screens/public_profile_sheet.dart';
+import 'screens/report_content_sheet.dart';
 import 'screens/sovereign_backup_sheet.dart';
+import 'screens/wallet_contacts_sheet.dart';
 import 'theme.dart';
 import 'widgets/empty_state_sticker.dart';
 import 'widgets/master_chrome.dart';
@@ -796,15 +802,39 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     );
   }
 
+  static String _initialsForName(String displayName) {
+    final List<String> parts = displayName
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((String p) => p.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return 'CM';
+    if (parts.length == 1) {
+      final String word = parts.first;
+      return word.length >= 2
+          ? word.substring(0, 2).toUpperCase()
+          : word.toUpperCase();
+    }
+    return '${parts.first[0]}${parts[1][0]}'.toUpperCase();
+  }
+
   Widget _buildSettingsHeaderContent(HomeSnapshot snapshot) {
+    final UserProfileModel ownPersonal =
+        widget.facade.loadOwnProfile(isShop: false);
+    final String displayName = ownPersonal.displayName.trim().isNotEmpty
+        ? ownPersonal.displayName
+        : snapshot.memberDisplayName;
+    final String initials = _initialsForName(displayName);
     return Row(
       children: <Widget>[
-        const CircleAvatar(
+        CircleAvatar(
+          key: const Key('settings_header_avatar'),
           radius: 20,
           backgroundColor: BitcoinBabiesTokens.surfaceSunGold,
           child: Text(
-            'GW',
-            style: TextStyle(
+            initials,
+            key: const Key('settings_header_initials'),
+            style: const TextStyle(
               fontSize: 13,
               fontWeight: FontWeight.w800,
               color: BitcoinBabiesTokens.surfaceEspresso,
@@ -817,7 +847,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               Text(
-                snapshot.memberDisplayName,
+                displayName,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
@@ -1014,6 +1044,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             _marketSearchController.clear();
             setState(() => _marketQuery = '');
           },
+          onOpenProfile: (String pubkey) =>
+              _openPublicProfileSheet(context, pubkey),
         );
       case AppTab.classroom:
         return ClassroomTabBody(
@@ -1029,6 +1061,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           posts: widget.facade.loadTownsquareFeed(scope: _townsquareScope),
           savedPostIds: _savedPostIds,
           rsvpEventIds: _rsvpEventIds,
+          privateDms: _townsquareScope == TownsquareScope.dms
+              ? widget.facade.loadPrivateDms()
+              : const <PrivateDmMessage>[],
           onZapPost: (String postId) {
             setState(() {
               widget.facade.zapTownsquarePost(postId, 21);
@@ -1062,6 +1097,15 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               _townsquareFilter = TownsquareFilter.all;
             });
           },
+          onOpenProfile: (String pubkey) =>
+              _openPublicProfileSheet(context, pubkey),
+          onReportPost: (TownsquarePostItem post) => _openReportContentSheet(
+            context,
+            targetRef: post.id,
+            targetLabel: '${post.authorName}: ${post.body}',
+          ),
+          onOpenPrivateDm: (String? peerPubkey) =>
+              _openPrivateDmsSheet(context, initialPeerPubkey: peerPubkey),
         );
       case AppTab.workshop:
         return WorkshopTabBody(
@@ -1079,17 +1123,23 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           chunkedL1Address: sampleL1,
           activities: widget.facade.loadWalletActivities(),
           lastOperation: _lastWalletOperation,
+          personalProfile: widget.facade.loadOwnProfile(isShop: false),
           onGoToBackupKit: () => _openSovereignBackupSheet(context, snapshot),
           onOpenReceive: () => _openReceiveSheet(context),
+          onOpenContacts: () => _openWalletContactsSheet(context),
+          onOpenProfiles: () => _openProfilesSettingsSheet(context),
         );
       case AppTab.settings:
         return SettingsTabBody(
           snapshot: snapshot,
           showDockLabels: _showDockLabels,
           language: _language,
+          activeCommunity: widget.facade.loadActiveCommunity(),
           onToggleDockLabels: (bool v) => setState(() => _showDockLabels = v),
           onOpenBackupQuiz: () => _openSovereignBackupSheet(context, snapshot),
           onOpenMerchantPos: () => _openMerchantPosSheet(context, snapshot),
+          onOpenProfiles: () => _openProfilesSettingsSheet(context),
+          onOpenCommunitiesRelays: () => _openCommunitiesRelaysSheet(context),
           onCompleteBackupUnlock: () {
             if (widget.facade.supportsDemoBackupUnlock) {
               setState(() {
@@ -1113,6 +1163,96 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               setState(() => _language = lang),
         );
     }
+  }
+
+  void _openProfilesSettingsSheet(
+    BuildContext context, {
+    bool initialShopTab = false,
+  }) {
+    showProfilesSettingsSheet(
+      context: context,
+      facade: widget.facade,
+      initialShopTab: initialShopTab,
+      onStateChanged: () => setState(() {}),
+    ).ignore();
+  }
+
+  void _openPublicProfileSheet(BuildContext context, String pubkey) {
+    showPublicProfileSheet(
+      context: context,
+      facade: widget.facade,
+      initialPubkey: pubkey,
+      onMessageProfile: (UserProfileModel profile) {
+        _openPrivateDmsSheet(context, initialPeerPubkey: profile.pubkey);
+      },
+      onPayProfile: (UserProfileModel profile) {
+        setState(() => _activeTab = AppTab.wallet);
+        _openSendSheet(
+          context,
+          initialTarget: profile.lud16 ?? profile.displayName,
+          initialSats: 1500,
+        );
+      },
+      onReportProfile: (UserProfileModel profile) {
+        _openReportContentSheet(
+          context,
+          targetRef: profile.pubkey,
+          targetLabel: 'Profile · ${profile.displayName}',
+        );
+      },
+      onFollowChanged: () => setState(() {}),
+    ).ignore();
+  }
+
+  void _openCommunitiesRelaysSheet(BuildContext context) {
+    showCommunitiesRelaysSheet(
+      context: context,
+      facade: widget.facade,
+      onCommunityChanged: () => setState(() {}),
+    ).ignore();
+  }
+
+  void _openPrivateDmsSheet(
+    BuildContext context, {
+    String? initialPeerPubkey,
+  }) {
+    showPrivateDmsSheet(
+      context: context,
+      facade: widget.facade,
+      initialPeerPubkey: initialPeerPubkey,
+      onMessageSent: () => setState(() {}),
+    ).ignore();
+  }
+
+  void _openWalletContactsSheet(BuildContext context) {
+    showWalletContactsSheet(
+      context: context,
+      facade: widget.facade,
+      onPayContact: (WalletContactItem contact) {
+        setState(() => _activeTab = AppTab.wallet);
+        _openSendSheet(
+          context,
+          initialTarget: contact.lud16,
+          initialSats: 1500,
+        );
+      },
+      onOpenProfile: (String pubkey) =>
+          _openPublicProfileSheet(context, pubkey),
+      onContactsChanged: () => setState(() {}),
+    ).ignore();
+  }
+
+  void _openReportContentSheet(
+    BuildContext context, {
+    required String targetRef,
+    required String targetLabel,
+  }) {
+    showReportContentSheet(
+      context: context,
+      facade: widget.facade,
+      targetRef: targetRef,
+      targetLabel: targetLabel,
+    ).ignore();
   }
 
   void _openSovereignBackupSheet(BuildContext context, HomeSnapshot snapshot) {

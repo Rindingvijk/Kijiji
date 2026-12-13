@@ -905,6 +905,7 @@ fn neg_11_nip99_quotas_nip11_compliance_migrating_and_tombstone_non_resurrection
                 merchant_broadcast_max_per_24h: 1,
                 merchant_discount_max_expiry_seconds: MERCHANT_DISCOUNT_MAX_EXPIRY_SECONDS,
             },
+            lnurl_profile: None,
         },
     };
     assert!(validate_nip11_compliance(&nip11, "t-nip11").is_ok());

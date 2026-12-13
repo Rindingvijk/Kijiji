@@ -22,35 +22,45 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        DefaultBodyLimit, Path, State,
+        ConnectInfo, DefaultBodyLimit, Path, Query, State,
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, put},
-    Json, Router,
+    Extension, Json, Router,
 };
 use core_custody::{is_canonical_lower_hex, verify_nostr_event_signature};
 use core_ports::{ClockPort, EntropyPort};
 use core_protocol_engine::{
     channel_acl::{
-        can_read_event_for_pubkey, check_event_channel_writes, check_governance_kind_write,
-        check_news_and_calendar_write, extract_event_channel_scopes, ChannelAclPolicy,
-        KIND_NIP59_GIFT_WRAP,
+        can_read_channel, can_read_event_for_pubkey, check_event_channel_writes,
+        check_governance_kind_write, check_news_and_calendar_write, extract_event_channel_scopes,
+        ChannelAclPolicy, KIND_NIP59_GIFT_WRAP,
     },
     commerce::validate_nip99_marketplace_event,
     directory_and_gps::enforce_zero_gps_on_event,
+    handles_and_profiles::{
+        confusable_skeleton, handle_skeleton, normalize_and_validate_handle,
+        normalize_and_validate_handle_for_community, validate_profile_metadata,
+    },
     moderation_and_blossom::{
         is_class_b2_hard_ttl_expired, sha256_hex, validate_media_bytes_and_mime,
         validate_static_pdf_no_active_objects, verify_delete_capability_token,
     },
     nip42::verify_nip42_auth_event,
+    nip57::{
+        is_zappable_addressable_kind, is_zappable_kind, parse_addressable_coord,
+        verify_local_zap_receipt_envelope, KIND_ZAP_RECEIPT,
+    },
     scope_firewall::validate_outbound_scope,
 };
 use core_types::{
-    CircularEconomyNip11V1, CommunityRole, DomainError, ErrorCode, MediaClass, NostrEventEnvelope,
-    RelayScope, HOMEWORK_AUDIO_MAX_BYTES, HOMEWORK_LEARNER_ACTIVE_CAP_BYTES,
-    HOMEWORK_PHOTO_MAX_BYTES, HOMEWORK_UPLOAD_RATE_CAP_PER_24H, MEDIA_AUDIO_MAX_BYTES,
-    MEDIA_IMAGE_MAX_BYTES, MEDIA_PDF_MAX_BYTES,
+    CircularEconomyNip11V1, CommunityLnurlMode, CommunityRole, DomainError, ErrorCode, MediaClass,
+    NostrEventEnvelope, NostrProfileMetadata, RelayScope, DEFAULT_FALLBACK_LNURL_DOMAIN,
+    DEFAULT_HANDLE_RESERVATION_TTL_SECONDS, HOMEWORK_AUDIO_MAX_BYTES,
+    HOMEWORK_LEARNER_ACTIVE_CAP_BYTES, HOMEWORK_PHOTO_MAX_BYTES, HOMEWORK_UPLOAD_RATE_CAP_PER_24H,
+    MAX_HANDLE_RENAMES_PER_30D, MEDIA_AUDIO_MAX_BYTES, MEDIA_IMAGE_MAX_BYTES, MEDIA_PDF_MAX_BYTES,
+    PRIVILEGED_HANDLE_COOLDOWN_SECONDS, SECONDS_PER_DAY,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -60,6 +70,7 @@ use sqlx::{
     QueryBuilder, Row, Sqlite, SqlitePool,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -70,6 +81,8 @@ use tokio::sync::mpsc;
 
 const INITIAL_SCHEMA_SQL: &str =
     include_str!("../../../../migrations/relay_sqlite/0001_initial_schema.sql");
+const SLICE5_MIGRATION_SQL: &str =
+    include_str!("../../../../migrations/relay_sqlite/0002_handles_profiles_and_zaps.sql");
 
 /// Hard WS frame size ceiling (`64 KiB`, `SEC-P4S1-09`).
 const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
@@ -90,6 +103,42 @@ const MAX_REQ_FILTER_ITEMS: usize = 256;
 /// Maximum events returned by a single `REQ` backfill query.
 const MAX_REQ_LIMIT: usize = 500;
 const DEFAULT_REQ_LIMIT: usize = 200;
+/// Bounded volatile public discovery IP rate limiter caps (`SEC-P4S5-07`: <=10,000 entries, <=24h TTL, RAM only).
+const MAX_PUBLIC_IP_LIMITER_ENTRIES: usize = 10_000;
+const PUBLIC_IP_ENTRY_TTL_SECONDS: i64 = 86_400;
+const PUBLIC_DISCOVERY_MAX_REQ_PER_MIN: usize = 60;
+const HANDLE_PUT_MAX_BODY_BYTES: usize = 4 * 1024;
+
+#[derive(Default)]
+struct PublicIpRateLimiter {
+    entries: HashMap<String, (i64, Vec<i64>)>,
+}
+
+impl PublicIpRateLimiter {
+    fn try_consume(&mut self, ip_key: &str, now_unix: i64) -> bool {
+        // Evict stale >24h entries when approaching cap
+        if self.entries.len() >= MAX_PUBLIC_IP_LIMITER_ENTRIES
+            && !self.entries.contains_key(ip_key)
+        {
+            self.entries
+                .retain(|_, (last_seen, _)| now_unix.saturating_sub(*last_seen) < PUBLIC_IP_ENTRY_TTL_SECONDS);
+            if self.entries.len() >= MAX_PUBLIC_IP_LIMITER_ENTRIES {
+                return false;
+            }
+        }
+        let (last_seen, window) = self
+            .entries
+            .entry(ip_key.to_string())
+            .or_insert_with(|| (now_unix, Vec::new()));
+        *last_seen = now_unix;
+        window.retain(|&ts| now_unix.saturating_sub(ts) < 60);
+        if window.len() >= PUBLIC_DISCOVERY_MAX_REQ_PER_MIN {
+            return false;
+        }
+        window.push(now_unix);
+        true
+    }
+}
 
 /// O(1)-amortized FIFO replay cache (`SEC-P4S2-08`). Never evicts unexpired single-use auth tokens.
 #[derive(Default)]
@@ -103,6 +152,7 @@ pub struct RelayAppState {
     pub pool: SqlitePool,
     pub config: RelayServerConfig,
     pub blossom_host: String,
+    pub relay_https_origin: String,
     pub nip11: CircularEconomyNip11V1,
     pub clock: Arc<dyn ClockPort>,
     pub entropy: Arc<dyn EntropyPort>,
@@ -111,10 +161,12 @@ pub struct RelayAppState {
     unauth_socket_count: AtomicUsize,
     active_sockets_per_pubkey: Mutex<BTreeMap<String, usize>>,
     event_window_per_pubkey: Mutex<BTreeMap<String, Vec<i64>>>,
-    /// Per-pubkey Blossom HTTP 60s rate limiter (`SEC-P4S2-08`).
+    /// Per-pubkey Blossom/API HTTP 60s rate limiter (`SEC-P4S2-08`).
     blossom_rate_window_per_pubkey: Mutex<HashMap<String, Vec<i64>>>,
     /// Single-use `kind:27235` `event.id` replay guard (`SEC-P4S1-01`, `SEC-P4S2-08`).
     blossom_auth_replay: Mutex<BlossomReplayCache>,
+    /// Bounded RAM-only IP rate limiter for `/.well-known/nostr.json` & Mode A `/.well-known/lnurlp/{handle}` (`SEC-P4S5-07`).
+    public_discovery_ip_limiter: Mutex<PublicIpRateLimiter>,
     /// Volatile per-learner Class B-2 rolling 24h upload timestamps & cumulative bytes (zero DB pubkey link!).
     homework_quota_tracker: Mutex<HashMap<String, (Vec<i64>, u64)>>,
     strict_quarantine: Mutex<bool>,
@@ -132,10 +184,14 @@ impl RelayAppState {
     ) -> Result<Arc<Self>, DomainError> {
         let nip11 = run_startup_preflight(&config, trace_id)?;
         let blossom_host = extract_strict_origin_host(&config.blossom_url, "https://", trace_id)?;
+        let wss_host =
+            extract_strict_origin_host(&config.boot.canonical_wss_url, "wss://", trace_id)?;
+        let relay_https_origin = format!("https://{wss_host}");
         let state = Arc::new(Self {
             pool,
             config,
             blossom_host,
+            relay_https_origin,
             nip11,
             clock,
             entropy,
@@ -146,6 +202,7 @@ impl RelayAppState {
             event_window_per_pubkey: Mutex::new(BTreeMap::new()),
             blossom_rate_window_per_pubkey: Mutex::new(HashMap::new()),
             blossom_auth_replay: Mutex::new(BlossomReplayCache::default()),
+            public_discovery_ip_limiter: Mutex::new(PublicIpRateLimiter::default()),
             homework_quota_tracker: Mutex::new(HashMap::new()),
             strict_quarantine: Mutex::new(false),
         });
@@ -178,6 +235,15 @@ impl RelayAppState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *g = enabled;
+    }
+
+    /// Returns the number of tracked IP keys inside the bounded RAM public discovery rate limiter.
+    #[must_use]
+    pub fn public_discovery_ip_limiter_len(&self) -> usize {
+        self.public_discovery_ip_limiter
+            .lock()
+            .map(|g| g.entries.len())
+            .unwrap_or(0)
     }
 
     /// Fails CLOSED (`true` = quarantined) if the mutex is ever poisoned (`CR-P4S1-02`).
@@ -309,6 +375,22 @@ impl RelayAppState {
         is_banned: bool,
         trace_id: &str,
     ) -> Result<(), DomainError> {
+        // SEC-P4S5-01 & SEC-P4S5-02: Non-human LNURL signer & Mode A publisher keys MUST NEVER
+        // collide with human community_members!
+        if let Some(ref lp) = self.config.lnurl_profile {
+            if lp.authoritative_lnurl_nostr_pubkey == pubkey_hex64
+                || lp.zap_receipt_publisher_pubkey.as_deref() == Some(pubkey_hex64)
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayMembershipDenied,
+                    "relay-server::ws_transport",
+                    trace_id,
+                )
+                .with_detail(
+                    "non-human LNURL signer / Mode A zap publisher pubkey cannot be added as human member",
+                ));
+            }
+        }
         let now = self.clock.now_unix();
         let roles_json = serde_json::to_string(roles).map_err(|_| {
             DomainError::new(
@@ -965,19 +1047,47 @@ pub async fn init_sqlite_pool(database_url: &str) -> Result<SqlitePool, DomainEr
             .with_detail("failed applying relay_sqlite initial schema")
         })?;
     }
+    for raw_stmt in SLICE5_MIGRATION_SQL.split(';') {
+        let stmt = raw_stmt.trim();
+        if stmt.is_empty() || stmt.to_ascii_uppercase().starts_with("PRAGMA ") {
+            continue;
+        }
+        if let Err(err) = sqlx::query(stmt).execute(&pool).await {
+            // Reopening an existing SQLite DB after migration 0002 may report duplicate column on ALTER TABLE
+            let is_dup_col = stmt.to_ascii_uppercase().starts_with("ALTER TABLE ")
+                && err.to_string().to_ascii_lowercase().contains("duplicate column");
+            if !is_dup_col {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::sqlite",
+                    "init-schema-0002",
+                )
+                .with_detail("failed applying relay_sqlite migration 0002"));
+            }
+        }
+    }
     Ok(pool)
 }
 
 /// Constructs the Axum router serving `NIP-11`, health checks, live `NIP-42` WebSocket,
-/// and Embedded Blossom (with explicit `MEDIA_PDF_MAX_BYTES` body limit — `CR-P4S1-08`).
+/// Handle & Discovery endpoints (`PUT /api/v1/handles/{slot}`, `GET /.well-known/nostr.json`,
+/// Mode A `GET /.well-known/lnurlp/{handle}`), and Embedded Blossom (`MEDIA_PDF_MAX_BYTES` body limit).
 pub fn build_router(state: Arc<RelayAppState>) -> Router {
     let upload_route = put(blossom_upload_handler)
         .layer(DefaultBodyLimit::max(MEDIA_PDF_MAX_BYTES as usize));
+    let handle_put_route =
+        put(handle_put_handler).layer(DefaultBodyLimit::max(HANDLE_PUT_MAX_BODY_BYTES));
     Router::new()
         .route("/", get(root_nip11_or_ws))
         .route("/ws", get(ws_upgrade_handler))
         .route("/health/live", get(health_live))
         .route("/health/ready", get(health_ready))
+        .route("/.well-known/nostr.json", get(well_known_nostr_json_handler))
+        .route(
+            "/.well-known/lnurlp/{handle}",
+            get(well_known_lnurlp_handler),
+        )
+        .route("/api/v1/handles/{slot}", handle_put_route)
         .route("/blossom/upload", upload_route)
         .route(
             "/blossom/{sha256}",
@@ -1079,18 +1189,27 @@ async fn health_ready(State(state): State<Arc<RelayAppState>>) -> impl IntoRespo
     }
 }
 
+/// Authenticated WebSocket peer classification (`SEC-P4S5-01`: strict config-only Mode A publisher isolation).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WsPeerKind {
+    AdmittedMember,
+    ModeAZapPublisher,
+}
+
 /// RAII cleanup guard ensuring socket counters and active subscriptions NEVER leak on panic/abort (`SEC-P4S1-13`, `SEC-P4S1-FU2`).
 struct WsConnectionGuard {
     state: Arc<RelayAppState>,
     conn_id: u64,
     unauth_guard: UnauthSlotGuard,
     authed_pubkey: Option<String>,
+    peer_kind: Option<WsPeerKind>,
 }
 
 impl WsConnectionGuard {
-    fn promote_to_authed(&mut self, pubkey: String) {
+    fn promote_to_authed(&mut self, pubkey: String, peer_kind: WsPeerKind) {
         self.unauth_guard.release_now();
         self.authed_pubkey = Some(pubkey);
+        self.peer_kind = Some(peer_kind);
     }
 }
 
@@ -1119,7 +1238,11 @@ struct ParsedReqFilter {
 }
 
 impl ParsedReqFilter {
-    fn matches_event(&self, ev: &NostrEventEnvelope) -> bool {
+    fn matches_event(
+        &self,
+        ev: &NostrEventEnvelope,
+        effective_channel_scope: Option<&str>,
+    ) -> bool {
         if let Some(ref kinds) = self.kinds {
             if !kinds.contains(&ev.kind) {
                 return false;
@@ -1146,7 +1269,13 @@ impl ParsedReqFilter {
             }
         }
         if !self.requested_scopes.is_empty() {
-            let ev_scopes = extract_event_channel_scopes(ev);
+            let mut ev_scopes = extract_event_channel_scopes(ev);
+            if let Some(eff) = effective_channel_scope {
+                let norm = eff.trim_start_matches('#');
+                if !norm.is_empty() && !ev_scopes.contains(&norm) {
+                    ev_scopes.push(norm);
+                }
+            }
             if !self
                 .requested_scopes
                 .iter()
@@ -1261,6 +1390,7 @@ async fn handle_ws_connection(
         conn_id,
         unauth_guard,
         authed_pubkey: None,
+        peer_kind: None,
     };
 
     let challenge = hex::encode(state.entropy.random_32_bytes());
@@ -1385,8 +1515,18 @@ async fn handle_ws_connection(
                     break;
                 }
 
-                // Closed membership check (`REQUIRE_RELAY_MEMBERSHIP=true`)
-                if state.subscriptions.get_member_acl(&auth_ev.pubkey).is_none() {
+                // Dedicated config-only Mode A Zap Publisher auth branch (`SEC-P4S5-01`: NEVER in community_members!)
+                let is_mode_a_publisher = state.config.lnurl_profile.as_ref().is_some_and(|lp| {
+                    lp.mode == CommunityLnurlMode::SelfHostedCommunityLnurl
+                        && lp.zap_receipt_publisher_pubkey.as_deref()
+                            == Some(auth_ev.pubkey.as_str())
+                });
+
+                let peer_kind = if is_mode_a_publisher {
+                    WsPeerKind::ModeAZapPublisher
+                } else if state.subscriptions.get_member_acl(&auth_ev.pubkey).is_some() {
+                    WsPeerKind::AdmittedMember
+                } else {
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -1397,7 +1537,7 @@ async fn handle_ws_connection(
                         .to_string(),
                     );
                     break;
-                }
+                };
 
                 // CGNAT-safe per-pubkey socket cap (`<= 5` per pubkey)
                 if conn_guard.authed_pubkey.is_none()
@@ -1416,7 +1556,7 @@ async fn handle_ws_connection(
                 }
 
                 challenge_used = true;
-                conn_guard.promote_to_authed(auth_ev.pubkey.clone());
+                conn_guard.promote_to_authed(auth_ev.pubkey.clone(), peer_kind);
                 let _ = tx.try_send(serde_json::json!(["OK", auth_ev.id, true, ""]).to_string());
             }
             "REQ" => {
@@ -1437,6 +1577,19 @@ async fn handle_ws_connection(
                     );
                     continue;
                 };
+
+                // SEC-P4S5-01: Mode A Zap Publisher is write-only for kind:9735; hard-reject 100% of REQ frames!
+                if conn_guard.peer_kind == Some(WsPeerKind::ModeAZapPublisher) {
+                    let _ = tx.try_send(
+                        serde_json::json!([
+                            "CLOSED",
+                            sub_id,
+                            format!("restricted: {}", ErrorCode::RelayChannelAclDenied.as_str())
+                        ])
+                        .to_string(),
+                    );
+                    continue;
+                }
 
                 let filter = match parse_req_filters(&parsed[2..]) {
                     Ok(f) => f,
@@ -1482,7 +1635,7 @@ async fn handle_ws_connection(
                 // and fail-closed DB error handling (`CR-P4S1-04`).
                 let now = state.clock.now_unix();
                 let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-                    "SELECT id, pubkey, created_at, kind, tags_json, content, sig \
+                    "SELECT id, pubkey, created_at, kind, tags_json, content, sig, channel_scope \
                      FROM nostr_events \
                      WHERE (expiration_unix IS NULL OR expiration_unix > ",
                 );
@@ -1546,7 +1699,7 @@ async fn handle_ws_connection(
                     continue;
                 };
 
-                let mut matched = Vec::new();
+                let mut matched: Vec<(NostrEventEnvelope, Option<String>)> = Vec::new();
                 for row in rows {
                     if matched.len() >= filter.limit {
                         break;
@@ -1559,6 +1712,7 @@ async fn handle_ws_connection(
                     let Ok(kind) = u16::try_from(kind_i64) else {
                         continue;
                     };
+                    let channel_scope: Option<String> = row.get("channel_scope");
                     let ev = NostrEventEnvelope {
                         id: row.get("id"),
                         pubkey: row.get("pubkey"),
@@ -1571,16 +1725,21 @@ async fn handle_ws_connection(
                     if !can_read_event_for_pubkey(&ev, pubkey, &roles, &policy) {
                         continue;
                     }
-                    if !filter.matches_event(&ev) {
+                    if let Some(ref sc) = channel_scope {
+                        if !can_read_channel(sc, &roles, &policy) {
+                            continue;
+                        }
+                    }
+                    if !filter.matches_event(&ev, channel_scope.as_deref()) {
                         continue;
                     }
-                    matched.push(ev);
+                    matched.push((ev, channel_scope));
                 }
 
-                // Emit chronologically while verifying `sub_gen` is STILL alive under unified lock (`SEC-P4S1-05`)!
+                // Emit chronologically while verifying `sub_gen` is STILL alive under unified lock (`SEC-P4S1-05`, `SEC-P4S5-01`)!
                 matched.reverse();
                 let mut still_alive = true;
-                for ev in &matched {
+                for (ev, eff_scope) in &matched {
                     let frame = serde_json::json!(["EVENT", sub_id, ev]).to_string();
                     if !state.subscriptions.send_backfill_frame_if_alive(
                         &state.config.community_slug,
@@ -1589,6 +1748,7 @@ async fn handle_ws_connection(
                         sub_id,
                         sub_gen,
                         Some(ev),
+                        eff_scope.as_deref(),
                         frame,
                     ) {
                         still_alive = false;
@@ -1602,6 +1762,7 @@ async fn handle_ws_connection(
                         conn_id,
                         sub_id,
                         sub_gen,
+                        None,
                         None,
                         serde_json::json!(["EOSE", sub_id]).to_string(),
                     );
@@ -1643,19 +1804,6 @@ async fn handle_ws_connection(
                     continue;
                 };
 
-                let Some((roles, policy)) = state.subscriptions.get_member_acl(authed_pk) else {
-                    let _ = tx.try_send(
-                        serde_json::json!([
-                            "OK",
-                            ev.id,
-                            false,
-                            format!("restricted: {}", ErrorCode::RelayMembershipDenied.as_str())
-                        ])
-                        .to_string(),
-                    );
-                    continue;
-                };
-
                 let now = state.clock.now_unix();
                 if !state.try_consume_event_quota(authed_pk, now) {
                     let _ = tx.try_send(
@@ -1669,6 +1817,40 @@ async fn handle_ws_connection(
                     );
                     continue;
                 }
+
+                // SEC-P4S5-01: Dedicated Mode A Zap Publisher may submit ONLY kind:9735
+                let peer_kind = conn_guard.peer_kind.unwrap_or(WsPeerKind::AdmittedMember);
+                if peer_kind == WsPeerKind::ModeAZapPublisher && ev.kind != KIND_ZAP_RECEIPT {
+                    let _ = tx.try_send(
+                        serde_json::json!([
+                            "OK",
+                            ev.id,
+                            false,
+                            format!("blocked: {}", ErrorCode::RelayKindUnsupported.as_str())
+                        ])
+                        .to_string(),
+                    );
+                    continue;
+                }
+
+                // 7-Point Cryptographic kind:9735 NIP-57 Zap Receipt Verifier (`SEC-P4S5-01`, `SEC-P4S5-02`)
+                if ev.kind == KIND_ZAP_RECEIPT {
+                    handle_zap_receipt_9735(&state, &ev, authed_pk, peer_kind, now, &tx).await;
+                    continue;
+                }
+
+                let Some((roles, policy)) = state.subscriptions.get_member_acl(authed_pk) else {
+                    let _ = tx.try_send(
+                        serde_json::json!([
+                            "OK",
+                            ev.id,
+                            false,
+                            format!("restricted: {}", ErrorCode::RelayMembershipDenied.as_str())
+                        ])
+                        .to_string(),
+                    );
+                    continue;
+                };
 
                 // Reject ephemeral auth kinds from event persistence
                 if matches!(ev.kind, 22242 | 27235) {
@@ -1888,6 +2070,12 @@ async fn handle_ws_connection(
                     continue;
                 }
 
+                // NIP-01 Replaceable kind:0 Profile Metadata + Shop pinned_payout_target sync (`SEC-P4S5-05`, `SEC-P4S5-09`)
+                if ev.kind == 0 {
+                    handle_replaceable_kind0(&state, &ev, authed_pk, &roles, now, &tx).await;
+                    continue;
+                }
+
                 let Ok(tags_json) = serde_json::to_string(&ev.tags) else {
                     let _ = tx.try_send(
                         serde_json::json!([
@@ -1915,7 +2103,7 @@ async fn handle_ws_connection(
                 .bind(tags_json)
                 .bind(&ev.content)
                 .bind(&ev.sig)
-                .bind(scope)
+                .bind(&scope)
                 .bind(expiration_unix)
                 .execute(&state.pool)
                 .await;
@@ -1935,10 +2123,12 @@ async fn handle_ws_connection(
 
                 let _ = tx.try_send(serde_json::json!(["OK", ev.id, true, ""]).to_string());
 
-                // Atomic lock-protected broadcast enforcing `can_read_event_for_pubkey` (`SEC-P4S1-04`, `SEC-P4S1-05`)
-                state
-                    .subscriptions
-                    .broadcast_authorized_event(&state.config.community_slug, &ev);
+                // Atomic lock-protected broadcast enforcing `can_read_event_for_pubkey` + inherited scope (`SEC-P4S1-04`, `SEC-P4S5-01`)
+                state.subscriptions.broadcast_authorized_event(
+                    &state.config.community_slug,
+                    &ev,
+                    scope.as_deref(),
+                );
             }
             _ => {}
         }
@@ -2031,13 +2221,14 @@ fn verify_blossom_host_header(
 }
 
 /// Strictly authenticates `X-Nostr-Auth` (`kind:27235` `NIP-98` / `BUD-11`) bound to:
-/// 1. Exact canonical `state.config.blossom_url + expected_path` (zero cross-origin replay / query smuggling)
+/// 1. Exact canonical `expected_origin + expected_path` (zero cross-origin replay / query smuggling)
 /// 2. Exact single `method` & single `u` tag (zero duplicate-tag smuggling)
 /// 3. Optional body SHA-256 binding (`payload` or `x` tag on `PUT`)
 /// 4. `±60s` clock skew + real BIP-340 Schnorr signature + membership ACL BEFORE bounded 120s replay cache (`SEC-P4S1-FU2`)!
-async fn authenticate_blossom_member(
+async fn authenticate_nip98_for_origin(
     headers: &HeaderMap,
     state: &RelayAppState,
+    expected_origin: &str,
     expected_method: &str,
     expected_path: &str,
     expected_body_sha256: Option<&str>,
@@ -2076,11 +2267,7 @@ async fn authenticate_blossom_member(
     let u_tags = auth_ev.tag_values("u");
     let expected_full_url = format!(
         "{}{}",
-        state
-            .config
-            .blossom_url
-            .trim_end_matches('/')
-            .to_ascii_lowercase(),
+        expected_origin.trim_end_matches('/').to_ascii_lowercase(),
         expected_path
     );
     if u_tags.len() != 1 || u_tags[0].to_ascii_lowercase() != expected_full_url {
@@ -2113,7 +2300,7 @@ async fn authenticate_blossom_member(
         }
     }
 
-    verify_nostr_event_signature(&auth_ev, "blossom-auth-sig")
+    verify_nostr_event_signature(&auth_ev, "nip98-auth-sig")
         .map_err(|_| auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed))?;
 
     // SEC-P4S1-FU2: Verify closed membership ACL BEFORE inserting into `blossom_auth_replay`
@@ -2125,7 +2312,7 @@ async fn authenticate_blossom_member(
         ));
     };
 
-    // SEC-P4S2-08: Per-pubkey 60s Blossom HTTP rate limit preventing replay-table saturation DoS!
+    // SEC-P4S2-08: Per-pubkey 60s HTTP rate limit preventing replay-table saturation DoS!
     if !state.try_consume_blossom_http_quota(&auth_ev.pubkey, now) {
         return Err(auth_err(
             StatusCode::TOO_MANY_REQUESTS,
@@ -2142,6 +2329,24 @@ async fn authenticate_blossom_member(
     }
 
     Ok((auth_ev.pubkey, roles))
+}
+
+async fn authenticate_blossom_member(
+    headers: &HeaderMap,
+    state: &RelayAppState,
+    expected_method: &str,
+    expected_path: &str,
+    expected_body_sha256: Option<&str>,
+) -> Result<(String, Vec<CommunityRole>), (StatusCode, Json<Value>)> {
+    authenticate_nip98_for_origin(
+        headers,
+        state,
+        &state.config.blossom_url,
+        expected_method,
+        expected_path,
+        expected_body_sha256,
+    )
+    .await
 }
 
 async fn is_blob_denylisted_fail_closed(
@@ -2577,4 +2782,1195 @@ async fn blossom_delete_handler(
     }
 
     (StatusCode::OK, Json(serde_json::json!({ "deleted": sha256 }))).into_response()
+}
+
+// =========================================================================
+// Phase 4 Slice 5: 7-Point NIP-57 kind:9735 Verifier, NIP-01 Replaceable kind:0,
+// Authenticated `PUT /api/v1/handles/{slot}` & Public Discovery Routes
+// (`SEC-P4S5-01`..`SEC-P4S5-10`)
+// =========================================================================
+
+fn send_zap_invalid(tx: &mpsc::Sender<String>, event_id: &str) {
+    let _ = tx.try_send(
+        serde_json::json!([
+            "OK",
+            event_id,
+            false,
+            format!("blocked: {}", ErrorCode::WalletZapReceiptInvalid.as_str())
+        ])
+        .to_string(),
+    );
+}
+
+/// 7-Point Cryptographic `kind: 9735` NIP-57 Zap Receipt Verifier (`SEC-P4S5-01`, `SEC-P4S5-02`).
+/// Uniform failure response (`WALLET_ZAP_RECEIPT_INVALID`) guarantees zero existence/channel oracles!
+async fn handle_zap_receipt_9735(
+    state: &RelayAppState,
+    ev: &NostrEventEnvelope,
+    authed_pk: &str,
+    peer_kind: WsPeerKind,
+    now_unix: i64,
+    tx: &mpsc::Sender<String>,
+) {
+    // 1. Verify outer kind:9735 BIP-340 Schnorr signature
+    if verify_nostr_event_signature(ev, "ws-9735-sig").is_err() {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    }
+
+    // 2. Resolve recipient_pk and authoritative pinned LNURL signer pubkey strictly from server state
+    let p_tags = ev.tag_values("p");
+    if p_tags.len() != 1 || !is_canonical_lower_hex(p_tags[0], 64) {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    }
+    let recipient_pk = p_tags[0];
+
+    let Some((recipient_roles, recipient_policy)) = state.subscriptions.get_member_acl(recipient_pk)
+    else {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    };
+
+    let Some(ref lp) = state.config.lnurl_profile else {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    };
+    let pinned_signer = lp.authoritative_lnurl_nostr_pubkey.as_str();
+    let is_external_lnurl = lp.mode != CommunityLnurlMode::SelfHostedCommunityLnurl;
+
+    // 3. Resolve optional target event (`e`-tag and/or `a`-tag) against positive zappable-kind allowlist
+    let e_tags = ev.tag_values("e");
+    let a_tags = ev.tag_values("a");
+    if e_tags.len() > 1 || a_tags.len() > 1 {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    }
+
+    let mut target_event_id: Option<String> = None;
+    let mut target_scope: Option<String> = None;
+    let mut target_meta_from_e: Option<(u16, String, Option<String>, Option<String>)> = None;
+
+    if let Some(&e_id) = e_tags.first() {
+        if !is_canonical_lower_hex(e_id, 64) {
+            send_zap_invalid(tx, &ev.id);
+            return;
+        }
+        if is_tombstoned(&state.pool, TombstoneArtifactType::Event, e_id, "ws-9735-e-tomb")
+            .await
+            .unwrap_or(true)
+        {
+            send_zap_invalid(tx, &ev.id);
+            return;
+        }
+        let row = sqlx::query(
+            "SELECT pubkey, kind, tags_json, channel_scope FROM nostr_events \
+             WHERE id = ?1 AND (expiration_unix IS NULL OR expiration_unix > ?2) LIMIT 1",
+        )
+        .bind(e_id)
+        .bind(now_unix)
+        .fetch_optional(&state.pool)
+        .await;
+        let Ok(Some(row)) = row else {
+            send_zap_invalid(tx, &ev.id);
+            return;
+        };
+        let t_kind_i64: i64 = row.get("kind");
+        let Ok(t_kind) = u16::try_from(t_kind_i64) else {
+            send_zap_invalid(tx, &ev.id);
+            return;
+        };
+        if !is_zappable_kind(t_kind) {
+            send_zap_invalid(tx, &ev.id);
+            return;
+        }
+        let t_pubkey: String = row.get("pubkey");
+        let t_tags_json: String = row.get("tags_json");
+        let t_tags: Vec<Vec<String>> = serde_json::from_str(&t_tags_json).unwrap_or_default();
+        let t_d = t_tags
+            .iter()
+            .find(|t| t.first().map(String::as_str) == Some("d") && t.len() >= 2)
+            .and_then(|t| t.get(1))
+            .cloned();
+        let t_scope: Option<String> = row.get("channel_scope");
+        target_event_id = Some(e_id.to_string());
+        target_scope = t_scope.clone();
+        target_meta_from_e = Some((t_kind, t_pubkey, t_d, t_scope));
+    }
+
+    if let Some(&coord) = a_tags.first() {
+        let Some((a_kind, a_pk, a_d)) = parse_addressable_coord(coord) else {
+            send_zap_invalid(tx, &ev.id);
+            return;
+        };
+        if !is_zappable_addressable_kind(a_kind) {
+            send_zap_invalid(tx, &ev.id);
+            return;
+        }
+        let rows = sqlx::query(
+            "SELECT id, tags_json, channel_scope FROM nostr_events \
+             WHERE kind = ?1 AND pubkey = ?2 \
+               AND (expiration_unix IS NULL OR expiration_unix > ?3) \
+             ORDER BY created_at DESC, id ASC",
+        )
+        .bind(i64::from(a_kind))
+        .bind(a_pk)
+        .bind(now_unix)
+        .fetch_all(&state.pool)
+        .await;
+        let Ok(rows) = rows else {
+            send_zap_invalid(tx, &ev.id);
+            return;
+        };
+        let mut matched_a: Option<(String, Option<String>)> = None;
+        for row in rows {
+            let row_id: String = row.get("id");
+            if is_tombstoned(&state.pool, TombstoneArtifactType::Event, &row_id, "ws-9735-a-tomb")
+                .await
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let tags_json: String = row.get("tags_json");
+            let tags: Vec<Vec<String>> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let has_d = tags
+                .iter()
+                .any(|t| t.len() >= 2 && t[0] == "d" && t[1] == a_d);
+            if has_d {
+                let sc: Option<String> = row.get("channel_scope");
+                matched_a = Some((row_id, sc));
+                break;
+            }
+        }
+        let Some((a_ev_id, a_scope)) = matched_a else {
+            send_zap_invalid(tx, &ev.id);
+            return;
+        };
+        if let Some((e_kind, ref e_pk, ref e_d, ref e_scope)) = target_meta_from_e {
+            if e_kind != a_kind
+                || e_pk != a_pk
+                || e_d.as_deref() != Some(a_d)
+                || e_scope != &a_scope
+            {
+                send_zap_invalid(tx, &ev.id);
+                return;
+            }
+        } else {
+            target_event_id = Some(a_ev_id);
+            target_scope = a_scope;
+        }
+    }
+
+    let is_restricted_channel = target_scope
+        .as_deref()
+        .is_some_and(|s| !matches!(s, "general" | "announcements" | "discounts"));
+
+    // 4. Core NIP-57 envelope, BOLT11 Bech32/description_hash/preimage, exact-length relays & Zero-GPS check
+    let Ok((verified, inner_req, _bolt11)) = verify_local_zap_receipt_envelope(
+        ev,
+        pinned_signer,
+        &state.config.boot.canonical_wss_url,
+        is_restricted_channel,
+        is_external_lnurl,
+        "ws-9735",
+    ) else {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    };
+
+    // 5. Verify embedded kind:9734 BIP-340 Schnorr signature
+    if verify_nostr_event_signature(&inner_req, "ws-9734-sig").is_err() {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    }
+
+    // 6. Verify sender is an active member, submitter authorization, and tri-party channel ACL!
+    let Some((sender_roles, sender_policy)) =
+        state.subscriptions.get_member_acl(&verified.sender_pubkey)
+    else {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    };
+
+    let submitter_authorized = match peer_kind {
+        WsPeerKind::ModeAZapPublisher => true,
+        WsPeerKind::AdmittedMember => {
+            authed_pk == verified.sender_pubkey || authed_pk == verified.recipient_pubkey
+        }
+    };
+    if !submitter_authorized {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    }
+
+    if let Some(ref sc) = target_scope {
+        if !can_read_channel(sc, &sender_roles, &sender_policy)
+            || !can_read_channel(sc, &recipient_roles, &recipient_policy)
+        {
+            send_zap_invalid(tx, &ev.id);
+            return;
+        }
+        if peer_kind == WsPeerKind::AdmittedMember {
+            let Some((sub_roles, sub_policy)) = state.subscriptions.get_member_acl(authed_pk)
+            else {
+                send_zap_invalid(tx, &ev.id);
+                return;
+            };
+            if !can_read_channel(sc, &sub_roles, &sub_policy) {
+                send_zap_invalid(tx, &ev.id);
+                return;
+            }
+        }
+    }
+
+    if is_tombstoned(&state.pool, TombstoneArtifactType::Event, &ev.id, "ws-9735-tomb")
+        .await
+        .unwrap_or(true)
+    {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    }
+
+    let Ok(tags_json) = serde_json::to_string(&ev.tags) else {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    };
+    let Ok(amount_msat_i64) = i64::try_from(verified.amount_msat) else {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    };
+
+    // 7. Single-tx payment_hash dedup + nostr_events persistence with inherited channel_scope!
+    let Ok(mut tx_db) = state.pool.begin().await else {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    };
+
+    let existing_receipt: Result<Option<String>, _> = sqlx::query_scalar(
+        "SELECT receipt_event_id FROM zap_receipt_payments WHERE payment_hash = ?1 LIMIT 1",
+    )
+    .bind(&verified.payment_hash_hex)
+    .fetch_optional(&mut *tx_db)
+    .await;
+
+    match existing_receipt {
+        Ok(Some(existing_id)) if existing_id == ev.id => {
+            // Identical receipt re-submitted (e.g. both sender & recipient relayed): idempotent OK!
+            let _ = tx_db.rollback().await;
+            let _ = tx.try_send(serde_json::json!(["OK", ev.id, true, ""]).to_string());
+            return;
+        }
+        Ok(Some(_)) | Err(_) => {
+            // Different event ID reusing an existing payment_hash -> anti-inflation REJECT!
+            let _ = tx_db.rollback().await;
+            send_zap_invalid(tx, &ev.id);
+            return;
+        }
+        Ok(None) => {}
+    }
+
+    if sqlx::query(
+        "INSERT INTO zap_receipt_payments \
+         (payment_hash, receipt_event_id, target_event_id, recipient_pubkey, amount_msat, created_at_unix) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .bind(&verified.payment_hash_hex)
+    .bind(&ev.id)
+    .bind(&target_event_id)
+    .bind(&verified.recipient_pubkey)
+    .bind(amount_msat_i64)
+    .bind(now_unix)
+    .execute(&mut *tx_db)
+    .await
+    .is_err()
+    {
+        let _ = tx_db.rollback().await;
+        send_zap_invalid(tx, &ev.id);
+        return;
+    }
+
+    if sqlx::query(
+        "INSERT OR IGNORE INTO nostr_events \
+         (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+    )
+    .bind(&ev.id)
+    .bind(&ev.pubkey)
+    .bind(ev.created_at)
+    .bind(i64::from(ev.kind))
+    .bind(tags_json)
+    .bind(&ev.content)
+    .bind(&ev.sig)
+    .bind(&target_scope)
+    .execute(&mut *tx_db)
+    .await
+    .is_err()
+    {
+        let _ = tx_db.rollback().await;
+        send_zap_invalid(tx, &ev.id);
+        return;
+    }
+
+    if tx_db.commit().await.is_err() {
+        send_zap_invalid(tx, &ev.id);
+        return;
+    }
+
+    let _ = tx.try_send(serde_json::json!(["OK", ev.id, true, ""]).to_string());
+
+    // Broadcast ONLY to members authorized for inherited target_scope (`SEC-P4S5-01` / `NEG-13`)!
+    state.subscriptions.broadcast_authorized_event(
+        &state.config.community_slug,
+        ev,
+        target_scope.as_deref(),
+    );
+}
+
+fn send_ws_unreachable(tx: &mpsc::Sender<String>, event_id: &str) {
+    let _ = tx.try_send(
+        serde_json::json!([
+            "OK",
+            event_id,
+            false,
+            format!("error: {}", ErrorCode::RelayUnreachable.as_str())
+        ])
+        .to_string(),
+    );
+}
+
+fn relay_unreachable_response() -> Response {
+    auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable).into_response()
+}
+
+/// Canonical NIP-01 Replaceable `kind: 0` Profile Metadata handler (`SEC-P4S5-05`, `SEC-P4S5-09`):
+/// enforces `validate_profile_metadata`, strictly newer `created_at` (or tie-break `new.id < old.id`),
+/// unbacked reserved-handle rejection (`WALLET_BACKUP_REQUIRED`), and atomic Shop
+/// `pinned_payout_target` + `payout_target_updated_at_unix` synchronization with zero silent DB errors!
+async fn handle_replaceable_kind0(
+    state: &RelayAppState,
+    ev: &NostrEventEnvelope,
+    authed_pk: &str,
+    roles: &[CommunityRole],
+    now_unix: i64,
+    tx: &mpsc::Sender<String>,
+) {
+    let Ok(meta) = serde_json::from_str::<NostrProfileMetadata>(&ev.content) else {
+        let _ = tx.try_send(
+            serde_json::json!([
+                "OK",
+                ev.id,
+                false,
+                format!("blocked: {}", ErrorCode::ProfileMetadataInvalid.as_str())
+            ])
+            .to_string(),
+        );
+        return;
+    };
+
+    if let Err(err) = validate_profile_metadata(
+        &meta,
+        RelayScope::LocalCommunity,
+        Some(&state.config.blossom_url),
+        "ws-kind0",
+    ) {
+        let _ = tx.try_send(
+            serde_json::json!([
+                "OK",
+                ev.id,
+                false,
+                format!("blocked: {}", err.code.as_str())
+            ])
+            .to_string(),
+        );
+        return;
+    }
+
+    let normalized_lud16 = meta
+        .lud16
+        .as_deref()
+        .map(|raw| raw.trim().to_ascii_lowercase());
+
+    let Ok(tags_json) = serde_json::to_string(&ev.tags) else {
+        send_ws_unreachable(tx, &ev.id);
+        return;
+    };
+
+    let Ok(mut tx_db) = state.pool.begin().await else {
+        send_ws_unreachable(tx, &ev.id);
+        return;
+    };
+
+    // SEC-P4S5-CODE-04: Reject non-null `meta.lud16` matching a `reserved_pending_backup` handle row for `authed_pk`!
+    if let Some(ref lud16_norm) = normalized_lud16 {
+        if let Some((user, domain)) = lud16_norm.split_once('@') {
+            let reserved_match: Option<i64> = match sqlx::query_scalar(
+                "SELECT 1 FROM community_handles \
+                 WHERE pubkey_hex64 = ?1 \
+                   AND status = 'reserved_pending_backup' \
+                   AND lower(handle_normalized) = ?2 \
+                   AND lower(lnurl_domain) = ?3 \
+                 LIMIT 1",
+            )
+            .bind(authed_pk)
+            .bind(user)
+            .bind(domain)
+            .fetch_optional(&mut *tx_db)
+            .await
+            {
+                Ok(opt) => opt,
+                Err(_) => {
+                    let _ = tx_db.rollback().await;
+                    send_ws_unreachable(tx, &ev.id);
+                    return;
+                }
+            };
+            if reserved_match.is_some() {
+                let _ = tx_db.rollback().await;
+                let _ = tx.try_send(
+                    serde_json::json!([
+                        "OK",
+                        ev.id,
+                        false,
+                        format!("error: {}", ErrorCode::WalletBackupRequired.as_str())
+                    ])
+                    .to_string(),
+                );
+                return;
+            }
+        }
+    }
+
+    let existing = sqlx::query(
+        "SELECT id, created_at FROM nostr_events WHERE kind = 0 AND pubkey = ?1 \
+         ORDER BY created_at DESC, id ASC LIMIT 1",
+    )
+    .bind(authed_pk)
+    .fetch_optional(&mut *tx_db)
+    .await;
+
+    match existing {
+        Ok(Some(row)) => {
+            let old_id: String = row.get("id");
+            let old_ts: i64 = row.get("created_at");
+            let is_newer =
+                ev.created_at > old_ts || (ev.created_at == old_ts && ev.id < old_id);
+            if !is_newer {
+                let _ = tx_db.rollback().await;
+                let _ = tx.try_send(
+                    serde_json::json!([
+                        "OK",
+                        ev.id,
+                        false,
+                        "duplicate: stale replaceable kind:0 ignored"
+                    ])
+                    .to_string(),
+                );
+                return;
+            }
+        }
+        Ok(None) => {}
+        Err(_) => {
+            let _ = tx_db.rollback().await;
+            send_ws_unreachable(tx, &ev.id);
+            return;
+        }
+    }
+
+    if sqlx::query("DELETE FROM nostr_events WHERE kind = 0 AND pubkey = ?1")
+        .bind(authed_pk)
+        .execute(&mut *tx_db)
+        .await
+        .is_err()
+    {
+        let _ = tx_db.rollback().await;
+        send_ws_unreachable(tx, &ev.id);
+        return;
+    }
+
+    if sqlx::query(
+        "INSERT INTO nostr_events \
+         (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, NULL, NULL)",
+    )
+    .bind(&ev.id)
+    .bind(&ev.pubkey)
+    .bind(ev.created_at)
+    .bind(tags_json)
+    .bind(&ev.content)
+    .bind(&ev.sig)
+    .execute(&mut *tx_db)
+    .await
+    .is_err()
+    {
+        let _ = tx_db.rollback().await;
+        send_ws_unreachable(tx, &ev.id);
+        return;
+    }
+
+    // Atomic Shop pinned_payout_target & payout_target_updated_at_unix sync (`SEC-P4S5-05`, `CR-P4S5-01`, `CR-P4S5-04`)
+    if roles.contains(&CommunityRole::VerifiedMerchant) {
+        if let Some(ref lud16_norm) = normalized_lud16 {
+            if let Some((user, domain)) = lud16_norm.split_once('@') {
+                let canonical_target = format!("https://{domain}/.well-known/lnurlp/{user}");
+                let current_pin: Option<String> = match sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT pinned_payout_target FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
+                )
+                .bind(authed_pk)
+                .fetch_optional(&mut *tx_db)
+                .await
+                {
+                    Ok(opt) => opt.flatten(),
+                    Err(_) => {
+                        let _ = tx_db.rollback().await;
+                        send_ws_unreachable(tx, &ev.id);
+                        return;
+                    }
+                };
+                if current_pin.as_deref() != Some(canonical_target.as_str())
+                    && sqlx::query(
+                        "UPDATE community_members \
+                         SET pinned_payout_target = ?1, payout_target_updated_at_unix = ?2, updated_at_unix = ?2 \
+                         WHERE pubkey_hex64 = ?3",
+                    )
+                    .bind(&canonical_target)
+                    .bind(now_unix)
+                    .bind(authed_pk)
+                    .execute(&mut *tx_db)
+                    .await
+                    .is_err()
+                {
+                    let _ = tx_db.rollback().await;
+                    send_ws_unreachable(tx, &ev.id);
+                    return;
+                }
+            }
+        }
+    }
+
+    if tx_db.commit().await.is_err() {
+        send_ws_unreachable(tx, &ev.id);
+        return;
+    }
+
+    let _ = tx.try_send(serde_json::json!(["OK", ev.id, true, ""]).to_string());
+    state
+        .subscriptions
+        .broadcast_authorized_event(&state.config.community_slug, ev, None);
+}
+
+/// Extracts the per-client IP key strictly trusting the **rightmost** `X-Forwarded-For` hop ONLY
+/// when the direct TCP peer socket (`ConnectInfo<SocketAddr>`) is an explicit loopback reverse proxy
+/// (`127.0.0.1` / `::1`) (`SEC-P4S5-07`, `SEC-P4S5-CODE-01`). Untrusted `X-Forwarded-For` headers
+/// from non-loopback peers or spoofed left-side hops are ignored!
+fn extract_public_discovery_ip_key(
+    headers: &HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+) -> String {
+    match connect_info {
+        Some(ConnectInfo(addr)) if addr.ip().is_loopback() => {
+            if let Some(xff) = headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .next_back()
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Some(rightmost_hop) = xff.rsplit(',').next().map(str::trim) {
+                    if let Ok(parsed_ip) = rightmost_hop.parse::<IpAddr>() {
+                        return parsed_ip.to_string();
+                    }
+                }
+            }
+            addr.ip().to_string()
+        }
+        Some(ConnectInfo(addr)) => addr.ip().to_string(),
+        None => "direct-local".to_string(),
+    }
+}
+
+#[derive(Deserialize)]
+struct NostrJsonQuery {
+    name: Option<String>,
+}
+
+/// Zero-enumeration `GET /.well-known/nostr.json` (`SEC-P4S5-07`):
+/// - Opt-in via `expose_public_nip05` (defaults to `false`)
+/// - Resolves ONLY `status == 'active'` non-banned members on exact `?name=<handle>`
+/// - Uniform `200 OK {"names":{}}` for missing/unknown/reserved/banned/malformed queries
+/// - Guarded by bounded volatile RAM IP rate limiter with loopback-only `X-Forwarded-For`.
+async fn well_known_nostr_json_handler(
+    State(state): State<Arc<RelayAppState>>,
+    Query(query): Query<NostrJsonQuery>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    let ip_key = extract_public_discovery_ip_key(&headers, connect_info.map(|Extension(ci)| ci));
+    let now = state.clock.now_unix();
+    let allowed = state
+        .public_discovery_ip_limiter
+        .lock()
+        .is_ok_and(|mut lim| lim.try_consume(&ip_key, now));
+    if !allowed {
+        return auth_err(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RelayRateLimited).into_response();
+    }
+
+    let cors_headers = [(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    )];
+    let empty_response = || {
+        (
+            StatusCode::OK,
+            cors_headers.clone(),
+            Json(serde_json::json!({ "names": {} })),
+        )
+            .into_response()
+    };
+
+    let expose = state
+        .config
+        .lnurl_profile
+        .as_ref()
+        .is_some_and(|p| p.expose_public_nip05);
+    if !expose {
+        return empty_response();
+    }
+
+    let Some(raw_name) = query.name.as_deref() else {
+        return empty_response();
+    };
+    let Ok(norm_handle) = normalize_and_validate_handle(raw_name, "nostr-json") else {
+        return empty_response();
+    };
+
+    let pubkey_opt: Option<String> = sqlx::query_scalar(
+        "SELECT h.pubkey_hex64 \
+         FROM community_handles h \
+         INNER JOIN community_members m ON h.pubkey_hex64 = m.pubkey_hex64 \
+         WHERE h.handle_normalized = ?1 \
+           AND h.status = 'active' \
+           AND m.is_banned = 0 \
+         LIMIT 1",
+    )
+    .bind(&norm_handle)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+
+    let Some(pubkey) = pubkey_opt else {
+        return empty_response();
+    };
+
+    (
+        StatusCode::OK,
+        cors_headers,
+        Json(serde_json::json!({
+            "names": { norm_handle: pubkey },
+            "relays": {}
+        })),
+    )
+        .into_response()
+}
+
+/// Mode A (`SelfHostedCommunityLnurl`) LUD-16 / NIP-57 discovery endpoint (`GET /.well-known/lnurlp/{handle}`):
+/// serves strictly `status == 'active'` non-banned handles (`404` during `reserved_pending_backup` or ban!)
+/// with `allowsNostr: true` and server-pinned `nostrPubkey` (`SEC-P4S5-02`, `SEC-P4S5-07`).
+async fn well_known_lnurlp_handler(
+    State(state): State<Arc<RelayAppState>>,
+    Path(raw_handle): Path<String>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    let ip_key = extract_public_discovery_ip_key(&headers, connect_info.map(|Extension(ci)| ci));
+    let now = state.clock.now_unix();
+    let allowed = state
+        .public_discovery_ip_limiter
+        .lock()
+        .is_ok_and(|mut lim| lim.try_consume(&ip_key, now));
+    if !allowed {
+        return auth_err(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RelayRateLimited).into_response();
+    }
+
+    let Some(ref lp) = state.config.lnurl_profile else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if lp.mode != CommunityLnurlMode::SelfHostedCommunityLnurl {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let Ok(norm_handle) = normalize_and_validate_handle(&raw_handle, "lnurlp") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let active_row: Option<String> = sqlx::query_scalar(
+        "SELECT h.pubkey_hex64 \
+         FROM community_handles h \
+         INNER JOIN community_members m ON h.pubkey_hex64 = m.pubkey_hex64 \
+         WHERE h.handle_normalized = ?1 \
+           AND h.status = 'active' \
+           AND m.is_banned = 0 \
+         LIMIT 1",
+    )
+    .bind(&norm_handle)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+
+    if active_row.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let identifier = format!("{norm_handle}@{}", lp.lnurl_domain);
+    let metadata = serde_json::json!([
+        ["text/identifier", identifier],
+        ["text/plain", format!("Pay {norm_handle}@{}", lp.lnurl_domain)]
+    ])
+    .to_string();
+
+    (
+        StatusCode::OK,
+        [(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        )],
+        Json(serde_json::json!({
+            "tag": "payRequest",
+            "callback": format!("https://{}/lnurlp/{norm_handle}/callback", lp.lnurl_domain),
+            "minSendable": 1_000u64,
+            "maxSendable": 10_000_000_000u64,
+            "metadata": metadata,
+            "commentAllowed": 140u32,
+            "allowsNostr": true,
+            "nostrPubkey": lp.authoritative_lnurl_nostr_pubkey,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandlePutRequest {
+    handle: String,
+    status: String,
+}
+
+/// Authenticated Handle Reservation / Activation / Rename endpoint (`PUT /api/v1/handles/{slot}` — `SEC-P4S5-09`):
+/// - Single-use `NIP-98` (`kind: 27235`) bound strictly to `state.relay_https_origin` (NOT Blossom origin!)
+/// - `slot` in `"personal" | "shop"`; `"shop"` strictly gated to active `VerifiedMerchant` (`ShopManager` / `CashierPos` rejected)
+/// - Atomic eviction of expired `reserved_pending_backup` rows, `handle_skeleton` & `confusable_skeleton`
+///   anti-squatting, `ProbationMember` `0` renames / `Neighbor+` `<= 2/30d`, `30d` privileged cooldowns,
+///   server-pinned `lnurl_nostr_pubkey`, and atomic Shop `pinned_payout_target` + `payout_target_updated_at_unix` update!
+async fn handle_put_handler(
+    State(state): State<Arc<RelayAppState>>,
+    Path(raw_slot): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let slot = raw_slot.trim().to_ascii_lowercase();
+    if !matches!(slot.as_str(), "personal" | "shop") {
+        return auth_err(StatusCode::BAD_REQUEST, ErrorCode::HandleFormatInvalid).into_response();
+    }
+
+    let body_sha = sha256_hex(&body);
+    let expected_path = format!("/api/v1/handles/{slot}");
+    let (caller_pk, roles) = match authenticate_nip98_for_origin(
+        &headers,
+        &state,
+        &state.relay_https_origin,
+        "PUT",
+        &expected_path,
+        Some(&body_sha),
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => return err.into_response(),
+    };
+
+    // Decision A1 / SEC-P4S5-05: Shop handle strictly Owner (`VerifiedMerchant`) only!
+    if slot == "shop" && !roles.contains(&CommunityRole::VerifiedMerchant) {
+        if roles.contains(&CommunityRole::ShopManager) {
+            return auth_err(
+                StatusCode::FORBIDDEN,
+                ErrorCode::MerchantManagerPayoutEditForbidden,
+            )
+            .into_response();
+        }
+        if roles.contains(&CommunityRole::CashierPos) {
+            return auth_err(
+                StatusCode::FORBIDDEN,
+                ErrorCode::MerchantPosPayoutEditForbidden,
+            )
+            .into_response();
+        }
+        return auth_err(StatusCode::FORBIDDEN, ErrorCode::RelayChannelAclDenied).into_response();
+    }
+
+    let Ok(req) = serde_json::from_slice::<HandlePutRequest>(&body) else {
+        return auth_err(StatusCode::BAD_REQUEST, ErrorCode::HandleFormatInvalid).into_response();
+    };
+    if !matches!(req.status.as_str(), "reserved_pending_backup" | "active") {
+        return auth_err(StatusCode::BAD_REQUEST, ErrorCode::HandleFormatInvalid).into_response();
+    }
+
+    let norm_handle = match normalize_and_validate_handle_for_community(
+        &req.handle,
+        Some(&state.config.community_slug),
+        "handle-put",
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            let status = if err.code == ErrorCode::HandleReservedOrImpersonation {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return auth_err(status, err.code).into_response();
+        }
+    };
+
+    let skel = handle_skeleton(&norm_handle);
+    let conf = confusable_skeleton(&norm_handle);
+    let now = state.clock.now_unix();
+    let caller_is_owner_or_board = roles
+        .iter()
+        .any(|r| matches!(r, CommunityRole::Owner | CommunityRole::BoardAdmin));
+    let caller_is_privileged = roles
+        .iter()
+        .any(|r| r.is_steward() || *r == CommunityRole::VerifiedMerchant);
+    let caller_is_probation_only = roles.iter().all(|r| *r == CommunityRole::ProbationMember);
+
+    let (lnurl_domain, pinned_lnurl_pk) = match state.config.lnurl_profile {
+        Some(ref lp) => (
+            lp.lnurl_domain.clone(),
+            Some(lp.authoritative_lnurl_nostr_pubkey.clone()),
+        ),
+        None => (DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(), None),
+    };
+
+    let Ok(mut tx) = state.pool.begin().await else {
+        return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
+            .into_response();
+    };
+
+    // 1. Atomically evict expired `reserved_pending_backup` rows first (`SEC-P4S5-04`)
+    if sqlx::query(
+        "DELETE FROM community_handles \
+         WHERE status = 'reserved_pending_backup' \
+           AND reserved_until_unix IS NOT NULL \
+           AND reserved_until_unix <= ?1",
+    )
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .is_err()
+    {
+        let _ = tx.rollback().await;
+        return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
+            .into_response();
+    }
+
+    // 2. Check 30-day `released_handle_cooldowns` against handle_skeleton AND confusable_skeleton (`SEC-P4S5-04`, `SEC-P4S5-08`, `CR-P4S5-01`)
+    let cooldown_hit: Option<String> = match sqlx::query_scalar(
+        "SELECT prior_pubkey_hex64 FROM released_handle_cooldowns \
+         WHERE (handle_skeleton = ?1 OR confusable_skeleton = ?2) \
+           AND cooldown_until_unix > ?3 \
+         LIMIT 1",
+    )
+    .bind(&skel)
+    .bind(&conf)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(opt) => opt,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return relay_unreachable_response();
+        }
+    };
+    if let Some(prior_pk) = cooldown_hit {
+        if prior_pk != caller_pk && !caller_is_owner_or_board {
+            let _ = tx.rollback().await;
+            return auth_err(StatusCode::CONFLICT, ErrorCode::HandleReservedOrImpersonation)
+                .into_response();
+        }
+    }
+
+    // 3. Check exact / skeleton collisions owned by another member or other slot (`CR-P4S5-01` fail-closed)
+    let collision_owner: Option<(String, String)> = match sqlx::query(
+        "SELECT pubkey_hex64, profile_slot FROM community_handles \
+         WHERE handle_normalized = ?1 OR handle_skeleton = ?2 LIMIT 1",
+    )
+    .bind(&norm_handle)
+    .bind(&skel)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(opt) => opt.map(|r| (r.get("pubkey_hex64"), r.get("profile_slot"))),
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return relay_unreachable_response();
+        }
+    };
+
+    if let Some((owner_pk, owner_slot)) = collision_owner {
+        if owner_pk != caller_pk || owner_slot != slot {
+            let _ = tx.rollback().await;
+            return auth_err(StatusCode::CONFLICT, ErrorCode::HandleAlreadyTaken).into_response();
+        }
+    }
+
+    // 4. Check `confusable_skeleton` against active VerifiedMerchant / Steward handles (`SEC-P4S5-08`, `CR-P4S5-01`)
+    let confusable_rows = match sqlx::query(
+        "SELECT h.pubkey_hex64, h.profile_slot, m.roles_json \
+         FROM community_handles h \
+         INNER JOIN community_members m ON h.pubkey_hex64 = m.pubkey_hex64 \
+         WHERE h.confusable_skeleton = ?1 AND m.is_banned = 0",
+    )
+    .bind(&conf)
+    .fetch_all(&mut *tx)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return relay_unreachable_response();
+        }
+    };
+    for row in confusable_rows {
+        let other_pk: String = row.get("pubkey_hex64");
+        let other_slot: String = row.get("profile_slot");
+        if other_pk == caller_pk && other_slot == slot {
+            continue;
+        }
+        let roles_json: String = row.get("roles_json");
+        let other_roles: Vec<CommunityRole> = match serde_json::from_str(&roles_json) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return relay_unreachable_response();
+            }
+        };
+        let other_is_privileged = other_roles
+            .iter()
+            .any(|r| r.is_steward() || *r == CommunityRole::VerifiedMerchant);
+        if other_is_privileged {
+            let _ = tx.rollback().await;
+            return auth_err(StatusCode::CONFLICT, ErrorCode::HandleReservedOrImpersonation)
+                .into_response();
+        }
+    }
+
+    // 5. Inspect caller's existing handle for `(caller_pk, slot)` and enforce anti-downgrade, rename limits + cooldowns
+    let existing_own = match sqlx::query(
+        "SELECT handle_normalized, handle_skeleton, confusable_skeleton, status, rename_count_30d, \
+         last_renamed_at_unix, created_at_unix \
+         FROM community_handles \
+         WHERE pubkey_hex64 = ?1 AND profile_slot = ?2 LIMIT 1",
+    )
+    .bind(&caller_pk)
+    .bind(&slot)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(opt) => opt,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return relay_unreachable_response();
+        }
+    };
+
+    let reserved_until = if req.status == "reserved_pending_backup" {
+        Some(now.saturating_add(DEFAULT_HANDLE_RESERVATION_TTL_SECONDS as i64))
+    } else {
+        None
+    };
+
+    let (next_rename_count, next_last_renamed, created_at) = match existing_own {
+        Some(row) => {
+            let old_norm: String = row.get("handle_normalized");
+            let old_skel: String = row.get("handle_skeleton");
+            let old_conf: String = row.get("confusable_skeleton");
+            let old_status: String = row.get("status");
+            let old_count: i64 = row.get("rename_count_30d");
+            let old_last_renamed: Option<i64> = row.get("last_renamed_at_unix");
+            let old_created: i64 = row.get("created_at_unix");
+
+            // SEC-P4S5-CODE-04: Reject `active -> reserved_pending_backup` downgrade (prevents 30d cooldown bypass!)
+            if old_status == "active" && req.status == "reserved_pending_backup" {
+                let _ = tx.rollback().await;
+                return auth_err(StatusCode::CONFLICT, ErrorCode::HandleFormatInvalid)
+                    .into_response();
+            }
+
+            if old_norm != norm_handle {
+                if caller_is_probation_only {
+                    let _ = tx.rollback().await;
+                    return auth_err(StatusCode::FORBIDDEN, ErrorCode::RelayRateLimited)
+                        .into_response();
+                }
+                let rolling_window = (30 * SECONDS_PER_DAY) as i64;
+                let within_window = old_last_renamed.is_some_and(|ts| {
+                    let elapsed = now.saturating_sub(ts);
+                    elapsed < 0 || elapsed < rolling_window
+                });
+                let effective_count = if within_window { old_count } else { 0 };
+                if effective_count >= i64::from(MAX_HANDLE_RENAMES_PER_30D) {
+                    let _ = tx.rollback().await;
+                    return auth_err(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RelayRateLimited)
+                        .into_response();
+                }
+                if caller_is_privileged {
+                    let cooldown_until =
+                        now.saturating_add(PRIVILEGED_HANDLE_COOLDOWN_SECONDS as i64);
+                    if sqlx::query(
+                        "INSERT OR REPLACE INTO released_handle_cooldowns \
+                         (handle_skeleton, confusable_skeleton, prior_pubkey_hex64, cooldown_until_unix) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                    )
+                    .bind(&old_skel)
+                    .bind(&old_conf)
+                    .bind(&caller_pk)
+                    .bind(cooldown_until)
+                    .execute(&mut *tx)
+                    .await
+                    .is_err()
+                    {
+                        let _ = tx.rollback().await;
+                        return auth_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            ErrorCode::RelayUnreachable,
+                        )
+                        .into_response();
+                    }
+                }
+                if sqlx::query(
+                    "DELETE FROM community_handles WHERE pubkey_hex64 = ?1 AND profile_slot = ?2",
+                )
+                .bind(&caller_pk)
+                .bind(&slot)
+                .execute(&mut *tx)
+                .await
+                .is_err()
+                {
+                    let _ = tx.rollback().await;
+                    return auth_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        ErrorCode::RelayUnreachable,
+                    )
+                    .into_response();
+                }
+                (effective_count + 1, Some(now), old_created)
+            } else {
+                if sqlx::query(
+                    "DELETE FROM community_handles WHERE pubkey_hex64 = ?1 AND profile_slot = ?2",
+                )
+                .bind(&caller_pk)
+                .bind(&slot)
+                .execute(&mut *tx)
+                .await
+                .is_err()
+                {
+                    let _ = tx.rollback().await;
+                    return auth_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        ErrorCode::RelayUnreachable,
+                    )
+                    .into_response();
+                }
+                (old_count, old_last_renamed, old_created)
+            }
+        }
+        None => (0, None, now),
+    };
+
+    if sqlx::query(
+        "INSERT INTO community_handles \
+         (handle_normalized, handle_skeleton, confusable_skeleton, pubkey_hex64, profile_slot, \
+          status, lnurl_domain, lnurl_nostr_pubkey, reserved_until_unix, rename_count_30d, \
+          last_renamed_at_unix, created_at_unix, updated_at_unix) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )
+    .bind(&norm_handle)
+    .bind(&skel)
+    .bind(&conf)
+    .bind(&caller_pk)
+    .bind(&slot)
+    .bind(&req.status)
+    .bind(&lnurl_domain)
+    .bind(&pinned_lnurl_pk)
+    .bind(reserved_until)
+    .bind(next_rename_count)
+    .bind(next_last_renamed)
+    .bind(created_at)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .is_err()
+    {
+        let _ = tx.rollback().await;
+        return auth_err(StatusCode::CONFLICT, ErrorCode::HandleAlreadyTaken).into_response();
+    }
+
+    // 6. Atomic Shop `pinned_payout_target` + `payout_target_updated_at_unix` update ONLY when changed (`CR-P4S5-05`)
+    if slot == "shop" && req.status == "active" {
+        let canonical_target = format!("https://{lnurl_domain}/.well-known/lnurlp/{norm_handle}");
+        let current_pin: Option<String> = match sqlx::query_scalar::<_, Option<String>>(
+            "SELECT pinned_payout_target FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
+        )
+        .bind(&caller_pk)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(opt) => opt.flatten(),
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return relay_unreachable_response();
+            }
+        };
+        if current_pin.as_deref() != Some(canonical_target.as_str())
+            && sqlx::query(
+                "UPDATE community_members \
+                 SET pinned_payout_target = ?1, payout_target_updated_at_unix = ?2, updated_at_unix = ?2 \
+                 WHERE pubkey_hex64 = ?3",
+            )
+            .bind(&canonical_target)
+            .bind(now)
+            .bind(&caller_pk)
+            .execute(&mut *tx)
+            .await
+            .is_err()
+        {
+            let _ = tx.rollback().await;
+            return relay_unreachable_response();
+        }
+    }
+
+    if tx.commit().await.is_err() {
+        return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
+            .into_response();
+    }
+
+    let active_lud16 = if req.status == "active" {
+        Some(format!("{norm_handle}@{lnurl_domain}"))
+    } else {
+        None
+    };
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "handle_normalized": norm_handle,
+            "handle_skeleton": skel,
+            "confusable_skeleton": conf,
+            "profile_slot": slot,
+            "status": req.status,
+            "lnurl_domain": lnurl_domain,
+            "lud16": active_lud16,
+            "reserved_until_unix": reserved_until,
+        })),
+    )
+        .into_response()
 }

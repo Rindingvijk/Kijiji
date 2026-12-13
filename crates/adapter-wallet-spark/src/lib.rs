@@ -7,12 +7,18 @@
 //! zeroized session-wipe support (`DAG-01`, `DAG-05`).
 
 use core_ports::{PaymentReceipt, WalletPaymentPort};
-use core_protocol_engine::commerce::{
-    validate_l1_address_network, validate_lnurl_endpoint_https,
+use core_protocol_engine::{
+    commerce::{
+        require_wallet_backup_active, validate_l1_address_network, validate_lnurl_endpoint_https,
+    },
+    handles_and_profiles::{
+        is_valid_public_fqdn, normalize_and_validate_handle, validate_lud16_format,
+    },
 };
 use core_types::{
-    BitcoinNetwork, DomainError, ErrorCode, PaymentStatus, L1_DUST_MIN_SATS,
-    L1_EXIT_FEE_RATIO_WARN_BPS, PAYMENT_DUPLICATE_WINDOW_SECONDS,
+    BitcoinNetwork, CommunityLnurlMode, DomainError, ErrorCode, LightningAddressState,
+    PaymentStatus, ProfileSlot, WalletBackupState, DEFAULT_HANDLE_RESERVATION_TTL_SECONDS,
+    L1_DUST_MIN_SATS, L1_EXIT_FEE_RATIO_WARN_BPS, PAYMENT_DUPLICATE_WINDOW_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,6 +40,20 @@ pub struct PendingInvoiceRecord {
     pub invoice: String,
     pub amount_sats: u64,
     pub created_at_unix: i64,
+}
+
+/// Deterministic offline wallet-bound Lightning Address state per `ProfileSlot` (`Personal` / `Shop`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundLightningAddressRecord {
+    pub slot: ProfileSlot,
+    pub handle: String,
+    pub domain: String,
+    pub lud16: String,
+    pub state: LightningAddressState,
+    pub address_rail_mode: CommunityLnurlMode,
+    pub reserved_until_unix: Option<i64>,
+    pub updated_at_unix: i64,
+    pub payout_target_changed_at_unix: Option<i64>,
 }
 
 /// Deterministic settlement behavior hook for offline rail & crash-reconciliation tests.
@@ -95,6 +115,7 @@ struct SparkWalletState {
     payments_by_key: BTreeMap<String, StoredPaymentRecord>,
     incoming_by_key: BTreeMap<String, StoredIncomingRecord>,
     activities: Vec<WalletActivityRecord>,
+    bound_addresses: BTreeMap<ProfileSlot, BoundLightningAddressRecord>,
 }
 
 impl SparkWalletState {
@@ -186,6 +207,179 @@ impl SparkWalletAdapter {
             .lock()
             .map(|g| g.activities.iter().rev().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Returns the currently reserved or active wallet-bound Lightning Address for `slot`.
+    #[must_use]
+    pub fn bound_address(&self, slot: ProfileSlot) -> Option<BoundLightningAddressRecord> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.bound_addresses.get(&slot).cloned())
+    }
+
+    /// Reserves or activates a wallet-bound Lightning Handle for `slot` (`Personal` or `Shop`).
+    /// Strictly respects Decision A2 (`NEG-09`): while `LockedUnbacked`, stores
+    /// `ReservedPendingBackup` with `DEFAULT_HANDLE_RESERVATION_TTL_SECONDS` (7d) instead of activating;
+    /// when `Active`, activates `ActiveSparkBound` immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_lightning_handle(
+        &self,
+        slot: ProfileSlot,
+        handle: &str,
+        domain: &str,
+        mode: CommunityLnurlMode,
+        now_unix: i64,
+        backup_state: WalletBackupState,
+        trace_id: &str,
+    ) -> Result<BoundLightningAddressRecord, DomainError> {
+        let norm_handle = normalize_and_validate_handle(handle, trace_id)?;
+        let domain_lower = domain.trim().to_ascii_lowercase();
+        if !is_valid_public_fqdn(&domain_lower) {
+            return Err(
+                DomainError::new(ErrorCode::ProfileMetadataInvalid, MODULE_BOUNDARY, trace_id)
+                    .with_detail("LNURL domain must be a valid public lowercase FQDN"),
+            );
+        }
+        if now_unix <= 0 {
+            return Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+                    .with_detail("handle reservation timestamp must be > 0"),
+            );
+        }
+
+        let mut guard = self.state.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+        })?;
+
+        let lud16 = format!("{norm_handle}@{domain_lower}");
+        let prior_changed_at = guard
+            .bound_addresses
+            .get(&slot)
+            .and_then(|r| r.payout_target_changed_at_unix);
+        let prior_active_lud16 = guard
+            .bound_addresses
+            .get(&slot)
+            .filter(|r| {
+                matches!(
+                    r.state,
+                    LightningAddressState::ActiveSparkBound
+                        | LightningAddressState::ActiveByoOverride
+                )
+            })
+            .map(|r| r.lud16.clone());
+
+        let (state, reserved_until_unix, payout_target_changed_at_unix) = match backup_state {
+            WalletBackupState::LockedUnbacked => (
+                LightningAddressState::ReservedPendingBackup,
+                Some(now_unix.saturating_add(DEFAULT_HANDLE_RESERVATION_TTL_SECONDS as i64)),
+                prior_changed_at,
+            ),
+            WalletBackupState::Active => {
+                let changed_at = if slot == ProfileSlot::Shop
+                    && prior_active_lud16.as_deref().is_some_and(|prev| prev != lud16)
+                {
+                    Some(now_unix)
+                } else {
+                    prior_changed_at
+                };
+                (LightningAddressState::ActiveSparkBound, None, changed_at)
+            }
+        };
+
+        let record = BoundLightningAddressRecord {
+            slot,
+            handle: norm_handle,
+            domain: domain_lower,
+            lud16,
+            state,
+            address_rail_mode: mode,
+            reserved_until_unix,
+            updated_at_unix: now_unix,
+            payout_target_changed_at_unix,
+        };
+        guard.bound_addresses.insert(slot, record.clone());
+        Ok(record)
+    }
+
+    /// Atomically promotes all non-expired `ReservedPendingBackup` handles to `ActiveSparkBound`
+    /// upon Decision A2 backup quiz completion (`LockedUnbacked -> Active`).
+    pub fn promote_reserved_handles_on_backup_active(
+        &self,
+        now_unix: i64,
+    ) -> Vec<BoundLightningAddressRecord> {
+        let Ok(mut guard) = self.state.lock() else {
+            return Vec::new();
+        };
+        let mut promoted = Vec::new();
+        for rec in guard.bound_addresses.values_mut() {
+            if rec.state == LightningAddressState::ReservedPendingBackup
+                && rec
+                    .reserved_until_unix
+                    .is_none_or(|until| now_unix <= until)
+            {
+                rec.state = LightningAddressState::ActiveSparkBound;
+                rec.reserved_until_unix = None;
+                rec.updated_at_unix = now_unix;
+                promoted.push(rec.clone());
+            }
+        }
+        promoted
+    }
+
+    /// Overrides `slot`'s Lightning Address with a verified BYO public-FQDN `lud16`.
+    /// Unconditionally enforces Decision A2 (`WALLET_BACKUP_REQUIRED`, `SEC-P4S5-04`) and stamps
+    /// `payout_target_changed_at_unix` for `ProfileSlot::Shop` (`72h` anti-swap warning!).
+    pub fn set_byo_lightning_address(
+        &self,
+        slot: ProfileSlot,
+        lud16: &str,
+        backup_state: WalletBackupState,
+        now_unix: i64,
+        trace_id: &str,
+    ) -> Result<BoundLightningAddressRecord, DomainError> {
+        require_wallet_backup_active(backup_state, trace_id)?;
+        if now_unix <= 0 {
+            return Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+                    .with_detail("BYO Lightning Address timestamp must be > 0"),
+            );
+        }
+        let canonical_lud16 = validate_lud16_format(lud16, trace_id)?;
+        let (handle, domain) = canonical_lud16
+            .split_once('@')
+            .map(|(u, d)| (u.to_string(), d.to_string()))
+            .ok_or_else(|| {
+                DomainError::new(ErrorCode::ProfileMetadataInvalid, MODULE_BOUNDARY, trace_id)
+            })?;
+
+        let mut guard = self.state.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+        })?;
+
+        let existing_mode = guard
+            .bound_addresses
+            .get(&slot)
+            .map(|r| r.address_rail_mode)
+            .unwrap_or(CommunityLnurlMode::SharedFallbackDomain);
+
+        let record = BoundLightningAddressRecord {
+            slot,
+            handle,
+            domain,
+            lud16: canonical_lud16,
+            state: LightningAddressState::ActiveByoOverride,
+            address_rail_mode: existing_mode,
+            reserved_until_unix: None,
+            updated_at_unix: now_unix,
+            payout_target_changed_at_unix: if slot == ProfileSlot::Shop {
+                Some(now_unix)
+            } else {
+                None
+            },
+        };
+        guard.bound_addresses.insert(slot, record.clone());
+        Ok(record)
     }
 
     /// Sets deterministic settlement behavior for offline rail & crash-reconciliation tests.
@@ -443,6 +637,14 @@ impl SparkWalletAdapter {
             act.timestamp_unix = 0;
         }
         guard.activities.clear();
+        for (_, mut addr) in std::mem::take(&mut guard.bound_addresses) {
+            addr.handle.zeroize();
+            addr.domain.zeroize();
+            addr.lud16.zeroize();
+            addr.updated_at_unix = 0;
+            addr.reserved_until_unix = None;
+            addr.payout_target_changed_at_unix = None;
+        }
         guard.balance_sats = 0;
         guard.invoice_seq = 0;
         guard.settlement_mode = SparkSettlementMode::Immediate;
@@ -1062,32 +1264,5 @@ fn validate_lightning_address(lower: &str, trace_id: &str) -> Result<(), DomainE
 }
 
 fn is_valid_public_domain(domain: &str) -> bool {
-    if domain.is_empty()
-        || domain.len() > 253
-        || !domain.contains('.')
-        || domain == "localhost"
-        || domain.ends_with(".localhost")
-        || domain.ends_with(".local")
-        || domain.ends_with(".internal")
-    {
-        return false;
-    }
-
-    let mut last_label = "";
-    for label in domain.split('.') {
-        if label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return false;
-        }
-        last_label = label;
-    }
-
-    // Require alphabetic TLD (`>= 2` chars) which also rejects raw IPv4 literals like `127.0.0.1`
-    last_label.len() >= 2 && last_label.bytes().all(|b| b.is_ascii_lowercase())
+    is_valid_public_fqdn(domain)
 }

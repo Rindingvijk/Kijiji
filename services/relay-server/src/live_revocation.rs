@@ -232,7 +232,8 @@ impl LiveSubscriptionRegistry {
     }
 
     /// Sends a backfill `EVENT` or `EOSE` frame ONLY while holding the lock and confirming `sub_gen`
-    /// is still alive & authorized — mathematically defeating post-`CLOSED` backfill races (`SEC-P4S1-05`)!
+    /// is still alive & authorized — enforcing BOTH event tags AND inherited `effective_channel_scope`
+    /// (e.g., `kind: 9735` targeting `#program-mothers` — `SEC-P4S1-05`, `SEC-P4S5-01`)!
     #[allow(clippy::too_many_arguments)]
     pub fn send_backfill_frame_if_alive(
         &self,
@@ -242,6 +243,7 @@ impl LiveSubscriptionRegistry {
         sub_id: &str,
         expected_gen: u64,
         event_opt: Option<&NostrEventEnvelope>,
+        effective_channel_scope: Option<&str>,
         frame: String,
     ) -> bool {
         let Ok(guard) = self.inner.lock() else {
@@ -252,6 +254,11 @@ impl LiveSubscriptionRegistry {
         };
         if let Some(ev) = event_opt {
             if !can_read_event_for_pubkey(ev, pubkey, roles, policy) {
+                return false;
+            }
+        }
+        if let Some(scope) = effective_channel_scope {
+            if !can_read_channel(scope, roles, policy) {
                 return false;
             }
         }
@@ -300,10 +307,23 @@ impl LiveSubscriptionRegistry {
 
     /// Broadcasts a newly accepted event atomically inside the SAME lock that owns `member_acls`
     /// and `by_member`, enforcing `can_read_event_for_pubkey` (`kind:1059` recipient isolation +
-    /// `h`/`d`/`cohort` ACLs) and bounded `try_send` (`SEC-P4S1-04`, `SEC-P4S1-05`, `SEC-P4S1-09`).
-    pub fn broadcast_authorized_event(&self, tenant_id: &str, event: &NostrEventEnvelope) -> usize {
+    /// `h`/`d`/`cohort` ACLs) AND inherited `effective_channel_scope` (e.g., `kind: 9735` targeting
+    /// `#program-mothers` — `SEC-P4S1-04`, `SEC-P4S1-05`, `SEC-P4S1-09`, `SEC-P4S5-01`).
+    pub fn broadcast_authorized_event(
+        &self,
+        tenant_id: &str,
+        event: &NostrEventEnvelope,
+        effective_channel_scope: Option<&str>,
+    ) -> usize {
         let mut delivered = 0usize;
-        let event_scopes = core_protocol_engine::channel_acl::extract_event_channel_scopes(event);
+        let mut event_scopes =
+            core_protocol_engine::channel_acl::extract_event_channel_scopes(event);
+        if let Some(eff) = effective_channel_scope {
+            let norm = eff.trim_start_matches('#');
+            if !norm.is_empty() && !event_scopes.contains(&norm) {
+                event_scopes.push(norm);
+            }
+        }
         let Ok(guard) = self.inner.lock() else {
             return 0;
         };
@@ -317,6 +337,11 @@ impl LiveSubscriptionRegistry {
             };
             if !can_read_event_for_pubkey(event, pubkey, roles, policy) {
                 continue;
+            }
+            if let Some(scope) = effective_channel_scope {
+                if !can_read_channel(scope, roles, policy) {
+                    continue;
+                }
             }
             for sub in subs {
                 if let Some(ref kinds) = sub.kinds {

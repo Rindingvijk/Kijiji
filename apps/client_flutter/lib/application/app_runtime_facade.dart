@@ -169,6 +169,7 @@ abstract class AppRuntimeFacade {
   List<int> generateBackupQuizIndices();
   WalletOperationResult submitBackupQuiz(List<int> indices, List<String> words);
   WalletOperationResult unlockSpendPin(String pin);
+  WalletOperationResult unlockShopSpendPin(String pin);
   WalletOperationResult exportNostrBackupCard(String passphrase);
 
   /// Read/write community feed, market, and classroom projections.
@@ -219,6 +220,91 @@ abstract class AppRuntimeFacade {
   void pairWebViaNip46({required String encryptionScheme});
   void connectWebNip07({required bool extensionPresent});
   void lockAndWipeWebSession();
+
+  /// Slice 5 Profiles, Wallet-Linked Lightning Addresses (`lud16`), Multi-Community,
+  /// Relays, Private NIP-17 DMs, Wallet Contacts & Confidential Reports.
+  UserProfileModel loadOwnProfile({required bool isShop});
+  UserProfileModel? loadPublicProfile(String pubkey);
+  UserProfileModel? loadVerifiedLinkedProfile(UserProfileModel profile);
+  List<UserProfileModel> loadKnownProfiles();
+
+  /// Enforces strict bidirectional Shop <-> Owner reciprocity (`SEC-P4S5-CODE-02`)
+  /// before any UI surface may render `"Verified Linked Shop"` / `"Verified Shop Owner"`.
+  static UserProfileModel? resolveVerifiedLinkedProfile(
+    AppRuntimeFacade facade,
+    UserProfileModel profile,
+  ) {
+    final String? rawLinkedKey = profile.isShopProfile
+        ? profile.linkedOwnerPubkey
+        : profile.linkedShopPubkey;
+    final String? linkedKey = rawLinkedKey?.trim();
+    if (linkedKey == null || linkedKey.isEmpty) {
+      return null;
+    }
+    final UserProfileModel? linkedProfile = facade.loadPublicProfile(linkedKey);
+    if (linkedProfile == null) {
+      return null;
+    }
+    if (linkedProfile.pubkey == profile.pubkey) {
+      return null;
+    }
+    if (linkedProfile.isShopProfile == profile.isShopProfile) {
+      return null;
+    }
+    final bool reciprocalMatch = profile.isShopProfile
+        ? linkedProfile.linkedShopPubkey?.trim() == profile.pubkey
+        : linkedProfile.linkedOwnerPubkey?.trim() == profile.pubkey;
+    return reciprocalMatch ? linkedProfile : null;
+  }
+  bool isFollowingPubkey(String pubkey);
+  bool toggleFollowPubkey(String pubkey);
+  ProfileOperationResult reserveLightningHandle({
+    required bool isShop,
+    required String handle,
+  });
+  ProfileOperationResult setCustomByoLightningAddress({
+    required bool isShop,
+    required String lud16,
+  });
+  ProfileOperationResult updateOwnProfile({
+    required bool isShop,
+    required String displayName,
+    required String about,
+    String? pictureAssetPath,
+    String? bannerAssetPath,
+    String? website,
+    String? neighborhoodLabel,
+    String? linkedShopPubkey,
+    String? linkedOwnerPubkey,
+  });
+  List<CommunitySummaryModel> loadJoinedCommunities();
+  CommunitySummaryModel loadActiveCommunity();
+  CommunitySummaryModel previewClosedCommunityByInvite(String inviteCode);
+  CommunityOperationResult joinCommunityWithInvite({
+    required String relayUrl,
+    required String inviteCode,
+  });
+  CommunityOperationResult switchActiveCommunity(String communityId);
+  List<String> loadPublicRelays();
+  CommunityOperationResult addPublicRelay(String wssUrl);
+  void removePublicRelay(String wssUrl);
+  List<PrivateDmMessage> loadPrivateDms({String? peerPubkey});
+  DmOperationResult sendPrivateDm({
+    required String recipientPubkey,
+    required String content,
+    String protocol = 'nip17',
+  });
+  List<WalletContactItem> loadWalletContacts();
+  WalletContactItem addWalletContact({
+    required String displayName,
+    required String lud16,
+    String roleBadge = 'Neighbor',
+    String? pubkey,
+  });
+  ReportOperationResult submitConfidentialReport({
+    required String category,
+    required String targetRef,
+  });
 }
 
 /// Deterministic offline fake runtime used in Walking Skeleton, Master-Shell v2 & headless tests.
@@ -238,6 +324,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     this.nextEventTitle = '10:00 · Saturday Market · Kimbo Center',
     this.latestNewsTitle = 'Weekly Sats Savings',
     List<WalletActivityItem>? initialActivities,
+    List<WalletContactItem>? initialContacts,
+    List<UserProfileModel>? additionalPeerProfiles,
   })  : _webGuard = WebCompanionSecurityGuard(isWebSurface: isWebSurface),
         _activities = List<WalletActivityItem>.of(
           initialActivities ?? const <WalletActivityItem>[],
@@ -246,10 +334,105 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         _internationalFeed =
             List<TownsquarePostItem>.of(_defaultInternationalFeed),
         _products = List<MarketProductItem>.of(_defaultMarketProducts),
-        _classroomTracks = List<ClassroomTrackItem>.of(_defaultClassroomTracks);
+        _classroomTracks = List<ClassroomTrackItem>.of(_defaultClassroomTracks),
+        _walletContacts = List<WalletContactItem>.of(
+          initialContacts ?? _defaultWalletContacts,
+        ),
+        _extraPeerProfiles = List<UserProfileModel>.of(
+          additionalPeerProfiles ?? const <UserProfileModel>[],
+        ),
+        _publicRelays = List<String>.of(_defaultPublicRelays) {
+    _communities = <CommunitySummaryModel>[
+      CommunitySummaryModel(
+        id: 'kimbo_ruiru',
+        name: communityName,
+        shortName: communityShortName,
+        relayUrl: 'wss://relay.kimbo.example',
+        lnurlDomain: 'kijiji.app',
+        addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
+        isMockupFallbackDomain: true,
+        approxMemberCount: 420,
+        verifiedMerchantCount: 34,
+        weatherCode: cityWeatherCode,
+        localCurrency: 'KES',
+        welcomeSummary:
+            'Daily sats for mothers, fresh produce, tailoring & solar savings.',
+        isJoined: true,
+      ),
+      const CommunitySummaryModel(
+        id: 'kilifi_circular',
+        name: 'Kilifi Circular Economy',
+        shortName: 'Kilifi, Coast',
+        relayUrl: 'wss://kilifi.circular.example',
+        lnurlDomain: 'kilifi.circular.example',
+        addressRailMode: 'COMMUNITY_SPARK_MANAGED',
+        isMockupFallbackDomain: false,
+        approxMemberCount: 195,
+        verifiedMerchantCount: 18,
+        weatherCode: 'sunny',
+        localCurrency: 'KES',
+        welcomeSummary:
+            'Coastal farmers, tuk-tuk drivers & youth savings circles trading in sats.',
+        isJoined: false,
+      ),
+    ];
+    final String initialLud16State =
+        walletBackupState == WalletBackupState.active
+            ? Lud16States.activeSparkBound
+            : Lud16States.reservedPendingBackup;
+    _personalProfile = UserProfileModel(
+      pubkey: defaultPersonalPubkey,
+      isShopProfile: false,
+      displayName: 'Grace Wanjiku',
+      handle: 'grace',
+      lud16: 'grace@kijiji.app',
+      lud16State: initialLud16State,
+      addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
+      nip05: 'grace@kijiji.app',
+      about:
+          'Mother, savings circle organizer, and weekly market regular in Kimbo, Ruiru.',
+      pictureAssetPath: 'assets/stickers/profile_setup.png',
+      bannerColorHex: 0xFF33251F,
+      website: 'https://kimbo.circular.example/grace',
+      neighborhoodLabel: 'Kimbo Center · Ruiru',
+      roleBadge: 'Community Member',
+      linkedShopPubkey: defaultShopPubkey,
+    );
+    _shopProfile = UserProfileModel(
+      pubkey: defaultShopPubkey,
+      isShopProfile: true,
+      displayName: 'Mama Grace Fresh Produce',
+      handle: 'mamagrace',
+      lud16: 'mamagrace@kijiji.app',
+      lud16State: initialLud16State,
+      addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
+      nip05: 'mamagrace@kijiji.app',
+      about:
+          'Fresh sukuma wiki, mangoes, avocados, and daily produce bundles accepting instant Spark sats at Stall #4.',
+      pictureAssetPath: 'assets/illustrations/market_stall.png',
+      bannerColorHex: 0xFFF9C53D,
+      bannerAssetPath: 'assets/illustrations/market_stall.png',
+      website: 'https://kimbo.circular.example/mama-grace',
+      neighborhoodLabel: 'Kimbo Center · Stall #4',
+      roleBadge: 'Verified Merchant',
+      linkedOwnerPubkey: defaultPersonalPubkey,
+    );
+  }
 
+  static const String defaultPersonalPubkey =
+      'b1c2d3e4f5061728394a5b6c7d8e9f01b1c2d3e4f5061728394a5b6c7d8e9f01';
   static const String defaultShopPubkey =
       'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  static const String aminaPubkey =
+      'c2d3e4f5061728394a5b6c7d8e9f01a2c2d3e4f5061728394a5b6c7d8e9f01a2';
+  static const String coachJohnPubkey =
+      'd3e4f5061728394a5b6c7d8e9f01a2b3d3e4f5061728394a5b6c7d8e9f01a2b3';
+  static const String danielPubkey =
+      'e4f5061728394a5b6c7d8e9f01a2b3c4e4f5061728394a5b6c7d8e9f01a2b3c4';
+  static const String tailorsPubkey =
+      'f5061728394a5b6c7d8e9f01a2b3c4d5f5061728394a5b6c7d8e9f01a2b3c4d5';
+  static const String faithPubkey =
+      '061728394a5b6c7d8e9f01a2b3c4d5e6061728394a5b6c7d8e9f01a2b3c4d5e6';
   static const int staffPairingTtlSecs = 300;
 
   /// Standard BIP-39 deterministic synthetic test vector words (zero real funds/keys).
@@ -296,13 +479,184 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       ({String shopPubkey, String role, int issuedAtUnix, bool claimed})>
       _pendingPairings = <String,
           ({String shopPubkey, String role, int issuedAtUnix, bool claimed})>{};
+  late UserProfileModel _personalProfile;
+  late UserProfileModel _shopProfile;
+  late List<CommunitySummaryModel> _communities;
+  String _activeCommunityId = 'kimbo_ruiru';
+  final Set<String> _followedPubkeys = <String>{aminaPubkey};
+  final List<String> _publicRelays;
+  final List<PrivateDmMessage> _privateDms = <PrivateDmMessage>[];
+  final List<WalletContactItem> _walletContacts;
+  final List<UserProfileModel> _extraPeerProfiles;
   int _txCounter = 1;
   int _postCounter = 1;
   int _productCounter = 10;
   int _pairingCounter = 1;
   int _traceCounter = 1;
+  int _dmCounter = 1;
+  int _contactCounter = 10;
+  int _reportCounter = 1;
 
   String _nextTrace(String prefix) => 'fake-$prefix-${_traceCounter++}';
+
+  static final RegExp _handlePattern = RegExp(r'^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$');
+  static final RegExp _lud16Pattern =
+      RegExp(r'^[a-z0-9._-]{1,64}@[a-z0-9.-]+\.[a-z]{2,24}$');
+  static final RegExp _bidiOrControlPattern = RegExp(
+    r'[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]',
+  );
+  static const Set<String> _reservedHandles = <String>{
+    'admin',
+    'root',
+    'support',
+    'postmaster',
+    'steward',
+    'system',
+    'nostr',
+    'wallet',
+  };
+  static const Set<String> _validReportCategories = <String>{
+    'spam',
+    'scam_or_phishing',
+    'harassment',
+    'csam_or_illegal',
+    'impersonation',
+  };
+
+  static bool _containsHtmlOrBidiViolation(String input) {
+    final String lower = input.toLowerCase();
+    return input.contains('<') ||
+        input.contains('>') ||
+        lower.contains('javascript:') ||
+        lower.contains('data:text/html') ||
+        _bidiOrControlPattern.hasMatch(input);
+  }
+
+  static const List<String> _defaultPublicRelays = <String>[
+    'wss://relay.damus.io',
+    'wss://nos.lol',
+  ];
+
+  static const List<UserProfileModel> _seedPeerProfiles = <UserProfileModel>[
+    UserProfileModel(
+      pubkey: aminaPubkey,
+      isShopProfile: false,
+      displayName: 'Amina O.',
+      handle: 'amina',
+      lud16: 'amina@kijiji.app',
+      lud16State: Lud16States.activeSparkBound,
+      addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
+      nip05: 'amina@kijiji.app',
+      about:
+          'Organizing Saturday backup rehearsals and household sats savings circles for Kimbo mothers.',
+      pictureAssetPath: 'assets/stickers/welcome_village.png',
+      bannerColorHex: 0xFF33251F,
+      neighborhoodLabel: 'Kimbo North · Ruiru',
+      roleBadge: 'Savings Circle Lead',
+    ),
+    UserProfileModel(
+      pubkey: coachJohnPubkey,
+      isShopProfile: false,
+      displayName: 'Coach John',
+      handle: 'coachjohn',
+      lud16: 'coachjohn@kijiji.app',
+      lud16State: Lud16States.activeSparkBound,
+      addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
+      nip05: 'coachjohn@kijiji.app',
+      about:
+          'Youth football coach, Bitcoin educator, and community steward helping stalls onboard to Spark.',
+      pictureAssetPath: 'assets/stickers/classroom_empty.png',
+      bannerColorHex: 0xFF33251F,
+      neighborhoodLabel: 'Kimbo Youth Field · Ruiru',
+      roleBadge: 'Community Steward',
+    ),
+    UserProfileModel(
+      pubkey: danielPubkey,
+      isShopProfile: true,
+      displayName: 'Daniel M. · Ruiru Grain Mill',
+      handle: 'ruirumill',
+      lud16: 'ruirumill@kijiji.app',
+      lud16State: Lud16States.activeSparkBound,
+      addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
+      nip05: 'ruirumill@kijiji.app',
+      about:
+          'Stone-ground organic maize flour (unga), beans, and millet with instant Spark checkout.',
+      pictureAssetPath: 'assets/illustrations/market_stall.png',
+      bannerColorHex: 0xFFF9C53D,
+      bannerAssetPath: 'assets/illustrations/market_stall.png',
+      neighborhoodLabel: 'Kimbo Market Road',
+      roleBadge: 'Verified Merchant',
+    ),
+    UserProfileModel(
+      pubkey: tailorsPubkey,
+      isShopProfile: true,
+      displayName: 'Kimbo Tailors Collective',
+      handle: 'kimbotailors',
+      lud16: 'kimbotailors@kijiji.app',
+      lud16State: Lud16States.activeSparkBound,
+      addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
+      nip05: 'kimbotailors@kijiji.app',
+      about:
+          'Handwoven baby carrier wraps, school uniforms, and local repairs paid in sats.',
+      pictureAssetPath: 'assets/illustrations/classroom_savings.jpg',
+      bannerColorHex: 0xFFF9C53D,
+      bannerAssetPath: 'assets/illustrations/classroom_savings.jpg',
+      neighborhoodLabel: 'Ruiru Bypass Annex',
+      roleBadge: 'Verified Merchant',
+    ),
+    UserProfileModel(
+      pubkey: faithPubkey,
+      isShopProfile: false,
+      displayName: 'Educator Faith',
+      handle: 'faith',
+      lud16: 'faith@kijiji.app',
+      lud16State: Lud16States.activeSparkBound,
+      addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
+      nip05: 'faith@kijiji.app',
+      about:
+          'Authoring offline Swahili & English Bitcoin self-custody audio guides for Kimbo families.',
+      pictureAssetPath: 'assets/illustrations/classroom_savings.jpg',
+      bannerColorHex: 0xFF33251F,
+      neighborhoodLabel: 'Kimbo Library Hub',
+      roleBadge: 'Classroom Educator',
+    ),
+  ];
+
+  static const List<WalletContactItem> _defaultWalletContacts =
+      <WalletContactItem>[
+    WalletContactItem(
+      id: 'contact_1',
+      pubkey: defaultShopPubkey,
+      displayName: 'Mama Grace Fresh Produce',
+      roleBadge: 'Verified Merchant',
+      lud16: 'mamagrace@kijiji.app',
+      neighborhoodLabel: 'Kimbo Center · Stall #4',
+    ),
+    WalletContactItem(
+      id: 'contact_2',
+      pubkey: aminaPubkey,
+      displayName: 'Amina O.',
+      roleBadge: 'Savings Circle Lead',
+      lud16: 'amina@kijiji.app',
+      neighborhoodLabel: 'Kimbo North · Ruiru',
+    ),
+    WalletContactItem(
+      id: 'contact_3',
+      pubkey: coachJohnPubkey,
+      displayName: 'Coach John',
+      roleBadge: 'Community Steward',
+      lud16: 'coachjohn@kijiji.app',
+      neighborhoodLabel: 'Kimbo Youth Field · Ruiru',
+    ),
+    WalletContactItem(
+      id: 'contact_4',
+      pubkey: danielPubkey,
+      displayName: 'Daniel M. · Ruiru Grain Mill',
+      roleBadge: 'Verified Merchant',
+      lud16: 'ruirumill@kijiji.app',
+      neighborhoodLabel: 'Kimbo Market Road',
+    ),
+  ];
 
   static bool _containsZeroGpsViolation(String input) {
     final String lower = input.toLowerCase();
@@ -349,6 +703,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       kind: TownsquarePostKind.discount,
       authorName: 'Mama Grace',
       authorInitials: 'MG',
+      authorPubkey: defaultShopPubkey,
       timestampLabel: '12m ago',
       body:
           'Fresh sukuma wiki, mangoes, and unga bundles ready at Kimbo Center stall #4. Pay with Spark sats before 5 PM.',
@@ -363,6 +718,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       kind: TownsquarePostKind.note,
       authorName: 'Amina Otieno',
       authorInitials: 'AO',
+      authorPubkey: aminaPubkey,
       timestampLabel: '45m ago',
       body:
           'Rain cleared over Kimbo just in time for the afternoon savings circle. Three new mothers verified their 12-word backups today.',
@@ -377,6 +733,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       kind: TownsquarePostKind.event,
       authorName: 'Kimbo Stewards',
       authorInitials: 'KS',
+      authorPubkey: coachJohnPubkey,
       timestampLabel: '2h ago',
       body:
           'Weekly circular market with live POS onboarding, fresh produce stalls, and offline classroom audio sync.',
@@ -392,6 +749,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       kind: TownsquarePostKind.article,
       authorName: 'Educator Faith',
       authorInitials: 'EF',
+      authorPubkey: faithPubkey,
       timestampLabel: '5h ago',
       body:
           'Practical tips for setting aside small daily sats from household shopping without needing a bank branch.',
@@ -411,6 +769,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       kind: TownsquarePostKind.note,
       authorName: 'Circular Economies Network',
       authorInitials: 'CE',
+      authorPubkey: coachJohnPubkey,
       timestampLabel: '18m ago',
       body:
           'Greeting circular economy builders from Ruiru, Kampala, Dakar, and Karachi sharing open-source classroom guides over NIP-65.',
@@ -424,6 +783,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       kind: TownsquarePostKind.article,
       authorName: 'Open Bitcoin Educators',
       authorInitials: 'OB',
+      authorPubkey: faithPubkey,
       timestampLabel: '3h ago',
       body:
           'Swahili, French, and Urdu audio lessons for self-custody backup rehearsals are now mirrored across community relays.',
@@ -443,6 +803,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       id: 'prod_1',
       name: 'Fresh Produce Basket (Sukuma & Mangoes)',
       merchantName: 'Mama Grace',
+      merchantPubkey: defaultShopPubkey,
       priceSats: 2500,
       category: 'Produce',
       discountTag: '15% OFF · SATS',
@@ -451,6 +812,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       id: 'prod_2',
       name: 'Organic Maize Flour (2 kg Unga)',
       merchantName: 'Ruiru Grain Mill',
+      merchantPubkey: danielPubkey,
       priceSats: 1800,
       category: 'Pantry',
     ),
@@ -458,6 +820,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       id: 'prod_3',
       name: 'Handwoven Baby Carrier Wrap',
       merchantName: 'Kimbo Tailors Collective',
+      merchantPubkey: tailorsPubkey,
       priceSats: 12000,
       category: 'Craft',
       discountTag: '10% OFF · SATS',
@@ -579,25 +942,30 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   String get activeShopPubkey => defaultShopPubkey;
 
   @override
-  HomeSnapshot loadHomeSnapshot() => HomeSnapshot(
-        communityName: communityName,
-        communityShortName: communityShortName,
-        cityWeatherCode: cityWeatherCode,
-        walletBackupState: walletBackupState,
-        balanceSats: balanceSats,
-        fiatCurrency: 'KES',
-        satsPerFiatMajorX100: satsPerFiatMajorX100,
-        rateFetchedAtUnix: rateFetchedAtUnix,
-        nowUnix: nowUnix,
-        isMerchantOrStaff: isMerchantOrStaff,
-        shopName: shopName,
-        shopPubkey: activeShopPubkey,
-        nextEventTitle: nextEventTitle,
-        latestNewsTitle: latestNewsTitle,
-        completedLessons:
-            _classroomTracks.where((ClassroomTrackItem t) => t.isCompleted).length,
-        totalLessons: _classroomTracks.length,
-      );
+  HomeSnapshot loadHomeSnapshot() {
+    final CommunitySummaryModel activeComm = loadActiveCommunity();
+    return HomeSnapshot(
+      communityName: communityName,
+      communityShortName: communityShortName,
+      cityWeatherCode: cityWeatherCode,
+      memberDisplayName: _personalProfile.displayName,
+      memberNpubShort: _personalProfile.shortNpub,
+      walletBackupState: walletBackupState,
+      balanceSats: balanceSats,
+      fiatCurrency: activeComm.localCurrency,
+      satsPerFiatMajorX100: satsPerFiatMajorX100,
+      rateFetchedAtUnix: rateFetchedAtUnix,
+      nowUnix: nowUnix,
+      isMerchantOrStaff: isMerchantOrStaff,
+      shopName: shopName,
+      shopPubkey: activeShopPubkey,
+      nextEventTitle: nextEventTitle,
+      latestNewsTitle: latestNewsTitle,
+      completedLessons:
+          _classroomTracks.where((ClassroomTrackItem t) => t.isCompleted).length,
+      totalLessons: _classroomTracks.length,
+    );
+  }
 
   @override
   List<DirectoryCard7Fields> loadPublicDirectory() =>
@@ -743,9 +1111,26 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   @override
   bool get supportsDemoBackupUnlock => true;
 
+  void _activateReservedHandlesIfUnlocked() {
+    if (walletBackupState != WalletBackupState.active) return;
+    if (_personalProfile.lud16State == Lud16States.reservedPendingBackup) {
+      _personalProfile = _personalProfile.copyWith(
+        lud16State: Lud16States.activeSparkBound,
+        nip05: _personalProfile.lud16,
+      );
+    }
+    if (_shopProfile.lud16State == Lud16States.reservedPendingBackup) {
+      _shopProfile = _shopProfile.copyWith(
+        lud16State: Lud16States.activeSparkBound,
+        nip05: _shopProfile.lud16,
+      );
+    }
+  }
+
   @override
   void completeDemoBackupUnlock() {
     walletBackupState = WalletBackupState.active;
+    _activateReservedHandlesIfUnlocked();
   }
 
   @override
@@ -792,6 +1177,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       }
     }
     walletBackupState = WalletBackupState.active;
+    _activateReservedHandlesIfUnlocked();
     return WalletOperationResult(
       success: true,
       message: 'Active',
@@ -821,6 +1207,32 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     return WalletOperationResult(
       success: true,
       message: 'Spend PIN unlocked for 300s.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult unlockShopSpendPin(String pin) {
+    final String traceId = _nextTrace('shop-pin');
+    if (isWebSurface) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Shop Spend PIN custody is unavailable on Web Companion.',
+        traceId: traceId,
+      );
+    }
+    if (pin.trim().length < 4) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Enter a valid Shop Spend PIN (at least 4 digits).',
+        traceId: traceId,
+      );
+    }
+    return WalletOperationResult(
+      success: true,
+      message: 'Shop Spend PIN unlocked for 300s.',
       traceId: traceId,
     );
   }
@@ -950,8 +1362,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     final TownsquarePostItem post = TownsquarePostItem(
       id: 'ts_user_$seq',
       kind: isDiscount ? TownsquarePostKind.discount : TownsquarePostKind.note,
-      authorName: isDiscount ? shopName : 'Grace Wanjiku',
-      authorInitials: isDiscount ? 'MG' : 'GW',
+      authorName: isDiscount ? shopName : _personalProfile.displayName,
+      authorInitials:
+          isDiscount ? _shopProfile.initials : _personalProfile.initials,
+      authorPubkey: isDiscount ? activeShopPubkey : _personalProfile.pubkey,
       timestampLabel: 'Just now',
       body: cleanContent,
       repliesCount: 0,
@@ -993,6 +1407,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       id: 'prod_$id',
       name: name.trim(),
       merchantName: shopName,
+      merchantPubkey: activeShopPubkey,
       priceSats: priceSats,
       category: category.trim().isEmpty ? 'Produce' : category.trim(),
       discountTag: hasTenPercentDeal ? '10% OFF · SATS' : null,
@@ -1002,26 +1417,30 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
-  List<MarketMerchantItem> loadMarketMerchants() => const <MarketMerchantItem>[
+  List<MarketMerchantItem> loadMarketMerchants() => <MarketMerchantItem>[
         MarketMerchantItem(
           id: 'merch_1',
-          name: 'Mama Grace',
+          name: shopName,
+          merchantPubkey: activeShopPubkey,
           specialty: 'Fresh Vegetables, Fruits & Daily Groceries',
-          neighborhood: 'Kimbo Center · Stall #4',
+          neighborhood:
+              _shopProfile.neighborhoodLabel ?? 'Kimbo Center · Stall #4',
           acceptsSpark: true,
           verified: true,
         ),
-        MarketMerchantItem(
+        const MarketMerchantItem(
           id: 'merch_2',
           name: 'Ruiru Grain Mill',
+          merchantPubkey: danielPubkey,
           specialty: 'Stone-Ground Unga, Beans & Millet',
           neighborhood: 'Kimbo Market Road',
           acceptsSpark: true,
           verified: true,
         ),
-        MarketMerchantItem(
+        const MarketMerchantItem(
           id: 'merch_3',
           name: 'Kimbo Tailors Collective',
+          merchantPubkey: tailorsPubkey,
           specialty: 'School Uniforms, Baby Wraps & Repairs',
           neighborhood: 'Ruiru Bypass Annex',
           acceptsSpark: true,
@@ -1291,6 +1710,651 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   void lockAndWipeWebSession() {
     _pendingPairings.clear();
     _staffMembers.clear();
+    _privateDms.clear();
+    _followedPubkeys.clear();
     _webGuard.lockAndWipeWebSession();
+  }
+
+  @override
+  UserProfileModel loadOwnProfile({required bool isShop}) {
+    final UserProfileModel base = isShop ? _shopProfile : _personalProfile;
+    return base.copyWith(isFollowing: _followedPubkeys.contains(base.pubkey));
+  }
+
+  @override
+  UserProfileModel? loadPublicProfile(String pubkey) {
+    final String clean = pubkey.trim();
+    if (clean.isEmpty) return null;
+    for (final UserProfileModel p in loadKnownProfiles()) {
+      if (p.pubkey == clean) {
+        return p;
+      }
+    }
+    return null;
+  }
+
+  @override
+  UserProfileModel? loadVerifiedLinkedProfile(UserProfileModel profile) =>
+      AppRuntimeFacade.resolveVerifiedLinkedProfile(this, profile);
+
+  @override
+  List<UserProfileModel> loadKnownProfiles() {
+    final List<UserProfileModel> all = <UserProfileModel>[
+      _personalProfile,
+      _shopProfile,
+      ..._seedPeerProfiles,
+      ..._extraPeerProfiles,
+    ];
+    return List<UserProfileModel>.unmodifiable(
+      all.map(
+        (UserProfileModel p) =>
+            p.copyWith(isFollowing: _followedPubkeys.contains(p.pubkey)),
+      ),
+    );
+  }
+
+  @override
+  bool isFollowingPubkey(String pubkey) => _followedPubkeys.contains(pubkey);
+
+  @override
+  bool toggleFollowPubkey(String pubkey) {
+    if (!_followedPubkeys.add(pubkey)) {
+      _followedPubkeys.remove(pubkey);
+      return false;
+    }
+    return true;
+  }
+
+  @override
+  ProfileOperationResult reserveLightningHandle({
+    required bool isShop,
+    required String handle,
+  }) {
+    final String traceId = _nextTrace('lud16-res');
+    if (isWebSurface) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Lightning handle binding requires native hardware custody.',
+        traceId: traceId,
+      );
+    }
+    final String normalized = handle.trim().toLowerCase();
+    if (!_handlePattern.hasMatch(normalized)) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'LIGHTNING_HANDLE_INVALID',
+        message:
+            'Handle must be 3–32 lowercase letters, numbers, dots, hyphens, or underscores.',
+        traceId: traceId,
+      );
+    }
+    if (_reservedHandles.contains(normalized)) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'LIGHTNING_HANDLE_RESERVED',
+        message: 'That handle is reserved for system safety.',
+        traceId: traceId,
+      );
+    }
+    final CommunitySummaryModel activeComm = loadActiveCommunity();
+    final String lud16 = '$normalized@${activeComm.lnurlDomain}';
+    final String nextState = walletBackupState == WalletBackupState.active
+        ? Lud16States.activeSparkBound
+        : Lud16States.reservedPendingBackup;
+    final UserProfileModel current = isShop ? _shopProfile : _personalProfile;
+    final bool shopPayoutChanged =
+        isShop && current.lud16 != null && current.lud16 != lud16;
+    final UserProfileModel updated = current.copyWith(
+      handle: normalized,
+      lud16: lud16,
+      lud16State: nextState,
+      addressRailMode: activeComm.addressRailMode,
+      nip05: nextState == Lud16States.activeSparkBound ? lud16 : null,
+      clearNip05: nextState != Lud16States.activeSparkBound,
+      payoutTargetChangedRecently:
+          shopPayoutChanged || current.payoutTargetChangedRecently,
+    );
+    if (isShop) {
+      _shopProfile = updated;
+    } else {
+      _personalProfile = updated;
+    }
+    return ProfileOperationResult(
+      success: true,
+      profile: updated,
+      lud16: lud16,
+      lud16State: nextState,
+      message: nextState == Lud16States.activeSparkBound
+          ? 'Lightning Address $lud16 is Active & Spark-bound.'
+          : 'Handle $lud16 reserved — complete 3-Word Quiz to activate.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  ProfileOperationResult setCustomByoLightningAddress({
+    required bool isShop,
+    required String lud16,
+  }) {
+    final String traceId = _nextTrace('lud16-byo');
+    if (isWebSurface) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Custom Lightning Address requires native hardware custody.',
+        traceId: traceId,
+      );
+    }
+    final String? blockCode =
+        WalletActivationGuard.blockReasonCode(walletBackupState);
+    if (blockCode != null) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: blockCode,
+        message: 'Complete Sovereign Backup Kit before setting a custom BYO address.',
+        traceId: traceId,
+      );
+    }
+    final String normalized = lud16.trim().toLowerCase();
+    if (_containsHtmlOrBidiViolation(normalized) ||
+        !_lud16Pattern.hasMatch(normalized)) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Enter a valid Lightning Address like name@yourdomain.com.',
+        traceId: traceId,
+      );
+    }
+    final UserProfileModel current = isShop ? _shopProfile : _personalProfile;
+    final String localHandle = normalized.split('@').first;
+    final UserProfileModel updated = current.copyWith(
+      handle: localHandle,
+      lud16: normalized,
+      lud16State: Lud16States.activeByoOverride,
+      addressRailMode: 'BYO_LIGHTNING_ADDRESS',
+      payoutTargetChangedRecently:
+          isShop ? true : current.payoutTargetChangedRecently,
+    );
+    if (isShop) {
+      _shopProfile = updated;
+    } else {
+      _personalProfile = updated;
+    }
+    return ProfileOperationResult(
+      success: true,
+      profile: updated,
+      lud16: normalized,
+      lud16State: Lud16States.activeByoOverride,
+      message: isShop
+          ? 'Shop BYO Lightning Address updated (72h Anti-Swap Guard active).'
+          : 'Custom BYO Lightning Address $normalized active.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  ProfileOperationResult updateOwnProfile({
+    required bool isShop,
+    required String displayName,
+    required String about,
+    String? pictureAssetPath,
+    String? bannerAssetPath,
+    String? website,
+    String? neighborhoodLabel,
+    String? linkedShopPubkey,
+    String? linkedOwnerPubkey,
+  }) {
+    final String traceId = _nextTrace('profile-pub');
+    final String cleanName = displayName.trim();
+    final String cleanAbout = about.trim();
+    final String? cleanWebsite =
+        (website == null || website.trim().isEmpty) ? null : website.trim();
+    final String? cleanNeighborhood =
+        (neighborhoodLabel == null || neighborhoodLabel.trim().isEmpty)
+            ? null
+            : neighborhoodLabel.trim();
+
+    if (cleanName.isEmpty || cleanName.length > 64) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'PROFILE_METADATA_INVALID',
+        message: 'Display name must be between 1 and 64 characters.',
+        traceId: traceId,
+      );
+    }
+    if (cleanAbout.length > 500) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'PROFILE_METADATA_INVALID',
+        message: 'Bio must be 500 characters or fewer.',
+        traceId: traceId,
+      );
+    }
+    final List<String> textFields = <String>[
+      cleanName,
+      cleanAbout,
+      if (cleanWebsite != null) cleanWebsite,
+      if (cleanNeighborhood != null) cleanNeighborhood,
+    ];
+    for (final String field in textFields) {
+      if (_containsHtmlOrBidiViolation(field)) {
+        return ProfileOperationResult(
+          success: false,
+          errorCode: 'PROFILE_METADATA_INVALID',
+          message:
+              'Profile fields must not contain HTML markup, scripts, or BiDi override characters.',
+          traceId: traceId,
+        );
+      }
+      if (_containsZeroGpsViolation(field)) {
+        return ProfileOperationResult(
+          success: false,
+          errorCode: 'ZERO_GPS_VIOLATION',
+          message:
+              'Zero-GPS invariant blocked coordinates or map links in profile metadata.',
+          traceId: traceId,
+        );
+      }
+    }
+    if (cleanWebsite != null && !cleanWebsite.toLowerCase().startsWith('https://')) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'PROFILE_METADATA_INVALID',
+        message: 'Website URL must use https://.',
+        traceId: traceId,
+      );
+    }
+
+    final UserProfileModel current = isShop ? _shopProfile : _personalProfile;
+    final UserProfileModel updated = current.copyWith(
+      displayName: cleanName,
+      about: cleanAbout,
+      pictureAssetPath: pictureAssetPath ?? current.pictureAssetPath,
+      bannerAssetPath: bannerAssetPath ?? current.bannerAssetPath,
+      website: cleanWebsite,
+      clearWebsite: cleanWebsite == null,
+      neighborhoodLabel: cleanNeighborhood,
+      clearNeighborhoodLabel: cleanNeighborhood == null,
+      linkedShopPubkey: linkedShopPubkey ?? current.linkedShopPubkey,
+      linkedOwnerPubkey: linkedOwnerPubkey ?? current.linkedOwnerPubkey,
+    );
+    if (isShop) {
+      _shopProfile = updated;
+      shopName = cleanName;
+    } else {
+      _personalProfile = updated;
+    }
+    final String rawEvent = jsonEncode(<String, dynamic>{
+      'kind': 0,
+      'pubkey': updated.pubkey,
+      'content': jsonEncode(<String, dynamic>{
+        'name': updated.displayName,
+        'about': updated.about,
+        'lud16': updated.lud16,
+        'website': updated.website,
+        'neighborhood': updated.neighborhoodLabel,
+      }),
+    });
+    return ProfileOperationResult(
+      success: true,
+      profile: updated,
+      rawEventJson: rawEvent,
+      lud16: updated.lud16,
+      lud16State: updated.lud16State,
+      message: isShop
+          ? 'Shop profile published (kind: 0).'
+          : 'Personal profile published (kind: 0).',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  List<CommunitySummaryModel> loadJoinedCommunities() =>
+      List<CommunitySummaryModel>.unmodifiable(
+        _communities.where((CommunitySummaryModel c) => c.isJoined),
+      );
+
+  @override
+  CommunitySummaryModel loadActiveCommunity() => _communities.firstWhere(
+        (CommunitySummaryModel c) => c.id == _activeCommunityId,
+        orElse: () => _communities.first,
+      );
+
+  @override
+  CommunitySummaryModel previewClosedCommunityByInvite(String inviteCode) {
+    final String clean = inviteCode.trim();
+    final CommunitySummaryModel kilifi = _communities.firstWhere(
+      (CommunitySummaryModel c) => c.id == 'kilifi_circular',
+      orElse: () => _communities.last,
+    );
+    if (clean.isEmpty ||
+        clean.toUpperCase() == 'KIMBO-KILIFI-2026' ||
+        clean.toLowerCase().startsWith('inv_')) {
+      return kilifi;
+    }
+    return CommunitySummaryModel(
+      id: 'comm_${clean.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '_')}',
+      name: 'Circular Community ($clean)',
+      shortName: 'Invite Community',
+      relayUrl: 'wss://community.circular.example',
+      lnurlDomain: 'community.circular.example',
+      addressRailMode: 'COMMUNITY_SPARK_MANAGED',
+      isMockupFallbackDomain: false,
+      approxMemberCount: 120,
+      verifiedMerchantCount: 12,
+      weatherCode: 'sunny',
+      localCurrency: 'KES',
+      welcomeSummary:
+          'Invite-only Bitcoin circular economy community protected by NIP-42 & NIP-70.',
+      isJoined: false,
+    );
+  }
+
+  @override
+  CommunityOperationResult joinCommunityWithInvite({
+    required String relayUrl,
+    required String inviteCode,
+  }) {
+    final String traceId = _nextTrace('comm-join');
+    final String cleanRelay = relayUrl.trim();
+    final String cleanInvite = inviteCode.trim();
+    if (!cleanRelay.toLowerCase().startsWith('wss://') ||
+        cleanRelay.length <= 6 ||
+        cleanRelay.contains(' ')) {
+      return CommunityOperationResult(
+        success: false,
+        errorCode: 'RELAY_TLS_REQUIRED',
+        message: 'Community relay URL must use encrypted wss:// transport.',
+        traceId: traceId,
+      );
+    }
+    if (cleanInvite.length < 6) {
+      return CommunityOperationResult(
+        success: false,
+        errorCode: 'COMMUNITY_INVITE_INVALID',
+        message: 'Enter a valid closed-community invite code (e.g. KIMBO-KILIFI-2026).',
+        traceId: traceId,
+      );
+    }
+    final int existingIdx = _communities.indexWhere(
+      (CommunitySummaryModel c) =>
+          c.relayUrl.toLowerCase() == cleanRelay.toLowerCase() ||
+          (cleanInvite.toUpperCase() == 'KIMBO-KILIFI-2026' &&
+              c.id == 'kilifi_circular'),
+    );
+    if (existingIdx >= 0) {
+      final CommunitySummaryModel joined =
+          _communities[existingIdx].copyWith(isJoined: true);
+      _communities[existingIdx] = joined;
+      return CommunityOperationResult(
+        success: true,
+        community: joined,
+        relayUrl: joined.relayUrl,
+        message: 'Joined ${joined.name} via NIP-42 invite.',
+        traceId: traceId,
+      );
+    }
+    final CommunitySummaryModel preview =
+        previewClosedCommunityByInvite(cleanInvite).copyWith(
+      isJoined: true,
+      relayUrl: cleanRelay,
+    );
+    _communities.add(preview);
+    return CommunityOperationResult(
+      success: true,
+      community: preview,
+      relayUrl: preview.relayUrl,
+      message: 'Joined ${preview.name} via NIP-42 invite.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  CommunityOperationResult switchActiveCommunity(String communityId) {
+    final String traceId = _nextTrace('comm-switch');
+    final int idx = _communities.indexWhere(
+      (CommunitySummaryModel c) => c.id == communityId && c.isJoined,
+    );
+    if (idx < 0) {
+      return CommunityOperationResult(
+        success: false,
+        errorCode: 'COMMUNITY_NOT_JOINED',
+        message: 'Join this community before switching to it.',
+        traceId: traceId,
+      );
+    }
+    final CommunitySummaryModel target = _communities[idx];
+    _activeCommunityId = target.id;
+    communityName = target.name;
+    communityShortName = target.shortName;
+    cityWeatherCode = target.weatherCode;
+    // Update community-managed handles to active community domain (preserving BYO override!)
+    if (_personalProfile.lud16State != Lud16States.activeByoOverride &&
+        _personalProfile.handle != null) {
+      final String updatedLud16 =
+          '${_personalProfile.handle!}@${target.lnurlDomain}';
+      _personalProfile = _personalProfile.copyWith(
+        lud16: updatedLud16,
+        nip05: updatedLud16,
+        addressRailMode: target.addressRailMode,
+      );
+    }
+    if (_shopProfile.lud16State != Lud16States.activeByoOverride &&
+        _shopProfile.handle != null) {
+      final String updatedLud16 = '${_shopProfile.handle!}@${target.lnurlDomain}';
+      _shopProfile = _shopProfile.copyWith(
+        lud16: updatedLud16,
+        nip05: updatedLud16,
+        addressRailMode: target.addressRailMode,
+      );
+    }
+    return CommunityOperationResult(
+      success: true,
+      community: target,
+      relayUrl: target.relayUrl,
+      message: 'Switched active community to ${target.name}.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  List<String> loadPublicRelays() => List<String>.unmodifiable(_publicRelays);
+
+  static String? _canonicalWssHost(String raw) {
+    final String clean = raw.trim();
+    if (clean.isEmpty ||
+        clean.contains(r'\') ||
+        RegExp(r'[\s\u0000-\u001F\u007F]').hasMatch(clean)) {
+      return null;
+    }
+    final Uri? uri = Uri.tryParse(clean);
+    if (uri == null ||
+        uri.scheme.toLowerCase() != 'wss' ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        uri.authority.contains('@')) {
+      return null;
+    }
+    final String host = uri.host.toLowerCase().replaceAll(RegExp(r'\.+$'), '');
+    if (host.isEmpty ||
+        !host.contains('.') ||
+        host.startsWith('.') ||
+        host.contains('..')) {
+      return null;
+    }
+    return host;
+  }
+
+  @override
+  CommunityOperationResult addPublicRelay(String wssUrl) {
+    final String traceId = _nextTrace('relay-add');
+    final String clean = wssUrl.trim();
+    final String? host = _canonicalWssHost(clean);
+    if (host == null) {
+      return CommunityOperationResult(
+        success: false,
+        errorCode: 'RELAY_TLS_REQUIRED',
+        message: 'Only encrypted wss:// public relay URLs are permitted (ws:// blocked).',
+        traceId: traceId,
+      );
+    }
+    final Set<String> blockedCommunityHosts = <String>{
+      'kimbo.bitcoinbabies.org',
+      'relay.kimbo.example',
+      'kilifi.circular.example',
+    };
+    for (final CommunitySummaryModel c in _communities) {
+      final String? commHost = _canonicalWssHost(c.relayUrl);
+      if (commHost != null) {
+        blockedCommunityHosts.add(commHost);
+      }
+    }
+    if (blockedCommunityHosts.contains(host)) {
+      return CommunityOperationResult(
+        success: false,
+        errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+        message:
+            'Private Community Relay cannot be added to International Public Relays (NIP-70 Firewall).',
+        traceId: traceId,
+      );
+    }
+    final String lower = clean.toLowerCase();
+    if (!_publicRelays.any((String r) => r.toLowerCase() == lower)) {
+      _publicRelays.add(clean);
+    }
+    return CommunityOperationResult(
+      success: true,
+      relayUrl: clean,
+      message: 'Added public relay $clean.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  void removePublicRelay(String wssUrl) {
+    _publicRelays.removeWhere(
+      (String r) => r.toLowerCase() == wssUrl.trim().toLowerCase(),
+    );
+  }
+
+  @override
+  List<PrivateDmMessage> loadPrivateDms({String? peerPubkey}) {
+    if (peerPubkey == null || peerPubkey.trim().isEmpty) {
+      return List<PrivateDmMessage>.unmodifiable(_privateDms);
+    }
+    final String clean = peerPubkey.trim();
+    return List<PrivateDmMessage>.unmodifiable(
+      _privateDms.where((PrivateDmMessage m) => m.peerPubkey == clean),
+    );
+  }
+
+  @override
+  DmOperationResult sendPrivateDm({
+    required String recipientPubkey,
+    required String content,
+    String protocol = 'nip17',
+  }) {
+    final String traceId = _nextTrace('dm-send');
+    final String cleanProto = protocol.trim().toLowerCase();
+    if (cleanProto != 'nip17') {
+      return DmOperationResult(
+        success: false,
+        errorCode: 'RELAY_NIP04_FORBIDDEN',
+        message: 'Legacy NIP-04 DMs are permanently forbidden; use NIP-17 Gift-Wrap.',
+        traceId: traceId,
+      );
+    }
+    final String cleanPeer = recipientPubkey.trim();
+    final String cleanBody = content.trim();
+    if (cleanPeer.isEmpty ||
+        cleanBody.isEmpty ||
+        utf8.encode(cleanBody).length > 4096) {
+      return DmOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Enter a recipient and message between 1 and 4,096 bytes.',
+        traceId: traceId,
+      );
+    }
+    final UserProfileModel? peer = loadPublicProfile(cleanPeer);
+    final String peerName = peer?.displayName ??
+        (cleanPeer.length >= 8 ? 'Member ${cleanPeer.substring(0, 8)}…' : cleanPeer);
+    final PrivateDmMessage dm = PrivateDmMessage(
+      id: 'dm_${_dmCounter++}',
+      peerPubkey: cleanPeer,
+      peerName: peerName,
+      body: cleanBody,
+      timestampLabel: 'Just now',
+      isOutgoing: true,
+      protocolLabel: 'NIP-17 Gift-Wrapped',
+    );
+    _privateDms.add(dm);
+    return DmOperationResult(
+      success: true,
+      dm: dm,
+      message: 'Encrypted NIP-17 Gift-Wrap message delivered.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  List<WalletContactItem> loadWalletContacts() =>
+      List<WalletContactItem>.unmodifiable(_walletContacts);
+
+  @override
+  WalletContactItem addWalletContact({
+    required String displayName,
+    required String lud16,
+    String roleBadge = 'Neighbor',
+    String? pubkey,
+  }) {
+    final WalletContactItem item = WalletContactItem(
+      id: 'contact_${_contactCounter++}',
+      pubkey: pubkey,
+      displayName: displayName.trim(),
+      roleBadge: roleBadge.trim().isEmpty ? 'Neighbor' : roleBadge.trim(),
+      lud16: lud16.trim().toLowerCase(),
+      neighborhoodLabel: communityShortName,
+    );
+    _walletContacts.insert(0, item);
+    return item;
+  }
+
+  @override
+  ReportOperationResult submitConfidentialReport({
+    required String category,
+    required String targetRef,
+  }) {
+    final String traceId = _nextTrace('report');
+    final String cleanCat = category.trim().toLowerCase();
+    final String cleanTarget = targetRef.trim();
+    if (!_validReportCategories.contains(cleanCat) || cleanTarget.isEmpty) {
+      return ReportOperationResult(
+        success: false,
+        errorCode: 'MODERATION_REPORT_INVALID',
+        message: 'Choose a valid report category and target reference.',
+        traceId: traceId,
+      );
+    }
+    final String reportId = 'rpt_ephemeral_${_reportCounter++}';
+    // Double-ephemeral NIP-56/NIP-59 wrapper: strictly 0 reporter pubkey emitted!
+    final String rawJson = jsonEncode(<String, dynamic>{
+      'report_id': reportId,
+      'protocol': 'nip56_nip59_double_ephemeral',
+      'category': cleanCat,
+      'target_ref': cleanTarget,
+      'ephemeral_seal_pubkey':
+          'e9e8e7e6e5e4e3e2e1e0d9d8d7d6d5d4c3c2c1c0b9b8b7b6a5a4a3a2a1a0f9f8',
+    });
+    return ReportOperationResult(
+      success: true,
+      reportId: reportId,
+      category: cleanCat,
+      rawEventJson: rawJson,
+      message:
+          'Confidential NIP-56/NIP-59 report sealed with ephemeral keys and routed to Stewards.',
+      traceId: traceId,
+    );
   }
 }

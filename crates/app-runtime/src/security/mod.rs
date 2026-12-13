@@ -17,8 +17,8 @@ use core_protocol_engine::{
 };
 use core_redaction::scrub_text_value;
 use core_types::{
-    CommunityRole, DirectoryCard7Fields, DomainError, ErrorCode, NostrEventEnvelope, RelayScope,
-    WalletBackupState, WALLET_BACKUP_QUIZ_WORDS,
+    CommunityRole, DirectoryCard7Fields, DomainError, ErrorCode, NostrEventEnvelope, ProfileSlot,
+    RelayScope, WalletBackupState, WALLET_BACKUP_QUIZ_WORDS,
 };
 use std::sync::{Arc, Mutex};
 
@@ -32,11 +32,13 @@ pub enum RuntimeWebAuthMode {
 }
 
 /// Session-scoped volatile custody & security boundary backed by an injected `ClockPort`.
+/// Holds independent Personal (`vault`) and Shop (`shop_vault`) custody slots (`SEC-P4S5-05`).
 pub struct RuntimeSecurityBoundary {
     is_web_surface: bool,
     clock: Arc<dyn ClockPort>,
     web_auth_mode: Mutex<RuntimeWebAuthMode>,
     vault: Mutex<Option<SeparatedKeyVault>>,
+    shop_vault: Mutex<Option<SeparatedKeyVault>>,
 }
 
 impl RuntimeSecurityBoundary {
@@ -47,6 +49,7 @@ impl RuntimeSecurityBoundary {
             clock,
             web_auth_mode: Mutex::new(RuntimeWebAuthMode::UnauthenticatedGate),
             vault: Mutex::new(None),
+            shop_vault: Mutex::new(None),
         }
     }
 
@@ -97,6 +100,372 @@ impl RuntimeSecurityBoundary {
         Ok(pubkey)
     }
 
+    /// Generates and loads an independent Shop Treasury identity vault into native session RAM
+    /// (`D5`, Decision A1, `SEC-P4S5-05`), enforcing `shop_pubkey != personal_pubkey` and zero Web custody.
+    pub fn provision_shop_vault(
+        &self,
+        entropy: &dyn EntropyPort,
+        initial_spend_pin: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        if self.is_web_surface {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Web Companion cannot generate or store Shop wallet seeds"));
+        }
+        let personal_pk = self
+            .vault
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|v| v.nostr_pubkey_hex64().to_string()));
+        let vault = SeparatedKeyVault::generate_new(entropy, initial_spend_pin, trace_id)?;
+        let shop_pk = vault.nostr_pubkey_hex64().to_string();
+        if personal_pk.as_deref() == Some(shop_pk.as_str()) {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Shop vault pubkey must be strictly distinct from Personal vault pubkey"));
+        }
+        let mut slot = self.shop_vault.lock().map_err(|_| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+        })?;
+        *slot = Some(vault);
+        Ok(shop_pk)
+    }
+
+    #[must_use]
+    pub fn has_loaded_shop_vault(&self) -> bool {
+        !self.is_web_surface && self.shop_vault.lock().is_ok_and(|g| g.is_some())
+    }
+
+    #[must_use]
+    pub fn loaded_shop_vault_pubkey(&self) -> Option<String> {
+        if self.is_web_surface {
+            return None;
+        }
+        self.shop_vault
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|v| v.nostr_pubkey_hex64().to_string()))
+    }
+
+    /// Returns the loaded native vault's canonical 64-char hex pubkey for `slot`, strictly failing
+    /// closed with `ErrorCode::KeystoreUnavailable` when `slot == Shop` and `shop_vault` is `None`
+    /// (`SEC-P4S5-CODE-03` — NEVER falls back to Personal vault!).
+    pub fn loaded_slot_vault_pubkey(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        match slot {
+            ProfileSlot::Personal => self.loaded_vault_pubkey(trace_id),
+            ProfileSlot::Shop => {
+                if self.is_web_surface {
+                    return Err(DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime::security",
+                        trace_id,
+                    )
+                    .with_detail("Web Companion has zero local key custody"));
+                }
+                let shop_guard = self.shop_vault.lock().map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime::security",
+                        trace_id,
+                    )
+                })?;
+                let sv = shop_guard.as_ref().ok_or_else(|| {
+                    DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime::security",
+                        trace_id,
+                    )
+                    .with_detail("Shop vault is not provisioned")
+                })?;
+                Ok(sv.nostr_pubkey_hex64().to_string())
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn slot_backup_state(&self, slot: ProfileSlot) -> WalletBackupState {
+        match slot {
+            ProfileSlot::Personal => self.wallet_backup_state(),
+            ProfileSlot::Shop => {
+                if self.is_web_surface {
+                    return WalletBackupState::LockedUnbacked;
+                }
+                self.shop_vault
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(SignerAndKeyCustodyPort::wallet_backup_state))
+                    .unwrap_or(WalletBackupState::LockedUnbacked)
+            }
+        }
+    }
+
+    /// Reads zeroizing 12-word recovery phrase for the dedicated Shop vault (`SEC-P4S5-05`).
+    pub fn shop_wallet_words_for_backup(
+        &self,
+        trace_id: &str,
+    ) -> Result<WalletMnemonicWords, DomainError> {
+        if self.is_web_surface {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Web Companion has zero local key custody"));
+        }
+        let slot = self.shop_vault.lock().map_err(|_| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+        })?;
+        let vault = slot.as_ref().ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Shop vault is not provisioned")
+        })?;
+        vault.wallet_words_for_backup_display_guarded(self.clock.now_unix(), trace_id)
+    }
+
+    /// Completes the dedicated Shop vault's Decision A2 3-word backup verification quiz.
+    pub fn verify_shop_backup_quiz(
+        &self,
+        word_indices: [usize; WALLET_BACKUP_QUIZ_WORDS],
+        user_words: [&str; WALLET_BACKUP_QUIZ_WORDS],
+        trace_id: &str,
+    ) -> Result<WalletBackupState, DomainError> {
+        if self.is_web_surface {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Web Companion has zero local key custody"));
+        }
+        let slot = self.shop_vault.lock().map_err(|_| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+        })?;
+        let vault = slot.as_ref().ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Shop vault is not provisioned")
+        })?;
+        vault.verify_wallet_backup_quiz_with_trace(word_indices, user_words, trace_id)
+    }
+
+    /// Unlocks the dedicated Shop vault's independent Spend PIN session (`<= 300s`, `SEC-P4S5-05`).
+    pub fn unlock_shop_spend_pin(&self, pin: &str, trace_id: &str) -> Result<String, DomainError> {
+        if self.is_web_surface {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Web Companion has zero local key custody"));
+        }
+        let slot = self.shop_vault.lock().map_err(|_| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+        })?;
+        let vault = slot.as_ref().ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Shop vault is not provisioned")
+        })?;
+        vault.verify_spend_pin_with_trace(pin, self.clock.now_unix(), trace_id)
+    }
+
+    /// Enforces dedicated vault availability + Decision A2 + active Spend PIN session for `slot`.
+    /// CRITICAL (`SEC-P4S5-05`, `SEC-P4S5-CODE-03`): `ProfileSlot::Shop` strictly fails closed with
+    /// `KeystoreUnavailable` when `shop_vault` is `None` and NEVER falls back to Personal Spend PIN!
+    pub fn guard_slot_spend_pin(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        if self.is_web_surface {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Web Companion has zero local key custody"));
+        }
+        let now = self.clock.now_unix();
+        match slot {
+            ProfileSlot::Shop => {
+                let shop_guard = self.shop_vault.lock().map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime::security",
+                        trace_id,
+                    )
+                })?;
+                let sv = shop_guard.as_ref().ok_or_else(|| {
+                    DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime::security",
+                        trace_id,
+                    )
+                    .with_detail("Shop vault is not provisioned; refusing Personal Spend PIN fallback")
+                })?;
+                if sv.wallet_backup_state() != WalletBackupState::Active {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletBackupRequired,
+                        "app-runtime::security",
+                        trace_id,
+                    ));
+                }
+                if !sv.is_spend_pin_session_active(now) {
+                    return Err(DomainError::new(
+                        ErrorCode::PinLockedCooldown,
+                        "app-runtime::security",
+                        trace_id,
+                    )
+                    .with_detail("dedicated Shop Spend PIN session expired or locked"));
+                }
+                Ok(())
+            }
+            ProfileSlot::Personal => {
+                let personal_guard = self.vault.lock().map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime::security",
+                        trace_id,
+                    )
+                })?;
+                let pv = personal_guard.as_ref().ok_or_else(|| {
+                    DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime::security",
+                        trace_id,
+                    )
+                })?;
+                if pv.wallet_backup_state() != WalletBackupState::Active {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletBackupRequired,
+                        "app-runtime::security",
+                        trace_id,
+                    ));
+                }
+                if !pv.is_spend_pin_session_active(now) {
+                    return Err(DomainError::new(
+                        ErrorCode::PinLockedCooldown,
+                        "app-runtime::security",
+                        trace_id,
+                    )
+                    .with_detail("Spend PIN session expired or locked; re-authenticate"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Signs a scope-validated Nostr event strictly using `shop_vault` for `ProfileSlot::Shop`
+    /// (failing closed with `KeystoreUnavailable` when `shop_vault` is `None` — NEVER falling back
+    /// to Personal `nsec`!) and `vault` for `ProfileSlot::Personal` (`SEC-P4S5-CODE-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_and_validate_egress_event_for_slot(
+        &self,
+        slot: ProfileSlot,
+        origin_scope: RelayScope,
+        target_pool: RelayScope,
+        known_private_community_relays: &[&str],
+        kind: u16,
+        tags: Vec<Vec<String>>,
+        content: String,
+        entropy: &dyn EntropyPort,
+        trace_id: &str,
+    ) -> Result<NostrEventEnvelope, DomainError> {
+        match slot {
+            ProfileSlot::Shop => {
+                if self.is_web_surface {
+                    return Err(DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime::security",
+                        trace_id,
+                    )
+                    .with_detail("Web Companion has zero local key custody"));
+                }
+                let shop_guard = self.shop_vault.lock().map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime::security",
+                        trace_id,
+                    )
+                })?;
+                let sv = shop_guard.as_ref().ok_or_else(|| {
+                    DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime::security",
+                        trace_id,
+                    )
+                    .with_detail("Shop vault is not provisioned; refusing Personal nsec fallback")
+                })?;
+                let now = self.clock.now_unix();
+                let unsigned_candidate = NostrEventEnvelope {
+                    id: String::new(),
+                    pubkey: sv.nostr_pubkey_hex64().to_string(),
+                    created_at: now,
+                    kind,
+                    tags: tags.clone(),
+                    content: content.clone(),
+                    sig: String::new(),
+                };
+                validate_outbound_scope(
+                    &unsigned_candidate,
+                    origin_scope,
+                    target_pool,
+                    known_private_community_relays,
+                    trace_id,
+                )?;
+                enforce_zero_gps_on_event(&unsigned_candidate, trace_id)?;
+                sv.sign_nostr_event_with_aux(now, kind, tags, content, entropy, trace_id)
+            }
+            ProfileSlot::Personal => self.sign_and_validate_egress_event(
+                origin_scope,
+                target_pool,
+                known_private_community_relays,
+                kind,
+                tags,
+                content,
+                entropy,
+                trace_id,
+            ),
+        }
+    }
+
     /// Pairs a Web Companion session via `NIP-46` bunker strictly requiring `NIP-44` encryption (`NEG-01`/`NEG-09`).
     pub fn pair_web_via_nip46(
         &self,
@@ -136,14 +505,19 @@ impl RuntimeSecurityBoundary {
         Ok(*mode)
     }
 
-    /// Immediately drops and zeroizes any active in-memory vault (even on poisoned mutex — `CR-P4S1-10`)
-    /// and resets Web Companion session to `UnauthenticatedGate`.
+    /// Immediately drops and zeroizes BOTH Personal and Shop in-memory vaults (even on poisoned mutex —
+    /// `CR-P4S1-10`, `SEC-P4S5-05`) and resets Web Companion session to `UnauthenticatedGate`.
     pub fn lock_and_wipe_session(&self) {
         let mut slot = self
             .vault
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = None;
+        let mut shop_slot = self
+            .shop_vault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *shop_slot = None;
         let mut mode = self
             .web_auth_mode
             .lock()

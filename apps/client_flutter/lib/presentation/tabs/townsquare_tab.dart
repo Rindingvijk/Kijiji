@@ -25,6 +25,10 @@ class TownsquareTabBody extends StatelessWidget {
     required this.onToggleRsvp,
     required this.onClaimDeal,
     required this.onBackToCommunity,
+    this.privateDms = const <PrivateDmMessage>[],
+    this.onOpenProfile,
+    this.onReportPost,
+    this.onOpenPrivateDm,
   });
 
   final TownsquareScope scope;
@@ -38,6 +42,10 @@ class TownsquareTabBody extends StatelessWidget {
   final ValueChanged<String> onToggleRsvp;
   final ValueChanged<TownsquarePostItem> onClaimDeal;
   final VoidCallback onBackToCommunity;
+  final List<PrivateDmMessage> privateDms;
+  final ValueChanged<String>? onOpenProfile;
+  final ValueChanged<TownsquarePostItem>? onReportPost;
+  final ValueChanged<String?>? onOpenPrivateDm;
 
   List<TownsquarePostItem> _applyFilter() {
     switch (filter) {
@@ -100,19 +108,132 @@ class TownsquareTabBody extends StatelessWidget {
 
   Widget _buildFeedBody() {
     if (scope == TownsquareScope.dms) {
-      return Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.only(bottom: 100),
-          child: EmptyStateStickerView(
-            key: const Key('townsquare_dms_empty'),
-            assetPath: 'assets/stickers/direct_messages_empty.png',
-            title: 'No direct messages yet',
-            subtitle:
-                'Private NIP-17 chats with neighbors and merchants stay end-to-end encrypted on your device.',
-            ctaLabel: 'Back to Community',
-            onCtaPressed: onBackToCommunity,
+      if (privateDms.isEmpty) {
+        return Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.only(bottom: 100),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                EmptyStateStickerView(
+                  key: const Key('townsquare_dms_empty'),
+                  assetPath: 'assets/stickers/direct_messages_empty.png',
+                  title: 'No direct messages yet',
+                  subtitle:
+                      'Private NIP-17 chats with neighbors and merchants stay end-to-end encrypted on your device.',
+                  ctaLabel: 'Back to Community',
+                  onCtaPressed: onBackToCommunity,
+                ),
+                if (onOpenPrivateDm != null)
+                  OutlinedButton.icon(
+                    key: const Key('townsquare_new_dm_btn'),
+                    onPressed: () => onOpenPrivateDm!(null),
+                    icon: const Icon(Icons.mail_outline, size: 17),
+                    label: const Text('New Private Message'),
+                  ),
+              ],
+            ),
           ),
-        ),
+        );
+      }
+
+      // Group active NIP-17 DM threads by peerPubkey (latest message per peer)
+      final Map<String, PrivateDmMessage> latestByPeer =
+          <String, PrivateDmMessage>{};
+      for (final PrivateDmMessage dm in privateDms) {
+        latestByPeer[dm.peerPubkey] = dm;
+      }
+      final List<PrivateDmMessage> threads =
+          latestByPeer.values.toList().reversed.toList();
+
+      return ListView(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 116),
+        children: <Widget>[
+          if (onOpenPrivateDm != null) ...<Widget>[
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                key: const Key('townsquare_new_dm_btn'),
+                onPressed: () => onOpenPrivateDm!(null),
+                icon: const Icon(Icons.lock_outline, size: 17),
+                label: const Text('New Private Message'),
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
+          ...threads.map((PrivateDmMessage latest) {
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: BorderlessCard(
+                key: Key('dm_thread_card_${latest.peerPubkey}'),
+                padding: EdgeInsets.zero,
+                child: InkWell(
+                  onTap: onOpenPrivateDm != null
+                      ? () => onOpenPrivateDm!(latest.peerPubkey)
+                      : null,
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Row(
+                      children: <Widget>[
+                        const CircleAvatar(
+                          radius: 20,
+                          backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                          child: Icon(
+                            Icons.lock_outline,
+                            size: 18,
+                            color: BitcoinBabiesTokens.statusPositive,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(
+                                latest.peerName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w800,
+                                  color: BitcoinBabiesTokens.inkPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                latest.body,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  color: BitcoinBabiesTokens.inkSecondary,
+                                ),
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                '${latest.timestampLabel} · ${latest.protocolLabel}',
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: BitcoinBabiesTokens.statusPositive,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const Icon(
+                          Icons.chevron_right,
+                          size: 18,
+                          color: BitcoinBabiesTokens.inkMuted,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }),
+        ],
       );
     }
 
@@ -156,45 +277,60 @@ class TownsquareTabBody extends StatelessWidget {
         children: <Widget>[
           Row(
             children: <Widget>[
-              CircleAvatar(
-                radius: 19,
-                backgroundColor: BitcoinBabiesTokens.surfacePaper,
-                child: Text(
-                  post.authorInitials,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.inkPrimary,
+              Expanded(
+                child: InkWell(
+                  key: Key('post_author_tap_${post.id}'),
+                  onTap: post.authorPubkey != null && onOpenProfile != null
+                      ? () => onOpenProfile!(post.authorPubkey!)
+                      : null,
+                  borderRadius: BorderRadius.circular(12),
+                  child: Row(
+                    children: <Widget>[
+                      CircleAvatar(
+                        radius: 19,
+                        backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                        child: Text(
+                          post.authorInitials,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w800,
+                            color: BitcoinBabiesTokens.inkPrimary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              post.authorName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w800,
+                                color: BitcoinBabiesTokens.inkPrimary,
+                              ),
+                            ),
+                            Text(
+                              post.timestampLabel,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                color: BitcoinBabiesTokens.inkMuted,
+                                fontFeatures:
+                                    BitcoinBabiesTokens.tabularFigures,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      post.authorName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.inkPrimary,
-                      ),
-                    ),
-                    Text(
-                      post.timestampLabel,
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        color: BitcoinBabiesTokens.inkMuted,
-                        fontFeatures: BitcoinBabiesTokens.tabularFigures,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (post.discountBadge != null)
+              if (post.discountBadge != null) ...<Widget>[
+                const SizedBox(width: 6),
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 8,
@@ -215,6 +351,7 @@ class TownsquareTabBody extends StatelessWidget {
                     ),
                   ),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 10),
@@ -427,6 +564,20 @@ class TownsquareTabBody extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 4),
+              if (onReportPost != null)
+                InkWell(
+                  key: Key('report_post_${post.id}'),
+                  onTap: () => onReportPost!(post),
+                  borderRadius: BorderRadius.circular(999),
+                  child: const Padding(
+                    padding: EdgeInsets.all(6),
+                    child: Icon(
+                      Icons.flag_outlined,
+                      size: 18,
+                      color: BitcoinBabiesTokens.inkMuted,
+                    ),
+                  ),
+                ),
               InkWell(
                 key: Key('bookmark_post_${post.id}'),
                 onTap: () => onToggleSave(post.id),

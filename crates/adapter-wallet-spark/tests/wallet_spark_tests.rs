@@ -710,3 +710,99 @@ fn base58check_mainnet_l1_p2pkh_and_p2sh_validation_rejects_corrupt_testnet_and_
         );
     }
 }
+
+#[test]
+fn wallet_bound_lightning_handle_reservation_promotion_byo_gate_and_wipe() {
+    use core_types::{
+        CommunityLnurlMode, LightningAddressState, ProfileSlot, WalletBackupState,
+        DEFAULT_FALLBACK_LNURL_DOMAIN, DEFAULT_HANDLE_RESERVATION_TTL_SECONDS,
+    };
+
+    let clock = VirtualClock::new(1_700_000_000);
+    let wallet = SparkWalletAdapter::new(0);
+
+    // 1. While LockedUnbacked, handle enters ReservedPendingBackup with 7-day TTL
+    let res = wallet
+        .reserve_lightning_handle(
+            ProfileSlot::Personal,
+            "Grace_W",
+            DEFAULT_FALLBACK_LNURL_DOMAIN,
+            CommunityLnurlMode::SharedFallbackDomain,
+            clock.now_unix(),
+            WalletBackupState::LockedUnbacked,
+            "t-res-1",
+        )
+        .unwrap();
+    assert_eq!(res.handle, "grace_w");
+    assert_eq!(res.domain, "kijiji.app");
+    assert_eq!(res.lud16, "grace_w@kijiji.app");
+    assert_eq!(res.state, LightningAddressState::ReservedPendingBackup);
+    assert_eq!(
+        res.reserved_until_unix,
+        Some(clock.now_unix() + DEFAULT_HANDLE_RESERVATION_TTL_SECONDS as i64)
+    );
+
+    // 2. Decision A2 blocks BYO override while LockedUnbacked
+    assert_eq!(
+        wallet
+            .set_byo_lightning_address(
+                ProfileSlot::Personal,
+                "grace@alby.example",
+                WalletBackupState::LockedUnbacked,
+                clock.now_unix(),
+                "t-byo-lock",
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::WalletBackupRequired
+    );
+
+    // 3. Backup quiz activation promotes reserved handle automatically to ActiveSparkBound
+    let promoted = wallet.promote_reserved_handles_on_backup_active(clock.now_unix() + 60);
+    assert_eq!(promoted.len(), 1);
+    assert_eq!(promoted[0].state, LightningAddressState::ActiveSparkBound);
+    assert_eq!(promoted[0].reserved_until_unix, None);
+
+    // 4. Shop BYO override succeeds when Active and stamps payout_target_changed_at_unix (72h anti-swap!)
+    let shop_byo = wallet
+        .set_byo_lightning_address(
+            ProfileSlot::Shop,
+            "mamagrace@pay.kimbo.example",
+            WalletBackupState::Active,
+            clock.now_unix() + 120,
+            "t-byo-shop",
+        )
+        .unwrap();
+    assert_eq!(shop_byo.state, LightningAddressState::ActiveByoOverride);
+    assert_eq!(
+        shop_byo.payout_target_changed_at_unix,
+        Some(clock.now_unix() + 120)
+    );
+
+    // 5. Private/IDN domains (.lan, .home, .arpa, xn--) rejected fail-closed (`SEC-P4S5-03`)
+    for bad_addr in [
+        "grace@router.lan",
+        "grace@printer.home",
+        "grace@1.0.0.127.in-addr.arpa",
+        "grace@xn--bcher-kva.example",
+    ] {
+        assert_eq!(
+            wallet
+                .set_byo_lightning_address(
+                    ProfileSlot::Personal,
+                    bad_addr,
+                    WalletBackupState::Active,
+                    clock.now_unix() + 130,
+                    "t-byo-bad",
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::ProfileMetadataInvalid
+        );
+    }
+
+    // 6. Session wipe clears all bound handles cleanly
+    wallet.wipe_session_state();
+    assert!(wallet.bound_address(ProfileSlot::Personal).is_none());
+    assert!(wallet.bound_address(ProfileSlot::Shop).is_none());
+}

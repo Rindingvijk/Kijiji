@@ -469,6 +469,14 @@ void main() {
       );
       expect(() => facade.unlockSpendPin('246\u0000810'), throwsArgumentError);
       expect(
+        () => facade.provisionShopAccount('357\u0000911'),
+        throwsArgumentError,
+      );
+      expect(
+        () => facade.unlockShopSpendPin('357\u0000911'),
+        throwsArgumentError,
+      );
+      expect(
         () => facade.exportNostrBackupCard('pass\u0000word123'),
         throwsArgumentError,
       );
@@ -1105,5 +1113,456 @@ void main() {
     expect(facade.loadMerchantStaff().first.isRevoked, isTrue);
     expect(facade.loadMerchantStaff().first.delegationToken, isNull);
     expect(tester.takeException(), isNull);
+  });
+
+  test(
+      'Slice 5 Rust cdylib FFI parity: reserve_lightning_handle -> quiz auto-activation -> BYO + Spend PIN, publish_profile_metadata (kind:0), join/switch community, NIP-17 DM + nip04 ban, double-ephemeral confidential report, query_profile_state/query_private_dms & session wipe',
+      () {
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+      isMerchantOrStaff: true,
+    );
+    try {
+      // 1. Provision native account
+      final Map<String, dynamic> prov = facade.provisionNativeAccount('246810');
+      expect(prov['status'], equals('ok'));
+      final String ownerPubkey = prov['message'] as String;
+      expect(ownerPubkey.length, equals(64));
+
+      // 2. Reserve Lightning handle while LockedUnbacked -> RESERVED_PENDING_BACKUP
+      final ProfileOperationResult reserved = facade.reserveLightningHandle(
+        isShop: false,
+        handle: 'grace_kimbo',
+      );
+      expect(reserved.success, isTrue);
+      expect(reserved.lud16, equals('grace_kimbo@kijiji.app'));
+      expect(reserved.lud16State, equals(Lud16States.reservedPendingBackup));
+
+      // CR-P4S5-03 / QA-P4S5-01: reserved_lud16 displays cleanly on live FFI while nip05 remains null!
+      final UserProfileModel lockedPersonal =
+          facade.loadOwnProfile(isShop: false);
+      expect(lockedPersonal.lud16, equals('grace_kimbo@kijiji.app'));
+      expect(lockedPersonal.nip05, isNull);
+      expect(
+        lockedPersonal.lud16State,
+        equals(Lud16States.reservedPendingBackup),
+      );
+
+      // Custom BYO rejected while LockedUnbacked (Decision A2)
+      final ProfileOperationResult byoLocked =
+          facade.setCustomByoLightningAddress(
+        isShop: false,
+        lud16: 'grace@mywallet.example',
+      );
+      expect(byoLocked.success, isFalse);
+      expect(byoLocked.errorCode, equals('WALLET_BACKUP_REQUIRED'));
+
+      // 3. Complete Decision A2 3-word quiz -> reserved handle auto-activates to ACTIVE_SPARK_BOUND
+      final BackupWordsResult wordsRes = facade.fetchBackupWords();
+      expect(wordsRes.success, isTrue);
+      final List<int> indices = facade.generateBackupQuizIndices();
+      final WalletOperationResult quizOk = facade.submitBackupQuiz(
+        indices,
+        <String>[
+          wordsRes.words[indices[0]],
+          wordsRes.words[indices[1]],
+          wordsRes.words[indices[2]],
+        ],
+      );
+      expect(quizOk.success, isTrue);
+
+      final Map<String, dynamic> rawProfileState = facade.queryRawProfileState();
+      expect(rawProfileState['status'], equals('ok'));
+      expect(rawProfileState['personal_profile'], isNotNull);
+      expect(rawProfileState['shop_profile'], isNotNull);
+      expect(rawProfileState['active_community'], isNotNull);
+      expect(rawProfileState['communities'], isA<List<dynamic>>());
+
+      final UserProfileModel activatedPersonal =
+          facade.loadOwnProfile(isShop: false);
+      expect(
+        activatedPersonal.lud16State,
+        equals(Lud16States.activeSparkBound),
+      );
+
+      // 4. Dual-Vault Isolation (`SEC-P4S5-CODE-03` / `CR-P4S5-02`):
+      // Custom BYO personal succeeds once Active; with ONLY Personal vault provisioned
+      // and Personal Spend PIN unlocked, ALL Shop operations MUST fail closed!
+      final ProfileOperationResult personalByo =
+          facade.setCustomByoLightningAddress(
+        isShop: false,
+        lud16: 'grace@mywallet.example',
+      );
+      expect(personalByo.success, isTrue);
+      expect(personalByo.lud16, equals('grace@mywallet.example'));
+
+      expect(facade.unlockSpendPin('246810').success, isTrue);
+
+      final ProfileOperationResult shopReserveUnprovisioned =
+          facade.reserveLightningHandle(
+        isShop: true,
+        handle: 'mamagrace',
+      );
+      expect(shopReserveUnprovisioned.success, isFalse);
+      expect(
+        shopReserveUnprovisioned.errorCode,
+        anyOf('KEYSTORE_UNAVAILABLE', 'WALLET_BACKUP_REQUIRED'),
+      );
+
+      final ProfileOperationResult shopByoUnprovisioned =
+          facade.setCustomByoLightningAddress(
+        isShop: true,
+        lud16: 'till@mamagrace.example',
+      );
+      expect(shopByoUnprovisioned.success, isFalse);
+      expect(
+        shopByoUnprovisioned.errorCode,
+        anyOf('KEYSTORE_UNAVAILABLE', 'WALLET_BACKUP_REQUIRED'),
+      );
+
+      final ProfileOperationResult shopPublishUnprovisioned =
+          facade.updateOwnProfile(
+        isShop: true,
+        displayName: 'Mama Grace Stall #4',
+        about: 'Fresh Kimbo produce',
+      );
+      expect(shopPublishUnprovisioned.success, isFalse);
+      expect(
+        shopPublishUnprovisioned.errorCode,
+        anyOf('KEYSTORE_UNAVAILABLE', 'WALLET_BACKUP_REQUIRED'),
+      );
+
+      // Provision independent Shop Vault (`357911`) -> distinct pubkey -> reserve -> 3-word Shop quiz
+      final Map<String, dynamic> shopProv =
+          facade.provisionShopAccount('357911');
+      expect(shopProv['status'], equals('ok'));
+      final String shopPubkey = shopProv['message'] as String;
+      expect(shopPubkey.length, equals(64));
+      expect(shopPubkey, isNot(equals(ownerPubkey)));
+      expect(facade.activeShopPubkey, equals(shopPubkey));
+
+      final ProfileOperationResult shopReserveLocked =
+          facade.reserveLightningHandle(
+        isShop: true,
+        handle: 'mamagrace',
+      );
+      expect(shopReserveLocked.success, isTrue);
+      expect(shopReserveLocked.lud16, equals('mamagrace@kijiji.app'));
+      expect(
+        shopReserveLocked.lud16State,
+        equals(Lud16States.reservedPendingBackup),
+      );
+      final UserProfileModel lockedShopProfile =
+          facade.loadOwnProfile(isShop: true);
+      expect(lockedShopProfile.lud16, equals('mamagrace@kijiji.app'));
+      expect(lockedShopProfile.nip05, isNull);
+
+      final Map<String, dynamic> shopWordsResp = facade.getShopBackupWords();
+      expect(shopWordsResp['status'], equals('ok'));
+      final List<String> shopWords =
+          (shopWordsResp['words'] as List<dynamic>).cast<String>();
+      expect(shopWords.length, equals(12));
+
+      final Map<String, dynamic> shopQuizOk = facade.completeShopBackupQuiz(
+        <int>[0, 5, 11],
+        <String>[shopWords[0], shopWords[5], shopWords[11]],
+      );
+      expect(shopQuizOk['status'], equals('ok'));
+      expect(shopQuizOk['state'], equals('ACTIVE'));
+
+      // Personal Spend PIN (already unlocked!) STILL cannot unlock Shop active handle rename or Shop BYO!
+      final ProfileOperationResult shopRenameNoShopPin =
+          facade.reserveLightningHandle(
+        isShop: true,
+        handle: 'mamagrace_shop',
+      );
+      expect(shopRenameNoShopPin.success, isFalse);
+      expect(shopRenameNoShopPin.errorCode, equals('PIN_LOCKED_COOLDOWN'));
+
+      final ProfileOperationResult shopByoNoShopPin =
+          facade.setCustomByoLightningAddress(
+        isShop: true,
+        lud16: 'till@mamagrace.example',
+      );
+      expect(shopByoNoShopPin.success, isFalse);
+      expect(shopByoNoShopPin.errorCode, equals('PIN_LOCKED_COOLDOWN'));
+
+      // Unlock independent Shop Spend PIN -> Shop active handle rename, Shop BYO & Shop kind:0 all succeed!
+      expect(facade.unlockShopSpendPin('357911').success, isTrue);
+
+      final ProfileOperationResult shopRenameOk =
+          facade.reserveLightningHandle(
+        isShop: true,
+        handle: 'mamagrace_shop',
+      );
+      expect(shopRenameOk.success, isTrue);
+      expect(shopRenameOk.lud16, equals('mamagrace_shop@kijiji.app'));
+      expect(shopRenameOk.lud16State, equals(Lud16States.activeSparkBound));
+
+      final ProfileOperationResult shopByoOk =
+          facade.setCustomByoLightningAddress(
+        isShop: true,
+        lud16: 'till@mamagrace.example',
+      );
+      expect(shopByoOk.success, isTrue);
+      expect(shopByoOk.lud16, equals('till@mamagrace.example'));
+
+      final ProfileOperationResult pubShopProfile = facade.updateOwnProfile(
+        isShop: true,
+        displayName: 'Mama Grace Stall #4',
+        about: 'Fresh Kimbo produce accepting instant Spark sats.',
+        neighborhoodLabel: 'Kimbo Center · Stall #4',
+      );
+      expect(pubShopProfile.success, isTrue);
+      expect(pubShopProfile.rawEventJson, isNotNull);
+      final Map<String, dynamic> shopKind0Env =
+          jsonDecode(pubShopProfile.rawEventJson!) as Map<String, dynamic>;
+      expect(shopKind0Env['kind'], equals(0));
+      expect(shopKind0Env['pubkey'], equals(shopPubkey));
+      expect(shopKind0Env['pubkey'], isNot(equals(ownerPubkey)));
+      expect((shopKind0Env['id'] as String).length, equals(64));
+      expect((shopKind0Env['sig'] as String).length, equals(128));
+
+      // 5. publish_profile_metadata -> signed kind: 0 NostrEventEnvelope JSON
+      final ProfileOperationResult pubProfile = facade.updateOwnProfile(
+        isShop: false,
+        displayName: 'Grace Wanjiku',
+        about: 'Kimbo Ruiru circular economy organizer',
+        neighborhoodLabel: 'Kimbo Center · Ruiru',
+      );
+      expect(pubProfile.success, isTrue);
+      expect(pubProfile.rawEventJson, isNotNull);
+      final Map<String, dynamic> kind0Env =
+          jsonDecode(pubProfile.rawEventJson!) as Map<String, dynamic>;
+      expect(kind0Env['kind'], equals(0));
+      expect((kind0Env['id'] as String).length, equals(64));
+      expect((kind0Env['pubkey'] as String).length, equals(64));
+      expect((kind0Env['sig'] as String).length, equals(128));
+
+      // 6. join_community_with_invite + switch_active_community
+      final CommunityOperationResult joined = facade.joinCommunityWithInvite(
+        relayUrl: 'wss://kilifi.circular.example',
+        inviteCode: 'KIMBO-KILIFI-2026',
+      );
+      expect(joined.success, isTrue);
+      expect(joined.community, isNotNull);
+      final String joinedId = joined.community!.id;
+
+      final CommunityOperationResult switched =
+          facade.switchActiveCommunity(joinedId);
+      expect(switched.success, isTrue);
+      expect(facade.loadActiveCommunity().id, equals(joinedId));
+      expect(
+        facade.loadJoinedCommunities().any((CommunitySummaryModel c) => c.id == joinedId),
+        isTrue,
+      );
+
+      // 7. send_private_dm: nip04 permanently rejected (RELAY_NIP04_FORBIDDEN); nip17 succeeds + query_private_dms
+      const String peerPubkey =
+          'c2d3e4f5061728394a5b6c7d8e9f01a2c2d3e4f5061728394a5b6c7d8e9f01a2';
+      final DmOperationResult nip04Blocked = facade.sendPrivateDm(
+        recipientPubkey: peerPubkey,
+        content: 'Legacy NIP-04 must be blocked',
+        protocol: 'nip04',
+      );
+      expect(nip04Blocked.success, isFalse);
+      expect(nip04Blocked.errorCode, equals('RELAY_NIP04_FORBIDDEN'));
+
+      final DmOperationResult nip17Sent = facade.sendPrivateDm(
+        recipientPubkey: peerPubkey,
+        content: 'Encrypted NIP-17 hello from Kimbo!',
+        protocol: 'nip17',
+      );
+      expect(nip17Sent.success, isTrue);
+
+      final Map<String, dynamic> rawDms = facade.queryRawPrivateDms();
+      expect(rawDms['status'], equals('ok'));
+      expect((rawDms['dms'] as List<dynamic>), isNotEmpty);
+      final List<PrivateDmMessage> loadedDms =
+          facade.loadPrivateDms(peerPubkey: peerPubkey);
+      expect(loadedDms, isNotEmpty);
+      expect(
+        loadedDms.any(
+          (PrivateDmMessage m) =>
+              m.body.contains('Encrypted NIP-17 hello from Kimbo!'),
+        ),
+        isTrue,
+      );
+
+      // 8. submit_confidential_report -> double-ephemeral NIP-56/NIP-59 report (0 reporter pubkey!)
+      final ReportOperationResult report = facade.submitConfidentialReport(
+        category: 'scam_or_phishing',
+        targetRef: 'ts_discount_1',
+      );
+      expect(report.success, isTrue);
+      expect(report.rawEventJson, isNotNull);
+      expect(
+        report.rawEventJson!,
+        isNot(contains(ownerPubkey)),
+        reason: 'Confidential report MUST NOT contain reporter pubkey',
+      );
+
+      // 9. Populate Dart Slice 5 caches -> lockAndWipeWebSession() wipes ALL Slice 5 caches cleanly
+      facade.toggleFollowPubkey(peerPubkey);
+      facade.addWalletContact(
+        displayName: 'Amina O.',
+        lud16: 'amina@kijiji.app',
+      );
+      expect(facade.slice5CacheEntryCountForTest, greaterThan(0));
+
+      facade.lockAndWipeWebSession();
+      expect(facade.slice5CacheEntryCountForTest, equals(0));
+      expect(
+        facade.activeShopPubkey,
+        equals(FakeAppRuntimeFacade.defaultShopPubkey),
+      );
+    } finally {
+      facade.dispose();
+    }
+  });
+
+  testWidgets(
+      'Slice 5 Mounted ProfilesSettingsSheet backed by LIVE RustFfiRuntimeFacade: displays reserved_lud16 while locked -> Active Spark Wallet Bound after 3-Word Quiz',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const mui.Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+    );
+    addTearDown(facade.dispose);
+
+    expect(facade.provisionNativeAccount('246810')['status'], equals('ok'));
+    final List<String> rustWords = facade.fetchBackupWords().words;
+    expect(rustWords.length, equals(12));
+
+    await tester.pumpWidget(SovereignCommunityApp(facade: facade));
+    await tester.pumpAndSettle();
+
+    // Open Settings -> Profiles (Personal & Shop)
+    await tester.tap(find.byKey(const mui.Key('dock_tab_settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const mui.Key('settings_profiles_tile')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const mui.Key('profiles_settings_sheet')),
+      findsOneWidget,
+    );
+
+    // Reserve handle while LockedUnbacked -> UI displays reserved_lud16 + Reserved badge!
+    await tester.enterText(
+      find.byKey(const mui.Key('profile_handle_input')),
+      'grace_kimbo',
+    );
+    await tester.ensureVisible(
+      find.byKey(const mui.Key('profile_reserve_handle_btn')),
+    );
+    await tester.tap(find.byKey(const mui.Key('profile_reserve_handle_btn')));
+    await tester.pumpAndSettle();
+
+    expect(
+      tester
+          .widget<mui.Text>(find.byKey(const mui.Key('profile_current_lud16')))
+          .data,
+      equals('grace_kimbo@kijiji.app'),
+    );
+    expect(find.text('Reserved until 3-Word Quiz'), findsOneWidget);
+    expect(facade.loadOwnProfile(isShop: false).nip05, isNull);
+
+    // Close Profiles sheet & complete real Rust 3-Word Decision A2 Quiz
+    await tester.tap(find.byKey(const mui.Key('profiles_sheet_close_btn')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const mui.Key('open_backup_quiz_btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const mui.Key('backup_proceed_quiz_btn')));
+    await tester.pumpAndSettle();
+
+    for (int i = 0; i < 3; i++) {
+      final mui.TextField tf = tester.widget<mui.TextField>(
+        find.byKey(mui.Key('backup_quiz_input_$i')),
+      );
+      final int oneBasedIdx =
+          int.parse(tf.decoration!.labelText!.replaceAll(RegExp(r'[^0-9]'), ''));
+      await tester.enterText(
+        find.byKey(mui.Key('backup_quiz_input_$i')),
+        rustWords[oneBasedIdx - 1],
+      );
+    }
+    await tester.tap(find.byKey(const mui.Key('backup_quiz_submit_btn')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const mui.Key('backup_quiz_success_banner')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const mui.Key('backup_sheet_close_btn')));
+    await tester.pumpAndSettle();
+
+    // Reopen ProfilesSettingsSheet -> reserved handle is now Active · Spark Wallet Bound!
+    await tester.tap(find.byKey(const mui.Key('settings_profiles_tile')));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<mui.Text>(find.byKey(const mui.Key('profile_current_lud16')))
+          .data,
+      equals('grace_kimbo@kijiji.app'),
+    );
+    expect(find.text('Active · Spark Wallet Bound'), findsOneWidget);
+    expect(
+      facade.loadOwnProfile(isShop: false).nip05,
+      equals('grace_kimbo@kijiji.app'),
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  test(
+      'SEC-P4S5-CODE-07: Cold-cache RustFfiRuntimeFacade.addPublicRelay blocks private community relay host variants & malformed/userinfo/ws URLs',
+      () {
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+    );
+    try {
+      // Strictly cold cache before addPublicRelay!
+      expect(facade.slice5CacheEntryCountForTest, equals(0));
+
+      final CommunityOperationResult portAndSlash =
+          facade.addPublicRelay('wss://kimbo.bitcoinbabies.org:443/');
+      expect(portAndSlash.success, isFalse);
+      expect(portAndSlash.errorCode, equals('RELAY_SCOPE_LEAK_BLOCKED'));
+
+      final CommunityOperationResult fqdnTrailingDot =
+          facade.addPublicRelay('wss://KIMBO.BITCOINBABIES.ORG./');
+      expect(fqdnTrailingDot.success, isFalse);
+      expect(fqdnTrailingDot.errorCode, equals('RELAY_SCOPE_LEAK_BLOCKED'));
+
+      final CommunityOperationResult kilifiRelay =
+          facade.addPublicRelay('wss://kilifi.circular.example:443/nostr');
+      expect(kilifiRelay.success, isFalse);
+      expect(kilifiRelay.errorCode, equals('RELAY_SCOPE_LEAK_BLOCKED'));
+
+      final CommunityOperationResult userInfo =
+          facade.addPublicRelay('wss://user:pass@relay.damus.io');
+      expect(userInfo.success, isFalse);
+      expect(userInfo.errorCode, equals('RELAY_TLS_REQUIRED'));
+
+      final CommunityOperationResult backslash =
+          facade.addPublicRelay(r'wss://relay.damus.io\bad');
+      expect(backslash.success, isFalse);
+      expect(backslash.errorCode, equals('RELAY_TLS_REQUIRED'));
+
+      final CommunityOperationResult plaintextWs =
+          facade.addPublicRelay('ws://relay.damus.io');
+      expect(plaintextWs.success, isFalse);
+      expect(plaintextWs.errorCode, equals('RELAY_TLS_REQUIRED'));
+
+      final CommunityOperationResult validPublic =
+          facade.addPublicRelay('wss://relay.snort.social');
+      expect(validPublic.success, isTrue);
+      expect(facade.loadPublicRelays(), contains('wss://relay.snort.social'));
+    } finally {
+      facade.dispose();
+    }
   });
 }

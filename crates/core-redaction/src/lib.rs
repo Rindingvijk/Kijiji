@@ -104,7 +104,18 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
     }
     if matches_any(
         &k,
-        &["bolt11", "invoice", "preimage", "payment_memo", "pay_memo"],
+        &[
+            "bolt11",
+            "invoice",
+            "preimage",
+            "payment_memo",
+            "pay_memo",
+            "zap_comment",
+            "zap_note",
+            "zap_request",
+            "kind_9734",
+            "kind_9735",
+        ],
     ) {
         return Some(RedactionClass::Bolt11OrPreimageOrMemo);
     }
@@ -119,6 +130,8 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "pairing_code",
             "pos_pairing",
             "delegation_token",
+            "transfer_code",
+            "address_transfer",
         ],
     ) {
         return Some(RedactionClass::InviteOrPosPairingCode);
@@ -192,6 +205,12 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "baby_dob",
             "birthdate",
             "national_id",
+            "lud16",
+            "nip05",
+            "lightning_address",
+            "profile_about",
+            "picture_url",
+            "banner_url",
         ],
     ) {
         return Some(RedactionClass::MemberPersonalPii);
@@ -236,18 +255,22 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         push_unique(&mut matched, RedactionClass::NostrSecretOrPin);
     }
 
-    // Class 5: BOLT11 invoices, preimages, payment memos
+    // Class 5: BOLT11 invoices, preimages, payment memos, & NIP-57 zap request/receipt JSON (`SEC-P4S5-06`)
     if contains_token_with_prefix(&lower, "lnbc", 20)
         || contains_token_with_prefix(&lower, "lntb", 20)
         || contains_token_with_prefix(&lower, "lnbcrt", 20)
         || lower.contains("preimage=")
         || lower.contains("preimage:")
+        || contains_json_kind(&lower, "9734")
+        || contains_json_kind(&lower, "9735")
     {
         push_unique(&mut matched, RedactionClass::Bolt11OrPreimageOrMemo);
     }
 
-    // Class 6: LNURL bech32 strings
-    if contains_token_with_prefix(&lower, "lnurl1", 16) {
+    // Class 6: LNURL bech32 strings & LUD-16 well-known endpoints (`SEC-P4S5-06`)
+    if contains_token_with_prefix(&lower, "lnurl1", 16)
+        || lower.contains("/.well-known/lnurlp/")
+    {
         push_unique(&mut matched, RedactionClass::LnurlSecret);
     }
 
@@ -268,12 +291,14 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         push_unique(&mut matched, RedactionClass::Nip42OrNip98Auth);
     }
 
-    // Class 7: Invite / POS pairing URIs & raw pair_/del_ merchant delegation tokens (`SEC-P4S4-03`)
+    // Class 7: Invite / POS pairing URIs & raw pair_/del_/inv_/xfer_ tokens (`SEC-P4S4-03`, `SEC-P4S5-06`)
     if (lower.contains("nostr+community://") && lower.contains("invite="))
         || lower.contains("pos_pair:")
         || lower.contains("invite_code=")
         || contains_hex_prefixed_token(&lower, "pair_", 16)
         || contains_hex_prefixed_token(&lower, "del_", 16)
+        || contains_hex_prefixed_token(&lower, "inv_", 16)
+        || contains_hex_prefixed_token(&lower, "xfer_", 16)
     {
         push_unique(&mut matched, RedactionClass::InviteOrPosPairingCode);
     }
@@ -325,8 +350,11 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         push_unique(&mut matched, RedactionClass::Nip56ReporterOrHmacKey);
     }
 
-    // Class 14: Email addresses or international phone numbers
-    if contains_email(value) || contains_phone_number(value) {
+    // Class 14: Email addresses, international phone numbers, or NIP-05 lookup query strings (`SEC-P4S5-06`)
+    if contains_email(value)
+        || contains_phone_number(value)
+        || lower.contains("/.well-known/nostr.json?name=")
+    {
         push_unique(&mut matched, RedactionClass::MemberPersonalPii);
     }
 
@@ -781,6 +809,80 @@ mod tests {
                 outcome.matched_classes
             );
             assert_eq!(outcome.scrubbed, benign);
+        }
+    }
+
+    #[test]
+    fn slice5_sec_p4s5_06_redacts_handles_zaps_well_known_inv_xfer_and_allows_address_rail_mode() {
+        // Safe structured telemetry key `address_rail_mode` MUST NOT trip redaction!
+        assert_eq!(classify_forbidden_key("address_rail_mode"), None);
+        let safe_gate = RedactionGate::new();
+        assert!(safe_gate
+            .emit(sample_record("address_rail_mode", "shared_fallback_domain"))
+            .is_ok());
+        assert!(!safe_gate.is_redaction_halt_tripped());
+        assert!(safe_gate.assert_zero_deny_list_leaks().is_ok());
+
+        // Forbidden Slice 5 structured keys MUST trip redaction
+        let forbidden_keys = [
+            ("lud16", RedactionClass::MemberPersonalPii),
+            ("nip05", RedactionClass::MemberPersonalPii),
+            ("lightning_address", RedactionClass::MemberPersonalPii),
+            ("profile_about", RedactionClass::MemberPersonalPii),
+            ("picture_url", RedactionClass::MemberPersonalPii),
+            ("banner_url", RedactionClass::MemberPersonalPii),
+            ("zap_comment", RedactionClass::Bolt11OrPreimageOrMemo),
+            ("zap_note", RedactionClass::Bolt11OrPreimageOrMemo),
+            ("zap_request", RedactionClass::Bolt11OrPreimageOrMemo),
+            ("kind_9734", RedactionClass::Bolt11OrPreimageOrMemo),
+            ("kind_9735", RedactionClass::Bolt11OrPreimageOrMemo),
+            ("transfer_code", RedactionClass::InviteOrPosPairingCode),
+            ("address_transfer", RedactionClass::InviteOrPosPairingCode),
+        ];
+        for (key, expected_class) in forbidden_keys {
+            assert_eq!(
+                classify_forbidden_key(key),
+                Some(expected_class),
+                "expected key {key} to classify as {expected_class:?}"
+            );
+            let gate = RedactionGate::new();
+            let err = gate
+                .emit(sample_record(key, "opaque-value"))
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+        }
+
+        // Forbidden Slice 5 text signatures MUST trip redaction
+        let leaked_values = [
+            (r#"{"kind":9734,"content":"coffee"}"#, RedactionClass::Bolt11OrPreimageOrMemo),
+            (r#"{"kind": 9735,"tags":[]}"#, RedactionClass::Bolt11OrPreimageOrMemo),
+            ("GET https://kimbo.bitcoinbabies.org/.well-known/lnurlp/grace", RedactionClass::LnurlSecret),
+            ("GET https://kimbo.bitcoinbabies.org/.well-known/nostr.json?name=grace", RedactionClass::MemberPersonalPii),
+            ("inv_0123456789abcdef0123456789abcdef", RedactionClass::InviteOrPosPairingCode),
+            ("xfer_fedcba9876543210fedcba9876543210", RedactionClass::InviteOrPosPairingCode),
+            ("grace@kijiji.app", RedactionClass::MemberPersonalPii),
+        ];
+        for (val, expected_class) in leaked_values {
+            let outcome = scrub_text_value(val);
+            assert!(outcome.had_leak(), "expected leak detection for {val}");
+            assert_eq!(outcome.scrubbed, REDACTED_TOKEN);
+            assert!(
+                outcome.matched_classes.contains(&expected_class),
+                "expected {expected_class:?} for {val}, got {:?}",
+                outcome.matched_classes
+            );
+        }
+
+        // Short (<16 hex) or word-embedded inv_/xfer_ tokens avoid false positives
+        for benign in [
+            "inv_0123456789abcde",
+            "xfer_0123456789abcde",
+            "my_inv_0123456789abcdef0123456789abcdef",
+            "my_xfer_0123456789abcdef0123456789abcdef",
+            "shared_fallback_domain",
+        ] {
+            assert!(!scrub_text_value(benign).had_leak(), "false positive on {benign}");
         }
     }
 }

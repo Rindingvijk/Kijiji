@@ -9,10 +9,11 @@ use core_protocol_engine::{
     nip42::{validate_relay_boot_preflight, RelayBootConfig},
 };
 use core_types::{
-    BoardPolicySummary, CircularEconomyNip11V1, CircularEconomyProfileV1, DirectoryCard7Fields,
-    DomainError, ErrorCode, Nip11Limitation, CIRCULAR_ECONOMY_PROFILE_VERSION,
-    MERCHANT_BROADCAST_MAX_PER_24H, MERCHANT_DISCOUNT_MAX_EXPIRY_SECONDS,
-    MERCHANT_MAX_ACTIVE_DISCOUNTS, NIP42_MAX_SKEW_SECONDS, REQUIRED_SUPPORTED_NIPS,
+    BoardPolicySummary, CircularEconomyNip11V1, CircularEconomyProfileV1, CommunityLnurlMode,
+    CommunityLnurlProfileV1, DirectoryCard7Fields, DomainError, ErrorCode, Nip11Limitation,
+    CIRCULAR_ECONOMY_PROFILE_VERSION, MERCHANT_BROADCAST_MAX_PER_24H,
+    MERCHANT_DISCOUNT_MAX_EXPIRY_SECONDS, MERCHANT_MAX_ACTIVE_DISCOUNTS, NIP42_MAX_SKEW_SECONDS,
+    REQUIRED_SUPPORTED_NIPS,
 };
 
 /// Complete validated runtime configuration for a Community Relay + Embedded Blossom node.
@@ -27,6 +28,7 @@ pub struct RelayServerConfig {
     pub enforce_blossom_host_header: bool,
     pub allow_shop_manager_in_merchants: bool,
     pub directory_card: DirectoryCard7Fields,
+    pub lnurl_profile: Option<CommunityLnurlProfileV1>,
 }
 
 impl RelayServerConfig {
@@ -57,6 +59,7 @@ impl RelayServerConfig {
                     merchant_broadcast_max_per_24h: MERCHANT_BROADCAST_MAX_PER_24H as u32,
                     merchant_discount_max_expiry_seconds: MERCHANT_DISCOUNT_MAX_EXPIRY_SECONDS,
                 },
+                lnurl_profile: self.lnurl_profile.clone(),
             },
         }
     }
@@ -165,7 +168,35 @@ pub fn run_startup_preflight(
         .with_detail("blossom_url must use a distinct isolated media host (e.g. media.<community>)"));
     }
 
-    // 5. Zero-GPS 7-field directory card + full NIP-11 self-check
+    // 5. Optional Community LNURL & NIP-57 publisher pinning (`SEC-P4S5-01`, `SEC-P4S5-02`)
+    if let Some(ref lp) = cfg.lnurl_profile {
+        if lp.authoritative_lnurl_nostr_pubkey == cfg.boot.owner_pubkey_hex64 {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "relay-server::startup_preflight",
+                trace_id,
+            )
+            .with_detail(
+                "authoritative_lnurl_nostr_pubkey must not collide with owner_pubkey_hex64",
+            ));
+        }
+        if let Some(ref pub_pk) = lp.zap_receipt_publisher_pubkey {
+            if pub_pk == &cfg.boot.owner_pubkey_hex64
+                || lp.mode != CommunityLnurlMode::SelfHostedCommunityLnurl
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::startup_preflight",
+                    trace_id,
+                )
+                .with_detail(
+                    "zap_receipt_publisher_pubkey must be Mode A only and distinct from owner_pubkey_hex64",
+                ));
+            }
+        }
+    }
+
+    // 6. Zero-GPS 7-field directory card + full NIP-11 self-check
     validate_directory_card(&cfg.directory_card, trace_id).map_err(|_| {
         DomainError::new(
             ErrorCode::RelayFailClosedMisconfigured,

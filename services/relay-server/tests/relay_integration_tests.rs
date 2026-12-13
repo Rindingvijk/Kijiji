@@ -68,6 +68,7 @@ fn sample_config(owner_pk: &str) -> RelayServerConfig {
             local_currency: "KES".to_string(),
             public_classroom_preview_refs: vec!["btc-101".to_string()],
         },
+        lnurl_profile: None,
     }
 }
 

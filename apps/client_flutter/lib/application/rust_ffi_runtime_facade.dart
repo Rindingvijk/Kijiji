@@ -75,6 +75,19 @@ typedef _QuizDart = Pointer<Uint8> Function(
   Pointer<Uint8> trace,
 );
 
+typedef _ShopQuizNative = Pointer<Uint8> Function(
+  Pointer<Void> handle,
+  Pointer<Uint8> indicesJson,
+  Pointer<Uint8> wordsJson,
+  Pointer<Uint8> trace,
+);
+typedef _ShopQuizDart = Pointer<Uint8> Function(
+  Pointer<Void> handle,
+  Pointer<Uint8> indicesJson,
+  Pointer<Uint8> wordsJson,
+  Pointer<Uint8> trace,
+);
+
 typedef _DispatchNative = Pointer<Uint8> Function(
   Pointer<Void> handle,
   Pointer<Uint8> cmdJson,
@@ -103,6 +116,24 @@ typedef _QueryTownsquareNative = Pointer<Uint8> Function(
 typedef _QueryTownsquareDart = Pointer<Uint8> Function(
   Pointer<Void> handle,
   Pointer<Uint8> scope,
+  Pointer<Uint8> trace,
+);
+
+typedef _QueryProfileStateNative = Pointer<Uint8> Function(
+  Pointer<Void> handle,
+  Pointer<Uint8> trace,
+);
+typedef _QueryProfileStateDart = Pointer<Uint8> Function(
+  Pointer<Void> handle,
+  Pointer<Uint8> trace,
+);
+
+typedef _QueryPrivateDmsNative = Pointer<Uint8> Function(
+  Pointer<Void> handle,
+  Pointer<Uint8> trace,
+);
+typedef _QueryPrivateDmsDart = Pointer<Uint8> Function(
+  Pointer<Void> handle,
   Pointer<Uint8> trace,
 );
 
@@ -180,6 +211,11 @@ class RustAppRuntimeLibrary {
   _CreditTestDart? _cachedCreditTest;
   _SetSettlementModeDart? _cachedSetSettlementMode;
   _QueryTownsquareDart? _cachedQueryTownsquare;
+  _QueryProfileStateDart? _cachedQueryProfileState;
+  _QueryPrivateDmsDart? _cachedQueryPrivateDms;
+  _ProvisionDart? _cachedProvisionShop;
+  _GetWordsDart? _cachedGetShopWords;
+  _ShopQuizDart? _cachedShopQuiz;
 
   @visibleForTesting
   static DynamicLibrary openWorkspaceDebugLibrary() {
@@ -384,6 +420,62 @@ class RustAppRuntimeLibrary {
     );
   }
 
+  /// Provisions the independent Shop vault (`pca_runtime_provision_shop`).
+  Map<String, dynamic> provisionShop(
+    Pointer<Void> handle,
+    String initialShopPin,
+    String trace,
+  ) {
+    _cachedProvisionShop ??= _lib.lookupFunction<_ProvisionNative, _ProvisionDart>(
+      'pca_runtime_provision_shop',
+    );
+    return _withCString(
+      initialShopPin,
+      (Pointer<Uint8> pPtr) => _withCString(
+        trace,
+        (Pointer<Uint8> tPtr) =>
+            _readAndFreeJson(_cachedProvisionShop!(handle, pPtr, tPtr)),
+      ),
+    );
+  }
+
+  /// Retrieves the independent Shop vault's 12 recovery words (`pca_runtime_get_shop_backup_words_json`).
+  Map<String, dynamic> getShopBackupWords(Pointer<Void> handle, String trace) {
+    _cachedGetShopWords ??= _lib.lookupFunction<_GetWordsNative, _GetWordsDart>(
+      'pca_runtime_get_shop_backup_words_json',
+    );
+    return _withCString(
+      trace,
+      (Pointer<Uint8> tPtr) =>
+          _readAndFreeJson(_cachedGetShopWords!(handle, tPtr)),
+    );
+  }
+
+  /// Completes Decision A2 3-word quiz for the independent Shop vault (`pca_runtime_complete_shop_backup_quiz`).
+  Map<String, dynamic> completeShopBackupQuiz(
+    Pointer<Void> handle,
+    List<int> idx,
+    List<String> words,
+    String trace,
+  ) {
+    _cachedShopQuiz ??= _lib.lookupFunction<_ShopQuizNative, _ShopQuizDart>(
+      'pca_runtime_complete_shop_backup_quiz',
+    );
+    final String indicesJson = jsonEncode(idx);
+    final String wordsJson = jsonEncode(words);
+    return _withCString(
+      indicesJson,
+      (Pointer<Uint8> iPtr) => _withCString(
+        wordsJson,
+        (Pointer<Uint8> wPtr) => _withCString(
+          trace,
+          (Pointer<Uint8> tPtr) =>
+              _readAndFreeJson(_cachedShopQuiz!(handle, iPtr, wPtr, tPtr)),
+        ),
+      ),
+    );
+  }
+
   Map<String, dynamic> dispatch(
     Pointer<Void> handle,
     Map<String, dynamic> cmd,
@@ -423,6 +515,34 @@ class RustAppRuntimeLibrary {
         (Pointer<Uint8> tPtr) => _readAndFreeJson(
           _cachedQueryTownsquare!(handle, sPtr, tPtr),
         ),
+      ),
+    );
+  }
+
+  /// Queries live Slice 5 Personal/Shop profile state & multi-community state (`pca_runtime_query_profile_state_json`).
+  Map<String, dynamic> queryProfileState(Pointer<Void> handle, String trace) {
+    _cachedQueryProfileState ??= _lib
+        .lookupFunction<_QueryProfileStateNative, _QueryProfileStateDart>(
+      'pca_runtime_query_profile_state_json',
+    );
+    return _withCString(
+      trace,
+      (Pointer<Uint8> tPtr) => _readAndFreeJson(
+        _cachedQueryProfileState!(handle, tPtr),
+      ),
+    );
+  }
+
+  /// Queries live Slice 5 NIP-17 private DM threads (`pca_runtime_query_private_dms_json`).
+  Map<String, dynamic> queryPrivateDms(Pointer<Void> handle, String trace) {
+    _cachedQueryPrivateDms ??= _lib
+        .lookupFunction<_QueryPrivateDmsNative, _QueryPrivateDmsDart>(
+      'pca_runtime_query_private_dms_json',
+    );
+    return _withCString(
+      trace,
+      (Pointer<Uint8> tPtr) => _readAndFreeJson(
+        _cachedQueryPrivateDms!(handle, tPtr),
       ),
     );
   }
@@ -486,11 +606,29 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   WebAuthMode _webAuthMode = WebAuthMode.unauthenticatedGate;
   int _cmdCounter = 1;
   String? _provisionedPubkey;
+  String? _provisionedShopPubkey;
   final FakeAppRuntimeFacade _contentDelegate;
   final List<MerchantStaffMember> _trackedStaff = <MerchantStaffMember>[];
   final Map<String, ({String shopPubkey, String role})> _issuedPairingMeta =
       <String, ({String shopPubkey, String role})>{};
   final Map<String, int> _rustPostZapDeltas = <String, int>{};
+
+  // Slice 5 volatile Dart projection caches (strictly wiped in BOTH lockAndWipeWebSession() & dispose())
+  UserProfileModel? _cachedPersonalProfile;
+  UserProfileModel? _cachedShopProfile;
+  CommunitySummaryModel? _cachedActiveCommunity;
+  final List<CommunitySummaryModel> _cachedCommunities =
+      <CommunitySummaryModel>[];
+  final List<PrivateDmMessage> _cachedPrivateDms = <PrivateDmMessage>[];
+  final Set<String> _followedPubkeys = <String>{};
+  final List<String> _publicRelays = <String>[
+    'wss://relay.damus.io',
+    'wss://nos.lol',
+  ];
+  final List<WalletContactItem> _walletContacts = <WalletContactItem>[];
+  final Map<String, String> _localProfilePictureAssets = <String, String>{};
+  final Map<String, String> _localProfileBannerAssets = <String, String>{};
+  int _contactCounter = 100;
 
   @override
   final bool isWebSurface;
@@ -500,7 +638,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
   @override
   String get activeShopPubkey =>
-      _provisionedPubkey ?? FakeAppRuntimeFacade.defaultShopPubkey;
+      _provisionedShopPubkey ??
+      _provisionedPubkey ??
+      FakeAppRuntimeFacade.defaultShopPubkey;
 
   @override
   bool get supportsDemoBackupUnlock => false;
@@ -510,6 +650,33 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
   @visibleForTesting
   int get rustPostZapDeltaCountForTest => _rustPostZapDeltas.length;
+
+  @visibleForTesting
+  int get slice5CacheEntryCountForTest =>
+      (_cachedPersonalProfile != null ? 1 : 0) +
+      (_cachedShopProfile != null ? 1 : 0) +
+      (_cachedActiveCommunity != null ? 1 : 0) +
+      _cachedCommunities.length +
+      _cachedPrivateDms.length +
+      _followedPubkeys.length +
+      _walletContacts.length +
+      _localProfilePictureAssets.length +
+      _localProfileBannerAssets.length;
+
+  void _clearSlice5Caches() {
+    _cachedPersonalProfile = null;
+    _cachedShopProfile = null;
+    _cachedActiveCommunity = null;
+    _cachedCommunities.clear();
+    _cachedPrivateDms.clear();
+    _followedPubkeys.clear();
+    _publicRelays
+      ..clear()
+      ..addAll(const <String>['wss://relay.damus.io', 'wss://nos.lol']);
+    _walletContacts.clear();
+    _localProfilePictureAssets.clear();
+    _localProfileBannerAssets.clear();
+  }
 
   void _ensureOpen() {
     if (_disposed || _handle == nullptr) {
@@ -547,7 +714,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _issuedPairingMeta.clear();
     _trackedStaff.clear();
     _rustPostZapDeltas.clear();
+    _clearSlice5Caches();
+    _contentDelegate.lockAndWipeWebSession();
     _provisionedPubkey = null;
+    _provisionedShopPubkey = null;
     if (!_disposed && _handle != nullptr) {
       _lib.dropHandle(_handle);
       _handle = nullptr;
@@ -602,6 +772,50 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     return _lib.completeBackupQuiz(_handle, indices, words, traceId);
   }
 
+  /// Provisions a dedicated Shop Treasury vault strictly independent of the Personal vault (`SEC-P4S5-CODE-03`).
+  Map<String, dynamic> provisionShopAccount(
+    String initialShopPin, {
+    String traceId = 'dart-ffi-shop-prov',
+  }) {
+    _ensureOpen();
+    _guardNoNul(initialShopPin, 'initialShopPin');
+    _guardNoNul(traceId, 'traceId');
+    final Map<String, dynamic> resp =
+        _lib.provisionShop(_handle, initialShopPin, traceId);
+    if (resp['status'] == 'ok' && resp['message'] is String) {
+      _provisionedShopPubkey = resp['message'] as String;
+    }
+    return resp;
+  }
+
+  /// Retrieves the independent Shop vault's 12-word recovery phrase (`SEC-P4S5-CODE-03`).
+  Map<String, dynamic> getShopBackupWords({
+    String traceId = 'dart-ffi-shop-words',
+  }) {
+    _ensureOpen();
+    _guardNoNul(traceId, 'traceId');
+    return _lib.getShopBackupWords(_handle, traceId);
+  }
+
+  /// Completes Decision A2 3-word quiz for the independent Shop vault (`SEC-P4S5-CODE-03`).
+  Map<String, dynamic> completeShopBackupQuiz(
+    List<int> indices,
+    List<String> words, {
+    String traceId = 'dart-ffi-shop-quiz',
+  }) {
+    _ensureOpen();
+    _guardNoNul(traceId, 'traceId');
+    if (indices.length != 3 || words.length != 3) {
+      throw ArgumentError(
+        'Shop backup quiz requires exactly 3 indices and 3 words',
+      );
+    }
+    for (int i = 0; i < 3; i++) {
+      _guardNoNul(words[i], 'words[$i]');
+    }
+    return _lib.completeShopBackupQuiz(_handle, indices, words, traceId);
+  }
+
   /// Unlocks the 300s Spend PIN session inside Rust `core-custody`.
   @override
   WalletOperationResult unlockSpendPin(
@@ -611,6 +825,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _ensureOpen();
     _guardNoNul(pin, 'Spend PIN');
     final String effectiveTraceId = traceId ?? 'dart-ffi-pin-${_cmdCounter++}';
+    _guardNoNul(effectiveTraceId, 'traceId');
     final Map<String, dynamic> resp = _lib.dispatch(
       _handle,
       <String, dynamic>{'command': 'unlock_spend_pin', 'pin': pin},
@@ -620,6 +835,39 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       return WalletOperationResult(
         success: true,
         message: (resp['message'] as String?) ?? 'Spend PIN unlocked.',
+        traceId: effectiveTraceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return WalletOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? effectiveTraceId,
+    );
+  }
+
+  /// Unlocks the independent 300s Shop Spend PIN session inside Rust `core-custody` (`SEC-P4S5-CODE-03`).
+  @override
+  WalletOperationResult unlockShopSpendPin(
+    String pin, {
+    String? traceId,
+  }) {
+    _ensureOpen();
+    _guardNoNul(pin, 'Shop Spend PIN');
+    final String effectiveTraceId =
+        traceId ?? 'dart-ffi-shop-pin-${_cmdCounter++}';
+    _guardNoNul(effectiveTraceId, 'traceId');
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{'command': 'unlock_shop_spend_pin', 'pin': pin},
+      effectiveTraceId,
+    );
+    if (resp['status'] == 'ok') {
+      return WalletOperationResult(
+        success: true,
+        message: (resp['message'] as String?) ?? 'Shop Spend PIN unlocked.',
         traceId: effectiveTraceId,
       );
     }
@@ -705,10 +953,27 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   HomeSnapshot loadHomeSnapshot() {
     final Map<String, dynamic> w = _queryRawWalletSnapshot();
     final HomeSnapshot contentSnap = _contentDelegate.loadHomeSnapshot();
+    final String communityName = (w['community_name'] as String?) ??
+        _cachedActiveCommunity?.name ??
+        'Bitcoin Babies · Kimbo, Ruiru';
+    final String communityShortName = (w['community_short_name'] as String?) ??
+        _cachedActiveCommunity?.shortName ??
+        _deriveShortName(communityName);
+    final String memberDisplayName =
+        _cachedPersonalProfile?.displayName ?? contentSnap.memberDisplayName;
+    final String shopDisplayName =
+        _cachedShopProfile?.displayName ?? 'Mama Grace';
     return HomeSnapshot(
-      communityName: w['community_name'] as String,
-      communityShortName: 'Kimbo, Ruiru',
-      cityWeatherCode: w['city_weather_code'] as String,
+      communityName: communityName,
+      communityShortName: communityShortName,
+      cityWeatherCode: (w['city_weather_code'] as String?) ??
+          _cachedActiveCommunity?.weatherCode ??
+          'rainy',
+      memberDisplayName: memberDisplayName,
+      memberNpubShort: _cachedPersonalProfile?.shortNpub ??
+          (_provisionedPubkey != null && _provisionedPubkey!.length >= 10
+              ? 'npub1${_provisionedPubkey!.substring(0, 6)}…${_provisionedPubkey!.substring(_provisionedPubkey!.length - 4)}'
+              : contentSnap.memberNpubShort),
       walletBackupState: _parseBackupState(w['backup_state'] as String),
       balanceSats: (w['balance_sats'] as num).toInt(),
       fiatCurrency: w['fiat_currency'] as String,
@@ -716,7 +981,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       rateFetchedAtUnix: (w['rate_fetched_at_unix'] as num).toInt(),
       nowUnix: (w['now_unix'] as num).toInt(),
       isMerchantOrStaff: isMerchantOrStaff,
-      shopName: 'Mama Grace',
+      shopName: shopDisplayName,
       shopPubkey: activeShopPubkey,
       nextEventTitle: '10:00 · Saturday Market · Kimbo Center',
       latestNewsTitle: 'Weekly Sats Savings',
@@ -1050,6 +1315,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       kind: isDiscount ? TownsquarePostKind.discount : TownsquarePostKind.note,
       authorName: isDiscount ? 'Verified Shop ($shortKey)' : 'Member $shortKey',
       authorInitials: initials,
+      authorPubkey: pubkey.isEmpty ? null : pubkey,
       timestampLabel: 'Signed · BIP-340',
       body: content,
       repliesCount: 0,
@@ -1441,7 +1707,885 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       _issuedPairingMeta.clear();
       _trackedStaff.clear();
       _rustPostZapDeltas.clear();
+      _clearSlice5Caches();
+      _contentDelegate.lockAndWipeWebSession();
       _provisionedPubkey = null;
+      _provisionedShopPubkey = null;
     }
+  }
+
+  static String _deriveShortName(String fullName) {
+    final List<String> parts = fullName.split('·');
+    if (parts.length > 1) {
+      return parts.last.trim();
+    }
+    return fullName.trim().isEmpty ? 'Kimbo, Ruiru' : fullName.trim();
+  }
+
+  static String _normalizeLud16State(Object? raw) {
+    final String s = (raw ?? '').toString().trim();
+    switch (s.toUpperCase().replaceAll('-', '_')) {
+      case 'RESERVED_PENDING_BACKUP':
+      case 'RESERVEDPENDINGBACKUP':
+        return Lud16States.reservedPendingBackup;
+      case 'ACTIVE_SPARK_BOUND':
+      case 'ACTIVESPARKBOUND':
+        return Lud16States.activeSparkBound;
+      case 'ACTIVE_BYO_OVERRIDE':
+      case 'ACTIVEBYOOVERRIDE':
+        return Lud16States.activeByoOverride;
+      case 'UNCLAIMED':
+      default:
+        return s.isEmpty ? Lud16States.unclaimed : s;
+    }
+  }
+
+  static String? _nonEmptyString(Object? value) {
+    if (value == null) return null;
+    final String s = value.toString().trim();
+    return s.isEmpty ? null : s;
+  }
+
+  static Map<String, dynamic>? _tryDecodeJsonMap(Object? raw) {
+    if (raw is Map<String, dynamic>) {
+      return raw;
+    }
+    if (raw is Map<dynamic, dynamic>) {
+      return Map<String, dynamic>.from(raw);
+    }
+    if (raw is String && raw.trim().startsWith('{')) {
+      try {
+        final dynamic decoded = jsonDecode(raw);
+        if (decoded is Map<dynamic, dynamic>) {
+          return Map<String, dynamic>.from(decoded);
+        }
+      } on FormatException {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  UserProfileModel _parseProfileMap(
+    Map<String, dynamic> map, {
+    required bool isShopFallback,
+  }) {
+    final String slot = (map['slot'] ?? '').toString().toLowerCase();
+    final bool isShop = (map['is_shop_profile'] as bool?) ??
+        (slot.isNotEmpty ? slot == 'shop' : isShopFallback);
+    final String slotKey = isShop ? 'shop' : 'personal';
+    final String pubkey = _nonEmptyString(map['pubkey']) ??
+        _nonEmptyString(map['public_key']) ??
+        (isShop
+            ? (_provisionedShopPubkey ?? FakeAppRuntimeFacade.defaultShopPubkey)
+            : (_provisionedPubkey ?? FakeAppRuntimeFacade.defaultPersonalPubkey));
+    final String displayName = _nonEmptyString(map['display_name']) ??
+        _nonEmptyString(map['name']) ??
+        (isShop ? 'My Shop' : 'Community Member');
+    final String? activeLud16 =
+        _nonEmptyString(map['lud16']) ?? _nonEmptyString(map['lightning_address']);
+    final String? displayLud16 =
+        activeLud16 ?? _nonEmptyString(map['reserved_lud16']);
+    final String? handle =
+        _nonEmptyString(map['handle']) ?? _nonEmptyString(map['username']);
+    final String state = _normalizeLud16State(
+      map['lud16_state'] ?? map['state'],
+    );
+    final String railMode = _nonEmptyString(map['address_rail_mode']) ??
+        'COMMUNITY_SPARK_MANAGED';
+    final bool payoutChanged =
+        (map['payout_target_changed_recently'] as bool?) ??
+            (map['payout_target_changed_at_unix'] != null);
+    final String? picUrl = _nonEmptyString(map['picture_url']) ??
+        _nonEmptyString(map['picture']) ??
+        _localProfilePictureAssets[slotKey];
+    final String? banUrl = _nonEmptyString(map['banner_url']) ??
+        _nonEmptyString(map['banner']) ??
+        _localProfileBannerAssets[slotKey];
+    return UserProfileModel(
+      pubkey: pubkey,
+      isShopProfile: isShop,
+      displayName: displayName,
+      handle: handle,
+      lud16: displayLud16,
+      lud16State: state,
+      addressRailMode: railMode,
+      nip05: _nonEmptyString(map['nip05']) ?? activeLud16,
+      about: (map['about'] ?? map['bio'] ?? '').toString(),
+      pictureAssetPath: picUrl ??
+          (isShop
+              ? 'assets/illustrations/market_stall.png'
+              : 'assets/stickers/profile_setup.png'),
+      bannerColorHex: isShop ? 0xFFF9C53D : 0xFF33251F,
+      bannerAssetPath: banUrl,
+      website: _nonEmptyString(map['website']),
+      neighborhoodLabel: _nonEmptyString(map['neighborhood_label']) ??
+          _nonEmptyString(map['neighborhood']),
+      roleBadge: _nonEmptyString(map['role_badge']) ??
+          (isShop ? 'Verified Merchant' : 'Community Member'),
+      linkedShopPubkey: _nonEmptyString(map['linked_shop_pubkey']),
+      linkedOwnerPubkey: _nonEmptyString(map['linked_owner_pubkey']),
+      payoutTargetChangedRecently: payoutChanged,
+      isFollowing: _followedPubkeys.contains(pubkey),
+    );
+  }
+
+  CommunitySummaryModel _parseCommunityMap(
+    Map<String, dynamic> map, {
+    bool isJoinedDefault = true,
+  }) {
+    final String id = _nonEmptyString(map['community_id']) ??
+        _nonEmptyString(map['id']) ??
+        'kimbo_ruiru';
+    final String name = _nonEmptyString(map['name']) ??
+        _nonEmptyString(map['community_name']) ??
+        'Bitcoin Babies · Kimbo, Ruiru';
+    final String shortName = _nonEmptyString(map['short_name']) ??
+        _nonEmptyString(map['community_short_name']) ??
+        _deriveShortName(name);
+    final String relayUrl =
+        _nonEmptyString(map['relay_url']) ?? 'wss://relay.kimbo.example';
+    final String lnurlDomain = _nonEmptyString(map['lnurl_domain']) ??
+        _nonEmptyString(map['domain']) ??
+        'kijiji.app';
+    final String railMode = _nonEmptyString(map['address_rail_mode']) ??
+        (lnurlDomain == 'kijiji.app'
+            ? 'MOCKUP_FALLBACK_DOMAIN'
+            : 'COMMUNITY_SPARK_MANAGED');
+    final bool isMockupFallback =
+        (map['is_mockup_fallback_domain'] as bool?) ??
+            (lnurlDomain.toLowerCase() == 'kijiji.app' ||
+                railMode.toUpperCase().contains('MOCKUP'));
+    final int approxMembers =
+        ((map['approx_member_count'] ?? map['member_count']) as num?)?.toInt() ??
+            420;
+    final int verifiedMerchants =
+        ((map['verified_merchant_count'] ?? map['merchant_count']) as num?)
+                ?.toInt() ??
+            34;
+    final String weatherCode = _nonEmptyString(map['weather_code']) ??
+        _nonEmptyString(map['city_weather_code']) ??
+        'rainy';
+    final String localCurrency = _nonEmptyString(map['local_currency']) ??
+        _nonEmptyString(map['fiat_currency']) ??
+        'KES';
+    final String welcomeSummary = _nonEmptyString(map['welcome_summary']) ??
+        'Bitcoin circular economy community protected by NIP-42 & NIP-70.';
+    final bool isJoined = (map['is_joined'] as bool?) ?? isJoinedDefault;
+
+    return CommunitySummaryModel(
+      id: id,
+      name: name,
+      shortName: shortName,
+      relayUrl: relayUrl,
+      lnurlDomain: lnurlDomain,
+      addressRailMode: railMode,
+      isMockupFallbackDomain: isMockupFallback,
+      approxMemberCount: approxMembers,
+      verifiedMerchantCount: verifiedMerchants,
+      weatherCode: weatherCode,
+      localCurrency: localCurrency,
+      welcomeSummary: welcomeSummary,
+      isJoined: isJoined,
+    );
+  }
+
+  PrivateDmMessage _parseDmMap(Map<String, dynamic> map) {
+    final String id = _nonEmptyString(map['id']) ??
+        _nonEmptyString(map['dm_id']) ??
+        _nonEmptyString(map['event_id']) ??
+        'dm_rust_${_cmdCounter++}';
+    final String peerPubkey = _nonEmptyString(map['peer_pubkey']) ??
+        _nonEmptyString(map['recipient_pubkey']) ??
+        _nonEmptyString(map['sender_pubkey']) ??
+        '';
+    final UserProfileModel? known = _contentDelegate.loadPublicProfile(peerPubkey);
+    final String peerName = _nonEmptyString(map['peer_name']) ??
+        known?.displayName ??
+        (peerPubkey.length >= 8
+            ? 'Member ${peerPubkey.substring(0, 8)}…'
+            : 'Neighbor');
+    final String body =
+        (map['content'] ?? map['body'] ?? map['plaintext'] ?? '').toString();
+    final String direction =
+        (map['direction'] ?? '').toString().toLowerCase();
+    final bool isOutgoing = (map['is_outgoing'] as bool?) ??
+        (direction.isEmpty ||
+            direction == 'outgoing' ||
+            direction == 'outbound' ||
+            direction == 'sent');
+    final Object? tsUnix = map['timestamp_unix'] ?? map['created_at'];
+    final String tsLabel = _nonEmptyString(map['timestamp_label']) ??
+        (tsUnix is num ? 'Unix ${tsUnix.toInt()}' : 'Just now');
+    final String protoRaw =
+        _nonEmptyString(map['protocol_label']) ??
+            _nonEmptyString(map['protocol']) ??
+            'nip17';
+    final String protoLabel = protoRaw.toLowerCase() == 'nip17'
+        ? 'NIP-17 Gift-Wrapped'
+        : protoRaw;
+
+    return PrivateDmMessage(
+      id: id,
+      peerPubkey: peerPubkey,
+      peerName: peerName,
+      body: body,
+      timestampLabel: tsLabel,
+      isOutgoing: isOutgoing,
+      protocolLabel: protoLabel,
+    );
+  }
+
+  void _refreshProfileStateFromRust() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-profile-state-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.queryProfileState(_handle, traceId);
+    if (resp['status'] != 'ok') {
+      final ({String code, String message, String? traceId}) err =
+          _extractError(resp);
+      throw StateError(
+        'pca_runtime_query_profile_state_json failed (${err.code}): '
+        '${err.message} [trace_id=${err.traceId ?? traceId}]',
+      );
+    }
+    final Map<String, dynamic>? personalMap =
+        _tryDecodeJsonMap(resp['personal_profile']);
+    if (personalMap != null) {
+      _cachedPersonalProfile =
+          _parseProfileMap(personalMap, isShopFallback: false);
+    }
+    final Map<String, dynamic>? shopMap =
+        _tryDecodeJsonMap(resp['shop_profile']);
+    if (shopMap != null) {
+      _cachedShopProfile = _parseProfileMap(shopMap, isShopFallback: true);
+    }
+    final Map<String, dynamic>? activeCommMap =
+        _tryDecodeJsonMap(resp['active_community']);
+    if (activeCommMap != null) {
+      _cachedActiveCommunity = _parseCommunityMap(activeCommMap);
+    }
+    final List<dynamic>? rawCommunities = resp['communities'] as List<dynamic>?;
+    if (rawCommunities != null) {
+      _cachedCommunities
+        ..clear()
+        ..addAll(
+          rawCommunities
+              .map(_tryDecodeJsonMap)
+              .whereType<Map<String, dynamic>>()
+              .map(_parseCommunityMap),
+        );
+    }
+  }
+
+  /// Queries raw Slice 5 Rust profile & community state JSON (`pca_runtime_query_profile_state_json`).
+  Map<String, dynamic> queryRawProfileState({String? traceId}) {
+    _ensureOpen();
+    final String effectiveTraceId =
+        traceId ?? 'dart-ffi-profile-raw-${_cmdCounter++}';
+    _guardNoNul(effectiveTraceId, 'traceId');
+    return _lib.queryProfileState(_handle, effectiveTraceId);
+  }
+
+  /// Queries raw Slice 5 Rust NIP-17 private DM JSON (`pca_runtime_query_private_dms_json`).
+  Map<String, dynamic> queryRawPrivateDms({String? traceId}) {
+    _ensureOpen();
+    final String effectiveTraceId =
+        traceId ?? 'dart-ffi-dms-raw-${_cmdCounter++}';
+    _guardNoNul(effectiveTraceId, 'traceId');
+    return _lib.queryPrivateDms(_handle, effectiveTraceId);
+  }
+
+  @override
+  UserProfileModel loadOwnProfile({required bool isShop}) {
+    _refreshProfileStateFromRust();
+    final UserProfileModel? cached =
+        isShop ? _cachedShopProfile : _cachedPersonalProfile;
+    if (cached != null) {
+      return cached;
+    }
+    return _contentDelegate.loadOwnProfile(isShop: isShop);
+  }
+
+  @override
+  UserProfileModel? loadPublicProfile(String pubkey) {
+    final String clean = pubkey.trim();
+    if (clean.isEmpty) return null;
+    for (final UserProfileModel p in loadKnownProfiles()) {
+      if (p.pubkey == clean) return p;
+    }
+    return null;
+  }
+
+  @override
+  UserProfileModel? loadVerifiedLinkedProfile(UserProfileModel profile) =>
+      AppRuntimeFacade.resolveVerifiedLinkedProfile(this, profile);
+
+  @override
+  List<UserProfileModel> loadKnownProfiles() {
+    if (!_disposed && _handle != nullptr) {
+      try {
+        _refreshProfileStateFromRust();
+      } on StateError {
+        // Keep fallback known profiles available if handle is not provisioned yet.
+      }
+    }
+    final Map<String, UserProfileModel> byPubkey = <String, UserProfileModel>{};
+    for (final UserProfileModel p in _contentDelegate.loadKnownProfiles()) {
+      byPubkey[p.pubkey] = p.copyWith(
+        isFollowing: _followedPubkeys.contains(p.pubkey),
+      );
+    }
+    if (_cachedPersonalProfile != null) {
+      byPubkey[_cachedPersonalProfile!.pubkey] = _cachedPersonalProfile!;
+    }
+    if (_cachedShopProfile != null) {
+      byPubkey[_cachedShopProfile!.pubkey] = _cachedShopProfile!;
+    }
+    return List<UserProfileModel>.unmodifiable(byPubkey.values);
+  }
+
+  @override
+  bool isFollowingPubkey(String pubkey) => _followedPubkeys.contains(pubkey);
+
+  @override
+  bool toggleFollowPubkey(String pubkey) {
+    if (!_followedPubkeys.add(pubkey)) {
+      _followedPubkeys.remove(pubkey);
+      return false;
+    }
+    return true;
+  }
+
+  @override
+  ProfileOperationResult reserveLightningHandle({
+    required bool isShop,
+    required String handle,
+  }) {
+    _ensureOpen();
+    _guardNoNul(handle, 'handle');
+    final String traceId = 'dart-ffi-res-handle-${_cmdCounter++}';
+    final String slot = isShop ? 'shop' : 'personal';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'reserve_lightning_handle',
+        'slot': slot,
+        'handle': handle,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      _refreshProfileStateFromRust();
+      final UserProfileModel? updated =
+          isShop ? _cachedShopProfile : _cachedPersonalProfile;
+      final String? lud16 =
+          _nonEmptyString(dto?['lud16']) ?? updated?.lud16;
+      final String state = _normalizeLud16State(
+        dto?['state'] ?? updated?.lud16State,
+      );
+      return ProfileOperationResult(
+        success: true,
+        profile: updated,
+        lud16: lud16,
+        lud16State: state,
+        message: state == Lud16States.activeSparkBound
+            ? 'Lightning Address ${lud16 ?? handle} is Active & Spark-bound.'
+            : 'Handle ${lud16 ?? handle} reserved pending 3-Word Quiz.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return ProfileOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  ProfileOperationResult setCustomByoLightningAddress({
+    required bool isShop,
+    required String lud16,
+  }) {
+    _ensureOpen();
+    _guardNoNul(lud16, 'lud16');
+    final String traceId = 'dart-ffi-byo-lud16-${_cmdCounter++}';
+    final String slot = isShop ? 'shop' : 'personal';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'set_custom_byo_lightning_address',
+        'slot': slot,
+        'lud16': lud16,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      _refreshProfileStateFromRust();
+      final UserProfileModel? updated =
+          isShop ? _cachedShopProfile : _cachedPersonalProfile;
+      final String? effectiveLud16 =
+          _nonEmptyString(dto?['lud16']) ?? updated?.lud16 ?? lud16.trim();
+      final String state = _normalizeLud16State(
+        dto?['state'] ?? updated?.lud16State ?? Lud16States.activeByoOverride,
+      );
+      return ProfileOperationResult(
+        success: true,
+        profile: updated,
+        lud16: effectiveLud16,
+        lud16State: state,
+        message: 'Custom BYO Lightning Address updated via Rust.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return ProfileOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  static String? _wireMediaUrlOrNull(String? pathOrUrl) {
+    if (pathOrUrl == null || pathOrUrl.trim().isEmpty) return null;
+    final String clean = pathOrUrl.trim();
+    if (clean.startsWith('assets/')) return null;
+    return clean;
+  }
+
+  @override
+  ProfileOperationResult updateOwnProfile({
+    required bool isShop,
+    required String displayName,
+    required String about,
+    String? pictureAssetPath,
+    String? bannerAssetPath,
+    String? website,
+    String? neighborhoodLabel,
+    String? linkedShopPubkey,
+    String? linkedOwnerPubkey,
+  }) {
+    _ensureOpen();
+    _guardNoNul(displayName, 'displayName');
+    _guardNoNul(about, 'about');
+    if (pictureAssetPath != null) {
+      _guardNoNul(pictureAssetPath, 'pictureAssetPath');
+    }
+    if (bannerAssetPath != null) {
+      _guardNoNul(bannerAssetPath, 'bannerAssetPath');
+    }
+    if (website != null) {
+      _guardNoNul(website, 'website');
+    }
+    if (neighborhoodLabel != null) {
+      _guardNoNul(neighborhoodLabel, 'neighborhoodLabel');
+    }
+    if (linkedShopPubkey != null) {
+      _guardNoNul(linkedShopPubkey, 'linkedShopPubkey');
+    }
+    if (linkedOwnerPubkey != null) {
+      _guardNoNul(linkedOwnerPubkey, 'linkedOwnerPubkey');
+    }
+    final String traceId = 'dart-ffi-pub-profile-${_cmdCounter++}';
+    final String slot = isShop ? 'shop' : 'personal';
+    final String? wirePicture = _wireMediaUrlOrNull(pictureAssetPath);
+    final String? wireBanner = _wireMediaUrlOrNull(bannerAssetPath);
+    final String? wireWebsite =
+        (website == null || website.trim().isEmpty) ? null : website.trim();
+    final String? wireNeighborhood =
+        (neighborhoodLabel == null || neighborhoodLabel.trim().isEmpty)
+            ? null
+            : neighborhoodLabel.trim();
+
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'publish_profile_metadata',
+        'slot': slot,
+        'display_name': displayName,
+        'about': about,
+        'picture_url': wirePicture,
+        'banner_url': wireBanner,
+        'website': wireWebsite,
+        'neighborhood_label': wireNeighborhood,
+        'linked_shop_pubkey': linkedShopPubkey ??
+            (isShop ? null : _cachedPersonalProfile?.linkedShopPubkey),
+        'linked_owner_pubkey': linkedOwnerPubkey ??
+            (isShop ? _cachedShopProfile?.linkedOwnerPubkey : null),
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      if (pictureAssetPath != null && pictureAssetPath.startsWith('assets/')) {
+        _localProfilePictureAssets[slot] = pictureAssetPath;
+      }
+      if (bannerAssetPath != null && bannerAssetPath.startsWith('assets/')) {
+        _localProfileBannerAssets[slot] = bannerAssetPath;
+      }
+      final String? rawJson = resp['message'] as String?;
+      _refreshProfileStateFromRust();
+      final UserProfileModel? updated =
+          isShop ? _cachedShopProfile : _cachedPersonalProfile;
+      return ProfileOperationResult(
+        success: true,
+        profile: updated,
+        rawEventJson: rawJson,
+        lud16: updated?.lud16,
+        lud16State: updated?.lud16State,
+        message: 'Signed & published kind: 0 profile via Rust BIP-340 Schnorr.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return ProfileOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  List<CommunitySummaryModel> loadJoinedCommunities() {
+    _refreshProfileStateFromRust();
+    return List<CommunitySummaryModel>.unmodifiable(_cachedCommunities);
+  }
+
+  @override
+  CommunitySummaryModel loadActiveCommunity() {
+    _refreshProfileStateFromRust();
+    return _cachedActiveCommunity ?? _contentDelegate.loadActiveCommunity();
+  }
+
+  @override
+  CommunitySummaryModel previewClosedCommunityByInvite(String inviteCode) =>
+      _contentDelegate.previewClosedCommunityByInvite(inviteCode);
+
+  @override
+  CommunityOperationResult joinCommunityWithInvite({
+    required String relayUrl,
+    required String inviteCode,
+  }) {
+    _ensureOpen();
+    _guardNoNul(relayUrl, 'relayUrl');
+    _guardNoNul(inviteCode, 'inviteCode');
+    final String traceId = 'dart-ffi-join-comm-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'join_community_with_invite',
+        'relay_url': relayUrl,
+        'invite_code': inviteCode,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      _refreshProfileStateFromRust();
+      final CommunitySummaryModel? joined =
+          dto != null ? _parseCommunityMap(dto) : _cachedCommunities.lastOrNull;
+      return CommunityOperationResult(
+        success: true,
+        community: joined,
+        relayUrl: joined?.relayUrl ?? relayUrl,
+        message: 'Joined ${joined?.name ?? 'community'} via Rust NIP-42.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return CommunityOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  CommunityOperationResult switchActiveCommunity(String communityId) {
+    _ensureOpen();
+    _guardNoNul(communityId, 'communityId');
+    final String traceId = 'dart-ffi-switch-comm-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'switch_active_community',
+        'community_id': communityId,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      _refreshProfileStateFromRust();
+      final CommunitySummaryModel? switched =
+          dto != null ? _parseCommunityMap(dto) : _cachedActiveCommunity;
+      return CommunityOperationResult(
+        success: true,
+        community: switched,
+        relayUrl: switched?.relayUrl,
+        message: 'Switched active community to ${switched?.name ?? communityId}.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return CommunityOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  List<String> loadPublicRelays() => List<String>.unmodifiable(_publicRelays);
+
+  static String? _canonicalWssHost(String raw) {
+    final String clean = raw.trim();
+    if (clean.isEmpty ||
+        clean.contains(r'\') ||
+        RegExp(r'[\s\u0000-\u001F\u007F]').hasMatch(clean)) {
+      return null;
+    }
+    final Uri? uri = Uri.tryParse(clean);
+    if (uri == null ||
+        uri.scheme.toLowerCase() != 'wss' ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        uri.authority.contains('@')) {
+      return null;
+    }
+    final String host = uri.host.toLowerCase().replaceAll(RegExp(r'\.+$'), '');
+    if (host.isEmpty ||
+        !host.contains('.') ||
+        host.startsWith('.') ||
+        host.contains('..')) {
+      return null;
+    }
+    return host;
+  }
+
+  @override
+  CommunityOperationResult addPublicRelay(String wssUrl) {
+    _ensureOpen();
+    _guardNoNul(wssUrl, 'wssUrl');
+    final String traceId = 'dart-ffi-relay-add-${_cmdCounter++}';
+    if (_cachedCommunities.isEmpty) {
+      _refreshProfileStateFromRust();
+    }
+    final String clean = wssUrl.trim();
+    final String? host = _canonicalWssHost(clean);
+    if (host == null) {
+      return CommunityOperationResult(
+        success: false,
+        errorCode: 'RELAY_TLS_REQUIRED',
+        message: 'Only encrypted wss:// public relay URLs are permitted.',
+        traceId: traceId,
+      );
+    }
+    final Set<String> blockedCommunityHosts = <String>{
+      'kimbo.bitcoinbabies.org',
+      'relay.kimbo.example',
+      'kilifi.circular.example',
+    };
+    for (final CommunitySummaryModel c in _cachedCommunities) {
+      final String? commHost = _canonicalWssHost(c.relayUrl);
+      if (commHost != null) {
+        blockedCommunityHosts.add(commHost);
+      }
+    }
+    if (_cachedActiveCommunity != null) {
+      final String? activeHost =
+          _canonicalWssHost(_cachedActiveCommunity!.relayUrl);
+      if (activeHost != null) {
+        blockedCommunityHosts.add(activeHost);
+      }
+    }
+    if (blockedCommunityHosts.contains(host)) {
+      return CommunityOperationResult(
+        success: false,
+        errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+        message:
+            'Private Community Relay cannot be added to International Public Relays.',
+        traceId: traceId,
+      );
+    }
+    final String lower = clean.toLowerCase();
+    if (!_publicRelays.any((String r) => r.toLowerCase() == lower)) {
+      _publicRelays.add(clean);
+    }
+    return CommunityOperationResult(
+      success: true,
+      relayUrl: clean,
+      message: 'Added public relay $clean.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  void removePublicRelay(String wssUrl) {
+    _publicRelays.removeWhere(
+      (String r) => r.toLowerCase() == wssUrl.trim().toLowerCase(),
+    );
+  }
+
+  @override
+  List<PrivateDmMessage> loadPrivateDms({String? peerPubkey}) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-dms-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.queryPrivateDms(_handle, traceId);
+    if (resp['status'] != 'ok') {
+      final ({String code, String message, String? traceId}) err =
+          _extractError(resp);
+      throw StateError(
+        'pca_runtime_query_private_dms_json failed (${err.code}): '
+        '${err.message} [trace_id=${err.traceId ?? traceId}]',
+      );
+    }
+    final List<dynamic> rawDms = (resp['dms'] as List<dynamic>?) ?? <dynamic>[];
+    _cachedPrivateDms
+      ..clear()
+      ..addAll(
+        rawDms
+            .map(_tryDecodeJsonMap)
+            .whereType<Map<String, dynamic>>()
+            .map(_parseDmMap),
+      );
+    if (peerPubkey == null || peerPubkey.trim().isEmpty) {
+      return List<PrivateDmMessage>.unmodifiable(_cachedPrivateDms);
+    }
+    final String clean = peerPubkey.trim();
+    return List<PrivateDmMessage>.unmodifiable(
+      _cachedPrivateDms.where((PrivateDmMessage m) => m.peerPubkey == clean),
+    );
+  }
+
+  @override
+  DmOperationResult sendPrivateDm({
+    required String recipientPubkey,
+    required String content,
+    String protocol = 'nip17',
+  }) {
+    _ensureOpen();
+    _guardNoNul(recipientPubkey, 'recipientPubkey');
+    _guardNoNul(content, 'content');
+    _guardNoNul(protocol, 'protocol');
+    final String traceId = 'dart-ffi-dm-send-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'send_private_dm',
+        'recipient_pubkey': recipientPubkey,
+        'content': content,
+        'protocol': protocol,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final PrivateDmMessage dm = dto != null
+          ? _parseDmMap(dto)
+          : PrivateDmMessage(
+              id: 'dm_ffi_${_cmdCounter++}',
+              peerPubkey: recipientPubkey,
+              peerName: 'Member',
+              body: content,
+              timestampLabel: 'Just now',
+              isOutgoing: true,
+            );
+      _cachedPrivateDms.add(dm);
+      return DmOperationResult(
+        success: true,
+        dm: dm,
+        message: 'Encrypted NIP-17 Gift-Wrap DM sent via Rust.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return DmOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  List<WalletContactItem> loadWalletContacts() =>
+      List<WalletContactItem>.unmodifiable(<WalletContactItem>[
+        ..._walletContacts,
+        ..._contentDelegate.loadWalletContacts(),
+      ]);
+
+  @override
+  WalletContactItem addWalletContact({
+    required String displayName,
+    required String lud16,
+    String roleBadge = 'Neighbor',
+    String? pubkey,
+  }) {
+    final WalletContactItem item = WalletContactItem(
+      id: 'contact_ffi_${_contactCounter++}',
+      pubkey: pubkey,
+      displayName: displayName.trim(),
+      roleBadge: roleBadge.trim().isEmpty ? 'Neighbor' : roleBadge.trim(),
+      lud16: lud16.trim().toLowerCase(),
+      neighborhoodLabel:
+          _cachedActiveCommunity?.shortName ?? 'Kimbo, Ruiru',
+    );
+    _walletContacts.insert(0, item);
+    return item;
+  }
+
+  @override
+  ReportOperationResult submitConfidentialReport({
+    required String category,
+    required String targetRef,
+  }) {
+    _ensureOpen();
+    _guardNoNul(category, 'category');
+    _guardNoNul(targetRef, 'targetRef');
+    final String traceId = 'dart-ffi-report-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'submit_confidential_report',
+        'category': category,
+        'target_ref': targetRef,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final String? rawJson = resp['message'] as String?;
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      return ReportOperationResult(
+        success: true,
+        reportId: _nonEmptyString(dto?['report_id']) ??
+            _nonEmptyString(dto?['id']) ??
+            'rpt_rust_$traceId',
+        category: _nonEmptyString(dto?['category']) ?? category,
+        rawEventJson: rawJson,
+        message:
+            'Confidential NIP-56/NIP-59 report sealed with double-ephemeral keys.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return ReportOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
   }
 }

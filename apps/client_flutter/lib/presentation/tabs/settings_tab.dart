@@ -22,6 +22,9 @@ class SettingsTabBody extends StatelessWidget {
     required this.onOpenBackupQuiz,
     required this.onOpenMerchantPos,
     required this.onSelectLanguage,
+    this.onOpenProfiles,
+    this.onOpenCommunitiesRelays,
+    this.activeCommunity,
   });
 
   final HomeSnapshot snapshot;
@@ -32,6 +35,9 @@ class SettingsTabBody extends StatelessWidget {
   final VoidCallback onOpenBackupQuiz;
   final VoidCallback onOpenMerchantPos;
   final ValueChanged<AppLanguage> onSelectLanguage;
+  final VoidCallback? onOpenProfiles;
+  final VoidCallback? onOpenCommunitiesRelays;
+  final CommunitySummaryModel? activeCommunity;
 
   @override
   Widget build(BuildContext context) {
@@ -179,6 +185,86 @@ class SettingsTabBody extends StatelessWidget {
                 onChanged: onToggleDockLabels,
               ),
               const Divider(height: 1, indent: 16, endIndent: 16),
+              if (onOpenProfiles != null) ...<Widget>[
+                ListTile(
+                  key: const Key('settings_profiles_tile'),
+                  leading: const CircleAvatar(
+                    radius: 18,
+                    backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                    child: Icon(
+                      Icons.badge_outlined,
+                      size: 18,
+                      color: BitcoinBabiesTokens.surfaceEspresso,
+                    ),
+                  ),
+                  title: const Text(
+                    'Profiles (Personal & Shop)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                      color: BitcoinBabiesTokens.inkPrimary,
+                    ),
+                  ),
+                  subtitle: const Text(
+                    'Edit bio, avatar & Lightning Address (lud16)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: BitcoinBabiesTokens.inkSecondary,
+                    ),
+                  ),
+                  trailing: const Icon(
+                    Icons.chevron_right,
+                    color: BitcoinBabiesTokens.inkMuted,
+                  ),
+                  onTap: onOpenProfiles,
+                ),
+                const Divider(height: 1, indent: 16, endIndent: 16),
+              ],
+              if (onOpenCommunitiesRelays != null) ...<Widget>[
+                ListTile(
+                  key: const Key('settings_communities_relays_tile'),
+                  leading: const CircleAvatar(
+                    radius: 18,
+                    backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                    child: Icon(
+                      Icons.hub_outlined,
+                      size: 18,
+                      color: BitcoinBabiesTokens.surfaceEspresso,
+                    ),
+                  ),
+                  title: const Text(
+                    'Communities & Relays',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                      color: BitcoinBabiesTokens.inkPrimary,
+                    ),
+                  ),
+                  subtitle: Text(
+                    activeCommunity != null
+                        ? '${activeCommunity!.shortName} · ${activeCommunity!.displayDomainLabel}'
+                        : 'Join via invite code & manage public wss:// relays',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: BitcoinBabiesTokens.inkSecondary,
+                    ),
+                  ),
+                  trailing: const Icon(
+                    Icons.chevron_right,
+                    color: BitcoinBabiesTokens.inkMuted,
+                  ),
+                  onTap: onOpenCommunitiesRelays,
+                ),
+                const Divider(height: 1, indent: 16, endIndent: 16),
+              ],
               if (snapshot.isMerchantOrStaff) ...<Widget>[
                 ListTile(
                   key: const Key('settings_my_shop_tile'),

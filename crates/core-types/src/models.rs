@@ -189,6 +189,37 @@ pub struct Nip11Limitation {
     pub restricted_writes: bool,
 }
 
+/// Community LNURL deployment mode advertised inside `NIP-11` (`LIGHTNING_ADDRESS_AND_NIP57_ZAPS.md` §1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommunityLnurlMode {
+    SelfHostedCommunityLnurl,
+    BreezManagedCustomDomain,
+    SharedFallbackDomain,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Optional Lightning Address & `NIP-57` configuration block inside `CircularEconomyProfileV1` (§1.2).
+/// `expose_public_nip05` defaults to `false` (zero roster enumeration, `SEC-P4S5-07`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunityLnurlProfileV1 {
+    pub mode: CommunityLnurlMode,
+    pub lnurl_domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nip05_domain: Option<String>,
+    pub authoritative_lnurl_nostr_pubkey: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zap_receipt_publisher_pubkey: Option<String>,
+    #[serde(default)]
+    pub expose_public_nip05: bool,
+    #[serde(default = "default_true")]
+    pub allow_custom_byo_lud16: bool,
+}
+
 /// Circular-Economy `NIP-11` Profile v1.0 (§0.2.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,6 +233,8 @@ pub struct CircularEconomyProfileV1 {
     pub steward_report_delivery: String,
     pub directory_card: DirectoryCard7Fields,
     pub board_policy_summary: BoardPolicySummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lnurl_profile: Option<CommunityLnurlProfileV1>,
 }
 
 /// Full parsed `NIP-11` circular-economy document.
@@ -318,3 +351,70 @@ pub enum AiContextRef {
 /// Zeroizing secret capability token wrapper for Class B-2 Homework zero-correlation deletion (`SEC-P3-01`).
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct DeleteCapabilityToken(pub [u8; 32]);
+
+/// Deterministic 4-state lifecycle for wallet-bound Lightning Addresses respecting Decision A2 (`NEG-09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LightningAddressState {
+    Unclaimed,
+    ReservedPendingBackup,
+    ActiveSparkBound,
+    ActiveByoOverride,
+}
+
+/// Separated identity profile slot (`D5` + Decision A1: Personal vs Verified Shop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileSlot {
+    Personal,
+    Shop,
+}
+
+/// Canonical `kind: 0` Nostr Profile Metadata schema (`LIGHTNING_ADDRESS_AND_NIP57_ZAPS.md` §3.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NostrProfileMetadata {
+    /// Normalized short handle (`3..=32` ASCII `a-z0-9._-` for community profiles).
+    pub name: String,
+    /// Human-readable display name (`1..=64` UTF-8 chars, plain text, zero HTML/BiDi).
+    pub display_name: String,
+    /// Plain-text bio (`0..=500` UTF-8 chars, Zero-GPS verified).
+    #[serde(default)]
+    pub about: String,
+    /// Optional EXIF-stripped Blossom `https://` avatar URL (pinned to community Blossom for `LocalCommunity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+    /// Optional EXIF-stripped Blossom `https://` banner URL (pinned to community Blossom for `LocalCommunity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner: Option<String>,
+    /// Wallet-bound Lightning Address (`None` strictly while `WalletBackupState::LockedUnbacked`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lud16: Option<String>,
+    /// Community or portable `NIP-05` identifier (`handle@domain`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nip05: Option<String>,
+    /// Optional `https://`-only public-FQDN website (`<= 256` chars, Zero-GPS checked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<String>,
+    /// Coarse Zero-GPS area label (`0..=64` chars, stripped on `PublicInternational`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighborhood_label: Option<String>,
+    /// Optional 64-hex `shop_pubkey` set on Personal `kind: 0` (rendered ONLY when reciprocally verified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_shop_pubkey: Option<String>,
+    /// Optional 64-hex `owner_pubkey` set on Shop `kind: 0` to reciprocally confirm owner link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_owner_pubkey: Option<String>,
+}
+
+/// Wallet counterparty contact summary record (`WalletContactRecord`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalletContactRecord {
+    pub pubkey_hex64: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lud16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nip05: Option<String>,
+    pub is_verified_merchant: bool,
+    pub last_interacted_unix: i64,
+}

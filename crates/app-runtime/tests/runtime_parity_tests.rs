@@ -1280,3 +1280,638 @@ fn slice4_sec_p4s4_02_caller_vault_ownership_blocks_spoofing_and_cross_actor_cla
         RuntimeCommandResponse::Ok { .. }
     ));
 }
+
+#[test]
+fn slice5_dual_vault_handles_profiles_communities_nip17_dms_reports_and_redacted_debug() {
+    use app_runtime::DEFAULT_KILIFI_INVITE_CODE;
+    use core_types::{LightningAddressState, ProfileSlot};
+
+    let clock = Arc::new(VirtualClock::new(1_700_600_000));
+    let rng = Arc::new(SeededDeterministicRng::new(909));
+    let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+
+    let personal_pk = rt
+        .provision_native_account(rng.as_ref(), "135790", "t-s5-pers")
+        .unwrap();
+    let shop_pk = rt
+        .provision_shop_account(rng.as_ref(), "246801", "t-s5-shop")
+        .unwrap();
+    assert_ne!(personal_pk, shop_pk);
+
+    // 1. Reserve Personal handle while LockedUnbacked -> RESERVED_PENDING_BACKUP, lud16 == null
+    let reserve_cmd = RuntimeCommand::ReserveLightningHandle {
+        slot: ProfileSlot::Personal,
+        handle: "Grace_Kimbo".to_string(),
+    };
+    let dbg_res = format!("{reserve_cmd:?}");
+    assert!(dbg_res.contains("<REDACTED_HANDLE>"));
+    assert!(!dbg_res.contains("Grace_Kimbo"));
+
+    let res_json: serde_json::Value = match rt.execute_command(reserve_cmd, "t-s5-res") {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected Ok reservation, got {other:?}"),
+    };
+    assert_eq!(res_json["slot"], "personal");
+    assert_eq!(res_json["handle"], "grace_kimbo");
+    assert_eq!(res_json["domain"], "kijiji.app");
+    assert_eq!(res_json["lud16"], "grace_kimbo@kijiji.app");
+    assert!(res_json["active_lud16"].is_null());
+    assert_eq!(res_json["state"], "RESERVED_PENDING_BACKUP");
+    assert_eq!(res_json["address_rail_mode"], "shared_fallback_domain");
+    // Decision A2: active snapshot lud16 MUST remain None while LockedUnbacked!
+    let pre_quiz_snap = rt.query_profile_state();
+    assert!(pre_quiz_snap.personal_profile.lud16.is_none());
+    assert_eq!(
+        pre_quiz_snap.personal_profile.reserved_lud16.as_deref(),
+        Some("grace_kimbo@kijiji.app")
+    );
+    assert_eq!(
+        pre_quiz_snap.personal_profile.lud16_state,
+        LightningAddressState::ReservedPendingBackup
+    );
+
+    // 2. Decision A2 blocks BYO lud16 while LockedUnbacked
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SetCustomByoLightningAddress {
+                slot: ProfileSlot::Personal,
+                lud16: "grace@alby.example".to_string(),
+            },
+            "t-s5-byo-lock",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletBackupRequired
+    ));
+
+    // 3. Complete Personal backup quiz -> automatically promotes reserved handle to ACTIVE_SPARK_BOUND!
+    let p_words = rt
+        .security()
+        .wallet_words_for_backup("t-s5-pwords")
+        .unwrap()
+        .words()
+        .to_vec();
+    assert_eq!(
+        rt.complete_backup_quiz([0, 4, 11], [&p_words[0], &p_words[4], &p_words[11]], "t-s5-pquiz")
+            .unwrap(),
+        WalletBackupState::Active
+    );
+    let prof_snap = rt.query_profile_state();
+    assert_eq!(
+        prof_snap.personal_profile.address_state,
+        LightningAddressState::ActiveSparkBound
+    );
+    assert_eq!(
+        prof_snap.personal_profile.lud16.as_deref(),
+        Some("grace_kimbo@kijiji.app")
+    );
+
+    // 4. Dual-Vault Spend PIN Isolation (`SEC-P4S5-05`):
+    //    Unlocking Personal Spend PIN NEVER unlocks Shop BYO lud16 when Shop vault is provisioned!
+    let s_words = rt
+        .security()
+        .shop_wallet_words_for_backup("t-s5-swords")
+        .unwrap()
+        .words()
+        .to_vec();
+    assert_eq!(
+        rt.complete_shop_backup_quiz(
+            [1, 6, 10],
+            [&s_words[1], &s_words[6], &s_words[10]],
+            "t-s5-squiz"
+        )
+        .unwrap(),
+        WalletBackupState::Active
+    );
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::UnlockSpendPin {
+                pin: RedactedPin::from("135790"),
+            },
+            "t-s5-ppin",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SetCustomByoLightningAddress {
+                slot: ProfileSlot::Shop,
+                lud16: "mamagrace@pay.kimbo.example".to_string(),
+            },
+            "t-s5-shop-nopin",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+    ));
+    // Unlocking dedicated Shop Spend PIN succeeds and stamps 72h anti-swap warning!
+    rt.unlock_shop_spend_pin("246801", "t-s5-spin").unwrap();
+    let shop_byo: serde_json::Value = match rt.execute_command(
+        RuntimeCommand::SetCustomByoLightningAddress {
+            slot: ProfileSlot::Shop,
+            lud16: "mamagrace@pay.kimbo.example".to_string(),
+        },
+        "t-s5-shop-byo",
+    ) {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected Shop BYO Ok, got {other:?}"),
+    };
+    assert_eq!(shop_byo["state"], "ACTIVE_BYO_OVERRIDE");
+    assert_eq!(shop_byo["payout_target_changed_recently"], true);
+
+    // 5. Publish kind:0 profiles for Personal and Shop (signed by their distinct vaults!)
+    let p_ev: NostrEventEnvelope = match rt.execute_command(
+        RuntimeCommand::PublishProfileMetadata {
+            slot: ProfileSlot::Personal,
+            display_name: "Grace W.".to_string(),
+            about: "Kimbo neighbor".to_string(),
+            picture_url: None,
+            banner_url: None,
+            website: Some("https://kimbo.bitcoinbabies.org".to_string()),
+            neighborhood_label: Some("Kimbo Center".to_string()),
+            linked_shop_pubkey: Some(shop_pk.clone()),
+            linked_owner_pubkey: None,
+        },
+        "t-s5-pub-p",
+    ) {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected kind:0 personal, got {other:?}"),
+    };
+    assert_eq!(p_ev.pubkey, personal_pk);
+    verify_nostr_event_signature(&p_ev, "t-s5-ver-p").unwrap();
+
+    let s_ev: NostrEventEnvelope = match rt.execute_command(
+        RuntimeCommand::PublishProfileMetadata {
+            slot: ProfileSlot::Shop,
+            display_name: "Mama Grace Stall".to_string(),
+            about: "Organic greens".to_string(),
+            picture_url: None,
+            banner_url: None,
+            website: None,
+            neighborhood_label: Some("Stall #4".to_string()),
+            linked_shop_pubkey: None,
+            linked_owner_pubkey: Some(personal_pk.clone()),
+        },
+        "t-s5-pub-s",
+    ) {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected kind:0 shop, got {other:?}"),
+    };
+    assert_eq!(s_ev.pubkey, shop_pk);
+    verify_nostr_event_signature(&s_ev, "t-s5-ver-s").unwrap();
+
+    // 6. Join 2nd community (`kilifi-coast`) with seeded invite & switch communities
+    let join_cmd = RuntimeCommand::JoinCommunityWithInvite {
+        relay_url: "wss://kilifi.circular.example".to_string(),
+        invite_code: DEFAULT_KILIFI_INVITE_CODE.to_string(),
+    };
+    let dbg_join = format!("{join_cmd:?}");
+    assert!(!dbg_join.contains(DEFAULT_KILIFI_INVITE_CODE));
+    let joined: serde_json::Value = match rt.execute_command(join_cmd, "t-s5-join") {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected join Ok, got {other:?}"),
+    };
+    assert_eq!(joined["community_id"], "kilifi-coast");
+    assert_eq!(joined["lnurl_domain"], "kilifi.circular.example");
+    assert_eq!(rt.query_wallet_snapshot().community_name, "Kilifi Circular Economy");
+
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SwitchActiveCommunity {
+                community_id: "kimbo-ruiru".to_string(),
+            },
+            "t-s5-sw",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert_eq!(
+        rt.query_wallet_snapshot().community_name,
+        "Bitcoin Babies · Kimbo, Ruiru"
+    );
+
+    // 7. Send NIP-17 DM (NIP-04 rejected!) & Submit double-ephemeral confidential report (0 reporter pubkey!)
+    let peer_pk = "d".repeat(64);
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SendPrivateDm {
+                recipient_pubkey: peer_pk.clone(),
+                content: "Secret note".to_string(),
+                protocol: "nip04".to_string(),
+            },
+            "t-s5-dm04",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayNip04Forbidden
+    ));
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SendPrivateDm {
+                recipient_pubkey: peer_pk,
+                content: "See you at the stall!".to_string(),
+                protocol: "nip17".to_string(),
+            },
+            "t-s5-dm17",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert_eq!(rt.query_private_dms().len(), 1);
+
+    let report_json = match rt.execute_command(
+        RuntimeCommand::SubmitConfidentialReport {
+            category: "scam_or_phishing".to_string(),
+            target_ref: "ev_fake_123".to_string(),
+        },
+        "t-s5-rep",
+    ) {
+        RuntimeCommandResponse::Ok { message } => message,
+        other => panic!("expected report Ok, got {other:?}"),
+    };
+    assert!(!report_json.contains(&personal_pk));
+    let rep_val: serde_json::Value = serde_json::from_str(&report_json).unwrap();
+    assert_eq!(rep_val["report_id"], rep_val["report_nonce"]);
+    assert_eq!(rep_val["is_p0_urgent"], true);
+    assert_eq!(rep_val["outer_kind"], 1059);
+    assert_eq!(rep_val["inner_kind"], 1984);
+
+    // 8. LockAndWipeSession wipes BOTH vaults, handles, profiles, and DMs!
+    assert!(matches!(
+        rt.execute_command(RuntimeCommand::LockAndWipeSession, "t-s5-wipe"),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(!rt.security().has_loaded_vault());
+    assert!(!rt.security().has_loaded_shop_vault());
+    assert!(rt.query_private_dms().is_empty());
+    assert_eq!(
+        rt.query_profile_state().personal_profile.address_state,
+        LightningAddressState::Unclaimed
+    );
+}
+
+#[test]
+fn slice5_remediation_shop_vault_strict_fail_closed_pin_isolation_cross_slot_and_guards() {
+    use core_types::{LightningAddressState, ProfileSlot};
+
+    let clock = Arc::new(VirtualClock::new(1_700_650_000));
+    let rng = Arc::new(SeededDeterministicRng::new(5505));
+    let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+
+    // 0. Unloaded native runtime & Web runtime fail closed on `issue_community_invite` (`SEC-P4S5-CODE-05`)
+    assert_eq!(
+        rt.issue_community_invite(
+            "wss://fresh.community.example",
+            &"a".repeat(64),
+            CommunityRole::Neighbor,
+            1,
+            "t-inv-unloaded",
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::KeystoreUnavailable
+    );
+    let web_rt = AppRuntime::new_with_entropy(true, clock.clone(), rng.clone());
+    assert_eq!(
+        web_rt
+            .provision_shop_account(rng.as_ref(), "246801", "t-web-shop")
+            .unwrap_err()
+            .code,
+        ErrorCode::KeystoreUnavailable
+    );
+    assert_eq!(
+        web_rt
+            .issue_community_invite(
+                "wss://fresh.community.example",
+                &"a".repeat(64),
+                CommunityRole::Neighbor,
+                1,
+                "t-inv-web",
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::KeystoreUnavailable
+    );
+
+    // 1. Provision ONLY Personal vault, activate it, and unlock Personal Spend PIN!
+    let personal_pk = rt
+        .provision_native_account(rng.as_ref(), "135790", "t-r5-pers")
+        .unwrap();
+    let p_words = rt
+        .security()
+        .wallet_words_for_backup("t-r5-pwords")
+        .unwrap()
+        .words()
+        .to_vec();
+    assert_eq!(
+        rt.complete_backup_quiz([0, 5, 11], [&p_words[0], &p_words[5], &p_words[11]], "t-r5-pquiz")
+            .unwrap(),
+        WalletBackupState::Active
+    );
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::UnlockSpendPin {
+                pin: RedactedPin::from("135790"),
+            },
+            "t-r5-ppin",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    // SEC-P4S5-CODE-03: With shop_vault == None, EVERY Shop security boundary MUST fail closed (0 Personal fallback!)
+    assert_eq!(
+        rt.security().slot_backup_state(ProfileSlot::Shop),
+        WalletBackupState::LockedUnbacked
+    );
+    assert_eq!(
+        rt.security()
+            .guard_slot_spend_pin(ProfileSlot::Shop, "t-r5-shop-pin-none")
+            .unwrap_err()
+            .code,
+        ErrorCode::KeystoreUnavailable
+    );
+    assert_eq!(
+        rt.security()
+            .sign_and_validate_egress_event_for_slot(
+                ProfileSlot::Shop,
+                RelayScope::LocalCommunity,
+                RelayScope::LocalCommunity,
+                &[],
+                0,
+                vec![vec!["-".to_string()]],
+                "{}".to_string(),
+                rng.as_ref(),
+                "t-r5-shop-sign-none",
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::KeystoreUnavailable
+    );
+    let snap_no_shop = rt.query_profile_state();
+    assert_eq!(snap_no_shop.personal_profile.pubkey_hex64.as_deref(), Some(personal_pk.as_str()));
+    assert!(snap_no_shop.shop_profile.pubkey_hex64.is_none());
+    assert!(snap_no_shop.shop_profile.pubkey.is_none());
+
+    // Shop handle reserve, Shop BYO, and Shop kind:0 ALL fail closed with KEYSTORE_UNAVAILABLE!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ReserveLightningHandle {
+                slot: ProfileSlot::Shop,
+                handle: "mama_stall".to_string(),
+            },
+            "t-r5-shop-res-none",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+    ));
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SetCustomByoLightningAddress {
+                slot: ProfileSlot::Shop,
+                lud16: "shop@pay.kimbo.example".to_string(),
+            },
+            "t-r5-shop-byo-none",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+    ));
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::PublishProfileMetadata {
+                slot: ProfileSlot::Shop,
+                display_name: "Unprovisioned Shop".to_string(),
+                about: "Should fail".to_string(),
+                picture_url: None,
+                banner_url: None,
+                website: None,
+                neighborhood_label: None,
+                linked_shop_pubkey: None,
+                linked_owner_pubkey: Some(personal_pk.clone()),
+            },
+            "t-r5-shop-k0-none",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+    ));
+
+    // Cross-slot link misuse on Personal (`linked_owner_pubkey.is_some()`) rejected!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::PublishProfileMetadata {
+                slot: ProfileSlot::Personal,
+                display_name: "Grace".to_string(),
+                about: "Neighbor".to_string(),
+                picture_url: None,
+                banner_url: None,
+                website: None,
+                neighborhood_label: None,
+                linked_shop_pubkey: None,
+                linked_owner_pubkey: Some("b".repeat(64)),
+            },
+            "t-r5-cross-pers",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::ProfileMetadataInvalid
+    ));
+
+    // 2. Provision independent Shop vault -> Personal backup quiz NEVER promotes Shop reserved handle!
+    let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+    let p2 = rt2
+        .provision_native_account(rng.as_ref(), "111222", "t-r5-p2")
+        .unwrap();
+    let s2 = rt2
+        .provision_shop_account(rng.as_ref(), "333444", "t-r5-s2")
+        .unwrap();
+    assert_ne!(p2, s2);
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::ReserveLightningHandle {
+                slot: ProfileSlot::Personal,
+                handle: "pers_handle".to_string(),
+            },
+            "t-r5-p2-res",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::ReserveLightningHandle {
+                slot: ProfileSlot::Shop,
+                handle: "shop_handle".to_string(),
+            },
+            "t-r5-s2-res",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    let p2_words = rt2
+        .security()
+        .wallet_words_for_backup("t-r5-p2w")
+        .unwrap()
+        .words()
+        .to_vec();
+    assert_eq!(
+        rt2.complete_backup_quiz([0, 3, 9], [&p2_words[0], &p2_words[3], &p2_words[9]], "t-r5-p2q")
+            .unwrap(),
+        WalletBackupState::Active
+    );
+    let mid_snap = rt2.query_profile_state();
+    assert_eq!(
+        mid_snap.personal_profile.address_state,
+        LightningAddressState::ActiveSparkBound
+    );
+    assert_eq!(
+        mid_snap.shop_profile.address_state,
+        LightningAddressState::ReservedPendingBackup
+    );
+    assert!(mid_snap.shop_profile.lud16.is_none());
+
+    // 3. Complete Shop 3-word backup quiz -> promotes Shop reserved handle; Personal PIN NEVER authorizes Shop!
+    let s2_words = rt2
+        .security()
+        .shop_wallet_words_for_backup("t-r5-s2w")
+        .unwrap()
+        .words()
+        .to_vec();
+    assert_eq!(
+        rt2.complete_shop_backup_quiz(
+            [1, 6, 10],
+            [&s2_words[1], &s2_words[6], &s2_words[10]],
+            "t-r5-s2q",
+        )
+        .unwrap(),
+        WalletBackupState::Active
+    );
+    let after_shop_quiz = rt2.query_profile_state();
+    assert_eq!(
+        after_shop_quiz.shop_profile.address_state,
+        LightningAddressState::ActiveSparkBound
+    );
+    assert_eq!(
+        after_shop_quiz.shop_profile.lud16.as_deref(),
+        Some("shop_handle@kijiji.app")
+    );
+
+    // Unlock Personal PIN -> active Shop handle rename (`CR-P4S5-02`) AND Shop BYO MUST STILL fail with PinLockedCooldown!
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::UnlockSpendPin {
+                pin: RedactedPin::from("111222"),
+            },
+            "t-r5-p2-pin",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::ReserveLightningHandle {
+                slot: ProfileSlot::Shop,
+                handle: "shop_renamed".to_string(),
+            },
+            "t-r5-s2-ren-nopin",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+    ));
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::SetCustomByoLightningAddress {
+                slot: ProfileSlot::Shop,
+                lud16: "stall@pay.kimbo.example".to_string(),
+            },
+            "t-r5-s2-byo-nopin",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+    ));
+
+    // UnlockShopSpendPin redacts Debug, serializes as `"unlock_shop_spend_pin"`, rejects Personal PIN, and unlocks Shop!
+    let shop_unlock_cmd = RuntimeCommand::UnlockShopSpendPin {
+        pin: RedactedPin::from("333444"),
+    };
+    let dbg_shop_unlock = format!("{shop_unlock_cmd:?}");
+    assert!(dbg_shop_unlock.contains("<REDACTED_PIN>"));
+    assert!(!dbg_shop_unlock.contains("333444"));
+    let cmd_json = serde_json::to_string(&shop_unlock_cmd).unwrap();
+    assert!(cmd_json.contains(r#""command":"unlock_shop_spend_pin""#));
+    assert_eq!(
+        serde_json::from_str::<RuntimeCommand>(&cmd_json).unwrap(),
+        shop_unlock_cmd
+    );
+
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::UnlockShopSpendPin {
+                pin: RedactedPin::from("111222"),
+            },
+            "t-r5-s2-wrong-pin",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+    ));
+    // Advance past 1st failed-PIN backoff cooldown before unlocking with the true Shop PIN
+    clock.advance_seconds(core_types::SPEND_PIN_BACKOFF_SECONDS[0] as i64 + 1);
+    assert!(matches!(
+        rt2.execute_command(shop_unlock_cmd, "t-r5-s2-ok-pin"),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::ReserveLightningHandle {
+                slot: ProfileSlot::Shop,
+                handle: "shop_renamed".to_string(),
+            },
+            "t-r5-s2-ren-ok",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::SetCustomByoLightningAddress {
+                slot: ProfileSlot::Shop,
+                lud16: "stall@pay.kimbo.example".to_string(),
+            },
+            "t-r5-s2-byo-ok",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    // Cross-slot link misuse on Shop (`linked_shop_pubkey.is_some()`) rejected!
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::PublishProfileMetadata {
+                slot: ProfileSlot::Shop,
+                display_name: "Stall".to_string(),
+                about: "Greens".to_string(),
+                picture_url: None,
+                banner_url: None,
+                website: None,
+                neighborhood_label: None,
+                linked_shop_pubkey: Some(s2),
+                linked_owner_pubkey: None,
+            },
+            "t-r5-cross-shop",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::ProfileMetadataInvalid
+    ));
+
+    // 4. `issue_community_invite` rejects spoofed issuer_pubkey & succeeds for loaded vault owner (`SEC-P4S5-CODE-05`)
+    assert_eq!(
+        rt.issue_community_invite(
+            "wss://fresh.community.example",
+            &"f".repeat(64),
+            CommunityRole::Neighbor,
+            1,
+            "t-inv-spoof",
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::RelayMembershipDenied
+    );
+    let issued_code = rt
+        .issue_community_invite(
+            "wss://fresh.community.example",
+            &personal_pk,
+            CommunityRole::Neighbor,
+            1,
+            "t-inv-ok",
+        )
+        .unwrap();
+    assert!(issued_code.starts_with("inv_") && issued_code.len() == 36);
+
+    // 5. `submit_confidential_report` enforces Zero-GPS on `seal_ev` (`SEC-P4S5-CODE-07` #4)
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SubmitConfidentialReport {
+                category: "physical_safety".to_string(),
+                target_ref: "incident at -1.2921, 36.8219".to_string(),
+            },
+            "t-rep-gps",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::ZeroGpsViolation
+    ));
+}

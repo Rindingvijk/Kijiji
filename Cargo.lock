@@ -3,6 +3,20 @@
 version = 3
 
 [[package]]
+name = "adapter-admission"
+version = "0.1.0"
+dependencies = [
+ "core-ports",
+ "core-protocol-engine",
+ "core-types",
+ "hex",
+ "sha2",
+ "subtle",
+ "test-doubles",
+ "zeroize",
+]
+
+[[package]]
 name = "adapter-blossom-security"
 version = "0.1.0"
 dependencies = [
@@ -39,15 +53,18 @@ dependencies = [
 name = "adapter-relay-sync"
 version = "0.1.0"
 dependencies = [
+ "app-runtime",
  "axum",
  "core-custody",
  "core-ports",
  "core-protocol-engine",
  "core-types",
  "futures-util",
+ "hex",
  "relay-server",
  "serde",
  "serde_json",
+ "sha2",
  "test-doubles",
  "tokio",
  "tokio-tungstenite",
@@ -107,6 +124,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 name = "app-runtime"
 version = "0.1.0"
 dependencies = [
+ "adapter-admission",
  "adapter-merchant-delegation",
  "adapter-wallet-spark",
  "core-custody",
@@ -115,8 +133,11 @@ dependencies = [
  "core-redaction",
  "core-types",
  "getrandom 0.2.17",
+ "hex",
+ "k256",
  "serde",
  "serde_json",
+ "sha2",
  "test-doubles",
  "zeroize",
 ]
@@ -1245,13 +1266,26 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 name = "neg-suites"
 version = "0.1.0"
 dependencies = [
+ "adapter-admission",
  "adapter-push-allowlist",
+ "adapter-wallet-spark",
+ "axum",
+ "core-custody",
  "core-ports",
  "core-protocol-engine",
  "core-redaction",
  "core-types",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "relay-server",
  "serde_json",
+ "sha2",
+ "sqlx",
  "test-doubles",
+ "tokio",
+ "tokio-tungstenite",
+ "tower",
 ]
 
 [[package]]

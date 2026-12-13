@@ -1,9 +1,11 @@
 //! 7-Field Public Directory Card, `NIP-11` Compliance & Zero-GPS Guards (`INT-01`, `FE-01`, `NEG-05`).
 
+use crate::handles_and_profiles::{is_canonical_hex64, is_valid_public_fqdn};
 use core_redaction::contains_gps_pattern;
 use core_types::{
-    CircularEconomyNip11V1, DirectoryCard7Fields, DomainError, ErrorCode, NostrEventEnvelope,
-    CIRCULAR_ECONOMY_PROFILE_VERSION, NIP42_MAX_SKEW_SECONDS, REQUIRED_SUPPORTED_NIPS,
+    CircularEconomyNip11V1, CommunityLnurlMode, DirectoryCard7Fields, DomainError, ErrorCode,
+    NostrEventEnvelope, CIRCULAR_ECONOMY_PROFILE_VERSION, NIP42_MAX_SKEW_SECONDS,
+    REQUIRED_SUPPORTED_NIPS,
 };
 use serde_json::Value;
 
@@ -197,6 +199,48 @@ pub fn validate_nip11_compliance(
     }
 
     validate_directory_card(&p.directory_card, trace_id)?;
+
+    if let Some(ref lp) = p.lnurl_profile {
+        if !is_valid_public_fqdn(&lp.lnurl_domain) {
+            return Err(DomainError::new(
+                ErrorCode::RelayNip11NonCompliant,
+                "core-protocol-engine::directory_and_gps",
+                trace_id,
+            )
+            .with_detail("lnurl_profile.lnurl_domain must be a valid public lowercase FQDN"));
+        }
+        if let Some(ref nip05_dom) = lp.nip05_domain {
+            if !is_valid_public_fqdn(nip05_dom) {
+                return Err(DomainError::new(
+                    ErrorCode::RelayNip11NonCompliant,
+                    "core-protocol-engine::directory_and_gps",
+                    trace_id,
+                )
+                .with_detail("lnurl_profile.nip05_domain must be a valid public lowercase FQDN"));
+            }
+        }
+        if !is_canonical_hex64(&lp.authoritative_lnurl_nostr_pubkey) {
+            return Err(DomainError::new(
+                ErrorCode::RelayNip11NonCompliant,
+                "core-protocol-engine::directory_and_gps",
+                trace_id,
+            )
+            .with_detail("authoritative_lnurl_nostr_pubkey must be canonical 64-char lowercase hex"));
+        }
+        if let Some(ref pub_pk) = lp.zap_receipt_publisher_pubkey {
+            if !is_canonical_hex64(pub_pk)
+                || lp.mode != CommunityLnurlMode::SelfHostedCommunityLnurl
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayNip11NonCompliant,
+                    "core-protocol-engine::directory_and_gps",
+                    trace_id,
+                )
+                .with_detail("zap_receipt_publisher_pubkey must be canonical 64-hex and Mode A only"));
+            }
+        }
+    }
+
     Ok(())
 }
 

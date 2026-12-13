@@ -163,6 +163,7 @@ class TownsquarePostItem {
     required this.repliesCount,
     required this.repostsCount,
     required this.zapsSats,
+    this.authorPubkey,
     this.hasPhoto = false,
     this.photoAssetPath,
     this.discountBadge,
@@ -179,6 +180,7 @@ class TownsquarePostItem {
   final TownsquarePostKind kind;
   final String authorName;
   final String authorInitials;
+  final String? authorPubkey;
   final String timestampLabel;
   final String body;
   final int repliesCount;
@@ -195,12 +197,13 @@ class TownsquarePostItem {
   final String? articleHeadline;
   final bool isInternational;
 
-  TownsquarePostItem copyWith({int? zapsSats}) {
+  TownsquarePostItem copyWith({int? zapsSats, String? authorPubkey}) {
     return TownsquarePostItem(
       id: id,
       kind: kind,
       authorName: authorName,
       authorInitials: authorInitials,
+      authorPubkey: authorPubkey ?? this.authorPubkey,
       timestampLabel: timestampLabel,
       body: body,
       repliesCount: repliesCount,
@@ -227,12 +230,14 @@ class MarketProductItem {
     required this.merchantName,
     required this.priceSats,
     required this.category,
+    this.merchantPubkey,
     this.discountTag,
   });
 
   final String id;
   final String name;
   final String merchantName;
+  final String? merchantPubkey;
   final int priceSats;
   final String category;
   final String? discountTag;
@@ -246,6 +251,7 @@ class MarketMerchantItem {
     required this.neighborhood,
     required this.acceptsSpark,
     required this.verified,
+    this.merchantPubkey,
   });
 
   final String id;
@@ -254,6 +260,7 @@ class MarketMerchantItem {
   final String neighborhood;
   final bool acceptsSpark;
   final bool verified;
+  final String? merchantPubkey;
 }
 
 class ClassroomTrackItem {
@@ -307,4 +314,323 @@ class ClassroomTrackItem {
       quizExplanation: quizExplanation,
     );
   }
+}
+
+/// Canonical Slice 5 Lightning Address (`lud16`) binding states matching Rust `app-runtime`.
+class Lud16States {
+  const Lud16States._();
+
+  static const String unclaimed = 'UNCLAIMED';
+  static const String reservedPendingBackup = 'RESERVED_PENDING_BACKUP';
+  static const String activeSparkBound = 'ACTIVE_SPARK_BOUND';
+  static const String activeByoOverride = 'ACTIVE_BYO_OVERRIDE';
+}
+
+/// Unified Nostr `kind: 0` Profile model for both Personal Member and Shop profiles.
+class UserProfileModel {
+  const UserProfileModel({
+    required this.pubkey,
+    required this.isShopProfile,
+    required this.displayName,
+    this.handle,
+    this.lud16,
+    this.lud16State = Lud16States.unclaimed,
+    this.addressRailMode = 'COMMUNITY_SPARK_MANAGED',
+    this.nip05,
+    this.about = '',
+    this.pictureAssetPath,
+    this.bannerColorHex = 0xFF33251F,
+    this.bannerAssetPath,
+    this.website,
+    this.neighborhoodLabel,
+    this.roleBadge = 'Community Member',
+    this.linkedShopPubkey,
+    this.linkedOwnerPubkey,
+    this.payoutTargetChangedRecently = false,
+    this.isFollowing = false,
+  });
+
+  final String pubkey;
+  final bool isShopProfile;
+  final String displayName;
+  final String? handle;
+  final String? lud16;
+  final String lud16State;
+  final String addressRailMode;
+  final String? nip05;
+  final String about;
+  final String? pictureAssetPath;
+  final int bannerColorHex;
+  final String? bannerAssetPath;
+  final String? website;
+  final String? neighborhoodLabel;
+  final String roleBadge;
+  final String? linkedShopPubkey;
+  final String? linkedOwnerPubkey;
+  final bool payoutTargetChangedRecently;
+  final bool isFollowing;
+
+  bool get isLud16Active =>
+      lud16State == Lud16States.activeSparkBound ||
+      lud16State == Lud16States.activeByoOverride;
+
+  bool get isLud16ReservedPendingBackup =>
+      lud16State == Lud16States.reservedPendingBackup;
+
+  String get initials {
+    final List<String> parts = displayName
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((String p) => p.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return 'NB';
+    if (parts.length == 1) {
+      final String word = parts.first;
+      return word.length >= 2
+          ? word.substring(0, 2).toUpperCase()
+          : word.toUpperCase();
+    }
+    return '${parts.first[0]}${parts[1][0]}'.toUpperCase();
+  }
+
+  String get shortNpub {
+    final String clean = pubkey.trim();
+    if (clean.length <= 12) return 'npub1$clean';
+    return 'npub1${clean.substring(0, 6)}…${clean.substring(clean.length - 4)}';
+  }
+
+  UserProfileModel copyWith({
+    String? pubkey,
+    bool? isShopProfile,
+    String? displayName,
+    String? handle,
+    bool clearHandle = false,
+    String? lud16,
+    bool clearLud16 = false,
+    String? lud16State,
+    String? addressRailMode,
+    String? nip05,
+    bool clearNip05 = false,
+    String? about,
+    String? pictureAssetPath,
+    bool clearPictureAssetPath = false,
+    int? bannerColorHex,
+    String? bannerAssetPath,
+    bool clearBannerAssetPath = false,
+    String? website,
+    bool clearWebsite = false,
+    String? neighborhoodLabel,
+    bool clearNeighborhoodLabel = false,
+    String? roleBadge,
+    String? linkedShopPubkey,
+    String? linkedOwnerPubkey,
+    bool? payoutTargetChangedRecently,
+    bool? isFollowing,
+  }) {
+    return UserProfileModel(
+      pubkey: pubkey ?? this.pubkey,
+      isShopProfile: isShopProfile ?? this.isShopProfile,
+      displayName: displayName ?? this.displayName,
+      handle: clearHandle ? null : (handle ?? this.handle),
+      lud16: clearLud16 ? null : (lud16 ?? this.lud16),
+      lud16State: lud16State ?? this.lud16State,
+      addressRailMode: addressRailMode ?? this.addressRailMode,
+      nip05: clearNip05 ? null : (nip05 ?? this.nip05),
+      about: about ?? this.about,
+      pictureAssetPath: clearPictureAssetPath
+          ? null
+          : (pictureAssetPath ?? this.pictureAssetPath),
+      bannerColorHex: bannerColorHex ?? this.bannerColorHex,
+      bannerAssetPath: clearBannerAssetPath
+          ? null
+          : (bannerAssetPath ?? this.bannerAssetPath),
+      website: clearWebsite ? null : (website ?? this.website),
+      neighborhoodLabel: clearNeighborhoodLabel
+          ? null
+          : (neighborhoodLabel ?? this.neighborhoodLabel),
+      roleBadge: roleBadge ?? this.roleBadge,
+      linkedShopPubkey: linkedShopPubkey ?? this.linkedShopPubkey,
+      linkedOwnerPubkey: linkedOwnerPubkey ?? this.linkedOwnerPubkey,
+      payoutTargetChangedRecently:
+          payoutTargetChangedRecently ?? this.payoutTargetChangedRecently,
+      isFollowing: isFollowing ?? this.isFollowing,
+    );
+  }
+}
+
+/// Multi-community summary & closed invite 7-field non-PII preview DTO.
+class CommunitySummaryModel {
+  const CommunitySummaryModel({
+    required this.id,
+    required this.name,
+    required this.shortName,
+    required this.relayUrl,
+    required this.lnurlDomain,
+    required this.addressRailMode,
+    required this.isMockupFallbackDomain,
+    required this.approxMemberCount,
+    required this.verifiedMerchantCount,
+    required this.weatherCode,
+    required this.localCurrency,
+    required this.welcomeSummary,
+    required this.isJoined,
+  });
+
+  final String id;
+  final String name;
+  final String shortName;
+  final String relayUrl;
+  final String lnurlDomain;
+  final String addressRailMode;
+  final bool isMockupFallbackDomain;
+  final int approxMemberCount;
+  final int verifiedMerchantCount;
+  final String weatherCode;
+  final String localCurrency;
+  final String welcomeSummary;
+  final bool isJoined;
+
+  String get displayDomainLabel => isMockupFallbackDomain
+      ? 'Mockup fallback · $lnurlDomain'
+      : lnurlDomain;
+
+  CommunitySummaryModel copyWith({
+    bool? isJoined,
+    String? relayUrl,
+    String? lnurlDomain,
+    bool? isMockupFallbackDomain,
+  }) {
+    return CommunitySummaryModel(
+      id: id,
+      name: name,
+      shortName: shortName,
+      relayUrl: relayUrl ?? this.relayUrl,
+      lnurlDomain: lnurlDomain ?? this.lnurlDomain,
+      addressRailMode: addressRailMode,
+      isMockupFallbackDomain:
+          isMockupFallbackDomain ?? this.isMockupFallbackDomain,
+      approxMemberCount: approxMemberCount,
+      verifiedMerchantCount: verifiedMerchantCount,
+      weatherCode: weatherCode,
+      localCurrency: localCurrency,
+      welcomeSummary: welcomeSummary,
+      isJoined: isJoined ?? this.isJoined,
+    );
+  }
+}
+
+/// End-to-end encrypted NIP-17 Gift-Wrapped Direct Message item.
+class PrivateDmMessage {
+  const PrivateDmMessage({
+    required this.id,
+    required this.peerPubkey,
+    required this.peerName,
+    required this.body,
+    required this.timestampLabel,
+    required this.isOutgoing,
+    this.protocolLabel = 'NIP-17 Gift-Wrapped',
+  });
+
+  final String id;
+  final String peerPubkey;
+  final String peerName;
+  final String body;
+  final String timestampLabel;
+  final bool isOutgoing;
+  final String protocolLabel;
+}
+
+/// Wallet contact book entry (neighbor or verified community merchant).
+class WalletContactItem {
+  const WalletContactItem({
+    required this.id,
+    this.pubkey,
+    required this.displayName,
+    required this.roleBadge,
+    required this.lud16,
+    required this.neighborhoodLabel,
+  });
+
+  final String id;
+  final String? pubkey;
+  final String displayName;
+  final String roleBadge;
+  final String lud16;
+  final String neighborhoodLabel;
+}
+
+class ProfileOperationResult {
+  const ProfileOperationResult({
+    required this.success,
+    required this.message,
+    this.profile,
+    this.rawEventJson,
+    this.lud16,
+    this.lud16State,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final UserProfileModel? profile;
+  final String? rawEventJson;
+  final String? lud16;
+  final String? lud16State;
+  final String? errorCode;
+  final String? traceId;
+}
+
+class CommunityOperationResult {
+  const CommunityOperationResult({
+    required this.success,
+    required this.message,
+    this.community,
+    this.relayUrl,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final CommunitySummaryModel? community;
+  final String? relayUrl;
+  final String? errorCode;
+  final String? traceId;
+}
+
+class DmOperationResult {
+  const DmOperationResult({
+    required this.success,
+    required this.message,
+    this.dm,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final PrivateDmMessage? dm;
+  final String? errorCode;
+  final String? traceId;
+}
+
+class ReportOperationResult {
+  const ReportOperationResult({
+    required this.success,
+    required this.message,
+    this.reportId,
+    this.category,
+    this.rawEventJson,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final String? reportId;
+  final String? category;
+  final String? rawEventJson;
+  final String? errorCode;
+  final String? traceId;
 }

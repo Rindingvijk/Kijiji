@@ -22,6 +22,9 @@ class WalletTabBody extends StatelessWidget {
     required this.lastOperation,
     required this.onGoToBackupKit,
     required this.onOpenReceive,
+    this.personalProfile,
+    this.onOpenContacts,
+    this.onOpenProfiles,
   });
 
   final HomeSnapshot snapshot;
@@ -32,6 +35,9 @@ class WalletTabBody extends StatelessWidget {
   final WalletOperationResult? lastOperation;
   final VoidCallback onGoToBackupKit;
   final VoidCallback onOpenReceive;
+  final UserProfileModel? personalProfile;
+  final VoidCallback? onOpenContacts;
+  final VoidCallback? onOpenProfiles;
 
   @override
   Widget build(BuildContext context) {
@@ -146,6 +152,121 @@ class WalletTabBody extends StatelessWidget {
                 ],
               ],
             ),
+          ),
+          const SizedBox(height: 12),
+        ],
+
+        // Wallet-bound Lightning Address (lud16) chip + compact Contacts button
+        if (onOpenProfiles != null || onOpenContacts != null) ...<Widget>[
+          Row(
+            children: <Widget>[
+              if (onOpenProfiles != null)
+                Expanded(
+                  child: BorderlessCard(
+                    padding: EdgeInsets.zero,
+                    child: InkWell(
+                      key: const Key('wallet_lud16_card'),
+                      onTap: onOpenProfiles,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            const Icon(
+                              Icons.bolt_outlined,
+                              size: 18,
+                              color: BitcoinBabiesTokens.accentBitcoin,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Directionality(
+                                    textDirection: TextDirection.ltr,
+                                    child: Text(
+                                      personalProfile?.lud16 ??
+                                          'Claim Lightning Address',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w800,
+                                        fontFamily: 'monospace',
+                                        color: BitcoinBabiesTokens.inkPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  Text(
+                                    personalProfile == null
+                                        ? 'Tap to manage handle'
+                                        : (personalProfile!
+                                                .isLud16ReservedPendingBackup
+                                            ? 'Reserved · Quiz to activate'
+                                            : (personalProfile!.isLud16Active
+                                                ? 'Active · Spark bound'
+                                                : 'Unclaimed · Tap to claim')),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: personalProfile
+                                                  ?.isLud16ReservedPendingBackup ==
+                                              true
+                                          ? BitcoinBabiesTokens.statusCaution
+                                          : BitcoinBabiesTokens.statusPositive,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (onOpenProfiles != null && onOpenContacts != null)
+                const SizedBox(width: 8),
+              if (onOpenContacts != null)
+                BorderlessCard(
+                  padding: EdgeInsets.zero,
+                  child: InkWell(
+                    key: const Key('wallet_open_contacts_btn'),
+                    onTap: onOpenContacts,
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 14,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.contacts_outlined,
+                            size: 17,
+                            color: BitcoinBabiesTokens.surfaceEspresso,
+                          ),
+                          SizedBox(width: 6),
+                          Text(
+                            'Contacts',
+                            maxLines: 1,
+                            softWrap: false,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w800,
+                              color: BitcoinBabiesTokens.inkPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
           const SizedBox(height: 12),
         ],

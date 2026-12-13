@@ -225,6 +225,60 @@ impl CommunityRelayClient {
         .await
     }
 
+    /// Production connector using a custom NIP-42 signer callback (e.g., `AppRuntime::security().sign_nip42_auth`),
+    /// preserving zero private-key export out of the custody boundary (`ADR-0002`, `NEG-02`).
+    pub async fn connect_and_authenticate_with_signer<F>(
+        canonical_relay_url: &str,
+        sign_nip42: F,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Self, DomainError>
+    where
+        F: FnOnce(&str, &str, &str) -> Result<NostrEventEnvelope, DomainError>,
+    {
+        let canonical = canonicalize_wss_relay_url(canonical_relay_url, trace_id)?;
+        Self::connect_internal_with_signer(&canonical, &canonical, sign_nip42, io_timeout, trace_id)
+            .await
+    }
+
+    /// Loopback-only connector using a custom NIP-42 signer callback (`ws://127.0.0.1:` / `ws://[::1]:` only).
+    pub async fn connect_and_authenticate_loopback_with_signer<F>(
+        loopback_ws_url: &str,
+        canonical_relay_url: &str,
+        sign_nip42: F,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Self, DomainError>
+    where
+        F: FnOnce(&str, &str, &str) -> Result<NostrEventEnvelope, DomainError>,
+    {
+        let is_strict_loopback = loopback_ws_url.starts_with("ws://127.0.0.1:")
+            || loopback_ws_url.starts_with("ws://[::1]:");
+        if !is_strict_loopback
+            || loopback_ws_url
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7f || b == b'@')
+        {
+            return Err(DomainError::new(
+                ErrorCode::SignerRelayUrlMismatch,
+                "adapter-relay-sync::community_client",
+                trace_id,
+            )
+            .with_detail(
+                "plaintext ws:// is strictly forbidden outside 127.0.0.1 / [::1] loopback",
+            ));
+        }
+        let canonical = canonicalize_wss_relay_url(canonical_relay_url, trace_id)?;
+        Self::connect_internal_with_signer(
+            loopback_ws_url,
+            &canonical,
+            sign_nip42,
+            io_timeout,
+            trace_id,
+        )
+        .await
+    }
+
     async fn connect_internal(
         dial_url: &str,
         canonical_relay_url: &str,
@@ -233,6 +287,28 @@ impl CommunityRelayClient {
         io_timeout: Duration,
         trace_id: &str,
     ) -> Result<Self, DomainError> {
+        Self::connect_internal_with_signer(
+            dial_url,
+            canonical_relay_url,
+            |conn_url, decl_url, challenge| {
+                vault.sign_nip42_auth_with_trace(conn_url, decl_url, challenge, now_unix, trace_id)
+            },
+            io_timeout,
+            trace_id,
+        )
+        .await
+    }
+
+    async fn connect_internal_with_signer<F>(
+        dial_url: &str,
+        canonical_relay_url: &str,
+        sign_nip42: F,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Self, DomainError>
+    where
+        F: FnOnce(&str, &str, &str) -> Result<NostrEventEnvelope, DomainError>,
+    {
         let (ws, _) = tokio::time::timeout(
             io_timeout,
             connect_async_with_config(dial_url, Some(bounded_ws_config()), false),
@@ -268,17 +344,17 @@ impl CommunityRelayClient {
                     "adapter-relay-sync::community_client",
                     trace_id,
                 )
-                .with_detail("community relay did not issue valid >=16-char NIP-42 AUTH challenge"));
+                .with_detail(
+                    "community relay did not issue valid >=16-char NIP-42 AUTH challenge",
+                ));
             }
         };
 
         // Pass `canonical_relay_url` for both connected and declared (guaranteed equal to `dial_url` in prod!)
-        let auth_ev = vault.sign_nip42_auth_with_trace(
+        let auth_ev = sign_nip42(
             &client.canonical_relay_url,
             &client.canonical_relay_url,
             &challenge,
-            now_unix,
-            trace_id,
         )?;
         let auth_frame = serde_json::json!(["AUTH", auth_ev]).to_string();
         client.send_text(auth_frame, io_timeout, trace_id).await?;
@@ -456,6 +532,54 @@ impl CommunityRelayClient {
         let _ = self.ws.close(None).await;
     }
 
+    /// Sends a custom NIP-01 `REQ` filter JSON object and drains all BIP-340-verified backfill
+    /// `EVENT` frames until `EOSE` (failing closed with `RelayChannelAclDenied` on `CLOSED`).
+    pub async fn fetch_events_until_eose(
+        &mut self,
+        sub_id: &str,
+        filter: Value,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Vec<NostrEventEnvelope>, DomainError> {
+        let deadline = tokio::time::Instant::now() + io_timeout;
+        let req_frame = serde_json::json!(["REQ", sub_id, filter]).to_string();
+        self.send_text_until(req_frame, deadline, trace_id).await?;
+
+        let mut events = Vec::new();
+        loop {
+            let now_inst = tokio::time::Instant::now();
+            if now_inst >= deadline {
+                return Err(DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "adapter-relay-sync::community_client",
+                    trace_id,
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now_inst);
+            match self.next_frame(remaining, trace_id).await? {
+                RelayInboundFrame::Event {
+                    sub_id: ev_sub,
+                    event,
+                } if ev_sub == sub_id => events.push(*event),
+                RelayInboundFrame::Eose { sub_id: eose_sub } if eose_sub == sub_id => {
+                    let _ = self.close_subscription(sub_id, remaining, trace_id).await;
+                    return Ok(events);
+                }
+                RelayInboundFrame::Closed {
+                    sub_id: closed_sub,
+                    ..
+                } if closed_sub == sub_id => {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayChannelAclDenied,
+                        "adapter-relay-sync::community_client",
+                        trace_id,
+                    ));
+                }
+                _ => continue,
+            }
+        }
+    }
+
     async fn send_text(
         &mut self,
         frame: String,
@@ -600,5 +724,122 @@ fn parse_inbound_frame(raw: &str, trace_id: &str) -> Result<RelayInboundFrame, D
             "adapter-relay-sync::parse",
             trace_id,
         )),
+    }
+}
+
+/// High-level live WebSocket synchronization bridge between `AppRuntime`-signed Nostr events
+/// (Townsquare `kind: 1`, `kind: 0` profiles, `kind: 1059` NIP-17 DMs, & `kind: 9735` Zap Receipts)
+/// and an authenticated closed `NIP-42` Community Relay (`ADR-0002`, `ADR-0004`, `NEG-01`, `NEG-13`).
+pub struct AppRuntimeRelaySyncBridge {
+    client: CommunityRelayClient,
+}
+
+impl AppRuntimeRelaySyncBridge {
+    /// Connects and authenticates via production `wss://` using an `AppRuntime` NIP-42 signer closure.
+    pub async fn connect_with_signer<F>(
+        canonical_relay_url: &str,
+        sign_nip42: F,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Self, DomainError>
+    where
+        F: FnOnce(&str, &str, &str) -> Result<NostrEventEnvelope, DomainError>,
+    {
+        let client = CommunityRelayClient::connect_and_authenticate_with_signer(
+            canonical_relay_url,
+            sign_nip42,
+            io_timeout,
+            trace_id,
+        )
+        .await?;
+        Ok(Self { client })
+    }
+
+    /// Connects and authenticates over loopback `ws://127.0.0.1:<port>` for offline integration tests.
+    pub async fn connect_loopback_with_signer<F>(
+        loopback_ws_url: &str,
+        canonical_relay_url: &str,
+        sign_nip42: F,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Self, DomainError>
+    where
+        F: FnOnce(&str, &str, &str) -> Result<NostrEventEnvelope, DomainError>,
+    {
+        let client = CommunityRelayClient::connect_and_authenticate_loopback_with_signer(
+            loopback_ws_url,
+            canonical_relay_url,
+            sign_nip42,
+            io_timeout,
+            trace_id,
+        )
+        .await?;
+        Ok(Self { client })
+    }
+
+    /// Publishes an `AppRuntime`-signed `LocalCommunity` event (`kind: 0`, `1`, `1059`, `9735`, etc.)
+    /// over live `NIP-42` WebSocket after running local `NEG-01` scope validation.
+    pub async fn publish_signed_event(
+        &mut self,
+        event: &NostrEventEnvelope,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<(bool, String), DomainError> {
+        self.client
+            .publish_local_event(event, io_timeout, trace_id)
+            .await
+    }
+
+    /// Fetches all BIP-340-verified events matching a NIP-01 `REQ` filter until `EOSE`.
+    pub async fn fetch_events(
+        &mut self,
+        sub_id: &str,
+        filter: Value,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Vec<NostrEventEnvelope>, DomainError> {
+        self.client
+            .fetch_events_until_eose(sub_id, filter, io_timeout, trace_id)
+            .await
+    }
+
+    /// Opens a live channel-scoped `REQ` subscription (`#h`) directly on the bridge WebSocket.
+    pub async fn subscribe_channel(
+        &mut self,
+        sub_id: &str,
+        channel_scope: &str,
+        kinds: Option<&[u16]>,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        self.client
+            .subscribe_channel(sub_id, channel_scope, kinds, io_timeout, trace_id)
+            .await
+    }
+
+    /// Reads the next BIP-340-verified inbound Nostr protocol frame directly from the live bridge.
+    pub async fn next_frame(
+        &mut self,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<RelayInboundFrame, DomainError> {
+        self.client.next_frame(io_timeout, trace_id).await
+    }
+
+    /// Sends `["CLOSE", sub_id]` directly over the bridge WebSocket.
+    pub async fn close_subscription(
+        &mut self,
+        sub_id: &str,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        self.client
+            .close_subscription(sub_id, io_timeout, trace_id)
+            .await
+    }
+
+    /// Gracefully closes the underlying WebSocket bridge.
+    pub async fn close(self) {
+        self.client.close().await;
     }
 }

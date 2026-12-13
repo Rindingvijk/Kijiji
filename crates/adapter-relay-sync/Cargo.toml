@@ -18,9 +18,12 @@ serde_json.workspace = true
 
 [dev-dependencies]
 core-custody = { path = "../core-custody", features = ["test-fast-kdf"] }
+app-runtime = { path = "../app-runtime", features = ["test-ffi-harness"] }
 relay-server = { path = "../../services/relay-server" }
 test-doubles = { path = "../test-doubles" }
 axum = { version = "0.8", features = ["ws"] }
+sha2.workspace = true
+hex.workspace = true
 
 [lints]
 workspace = true

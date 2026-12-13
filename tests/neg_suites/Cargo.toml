@@ -10,8 +10,21 @@ core-types = { path = "../../crates/core-types" }
 core-ports = { path = "../../crates/core-ports" }
 core-redaction = { path = "../../crates/core-redaction" }
 core-protocol-engine = { path = "../../crates/core-protocol-engine" }
+core-custody = { path = "../../crates/core-custody", features = ["test-fast-kdf"] }
+adapter-admission = { path = "../../crates/adapter-admission" }
+adapter-wallet-spark = { path = "../../crates/adapter-wallet-spark" }
 adapter-push-allowlist = { path = "../../crates/adapter-push-allowlist" }
+relay-server = { path = "../../services/relay-server" }
 test-doubles = { path = "../../crates/test-doubles" }
+axum = { version = "0.8", features = ["ws"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+sha2.workspace = true
+hex.workspace = true
 serde_json.workspace = true
 
 [lints]

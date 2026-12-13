@@ -97,3 +97,20 @@ pub const REQUIRED_SUPPORTED_NIPS: &[u16] = &[
 
 /// Canonical NIP-11 circular economy profile version.
 pub const CIRCULAR_ECONOMY_PROFILE_VERSION: &str = "1.0";
+
+/// Configurable mockup/placeholder default shared fallback LNURL domain for communities
+/// without a custom domain yet (NOT a real owned production domain — override via NIP-11/config).
+pub const DEFAULT_FALLBACK_LNURL_DOMAIN: &str = "kijiji.app";
+
+/// Handle registration length bounds (`3..=32` lowercase ASCII `a-z0-9._-`).
+pub const HANDLE_MIN_LEN: usize = 3;
+pub const HANDLE_MAX_LEN: usize = 32;
+
+/// Default handle reservation TTL while `WalletBackupState == LockedUnbacked` (7 days).
+pub const DEFAULT_HANDLE_RESERVATION_TTL_SECONDS: u64 = 7 * 86_400;
+
+/// Post-release cooldown tombstone duration for privileged (`VerifiedMerchant`/`Steward`) handles (30 days).
+pub const PRIVILEGED_HANDLE_COOLDOWN_SECONDS: u64 = 30 * 86_400;
+
+/// Maximum handle renames per 30-day rolling window for `Neighbor`+ members (`ProbationMember` = 0).
+pub const MAX_HANDLE_RENAMES_PER_30D: u32 = 2;

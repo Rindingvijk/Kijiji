@@ -24,9 +24,13 @@ core-ports = { path = "../core-ports" }
 core-redaction = { path = "../core-redaction" }
 core-protocol-engine = { path = "../core-protocol-engine" }
 core-custody = { path = "../core-custody" }
+adapter-admission = { path = "../adapter-admission" }
 adapter-wallet-spark = { path = "../adapter-wallet-spark" }
 adapter-merchant-delegation = { path = "../adapter-merchant-delegation" }
 getrandom = "0.2"
+k256 = { version = "0.13", default-features = false, features = ["schnorr", "ecdsa", "sha256"] }
+sha2.workspace = true
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true

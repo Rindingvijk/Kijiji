@@ -101,6 +101,7 @@ async fn main() -> ExitCode {
             local_currency: env::var("PCA_LOCAL_CURRENCY").unwrap_or_else(|_| "KES".to_string()),
             public_classroom_preview_refs: vec![],
         },
+        lnurl_profile: None,
     };
 
     let pool = match init_sqlite_pool(&db_url).await {
@@ -131,7 +132,13 @@ async fn main() -> ExitCode {
         emit_boot_error(ErrorCode::RelayUnreachable, "failed binding TCP listener");
         return ExitCode::FAILURE;
     };
-    if axum::serve(listener, app).await.is_err() {
+    if axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .is_err()
+    {
         emit_boot_error(ErrorCode::RelayUnreachable, "Axum server exited with error");
         return ExitCode::FAILURE;
     }

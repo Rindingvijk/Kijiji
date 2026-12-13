@@ -5,7 +5,10 @@
 
 use core_ports::{ExchangeRateSnapshot, WalletActivityRecord};
 use core_protocol_engine::commerce::{classify_rate_freshness, convert_sats_to_fiat_minor};
-use core_types::{DomainError, RateFreshnessBand, WalletBackupState};
+use core_types::{
+    CommunityLnurlMode, CommunityRole, DomainError, LightningAddressState, NostrEventEnvelope,
+    NostrProfileMetadata, ProfileSlot, RateFreshnessBand, WalletBackupState,
+};
 use serde::{Deserialize, Serialize};
 
 /// Strictly Zero-GPS city-level ambient weather code (`NEG-05` — never stores GPS/lat/lon).
@@ -133,4 +136,73 @@ pub fn build_home_snapshot(
         next_event_title: next_event_title.to_string(),
         latest_news_title: latest_news_title.to_string(),
     })
+}
+
+/// Read-only joined community descriptor DTO returned by `join_community_with_invite`,
+/// `switch_active_community`, and `pca_runtime_query_profile_state_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityStateDto {
+    pub community_id: String,
+    pub name: String,
+    pub relay_url: String,
+    pub blossom_url: String,
+    pub lnurl_domain: String,
+    pub address_rail_mode: CommunityLnurlMode,
+    pub fiat_currency: String,
+    pub city_weather_code: CityWeatherCode,
+    pub role: CommunityRole,
+}
+
+/// Read-only snapshot of a single profile slot (`Personal` or `Shop`) + bound Lightning Address state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSlotSnapshotDto {
+    pub slot: ProfileSlot,
+    pub is_shop_profile: bool,
+    pub pubkey: Option<String>,
+    pub pubkey_hex64: Option<String>,
+    pub handle: Option<String>,
+    pub domain: String,
+    pub lud16: Option<String>,
+    pub reserved_lud16: Option<String>,
+    pub state: LightningAddressState,
+    pub lud16_state: LightningAddressState,
+    pub address_state: LightningAddressState,
+    pub address_rail_mode: CommunityLnurlMode,
+    pub payout_target_changed_at_unix: Option<i64>,
+    pub payout_target_changed_recently: bool,
+    pub display_name: String,
+    pub about: String,
+    pub picture_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub website: Option<String>,
+    pub neighborhood_label: Option<String>,
+    pub nip05: Option<String>,
+    pub linked_shop_pubkey: Option<String>,
+    pub linked_owner_pubkey: Option<String>,
+    pub metadata: NostrProfileMetadata,
+    pub signed_event: Option<NostrEventEnvelope>,
+}
+
+/// Full read-only Profile & Multi-Community state snapshot returned over C-ABI FFI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileStateSnapshotDto {
+    pub personal_profile: ProfileSlotSnapshotDto,
+    pub shop_profile: ProfileSlotSnapshotDto,
+    pub active_community: CommunityStateDto,
+    pub communities: Vec<CommunityStateDto>,
+}
+
+/// Volatile NIP-17 (`kind: 14` + `kind: 1059` gift wrap) DM record projected by `pca_runtime_query_private_dms_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateDmRecordDto {
+    pub id: String,
+    pub sender_pubkey: String,
+    pub recipient_pubkey: String,
+    pub content: String,
+    pub created_at_unix: i64,
+    pub timestamp_unix: i64,
+    pub protocol: String,
+    pub inner_kind: u16,
+    pub wrap_kind: u16,
+    pub gift_wrap_event: NostrEventEnvelope,
 }

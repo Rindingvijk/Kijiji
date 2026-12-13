@@ -54,6 +54,7 @@ async fn dual_scope_client_authenticates_publishes_streams_live_closed_and_block
             local_currency: "KES".to_string(),
             public_classroom_preview_refs: vec!["btc-101".to_string()],
         },
+        lnurl_profile: None,
     };
 
     let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
