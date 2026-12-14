@@ -297,6 +297,10 @@ void main() {
     );
     expect(
       find.byKey(const Key('public_profile_pay_shop_btn')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const Key('public_profile_pay_btn')),
       findsOneWidget,
     );
 

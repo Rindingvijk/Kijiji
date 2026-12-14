@@ -43,6 +43,55 @@ Future<T?> showRoundedCommunitySheet<T>({
   );
 }
 
+/// Expandable modal bottom-sheet launcher (`useSafeArea: false`, transparent scaffold)
+/// for `DraggableScrollableSheet` surfaces (e.g., `PublicProfileSheet`) that smoothly
+/// interpolate top corner radius `28px -> 0px` and bleed their cover banner cleanly
+/// into the top safe-area inset at `100%` full-screen extent.
+Future<T?> showExpandableCommunitySheet<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+  bool isDismissible = true,
+  bool enableDrag = true,
+}) {
+  // Capture ambient top padding as fallback; inside `builder(sheetContext)`,
+  // compute `liveTop` dynamically so portrait<->landscape rotations update
+  // the status-bar inset cleanly even after `useSafeArea: false` strips top padding.
+  final double outerPaddingTop = MediaQuery.paddingOf(context).top;
+
+  return showModalBottomSheet<T>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: false,
+    isDismissible: isDismissible,
+    enableDrag: enableDrag,
+    backgroundColor: Colors.transparent,
+    elevation: 0,
+    builder: (BuildContext sheetContext) {
+      final MediaQueryData sheetMedia = MediaQuery.of(sheetContext);
+      final double viewTopLogical =
+          (View.maybeOf(sheetContext)?.viewPadding.top ?? 0.0) /
+              sheetMedia.devicePixelRatio;
+      final double liveTop = sheetMedia.viewPadding.top > 0.0
+          ? sheetMedia.viewPadding.top
+          : (viewTopLogical > 0.0 ? viewTopLogical : outerPaddingTop);
+      if (liveTop <= 0.0 || sheetMedia.padding.top >= liveTop) {
+        return builder(sheetContext);
+      }
+      return MediaQuery(
+        data: sheetMedia.copyWith(
+          padding: sheetMedia.padding.copyWith(top: liveTop),
+          viewPadding: sheetMedia.viewPadding.copyWith(
+            top: liveTop > sheetMedia.viewPadding.top
+                ? liveTop
+                : sheetMedia.viewPadding.top,
+          ),
+        ),
+        child: builder(sheetContext),
+      );
+    },
+  );
+}
+
 /// Reusable modal sheet layout frame with:
 /// - `ClipRRect` top `28px` rounded corners
 /// - `ConstrainedBox(maxHeight: 0.90 * screenH)`
@@ -60,6 +109,8 @@ class RoundedSheetFrame extends StatelessWidget {
     this.footer,
     this.backgroundColor = BitcoinBabiesTokens.surfaceCardWhite,
     this.maxHeightFraction = 0.90,
+    this.topRadius = BitcoinBabiesTokens.sheetTopRadius,
+    this.expandBody = false,
     this.showDragHandle = true,
     this.showCloseButton = true,
     this.closeButtonKey,
@@ -81,6 +132,8 @@ class RoundedSheetFrame extends StatelessWidget {
   final Widget? footer;
   final Color backgroundColor;
   final double maxHeightFraction;
+  final double topRadius;
+  final bool expandBody;
   final bool showDragHandle;
   final bool showCloseButton;
   final Key? closeButtonKey;
@@ -106,15 +159,16 @@ class RoundedSheetFrame extends StatelessWidget {
         );
 
     return ClipRRect(
-      borderRadius: const BorderRadius.vertical(
-        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+      clipBehavior: Clip.antiAlias,
+      borderRadius: BorderRadius.vertical(
+        top: Radius.circular(topRadius),
       ),
       child: Material(
         color: backgroundColor,
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: screenH * maxHeightFraction),
           child: Column(
-            mainAxisSize: MainAxisSize.min,
+            mainAxisSize: expandBody ? MainAxisSize.max : MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
               if (showDragHandle)
@@ -212,6 +266,8 @@ class RoundedSheetFrame extends StatelessWidget {
                     child: child,
                   ),
                 )
+              else if (expandBody)
+                Expanded(child: child)
               else
                 Flexible(child: child),
               if (footer != null)

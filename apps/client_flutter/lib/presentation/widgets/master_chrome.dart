@@ -13,11 +13,16 @@ import '../theme.dart';
 import 'handsaw_icon.dart';
 import 'rain_cloud_icon.dart';
 
+final RegExp _weatherCodeDelimiterPattern = RegExp(r'[\s_-]+');
+
+String _normalizeWeatherCode(String raw) =>
+    raw.trim().toLowerCase().replaceAll(_weatherCodeDelimiterPattern, '_');
+
 /// Maps Zero-GPS community-level weather codes (`SEC-P1-002`) to clean vector `IconData`
 /// across the 5 canonical conditions (note: [buildWeatherIconWidget] renders custom
 /// [RainCloudIcon] for rainy conditions).
 IconData weatherIconForCode(String cityWeatherCode) {
-  switch (cityWeatherCode.trim().toLowerCase()) {
+  switch (_normalizeWeatherCode(cityWeatherCode)) {
     case 'sunny':
     case 'clear':
       return Icons.wb_sunny_outlined;
@@ -44,7 +49,7 @@ IconData weatherIconForCode(String cityWeatherCode) {
 
 /// Plain-language condition label for accessibility announcements.
 String weatherConditionLabel(String cityWeatherCode) {
-  switch (cityWeatherCode.trim().toLowerCase()) {
+  switch (_normalizeWeatherCode(cityWeatherCode)) {
     case 'sunny':
     case 'clear':
       return 'Sunny';
@@ -77,7 +82,7 @@ Widget buildWeatherIconWidget(
   Color color = BitcoinBabiesTokens.accentBitcoin,
   double size = 20.0,
 }) {
-  switch (cityWeatherCode.trim().toLowerCase()) {
+  switch (_normalizeWeatherCode(cityWeatherCode)) {
     case 'sunny':
     case 'clear':
       return Icon(

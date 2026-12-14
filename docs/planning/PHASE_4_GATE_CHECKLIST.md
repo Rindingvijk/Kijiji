@@ -40,15 +40,14 @@
 
 ---
 
-## 3. Parked Product & UX Backlog (Post-Phase-4 / Pre-Launch Finetune Round 3)
+## 3. Completed Post-Slice-6 Polish (Finetune Round 3)
 
-Captured directly from Human Operator testing feedback (2026-12-14) so it is prioritized cleanly alongside Phase 5 without losing momentum on the roadmap:
-1. **Public Profile Sheet (`public_profile_sheet.dart`) Calm Layout & Slide-to-Full-Screen:**
-   - Reduce visual crowding on merchant/member Nostr profiles (declutter stacked badge/pill/CTA rows and avoid redundant `Pay Shop` + `Zap / Pay` duplication).
-   - Place a calm, compact action/badge strip right along the **cover-to-white transition next to the profile avatar** (e.g., `Verified Merchant` badge or compact `Follow · Message · Zap` row).
-   - Upgrade the modal slide-up sheet to an expandable **`DraggableScrollableSheet`** that opens cleanly as a slide sheet and smoothly expands all the way to **100% full-screen** when dragged upward, revealing a top-left **`←` Back button** in full-screen state to return cleanly to the previous screen.
-2. **Optional Promotion of `BUG-DRYRUN-0001` Weather Delimiter Fix:**
-   - The 11-LOC Tier-3 fix (`_normalizeWeatherCode` handling `'partly-cloudy'` / `'clear-night'`) proven in the isolated R3 dry-run can optionally be applied to `master_chrome.dart` during Finetune Round 3.
+Both items captured from Human Operator testing feedback (2026-12-14) were completed and independently verified (`PASS` across `security-auditor`, `code-reviewer`, and `qa-strategist` in [`sec-phase4-finetune-r3-gate.md`](../reviews/sec-phase4-finetune-r3-gate.md), [`cr-phase4-finetune-r3-gate.md`](../reviews/cr-phase4-finetune-r3-gate.md), and [`qa-phase4-finetune-r3-gate.md`](../reviews/qa-phase4-finetune-r3-gate.md)):
+1. **Public Profile Sheet (`public_profile_sheet.dart`) Calm Layout & Slide-to-Full-Screen — DONE:**
+   - Decluttered cover-to-white action strip right next to the avatar (`Follow` · circular `Message` · `#F7931A` `Zap`/`Pay` · `⋯` menu for `Copy Profile ID (npub)` & 2-tap confidential `Report Profile`), single calm location + `44dp` copyable Lightning Address meta line, redundant black `Pay Shop` button removed, and strict cryptographic pubkey attribution (`SEC-R3-01`/`SEC-R3-02`).
+   - Expandable `DraggableScrollableSheet` (`0.82 ↔ 1.0`, `28px → 0px` top radius, dynamic safe-area bleed, top-left `←` Back button with `_profileHistory` & `PopScope` + 1-tap expand/collapse parity).
+2. **`BUG-DRYRUN-0001` Weather Delimiter Fix (`master_chrome.dart`) — DONE:**
+   - Promoted `_normalizeWeatherCode` (`RegExp(r'[\s_-]+')`) so hyphen/space/mixed weather codes (`'partly-cloudy'`, `'clear-night'`, `'partly _ cloudy'`) resolve cleanly.
 
 ---
 
