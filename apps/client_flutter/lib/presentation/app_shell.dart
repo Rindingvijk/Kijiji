@@ -6,6 +6,8 @@
 /// Strictly Tier 3 (`CR-S0-02` / `DAG-03`): ZERO imports of `lib/core/security/` or `dart:ffi`.
 /// Routes 100% of domain, wallet, backup, and Web Companion operations through `AppRuntimeFacade`.
 
+import 'dart:typed_data' show Uint8List;
+
 import 'package:cupertino_ui/cupertino_ui.dart'
     show GlobalCupertinoLocalizations;
 import 'package:flutter_localizations/flutter_localizations.dart'
@@ -53,7 +55,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   late AppLanguage _language = widget.initialLanguage;
   AppTab _activeTab = AppTab.home;
   TownsquareScope _townsquareScope = TownsquareScope.community;
+  TownsquareScope _lastFeedScope = TownsquareScope.community;
   TownsquareFilter _townsquareFilter = TownsquareFilter.all;
+  InternationalFilter _internationalFilter = InternationalFilter.all;
   MarketSection _marketSection = MarketSection.products;
   String _marketQuery = '';
   bool _hideBalance = false;
@@ -163,13 +167,19 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   elevation: 4,
                   shape: const CircleBorder(),
                   tooltip: _activeTab == AppTab.market
-                      ? 'Add Product or Discount'
-                      : 'New Note',
+                      ? 'Add Listing'
+                      : (_townsquareScope == TownsquareScope.dms
+                            ? 'New Chat'
+                            : 'New Post'),
                   onPressed: () {
                     if (_activeTab == AppTab.market) {
-                      _openMarketAddProductSheet(context);
+                      _openMarketAddProductSheet(context, snapshot);
                     } else if (_activeTab == AppTab.townsquare) {
-                      _openTownsquareComposeSheet(context, snapshot);
+                      if (_townsquareScope == TownsquareScope.dms) {
+                        _openPrivateDmsSheet(context, initialPeerPubkey: null);
+                      } else {
+                        _openTownsquareComposeSheet(context, snapshot);
+                      }
                     }
                   },
                   child: const Icon(Icons.add, size: 26),
@@ -218,7 +228,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       case AppTab.classroom:
         return _buildClassroomHeaderContent(snapshot);
       case AppTab.townsquare:
-        return _buildTownsquareHeaderContent(snapshot);
+        return _buildTownsquareHeaderContent(context, snapshot);
       case AppTab.workshop:
         return _buildWorkshopHeaderContent();
       case AppTab.wallet:
@@ -484,90 +494,336 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     );
   }
 
-  Widget _buildTownsquareHeaderContent(HomeSnapshot snapshot) {
+  Widget _buildTownsquareHeaderContent(
+    BuildContext context,
+    HomeSnapshot snapshot,
+  ) {
+    final double screenWidth = MediaQuery.sizeOf(context).width;
+    final bool compact = screenWidth < 356;
+    final bool isDmsActive = _townsquareScope == TownsquareScope.dms;
+    final int unreadCount = widget.facade
+        .loadPrivateDms()
+        .where((PrivateDmMessage m) => !m.isOutgoing)
+        .length;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Container(
-          key: const Key('townsquare_scope_switcher'),
-          padding: const EdgeInsets.all(3),
-          decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.surfaceEspressoElevated,
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Row(
-            children: <Widget>[
-              _buildDarkSegmentPill(
-                label: 'Community',
-                selected: _townsquareScope == TownsquareScope.community,
-                onTap: () => setState(
-                  () => _townsquareScope = TownsquareScope.community,
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: Container(
+                key: const Key('townsquare_scope_switcher'),
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: BitcoinBabiesTokens.surfaceEspressoElevated,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  children: <Widget>[
+                    _buildDarkSegmentPill(
+                      key: const Key('townsquare_scope_community'),
+                      label: snapshot.communityShortName,
+                      selected: _townsquareScope == TownsquareScope.community,
+                      fontSize: compact ? 11.5 : 12.0,
+                      minHeight: 38,
+                      onTap: () => setState(() {
+                        _townsquareScope = TownsquareScope.community;
+                        _lastFeedScope = TownsquareScope.community;
+                      }),
+                    ),
+                    _buildDarkSegmentPill(
+                      key: const Key('townsquare_scope_international'),
+                      label: 'International',
+                      selected:
+                          _townsquareScope == TownsquareScope.international,
+                      fontSize: compact ? 11.5 : 12.0,
+                      minHeight: 38,
+                      onTap: () => setState(() {
+                        _townsquareScope = TownsquareScope.international;
+                        _lastFeedScope = TownsquareScope.international;
+                      }),
+                    ),
+                  ],
                 ),
               ),
-              _buildDarkSegmentPill(
-                label: 'International',
-                selected: _townsquareScope == TownsquareScope.international,
-                onTap: () => setState(
-                  () => _townsquareScope = TownsquareScope.international,
-                ),
-              ),
-              _buildDarkSegmentPill(
-                label: 'DMs',
-                selected: _townsquareScope == TownsquareScope.dms,
-                onTap: () =>
-                    setState(() => _townsquareScope = TownsquareScope.dms),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 10),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: TownsquareFilter.values.map((TownsquareFilter f) {
-              final bool selected = _townsquareFilter == f;
-              final String label = switch (f) {
-                TownsquareFilter.all => 'All',
-                TownsquareFilter.discounts => 'Discounts',
-                TownsquareFilter.photos => 'Photos',
-                TownsquareFilter.events => 'Events',
-              };
-              return Padding(
-                padding: const EdgeInsetsDirectional.only(end: 8),
+            ),
+            const SizedBox(width: 8),
+            Semantics(
+              button: true,
+              selected: isDmsActive,
+              label: unreadCount > 0
+                  ? 'Direct messages, $unreadCount unread'
+                  : 'Direct messages',
+              child: Tooltip(
+                message: 'Direct messages',
                 child: Material(
-                  color: selected
+                  color: isDmsActive
                       ? BitcoinBabiesTokens.accentBitcoin
                       : BitcoinBabiesTokens.surfaceEspressoElevated,
                   borderRadius: BorderRadius.circular(999),
                   child: InkWell(
-                    key: Key('townsquare_filter_${f.name}'),
-                    onTap: () => setState(() => _townsquareFilter = f),
+                    key: const Key('townsquare_dms_btn'),
+                    onTap: () {
+                      setState(() {
+                        if (_townsquareScope != TownsquareScope.dms) {
+                          _lastFeedScope = _townsquareScope;
+                        }
+                        _townsquareScope = TownsquareScope.dms;
+                      });
+                    },
                     borderRadius: BorderRadius.circular(999),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
                       ),
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        softWrap: false,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w800,
-                          color: selected
-                              ? BitcoinBabiesTokens.surfaceEspresso
-                              : BitcoinBabiesTokens.inkOnEspresso,
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: compact ? 10 : 12,
+                          vertical: 10,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.chat_bubble_outline,
+                              size: compact ? 18 : 17,
+                              color: isDmsActive
+                                  ? BitcoinBabiesTokens.surfaceEspresso
+                                  : BitcoinBabiesTokens.inkOnEspresso,
+                            ),
+                            if (!compact) ...<Widget>[
+                              const SizedBox(width: 5),
+                              Text(
+                                'DMs',
+                                maxLines: 1,
+                                softWrap: false,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w800,
+                                  color: isDmsActive
+                                      ? BitcoinBabiesTokens.surfaceEspresso
+                                      : BitcoinBabiesTokens.inkOnEspresso,
+                                ),
+                              ),
+                            ],
+                            if (unreadCount > 0) ...<Widget>[
+                              const SizedBox(width: 4),
+                              Container(
+                                key: const Key('townsquare_dms_unread_badge'),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: isDmsActive
+                                      ? BitcoinBabiesTokens.surfaceEspresso
+                                      : BitcoinBabiesTokens.accentBitcoin,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  '$unreadCount',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w800,
+                                    color: isDmsActive
+                                        ? const Color(0xFFFFFFFF)
+                                        : BitcoinBabiesTokens.surfaceEspresso,
+                                    fontFeatures:
+                                        BitcoinBabiesTokens.tabularFigures,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
                       ),
                     ),
                   ),
                 ),
-              );
-            }).toList(),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        if (_townsquareScope == TownsquareScope.community)
+          SingleChildScrollView(
+            key: const Key('townsquare_community_filters'),
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: TownsquareFilter.values.map((TownsquareFilter f) {
+                final bool selected = _townsquareFilter == f;
+                final String label = switch (f) {
+                  TownsquareFilter.all => 'All',
+                  TownsquareFilter.discounts => 'Discounts',
+                  TownsquareFilter.photos => 'Photos',
+                  TownsquareFilter.events => 'Events',
+                };
+                return _buildTownsquareFilterChip(
+                  key: Key('townsquare_filter_${f.name}'),
+                  label: label,
+                  selected: selected,
+                  onTap: () => setState(() => _townsquareFilter = f),
+                );
+              }).toList(),
+            ),
+          )
+        else if (_townsquareScope == TownsquareScope.international)
+          SingleChildScrollView(
+            key: const Key('townsquare_international_filters'),
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: <Widget>[
+                _buildTownsquareFilterChip(
+                  key: const Key('townsquare_intl_filter_all'),
+                  label: 'All',
+                  selected: _internationalFilter == InternationalFilter.all,
+                  onTap: () => setState(
+                    () => _internationalFilter = InternationalFilter.all,
+                  ),
+                ),
+                _buildTownsquareFilterChip(
+                  key: const Key('townsquare_intl_filter_following'),
+                  label: 'Following',
+                  selected:
+                      _internationalFilter == InternationalFilter.following,
+                  onTap: () => setState(
+                    () => _internationalFilter = InternationalFilter.following,
+                  ),
+                ),
+                _buildTownsquareFilterChip(
+                  key: const Key('townsquare_intl_filter_trending'),
+                  label: 'Trending',
+                  selected:
+                      _internationalFilter == InternationalFilter.trending,
+                  onTap: () => setState(
+                    () => _internationalFilter = InternationalFilter.trending,
+                  ),
+                ),
+                _buildTownsquareFilterChip(
+                  key: const Key('townsquare_intl_filter_24h'),
+                  label: '24h',
+                  selected:
+                      _internationalFilter == InternationalFilter.last24h,
+                  onTap: () => setState(
+                    () => _internationalFilter = InternationalFilter.last24h,
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          Row(
+            key: const Key('townsquare_dms_inbox_bar'),
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: <Widget>[
+              Material(
+                color: BitcoinBabiesTokens.surfaceEspressoElevated,
+                borderRadius: BorderRadius.circular(999),
+                child: InkWell(
+                  key: const Key('townsquare_dms_back_to_feed_btn'),
+                  onTap: () => setState(() => _townsquareScope = _lastFeedScope),
+                  borderRadius: BorderRadius.circular(999),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 44),
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.arrow_back,
+                            size: 15,
+                            color: BitcoinBabiesTokens.inkOnEspresso,
+                          ),
+                          SizedBox(width: 5),
+                          Text(
+                            'Back to Feed',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              color: BitcoinBabiesTokens.inkOnEspresso,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              const Flexible(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(
+                      Icons.lock_outline,
+                      size: 14,
+                      color: BitcoinBabiesTokens.accentBitcoin,
+                    ),
+                    SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        'Private Inbox',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+      ],
+    );
+  }
+
+  Widget _buildTownsquareFilterChip({
+    required Key key,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(end: 8),
+      child: Material(
+        color: selected
+            ? BitcoinBabiesTokens.accentBitcoin
+            : BitcoinBabiesTokens.surfaceEspressoElevated,
+        borderRadius: BorderRadius.circular(999),
+        child: InkWell(
+          key: key,
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(999),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: 6,
+            ),
+            child: Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w800,
+                color: selected
+                    ? BitcoinBabiesTokens.surfaceEspresso
+                    : BitcoinBabiesTokens.inkOnEspresso,
+              ),
+            ),
           ),
         ),
-      ],
+      ),
     );
   }
 
@@ -675,76 +931,45 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: <Widget>[
-            Flexible(
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 5,
-                ),
-                decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceEspressoElevated,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Icon(
-                      Icons.verified_user_outlined,
-                      size: 14,
-                      color: BitcoinBabiesTokens.accentBitcoin,
+            Expanded(
+              child: Directionality(
+                textDirection: TextDirection.ltr,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text(
+                    _hideBalance
+                        ? '•••••• sats'
+                        : '${formatGroupedInt(snapshot.balanceSats)} sats',
+                    key: const Key('wallet_tab_balance_ltr'),
+                    style: const TextStyle(
+                      fontSize: 26,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFFFFFFFF),
+                      letterSpacing: -0.4,
+                      fontFeatures: BitcoinBabiesTokens.tabularFigures,
                     ),
-                    SizedBox(width: 4),
-                    Flexible(
-                      child: Text(
-                        'Self-Custody Bitcoin',
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.inkOnEspresso,
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
-            const SizedBox(width: 8),
             IconButton(
-              tooltip: 'Toggle Hide Balance',
-              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+              key: const Key('wallet_hide_balance_toggle'),
+              tooltip: _hideBalance ? 'Show balance' : 'Hide balance',
+              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
               padding: EdgeInsets.zero,
               icon: Icon(
                 _hideBalance
                     ? Icons.visibility_off_outlined
                     : Icons.visibility_outlined,
                 color: BitcoinBabiesTokens.inkOnEspresso,
-                size: 20,
+                size: 21,
               ),
               onPressed: () => setState(() => _hideBalance = !_hideBalance),
             ),
           ],
-        ),
-        const SizedBox(height: 6),
-        Directionality(
-          textDirection: TextDirection.ltr,
-          child: Text(
-            _hideBalance
-                ? '•••••• sats'
-                : '${formatGroupedInt(snapshot.balanceSats)} sats',
-            key: const Key('wallet_tab_balance_ltr'),
-            style: const TextStyle(
-              fontSize: 26,
-              fontWeight: FontWeight.w800,
-              color: Color(0xFFFFFFFF),
-              letterSpacing: -0.4,
-              fontFeatures: BitcoinBabiesTokens.tabularFigures,
-            ),
-          ),
         ),
         if (balanceFiat != null)
           Directionality(
@@ -799,7 +1024,6 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 context,
                 snapshot: snapshot,
                 mode: BitcoinAmountSheetMode.receive,
-                initialOnChainTab: true,
               ),
             ),
           ],
@@ -916,6 +1140,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     required String label,
     required bool selected,
     required VoidCallback onTap,
+    double fontSize = 12,
+    double minHeight = 0,
   }) {
     return Expanded(
       child: Material(
@@ -925,20 +1151,25 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           key: key,
           onTap: onTap,
           borderRadius: BorderRadius.circular(999),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
-            child: Text(
-              label,
-              textAlign: TextAlign.center,
-              maxLines: 1,
-              softWrap: false,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w800,
-                color: selected
-                    ? BitcoinBabiesTokens.surfaceEspresso
-                    : BitcoinBabiesTokens.inkOnEspresso,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: minHeight),
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+                child: Text(
+                  label,
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: fontSize,
+                    fontWeight: FontWeight.w800,
+                    color: selected
+                        ? BitcoinBabiesTokens.surfaceEspresso
+                        : BitcoinBabiesTokens.inkOnEspresso,
+                  ),
+                ),
               ),
             ),
           ),
@@ -1051,7 +1282,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           section: _marketSection,
           searchQuery: _marketQuery,
           snapshot: snapshot,
-          products: widget.facade.loadMarketProducts(),
+          products: widget.facade.loadMarketListings(),
           merchants: widget.facade.loadMarketMerchants(),
           onPayProduct: (MarketProductItem item) {
             final UserProfileModel? merchantProfile =
@@ -1091,10 +1322,16 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         return TownsquareTabBody(
           scope: _townsquareScope,
           filter: _townsquareFilter,
+          internationalFilter: _internationalFilter,
           language: _language,
           posts: widget.facade.loadTownsquareFeed(scope: _townsquareScope),
           savedPostIds: _savedPostIds,
           rsvpEventIds: _rsvpEventIds,
+          nowUnix: snapshot.nowUnix,
+          isFollowingPubkey: widget.facade.isFollowingPubkey,
+          onShowAllInternational: () => setState(
+            () => _internationalFilter = InternationalFilter.all,
+          ),
           privateDms: _townsquareScope == TownsquareScope.dms
               ? widget.facade.loadPrivateDms()
               : const <PrivateDmMessage>[],
@@ -1184,6 +1421,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           snapshot: snapshot,
           showDockLabels: _showDockLabels,
           language: _language,
+          facade: widget.facade,
+          onStateChanged: () => setState(() {}),
           activeCommunity: widget.facade.loadActiveCommunity(),
           isWebSurface: widget.facade.isWebSurface,
           onLockAndWipeWebSession: widget.facade.isWebSurface
@@ -1197,6 +1436,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                     _marketQuery = '';
                     _marketSearchController.clear();
                     _activeTab = AppTab.home;
+                    _townsquareScope = TownsquareScope.community;
+                    _lastFeedScope = TownsquareScope.community;
+                    _townsquareFilter = TownsquareFilter.all;
+                    _internationalFilter = InternationalFilter.all;
                     _hideBalance = false;
                   });
                 }
@@ -1299,6 +1542,36 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       facade: widget.facade,
       initialPeerPubkey: initialPeerPubkey,
       onMessageSent: () => setState(() {}),
+      onOpenBackupKit: () =>
+          _openSovereignBackupSheet(context, widget.facade.loadHomeSnapshot()),
+      onPayPaymentRequest: ({
+        required String invoice,
+        required int verifiedAmountSats,
+        required String peerDisplayName,
+        String? note,
+      }) {
+        return showBitcoinAmountSheet(
+          context: context,
+          mode: BitcoinAmountSheetMode.send,
+          facade: widget.facade,
+          snapshot: widget.facade.loadHomeSnapshot(),
+          recipientTarget: invoice,
+          recipientDisplayName: peerDisplayName,
+          itemTitle: note,
+          initialAmountSats: verifiedAmountSats,
+          lockAmountToInvoice: true,
+          onStateChanged: () => setState(() {}),
+          onOpenBackupKit: () => _openSovereignBackupSheet(
+            context,
+            widget.facade.loadHomeSnapshot(),
+          ),
+        ).then((WalletOperationResult? result) {
+          if (mounted && result != null) {
+            setState(() => _lastWalletOperation = result);
+          }
+          return result;
+        });
+      },
     ).ignore();
   }
 
@@ -1384,6 +1657,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       onStateChanged: () => setState(() {}),
       onOpenBackupKit: () =>
           _openSovereignBackupSheet(context, widget.facade.loadHomeSnapshot()),
+      onOpenProfiles: () => _openProfilesSettingsSheet(context),
+      onOpenDmThread: (String peerPubkey) =>
+          _openPrivateDmsSheet(context, initialPeerPubkey: peerPubkey),
       onRequestCommunitySwitch: (CrossCommunitySwitchHint hint) {
         _openCommunitiesRelaysSheet(
           context,
@@ -1430,26 +1706,42 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     ).ignore();
   }
 
-  void _openMarketAddProductSheet(BuildContext context) {
+  void _openMarketAddProductSheet(
+    BuildContext context,
+    HomeSnapshot snapshot,
+  ) {
     showMarketAddProductSheet(
       context: context,
-      onAddProduct: ({
-        required String name,
+      snapshot: snapshot,
+      onPublishListing: ({
+        required String title,
+        required String description,
         required int priceSats,
-        required String category,
-        required bool hasTenPercentDeal,
+        required String priceAmountStr,
+        required String currency,
+        String? category,
+        String? discountLabel,
+        Uint8List? photoBytes,
       }) {
-        setState(() {
-          widget.facade.addMarketProduct(
-            name: name,
-            priceSats: priceSats,
-            category: category,
-            hasTenPercentDeal: hasTenPercentDeal,
-          );
-          _marketSection = MarketSection.products;
-          _marketQuery = '';
-          _marketSearchController.clear();
-        });
+        final MarketListingPublishResult res =
+            widget.facade.publishMarketListing(
+          title: title,
+          description: description,
+          priceSats: priceSats,
+          priceAmountStr: priceAmountStr,
+          currency: currency,
+          category: category,
+          discountLabel: discountLabel,
+          photoBytes: photoBytes,
+        );
+        if (res.success) {
+          setState(() {
+            _marketSection = MarketSection.products;
+            _marketQuery = '';
+            _marketSearchController.clear();
+          });
+        }
+        return res;
       },
     ).ignore();
   }

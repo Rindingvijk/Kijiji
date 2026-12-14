@@ -247,12 +247,22 @@ void main() {
     );
     await tester.enterText(
       find.byKey(const Key('market_product_price_input')),
-      '4500',
+      '450',
     );
-    await tester.tap(find.byKey(const Key('market_cat_Craft')));
-    await tester.tap(find.byKey(const Key('market_deal_switch')));
+    await tester.ensureVisible(find.byKey(const Key('market_cat_crafts')));
+    await tester.tap(find.byKey(const Key('market_cat_crafts')));
+    await tester.ensureVisible(
+      find.byKey(const Key('market_product_discount_input')),
+    );
+    await tester.enterText(
+      find.byKey(const Key('market_product_discount_input')),
+      '10% OFF',
+    );
     await tester.pumpAndSettle();
 
+    await tester.ensureVisible(
+      find.byKey(const Key('market_publish_product_btn')),
+    );
     await tester.tap(find.byKey(const Key('market_publish_product_btn')));
     await tester.pumpAndSettle();
 
@@ -490,7 +500,8 @@ void main() {
     // Settings -> My Shop at 320x640: pair #1, close & reopen, pair #2 (no counter collision!)
     await tester.tap(find.byKey(const Key('dock_tab_settings')));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.byKey(const Key('settings_my_shop_tile')));
+    await tester.drag(find.byType(ListView).first, const Offset(0, -180));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('settings_my_shop_tile')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('merchant_pos_sheet')), findsOneWidget);
@@ -507,7 +518,6 @@ void main() {
     await tester.tap(find.byKey(const Key('shop_mgmt_close_btn')));
     await tester.pumpAndSettle();
 
-    await tester.ensureVisible(find.byKey(const Key('settings_my_shop_tile')));
     await tester.tap(find.byKey(const Key('settings_my_shop_tile')));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const Key('pos_issue_staff_code_btn')));

@@ -19,6 +19,7 @@ use core_ports::{
     WalletPaymentPort,
 };
 use core_protocol_engine::{
+    commerce::validate_market_listing_30402,
     directory_and_gps::enforce_zero_gps_on_event,
     handles_and_profiles::{is_canonical_hex64, validate_profile_metadata},
     moderation_and_blossom::assert_reporter_blind_wire_json,
@@ -33,8 +34,8 @@ use core_types::{
 use k256::schnorr::SigningKey;
 use queries::{
     build_home_snapshot, build_wallet_snapshot, CityWeatherCode, CommunityStateDto,
-    HomeSnapshotDto, PrivateDmRecordDto, ProfileSlotSnapshotDto, ProfileStateSnapshotDto,
-    WalletSnapshotDto,
+    HomeSnapshotDto, MarketListingDto, PrivateDmRecordDto, ProfileSlotSnapshotDto,
+    ProfileStateSnapshotDto, WalletSnapshotDto,
 };
 use security::{RuntimeSecurityBoundary, RuntimeWebAuthMode};
 use serde::{Deserialize, Serialize};
@@ -256,6 +257,29 @@ pub enum RuntimeCommand {
         slot: ProfileSlot,
         lud16: String,
     },
+    ResetToCommunityLightningAddress {
+        slot: ProfileSlot,
+    },
+    PublishMarketListing {
+        #[serde(default)]
+        listing_id: Option<String>,
+        #[serde(default)]
+        slot: Option<ProfileSlot>,
+        title: String,
+        #[serde(default)]
+        description: String,
+        price_sats: u64,
+        #[serde(default)]
+        price_amount_str: Option<String>,
+        #[serde(default)]
+        currency: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        discount_label: Option<String>,
+        #[serde(default)]
+        image_ref: Option<String>,
+    },
     PublishProfileMetadata {
         slot: ProfileSlot,
         display_name: String,
@@ -397,6 +421,25 @@ impl fmt::Debug for RuntimeCommand {
                 .field("slot", slot)
                 .field("lud16", &"<REDACTED_LUD16>")
                 .finish(),
+            Self::ResetToCommunityLightningAddress { slot } => f
+                .debug_struct("ResetToCommunityLightningAddress")
+                .field("slot", slot)
+                .finish(),
+            Self::PublishMarketListing {
+                slot, price_sats, ..
+            } => f
+                .debug_struct("PublishMarketListing")
+                .field("listing_id", &"<REDACTED_LISTING_FIELD>")
+                .field("slot", slot)
+                .field("title", &"<REDACTED_LISTING_FIELD>")
+                .field("description", &"<REDACTED_LISTING_FIELD>")
+                .field("price_sats", price_sats)
+                .field("price_amount_str", &"<REDACTED_LISTING_FIELD>")
+                .field("currency", &"<REDACTED_LISTING_FIELD>")
+                .field("category", &"<REDACTED_LISTING_FIELD>")
+                .field("discount_label", &"<REDACTED_LISTING_FIELD>")
+                .field("image_ref", &"<REDACTED_LISTING_FIELD>")
+                .finish(),
             Self::PublishProfileMetadata { slot, .. } => f
                 .debug_struct("PublishProfileMetadata")
                 .field("slot", slot)
@@ -508,6 +551,7 @@ pub struct AppRuntime {
     admission: AdmissionAdapter,
     merchant_delegation: MerchantDelegationAdapter,
     townsquare_feed: Mutex<Vec<(RelayScope, NostrEventEnvelope)>>,
+    market_listings: Mutex<Vec<MarketListingDto>>,
     communities: Mutex<CommunityRegistryState>,
     profiles: Mutex<VolatileProfileStore>,
     private_dms: Mutex<Vec<PrivateDmRecordDto>>,
@@ -573,6 +617,7 @@ impl AppRuntime {
             admission,
             merchant_delegation: MerchantDelegationAdapter::new(entropy.clone()),
             townsquare_feed: Mutex::new(Vec::new()),
+            market_listings: Mutex::new(Vec::new()),
             communities: Mutex::new(CommunityRegistryState::seeded()),
             profiles: Mutex::new(VolatileProfileStore::default()),
             private_dms: Mutex::new(Vec::new()),
@@ -590,6 +635,7 @@ impl AppRuntime {
         self.admission.wipe_session_state();
         self.merchant_delegation.wipe_session_state();
         self.wipe_townsquare_feed();
+        self.wipe_market_listings();
         self.wipe_profiles_and_dms();
     }
 
@@ -698,6 +744,46 @@ impl AppRuntime {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Returns active-community NIP-99 (`kind: 30402`) Market Listings ordered newest-first
+    /// (`created_at_unix DESC, id ASC`).
+    #[must_use]
+    pub fn query_market_listings(&self) -> Vec<MarketListingDto> {
+        let active_community_id = self
+            .communities
+            .lock()
+            .map(|g| g.active().community_id)
+            .unwrap_or_else(|_| DEFAULT_COMMUNITY_ID.to_string());
+        let mut out: Vec<MarketListingDto> = self
+            .market_listings
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|item| item.community_id == active_community_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by(|a, b| {
+            b.created_at_unix
+                .cmp(&a.created_at_unix)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    /// Zeroizes and clears all volatile in-memory `kind: 30402` market listings (poisoned-lock safe).
+    pub fn wipe_market_listings(&self) {
+        let mut guard = self
+            .market_listings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for item in guard.iter_mut() {
+            zeroize_market_listing(item);
+        }
+        guard.clear();
     }
 
     /// Zeroizes and clears all volatile in-memory Townsquare events (poisoned-lock safe).
@@ -904,7 +990,11 @@ impl AppRuntime {
                             | LightningAddressState::ActiveByoOverride
                     );
                     (
-                        Some(rec.handle),
+                        if rec.handle.is_empty() {
+                            None
+                        } else {
+                            Some(rec.handle)
+                        },
                         rec.domain,
                         if is_active { Some(rec.lud16.clone()) } else { None },
                         if rec.state == LightningAddressState::ReservedPendingBackup {
@@ -1241,6 +1331,56 @@ impl AppRuntime {
                 lud16.zeroize();
                 outcome
             }
+            RuntimeCommand::ResetToCommunityLightningAddress { slot } => {
+                self.reset_to_community_lightning_address_inner(slot, trace_id)
+            }
+            RuntimeCommand::PublishMarketListing {
+                mut listing_id,
+                slot,
+                mut title,
+                mut description,
+                price_sats,
+                mut price_amount_str,
+                mut currency,
+                mut category,
+                mut discount_label,
+                mut image_ref,
+            } => {
+                let outcome = self.publish_market_listing_inner(
+                    listing_id.as_deref(),
+                    slot,
+                    &title,
+                    &description,
+                    price_sats,
+                    price_amount_str.as_deref(),
+                    currency.as_deref(),
+                    category.as_deref(),
+                    discount_label.as_deref(),
+                    image_ref.as_deref(),
+                    trace_id,
+                );
+                if let Some(ref mut v) = listing_id {
+                    v.zeroize();
+                }
+                title.zeroize();
+                description.zeroize();
+                if let Some(ref mut v) = price_amount_str {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = currency {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = category {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = discount_label {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = image_ref {
+                    v.zeroize();
+                }
+                outcome
+            }
             RuntimeCommand::PublishProfileMetadata {
                 slot,
                 mut display_name,
@@ -1563,6 +1703,257 @@ impl AppRuntime {
         })
     }
 
+    fn reset_to_community_lightning_address_inner(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.security.guard_native_loaded_vault(trace_id)?;
+        if slot == ProfileSlot::Shop && !self.security.has_loaded_shop_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail(
+                "Shop vault must be provisioned before reverting Shop Lightning address",
+            ));
+        }
+        let backup_state = self.security.slot_backup_state(slot);
+        if backup_state != WalletBackupState::Active {
+            return Err(DomainError::new(
+                ErrorCode::WalletBackupRequired,
+                "app-runtime",
+                trace_id,
+            ));
+        }
+        if slot == ProfileSlot::Shop {
+            self.security
+                .guard_slot_spend_pin(ProfileSlot::Shop, trace_id)?;
+        }
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        let now = self.security.now_unix();
+        let rec = self
+            .wallet_for_slot(slot)
+            .reset_to_community_lightning_address(
+                slot,
+                &active_comm.lnurl_domain,
+                active_comm.address_rail_mode,
+                backup_state,
+                now,
+                trace_id,
+            )
+            .map_err(|e| stamp_trace(e, trace_id))?;
+
+        let (handle_opt, lud16_opt) = if rec.state == LightningAddressState::ActiveSparkBound {
+            (Some(rec.handle.clone()), Some(rec.lud16.clone()))
+        } else {
+            (None, None)
+        };
+
+        if let Ok(mut p_guard) = self.profiles.lock() {
+            let entry = p_guard.by_slot.entry(slot).or_default();
+            if let Some(ref h) = handle_opt {
+                entry.0.name = h.clone();
+            }
+            entry.0.lud16 = lud16_opt.clone();
+            entry.0.nip05 = lud16_opt.clone();
+        }
+
+        let payload = serde_json::json!({
+            "slot": rec.slot,
+            "handle": handle_opt,
+            "domain": rec.domain,
+            "lud16": lud16_opt,
+            "state": rec.state,
+            "address_rail_mode": rec.address_rail_mode,
+            "payout_target_changed_at_unix": rec.payout_target_changed_at_unix,
+            "payout_target_changed_recently": rec.payout_target_changed_at_unix.is_some(),
+        });
+        serde_json::to_string(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_market_listing_inner(
+        &self,
+        listing_id: Option<&str>,
+        slot: Option<ProfileSlot>,
+        title: &str,
+        description: &str,
+        price_sats: u64,
+        price_amount_str: Option<&str>,
+        currency: Option<&str>,
+        category: Option<&str>,
+        discount_label: Option<&str>,
+        image_ref: Option<&str>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let effective_slot = match slot {
+            Some(ProfileSlot::Shop) => {
+                if !self.security.has_loaded_shop_vault() {
+                    return Err(DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail(
+                        "Shop vault is not provisioned; refusing Personal nsec fallback",
+                    ));
+                }
+                ProfileSlot::Shop
+            }
+            Some(ProfileSlot::Personal) => ProfileSlot::Personal,
+            None => {
+                if self.security.has_loaded_shop_vault() {
+                    ProfileSlot::Shop
+                } else {
+                    ProfileSlot::Personal
+                }
+            }
+        };
+        let author_pubkey = self
+            .security
+            .loaded_slot_vault_pubkey(effective_slot, trace_id)?;
+
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+
+        let resolved_listing_id = match listing_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => raw.to_ascii_lowercase(),
+            None => {
+                let rand_bytes = self.entropy.random_32_bytes();
+                format!("lst_{}", hex::encode(&rand_bytes[..8]))
+            }
+        };
+        let norm_title = title.trim().to_string();
+        let norm_desc = description.trim().to_string();
+        let norm_currency = currency
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase)
+            .unwrap_or_else(|| "SAT".to_string());
+        let norm_price_amount = price_amount_str
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| price_sats.to_string());
+        let norm_category = category
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let norm_discount = discount_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let norm_image = image_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let mut tags: Vec<Vec<String>> = vec![
+            vec!["-".to_string()],
+            vec!["d".to_string(), resolved_listing_id.clone()],
+            vec!["listing_type".to_string(), "member_p2p".to_string()],
+            vec!["title".to_string(), norm_title.clone()],
+            vec!["summary".to_string(), norm_desc.clone()],
+            vec![
+                "price".to_string(),
+                norm_price_amount.clone(),
+                norm_currency.clone(),
+            ],
+            vec!["sats".to_string(), price_sats.to_string()],
+        ];
+        if let Some(ref cat) = norm_category {
+            tags.push(vec!["t".to_string(), cat.clone()]);
+        }
+        if let Some(ref disc) = norm_discount {
+            tags.push(vec!["discount".to_string(), disc.clone()]);
+        }
+        if let Some(ref img) = norm_image {
+            tags.push(vec!["image".to_string(), img.clone()]);
+        }
+
+        let now = self.security.now_unix();
+        let candidate = NostrEventEnvelope {
+            id: String::new(),
+            pubkey: author_pubkey,
+            created_at: now,
+            kind: 30402,
+            tags: tags.clone(),
+            content: norm_desc.clone(),
+            sig: String::new(),
+        };
+        let listing_type = validate_market_listing_30402(
+            &candidate,
+            Some(&active_comm.blossom_url),
+            trace_id,
+        )?;
+
+        let envelope = self.security.sign_and_validate_egress_event_for_slot(
+            effective_slot,
+            RelayScope::LocalCommunity,
+            RelayScope::LocalCommunity,
+            &[],
+            30402,
+            tags,
+            norm_desc.clone(),
+            self.entropy.as_ref(),
+            trace_id,
+        )?;
+
+        let dto = MarketListingDto {
+            id: envelope.id.clone(),
+            listing_id: resolved_listing_id,
+            author_pubkey: envelope.pubkey.clone(),
+            author_slot: effective_slot,
+            community_id: active_comm.community_id,
+            listing_type,
+            title: norm_title,
+            description: norm_desc,
+            price_sats,
+            price_amount_str: norm_price_amount,
+            currency: norm_currency,
+            category: norm_category,
+            discount_label: norm_discount,
+            image_ref: norm_image,
+            created_at_unix: envelope.created_at,
+            event: envelope,
+        };
+
+        {
+            let mut guard = self.market_listings.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let mut idx = 0;
+            while idx < guard.len() {
+                if guard[idx].community_id == dto.community_id
+                    && guard[idx].author_pubkey == dto.author_pubkey
+                    && guard[idx].listing_id == dto.listing_id
+                {
+                    let mut old = guard.remove(idx);
+                    zeroize_market_listing(&mut old);
+                } else {
+                    idx += 1;
+                }
+            }
+            guard.push(dto.clone());
+        }
+
+        serde_json::to_string(&dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode MarketListingDto JSON")
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn publish_profile_metadata_inner(
         &self,
@@ -1598,7 +1989,12 @@ impl AppRuntime {
                 } else {
                     None
                 };
-                (rec.handle, active_lud16, active_nip05)
+                let resolved_name = if rec.handle.trim().is_empty() {
+                    format!("member_{}", &caller_pk[..8])
+                } else {
+                    rec.handle
+                };
+                (resolved_name, active_lud16, active_nip05)
             }
             None => (format!("member_{}", &caller_pk[..8]), None, None),
         };
@@ -1989,6 +2385,32 @@ fn sign_ephemeral_nostr_event(
     ))
 }
 
+fn zeroize_market_listing(item: &mut MarketListingDto) {
+    item.id.zeroize();
+    item.listing_id.zeroize();
+    item.author_pubkey.zeroize();
+    item.community_id.zeroize();
+    item.title.zeroize();
+    item.description.zeroize();
+    item.price_sats = 0;
+    item.price_amount_str.zeroize();
+    item.currency.zeroize();
+    if let Some(ref mut v) = item.category {
+        v.zeroize();
+    }
+    item.category = None;
+    if let Some(ref mut v) = item.discount_label {
+        v.zeroize();
+    }
+    item.discount_label = None;
+    if let Some(ref mut v) = item.image_ref {
+        v.zeroize();
+    }
+    item.image_ref = None;
+    item.created_at_unix = 0;
+    zeroize_envelope(&mut item.event);
+}
+
 fn zeroize_envelope(ev: &mut NostrEventEnvelope) {
     ev.id.zeroize();
     ev.pubkey.zeroize();
@@ -2014,4 +2436,170 @@ fn encode_receipt(receipt: &PaymentReceipt, trace_id: &str) -> Result<String, Do
         DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             .with_detail("failed to encode PaymentReceipt JSON")
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use core_custody::verify_nostr_event_signature;
+    use test_doubles::{SeededDeterministicRng, VirtualClock};
+
+    #[test]
+    fn cr_ft2_03_byo_without_prior_handle_reset_unclaimed_allows_publish_profile_metadata() {
+        let clock = Arc::new(VirtualClock::new(1_700_700_000));
+        let rng = Arc::new(SeededDeterministicRng::new(7203));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone());
+
+        // 1. Personal slot: provision -> backup quiz (Active) -> BYO (NO prior community handle)
+        //    -> ResetToCommunityLightningAddress (Unclaimed, handle == "") -> PublishProfileMetadata!
+        let personal_pk = rt
+            .provision_native_account(rng.as_ref(), "246810", "t-cr03-p-prov")
+            .unwrap();
+        let p_words = rt
+            .security()
+            .wallet_words_for_backup("t-cr03-p-words")
+            .unwrap()
+            .words()
+            .to_vec();
+        assert_eq!(
+            rt.complete_backup_quiz(
+                [0, 5, 11],
+                [&p_words[0], &p_words[5], &p_words[11]],
+                "t-cr03-p-quiz",
+            )
+            .unwrap(),
+            WalletBackupState::Active
+        );
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::UnlockSpendPin {
+                    pin: RedactedPin::from("246810"),
+                },
+                "t-cr03-p-pin",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SetCustomByoLightningAddress {
+                    slot: ProfileSlot::Personal,
+                    lud16: "neighbor@pay.example".to_string(),
+                },
+                "t-cr03-p-byo",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let p_reset_msg = match rt.execute_command(
+            RuntimeCommand::ResetToCommunityLightningAddress {
+                slot: ProfileSlot::Personal,
+            },
+            "t-cr03-p-reset",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok on Personal reset, got {other:?}"),
+        };
+        let p_reset_json: serde_json::Value = serde_json::from_str(&p_reset_msg).unwrap();
+        assert_eq!(p_reset_json["state"], "UNCLAIMED");
+        assert!(p_reset_json["handle"].is_null());
+
+        let p_ev_json = match rt.execute_command(
+            RuntimeCommand::PublishProfileMetadata {
+                slot: ProfileSlot::Personal,
+                display_name: "Grace Wanjiku".to_string(),
+                about: "Neighbor in Kimbo".to_string(),
+                picture_url: None,
+                banner_url: None,
+                website: None,
+                neighborhood_label: Some("Kimbo".to_string()),
+                linked_shop_pubkey: None,
+                linked_owner_pubkey: None,
+            },
+            "t-cr03-p-pub",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("Personal PublishProfileMetadata after Unclaimed reset failed: {other:?}"),
+        };
+        let p_ev: NostrEventEnvelope = serde_json::from_str(&p_ev_json).unwrap();
+        verify_nostr_event_signature(&p_ev, "t-cr03-p-sig").unwrap();
+        let p_meta: NostrProfileMetadata = serde_json::from_str(&p_ev.content).unwrap();
+        assert_eq!(p_meta.name, format!("member_{}", &personal_pk[..8]));
+        assert!(p_meta.lud16.is_none());
+        assert!(p_meta.nip05.is_none());
+
+        // 2. Shop slot: same sequence with Shop vault & Shop Spend PIN -> PublishProfileMetadata succeeds!
+        let shop_pk = rt
+            .provision_shop_account(rng.as_ref(), "975310", "t-cr03-s-prov")
+            .unwrap();
+        let s_words = rt
+            .security()
+            .shop_wallet_words_for_backup("t-cr03-s-words")
+            .unwrap()
+            .words()
+            .to_vec();
+        assert_eq!(
+            rt.complete_shop_backup_quiz(
+                [1, 4, 9],
+                [&s_words[1], &s_words[4], &s_words[9]],
+                "t-cr03-s-quiz",
+            )
+            .unwrap(),
+            WalletBackupState::Active
+        );
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::UnlockShopSpendPin {
+                    pin: RedactedPin::from("975310"),
+                },
+                "t-cr03-s-pin",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SetCustomByoLightningAddress {
+                    slot: ProfileSlot::Shop,
+                    lud16: "stall@pay.example".to_string(),
+                },
+                "t-cr03-s-byo",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let s_reset_msg = match rt.execute_command(
+            RuntimeCommand::ResetToCommunityLightningAddress {
+                slot: ProfileSlot::Shop,
+            },
+            "t-cr03-s-reset",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok on Shop reset, got {other:?}"),
+        };
+        let s_reset_json: serde_json::Value = serde_json::from_str(&s_reset_msg).unwrap();
+        assert_eq!(s_reset_json["state"], "UNCLAIMED");
+        assert_eq!(s_reset_json["payout_target_changed_recently"], true);
+
+        let s_ev_json = match rt.execute_command(
+            RuntimeCommand::PublishProfileMetadata {
+                slot: ProfileSlot::Shop,
+                display_name: "Mama Grace Greens".to_string(),
+                about: "Fresh produce".to_string(),
+                picture_url: None,
+                banner_url: None,
+                website: None,
+                neighborhood_label: None,
+                linked_shop_pubkey: None,
+                linked_owner_pubkey: Some(personal_pk),
+            },
+            "t-cr03-s-pub",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("Shop PublishProfileMetadata after Unclaimed reset failed: {other:?}"),
+        };
+        let s_ev: NostrEventEnvelope = serde_json::from_str(&s_ev_json).unwrap();
+        verify_nostr_event_signature(&s_ev, "t-cr03-s-sig").unwrap();
+        let s_meta: NostrProfileMetadata = serde_json::from_str(&s_ev.content).unwrap();
+        assert_eq!(s_meta.name, format!("member_{}", &shop_pk[..8]));
+        assert!(s_meta.lud16.is_none());
+        assert!(s_meta.nip05.is_none());
+    }
 }

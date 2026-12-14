@@ -22,69 +22,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/qr_code_view.dart';
 
 /// Maximum satoshis accepted for a Customer POS Display invoice (`1 BTC`).
-const int maxPosDisplaySats = 100000000;
+const int maxPosDisplaySats = maxBolt11AmountSats;
 
 /// Maximum fiat major amount accepted for a Customer POS Display invoice.
 const int maxPosDisplayFiatMajor = 100000000;
-
-final RegExp _mainnetBolt11CapturePattern = RegExp(
-  r'^lnbc([0-9]{1,12})([munp])?1[02-9ac-hj-np-z]{6,480}$',
-);
-
-/// Pure-Dart decoder for lowercase mainnet BOLT11 HRP satoshi amounts (`SEC-FT1-02`).
-///
-/// Decodes `m` (`* 100000`), `u` (`* 100`), `n` (`/ 10`, must divide evenly),
-/// `p` (`/ 10000`, must divide evenly), and no multiplier (`* 100000000`).
-/// Returns `null` if malformed, non-mainnet, sub-satoshi, zero, or > [maxPosDisplaySats].
-int? decodeMainnetBolt11Sats(String invoice) {
-  final Match? match = _mainnetBolt11CapturePattern.firstMatch(invoice);
-  if (match == null) {
-    return null;
-  }
-  final String digitsStr = match.group(1)!;
-  final String? multiplier = match.group(2);
-  if (digitsStr.startsWith('0')) {
-    return null;
-  }
-  final BigInt? value = BigInt.tryParse(digitsStr);
-  if (value == null || value <= BigInt.zero) {
-    return null;
-  }
-
-  final BigInt sats;
-  switch (multiplier) {
-    case null:
-      sats = value * BigInt.from(100000000);
-      break;
-    case 'm':
-      sats = value * BigInt.from(100000);
-      break;
-    case 'u':
-      sats = value * BigInt.from(100);
-      break;
-    case 'n':
-      if (value % BigInt.from(10) != BigInt.zero) {
-        return null;
-      }
-      sats = value ~/ BigInt.from(10);
-      break;
-    case 'p':
-      if (value % BigInt.from(10000) != BigInt.zero) {
-        return null;
-      }
-      sats = value ~/ BigInt.from(10000);
-      break;
-    default:
-      return null;
-  }
-
-  if (sats <= BigInt.zero || sats > BigInt.from(maxPosDisplaySats)) {
-    return null;
-  }
-  return sats.toInt();
-}
 
 class CustomerPosDisplayScreen extends StatefulWidget {
   /// Preview / same-device counter mode backed by volatile read-only POS display state.
@@ -147,9 +91,6 @@ class CustomerPosDisplayScreen extends StatefulWidget {
 class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
   static final RegExp _validTokenPattern = RegExp(r'^[A-Za-z0-9_-]{16,128}$');
   static final RegExp _validCurrencyPattern = RegExp(r'^[A-Z]{3,5}$');
-  static final RegExp _validMainnetBolt11Pattern = RegExp(
-    r'^lnbc[0-9]{1,12}[munp]?1[02-9ac-hj-np-z]{6,480}$',
-  );
   static final RegExp _validMainnetSparkPattern = RegExp(
     r'^spark1[02-9ac-hj-np-z]{6,200}$',
   );
@@ -260,15 +201,13 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
             ? rawFiat
             : null;
 
-    // Strict fail-closed invoice allowlist + BOLT11-vs-sats amount integrity check (`SEC-FT1-02`)
+    // Strict fail-closed invoice allowlist + canonical BIP-173 BOLT11-vs-sats amount integrity check (`SEC-FT1-02`, `SEC-FT2-01`)
     final String? rawInvoice = widget._standaloneInvoice?.trim();
     String? validatedInvoice;
     if (rawInvoice != null && rawInvoice.isNotEmpty) {
-      if (_validMainnetBolt11Pattern.hasMatch(rawInvoice)) {
-        final int? decodedSats = decodeMainnetBolt11Sats(rawInvoice);
-        if (decodedSats != null && safeSats != null && decodedSats == safeSats) {
-          validatedInvoice = rawInvoice;
-        }
+      final int? decodedSats = decodeMainnetBolt11Sats(rawInvoice);
+      if (decodedSats != null && safeSats != null && decodedSats == safeSats) {
+        validatedInvoice = rawInvoice.toLowerCase();
       } else if (_validMainnetSparkPattern.hasMatch(rawInvoice) &&
           safeSats != null) {
         validatedInvoice = rawInvoice;
@@ -803,20 +742,21 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
               ),
             ],
             const SizedBox(height: 18),
-            // Massive pure #FFFFFF QR quiet zone card
+            // Massive pure #FFFFFF real scannable ISO/IEC 18004 QR quiet zone card
             Container(
               key: const Key('customer_pos_qr_card'),
-              padding: const EdgeInsets.all(24),
+              padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
                 color: BitcoinBabiesTokens.qrQuietZoneBackground,
                 borderRadius:
                     BorderRadius.circular(BitcoinBabiesTokens.sheetTopRadius),
                 boxShadow: BitcoinBabiesTokens.dockShadow,
               ),
-              child: Icon(
-                Icons.qr_code_2,
+              child: QrCodeView(
+                data: _qrPayloadForInvoice(_state.invoice ?? ''),
                 size: qrSize,
-                color: BitcoinBabiesTokens.qrQuietZoneModules,
+                semanticLabel:
+                    'Scannable payment QR code for ${formatGroupedInt(sats)} sats',
               ),
             ),
             const SizedBox(height: 18),
@@ -881,6 +821,19 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
         ),
       ),
     );
+  }
+
+  static String _qrPayloadForInvoice(String invoice) {
+    final String trimmed = invoice.trim();
+    if (trimmed.isEmpty) return '';
+    final String lower = trimmed.toLowerCase();
+    if (lower.startsWith('lightning:')) {
+      return trimmed.toUpperCase();
+    }
+    if (lower.startsWith('lnbc')) {
+      return 'LIGHTNING:${trimmed.toUpperCase()}';
+    }
+    return trimmed.toUpperCase();
   }
 
   Widget _buildPaidCelebrationView(BuildContext context) {

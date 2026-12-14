@@ -9,7 +9,28 @@ enum TownsquarePostKind { note, discount, event, article }
 
 enum TownsquareFilter { all, discounts, photos, events }
 
+enum InternationalFilter { all, following, trending, last24h }
+
 enum MarketSection { products, merchants }
+
+/// Canonical optional broad community Market categories (`NOSTR_MARKET_LISTINGS_30402.md` §1.2).
+const List<String> marketListingCategories = <String>[
+  'Food & Groceries',
+  'Goods',
+  'Services',
+  'Crafts',
+  'Electronics',
+  'Other',
+];
+
+/// Reserved trust/governance keywords rejected on `member_p2p` free-text discount badges (`SEC-FT2-05`).
+const List<String> reservedMarketDiscountTrustWords = <String>[
+  'verified',
+  'official',
+  'steward',
+  'admin',
+  'moderator',
+];
 
 /// Deterministic comma-grouped integer formatter (zero external `intl` dependency).
 String formatGroupedInt(int value) {
@@ -256,6 +277,7 @@ class TownsquarePostItem {
     this.articleMeta,
     this.articleHeadline,
     this.isInternational = false,
+    this.createdAtUnix = 0,
   });
 
   final String id;
@@ -278,8 +300,13 @@ class TownsquarePostItem {
   final String? articleMeta;
   final String? articleHeadline;
   final bool isInternational;
+  final int createdAtUnix;
 
-  TownsquarePostItem copyWith({int? zapsSats, String? authorPubkey}) {
+  TownsquarePostItem copyWith({
+    int? zapsSats,
+    String? authorPubkey,
+    int? createdAtUnix,
+  }) {
     return TownsquarePostItem(
       id: id,
       kind: kind,
@@ -301,6 +328,7 @@ class TownsquarePostItem {
       articleMeta: articleMeta,
       articleHeadline: articleHeadline,
       isInternational: isInternational,
+      createdAtUnix: createdAtUnix ?? this.createdAtUnix,
     );
   }
 }
@@ -311,9 +339,16 @@ class MarketProductItem {
     required this.name,
     required this.merchantName,
     required this.priceSats,
-    required this.category,
+    this.category,
     this.merchantPubkey,
     this.discountTag,
+    this.listingId,
+    this.description = '',
+    this.priceAmountStr,
+    this.currency = 'SAT',
+    this.imageRef,
+    this.photoBytes,
+    this.isVerifiedMerchantDiscount = false,
   });
 
   final String id;
@@ -321,8 +356,33 @@ class MarketProductItem {
   final String merchantName;
   final String? merchantPubkey;
   final int priceSats;
-  final String category;
+  final String? category;
   final String? discountTag;
+  final String? listingId;
+  final String description;
+  final String? priceAmountStr;
+  final String currency;
+  final String? imageRef;
+  final Uint8List? photoBytes;
+  final bool isVerifiedMerchantDiscount;
+}
+
+class MarketListingPublishResult {
+  const MarketListingPublishResult({
+    required this.success,
+    required this.message,
+    this.listing,
+    this.rawEventJson,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final MarketProductItem? listing;
+  final String? rawEventJson;
+  final String? errorCode;
+  final String? traceId;
 }
 
 class MarketMerchantItem {

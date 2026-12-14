@@ -25,6 +25,8 @@ class SettingsTabBody extends StatelessWidget {
     required this.onOpenBackupQuiz,
     required this.onOpenMerchantPos,
     required this.onSelectLanguage,
+    this.facade,
+    this.onStateChanged,
     this.onOpenProfiles,
     this.onOpenCommunitiesRelays,
     this.activeCommunity,
@@ -40,6 +42,8 @@ class SettingsTabBody extends StatelessWidget {
   final VoidCallback onOpenBackupQuiz;
   final VoidCallback onOpenMerchantPos;
   final ValueChanged<AppLanguage> onSelectLanguage;
+  final AppRuntimeFacade? facade;
+  final VoidCallback? onStateChanged;
   final VoidCallback? onOpenProfiles;
   final VoidCallback? onOpenCommunitiesRelays;
   final CommunitySummaryModel? activeCommunity;
@@ -349,6 +353,17 @@ class SettingsTabBody extends StatelessWidget {
           ),
         ),
 
+        // Relocated Advanced Wallet Settings (collapsed below Preferences so toggle_dock_labels stays above fold at 320x640!)
+        if (facade != null) ...<Widget>[
+          const SizedBox(height: 12),
+          _AdvancedWalletSettingsCard(
+            facade: facade!,
+            snapshot: snapshot,
+            isWebSurface: isWebSurface,
+            onStateChanged: onStateChanged,
+          ),
+        ],
+
         // Browser Session Security Card (OQ-EXP-04 relocated cleanly out of header!)
         if (isWebSurface && onLockAndWipeWebSession != null) ...<Widget>[
           const SizedBox(height: 12),
@@ -445,6 +460,646 @@ class SettingsTabBody extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Collapsible `Advanced Wallet Settings` card hosting External Lightning Address controls
+/// (`FINETUNE_ROUND_2_UX_SPEC.md` §5.C, `SEC-FT2-03`, `LOW-FT2-02`).
+///
+/// Placed strictly BELOW Preferences and collapsed by default so `Key('toggle_dock_labels')`
+/// remains visible above the fold at `320×640`.
+class _AdvancedWalletSettingsCard extends StatefulWidget {
+  const _AdvancedWalletSettingsCard({
+    required this.facade,
+    required this.snapshot,
+    required this.isWebSurface,
+    this.onStateChanged,
+  });
+
+  final AppRuntimeFacade facade;
+  final HomeSnapshot snapshot;
+  final bool isWebSurface;
+  final VoidCallback? onStateChanged;
+
+  @override
+  State<_AdvancedWalletSettingsCard> createState() =>
+      _AdvancedWalletSettingsCardState();
+}
+
+class _AdvancedWalletSettingsCardState
+    extends State<_AdvancedWalletSettingsCard> {
+  final TextEditingController _externalAddressController =
+      TextEditingController();
+  final TextEditingController _shopPinController = TextEditingController();
+
+  bool _expanded = false;
+  bool _isShopSlot = false;
+  bool _externalSwitchOn = false;
+  String? _statusMessage;
+  String? _statusTraceId;
+  bool _statusIsError = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncSlotState();
+  }
+
+  @override
+  void didUpdateWidget(covariant _AdvancedWalletSettingsCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.facade != widget.facade) {
+      _shopPinController.clear();
+      _syncSlotState();
+    }
+  }
+
+  @override
+  void dispose() {
+    _shopPinController.clear();
+    _shopPinController.dispose();
+    _externalAddressController.dispose();
+    super.dispose();
+  }
+
+  UserProfileModel? _safeLoadSlotProfile(bool isShop) {
+    try {
+      return widget.facade.loadOwnProfile(isShop: isShop);
+    } on StateError {
+      return null;
+    }
+  }
+
+  void _syncSlotState() {
+    final UserProfileModel? profile = _safeLoadSlotProfile(_isShopSlot);
+    final bool isExternal =
+        profile?.lud16State == Lud16States.activeByoOverride;
+    _externalSwitchOn = isExternal;
+    _externalAddressController.text = isExternal ? (profile?.lud16 ?? '') : '';
+  }
+
+  void _selectSlot(bool isShop) {
+    if (_isShopSlot == isShop) return;
+    _shopPinController.clear();
+    setState(() {
+      _isShopSlot = isShop;
+      _statusMessage = null;
+      _statusTraceId = null;
+      _statusIsError = false;
+      _syncSlotState();
+    });
+  }
+
+  bool _verifyAndUnlockShopPinIfNeeded() {
+    if (!_isShopSlot) {
+      return true;
+    }
+    final String enteredPin = _shopPinController.text.trim();
+    if (enteredPin.isEmpty) {
+      setState(() {
+        _statusMessage =
+            'Enter your Shop Spend PIN to update your shop\'s Lightning Address. (PIN_LOCKED_COOLDOWN)';
+        _statusTraceId = 'settings-shop-pin-required';
+        _statusIsError = true;
+      });
+      return false;
+    }
+    final WalletOperationResult pinRes =
+        widget.facade.unlockShopSpendPin(enteredPin);
+    if (!pinRes.success) {
+      setState(() {
+        _statusMessage = pinRes.errorCode != null
+            ? '${pinRes.message} (${pinRes.errorCode})'
+            : pinRes.message;
+        _statusTraceId = pinRes.traceId ?? 'settings-shop-pin-failed';
+        _statusIsError = true;
+      });
+      return false;
+    }
+    return true;
+  }
+
+  void _saveExternalAddress() {
+    try {
+      if (widget.isWebSurface) {
+        setState(() {
+          _statusMessage =
+              'Lightning Address changes require your phone app where your wallet keys are stored. (KEYSTORE_UNAVAILABLE)';
+          _statusTraceId = 'web-external-ln-blocked';
+          _statusIsError = true;
+        });
+        return;
+      }
+      if (!_verifyAndUnlockShopPinIfNeeded()) {
+        return;
+      }
+      final ProfileOperationResult res =
+          widget.facade.setCustomByoLightningAddress(
+        isShop: _isShopSlot,
+        lud16: _externalAddressController.text,
+      );
+      setState(() {
+        if (res.success) {
+          _syncSlotState();
+          _statusMessage = res.message;
+          _statusTraceId = null;
+          _statusIsError = false;
+        } else {
+          _statusMessage = res.errorCode != null
+              ? '${res.message} (${res.errorCode})'
+              : res.message;
+          _statusTraceId = res.traceId ?? 'external-ln-error';
+          _statusIsError = true;
+        }
+      });
+      if (res.success) {
+        widget.onStateChanged?.call();
+      }
+    } finally {
+      _shopPinController.clear();
+    }
+  }
+
+  void _switchBackToAppWallet() {
+    try {
+      if (widget.isWebSurface) {
+        setState(() {
+          _statusMessage =
+              'Lightning Address changes require your phone app where your wallet keys are stored. (KEYSTORE_UNAVAILABLE)';
+          _statusTraceId = 'web-external-ln-blocked';
+          _statusIsError = true;
+        });
+        return;
+      }
+      if (!_verifyAndUnlockShopPinIfNeeded()) {
+        return;
+      }
+      final ProfileOperationResult res =
+          widget.facade.resetToCommunityLightningAddress(
+        isShop: _isShopSlot,
+      );
+      setState(() {
+        if (res.success) {
+          _syncSlotState();
+          _statusMessage = res.message;
+          _statusTraceId = null;
+          _statusIsError = false;
+        } else {
+          _statusMessage = res.errorCode != null
+              ? '${res.message} (${res.errorCode})'
+              : res.message;
+          _statusTraceId = res.traceId ?? 'external-ln-reset-error';
+          _statusIsError = true;
+        }
+      });
+      if (res.success) {
+        widget.onStateChanged?.call();
+      }
+    } finally {
+      _shopPinController.clear();
+    }
+  }
+
+  void _onExternalSwitchChanged(bool nextValue) {
+    if (widget.isWebSurface) {
+      setState(() {
+        _statusMessage =
+            'Lightning Address changes require your phone app where your wallet keys are stored. (KEYSTORE_UNAVAILABLE)';
+        _statusTraceId = 'web-external-ln-blocked';
+        _statusIsError = true;
+      });
+      return;
+    }
+    final UserProfileModel? profile = _safeLoadSlotProfile(_isShopSlot);
+    final bool isCurrentlyExternal =
+        profile?.lud16State == Lud16States.activeByoOverride;
+    if (!nextValue && isCurrentlyExternal) {
+      _switchBackToAppWallet();
+      return;
+    }
+    setState(() {
+      _externalSwitchOn = nextValue;
+      _statusMessage = null;
+      _statusTraceId = null;
+      _statusIsError = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final UserProfileModel? personalProfile = _safeLoadSlotProfile(false);
+    final UserProfileModel? shopProfile = _safeLoadSlotProfile(true);
+    final UserProfileModel? activeProfile =
+        _isShopSlot ? shopProfile : personalProfile;
+    final bool anyExternalActive =
+        personalProfile?.lud16State == Lud16States.activeByoOverride ||
+            (widget.snapshot.isMerchantOrStaff &&
+                shopProfile?.lud16State == Lud16States.activeByoOverride);
+    final bool isCurrentlyExternal =
+        activeProfile?.lud16State == Lud16States.activeByoOverride;
+
+    return BorderlessCard(
+      key: const Key('settings_advanced_wallet_card'),
+      padding: EdgeInsets.zero,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          InkWell(
+            key: const Key('settings_advanced_wallet_toggle'),
+            onTap: () => setState(() {
+              _expanded = !_expanded;
+              if (_expanded) {
+                _syncSlotState();
+              }
+            }),
+            borderRadius: BorderRadius.circular(BitcoinBabiesTokens.cardRadius),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 52),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                child: Row(
+                  children: <Widget>[
+                    const CircleAvatar(
+                      radius: 18,
+                      backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                      child: Icon(
+                        Icons.tune_outlined,
+                        size: 18,
+                        color: BitcoinBabiesTokens.surfaceEspresso,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          const Text(
+                            'Advanced Wallet Settings',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                              color: BitcoinBabiesTokens.inkPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            anyExternalActive
+                                ? 'External address active'
+                                : 'Use a Lightning Address from another wallet',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: anyExternalActive
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                              color: anyExternalActive
+                                  ? BitcoinBabiesTokens.statusCaution
+                                  : BitcoinBabiesTokens.inkSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Icon(
+                      _expanded ? Icons.expand_less : Icons.expand_more,
+                      color: BitcoinBabiesTokens.inkMuted,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (_expanded) ...<Widget>[
+            const Divider(height: 1, indent: 16, endIndent: 16),
+            Padding(
+              key: const Key('settings_advanced_wallet_body'),
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  // Mandatory non-dismissible plain warning (`SEC-FT2-03`)
+                  Semantics(
+                    header: true,
+                    child: Container(
+                      key: const Key('settings_external_ln_warning'),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: BitcoinBabiesTokens.statusCautionTint,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: const Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Icon(
+                            Icons.warning_amber_outlined,
+                            size: 18,
+                            color: BitcoinBabiesTokens.statusCaution,
+                          ),
+                          SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Text(
+                                  'Payments will go to your other wallet',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: BitcoinBabiesTokens.statusCaution,
+                                  ),
+                                ),
+                                SizedBox(height: 3),
+                                Text(
+                                  'Bitcoin payments and zaps sent to an external Lightning Address go directly to that other wallet — not to your wallet in this app.',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    height: 1.35,
+                                    color: BitcoinBabiesTokens.statusCaution,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+
+                  if (widget.isWebSurface) ...<Widget>[
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: BitcoinBabiesTokens.surfacePaper,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Icon(
+                            Icons.phone_android_outlined,
+                            size: 16,
+                            color: BitcoinBabiesTokens.inkSecondary,
+                          ),
+                          SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Lightning Address changes require your phone app where your wallet keys are stored.',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: BitcoinBabiesTokens.inkSecondary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+
+                  if (widget.snapshot.isMerchantOrStaff) ...<Widget>[
+                    Container(
+                      padding: const EdgeInsets.all(3),
+                      decoration: BoxDecoration(
+                        color: BitcoinBabiesTokens.surfacePaper,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          _buildSlotPill(
+                            key: const Key('settings_external_ln_slot_personal'),
+                            label: 'Personal',
+                            selected: !_isShopSlot,
+                            onTap: () => _selectSlot(false),
+                          ),
+                          _buildSlotPill(
+                            key: const Key('settings_external_ln_slot_shop'),
+                            label: 'Shop',
+                            selected: _isShopSlot,
+                            onTap: () => _selectSlot(true),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+
+                  SwitchListTile(
+                    key: const Key('settings_external_ln_switch'),
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text(
+                      'Use External Lightning Address',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: BitcoinBabiesTokens.inkPrimary,
+                      ),
+                    ),
+                    subtitle: Text(
+                      isCurrentlyExternal
+                          ? 'Active: ${activeProfile?.lud16 ?? ''}'
+                          : 'Off · Receiving directly into this app\'s wallet',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: BitcoinBabiesTokens.inkSecondary,
+                      ),
+                    ),
+                    activeThumbColor: BitcoinBabiesTokens.accentBitcoin,
+                    value: _externalSwitchOn || isCurrentlyExternal,
+                    onChanged:
+                        widget.isWebSurface ? null : _onExternalSwitchChanged,
+                  ),
+
+                  if (_isShopSlot) ...<Widget>[
+                    const SizedBox(height: 6),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: BitcoinBabiesTokens.statusCautionTint,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        activeProfile?.payoutTargetChangedRecently == true
+                            ? '72-Hour Safety Notice active: Customers see a verification notice for 72 hours after any shop payment address change or revert.'
+                            : 'Shop owner check: Saving or switching back your shop\'s payment address requires your Shop PIN and triggers a 72-hour customer safety notice.',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: BitcoinBabiesTokens.statusCaution,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const Key('settings_external_ln_shop_pin_input'),
+                      controller: _shopPinController,
+                      enabled: !widget.isWebSurface,
+                      obscureText: true,
+                      keyboardType: TextInputType.number,
+                      decoration: InputDecoration(
+                        labelText: 'Shop Spend PIN (required)',
+                        hintText: 'Enter owner PIN',
+                        isDense: true,
+                        filled: true,
+                        fillColor: BitcoinBabiesTokens.surfacePaper,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    ),
+                  ],
+
+                  if (_externalSwitchOn || isCurrentlyExternal) ...<Widget>[
+                    const SizedBox(height: 10),
+                    Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: TextField(
+                        key: const Key('settings_external_ln_input'),
+                        controller: _externalAddressController,
+                        enabled: !widget.isWebSurface,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        keyboardType: TextInputType.emailAddress,
+                        decoration: InputDecoration(
+                          labelText: 'External Lightning Address',
+                          hintText: 'you@yourwallet.com',
+                          isDense: true,
+                          filled: true,
+                          fillColor: BitcoinBabiesTokens.surfacePaper,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    FilledButton(
+                      key: const Key('settings_external_ln_save_btn'),
+                      onPressed:
+                          widget.isWebSurface ? null : _saveExternalAddress,
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(double.infinity, 44),
+                      ),
+                      child: const Text('Save External Address'),
+                    ),
+                  ],
+
+                  if (isCurrentlyExternal) ...<Widget>[
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      key: const Key('settings_external_ln_reset_btn'),
+                      onPressed:
+                          widget.isWebSurface ? null : _switchBackToAppWallet,
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(double.infinity, 44),
+                      ),
+                      child: const Text('Switch Back to App Wallet'),
+                    ),
+                  ],
+
+                  if (_statusMessage != null) ...<Widget>[
+                    const SizedBox(height: 10),
+                    Container(
+                      key: const Key('settings_external_ln_status_banner'),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: _statusIsError
+                            ? BitcoinBabiesTokens.statusDangerTint
+                            : BitcoinBabiesTokens.statusPositiveTint,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            _statusMessage!,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: _statusIsError
+                                  ? BitcoinBabiesTokens.statusDanger
+                                  : BitcoinBabiesTokens.statusPositive,
+                            ),
+                          ),
+                          if (_statusIsError &&
+                              _statusTraceId != null &&
+                              _statusTraceId!.isNotEmpty) ...<Widget>[
+                            const SizedBox(height: 4),
+                            Directionality(
+                              textDirection: TextDirection.ltr,
+                              child: Text(
+                                'trace_id: ${_statusTraceId!}',
+                                key: const Key(
+                                  'settings_external_ln_error_trace_id',
+                                ),
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  fontFamily: 'monospace',
+                                  color: BitcoinBabiesTokens.inkSecondary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSlotPill({
+    required Key key,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return Expanded(
+      child: Material(
+        color: selected
+            ? BitcoinBabiesTokens.surfaceEspresso
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(999),
+        child: InkWell(
+          key: key,
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(999),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Text(
+              label,
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w800,
+                color: selected
+                    ? const Color(0xFFFFFFFF)
+                    : BitcoinBabiesTokens.inkSecondary,
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

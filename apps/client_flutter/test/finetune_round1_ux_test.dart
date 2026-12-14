@@ -320,17 +320,14 @@ void main() {
     );
     expect(bioField.scrollPadding.bottom, greaterThanOrEqualTo(120));
 
-    // Plain-language collapsible external Lightning Address ("Already have your own Lightning Address?" -> "Use My Own Address")
-    await tester.ensureVisible(
-      find.byKey(const Key('profile_toggle_own_address_btn')),
-    );
+    // External Lightning Address controls were cleanly relocated out of EditProfilePage
+    // into Settings -> Advanced Wallet Settings (Round 2 UX Spec §5.B-C).
     expect(
-      find.text('Already have your own Lightning Address?'),
-      findsOneWidget,
+      find.byKey(const Key('profile_toggle_own_address_btn')),
+      findsNothing,
     );
-    await tester.tap(find.byKey(const Key('profile_toggle_own_address_btn')));
-    await tester.pumpAndSettle();
-    expect(find.text('Use My Own Address'), findsOneWidget);
+    expect(find.byKey(const Key('profile_upload_avatar_btn')), findsOneWidget);
+    expect(find.byKey(const Key('profile_upload_cover_btn')), findsOneWidget);
 
     // Returning to Settings shows uploaded profile photo in Settings header avatar
     await tester.tap(find.byKey(const Key('profiles_sheet_close_btn')));
@@ -509,6 +506,8 @@ void main() {
     await tester.tap(find.byKey(const Key('shop_mgmt_close_btn')));
     await tester.pumpAndSettle();
 
+    await tester.drag(find.byType(ListView).first, const Offset(0, 320));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('open_backup_quiz_btn')));
     await tester.pumpAndSettle();
     assertRoundedSheetClip(const Key('sovereign_backup_sheet'));
@@ -690,8 +689,12 @@ void main() {
     expect(find.text('Ready for Bitcoin payment'), findsOneWidget);
 
     // 3. Standalone `?pos_display=<token>` root route exposes ZERO keys, balance, dock, or owner controls
+    final String valid3500Inv = encodeBech32(
+      'lnbc35000n',
+      const <int>[1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    );
     final Uri standaloneUri = Uri.parse(
-      'https://pay.kimbo.example/?pos_display=abcdef1234567890&shop=Mama+Grace&currency=KES&sats=3500&fiat=350&inv=lnbc35000n1pqpzry9x8gf2tvdw0s',
+      'https://pay.kimbo.example/?pos_display=abcdef1234567890&shop=Mama+Grace&currency=KES&sats=3500&fiat=350&inv=$valid3500Inv',
     );
     await tester.pumpWidget(buildRootAppForUri(standaloneUri, isWeb: true));
     await tester.pumpAndSettle();
@@ -1096,16 +1099,30 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    // Pure-Dart BOLT11 satoshi decoder unit vectors
-    expect(decodeMainnetBolt11Sats('lnbc100m1pqpzry9x8gf2tvdw0s'), equals(10000000));
-    expect(decodeMainnetBolt11Sats('lnbc35u1pqpzry9x8gf2tvdw0s'), equals(3500));
-    expect(decodeMainnetBolt11Sats('lnbc35000n1pqpzry9x8gf2tvdw0s'), equals(3500));
-    expect(decodeMainnetBolt11Sats('lnbc3505n1pqpzry9x8gf2tvdw0s'), isNull);
-    expect(decodeMainnetBolt11Sats('lnbc35000000p1pqpzry9x8gf2tvdw0s'), equals(3500));
-    expect(decodeMainnetBolt11Sats('lnbc35005000p1pqpzry9x8gf2tvdw0s'), isNull);
-    expect(decodeMainnetBolt11Sats('lnbc11pqpzry9x8gf2tvdw0s'), equals(100000000));
-    expect(decodeMainnetBolt11Sats('lnbc21pqpzry9x8gf2tvdw0s'), isNull);
-    expect(decodeMainnetBolt11Sats('lntb35000n1pqpzry9x8gf2tvdw0s'), isNull);
+    // Pure-Dart BOLT11 satoshi decoder unit vectors (real BIP-173 Bech32 polymod checksums!)
+    const List<int> samplePayload5Bit = <int>[
+      1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ];
+    final String inv100m = encodeBech32('lnbc100m', samplePayload5Bit);
+    final String inv35u = encodeBech32('lnbc35u', samplePayload5Bit);
+    final String inv35000n = encodeBech32('lnbc35000n', samplePayload5Bit);
+    final String inv3505n = encodeBech32('lnbc3505n', samplePayload5Bit);
+    final String inv35000000p = encodeBech32('lnbc35000000p', samplePayload5Bit);
+    final String inv35005000p = encodeBech32('lnbc35005000p', samplePayload5Bit);
+    final String inv1btc = encodeBech32('lnbc1', samplePayload5Bit);
+    final String inv2btc = encodeBech32('lnbc2', samplePayload5Bit);
+    final String invTestnet = encodeBech32('lntb35000n', samplePayload5Bit);
+    expect(decodeMainnetBolt11Sats(inv100m), equals(10000000));
+    expect(decodeMainnetBolt11Sats(inv35u), equals(3500));
+    expect(decodeMainnetBolt11Sats(inv35000n), equals(3500));
+    expect(decodeMainnetBolt11Sats(inv3505n), isNull);
+    expect(decodeMainnetBolt11Sats(inv35000000p), equals(3500));
+    expect(decodeMainnetBolt11Sats(inv35005000p), isNull);
+    expect(decodeMainnetBolt11Sats(inv1btc), equals(100000000));
+    expect(decodeMainnetBolt11Sats(inv2btc), isNull);
+    expect(decodeMainnetBolt11Sats(invTestnet), isNull);
+    // Un-checksummed legacy string MUST be rejected fail-closed!
+    expect(decodeMainnetBolt11Sats('lnbc35000n1pqpzry9x8gf2tvdw0s'), isNull);
 
     // Non-https baseOrigin in buildPosDisplayShareUrl falls back to https://pay.kimbo.example
     final FakeAppRuntimeFacade shareFacade = FakeAppRuntimeFacade(
@@ -1129,13 +1146,13 @@ void main() {
         'https://pay.kimbo.example/?pos_display=$validTok&sats=3500&inv=javascript%3Aalert(1)',
       ),
       Uri.parse(
-        'https://pay.kimbo.example/?pos_display=$validTok&sats=3500&inv=lntb35000n1pqpzry9x8gf2tvdw0s',
+        'https://pay.kimbo.example/?pos_display=$validTok&sats=3500&inv=$invTestnet',
       ),
       Uri.parse(
-        'https://pay.kimbo.example/?pos_display=$validTok&sats=350&inv=lnbc100m1pqpzry9x8gf2tvdw0s',
+        'https://pay.kimbo.example/?pos_display=$validTok&sats=350&inv=$inv100m',
       ),
       Uri.parse(
-        'https://pay.kimbo.example/?pos_display=$validTok&inv=lnbc35000n1pqpzry9x8gf2tvdw0s',
+        'https://pay.kimbo.example/?pos_display=$validTok&inv=$inv35000n',
       ),
       Uri.parse(
         'https://pay.kimbo.example/?pos_display=$validTok&sats=9223372036854775807&inv=spark1qpzry9x8gf2tvdw0s3jn54khce6mua7l',
@@ -1233,7 +1250,10 @@ void main() {
     final String tokenBeforeWipe = webFacade.loadPosDisplayState().displayToken;
     webFacade.publishToPosDisplay(
       amountSats: 2500,
-      invoice: 'lnbc25000n1pqpzry9x8gf2tvdw0s',
+      invoice: encodeBech32(
+        'lnbc25000n',
+        const <int>[1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+      ),
     );
     expect(webFacade.loadPosDisplayState().hasActiveInvoice, isTrue);
 
@@ -1496,6 +1516,8 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('receive_set_amount_btn')));
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('amount_sheet_stale_rate_pill')), findsOneWidget);
 
     // 4. suppressedSatsOnly24h locks sheet to sats with sats-only badge and disabled swap
@@ -1518,6 +1540,8 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('receive_set_amount_btn')));
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('amount_sheet_sats_only_pill')), findsOneWidget);
     expect(
       tester
@@ -1530,7 +1554,7 @@ void main() {
     );
     expect(swapBtn.onTap, isNull);
 
-    // 5. CR-FT1-04: Tapping circular avatar + camera badge directly uploads avatar photo
+    // 5. Round 2 §5.A: Consistent Upload Profile button uploads avatar photo cleanly (zero overlapping camera badge)
     final FakeAppRuntimeFacade profileFacade = FakeAppRuntimeFacade(
       walletBackupState: WalletBackupState.active,
     );
@@ -1541,7 +1565,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('settings_profiles_tile')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('profile_avatar_tap_target')));
+    expect(find.byKey(const Key('profile_avatar_tap_target')), findsNothing);
+    await tester.tap(find.byKey(const Key('profile_upload_avatar_btn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('profile_avatar_memory_image')), findsOneWidget);
     expect(tester.takeException(), isNull);

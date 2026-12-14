@@ -430,7 +430,7 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
         RuntimeCommandResponse::Ok { message } => message,
         RuntimeCommandResponse::Err { error } => panic!("unexpected error: {error}"),
     };
-    assert!(invoice.starts_with("lnbc4200n1p"));
+    assert!(invoice.starts_with("lnbc42000n1p"));
 
     // Credit settled incoming sats (simulating confirmed Lightning/Spark receive)
     let credit = rt
@@ -1014,7 +1014,7 @@ fn slice4_backup_quiz_indices_nip49_townsquare_signing_merchant_pos_and_redactio
         RuntimeCommandResponse::Ok { message } => message,
         RuntimeCommandResponse::Err { error } => panic!("unexpected pos error: {error}"),
     };
-    assert!(pos_inv.starts_with("lnbc1500n1p"));
+    assert!(pos_inv.starts_with("lnbc15000n1p"));
 
     // Revoke with auto_pause_offers = true pauses 2 offers and IMMEDIATELY blocks CreatePosInvoice!
     let paused = match rt.execute_command(

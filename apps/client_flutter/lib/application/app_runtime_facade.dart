@@ -10,11 +10,13 @@ import 'dart:typed_data';
 
 import '../core/security/security_guards.dart';
 import 'community_models.dart';
+import 'dm_payment_request_parser.dart';
 import 'image_picker_service.dart';
 
 export '../core/security/security_guards.dart'
     show RateFreshnessBand, WalletBackupState, WebAuthMode;
 export 'community_models.dart';
+export 'dm_payment_request_parser.dart';
 export 'image_picker_service.dart';
 
 enum ViewState {
@@ -194,6 +196,20 @@ abstract class AppRuntimeFacade {
     int? discountPercent,
   });
   List<MarketProductItem> loadMarketProducts();
+  List<MarketProductItem> loadMarketListings();
+  int get cachedListingPhotoCount;
+  MarketListingPublishResult publishMarketListing({
+    required String title,
+    String description = '',
+    required int priceSats,
+    String? priceAmountStr,
+    String? currency,
+    String? category,
+    String? discountLabel,
+    Uint8List? photoBytes,
+    String? listingId,
+    bool? isShopSlot,
+  });
   MarketProductItem addMarketProduct({
     required String name,
     required int priceSats,
@@ -356,10 +372,131 @@ abstract class AppRuntimeFacade {
     }
   }
 
+  /// Strict public FQDN check matching Rust `core_protocol_engine::handles_and_profiles::is_valid_public_fqdn`.
+  static bool isValidPublicFqdn(String domain) {
+    if (domain.isEmpty ||
+        domain.length > 253 ||
+        !domain.contains('.') ||
+        domain.startsWith('.') ||
+        domain.endsWith('.') ||
+        domain == 'localhost' ||
+        domain.endsWith('.localhost') ||
+        domain.endsWith('.local') ||
+        domain.endsWith('.internal') ||
+        domain.endsWith('.arpa') ||
+        domain.endsWith('.lan') ||
+        domain.endsWith('.home')) {
+      return false;
+    }
+    for (int i = 0; i < domain.length; i++) {
+      if (domain.codeUnitAt(i) > 0x7F) return false;
+    }
+    final List<String> labels = domain.split('.');
+    for (final String label in labels) {
+      if (label.isEmpty ||
+          label.length > 63 ||
+          label.startsWith('-') ||
+          label.endsWith('-') ||
+          label.startsWith('xn--')) {
+        return false;
+      }
+      for (int i = 0; i < label.length; i++) {
+        final int c = label.codeUnitAt(i);
+        final bool ok = (c >= 97 && c <= 122) ||
+            (c >= 48 && c <= 57) ||
+            c == 45;
+        if (!ok) return false;
+      }
+    }
+    final String tld = labels.last;
+    if (tld.length < 2) return false;
+    for (int i = 0; i < tld.length; i++) {
+      final int c = tld.codeUnitAt(i);
+      if (c < 97 || c > 122) return false;
+    }
+    return true;
+  }
+
+  /// Strict `lud16` validator matching Rust `validate_lud16_format` (`SEC-FT2-03`).
+  ///
+  /// Returns canonical lowercase `user@public.fqdn` or `null` if invalid.
+  static String? validateLud16FormatStrict(String raw) {
+    final String trimmed = raw.trim();
+    if (trimmed.isEmpty ||
+        trimmed.contains('://') ||
+        trimmed.contains('/') ||
+        trimmed.contains('?') ||
+        trimmed.contains('#') ||
+        trimmed.contains(r'\')) {
+      return null;
+    }
+    for (int i = 0; i < trimmed.length; i++) {
+      final int c = trimmed.codeUnitAt(i);
+      if (c <= 0x20 || c >= 0x7F) return null;
+    }
+    final String lower = trimmed.toLowerCase();
+    final int atIdx = lower.indexOf('@');
+    if (atIdx <= 0 || atIdx != lower.lastIndexOf('@')) {
+      return null;
+    }
+    final String user = lower.substring(0, atIdx);
+    final String domain = lower.substring(atIdx + 1);
+    if (user.isEmpty ||
+        user.length > 64 ||
+        user.startsWith('.') ||
+        user.endsWith('.') ||
+        user.startsWith('-') ||
+        user.endsWith('-') ||
+        user.contains('..')) {
+      return null;
+    }
+    for (int i = 0; i < user.length; i++) {
+      final int c = user.codeUnitAt(i);
+      final bool ok = (c >= 97 && c <= 122) ||
+          (c >= 48 && c <= 57) ||
+          c == 46 ||
+          c == 95 ||
+          c == 45;
+      if (!ok) return null;
+    }
+    if (!isValidPublicFqdn(domain)) {
+      return null;
+    }
+    return lower;
+  }
+
+  /// Checks whether a `member_p2p` free-text discount badge contains any reserved trust word (`SEC-FT2-05`).
+  static bool containsReservedMarketDiscountWord(String raw) {
+    final String lower = raw.toLowerCase();
+    for (final String word in reservedMarketDiscountTrustWords) {
+      if (lower.contains(word)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Extracts canonical 64-lower-hex SHA-256 digest from `blossom://<64hex>` or `https://<host>/blossom/<64hex>`.
+  static String? extractBlossomSha256(String? imageRef) {
+    if (imageRef == null || imageRef.trim().isEmpty) return null;
+    final String clean = imageRef.trim();
+    if (clean.startsWith('blossom://')) {
+      final String digest = clean.substring('blossom://'.length);
+      return RegExp(r'^[0-9a-f]{64}$').hasMatch(digest) ? digest : null;
+    }
+    final int idx = clean.indexOf('/blossom/');
+    if (idx > 0) {
+      final String digest = clean.substring(idx + '/blossom/'.length);
+      return RegExp(r'^[0-9a-f]{64}$').hasMatch(digest) ? digest : null;
+    }
+    return null;
+  }
+
   /// `OQ-EXP-04` Web Companion Session methods routed cleanly through Tier-2 Application layer.
   void pairWebViaNip46({required String encryptionScheme});
   void connectWebNip07({required bool extensionPresent});
   void lockAndWipeWebSession();
+  void dispose();
 
   /// Slice 5 Profiles, Wallet-Linked Lightning Addresses (`lud16`), Multi-Community,
   /// Relays, Private NIP-17 DMs, Wallet Contacts & Confidential Reports.
@@ -406,6 +543,9 @@ abstract class AppRuntimeFacade {
   ProfileOperationResult setCustomByoLightningAddress({
     required bool isShop,
     required String lud16,
+  });
+  ProfileOperationResult resetToCommunityLightningAddress({
+    required bool isShop,
   });
   ProfileOperationResult updateOwnProfile({
     required bool isShop,
@@ -458,6 +598,77 @@ abstract class AppRuntimeFacade {
   });
 }
 
+/// Volatile RAM-only bounded photo preview cache for `kind: 30402` Market listings (`SEC-FT2-04`).
+///
+/// Strictly enforces BOTH `<= 32` entries AND `<= 16 MiB` total bytes with FIFO eviction,
+/// owned `Uint8List.fromList` copies (preventing external aliasing), and unconditional zeroization
+/// on eviction, overwrite, session lock/wipe, and facade dispose.
+class BoundedListingPhotoCache {
+  static const int maxEntries = 32;
+  static const int maxTotalBytes = 16 * 1024 * 1024;
+
+  final Map<String, Uint8List> _entries = <String, Uint8List>{};
+  int _totalBytes = 0;
+
+  int get count => _entries.length;
+  int get totalBytes => _totalBytes;
+
+  Uint8List? get(String sha256HexKey) => _entries[sha256HexKey];
+
+  static bool _bytesEqual(Uint8List a, Uint8List b) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  /// Stores an owned copy of [sourceBytes] under [sha256HexKey], evicting & zeroizing
+  /// oldest entries if needed to stay within [maxEntries] and [maxTotalBytes].
+  ///
+  /// If [sha256HexKey] already holds the identical content-addressed bytes (`CR-FT2-02`),
+  /// promotes the existing live buffer to MRU without allocating or zeroizing it.
+  Uint8List? putOwnedCopy(String sha256HexKey, Uint8List sourceBytes) {
+    if (sourceBytes.isEmpty || sourceBytes.length > maxTotalBytes) {
+      return null;
+    }
+    final Uint8List? current = _entries[sha256HexKey];
+    if (current != null && _bytesEqual(current, sourceBytes)) {
+      final Uint8List existing = _entries.remove(sha256HexKey)!;
+      _entries[sha256HexKey] = existing;
+      return existing;
+    }
+    final Uint8List copy = Uint8List.fromList(sourceBytes);
+    final Uint8List? existing = _entries.remove(sha256HexKey);
+    if (existing != null) {
+      _totalBytes -= existing.length;
+      AppRuntimeFacade.zeroizeByteBuffer(existing);
+    }
+    while (_entries.isNotEmpty &&
+        (_entries.length >= maxEntries ||
+            (_totalBytes + copy.length) > maxTotalBytes)) {
+      final String oldestKey = _entries.keys.first;
+      final Uint8List? evicted = _entries.remove(oldestKey);
+      if (evicted != null) {
+        _totalBytes -= evicted.length;
+        AppRuntimeFacade.zeroizeByteBuffer(evicted);
+      }
+    }
+    _entries[sha256HexKey] = copy;
+    _totalBytes += copy.length;
+    return copy;
+  }
+
+  /// Unconditionally zeroizes all cached buffers and clears the cache.
+  void clearAndZeroize() {
+    for (final Uint8List buf in _entries.values) {
+      AppRuntimeFacade.zeroizeByteBuffer(buf);
+    }
+    _entries.clear();
+    _totalBytes = 0;
+  }
+}
+
 /// Deterministic offline fake runtime used in Walking Skeleton, Master-Shell v2 & headless tests.
 class FakeAppRuntimeFacade implements AppRuntimeFacade {
   FakeAppRuntimeFacade({
@@ -475,6 +686,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     this.shopName = 'Mama Grace',
     this.nextEventTitle = '10:00 · Saturday Market · Kimbo Center',
     this.latestNewsTitle = 'Weekly Sats Savings',
+    bool hasInitialCommunityHandles = true,
     List<WalletActivityItem>? initialActivities,
     List<WalletContactItem>? initialContacts,
     List<UserProfileModel>? additionalPeerProfiles,
@@ -493,7 +705,11 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         _extraPeerProfiles = List<UserProfileModel>.of(
           additionalPeerProfiles ?? const <UserProfileModel>[],
         ),
-        _publicRelays = List<String>.of(_defaultPublicRelays) {
+        _publicRelays = List<String>.of(_defaultPublicRelays),
+        _priorPersonalCommunityHandle =
+            hasInitialCommunityHandles ? 'grace' : null,
+        _priorShopCommunityHandle =
+            hasInitialCommunityHandles ? 'mamagrace' : null {
     _communities = <CommunitySummaryModel>[
       CommunitySummaryModel(
         id: 'kimbo_ruiru',
@@ -535,19 +751,23 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
       fiatCurrency: 'KES',
     );
-    final String initialLud16State =
-        walletBackupState == WalletBackupState.active
+    final String initialLud16State = !hasInitialCommunityHandles
+        ? Lud16States.unclaimed
+        : (walletBackupState == WalletBackupState.active
             ? Lud16States.activeSparkBound
-            : Lud16States.reservedPendingBackup;
+            : Lud16States.reservedPendingBackup);
     _personalProfile = UserProfileModel(
       pubkey: defaultPersonalPubkey,
       isShopProfile: false,
       displayName: 'Grace Wanjiku',
-      handle: 'grace',
-      lud16: 'grace@kijiji.app',
+      handle: hasInitialCommunityHandles ? 'grace' : null,
+      lud16: hasInitialCommunityHandles ? 'grace@kijiji.app' : null,
       lud16State: initialLud16State,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
-      nip05: 'grace@kijiji.app',
+      nip05: hasInitialCommunityHandles &&
+              walletBackupState == WalletBackupState.active
+          ? 'grace@kijiji.app'
+          : null,
       about:
           'Mother, savings circle organizer, and weekly market regular in Kimbo, Ruiru.',
       pictureAssetPath: 'assets/stickers/profile_setup.png',
@@ -561,11 +781,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       pubkey: defaultShopPubkey,
       isShopProfile: true,
       displayName: 'Mama Grace Fresh Produce',
-      handle: 'mamagrace',
-      lud16: 'mamagrace@kijiji.app',
+      handle: hasInitialCommunityHandles ? 'mamagrace' : null,
+      lud16: hasInitialCommunityHandles ? 'mamagrace@kijiji.app' : null,
       lud16State: initialLud16State,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
-      nip05: 'mamagrace@kijiji.app',
+      nip05: hasInitialCommunityHandles &&
+              walletBackupState == WalletBackupState.active
+          ? 'mamagrace@kijiji.app'
+          : null,
       about:
           'Fresh sukuma wiki, mangoes, avocados, and daily produce bundles accepting instant Bitcoin sats at Stall #4.',
       pictureAssetPath: 'assets/illustrations/market_stall.png',
@@ -649,6 +872,12 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final List<PrivateDmMessage> _privateDms = <PrivateDmMessage>[];
   final List<WalletContactItem> _walletContacts;
   final List<UserProfileModel> _extraPeerProfiles;
+  final BoundedListingPhotoCache _listingPhotoCache =
+      BoundedListingPhotoCache();
+  String? _priorPersonalCommunityHandle;
+  String? _priorShopCommunityHandle;
+  bool _shopSpendPinUnlocked = false;
+  int? _shopSpendPinUnlockedAtUnix;
   int _txCounter = 1;
   int _postCounter = 1;
   int _productCounter = 10;
@@ -658,13 +887,38 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   int _contactCounter = 10;
   int _reportCounter = 1;
 
+  bool get _isShopPinSessionActive =>
+      _shopSpendPinUnlocked &&
+      _shopSpendPinUnlockedAtUnix != null &&
+      nowUnix >= _shopSpendPinUnlockedAtUnix! &&
+      (nowUnix - _shopSpendPinUnlockedAtUnix!) <= 300;
+
+  /// Test helper allowing deterministic injection of incoming peer DMs (e.g. DM payment requests).
+  void injectIncomingDmForTest({
+    required String peerPubkey,
+    required String body,
+    String? peerName,
+    String timestampLabel = 'Just now',
+  }) {
+    final UserProfileModel? known = loadPublicProfile(peerPubkey);
+    _privateDms.add(
+      PrivateDmMessage(
+        id: 'dm_in_${_dmCounter++}',
+        peerPubkey: peerPubkey,
+        peerName: peerName ?? known?.displayName ?? 'Neighbor',
+        body: body,
+        timestampLabel: timestampLabel,
+        isOutgoing: false,
+        protocolLabel: 'Private · End-to-End Encrypted',
+      ),
+    );
+  }
+
   String _nextTrace(String prefix) => 'fake-$prefix-${_traceCounter++}';
 
   static final RegExp _handlePattern = RegExp(r'^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$');
-  static final RegExp _lud16Pattern =
-      RegExp(r'^[a-z0-9._-]{1,64}@[a-z0-9.-]+\.[a-z]{2,24}$');
   static final RegExp _bidiOrControlPattern = RegExp(
-    r'[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]',
+    r'[\u202A-\u202E\u2066-\u2069\u200B-\u200F\u061C\u2060\uFEFF\u00AD\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]',
   );
   static const Set<String> _reservedHandles = <String>{
     'admin',
@@ -873,6 +1127,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       zapsSats: 420,
       discountBadge: '15% OFF · SATS',
       discountCtaLabel: 'Claim Deal',
+      createdAtUnix: 1699999580,
     ),
     TownsquarePostItem(
       id: 'ts_note_1',
@@ -888,6 +1143,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       zapsSats: 1250,
       hasPhoto: true,
       photoAssetPath: 'assets/illustrations/market_stall.png',
+      createdAtUnix: 1699997600,
     ),
     TownsquarePostItem(
       id: 'ts_event_1',
@@ -904,6 +1160,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       eventDayBadge: 'SAT 14',
       eventTitle: 'Saturday Market · Kimbo Center',
       eventMeta: '10:00 · Saturday Market · Kimbo Center',
+      createdAtUnix: 1699993100,
     ),
     TownsquarePostItem(
       id: 'ts_article_1',
@@ -920,6 +1177,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       articleMeta: 'ARTICLE · 4 MIN READ',
       articleHeadline: 'Weekly Sats Savings for Kimbo Families',
       photoAssetPath: 'assets/illustrations/classroom_savings.jpg',
+      createdAtUnix: 1699982300,
     ),
   ];
 
@@ -933,28 +1191,45 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       authorPubkey: coachJohnPubkey,
       timestampLabel: '18m ago',
       body:
-          'Greeting circular economy builders from Ruiru, Kampala, Dakar, and Karachi sharing open-source classroom guides over NIP-65.',
+          'Greeting circular economy builders from Ruiru, Kampala, Dakar, and Karachi sharing open-source classroom guides worldwide.',
       repliesCount: 14,
       repostsCount: 22,
       zapsSats: 5400,
       isInternational: true,
+      createdAtUnix: 1699999220,
     ),
     TownsquarePostItem(
       id: 'ts_intl_2',
       kind: TownsquarePostKind.article,
-      authorName: 'Open Bitcoin Educators',
-      authorInitials: 'OB',
-      authorPubkey: faithPubkey,
+      authorName: 'Amina O.',
+      authorInitials: 'AO',
+      authorPubkey: aminaPubkey,
       timestampLabel: '3h ago',
       body:
-          'Swahili, French, and Urdu audio lessons for self-custody backup rehearsals are now mirrored across community relays.',
-      repliesCount: 8,
-      repostsCount: 15,
-      zapsSats: 3200,
+          'Swahili, French, and Urdu audio lessons for self-custody backup rehearsals are now mirrored across community hubs.',
+      repliesCount: 18,
+      repostsCount: 45,
+      zapsSats: 9200,
       articleMeta: 'ARTICLE · 6 MIN READ',
       articleHeadline: 'Offline-First Audio Curriculum Across 4 Languages',
       photoAssetPath: 'assets/illustrations/classroom_savings.jpg',
       isInternational: true,
+      createdAtUnix: 1699989500,
+    ),
+    TownsquarePostItem(
+      id: 'ts_intl_3',
+      kind: TownsquarePostKind.note,
+      authorName: 'Open Bitcoin Educators',
+      authorInitials: 'OB',
+      authorPubkey: faithPubkey,
+      timestampLabel: '3d ago',
+      body:
+          'Last week circular market coordinators compared solar POS battery life across rural stalls in East Africa.',
+      repliesCount: 5,
+      repostsCount: 9,
+      zapsSats: 1800,
+      isInternational: true,
+      createdAtUnix: 1699740000,
     ),
   ];
 
@@ -962,29 +1237,46 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       <MarketProductItem>[
     MarketProductItem(
       id: 'prod_1',
+      listingId: 'lst_seed_produce_1',
       name: 'Fresh Produce Basket (Sukuma & Mangoes)',
+      description:
+          'Morning harvest from Kimbo greenhouse, ripe and ready for pickup at Stall #4.',
       merchantName: 'Mama Grace',
       merchantPubkey: defaultShopPubkey,
       priceSats: 2500,
-      category: 'Produce',
+      priceAmountStr: '250',
+      currency: 'KES',
+      category: 'Food & Groceries',
       discountTag: '15% OFF · SATS',
+      isVerifiedMerchantDiscount: true,
     ),
     MarketProductItem(
       id: 'prod_2',
+      listingId: 'lst_seed_unga_2',
       name: 'Organic Maize Flour (2 kg Unga)',
+      description:
+          'Freshly stone-ground organic maize flour milled daily on Kimbo Market Road.',
       merchantName: 'Ruiru Grain Mill',
       merchantPubkey: danielPubkey,
       priceSats: 1800,
-      category: 'Pantry',
+      priceAmountStr: '180',
+      currency: 'KES',
+      category: 'Food & Groceries',
     ),
     MarketProductItem(
       id: 'prod_3',
+      listingId: 'lst_seed_wrap_3',
       name: 'Handwoven Baby Carrier Wrap',
+      description:
+          'Soft breathable cotton carrier stitched locally by Kimbo Tailors Collective.',
       merchantName: 'Kimbo Tailors Collective',
       merchantPubkey: tailorsPubkey,
       priceSats: 12000,
-      category: 'Craft',
+      priceAmountStr: '1200',
+      currency: 'KES',
+      category: 'Crafts',
       discountTag: '10% OFF · SATS',
+      isVerifiedMerchantDiscount: true,
     ),
   ];
 
@@ -1170,14 +1462,35 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   List<WalletActivityItem> loadWalletActivities() =>
       List<WalletActivityItem>.unmodifiable(_activities);
 
-  static const String _bech32Charset = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
-
-  static String _encodeBech32Seq(int seq) {
+  /// Encodes a deterministic mainnet BOLT11 invoice with a REAL BIP-173 Bech32 polymod checksum
+  /// (`SEC-FT2-01` — unconditional real checksum, 0 test bypasses).
+  static String _encodeFakeMainnetBolt11({
+    required int amountSats,
+    required int seq,
+    required int domainTag,
+  }) {
+    final String hrp = 'lnbc${amountSats * 10}n';
     final int n = seq.abs();
-    return '${_bech32Charset[(n >> 15) & 31]}'
-        '${_bech32Charset[(n >> 10) & 31]}'
-        '${_bech32Charset[(n >> 5) & 31]}'
-        '${_bech32Charset[n & 31]}';
+    // First 5-bit word = 1 ('p' in Bech32 charset), matching BOLT11 `lnbc...1p...`
+    final List<int> data5Bit = <int>[
+      1,
+      domainTag & 31,
+      (amountSats >> 20) & 31,
+      (amountSats >> 15) & 31,
+      (amountSats >> 10) & 31,
+      (amountSats >> 5) & 31,
+      amountSats & 31,
+      (n >> 15) & 31,
+      (n >> 10) & 31,
+      (n >> 5) & 31,
+      n & 31,
+      0,
+      2,
+      3,
+      4,
+      5,
+    ];
+    return encodeBech32(hrp, data5Bit);
   }
 
   @override
@@ -1196,17 +1509,20 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    if (amountSats <= 0) {
+    if (amountSats <= 0 || amountSats > maxBolt11AmountSats) {
       return WalletOperationResult(
         success: false,
         errorCode: 'WALLET_INVOICE_MALFORMED',
-        message: 'Enter an amount above 0.',
+        message: 'Enter an amount between 1 and 100,000,000 sats.',
         traceId: traceId,
       );
     }
     final int seq = _txCounter++;
-    final String invoice =
-        'lnbc${amountSats}0n1pqpzry9x8gf2tvdw0s${_encodeBech32Seq(seq)}';
+    final String invoice = _encodeFakeMainnetBolt11(
+      amountSats: amountSats,
+      seq: seq,
+      domainTag: 7,
+    );
     balanceSats += amountSats;
     _activities.insert(
       0,
@@ -1420,6 +1736,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
+    _shopSpendPinUnlocked = true;
+    _shopSpendPinUnlockedAtUnix = nowUnix;
     return WalletOperationResult(
       success: true,
       message: 'Shop Spend PIN unlocked for 300s.',
@@ -1565,6 +1883,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       discountBadge: isDiscount ? '$discountPercent% OFF · SATS' : null,
       discountCtaLabel: isDiscount ? 'Pay & Claim' : null,
       isInternational: scope == TownsquareScope.international,
+      createdAtUnix: nowUnix,
     );
 
     if (scope == TownsquareScope.international) {
@@ -1582,9 +1901,255 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
+  MarketProductItem _hydrateListingPhoto(MarketProductItem p) {
+    final String? digest = AppRuntimeFacade.extractBlossomSha256(p.imageRef);
+    final Uint8List? cachedPhoto =
+        digest != null ? _listingPhotoCache.get(digest) : null;
+    if (identical(p.photoBytes, cachedPhoto)) {
+      return p;
+    }
+    return MarketProductItem(
+      id: p.id,
+      listingId: p.listingId,
+      name: p.name,
+      description: p.description,
+      merchantName: p.merchantName,
+      merchantPubkey: p.merchantPubkey,
+      priceSats: p.priceSats,
+      priceAmountStr: p.priceAmountStr,
+      currency: p.currency,
+      category: p.category,
+      discountTag: p.discountTag,
+      imageRef: p.imageRef,
+      photoBytes: cachedPhoto,
+      isVerifiedMerchantDiscount: p.isVerifiedMerchantDiscount,
+    );
+  }
+
   @override
-  List<MarketProductItem> loadMarketProducts() =>
-      List<MarketProductItem>.unmodifiable(_products);
+  List<MarketProductItem> loadMarketProducts() => loadMarketListings();
+
+  @override
+  List<MarketProductItem> loadMarketListings() =>
+      List<MarketProductItem>.unmodifiable(
+        _products.map(_hydrateListingPhoto),
+      );
+
+  @override
+  int get cachedListingPhotoCount => _listingPhotoCache.count;
+
+  @override
+  MarketListingPublishResult publishMarketListing({
+    required String title,
+    String description = '',
+    required int priceSats,
+    String? priceAmountStr,
+    String? currency,
+    String? category,
+    String? discountLabel,
+    Uint8List? photoBytes,
+    String? listingId,
+    bool? isShopSlot,
+  }) {
+    final String traceId = _nextTrace('mkt-pub');
+    if (isWebSurface) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Publishing market listings requires your phone app.',
+        traceId: traceId,
+      );
+    }
+
+    final String cleanTitle = title.trim();
+    if (cleanTitle.isEmpty || cleanTitle.runes.length > 80) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+        message: 'Product name must be between 1 and 80 characters.',
+        traceId: traceId,
+      );
+    }
+
+    final String cleanDesc = description.trim();
+    if (cleanDesc.runes.length > 500) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+        message: 'Short description must be 500 characters or fewer.',
+        traceId: traceId,
+      );
+    }
+
+    if (priceSats < 1 || priceSats > maxBolt11AmountSats) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+        message: 'Price must be between 1 sat and 100,000,000 sats.',
+        traceId: traceId,
+      );
+    }
+
+    final String? cleanCategory =
+        (category == null || category.trim().isEmpty) ? null : category.trim();
+    if (cleanCategory != null &&
+        !marketListingCategories.contains(cleanCategory)) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+        message: 'Choose one of the available community categories.',
+        traceId: traceId,
+      );
+    }
+
+    final String? cleanDiscount =
+        (discountLabel == null || discountLabel.trim().isEmpty)
+            ? null
+            : discountLabel.trim();
+    if (cleanDiscount != null) {
+      if (cleanDiscount.runes.length > 28) {
+        return MarketListingPublishResult(
+          success: false,
+          errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+          message: 'Discount badge must be 28 characters or fewer.',
+          traceId: traceId,
+        );
+      }
+      if (AppRuntimeFacade.containsReservedMarketDiscountWord(cleanDiscount)) {
+        return MarketListingPublishResult(
+          success: false,
+          errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+          message:
+              'Discount badges cannot use reserved trust words like Verified, Official, Steward, Admin, or Moderator.',
+          traceId: traceId,
+        );
+      }
+    }
+
+    final List<String> checkedFields = <String>[
+      cleanTitle,
+      cleanDesc,
+      if (cleanDiscount != null) cleanDiscount,
+    ];
+    for (final String f in checkedFields) {
+      if (_containsHtmlOrBidiViolation(f)) {
+        return MarketListingPublishResult(
+          success: false,
+          errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+          message: 'Listing text contains disallowed characters.',
+          traceId: traceId,
+        );
+      }
+      if (_containsZeroGpsViolation(f)) {
+        return MarketListingPublishResult(
+          success: false,
+          errorCode: 'ZERO_GPS_VIOLATION',
+          message:
+              'For your privacy, exact GPS coordinates and map links are not allowed.',
+          traceId: traceId,
+        );
+      }
+    }
+
+    String? imageRef;
+    if (photoBytes != null) {
+      Uint8List? sanitizedBytes;
+      try {
+        final PickedProfileImage sanitized = sanitizePickedImageBytes(photoBytes);
+        sanitizedBytes = sanitized.bytes;
+        final String digest = sha256Hex(sanitizedBytes);
+        imageRef = 'blossom://$digest';
+        _listingPhotoCache.putOwnedCopy(digest, sanitizedBytes);
+      } on ImageValidationException catch (e) {
+        return MarketListingPublishResult(
+          success: false,
+          errorCode: e.errorCode,
+          message: e.message,
+          traceId: traceId,
+        );
+      } on FormatException catch (e) {
+        return MarketListingPublishResult(
+          success: false,
+          errorCode: 'IMAGE_FORMAT_UNSUPPORTED',
+          message: e.message,
+          traceId: traceId,
+        );
+      } finally {
+        AppRuntimeFacade.zeroizeByteBuffer(sanitizedBytes);
+      }
+    }
+
+    final int seq = _productCounter++;
+    final String effectiveListingId =
+        (listingId != null && listingId.trim().isNotEmpty)
+            ? listingId.trim().toLowerCase()
+            : 'lst_${seq.toRadixString(16).padLeft(16, '0')}';
+    final bool useShop = isShopSlot ?? isMerchantOrStaff;
+    final UserProfileModel author = useShop ? _shopProfile : _personalProfile;
+    final String effectiveCurrency =
+        (currency == null || currency.trim().isEmpty)
+            ? 'SAT'
+            : currency.trim().toUpperCase();
+    final String effectiveAmountStr =
+        (priceAmountStr == null || priceAmountStr.trim().isEmpty)
+            ? '$priceSats'
+            : priceAmountStr.trim();
+
+    // Store photoBytes: null on the record and resolve dynamically from _listingPhotoCache
+    // (matching RustFfiRuntimeFacade) so evicted/wiped entries degrade cleanly to null (`CR-FT2-02`).
+    final MarketProductItem storedItem = MarketProductItem(
+      id: 'prod_$seq',
+      listingId: effectiveListingId,
+      name: cleanTitle,
+      description: cleanDesc,
+      merchantName: author.displayName,
+      merchantPubkey: author.pubkey,
+      priceSats: priceSats,
+      priceAmountStr: effectiveAmountStr,
+      currency: effectiveCurrency,
+      category: cleanCategory,
+      discountTag: cleanDiscount,
+      imageRef: imageRef,
+      photoBytes: null,
+      isVerifiedMerchantDiscount: false,
+    );
+
+    _products.removeWhere(
+      (MarketProductItem p) =>
+          p.listingId == effectiveListingId &&
+          p.merchantPubkey == author.pubkey,
+    );
+    _products.insert(0, storedItem);
+    final MarketProductItem hydratedItem = _hydrateListingPhoto(storedItem);
+
+    final List<List<String>> tags = <List<String>>[
+      <String>['-'],
+      <String>['d', effectiveListingId],
+      <String>['listing_type', 'member_p2p'],
+      <String>['title', cleanTitle],
+      <String>['summary', cleanDesc],
+      <String>['price', effectiveAmountStr, effectiveCurrency],
+      <String>['sats', '$priceSats'],
+      if (cleanCategory != null) <String>['t', cleanCategory],
+      if (cleanDiscount != null) <String>['discount', cleanDiscount],
+      if (imageRef != null) <String>['image', imageRef],
+    ];
+    final String rawJson = jsonEncode(<String, dynamic>{
+      'id': storedItem.id,
+      'pubkey': author.pubkey,
+      'created_at': nowUnix,
+      'kind': 30402,
+      'tags': tags,
+      'content': cleanDesc,
+    });
+    return MarketListingPublishResult(
+      success: true,
+      listing: hydratedItem,
+      rawEventJson: rawJson,
+      message: 'Listing published to $communityShortName.',
+      traceId: traceId,
+    );
+  }
 
   @override
   MarketProductItem addMarketProduct({
@@ -1593,6 +2158,21 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     required String category,
     bool hasTenPercentDeal = false,
   }) {
+    final String mappedCat = switch (category.trim()) {
+      'Produce' || 'Pantry' => 'Food & Groceries',
+      'Craft' => 'Crafts',
+      final String c when marketListingCategories.contains(c) => c,
+      _ => 'Other',
+    };
+    final MarketListingPublishResult res = publishMarketListing(
+      title: name,
+      priceSats: priceSats,
+      category: mappedCat,
+      discountLabel: hasTenPercentDeal ? '10% off' : null,
+    );
+    if (res.success && res.listing != null) {
+      return res.listing!;
+    }
     final int id = _productCounter++;
     final MarketProductItem item = MarketProductItem(
       id: 'prod_$id',
@@ -1600,8 +2180,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       merchantName: shopName,
       merchantPubkey: activeShopPubkey,
       priceSats: priceSats,
-      category: category.trim().isEmpty ? 'Produce' : category.trim(),
-      discountTag: hasTenPercentDeal ? '10% OFF · SATS' : null,
+      category: mappedCat,
+      discountTag: hasTenPercentDeal ? '10% off' : null,
     );
     _products.insert(0, item);
     return item;
@@ -1870,17 +2450,20 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         );
       }
     }
-    if (amountSats <= 0) {
+    if (amountSats <= 0 || amountSats > maxBolt11AmountSats) {
       return WalletOperationResult(
         success: false,
         errorCode: 'WALLET_INVOICE_MALFORMED',
-        message: 'Enter a positive sats amount.',
+        message: 'Enter an amount between 1 and 100,000,000 sats.',
         traceId: traceId,
       );
     }
     final int seq = _txCounter++;
-    final String invoice =
-        'lnbc${amountSats}0n1ps3jn54khce6mua7l${_encodeBech32Seq(seq)}';
+    final String invoice = _encodeFakeMainnetBolt11(
+      amountSats: amountSats,
+      seq: seq,
+      domainTag: 19,
+    );
     return WalletOperationResult(
       success: true,
       invoiceOrReceipt: invoice,
@@ -1968,6 +2551,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     AppRuntimeFacade.zeroizeByteBuffer(_personalProfile.bannerBytes);
     AppRuntimeFacade.zeroizeByteBuffer(_shopProfile.pictureBytes);
     AppRuntimeFacade.zeroizeByteBuffer(_shopProfile.bannerBytes);
+    _listingPhotoCache.clearAndZeroize();
     _personalProfile = _personalProfile.copyWith(
       clearPictureBytes: true,
       clearBannerBytes: true,
@@ -1981,11 +2565,20 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
       fiatCurrency: loadActiveCommunity().localCurrency,
     );
+    _shopSpendPinUnlocked = false;
+    _shopSpendPinUnlockedAtUnix = null;
+    _priorPersonalCommunityHandle = null;
+    _priorShopCommunityHandle = null;
     _pendingPairings.clear();
     _staffMembers.clear();
     _privateDms.clear();
     _followedPubkeys.clear();
     _webGuard.lockAndWipeWebSession();
+  }
+
+  @override
+  void dispose() {
+    lockAndWipeWebSession();
   }
 
   @override
@@ -2110,8 +2703,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     );
     if (isShop) {
       _shopProfile = updated;
+      _priorShopCommunityHandle = normalized;
     } else {
       _personalProfile = updated;
+      _priorPersonalCommunityHandle = normalized;
     }
     return ProfileOperationResult(
       success: true,
@@ -2135,7 +2730,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       return ProfileOperationResult(
         success: false,
         errorCode: 'KEYSTORE_UNAVAILABLE',
-        message: 'Custom Lightning Address requires native hardware custody.',
+        message: 'Lightning Address changes require your phone app.',
         traceId: traceId,
       );
     }
@@ -2145,21 +2740,39 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       return ProfileOperationResult(
         success: false,
         errorCode: blockCode,
-        message: 'Back up your 12 recovery words before setting a custom Lightning Address.',
+        message:
+            'Back up your 12 recovery words before setting an external Lightning Address.',
         traceId: traceId,
       );
     }
-    final String normalized = lud16.trim().toLowerCase();
-    if (_containsHtmlOrBidiViolation(normalized) ||
-        !_lud16Pattern.hasMatch(normalized)) {
+    if (isShop && !_isShopPinSessionActive) {
       return ProfileOperationResult(
         success: false,
-        errorCode: 'WALLET_INVOICE_MALFORMED',
-        message: 'Enter a valid Lightning Address like name@yourdomain.com.',
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Enter your Shop PIN to change your shop\'s Lightning Address.',
+        traceId: traceId,
+      );
+    }
+    final String? normalized = AppRuntimeFacade.validateLud16FormatStrict(lud16);
+    if (normalized == null || _containsHtmlOrBidiViolation(lud16)) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'PROFILE_METADATA_INVALID',
+        message: 'Enter a valid public Lightning Address like name@yourdomain.com.',
         traceId: traceId,
       );
     }
     final UserProfileModel current = isShop ? _shopProfile : _personalProfile;
+    if (current.lud16State == Lud16States.activeSparkBound ||
+        current.lud16State == Lud16States.reservedPendingBackup) {
+      if (current.handle != null && current.handle!.isNotEmpty) {
+        if (isShop) {
+          _priorShopCommunityHandle ??= current.handle;
+        } else {
+          _priorPersonalCommunityHandle ??= current.handle;
+        }
+      }
+    }
     final String localHandle = normalized.split('@').first;
     final UserProfileModel updated = current.copyWith(
       handle: localHandle,
@@ -2180,8 +2793,87 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       lud16: normalized,
       lud16State: Lud16States.activeByoOverride,
       message: isShop
-          ? 'Your shop\'s Lightning Address updated (72-hour safety notice active).'
-          : 'Your Lightning Address $normalized is ready to receive.',
+          ? 'Your shop\'s external Lightning Address is saved (72-hour safety notice active).'
+          : 'Your external Lightning Address $normalized is saved.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  ProfileOperationResult resetToCommunityLightningAddress({
+    required bool isShop,
+  }) {
+    final String traceId = _nextTrace('lud16-reset');
+    if (isWebSurface) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Lightning Address changes require your phone app.',
+        traceId: traceId,
+      );
+    }
+    final String? blockCode =
+        WalletActivationGuard.blockReasonCode(walletBackupState);
+    if (blockCode != null) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: blockCode,
+        message: 'Back up your 12 recovery words before switching wallet address.',
+        traceId: traceId,
+      );
+    }
+    if (isShop && !_isShopPinSessionActive) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Enter your Shop PIN to switch your shop back to this app\'s wallet.',
+        traceId: traceId,
+      );
+    }
+    final CommunitySummaryModel activeComm = loadActiveCommunity();
+    final UserProfileModel current = isShop ? _shopProfile : _personalProfile;
+    final String? priorHandle =
+        isShop ? _priorShopCommunityHandle : _priorPersonalCommunityHandle;
+    final UserProfileModel updated;
+    if (priorHandle != null && _handlePattern.hasMatch(priorHandle)) {
+      final String restoredLud16 = '$priorHandle@${activeComm.lnurlDomain}';
+      updated = current.copyWith(
+        handle: priorHandle,
+        lud16: restoredLud16,
+        lud16State: Lud16States.activeSparkBound,
+        addressRailMode: activeComm.addressRailMode,
+        nip05: restoredLud16,
+        payoutTargetChangedRecently:
+            isShop ? true : current.payoutTargetChangedRecently,
+      );
+    } else {
+      updated = current.copyWith(
+        clearHandle: true,
+        clearLud16: true,
+        clearNip05: true,
+        lud16State: Lud16States.unclaimed,
+        addressRailMode: activeComm.addressRailMode,
+        payoutTargetChangedRecently:
+            isShop ? true : current.payoutTargetChangedRecently,
+      );
+    }
+    if (isShop) {
+      _shopProfile = updated;
+    } else {
+      _personalProfile = updated;
+    }
+    return ProfileOperationResult(
+      success: true,
+      profile: updated,
+      lud16: updated.lud16,
+      lud16State: updated.lud16State,
+      message: updated.lud16 != null
+          ? (isShop
+              ? 'Switched shop back to ${updated.lud16} (72-hour safety notice active).'
+              : 'Switched back to your app wallet (${updated.lud16}).')
+          : (isShop
+              ? 'External address removed (72-hour safety notice active).'
+              : 'External address removed. Claim a community name in Edit Profile.'),
       traceId: traceId,
     );
   }

@@ -138,10 +138,13 @@ void main() {
       expect(innerDir.textDirection, TextDirection.ltr);
     }
 
-    // Wallet tab -> Receive/QR opens On-Chain Bitcoin address isolated in LTR with exact 4-char chunks
+    // Wallet tab -> QR opens Static Lightning Address QR by default; 1 tap on On-Chain reveals chunked L1 address in LTR
     await tester.tap(find.byKey(const Key('dock_tab_wallet')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('wallet_action_qr_btn')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('receive_static_ln_view')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('receive_mode_onchain_btn')));
     await tester.pumpAndSettle();
     final Finder addrFinder = find.byKey(const Key('chunked_l1_address_ltr'));
     expect(addrFinder, findsOneWidget);

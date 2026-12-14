@@ -16,6 +16,7 @@ class TownsquareTabBody extends StatelessWidget {
     super.key,
     required this.scope,
     required this.filter,
+    this.internationalFilter = InternationalFilter.all,
     required this.language,
     required this.posts,
     required this.savedPostIds,
@@ -25,6 +26,9 @@ class TownsquareTabBody extends StatelessWidget {
     required this.onToggleRsvp,
     required this.onClaimDeal,
     required this.onBackToCommunity,
+    this.nowUnix = 1700000300,
+    this.isFollowingPubkey,
+    this.onShowAllInternational,
     this.privateDms = const <PrivateDmMessage>[],
     this.onOpenProfile,
     this.onReportPost,
@@ -33,6 +37,7 @@ class TownsquareTabBody extends StatelessWidget {
 
   final TownsquareScope scope;
   final TownsquareFilter filter;
+  final InternationalFilter internationalFilter;
   final AppLanguage language;
   final List<TownsquarePostItem> posts;
   final Set<String> savedPostIds;
@@ -42,12 +47,49 @@ class TownsquareTabBody extends StatelessWidget {
   final ValueChanged<String> onToggleRsvp;
   final ValueChanged<TownsquarePostItem> onClaimDeal;
   final VoidCallback onBackToCommunity;
+  final int nowUnix;
+  final bool Function(String pubkey)? isFollowingPubkey;
+  final VoidCallback? onShowAllInternational;
   final List<PrivateDmMessage> privateDms;
   final ValueChanged<String>? onOpenProfile;
   final ValueChanged<TownsquarePostItem>? onReportPost;
   final ValueChanged<String?>? onOpenPrivateDm;
 
+  static int _engagementScore(TownsquarePostItem p) =>
+      p.zapsSats + (p.repostsCount * 100) + (p.repliesCount * 50);
+
   List<TownsquarePostItem> _applyFilter() {
+    if (scope == TownsquareScope.international) {
+      switch (internationalFilter) {
+        case InternationalFilter.all:
+          return posts;
+        case InternationalFilter.following:
+          return posts
+              .where(
+                (TownsquarePostItem p) =>
+                    p.authorPubkey != null &&
+                    (isFollowingPubkey?.call(p.authorPubkey!) ?? false),
+              )
+              .toList();
+        case InternationalFilter.trending:
+          final List<TownsquarePostItem> sorted =
+              List<TownsquarePostItem>.of(posts);
+          sorted.sort(
+            (TownsquarePostItem a, TownsquarePostItem b) =>
+                _engagementScore(b).compareTo(_engagementScore(a)),
+          );
+          return sorted;
+        case InternationalFilter.last24h:
+          return posts
+              .where(
+                (TownsquarePostItem p) =>
+                    p.createdAtUnix > 0 &&
+                    nowUnix >= p.createdAtUnix &&
+                    (nowUnix - p.createdAtUnix) <= 86400,
+              )
+              .toList();
+      }
+    }
     switch (filter) {
       case TownsquareFilter.all:
         return posts;
@@ -129,7 +171,7 @@ class TownsquareTabBody extends StatelessWidget {
                     key: const Key('townsquare_new_dm_btn'),
                     onPressed: () => onOpenPrivateDm!(null),
                     icon: const Icon(Icons.mail_outline, size: 17),
-                    label: const Text('New Private Message'),
+                    label: const Text('New Chat'),
                   ),
               ],
             ),
@@ -137,7 +179,7 @@ class TownsquareTabBody extends StatelessWidget {
         );
       }
 
-      // Group active NIP-17 DM threads by peerPubkey (latest message per peer)
+      // Group active encrypted DM threads by peerPubkey (latest message per peer)
       final Map<String, PrivateDmMessage> latestByPeer =
           <String, PrivateDmMessage>{};
       for (final PrivateDmMessage dm in privateDms) {
@@ -156,12 +198,14 @@ class TownsquareTabBody extends StatelessWidget {
                 key: const Key('townsquare_new_dm_btn'),
                 onPressed: () => onOpenPrivateDm!(null),
                 icon: const Icon(Icons.lock_outline, size: 17),
-                label: const Text('New Private Message'),
+                label: const Text('New Chat'),
               ),
             ),
             const SizedBox(height: 12),
           ],
           ...threads.map((PrivateDmMessage latest) {
+            final ParsedDmPaymentRequest? parsedPayment =
+                parseDmPaymentRequest(latest.body);
             return Padding(
               padding: const EdgeInsets.only(bottom: 10),
               child: BorderlessCard(
@@ -200,15 +244,45 @@ class TownsquareTabBody extends StatelessWidget {
                                 ),
                               ),
                               const SizedBox(height: 2),
-                              Text(
-                                latest.body,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 12.5,
-                                  color: BitcoinBabiesTokens.inkSecondary,
+                              if (parsedPayment != null)
+                                Row(
+                                  children: <Widget>[
+                                    const Icon(
+                                      Icons.bolt_outlined,
+                                      size: 14,
+                                      color: BitcoinBabiesTokens.accentBitcoin,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Expanded(
+                                      child: Directionality(
+                                        textDirection: TextDirection.ltr,
+                                        child: Text(
+                                          '${latest.isOutgoing ? 'Sent request' : 'Payment request'} · ${formatGroupedInt(parsedPayment.verifiedAmountSats)} sats',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w700,
+                                            color:
+                                                BitcoinBabiesTokens.inkPrimary,
+                                            fontFeatures: BitcoinBabiesTokens
+                                                .tabularFigures,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                )
+                              else
+                                Text(
+                                  latest.body,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    color: BitcoinBabiesTokens.inkSecondary,
+                                  ),
                                 ),
-                              ),
                               const SizedBox(height: 3),
                               Text(
                                 '${latest.timestampLabel} · ${latest.protocolLabel}',
@@ -239,16 +313,24 @@ class TownsquareTabBody extends StatelessWidget {
 
     final List<TownsquarePostItem> visible = _applyFilter();
     if (visible.isEmpty) {
+      final bool isIntlFollowingEmpty =
+          scope == TownsquareScope.international &&
+              internationalFilter == InternationalFilter.following;
       return Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.only(bottom: 100),
           child: EmptyStateStickerView(
             assetPath: 'assets/stickers/townsquare_empty.png',
-            title: 'Nothing in this filter yet',
-            subtitle:
-                'Switch back to All posts or share a community update with Kimbo neighbors.',
+            title: isIntlFollowingEmpty
+                ? 'No posts from people you follow yet'
+                : 'Nothing in this filter yet',
+            subtitle: isIntlFollowingEmpty
+                ? 'Follow neighbors or educators to see their public international updates here.'
+                : 'Switch back to All posts or share an update with neighbors.',
             ctaLabel: 'Show All Posts',
-            onCtaPressed: onBackToCommunity,
+            onCtaPressed: scope == TownsquareScope.international
+                ? (onShowAllInternational ?? onBackToCommunity)
+                : onBackToCommunity,
           ),
         ),
       );

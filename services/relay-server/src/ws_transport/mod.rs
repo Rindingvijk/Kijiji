@@ -37,7 +37,7 @@ use core_protocol_engine::{
         check_governance_kind_write, check_news_and_calendar_write, extract_event_channel_scopes,
         ChannelAclPolicy, KIND_NIP59_GIFT_WRAP,
     },
-    commerce::validate_nip99_marketplace_event,
+    commerce::{validate_market_listing_30402, validate_nip99_marketplace_event},
     directory_and_gps::enforce_zero_gps_on_event,
     handles_and_profiles::{
         confusable_skeleton, handle_skeleton, normalize_and_validate_handle,
@@ -169,6 +169,9 @@ pub struct RelayAppState {
     public_discovery_ip_limiter: Mutex<PublicIpRateLimiter>,
     /// Volatile per-learner Class B-2 rolling 24h upload timestamps & cumulative bytes (zero DB pubkey link!).
     homework_quota_tracker: Mutex<HashMap<String, (Vec<i64>, u64)>>,
+    /// ClockPort-driven rolling 24h counter of accepted `verified_merchant_discount` `#discounts`
+    /// promo broadcasts per pubkey (`SEC-FT2-02`), defeating same-`d`-tag replacement spam bypasses.
+    merchant_promo_broadcasts_24h: Mutex<HashMap<String, Vec<i64>>>,
     strict_quarantine: Mutex<bool>,
 }
 
@@ -204,6 +207,7 @@ impl RelayAppState {
             blossom_auth_replay: Mutex::new(BlossomReplayCache::default()),
             public_discovery_ip_limiter: Mutex::new(PublicIpRateLimiter::default()),
             homework_quota_tracker: Mutex::new(HashMap::new()),
+            merchant_promo_broadcasts_24h: Mutex::new(HashMap::new()),
             strict_quarantine: Mutex::new(false),
         });
 
@@ -263,6 +267,43 @@ impl RelayAppState {
         }
         window.push(now_unix);
         true
+    }
+
+    /// Returns pruned 24h count of accepted `verified_merchant_discount` `#discounts` promo
+    /// broadcasts for `pubkey` strictly via `ClockPort` (`SEC-FT2-02`, `CR-FT2-07`). Removes
+    /// empty keys on prune so map memory stays strictly bounded to active 24h broadcasters.
+    /// Fails closed to `usize::MAX` if the mutex is ever poisoned.
+    fn merchant_promo_broadcasts_24h_count(&self, pubkey: &str, now_unix: i64) -> usize {
+        let Ok(mut guard) = self.merchant_promo_broadcasts_24h.lock() else {
+            return usize::MAX;
+        };
+        let cutoff = now_unix.saturating_sub(86_400);
+        let count = if let Some(timestamps) = guard.get_mut(pubkey) {
+            timestamps.retain(|&ts| ts >= cutoff);
+            timestamps.len()
+        } else {
+            return 0;
+        };
+        if count == 0 {
+            guard.remove(pubkey);
+        }
+        count
+    }
+
+    /// Records an accepted `verified_merchant_discount` `#discounts` promo broadcast timestamp
+    /// after atomic DB commit (`SEC-FT2-02`, `CR-FT2-07`), evicting expired keys so map memory
+    /// stays strictly bounded to active 24h broadcasters.
+    fn record_merchant_promo_broadcast(&self, pubkey: &str, now_unix: i64) {
+        let mut guard = self
+            .merchant_promo_broadcasts_24h
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cutoff = now_unix.saturating_sub(86_400);
+        guard.retain(|_, timestamps| {
+            timestamps.retain(|&ts| ts >= cutoff);
+            !timestamps.is_empty()
+        });
+        guard.entry(pubkey.to_string()).or_default().push(now_unix);
     }
 
     /// Per-pubkey Blossom HTTP 60s rate limiter (`SEC-P4S2-08`, `ClockPort`-driven).
@@ -1229,6 +1270,7 @@ impl Drop for WsConnectionGuard {
 
 struct ParsedReqFilter {
     requested_scopes: Vec<String>,
+    requested_d_tags: Vec<String>,
     kinds: Option<Vec<u16>>,
     authors: Option<Vec<String>>,
     ids: Option<Vec<String>>,
@@ -1284,13 +1326,36 @@ impl ParsedReqFilter {
                 return false;
             }
         }
+        if !self.requested_d_tags.is_empty() {
+            let ev_d_tags = ev.tag_values("d");
+            if !self
+                .requested_d_tags
+                .iter()
+                .any(|d| ev_d_tags.contains(&d.as_str()))
+            {
+                return false;
+            }
+        }
         true
     }
 }
 
-/// Strictly parses `REQ` filter objects (`CR-P4S1-04`, `SEC-P4S1-13` #3 — fails closed on malformed scope filters).
+/// Strictly parses `REQ` filter objects (`CR-P4S1-04`, `SEC-P4S1-13` #3, `SEC-FT2-02`):
+/// - Rejects empty filter arrays, non-object filters, non-array/empty/non-`u16` `"kinds"`, and
+///   malformed `#h`/`#d`/`#cohort` arrays fail-closed (`RelayChannelAclDenied`).
+/// - Uniformly enforces `MAX_REQ_FILTER_ITEMS` (`256`) across `kinds`, `authors`, `ids`, `#h`,
+///   `#d`, and `#cohort` (`RelayRateLimited`).
+/// - Routes `#d` into `requested_d_tags` ONLY when EVERY filter object supplies explicit non-empty
+///   `"kinds"` completely disjoint from NIP-29 governance kinds `39000..=39003`; otherwise routes
+///   every `#d` value into `requested_scopes` so NIP-29 channel ACLs remain 100% fail-closed!
 fn parse_req_filters(filters: &[Value]) -> Result<ParsedReqFilter, ErrorCode> {
+    if filters.is_empty() {
+        return Err(ErrorCode::RelayChannelAclDenied);
+    }
+
     let mut requested_scopes = Vec::new();
+    let mut requested_d_tags = Vec::new();
+    let mut raw_d_tags = Vec::new();
     let mut kinds_acc: Option<Vec<u16>> = None;
     let mut authors_acc: Option<Vec<String>> = None;
     let mut ids_acc: Option<Vec<String>> = None;
@@ -1298,11 +1363,52 @@ fn parse_req_filters(filters: &[Value]) -> Result<ParsedReqFilter, ErrorCode> {
     let mut until_acc: Option<i64> = None;
     let mut limit = DEFAULT_REQ_LIMIT;
 
+    let mut all_filters_explicit_kinds = true;
+    let mut kinds_items_seen: usize = 0;
+
+    // Pass 1: validate every filter object & parse `"kinds"` fail-closed across ALL filters first.
     for filt in filters {
         let Some(obj) = filt.as_object() else {
             return Err(ErrorCode::RelayChannelAclDenied);
         };
-        for key in ["#h", "#d", "#cohort"] {
+        match obj.get("kinds") {
+            Some(val) => {
+                let Some(arr) = val.as_array() else {
+                    return Err(ErrorCode::RelayChannelAclDenied);
+                };
+                if arr.is_empty() {
+                    return Err(ErrorCode::RelayChannelAclDenied);
+                }
+                let vec = kinds_acc.get_or_insert_with(Vec::new);
+                for k in arr {
+                    let Some(n) = k.as_u64().and_then(|u| u16::try_from(u).ok()) else {
+                        return Err(ErrorCode::RelayChannelAclDenied);
+                    };
+                    kinds_items_seen += 1;
+                    if kinds_items_seen > MAX_REQ_FILTER_ITEMS {
+                        return Err(ErrorCode::RelayRateLimited);
+                    }
+                    if !vec.contains(&n) {
+                        vec.push(n);
+                    }
+                }
+            }
+            None => {
+                all_filters_explicit_kinds = false;
+            }
+        }
+    }
+
+    let mut h_items_seen: usize = 0;
+    let mut d_items_seen: usize = 0;
+    let mut cohort_items_seen: usize = 0;
+
+    // Pass 2: parse `#h`, `#cohort`, `#d`, `authors`, `ids`, `since`, `until`, `limit`.
+    for filt in filters {
+        let Some(obj) = filt.as_object() else {
+            return Err(ErrorCode::RelayChannelAclDenied);
+        };
+        for key in ["#h", "#cohort"] {
             if let Some(val) = obj.get(key) {
                 let Some(arr) = val.as_array() else {
                     return Err(ErrorCode::RelayChannelAclDenied);
@@ -1310,6 +1416,11 @@ fn parse_req_filters(filters: &[Value]) -> Result<ParsedReqFilter, ErrorCode> {
                 if arr.is_empty() {
                     return Err(ErrorCode::RelayChannelAclDenied);
                 }
+                let counter = if key == "#h" {
+                    &mut h_items_seen
+                } else {
+                    &mut cohort_items_seen
+                };
                 for item in arr {
                     let Some(raw) = item.as_str() else {
                         return Err(ErrorCode::RelayChannelAclDenied);
@@ -1318,20 +1429,36 @@ fn parse_req_filters(filters: &[Value]) -> Result<ParsedReqFilter, ErrorCode> {
                     if norm.is_empty() {
                         return Err(ErrorCode::RelayChannelAclDenied);
                     }
+                    *counter += 1;
+                    if *counter > MAX_REQ_FILTER_ITEMS {
+                        return Err(ErrorCode::RelayRateLimited);
+                    }
                     if !requested_scopes.contains(&norm) {
                         requested_scopes.push(norm);
                     }
                 }
             }
         }
-        if let Some(arr) = obj.get("kinds").and_then(Value::as_array) {
-            let vec = kinds_acc.get_or_insert_with(Vec::new);
-            for k in arr {
-                if let Some(n) = k.as_u64().and_then(|u| u16::try_from(u).ok()) {
-                    if vec.len() >= MAX_REQ_FILTER_ITEMS {
-                        return Err(ErrorCode::RelayRateLimited);
-                    }
-                    vec.push(n);
+        if let Some(val) = obj.get("#d") {
+            let Some(arr) = val.as_array() else {
+                return Err(ErrorCode::RelayChannelAclDenied);
+            };
+            if arr.is_empty() {
+                return Err(ErrorCode::RelayChannelAclDenied);
+            }
+            for item in arr {
+                let Some(raw) = item.as_str() else {
+                    return Err(ErrorCode::RelayChannelAclDenied);
+                };
+                if raw.trim_start_matches('#').is_empty() {
+                    return Err(ErrorCode::RelayChannelAclDenied);
+                }
+                d_items_seen += 1;
+                if d_items_seen > MAX_REQ_FILTER_ITEMS {
+                    return Err(ErrorCode::RelayRateLimited);
+                }
+                if !raw_d_tags.iter().any(|existing| existing == raw) {
+                    raw_d_tags.push(raw.to_string());
                 }
             }
         }
@@ -1368,8 +1495,24 @@ fn parse_req_filters(filters: &[Value]) -> Result<ParsedReqFilter, ErrorCode> {
         }
     }
 
+    let route_d_to_addressable_slug = all_filters_explicit_kinds
+        && kinds_acc
+            .as_ref()
+            .is_some_and(|ks| !ks.is_empty() && !ks.iter().any(|k| (39000..=39003).contains(k)));
+    if route_d_to_addressable_slug {
+        requested_d_tags = raw_d_tags;
+    } else {
+        for raw in raw_d_tags {
+            let norm = raw.trim_start_matches('#').to_string();
+            if !requested_scopes.contains(&norm) {
+                requested_scopes.push(norm);
+            }
+        }
+    }
+
     Ok(ParsedReqFilter {
         requested_scopes,
+        requested_d_tags,
         kinds: kinds_acc,
         authors: authors_acc,
         ids: ids_acc,
@@ -1948,8 +2091,11 @@ async fn handle_ws_connection(
                     continue;
                 }
 
-                // SEC-P4S1-02 & SEC-P4S1-FU1: Wire NIP-99 (`kind:30402`/`30403`) Decision A1 anti-swap,
-                // delegated `ShopManager` `shop`-tag ownership binding, & Decision A5 caps on relay!
+                // SEC-P4S1-02, SEC-P4S1-FU1 & SEC-FT2-02: Wire NIP-99 (`kind:30402`/`30403`)
+                // Decision A1 anti-swap, delegated `ShopManager` `shop`-tag ownership binding,
+                // and Decision A5 `verified_merchant_discount`-scoped caps + `ClockPort` volatile
+                // `merchant_promo_broadcasts_24h` replaceability spam guard!
+                let mut is_verified_merchant_promo = false;
                 if matches!(ev.kind, 30402 | 30403) {
                     let (owner_pin, expected_shop_pk, delegation_active) = match state
                         .resolve_merchant_pin_for_signer(authed_pk, &roles)
@@ -2002,38 +2148,92 @@ async fn handle_ws_connection(
                             continue;
                         }
                     }
-                    let active_discounts: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM nostr_events \
-                         WHERE pubkey = ?1 AND kind IN (30402, 30403) \
-                           AND (expiration_unix IS NULL OR expiration_unix > ?2)",
-                    )
-                    .bind(authed_pk)
-                    .bind(now)
-                    .fetch_one(&state.pool)
-                    .await
-                    .unwrap_or(i64::MAX);
-                    let broadcasts_24h: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM nostr_events \
-                         WHERE pubkey = ?1 AND kind IN (30402, 30403) \
-                           AND created_at >= ?2",
-                    )
-                    .bind(authed_pk)
-                    .bind(now.saturating_sub(86_400))
-                    .fetch_one(&state.pool)
-                    .await
-                    .unwrap_or(i64::MAX);
+
                     let is_promo = ev
                         .tag_values("h")
                         .iter()
                         .any(|h| h.trim_start_matches('#') == "discounts");
+                    is_verified_merchant_promo = is_verified_merchant_discount && is_promo;
+
+                    let (active_discounts, sql_promo_count) = match sqlx::query(
+                        "SELECT kind, tags_json, created_at, expiration_unix, channel_scope \
+                         FROM nostr_events \
+                         WHERE pubkey = ?1 AND kind IN (30402, 30403)",
+                    )
+                    .bind(authed_pk)
+                    .fetch_all(&state.pool)
+                    .await
+                    {
+                        Ok(rows) => {
+                            let incoming_d = if ev.kind == 30402 {
+                                ev.first_tag_value("d")
+                            } else {
+                                None
+                            };
+                            let cutoff_24h = now.saturating_sub(86_400);
+                            let mut active_cnt: usize = 0;
+                            let mut promo_cnt: usize = 0;
+                            for row in rows {
+                                let row_kind: i64 = row.get("kind");
+                                let row_tags_json: String = row.get("tags_json");
+                                let row_created_at: i64 = row.get("created_at");
+                                let row_exp: Option<i64> = row.get("expiration_unix");
+                                let row_scope: Option<String> = row.get("channel_scope");
+                                let Ok(row_tags) =
+                                    serde_json::from_str::<Vec<Vec<String>>>(&row_tags_json)
+                                else {
+                                    // Fail closed on corrupted tag storage
+                                    active_cnt = active_cnt.saturating_add(1);
+                                    promo_cnt = promo_cnt.saturating_add(1);
+                                    continue;
+                                };
+                                let row_is_vmd = row_tags.iter().any(|t| {
+                                    t.len() >= 2
+                                        && t[0] == "listing_type"
+                                        && t[1] == "verified_merchant_discount"
+                                });
+                                if !row_is_vmd {
+                                    continue;
+                                }
+                                let row_d = row_tags
+                                    .iter()
+                                    .find(|t| t.len() >= 2 && t[0] == "d")
+                                    .map(|t| t[1].as_str());
+                                let is_unexpired = row_exp.is_none_or(|exp| exp > now);
+                                let is_same_d_update = row_kind == 30402
+                                    && incoming_d.is_some()
+                                    && row_d == incoming_d;
+                                if is_unexpired && !is_same_d_update {
+                                    active_cnt = active_cnt.saturating_add(1);
+                                }
+                                let row_is_promo = row_scope
+                                    .as_deref()
+                                    .is_some_and(|s| s.trim_start_matches('#') == "discounts")
+                                    || row_tags.iter().any(|t| {
+                                        t.len() >= 2
+                                            && t[0] == "h"
+                                            && t[1].trim_start_matches('#') == "discounts"
+                                    });
+                                if row_is_promo && row_created_at >= cutoff_24h {
+                                    promo_cnt = promo_cnt.saturating_add(1);
+                                }
+                            }
+                            (active_cnt, promo_cnt)
+                        }
+                        Err(_) => (usize::MAX, usize::MAX),
+                    };
+
+                    let volatile_window_count =
+                        state.merchant_promo_broadcasts_24h_count(authed_pk, now);
+                    let effective_broadcasts_24h = sql_promo_count.max(volatile_window_count);
 
                     if let Err(err) = validate_nip99_marketplace_event(
                         &ev,
                         &roles,
                         owner_pin.as_deref(),
                         delegation_active,
-                        usize::try_from(active_discounts).unwrap_or(usize::MAX),
-                        usize::try_from(broadcasts_24h).unwrap_or(usize::MAX),
+                        active_discounts,
+                        effective_broadcasts_24h,
                         is_promo,
                         now,
                         "ws-event-nip99",
@@ -2073,6 +2273,21 @@ async fn handle_ws_connection(
                 // NIP-01 Replaceable kind:0 Profile Metadata + Shop pinned_payout_target sync (`SEC-P4S5-05`, `SEC-P4S5-09`)
                 if ev.kind == 0 {
                     handle_replaceable_kind0(&state, &ev, authed_pk, &roles, now, &tx).await;
+                    continue;
+                }
+
+                // NIP-99 Parameterized Replaceable kind:30402 Market Listings (`SEC-FT2-02`)
+                if ev.kind == 30402 {
+                    handle_parameterized_replaceable_30402(
+                        &state,
+                        &ev,
+                        authed_pk,
+                        expiration_unix,
+                        now,
+                        is_verified_merchant_promo,
+                        &tx,
+                    )
+                    .await;
                     continue;
                 }
 
@@ -2119,6 +2334,10 @@ async fn handle_ws_connection(
                         .to_string(),
                     );
                     continue;
+                }
+
+                if is_verified_merchant_promo {
+                    state.record_merchant_promo_broadcast(authed_pk, now);
                 }
 
                 let _ = tx.try_send(serde_json::json!(["OK", ev.id, true, ""]).to_string());
@@ -3358,6 +3577,212 @@ async fn handle_replaceable_kind0(
         .broadcast_authorized_event(&state.config.community_slug, ev, None);
 }
 
+/// Canonical NIP-99 Parameterized Replaceable `kind: 30402` handler (`SEC-FT2-02`):
+/// enforces `validate_market_listing_30402`, opens ONE atomic SQLite transaction scoped strictly
+/// to `(kind = 30402, pubkey = authed_pk, d-tag)`, selects canonical winner by `(created_at DESC,
+/// id ASC)`, rejects stale or identical `ev.id`, deletes superseded rows, inserts preserving real
+/// `channel_scope` and `expiration_unix`, records accepted `#discounts` promos in volatile
+/// `merchant_promo_broadcasts_24h`, and broadcasts with `scope.as_deref()`!
+async fn handle_parameterized_replaceable_30402(
+    state: &RelayAppState,
+    ev: &NostrEventEnvelope,
+    authed_pk: &str,
+    expiration_unix: Option<i64>,
+    now_unix: i64,
+    is_verified_merchant_promo: bool,
+    tx: &mpsc::Sender<String>,
+) {
+    if let Err(err) = validate_market_listing_30402(
+        ev,
+        Some(&state.config.blossom_url),
+        "ws-kind30402",
+    ) {
+        let _ = tx.try_send(
+            serde_json::json!([
+                "OK",
+                ev.id,
+                false,
+                format!("blocked: {}", err.code.as_str())
+            ])
+            .to_string(),
+        );
+        return;
+    }
+
+    let d_tags: Vec<&Vec<String>> = ev
+        .tags
+        .iter()
+        .filter(|t| t.first().map(String::as_str) == Some("d"))
+        .collect();
+    if d_tags.len() > 1 {
+        let _ = tx.try_send(
+            serde_json::json!([
+                "OK",
+                ev.id,
+                false,
+                format!("blocked: {}", ErrorCode::MarketplaceListingTypeInvalid.as_str())
+            ])
+            .to_string(),
+        );
+        return;
+    }
+    let d_val_opt: Option<&str> = d_tags.first().and_then(|t| t.get(1).map(String::as_str));
+
+    let Ok(tags_json) = serde_json::to_string(&ev.tags) else {
+        send_ws_unreachable(tx, &ev.id);
+        return;
+    };
+    let scope = extract_event_channel_scopes(ev)
+        .first()
+        .map(|s| (*s).to_string());
+
+    let Ok(mut tx_db) = state.pool.begin().await else {
+        send_ws_unreachable(tx, &ev.id);
+        return;
+    };
+
+    let inserted_rows: u64 = if let Some(d_val) = d_val_opt {
+        let existing_rows = match sqlx::query(
+            "SELECT id, created_at, tags_json FROM nostr_events WHERE kind = 30402 AND pubkey = ?1",
+        )
+        .bind(authed_pk)
+        .fetch_all(&mut *tx_db)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                let _ = tx_db.rollback().await;
+                send_ws_unreachable(tx, &ev.id);
+                return;
+            }
+        };
+
+        let mut matching_rows: Vec<(String, i64)> = Vec::new();
+        for row in existing_rows {
+            let row_tags_json: String = row.get("tags_json");
+            let Ok(row_tags) = serde_json::from_str::<Vec<Vec<String>>>(&row_tags_json) else {
+                continue;
+            };
+            let matches_d = row_tags
+                .iter()
+                .any(|t| t.len() >= 2 && t[0] == "d" && t[1] == d_val);
+            if matches_d {
+                let row_id: String = row.get("id");
+                let row_ts: i64 = row.get("created_at");
+                matching_rows.push((row_id, row_ts));
+            }
+        }
+
+        if !matching_rows.is_empty() {
+            let mut best_ts = matching_rows[0].1;
+            let mut best_id = matching_rows[0].0.as_str();
+            for (rid, rts) in matching_rows.iter().skip(1) {
+                if *rts > best_ts || (*rts == best_ts && rid.as_str() < best_id) {
+                    best_ts = *rts;
+                    best_id = rid.as_str();
+                }
+            }
+            let is_newer =
+                ev.created_at > best_ts || (ev.created_at == best_ts && ev.id.as_str() < best_id);
+            if !is_newer {
+                let _ = tx_db.rollback().await;
+                let _ = tx.try_send(
+                    serde_json::json!([
+                        "OK",
+                        ev.id,
+                        false,
+                        "duplicate: stale replaceable kind:30402 ignored"
+                    ])
+                    .to_string(),
+                );
+                return;
+            }
+
+            for (old_id, _) in &matching_rows {
+                if sqlx::query(
+                    "DELETE FROM nostr_events WHERE kind = 30402 AND pubkey = ?1 AND id = ?2",
+                )
+                .bind(authed_pk)
+                .bind(old_id)
+                .execute(&mut *tx_db)
+                .await
+                .is_err()
+                {
+                    let _ = tx_db.rollback().await;
+                    send_ws_unreachable(tx, &ev.id);
+                    return;
+                }
+            }
+        }
+
+        match sqlx::query(
+            "INSERT INTO nostr_events \
+             (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+             VALUES (?1, ?2, ?3, 30402, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&ev.id)
+        .bind(&ev.pubkey)
+        .bind(ev.created_at)
+        .bind(tags_json)
+        .bind(&ev.content)
+        .bind(&ev.sig)
+        .bind(&scope)
+        .bind(expiration_unix)
+        .execute(&mut *tx_db)
+        .await
+        {
+            Ok(insert_res) => insert_res.rows_affected(),
+            Err(_) => {
+                let _ = tx_db.rollback().await;
+                send_ws_unreachable(tx, &ev.id);
+                return;
+            }
+        }
+    } else {
+        match sqlx::query(
+            "INSERT OR IGNORE INTO nostr_events \
+             (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+             VALUES (?1, ?2, ?3, 30402, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&ev.id)
+        .bind(&ev.pubkey)
+        .bind(ev.created_at)
+        .bind(tags_json)
+        .bind(&ev.content)
+        .bind(&ev.sig)
+        .bind(&scope)
+        .bind(expiration_unix)
+        .execute(&mut *tx_db)
+        .await
+        {
+            Ok(insert_res) => insert_res.rows_affected(),
+            Err(_) => {
+                let _ = tx_db.rollback().await;
+                send_ws_unreachable(tx, &ev.id);
+                return;
+            }
+        }
+    };
+
+    if tx_db.commit().await.is_err() {
+        send_ws_unreachable(tx, &ev.id);
+        return;
+    }
+
+    if inserted_rows > 0 && is_verified_merchant_promo {
+        state.record_merchant_promo_broadcast(authed_pk, now_unix);
+    }
+
+    let _ = tx.try_send(serde_json::json!(["OK", ev.id, true, ""]).to_string());
+    if inserted_rows > 0 {
+        state.subscriptions.broadcast_authorized_event(
+            &state.config.community_slug,
+            ev,
+            scope.as_deref(),
+        );
+    }
+}
+
 /// Extracts the per-client IP key strictly trusting the **rightmost** `X-Forwarded-For` hop ONLY
 /// when the direct TCP peer socket (`ConnectInfo<SocketAddr>`) is an explicit loopback reverse proxy
 /// (`127.0.0.1` / `::1`) (`SEC-P4S5-07`, `SEC-P4S5-CODE-01`). Untrusted `X-Forwarded-For` headers
@@ -3973,4 +4398,78 @@ async fn handle_put_handler(
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use core_protocol_engine::nip42::RelayBootConfig;
+    use core_types::DirectoryCard7Fields;
+    use test_doubles::{SeededDeterministicRng, VirtualClock};
+
+    #[tokio::test]
+    async fn cr_ft2_07_merchant_promo_24h_map_prunes_empty_keys() {
+        let clock = Arc::new(VirtualClock::new(1_700_800_000));
+        let rng = Arc::new(SeededDeterministicRng::new(7207));
+        let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+        let owner_pk = "a".repeat(64);
+        let cfg = RelayServerConfig {
+            community_slug: "kimbo-ruiru".to_string(),
+            boot: RelayBootConfig {
+                require_relay_membership: true,
+                nip42_enforce_read: true,
+                nip42_enforce_write: true,
+                reject_legacy_nip04: true,
+                canonical_wss_url: "wss://kimbo.bitcoinbabies.org".to_string(),
+                rate_limiter_enabled: true,
+                owner_pubkey_hex64: owner_pk,
+            },
+            blossom_url: "https://media.kimbo.bitcoinbabies.org".to_string(),
+            max_connections_per_pubkey: 5,
+            events_per_minute_per_pubkey: 60,
+            pre_auth_timeout_secs: 15,
+            enforce_blossom_host_header: false,
+            allow_shop_manager_in_merchants: true,
+            directory_card: DirectoryCard7Fields {
+                name: "Kimbo".to_string(),
+                welcome_summary: "Closed Bitcoin circular economy.".to_string(),
+                approx_member_count: 100,
+                verified_merchant_count: 10,
+                supported_languages: vec!["en".to_string()],
+                local_currency: "KES".to_string(),
+                public_classroom_preview_refs: vec![],
+            },
+            lnurl_profile: None,
+        };
+        let state = RelayAppState::try_new(pool, cfg, clock, rng, "t-cr07")
+            .await
+            .unwrap();
+
+        let merchant_a = "1".repeat(64);
+        let merchant_b = "2".repeat(64);
+        let t0 = 1_700_800_000_i64;
+
+        state.record_merchant_promo_broadcast(&merchant_a, t0);
+        assert_eq!(state.merchant_promo_broadcasts_24h_count(&merchant_a, t0), 1);
+        assert_eq!(state.merchant_promo_broadcasts_24h.lock().unwrap().len(), 1);
+
+        // Read-prune after 24h removes empty Vec<i64> key completely!
+        assert_eq!(
+            state.merchant_promo_broadcasts_24h_count(&merchant_a, t0 + 86_401),
+            0
+        );
+        assert!(
+            state.merchant_promo_broadcasts_24h.lock().unwrap().is_empty(),
+            "expired key must be evicted from merchant_promo_broadcasts_24h"
+        );
+
+        // Write-prune by merchant_b after 24h also evicts stale merchant_a key!
+        state.record_merchant_promo_broadcast(&merchant_a, t0);
+        state.record_merchant_promo_broadcast(&merchant_b, t0 + 86_401);
+        let guard = state.merchant_promo_broadcasts_24h.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert!(!guard.contains_key(&merchant_a));
+        assert!(guard.contains_key(&merchant_b));
+    }
 }

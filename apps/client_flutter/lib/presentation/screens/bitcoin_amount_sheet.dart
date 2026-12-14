@@ -1,9 +1,9 @@
 /// Universal Shared Bitcoin Amount, Payment, Receive & Shop POS Sheet
-/// (`FINETUNE_ROUND_1_UX_SPEC.md` §6).
+/// (`FINETUNE_ROUND_1_UX_SPEC.md` §6 + `FINETUNE_ROUND_2_UX_SPEC.md` §6).
 ///
-/// One shared, zero-jumping 3×4 numeric keypad sheet covering all 5 payment modes:
-/// - [BitcoinAmountSheetMode.send]
-/// - [BitcoinAmountSheetMode.receive] (`Lightning / Instant` vs `Bitcoin Address (On-Chain)`)
+/// One shared, zero-jumping payment sheet covering all 5 payment modes:
+/// - [BitcoinAmountSheetMode.send] (editable or invoice-locked `Pay Now`)
+/// - [BitcoinAmountSheetMode.receive] (Static Lightning QR default -> `Set Amount` -> Invoice QR + DM Request; `On-Chain` 1 tap away)
 /// - [BitcoinAmountSheetMode.marketPay] (inline green `✓ Paid!` — stays on Market!)
 /// - [BitcoinAmountSheetMode.profileZap] (inline green `✓ Paid!` — stays on current tab!)
 /// - [BitcoinAmountSheetMode.shopPos] (publishes to 2nd-screen Customer POS Display!)
@@ -20,6 +20,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/qr_code_view.dart';
 import '../widgets/rounded_sheet.dart';
 import 'customer_pos_display_screen.dart';
 
@@ -37,8 +38,11 @@ Future<WalletOperationResult?> showBitcoinAmountSheet({
   int? initialAmountSats,
   bool initialOnChainTab = false,
   bool payoutTargetChangedRecently = false,
+  bool lockAmountToInvoice = false,
   VoidCallback? onStateChanged,
   VoidCallback? onOpenBackupKit,
+  VoidCallback? onOpenProfiles,
+  ValueChanged<String>? onOpenDmThread,
   void Function(CrossCommunitySwitchHint hint)? onRequestCommunitySwitch,
 }) {
   return showRoundedCommunitySheet<WalletOperationResult>(
@@ -54,8 +58,11 @@ Future<WalletOperationResult?> showBitcoinAmountSheet({
         initialAmountSats: initialAmountSats,
         initialOnChainTab: initialOnChainTab,
         payoutTargetChangedRecently: payoutTargetChangedRecently,
+        lockAmountToInvoice: lockAmountToInvoice,
         onStateChanged: onStateChanged,
         onOpenBackupKit: onOpenBackupKit,
+        onOpenProfiles: onOpenProfiles,
+        onOpenDmThread: onOpenDmThread,
         onRequestCommunitySwitch: onRequestCommunitySwitch,
       );
     },
@@ -74,8 +81,11 @@ class BitcoinAmountSheet extends StatefulWidget {
     this.initialAmountSats,
     this.initialOnChainTab = false,
     this.payoutTargetChangedRecently = false,
+    this.lockAmountToInvoice = false,
     this.onStateChanged,
     this.onOpenBackupKit,
+    this.onOpenProfiles,
+    this.onOpenDmThread,
     this.onRequestCommunitySwitch,
   });
 
@@ -88,12 +98,27 @@ class BitcoinAmountSheet extends StatefulWidget {
   final int? initialAmountSats;
   final bool initialOnChainTab;
   final bool payoutTargetChangedRecently;
+  final bool lockAmountToInvoice;
   final VoidCallback? onStateChanged;
   final VoidCallback? onOpenBackupKit;
+  final VoidCallback? onOpenProfiles;
+  final ValueChanged<String>? onOpenDmThread;
   final void Function(CrossCommunitySwitchHint hint)? onRequestCommunitySwitch;
 
   @override
   State<BitcoinAmountSheet> createState() => _BitcoinAmountSheetState();
+}
+
+class _DmPickerPeer {
+  const _DmPickerPeer({
+    required this.pubkey,
+    required this.displayName,
+    required this.subtitle,
+  });
+
+  final String pubkey;
+  final String displayName;
+  final String subtitle;
 }
 
 class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
@@ -102,14 +127,14 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
 
   late bool _isSatsPrimary;
   late bool _receiveOnChainTab;
+  bool _receiveAmountKeypadActive = false;
   late String _rawInput;
   late final TextEditingController _recipientController;
   late final TextEditingController _memoController;
+  final FocusNode _sheetFocus = FocusNode();
   final FocusNode _recipientFocus = FocusNode();
-  final FocusNode _memoFocus = FocusNode();
 
   bool _showRecipientEditor = false;
-  bool _showMemoEditor = false;
   bool _hideSwitchCard = false;
   bool _copiedPrimary = false;
   bool _copiedDisplayLink = false;
@@ -120,6 +145,11 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   int? _completedFiatMinor;
   String? _errorMessage;
   String? _errorTraceId;
+
+  String? _sentDmPeerPubkey;
+  String? _sentDmPeerName;
+  String? _dmRequestError;
+  String? _dmRequestErrorTraceId;
 
   bool get _isSatsOnlyLocked =>
       widget.snapshot.fiatRateFreshness ==
@@ -137,6 +167,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     _isSatsPrimary = _isSatsOnlyLocked;
     _receiveOnChainTab = widget.mode == BitcoinAmountSheetMode.receive &&
         widget.initialOnChainTab;
+    _receiveAmountKeypadActive = false;
     _recipientController =
         TextEditingController(text: widget.recipientTarget?.trim() ?? '');
     _memoController =
@@ -148,8 +179,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   void dispose() {
     _recipientController.dispose();
     _memoController.dispose();
+    _sheetFocus.dispose();
     _recipientFocus.dispose();
-    _memoFocus.dispose();
     super.dispose();
   }
 
@@ -234,6 +265,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   int get _currentAmountSats {
+    if (widget.lockAmountToInvoice) {
+      return widget.initialAmountSats ?? 0;
+    }
     if (_isSatsPrimary) {
       return int.tryParse(_rawInput) ?? 0;
     }
@@ -242,6 +276,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
 
   int? get _currentFiatMinor {
     if (_isSatsOnlyLocked) return null;
+    if (widget.lockAmountToInvoice) {
+      return _satsToFiatMinor(_currentAmountSats);
+    }
     if (!_isSatsPrimary) {
       return _parseFiatMinor(_rawInput);
     }
@@ -249,6 +286,13 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   String get _primaryDisplayText {
+    if (widget.lockAmountToInvoice) {
+      if (_isSatsPrimary || _isSatsOnlyLocked) {
+        return '${formatGroupedInt(_currentAmountSats)} sats';
+      }
+      final int minor = _currentFiatMinor ?? 0;
+      return '${_formatFiatMinorForDisplay(minor)} ${widget.snapshot.fiatCurrency}';
+    }
     final String formatted = _formatRawInputForDisplay(_rawInput);
     return _isSatsPrimary
         ? '$formatted sats'
@@ -281,13 +325,14 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   void _pressDigit(String digit) {
+    if (widget.lockAmountToInvoice) return;
     setState(() {
       _errorMessage = null;
       _errorTraceId = null;
       if (_isSatsPrimary) {
         if (_rawInput == '0') {
           _rawInput = digit;
-        } else if (_rawInput.length < 8) {
+        } else if (_rawInput.length < 9) {
           _rawInput = '$_rawInput$digit';
         }
         return;
@@ -307,7 +352,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   void _pressDot() {
-    if (_isSatsPrimary) return;
+    if (widget.lockAmountToInvoice || _isSatsPrimary) return;
     setState(() {
       _errorMessage = null;
       _errorTraceId = null;
@@ -318,6 +363,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   void _pressBackspace() {
+    if (widget.lockAmountToInvoice) return;
     setState(() {
       _errorMessage = null;
       _errorTraceId = null;
@@ -330,6 +376,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   void _clearAmount() {
+    if (widget.lockAmountToInvoice) return;
     setState(() {
       _errorMessage = null;
       _errorTraceId = null;
@@ -339,29 +386,35 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
 
   KeyEventResult _handleHardwareKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
-    if (_recipientFocus.hasFocus || _memoFocus.hasFocus) {
+    if (_recipientFocus.hasFocus) {
       return KeyEventResult.ignored;
     }
     if (_completedResult != null || _receiveOnChainTab) {
       return KeyEventResult.ignored;
     }
-    final LogicalKeyboardKey key = event.logicalKey;
-    final String? label = event.character;
-    if (label != null && label.length == 1) {
-      final int code = label.codeUnitAt(0);
-      if (code >= 0x30 && code <= 0x39) {
-        _pressDigit(label);
-        return KeyEventResult.handled;
-      }
-      if (label == '.') {
-        _pressDot();
-        return KeyEventResult.handled;
-      }
+    if (widget.mode == BitcoinAmountSheetMode.receive &&
+        !_receiveAmountKeypadActive) {
+      return KeyEventResult.ignored;
     }
-    if (key == LogicalKeyboardKey.backspace ||
-        key == LogicalKeyboardKey.delete) {
-      _pressBackspace();
-      return KeyEventResult.handled;
+    final LogicalKeyboardKey key = event.logicalKey;
+    if (!widget.lockAmountToInvoice) {
+      final String? label = event.character;
+      if (label != null && label.length == 1) {
+        final int code = label.codeUnitAt(0);
+        if (code >= 0x30 && code <= 0x39) {
+          _pressDigit(label);
+          return KeyEventResult.handled;
+        }
+        if (label == '.') {
+          _pressDot();
+          return KeyEventResult.handled;
+        }
+      }
+      if (key == LogicalKeyboardKey.backspace ||
+          key == LogicalKeyboardKey.delete) {
+        _pressBackspace();
+        return KeyEventResult.handled;
+      }
     }
     if (key == LogicalKeyboardKey.enter ||
         key == LogicalKeyboardKey.numpadEnter) {
@@ -374,6 +427,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   String get _effectiveRecipientTarget {
+    if (widget.lockAmountToInvoice) {
+      return (widget.recipientTarget ?? '').trim();
+    }
     if (widget.mode == BitcoinAmountSheetMode.send) {
       return _recipientController.text.trim();
     }
@@ -406,6 +462,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   String get _primaryCtaLabel {
     final int sats = _currentAmountSats;
     final String amountLabel = _primaryDisplayText;
+    if (widget.lockAmountToInvoice) {
+      return sats > 0 ? 'Pay $amountLabel' : 'Pay Bitcoin';
+    }
     switch (widget.mode) {
       case BitcoinAmountSheetMode.send:
         return sats > 0 ? 'Send $amountLabel' : 'Send Bitcoin';
@@ -424,6 +483,14 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     if (sats <= 0) {
       setState(() {
         _errorMessage = 'Enter an amount above 0.';
+        _errorTraceId = null;
+      });
+      return;
+    }
+    if (sats > maxBolt11AmountSats) {
+      setState(() {
+        _errorMessage =
+            'Maximum single amount is ${formatGroupedInt(maxBolt11AmountSats)} sats (1 BTC).';
         _errorTraceId = null;
       });
       return;
@@ -487,6 +554,10 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       _copiedPrimary = false;
       _copiedDisplayLink = false;
       _hideSwitchCard = false;
+      _sentDmPeerPubkey = null;
+      _sentDmPeerName = null;
+      _dmRequestError = null;
+      _dmRequestErrorTraceId = null;
     });
   }
 
@@ -526,9 +597,318 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         .ignore();
   }
 
+  Future<void> _openNoteDialog(BuildContext context) async {
+    final String? result = await showDialog<String>(
+      context: context,
+      builder: (BuildContext dialogContext) => _PaymentNoteDialog(
+        initialNote: _memoController.text,
+      ),
+    );
+    if (!mounted) return;
+    if (result != null) {
+      _memoController.text = result;
+    }
+    setState(() {});
+    _sheetFocus.requestFocus();
+  }
+
+  List<_DmPickerPeer> _buildDmPickerPeers() {
+    final Set<String> excludedPubkeys = <String>{};
+    try {
+      final String ownPersonal =
+          widget.facade.loadOwnProfile(isShop: false).pubkey.trim();
+      if (ownPersonal.isNotEmpty) {
+        excludedPubkeys.add(ownPersonal);
+      }
+    } on StateError {
+      // Unauthenticated web fallback
+    }
+    try {
+      final String ownShop =
+          widget.facade.loadOwnProfile(isShop: true).pubkey.trim();
+      if (ownShop.isNotEmpty) {
+        excludedPubkeys.add(ownShop);
+      }
+    } on StateError {
+      // No shop profile
+    }
+
+    final Map<String, UserProfileModel> knownByPubkey =
+        <String, UserProfileModel>{
+      for (final UserProfileModel p in widget.facade.loadKnownProfiles())
+        p.pubkey: p,
+    };
+
+    final Map<String, _DmPickerPeer> ordered = <String, _DmPickerPeer>{};
+
+    // 1. Recent DM peers first (most recent messages appear at the end)
+    final Iterable<PrivateDmMessage> dms =
+        widget.facade.loadPrivateDms().reversed;
+    for (final PrivateDmMessage dm in dms) {
+      final String pk = dm.peerPubkey.trim();
+      if (pk.isEmpty || excludedPubkeys.contains(pk) || ordered.containsKey(pk)) {
+        continue;
+      }
+      final UserProfileModel? known = knownByPubkey[pk];
+      final String? knownLoc = known?.neighborhoodLabel;
+      ordered[pk] = _DmPickerPeer(
+        pubkey: pk,
+        displayName: known?.displayName ?? dm.peerName,
+        subtitle: (knownLoc != null && knownLoc.isNotEmpty)
+            ? knownLoc
+            : 'Recent chat',
+      );
+    }
+
+    // 2. Saved wallet contacts with non-empty pubkey
+    for (final WalletContactItem c in widget.facade.loadWalletContacts()) {
+      final String pk = (c.pubkey ?? '').trim();
+      if (pk.isEmpty || excludedPubkeys.contains(pk) || ordered.containsKey(pk)) {
+        continue;
+      }
+      final UserProfileModel? known = knownByPubkey[pk];
+      final String? knownLoc = known?.neighborhoodLabel;
+      ordered[pk] = _DmPickerPeer(
+        pubkey: pk,
+        displayName: c.displayName,
+        subtitle:
+            (knownLoc != null && knownLoc.isNotEmpty) ? knownLoc : c.lud16,
+      );
+    }
+
+    // 3. Remaining known profiles
+    for (final UserProfileModel p in widget.facade.loadKnownProfiles()) {
+      final String pk = p.pubkey.trim();
+      if (pk.isEmpty || excludedPubkeys.contains(pk) || ordered.containsKey(pk)) {
+        continue;
+      }
+      final String? loc = p.neighborhoodLabel;
+      ordered[pk] = _DmPickerPeer(
+        pubkey: pk,
+        displayName: p.displayName,
+        subtitle: (loc != null && loc.isNotEmpty) ? loc : p.roleBadge,
+      );
+    }
+
+    return ordered.values.toList();
+  }
+
+  Future<void> _openDmRecipientPicker(
+    BuildContext context,
+    String invoice,
+  ) async {
+    final List<_DmPickerPeer> peers = _buildDmPickerPeers();
+    final String amountSummary =
+        (_completedFiatMinor != null && _completedFiatMinor! > 0)
+            ? '${_formatFiatMinorForDisplay(_completedFiatMinor!)} ${widget.snapshot.fiatCurrency} · ${formatGroupedInt(_completedSats)} sats'
+            : '${formatGroupedInt(_completedSats)} sats';
+
+    final _DmPickerPeer? selectedPeer = await showDialog<_DmPickerPeer>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(
+          key: const Key('dm_payment_request_picker'),
+          backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(22),
+          ),
+          titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
+          contentPadding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const Text(
+                'Send Payment Request',
+                style: TextStyle(
+                  fontSize: 16.5,
+                  fontWeight: FontWeight.w800,
+                  color: BitcoinBabiesTokens.inkPrimary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: BitcoinBabiesTokens.surfacePaper,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: Text(
+                    amountSummary,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      color: BitcoinBabiesTokens.inkPrimary,
+                      fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 300,
+            child: peers.isEmpty
+                ? const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 12),
+                    child: Text(
+                      "No messaging contacts yet. Visit a neighbor's profile in Townsquare or Market to start a chat.",
+                      key: Key('dm_request_picker_empty'),
+                      style: TextStyle(
+                        fontSize: 13,
+                        height: 1.4,
+                        color: BitcoinBabiesTokens.inkSecondary,
+                      ),
+                    ),
+                  )
+                : ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 280),
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      itemCount: peers.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 6),
+                      itemBuilder: (BuildContext itemCtx, int index) {
+                        final _DmPickerPeer peer = peers[index];
+                        final String initial = peer.displayName.trim().isEmpty
+                            ? 'N'
+                            : peer.displayName.trim()[0].toUpperCase();
+                        return Material(
+                          color: BitcoinBabiesTokens.surfacePaper,
+                          borderRadius: BorderRadius.circular(14),
+                          child: InkWell(
+                            key: Key('dm_request_peer_${peer.pubkey}'),
+                            borderRadius: BorderRadius.circular(14),
+                            onTap: () =>
+                                Navigator.of(dialogContext).pop(peer),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minHeight: 52),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 8,
+                                ),
+                                child: Row(
+                                  children: <Widget>[
+                                    CircleAvatar(
+                                      radius: 18,
+                                      backgroundColor:
+                                          BitcoinBabiesTokens.surfaceSunGold,
+                                      child: Text(
+                                        initial,
+                                        style: const TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w800,
+                                          color: BitcoinBabiesTokens
+                                              .surfaceEspresso,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: <Widget>[
+                                          Text(
+                                            peer.displayName,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w800,
+                                              color: BitcoinBabiesTokens
+                                                  .inkPrimary,
+                                            ),
+                                          ),
+                                          Text(
+                                            peer.subtitle,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 11.5,
+                                              color: BitcoinBabiesTokens
+                                                  .inkSecondary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    const Icon(
+                                      Icons.send_outlined,
+                                      size: 18,
+                                      color:
+                                          BitcoinBabiesTokens.surfaceEspresso,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+              child: const Text('Close'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (!mounted || selectedPeer == null) {
+      return;
+    }
+
+    final String? fiatAmountDisplay =
+        (!_isSatsOnlyLocked && _completedFiatMinor != null && _completedFiatMinor! > 0)
+            ? '${_formatFiatMinorForDisplay(_completedFiatMinor!)} ${widget.snapshot.fiatCurrency}'
+            : null;
+    final String dmPayload = formatDmPaymentRequest(
+      amountSats: _completedSats,
+      bolt11Invoice: invoice,
+      fiatAmountDisplay: fiatAmountDisplay,
+      note: _memoController.text.trim(),
+    );
+
+    final DmOperationResult sendRes = widget.facade.sendPrivateDm(
+      recipientPubkey: selectedPeer.pubkey,
+      content: dmPayload,
+      protocol: 'nip17',
+    );
+
+    if (!mounted) return;
+
+    if (!sendRes.success) {
+      setState(() {
+        _dmRequestError = sendRes.message;
+        _dmRequestErrorTraceId = sendRes.traceId;
+      });
+      return;
+    }
+
+    widget.onStateChanged?.call();
+    setState(() {
+      _sentDmPeerPubkey = selectedPeer.pubkey;
+      _sentDmPeerName = selectedPeer.displayName;
+      _dmRequestError = null;
+      _dmRequestErrorTraceId = null;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     return Focus(
+      focusNode: _sheetFocus,
       autofocus: true,
       onKeyEvent: _handleHardwareKey,
       child: RoundedSheetFrame(
@@ -548,27 +928,32 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         : BitcoinBabiesTokens.surfacePaper;
     final IconData icon;
     final String label;
-    switch (widget.mode) {
-      case BitcoinAmountSheetMode.send:
-        icon = Icons.arrow_upward;
-        label = 'Send Bitcoin';
-        break;
-      case BitcoinAmountSheetMode.receive:
-        icon = Icons.arrow_downward;
-        label = 'Receive Bitcoin';
-        break;
-      case BitcoinAmountSheetMode.marketPay:
-        icon = Icons.storefront_outlined;
-        label = 'Pay $_effectiveRecipientDisplay';
-        break;
-      case BitcoinAmountSheetMode.profileZap:
-        icon = Icons.bolt_outlined;
-        label = 'Pay $_effectiveRecipientDisplay';
-        break;
-      case BitcoinAmountSheetMode.shopPos:
-        icon = Icons.point_of_sale_outlined;
-        label = 'Charge Customer · ${widget.snapshot.shopName}';
-        break;
+    if (widget.lockAmountToInvoice) {
+      icon = Icons.bolt_outlined;
+      label = 'Pay $_effectiveRecipientDisplay';
+    } else {
+      switch (widget.mode) {
+        case BitcoinAmountSheetMode.send:
+          icon = Icons.arrow_upward;
+          label = 'Send Bitcoin';
+          break;
+        case BitcoinAmountSheetMode.receive:
+          icon = Icons.arrow_downward;
+          label = 'Receive Bitcoin';
+          break;
+        case BitcoinAmountSheetMode.marketPay:
+          icon = Icons.storefront_outlined;
+          label = 'Pay $_effectiveRecipientDisplay';
+          break;
+        case BitcoinAmountSheetMode.profileZap:
+          icon = Icons.bolt_outlined;
+          label = 'Pay $_effectiveRecipientDisplay';
+          break;
+        case BitcoinAmountSheetMode.shopPos:
+          icon = Icons.point_of_sale_outlined;
+          label = 'Charge Customer · ${widget.snapshot.shopName}';
+          break;
+      }
     }
 
     return Align(
@@ -608,7 +993,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   Widget _buildBody(BuildContext context) {
-    // Decision A2 Wallet Backup Lock Guardrail (friendly plain-language gate)
+    // Wallet Backup Lock Guardrail (friendly plain-language gate)
     if (!widget.snapshot.isWalletUnlocked) {
       return _buildWalletLockedCard(context);
     }
@@ -621,7 +1006,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       if (widget.mode == BitcoinAmountSheetMode.shopPos) {
         return _buildShopPosQrResultView(_completedResult!);
       }
-      return _buildReceiveQrResultView(_completedResult!);
+      return _buildReceiveQrResultView(context, _completedResult!);
     }
 
     final bool isReceive = widget.mode == BitcoinAmountSheetMode.receive;
@@ -636,6 +1021,47 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         ],
         if (isReceive && _receiveOnChainTab)
           _buildOnChainAddressView()
+        else if (isReceive && !_receiveAmountKeypadActive)
+          _buildStaticLightningAddressView(context)
+        else if (isReceive)
+          Column(
+            key: const Key('receive_amount_keypad_view'),
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton.icon(
+                  key: const Key('receive_back_to_static_btn'),
+                  onPressed: () {
+                    setState(() {
+                      _receiveAmountKeypadActive = false;
+                      _errorMessage = null;
+                      _errorTraceId = null;
+                    });
+                  },
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 8,
+                    ),
+                    foregroundColor: BitcoinBabiesTokens.inkPrimary,
+                  ),
+                  icon: const Icon(Icons.arrow_back, size: 17),
+                  label: const Text(
+                    'Back to Lightning Address',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 4),
+              _buildKeypadInputFlow(context),
+            ],
+          )
         else
           _buildKeypadInputFlow(context),
       ],
@@ -711,13 +1137,13 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         children: <Widget>[
           _buildSegmentPill(
             key: const Key('receive_mode_lightning_btn'),
-            label: 'Lightning / Instant',
+            label: 'Lightning',
             selected: !_receiveOnChainTab,
             onTap: () => setState(() => _receiveOnChainTab = false),
           ),
           _buildSegmentPill(
             key: const Key('receive_mode_onchain_btn'),
-            label: 'Bitcoin Address (On-Chain)',
+            label: 'On-Chain',
             selected: _receiveOnChainTab,
             onTap: () => setState(() => _receiveOnChainTab = true),
           ),
@@ -742,24 +1168,240 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           key: key,
           onTap: onTap,
           borderRadius: BorderRadius.circular(999),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
-            child: Text(
-              label,
-              textAlign: TextAlign.center,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w800,
-                color: selected
-                    ? const Color(0xFFFFFFFF)
-                    : BitcoinBabiesTokens.inkSecondary,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 40),
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                child: Text(
+                  label,
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    color: selected
+                        ? const Color(0xFFFFFFFF)
+                        : BitcoinBabiesTokens.inkSecondary,
+                  ),
+                ),
               ),
             ),
           ),
         ),
       ),
+    );
+  }
+
+  UserProfileModel? _safeOwnPersonalProfile() {
+    try {
+      return widget.facade.loadOwnProfile(isShop: false);
+    } on StateError {
+      return null;
+    }
+  }
+
+  Widget _buildStaticLightningAddressView(BuildContext context) {
+    final UserProfileModel? ownProfile = _safeOwnPersonalProfile();
+    final String ownLud16 = (ownProfile?.lud16 ?? '').trim().toLowerCase();
+    final bool hasLud16 = ownLud16.isNotEmpty;
+    final bool isExternalOverride =
+        ownProfile?.lud16State == Lud16States.activeByoOverride;
+    final double screenH = MediaQuery.sizeOf(context).height;
+    final double qrSize = screenH < 660 ? 148.0 : 168.0;
+
+    return Column(
+      key: const Key('receive_static_ln_view'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Center(
+          child: Container(
+            key: const Key('receive_static_qr_card'),
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: BitcoinBabiesTokens.qrQuietZoneBackground,
+              borderRadius: BorderRadius.circular(20),
+              boxShadow: BitcoinBabiesTokens.cardShadow,
+            ),
+            child: hasLud16
+                ? QrCodeView(
+                    data: 'lightning:$ownLud16',
+                    size: qrSize,
+                    semanticLabel: 'Lightning Address QR code',
+                  )
+                : SizedBox(
+                    width: qrSize + 24,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        const Icon(
+                          Icons.bolt_outlined,
+                          size: 32,
+                          color: BitcoinBabiesTokens.accentBitcoin,
+                        ),
+                        const SizedBox(height: 8),
+                        const Text(
+                          'Set up your Lightning Address in Edit Profile to accept any-amount scans, or tap Set Amount to create a one-time request.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.4,
+                            color: BitcoinBabiesTokens.inkSecondary,
+                          ),
+                        ),
+                        if (widget.onOpenProfiles != null) ...<Widget>[
+                          const SizedBox(height: 10),
+                          TextButton(
+                            key: const Key('receive_setup_address_btn'),
+                            onPressed: () {
+                              Navigator.of(context).pop();
+                              widget.onOpenProfiles?.call();
+                            },
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size(44, 44),
+                            ),
+                            child: const Text('Open Edit Profile'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+          ),
+        ),
+        if (hasLud16) ...<Widget>[
+          const SizedBox(height: 10),
+          const Text(
+            'Scan to pay any amount',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: BitcoinBabiesTokens.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            decoration: BoxDecoration(
+              color: BitcoinBabiesTokens.surfacePaper,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: <Widget>[
+                const Icon(
+                  Icons.bolt_outlined,
+                  size: 18,
+                  color: BitcoinBabiesTokens.accentBitcoin,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Text(
+                      ownLud16,
+                      key: const Key('receive_own_lud16_text'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                        fontFamily: 'monospace',
+                        color: BitcoinBabiesTokens.inkPrimary,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (isExternalOverride) ...<Widget>[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.center,
+              child: Container(
+                key: const Key('receive_external_wallet_tag'),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: BitcoinBabiesTokens.statusCautionTint,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: const Text(
+                  'Goes to external wallet',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w800,
+                    color: BitcoinBabiesTokens.statusCaution,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+        const SizedBox(height: 14),
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: OutlinedButton.icon(
+                key: const Key('receive_copy_lud16_btn'),
+                onPressed: hasLud16
+                    ? () {
+                        Clipboard.setData(ClipboardData(text: ownLud16))
+                            .ignore();
+                        setState(() => _copiedLud16 = true);
+                      }
+                    : null,
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(44, 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  shape: const StadiumBorder(),
+                ),
+                icon: Icon(
+                  _copiedLud16 ? Icons.check : Icons.copy_outlined,
+                  size: 17,
+                ),
+                label: Text(
+                  _copiedLud16 ? 'Copied' : 'Copy Address',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: FilledButton.icon(
+                key: const Key('receive_set_amount_btn'),
+                onPressed: () {
+                  setState(() {
+                    _receiveAmountKeypadActive = true;
+                    _errorMessage = null;
+                    _errorTraceId = null;
+                  });
+                },
+                style: FilledButton.styleFrom(
+                  backgroundColor: BitcoinBabiesTokens.accentBitcoin,
+                  foregroundColor: BitcoinBabiesTokens.surfaceEspresso,
+                  minimumSize: const Size(44, 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  shape: const StadiumBorder(),
+                  textStyle: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                icon: const Icon(Icons.dialpad_outlined, size: 17),
+                label: const Text(
+                  'Set Amount',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 
@@ -782,16 +1424,16 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         const SizedBox(height: 12),
         Center(
           child: Container(
-            padding: const EdgeInsets.all(18),
+            padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
               color: BitcoinBabiesTokens.qrQuietZoneBackground,
               borderRadius: BorderRadius.circular(20),
               boxShadow: BitcoinBabiesTokens.cardShadow,
             ),
-            child: const Icon(
-              Icons.qr_code_2,
-              size: 144,
-              color: BitcoinBabiesTokens.qrQuietZoneModules,
+            child: QrCodeView(
+              data: 'BITCOIN:${_defaultOnChainAddress.toUpperCase()}',
+              size: 148,
+              semanticLabel: 'Bitcoin On-Chain address QR code',
             ),
           ),
         ),
@@ -854,85 +1496,11 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   Widget _buildKeypadInputFlow(BuildContext context) {
     final double screenH = MediaQuery.sizeOf(context).height;
     final double keyHeight = screenH < 680 ? 48.0 : 52.0;
-    final String? ownLud16 = widget.mode == BitcoinAmountSheetMode.receive
-        ? _safeOwnLud16()
-        : null;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        // Receive Lightning Address quick-copy pill
-        if (ownLud16 != null && ownLud16.isNotEmpty) ...<Widget>[
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfacePaper,
-              borderRadius: BorderRadius.circular(14),
-            ),
-            child: Row(
-              children: <Widget>[
-                const Icon(
-                  Icons.bolt_outlined,
-                  size: 17,
-                  color: BitcoinBabiesTokens.accentBitcoin,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      const Text(
-                        'Your Lightning Address',
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w700,
-                          color: BitcoinBabiesTokens.inkMuted,
-                        ),
-                      ),
-                      Directionality(
-                        textDirection: TextDirection.ltr,
-                        child: Text(
-                          ownLud16,
-                          key: const Key('receive_own_lud16_text'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w800,
-                            fontFamily: 'monospace',
-                            color: BitcoinBabiesTokens.inkPrimary,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  key: const Key('receive_copy_lud16_btn'),
-                  tooltip: 'Copy Lightning Address',
-                  constraints: const BoxConstraints(
-                    minWidth: 40,
-                    minHeight: 40,
-                  ),
-                  icon: Icon(
-                    _copiedLud16 ? Icons.check : Icons.copy_outlined,
-                    size: 18,
-                    color: _copiedLud16
-                        ? BitcoinBabiesTokens.statusPositive
-                        : BitcoinBabiesTokens.inkPrimary,
-                  ),
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: ownLud16)).ignore();
-                    setState(() => _copiedLud16 = true);
-                  },
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-        ],
-
         // 72-Hour Safety Notice for merchants whose payout address recently changed
         if (widget.payoutTargetChangedRecently) ...<Widget>[
           Container(
@@ -958,6 +1526,40 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                       fontSize: 11.5,
                       fontWeight: FontWeight.w600,
                       color: BitcoinBabiesTokens.statusCaution,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
+
+        // Locked invoice confirmation header when paying an incoming DM request
+        if (widget.lockAmountToInvoice) ...<Widget>[
+          Container(
+            key: const Key('amount_sheet_locked_invoice_banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: BitcoinBabiesTokens.statusPositiveTint,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              children: <Widget>[
+                const Icon(
+                  Icons.verified_outlined,
+                  size: 16,
+                  color: BitcoinBabiesTokens.statusPositive,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Amount locked from invoice · ${formatGroupedInt(_currentAmountSats)} sats',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      color: BitcoinBabiesTokens.statusPositive,
+                      fontFeatures: BitcoinBabiesTokens.tabularFigures,
                     ),
                   ),
                 ),
@@ -1097,9 +1699,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           ),
         ),
 
-        // Recipient selector (editable only in `send` mode) + optional note disclosure
+        // Recipient selector (editable only in unlocked `send` mode) + compact `+ Note` dialog chip
         const SizedBox(height: 6),
-        _buildRecipientAndNoteRow(),
+        _buildRecipientAndNoteRow(context),
 
         // Inline error banner (never clears entered amount!)
         if (_errorMessage != null) ...<Widget>[
@@ -1143,9 +1745,11 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           ),
         ],
 
-        const SizedBox(height: 10),
-        // Built-in spacious 3×4 numeric keypad (zero OS keyboard pop!)
-        _buildNumericKeypad(keyHeight: keyHeight),
+        if (!widget.lockAmountToInvoice) ...<Widget>[
+          const SizedBox(height: 10),
+          // Built-in spacious 3×4 numeric keypad (zero OS keyboard pop!)
+          _buildNumericKeypad(keyHeight: keyHeight),
+        ],
 
         const SizedBox(height: 12),
         // Primary 52px Stadium CTA (#F7931A Bitcoin Orange / #1E1512 Espresso ink)
@@ -1183,19 +1787,57 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     );
   }
 
-  String? _safeOwnLud16() {
-    try {
-      return widget.facade.loadOwnProfile(isShop: false).lud16;
-    } on StateError {
-      return null;
-    }
-  }
-
-  Widget _buildRecipientAndNoteRow() {
-    final bool isEditableSend = widget.mode == BitcoinAmountSheetMode.send;
+  Widget _buildRecipientAndNoteRow(BuildContext context) {
+    final bool isEditableSend =
+        widget.mode == BitcoinAmountSheetMode.send &&
+        !widget.lockAmountToInvoice;
     final String recipientVal = _recipientController.text.trim();
-    final List<WalletContactItem> contacts =
-        isEditableSend ? widget.facade.loadWalletContacts() : const <WalletContactItem>[];
+    final String memoVal = _memoController.text.trim();
+    final List<WalletContactItem> contacts = isEditableSend
+        ? widget.facade.loadWalletContacts()
+        : const <WalletContactItem>[];
+
+    if (widget.lockAmountToInvoice) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: BitcoinBabiesTokens.surfacePaper,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  'To: $_effectiveRecipientDisplay',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    color: BitcoinBabiesTokens.inkPrimary,
+                  ),
+                ),
+                if (memoVal.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 3),
+                  Text(
+                    'Note: $memoVal',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: BitcoinBabiesTokens.inkSecondary,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      );
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1231,29 +1873,33 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   () => _showRecipientEditor = !_showRecipientEditor,
                 ),
               ),
-            ActionChip(
-              key: const Key('amount_sheet_note_chip'),
-              backgroundColor: BitcoinBabiesTokens.surfacePaper,
-              side: BorderSide.none,
-              avatar: const Icon(
-                Icons.edit_note_outlined,
-                size: 16,
-                color: BitcoinBabiesTokens.inkSecondary,
+            ConstrainedBox(
+              constraints: const BoxConstraints(
+                maxWidth: 210,
+                minHeight: 44,
               ),
-              label: Text(
-                _memoController.text.trim().isEmpty
-                    ? '+ Add note'
-                    : _memoController.text.trim(),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
+              child: ActionChip(
+                key: const Key('amount_sheet_note_chip'),
+                backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                side: BorderSide.none,
+                materialTapTargetSize: MaterialTapTargetSize.padded,
+                avatar: const Icon(
+                  Icons.edit_note_outlined,
+                  size: 16,
                   color: BitcoinBabiesTokens.inkSecondary,
                 ),
+                label: Text(
+                  memoVal.isEmpty ? '+ Note' : 'Note: $memoVal',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: BitcoinBabiesTokens.inkSecondary,
+                  ),
+                ),
+                onPressed: () => _openNoteDialog(context),
               ),
-              onPressed: () =>
-                  setState(() => _showMemoEditor = !_showMemoEditor),
             ),
           ],
         ),
@@ -1309,26 +1955,6 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               ),
             ),
           ],
-        ],
-        if (_showMemoEditor) ...<Widget>[
-          const SizedBox(height: 8),
-          TextField(
-            key: const Key('amount_sheet_note_input'),
-            controller: _memoController,
-            focusNode: _memoFocus,
-            onChanged: (_) => setState(() {}),
-            decoration: InputDecoration(
-              labelText: 'Note (optional)',
-              hintText: 'e.g. Fresh mangoes',
-              filled: true,
-              fillColor: BitcoinBabiesTokens.surfacePaper,
-              isDense: true,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(14),
-                borderSide: BorderSide.none,
-              ),
-            ),
-          ),
         ],
       ],
     );
@@ -1673,8 +2299,21 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     );
   }
 
-  Widget _buildReceiveQrResultView(WalletOperationResult res) {
-    final String invoice = res.invoiceOrReceipt ?? '';
+  static String _stripLightningScheme(String raw) {
+    final String trimmed = raw.trim();
+    return trimmed.toLowerCase().startsWith('lightning:')
+        ? trimmed.substring('lightning:'.length).trim()
+        : trimmed;
+  }
+
+  Widget _buildReceiveQrResultView(
+    BuildContext context,
+    WalletOperationResult res,
+  ) {
+    final String invoice = (res.invoiceOrReceipt ?? '').trim();
+    final String cleanInvoice = _stripLightningScheme(invoice);
+    final String noteCaption = sanitizePaymentRequestNote(_memoController.text);
+
     return Column(
       key: const Key('amount_sheet_receive_qr_card'),
       mainAxisSize: MainAxisSize.min,
@@ -1682,16 +2321,16 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       children: <Widget>[
         Center(
           child: Container(
-            padding: const EdgeInsets.all(18),
+            padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
               color: BitcoinBabiesTokens.qrQuietZoneBackground,
               borderRadius: BorderRadius.circular(20),
               boxShadow: BitcoinBabiesTokens.cardShadow,
             ),
-            child: const Icon(
-              Icons.qr_code_2,
-              size: 148,
-              color: BitcoinBabiesTokens.qrQuietZoneModules,
+            child: QrCodeView(
+              data: 'LIGHTNING:${cleanInvoice.toUpperCase()}',
+              size: 156,
+              semanticLabel: 'One-time payment request QR code',
             ),
           ),
         ),
@@ -1724,6 +2363,20 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               ),
             ),
           ),
+        if (noteCaption.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 4),
+          Text(
+            '"$noteCaption"',
+            textAlign: TextAlign.center,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: BitcoinBabiesTokens.inkSecondary,
+            ),
+          ),
+        ],
         const SizedBox(height: 8),
         Container(
           padding: const EdgeInsets.all(12),
@@ -1737,7 +2390,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               invoice,
               key: const Key('receive_invoice_text'),
               textAlign: TextAlign.center,
-              maxLines: 3,
+              maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 fontFamily: 'monospace',
@@ -1747,34 +2400,161 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             ),
           ),
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
+        SizedBox(
+          height: 48,
+          child: FilledButton.icon(
+            key: const Key('receive_send_dm_request_btn'),
+            onPressed: invoice.isEmpty
+                ? null
+                : () => _openDmRecipientPicker(context, invoice),
+            style: FilledButton.styleFrom(
+              backgroundColor: BitcoinBabiesTokens.accentBitcoin,
+              foregroundColor: BitcoinBabiesTokens.surfaceEspresso,
+              shape: const StadiumBorder(),
+              textStyle: const TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            icon: const Icon(Icons.send_outlined, size: 17),
+            label: const Text('Send Request via DM'),
+          ),
+        ),
+        if (_sentDmPeerName != null && _sentDmPeerPubkey != null) ...<Widget>[
+          const SizedBox(height: 10),
+          Container(
+            key: const Key('receive_dm_request_sent_banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: BitcoinBabiesTokens.statusPositiveTint,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: <Widget>[
+                const Icon(
+                  Icons.check_circle_outline,
+                  size: 18,
+                  color: BitcoinBabiesTokens.statusPositive,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Request sent to $_sentDmPeerName',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w800,
+                      color: BitcoinBabiesTokens.statusPositive,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  key: const Key('receive_open_dm_thread_btn'),
+                  onPressed: () {
+                    final String peerPk = _sentDmPeerPubkey!;
+                    Navigator.of(context).pop(res);
+                    widget.onOpenDmThread?.call(peerPk);
+                  },
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(44, 40),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  child: const Text('Open Chat'),
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (_dmRequestError != null) ...<Widget>[
+          const SizedBox(height: 10),
+          Container(
+            key: const Key('receive_dm_request_error_banner'),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: BitcoinBabiesTokens.statusDangerTint,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  _dmRequestError!,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: BitcoinBabiesTokens.statusDanger,
+                  ),
+                ),
+                if (_dmRequestErrorTraceId != null &&
+                    _dmRequestErrorTraceId!.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 3),
+                  Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Text(
+                      'trace_id: $_dmRequestErrorTraceId',
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        fontFamily: 'monospace',
+                        color: BitcoinBabiesTokens.inkSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 10),
         Row(
           children: <Widget>[
             Expanded(
-              child: OutlinedButton(
-                onPressed: () => setState(() => _completedResult = null),
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(44, 46),
-                ),
-                child: const Text('New Amount'),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: FilledButton.icon(
+              child: OutlinedButton.icon(
                 key: const Key('receive_copy_invoice_btn'),
                 onPressed: () {
-                  Clipboard.setData(ClipboardData(text: invoice)).ignore();
+                  final String lower = invoice.toLowerCase();
+                  final String uri =
+                      lower.startsWith('lightning:') ? lower : 'lightning:$lower';
+                  Clipboard.setData(ClipboardData(text: uri)).ignore();
                   setState(() => _copiedPrimary = true);
                 },
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size(44, 46),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(44, 44),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
                 ),
                 icon: Icon(
                   _copiedPrimary ? Icons.check : Icons.copy_outlined,
                   size: 16,
                 ),
-                label: Text(_copiedPrimary ? 'Copied' : 'Copy Request'),
+                label: Text(
+                  _copiedPrimary ? 'Copied' : 'Copy Request',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: OutlinedButton(
+                key: const Key('receive_new_amount_btn'),
+                onPressed: () {
+                  setState(() {
+                    _completedResult = null;
+                    _receiveAmountKeypadActive = true;
+                    _sentDmPeerName = null;
+                    _sentDmPeerPubkey = null;
+                    _dmRequestError = null;
+                    _dmRequestErrorTraceId = null;
+                  });
+                },
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(44, 44),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                child: const Text(
+                  'New Amount',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
             ),
           ],
@@ -1784,7 +2564,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   Widget _buildShopPosQrResultView(WalletOperationResult res) {
-    final String invoice = res.invoiceOrReceipt ?? '';
+    final String invoice = (res.invoiceOrReceipt ?? '').trim();
+    final String cleanInvoice = _stripLightningScheme(invoice);
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1799,10 +2580,10 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           ),
           child: Column(
             children: <Widget>[
-              const Icon(
-                Icons.qr_code_2,
-                size: 148,
-                color: BitcoinBabiesTokens.qrQuietZoneModules,
+              QrCodeView(
+                data: 'LIGHTNING:${cleanInvoice.toUpperCase()}',
+                size: 152,
+                semanticLabel: 'Customer charge QR code',
               ),
               const SizedBox(height: 10),
               if (_completedFiatMinor != null && _completedFiatMinor! > 0)
@@ -1961,6 +2742,86 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _PaymentNoteDialog extends StatefulWidget {
+  const _PaymentNoteDialog({required this.initialNote});
+
+  final String initialNote;
+
+  @override
+  State<_PaymentNoteDialog> createState() => _PaymentNoteDialogState();
+}
+
+class _PaymentNoteDialogState extends State<_PaymentNoteDialog> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initialNote);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _saveAndClose() {
+    Navigator.of(context).pop<String>(_controller.text.trim());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      key: const Key('amount_note_dialog'),
+      backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(22),
+      ),
+      title: const Text(
+        'Payment Note',
+        style: TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.w800,
+          color: BitcoinBabiesTokens.inkPrimary,
+        ),
+      ),
+      content: TextField(
+        key: const Key('amount_note_dialog_input'),
+        controller: _controller,
+        autofocus: true,
+        maxLength: 120,
+        minLines: 1,
+        maxLines: 2,
+        textInputAction: TextInputAction.done,
+        onSubmitted: (_) => _saveAndClose(),
+        decoration: InputDecoration(
+          hintText: 'e.g. Fresh mangoes',
+          filled: true,
+          fillColor: BitcoinBabiesTokens.surfacePaper,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(14),
+            borderSide: BorderSide.none,
+          ),
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          key: const Key('amount_note_clear_btn'),
+          style: TextButton.styleFrom(
+            minimumSize: const Size(44, 44),
+          ),
+          onPressed: () => Navigator.of(context).pop<String>(''),
+          child: const Text('Clear'),
+        ),
+        FilledButton(
+          key: const Key('amount_note_save_btn'),
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(72, 44),
+          ),
+          onPressed: _saveAndClose,
+          child: const Text('Save'),
+        ),
+      ],
     );
   }
 }

@@ -138,6 +138,15 @@ typedef _QueryPrivateDmsDart = Pointer<Uint8> Function(
   Pointer<Uint8> trace,
 );
 
+typedef _QueryMarketListingsNative = Pointer<Uint8> Function(
+  Pointer<Void> handle,
+  Pointer<Uint8> trace,
+);
+typedef _QueryMarketListingsDart = Pointer<Uint8> Function(
+  Pointer<Void> handle,
+  Pointer<Uint8> trace,
+);
+
 typedef _CreditTestNative = Pointer<Uint8> Function(
   Pointer<Void> handle,
   Pointer<Uint8> idemKey,
@@ -214,6 +223,7 @@ class RustAppRuntimeLibrary {
   _QueryTownsquareDart? _cachedQueryTownsquare;
   _QueryProfileStateDart? _cachedQueryProfileState;
   _QueryPrivateDmsDart? _cachedQueryPrivateDms;
+  _QueryMarketListingsDart? _cachedQueryMarketListings;
   _ProvisionDart? _cachedProvisionShop;
   _GetWordsDart? _cachedGetShopWords;
   _ShopQuizDart? _cachedShopQuiz;
@@ -547,6 +557,21 @@ class RustAppRuntimeLibrary {
       ),
     );
   }
+
+  /// Queries live active-community NIP-99 (`kind: 30402`) Market Listings
+  /// (`pca_runtime_query_market_listings_json` — 9th production C-ABI export).
+  Map<String, dynamic> queryMarketListings(Pointer<Void> handle, String trace) {
+    _cachedQueryMarketListings ??= _lib
+        .lookupFunction<_QueryMarketListingsNative, _QueryMarketListingsDart>(
+      'pca_runtime_query_market_listings_json',
+    );
+    return _withCString(
+      trace,
+      (Pointer<Uint8> tPtr) => _readAndFreeJson(
+        _cachedQueryMarketListings!(handle, tPtr),
+      ),
+    );
+  }
 }
 
 /// Live `AppRuntimeFacade` backed directly by compiled Rust `crates/app-runtime` via `dart:ffi`.
@@ -631,6 +656,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   final Map<String, String> _localProfileBannerAssets = <String, String>{};
   final Map<String, Uint8List> _localProfilePictureBytes = <String, Uint8List>{};
   final Map<String, Uint8List> _localProfileBannerBytes = <String, Uint8List>{};
+  final BoundedListingPhotoCache _listingPhotoCache =
+      BoundedListingPhotoCache();
   PosDisplayInvoiceState _posDisplayState = PosDisplayInvoiceState(
     shopName: 'Mama Grace',
     displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
@@ -659,6 +686,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @visibleForTesting
   int get rustPostZapDeltaCountForTest => _rustPostZapDeltas.length;
 
+  @override
+  int get cachedListingPhotoCount => _listingPhotoCache.count;
+
   @visibleForTesting
   int get slice5CacheEntryCountForTest =>
       (_cachedPersonalProfile != null ? 1 : 0) +
@@ -672,6 +702,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       _localProfileBannerAssets.length +
       _localProfilePictureBytes.length +
       _localProfileBannerBytes.length +
+      _listingPhotoCache.count +
       (_posDisplayState.hasActiveInvoice || _posDisplayState.isPaid ? 1 : 0);
 
   void _clearSlice5Caches() {
@@ -683,6 +714,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
     _localProfilePictureBytes.clear();
     _localProfileBannerBytes.clear();
+    _listingPhotoCache.clearAndZeroize();
     _posDisplayState = PosDisplayInvoiceState(
       shopName: 'Mama Grace',
       displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
@@ -734,6 +766,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   /// Zeroizes and frees the native Rust `AppRuntime` handle and wipes volatile Dart state.
+  @override
   void dispose() {
     _issuedPairingMeta.clear();
     _trackedStaff.clear();
@@ -1362,6 +1395,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       discountBadge: isDiscount ? '${discountPct ?? '15'}% OFF · SATS' : null,
       discountCtaLabel: isDiscount ? 'Pay & Claim' : null,
       isInternational: isInternational,
+      createdAtUnix: (env['created_at'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -1467,9 +1501,212 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _contentDelegate.zapTownsquarePost(postId, sats);
   }
 
+  MarketProductItem _parseMarketListingMap(Map<String, dynamic> map) {
+    final String id = _nonEmptyString(map['id']) ?? 'mkt_rust_${_cmdCounter++}';
+    final String? listingId = _nonEmptyString(map['listing_id']);
+    final String authorPubkey = _nonEmptyString(map['author_pubkey']) ?? '';
+    final String authorSlot =
+        (map['author_slot'] ?? '').toString().toLowerCase();
+    final String listingType =
+        (map['listing_type'] ?? 'member_p2p').toString().toLowerCase();
+    final String title = (map['title'] ?? '').toString();
+    final String description = (map['description'] ?? '').toString();
+    final int priceSats = (map['price_sats'] as num?)?.toInt() ?? 0;
+    final String? priceAmountStr = _nonEmptyString(map['price_amount_str']);
+    final String currency = _nonEmptyString(map['currency']) ?? 'SAT';
+    final String? category = _nonEmptyString(map['category']);
+    final String? discountLabel = _nonEmptyString(map['discount_label']);
+    final String? imageRef = _nonEmptyString(map['image_ref']);
+    final String? digest = AppRuntimeFacade.extractBlossomSha256(imageRef);
+    final Uint8List? cachedPhoto =
+        digest != null ? _listingPhotoCache.get(digest) : null;
+
+    String merchantName;
+    if (authorSlot == 'shop' &&
+        _cachedShopProfile != null &&
+        _cachedShopProfile!.pubkey == authorPubkey) {
+      merchantName = _cachedShopProfile!.displayName;
+    } else if (_cachedPersonalProfile != null &&
+        _cachedPersonalProfile!.pubkey == authorPubkey) {
+      merchantName = _cachedPersonalProfile!.displayName;
+    } else {
+      final UserProfileModel? known =
+          _contentDelegate.loadPublicProfile(authorPubkey);
+      if (known != null) {
+        merchantName = known.displayName;
+      } else if (authorPubkey.length >= 8) {
+        merchantName = authorSlot == 'shop'
+            ? 'Shop ${authorPubkey.substring(0, 8)}…'
+            : 'Member ${authorPubkey.substring(0, 8)}…';
+      } else {
+        merchantName = authorSlot == 'shop' ? 'Community Shop' : 'Neighbor';
+      }
+    }
+
+    return MarketProductItem(
+      id: id,
+      listingId: listingId,
+      name: title,
+      description: description,
+      merchantName: merchantName,
+      merchantPubkey: authorPubkey.isEmpty ? null : authorPubkey,
+      priceSats: priceSats,
+      priceAmountStr: priceAmountStr,
+      currency: currency,
+      category: category,
+      discountTag: discountLabel,
+      imageRef: imageRef,
+      photoBytes: cachedPhoto,
+      isVerifiedMerchantDiscount: listingType == 'verified_merchant_discount',
+    );
+  }
+
+  /// Queries raw active-community `kind: 30402` Market Listings JSON via
+  /// `pca_runtime_query_market_listings_json`.
+  Map<String, dynamic> queryRawMarketListings({String? traceId}) {
+    _ensureOpen();
+    final String effectiveTraceId =
+        traceId ?? 'dart-ffi-mkt-raw-${_cmdCounter++}';
+    _guardNoNul(effectiveTraceId, 'traceId');
+    return _lib.queryMarketListings(_handle, effectiveTraceId);
+  }
+
   @override
-  List<MarketProductItem> loadMarketProducts() =>
-      _contentDelegate.loadMarketProducts();
+  List<MarketProductItem> loadMarketProducts() => loadMarketListings();
+
+  @override
+  List<MarketProductItem> loadMarketListings() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-mkt-list-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.queryMarketListings(_handle, traceId);
+    final List<MarketProductItem> liveItems = <MarketProductItem>[];
+    if (resp['status'] == 'ok' && resp['listings'] is List<dynamic>) {
+      for (final dynamic raw in resp['listings'] as List<dynamic>) {
+        final Map<String, dynamic>? m = _tryDecodeJsonMap(raw);
+        if (m != null) {
+          liveItems.add(_parseMarketListingMap(m));
+        }
+      }
+    }
+    final Set<String> liveIds = liveItems.map((MarketProductItem p) => p.id).toSet();
+    final Set<String> liveListingIds = liveItems
+        .map((MarketProductItem p) => p.listingId)
+        .whereType<String>()
+        .toSet();
+    final List<MarketProductItem> fallback = _contentDelegate
+        .loadMarketListings()
+        .where(
+          (MarketProductItem p) =>
+              !liveIds.contains(p.id) &&
+              (p.listingId == null || !liveListingIds.contains(p.listingId)),
+        )
+        .toList();
+    return List<MarketProductItem>.unmodifiable(
+      <MarketProductItem>[...liveItems, ...fallback],
+    );
+  }
+
+  @override
+  MarketListingPublishResult publishMarketListing({
+    required String title,
+    String description = '',
+    required int priceSats,
+    String? priceAmountStr,
+    String? currency,
+    String? category,
+    String? discountLabel,
+    Uint8List? photoBytes,
+    String? listingId,
+    bool? isShopSlot,
+  }) {
+    _ensureOpen();
+    _guardNoNul(title, 'title');
+    _guardNoNul(description, 'description');
+    if (priceAmountStr != null) _guardNoNul(priceAmountStr, 'priceAmountStr');
+    if (currency != null) _guardNoNul(currency, 'currency');
+    if (category != null) _guardNoNul(category, 'category');
+    if (discountLabel != null) _guardNoNul(discountLabel, 'discountLabel');
+    if (listingId != null) _guardNoNul(listingId, 'listingId');
+
+    final String traceId = 'dart-ffi-mkt-pub-${_cmdCounter++}';
+    Uint8List? sanitizedBytes;
+    String? photoDigest;
+    String? imageRef;
+
+    try {
+      if (photoBytes != null) {
+        try {
+          final PickedProfileImage sanitized =
+              sanitizePickedImageBytes(photoBytes);
+          sanitizedBytes = sanitized.bytes;
+          photoDigest = sha256Hex(sanitizedBytes);
+          imageRef = 'blossom://$photoDigest';
+        } on ImageValidationException catch (e) {
+          return MarketListingPublishResult(
+            success: false,
+            errorCode: e.errorCode,
+            message: e.message,
+            traceId: traceId,
+          );
+        } on FormatException catch (e) {
+          return MarketListingPublishResult(
+            success: false,
+            errorCode: 'IMAGE_FORMAT_UNSUPPORTED',
+            message: e.message,
+            traceId: traceId,
+          );
+        }
+      }
+
+      final Map<String, dynamic> cmd = <String, dynamic>{
+        'command': 'publish_market_listing',
+        if (listingId != null && listingId.trim().isNotEmpty)
+          'listing_id': listingId.trim(),
+        if (isShopSlot != null) 'slot': isShopSlot ? 'shop' : 'personal',
+        'title': title,
+        'description': description,
+        'price_sats': priceSats,
+        if (priceAmountStr != null && priceAmountStr.trim().isNotEmpty)
+          'price_amount_str': priceAmountStr.trim(),
+        if (currency != null && currency.trim().isNotEmpty)
+          'currency': currency.trim().toUpperCase(),
+        if (category != null && category.trim().isNotEmpty)
+          'category': category.trim(),
+        if (discountLabel != null && discountLabel.trim().isNotEmpty)
+          'discount_label': discountLabel.trim(),
+        if (imageRef != null) 'image_ref': imageRef,
+      };
+
+      final Map<String, dynamic> resp = _lib.dispatch(_handle, cmd, traceId);
+      if (resp['status'] == 'ok') {
+        if (photoDigest != null && sanitizedBytes != null) {
+          _listingPhotoCache.putOwnedCopy(photoDigest, sanitizedBytes);
+        }
+        final String? rawJson = resp['message'] as String?;
+        final Map<String, dynamic>? dto = _tryDecodeJsonMap(rawJson);
+        final MarketProductItem? parsed =
+            dto != null ? _parseMarketListingMap(dto) : null;
+        return MarketListingPublishResult(
+          success: true,
+          listing: parsed,
+          rawEventJson: rawJson,
+          message: 'Market listing published.',
+          traceId: traceId,
+        );
+      }
+
+      final ({String code, String message, String? traceId}) err =
+          _extractError(resp);
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: err.code,
+        message: err.message,
+        traceId: err.traceId ?? traceId,
+      );
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(sanitizedBytes);
+    }
+  }
 
   @override
   MarketProductItem addMarketProduct({
@@ -2275,6 +2512,56 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         message: isShop
             ? 'Your shop\'s Lightning Address updated.'
             : 'Your Lightning Address is ready to receive.',
+        traceId: traceId,
+      );
+    }
+    final ({String code, String message, String? traceId}) err =
+        _extractError(resp);
+    return ProfileOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  ProfileOperationResult resetToCommunityLightningAddress({
+    required bool isShop,
+  }) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-reset-lud16-${_cmdCounter++}';
+    final String slot = isShop ? 'shop' : 'personal';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'reset_to_community_lightning_address',
+        'slot': slot,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      _refreshProfileStateFromRust();
+      final UserProfileModel? updated =
+          isShop ? _cachedShopProfile : _cachedPersonalProfile;
+      final String? effectiveLud16 =
+          _nonEmptyString(dto?['lud16']) ?? updated?.lud16;
+      final String state = _normalizeLud16State(
+        dto?['state'] ?? updated?.lud16State ?? Lud16States.unclaimed,
+      );
+      return ProfileOperationResult(
+        success: true,
+        profile: updated,
+        lud16: effectiveLud16,
+        lud16State: state,
+        message: effectiveLud16 != null
+            ? (isShop
+                ? 'Switched shop back to $effectiveLud16 (72-hour safety notice active).'
+                : 'Switched back to your app wallet ($effectiveLud16).')
+            : (isShop
+                ? 'External address removed (72-hour safety notice active).'
+                : 'External address removed.'),
         traceId: traceId,
       );
     }

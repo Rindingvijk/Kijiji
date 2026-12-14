@@ -6,8 +6,8 @@
 use core_ports::{ExchangeRateSnapshot, WalletActivityRecord};
 use core_protocol_engine::commerce::{classify_rate_freshness, convert_sats_to_fiat_minor};
 use core_types::{
-    CommunityLnurlMode, CommunityRole, DomainError, LightningAddressState, NostrEventEnvelope,
-    NostrProfileMetadata, ProfileSlot, RateFreshnessBand, WalletBackupState,
+    CommunityLnurlMode, CommunityRole, DomainError, LightningAddressState, ListingType,
+    NostrEventEnvelope, NostrProfileMetadata, ProfileSlot, RateFreshnessBand, WalletBackupState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -205,4 +205,28 @@ pub struct PrivateDmRecordDto {
     pub inner_kind: u16,
     pub wrap_kind: u16,
     pub gift_wrap_event: NostrEventEnvelope,
+}
+
+/// Read-only NIP-99 (`kind: 30402`) Community Market Listing DTO projected over C-ABI FFI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketListingDto {
+    pub id: String,
+    pub listing_id: String,
+    pub author_pubkey: String,
+    pub author_slot: ProfileSlot,
+    pub community_id: String,
+    pub listing_type: ListingType,
+    pub title: String,
+    pub description: String,
+    pub price_sats: u64,
+    pub price_amount_str: String,
+    pub currency: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discount_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_ref: Option<String>,
+    pub created_at_unix: i64,
+    pub event: NostrEventEnvelope,
 }

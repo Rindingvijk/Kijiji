@@ -345,6 +345,9 @@ void main() {
 
     await tester.tap(find.byKey(const Key('wallet_action_receive_btn')));
     await tester.pumpAndSettle();
+    expect(find.byKey(const Key('receive_static_ln_view')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('receive_set_amount_btn')));
+    await tester.pumpAndSettle();
     // Enter 250 KES (= 2,500 sats at 10 sats/KES) via built-in 3x4 keypad
     await tester.tap(find.byKey(const Key('keypad_digit_2')));
     await tester.tap(find.byKey(const Key('keypad_digit_5')));

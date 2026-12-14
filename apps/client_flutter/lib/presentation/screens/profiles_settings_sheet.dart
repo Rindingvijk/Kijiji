@@ -82,7 +82,6 @@ class _EditProfilePageState extends State<EditProfilePage> {
   final TextEditingController _neighborhoodController = TextEditingController();
   final TextEditingController _websiteController = TextEditingController();
   final TextEditingController _handleController = TextEditingController();
-  final TextEditingController _byoLud16Controller = TextEditingController();
   final TextEditingController _shopPinController = TextEditingController();
 
   final FocusNode _nameFocus = FocusNode();
@@ -90,10 +89,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
   final FocusNode _neighborhoodFocus = FocusNode();
   final FocusNode _websiteFocus = FocusNode();
   final FocusNode _handleFocus = FocusNode();
-  final FocusNode _byoFocus = FocusNode();
   final FocusNode _shopPinFocus = FocusNode();
 
-  bool _showOwnAddressDrawer = false;
   bool _copiedLud16 = false;
   bool _isUploadingPhoto = false;
   String? _statusMessage;
@@ -115,7 +112,6 @@ class _EditProfilePageState extends State<EditProfilePage> {
         _neighborhoodFocus,
         _websiteFocus,
         _handleFocus,
-        _byoFocus,
         _shopPinFocus,
       ];
 
@@ -143,7 +139,6 @@ class _EditProfilePageState extends State<EditProfilePage> {
     _neighborhoodController.dispose();
     _websiteController.dispose();
     _handleController.dispose();
-    _byoLud16Controller.dispose();
     _shopPinController.clear();
     _shopPinController.dispose();
     for (final FocusNode node in _allFocusNodes) {
@@ -160,13 +155,6 @@ class _EditProfilePageState extends State<EditProfilePage> {
     _neighborhoodController.text = _activeProfile.neighborhoodLabel ?? '';
     _websiteController.text = _activeProfile.website ?? '';
     _handleController.text = _activeProfile.handle ?? '';
-    final bool isCustomAddress =
-        _activeProfile.lud16State == Lud16States.activeByoOverride;
-    _byoLud16Controller.text =
-        isCustomAddress ? (_activeProfile.lud16 ?? '') : '';
-    if (isCustomAddress) {
-      _showOwnAddressDrawer = true;
-    }
   }
 
   void _switchSlot(bool isShop) {
@@ -178,7 +166,6 @@ class _EditProfilePageState extends State<EditProfilePage> {
       _statusMessage = null;
       _statusTraceId = null;
       _statusIsError = false;
-      _showOwnAddressDrawer = false;
       _loadCurrentSlot();
     });
   }
@@ -186,8 +173,9 @@ class _EditProfilePageState extends State<EditProfilePage> {
   Future<void> _pickAndUploadImage({required bool isBanner}) async {
     if (_isUploadingPhoto) return;
     setState(() => _isUploadingPhoto = true);
+    PickedProfileImage? picked;
     try {
-      final PickedProfileImage? picked = await ProfileImagePicker.pickImage();
+      picked = await ProfileImagePicker.pickImage();
       if (!mounted) return;
       if (picked == null) {
         setState(() => _isUploadingPhoto = false);
@@ -234,6 +222,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
         _statusIsError = true;
       });
     } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(picked?.bytes);
       if (mounted && _isUploadingPhoto) {
         setState(() => _isUploadingPhoto = false);
       }
@@ -329,36 +318,6 @@ class _EditProfilePageState extends State<EditProfilePage> {
         _statusMessage = _activeProfile.isLud16Active
             ? 'Lightning Address ${_activeProfile.lud16 ?? ''} is ready to receive.'
             : 'Address ${_activeProfile.lud16 ?? ''} reserved — complete your backup to activate.';
-        _statusTraceId = null;
-        _statusIsError = false;
-      } else {
-        _statusMessage = res.errorCode != null
-            ? '${res.message} (${res.errorCode})'
-            : res.message;
-        _statusTraceId = res.traceId;
-        _statusIsError = true;
-      }
-    });
-    if (res.success) {
-      widget.onStateChanged();
-    }
-  }
-
-  void _setCustomAddress() {
-    if (!_unlockShopPinIfEntered()) {
-      return;
-    }
-    final ProfileOperationResult res =
-        widget.facade.setCustomByoLightningAddress(
-      isShop: _isShop,
-      lud16: _byoLud16Controller.text,
-    );
-    setState(() {
-      if (res.success) {
-        _loadCurrentSlot();
-        _statusMessage = _isShop
-            ? 'Your shop\'s Lightning Address updated (72-hour safety notice active).'
-            : 'Your Lightning Address ${_activeProfile.lud16 ?? ''} is ready to receive.';
         _statusTraceId = null;
         _statusIsError = false;
       } else {
@@ -694,7 +653,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          // Cover Photo Preview + Overlapping Circular Avatar
+          // Clean Cover Photo Preview + Overlapping Circular Avatar (ZERO overlaid pills or badges!)
           Stack(
             clipBehavior: Clip.none,
             children: <Widget>[
@@ -712,198 +671,147 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   ),
                 ),
                 clipBehavior: Clip.antiAlias,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: <Widget>[
-                    if (hasCoverBytes)
-                      Image.memory(
+                child: hasCoverBytes
+                    ? Image.memory(
                         _activeProfile.bannerBytes!,
                         key: const Key('profile_cover_memory_image'),
                         fit: BoxFit.cover,
                         gaplessPlayback: true,
-                      ),
-                    if (hasCoverBytes)
-                      DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topRight,
-                            end: Alignment.centerLeft,
-                            colors: <Color>[
-                              BitcoinBabiesTokens.surfaceEspresso
-                                  .withValues(alpha: 0.45),
-                              Colors.transparent,
-                            ],
-                          ),
-                        ),
-                      ),
-                    PositionedDirectional(
-                      top: 10,
-                      end: 10,
-                      child: Material(
-                        color: BitcoinBabiesTokens.surfaceEspresso
-                            .withValues(alpha: 0.80),
-                        borderRadius: BorderRadius.circular(999),
-                        child: InkWell(
-                          key: const Key('profile_upload_cover_btn'),
-                          onTap: _isUploadingPhoto
-                              ? null
-                              : () => _pickAndUploadImage(isBanner: true),
-                          borderRadius: BorderRadius.circular(999),
-                          child: const Padding(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Icon(
-                                  Icons.photo_camera_outlined,
-                                  size: 15,
-                                  color: Color(0xFFFFFFFF),
-                                ),
-                                SizedBox(width: 6),
-                                Text(
-                                  'Change Cover',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                    color: Color(0xFFFFFFFF),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+                      )
+                    : null,
               ),
-              // Overlapping 76px Circular Avatar + Bitcoin Orange Camera Badge
               PositionedDirectional(
                 start: 16,
                 bottom: -28,
-                child: Semantics(
-                  button: true,
-                  label: 'Upload profile photo',
-                  child: Material(
-                    type: MaterialType.transparency,
-                    child: InkWell(
-                      key: const Key('profile_avatar_tap_target'),
-                      onTap: _isUploadingPhoto
-                          ? null
-                          : () => _pickAndUploadImage(isBanner: false),
-                      customBorder: const CircleBorder(),
-                      child: Stack(
-                        clipBehavior: Clip.none,
-                        children: <Widget>[
-                          Container(
-                            width: 76,
-                            height: 76,
-                            padding: const EdgeInsets.all(3),
-                            decoration: const BoxDecoration(
-                              color: BitcoinBabiesTokens.surfaceCardWhite,
-                              shape: BoxShape.circle,
-                              boxShadow: BitcoinBabiesTokens.cardShadow,
-                            ),
-                            child: ClipOval(
-                              child: Container(
-                                color: _isShop
-                                    ? BitcoinBabiesTokens.surfaceSunGold
-                                    : BitcoinBabiesTokens.surfacePaper,
-                                alignment: Alignment.center,
-                                child: hasAvatarBytes
-                                    ? Image.memory(
-                                        _activeProfile.pictureBytes!,
-                                        key: const Key(
-                                          'profile_avatar_memory_image',
-                                        ),
-                                        width: 70,
-                                        height: 70,
-                                        fit: BoxFit.cover,
-                                        gaplessPlayback: true,
-                                      )
-                                    : Text(
-                                        _activeProfile.initials,
-                                        style: const TextStyle(
-                                          fontSize: 22,
-                                          fontWeight: FontWeight.w800,
-                                          color: BitcoinBabiesTokens.inkPrimary,
-                                        ),
-                                      ),
+                child: Container(
+                  width: 76,
+                  height: 76,
+                  padding: const EdgeInsets.all(3),
+                  decoration: const BoxDecoration(
+                    color: BitcoinBabiesTokens.surfaceCardWhite,
+                    shape: BoxShape.circle,
+                    boxShadow: BitcoinBabiesTokens.cardShadow,
+                  ),
+                  child: ClipOval(
+                    child: Container(
+                      color: _isShop
+                          ? BitcoinBabiesTokens.surfaceSunGold
+                          : BitcoinBabiesTokens.surfacePaper,
+                      alignment: Alignment.center,
+                      child: hasAvatarBytes
+                          ? Image.memory(
+                              _activeProfile.pictureBytes!,
+                              key: const Key(
+                                'profile_avatar_memory_image',
+                              ),
+                              width: 70,
+                              height: 70,
+                              fit: BoxFit.cover,
+                              gaplessPlayback: true,
+                            )
+                          : Text(
+                              _activeProfile.initials,
+                              style: const TextStyle(
+                                fontSize: 22,
+                                fontWeight: FontWeight.w800,
+                                color: BitcoinBabiesTokens.inkPrimary,
                               ),
                             ),
-                          ),
-                          PositionedDirectional(
-                            end: -2,
-                            bottom: -2,
-                            child: Container(
-                              width: 28,
-                              height: 28,
-                              decoration: BoxDecoration(
-                                color: BitcoinBabiesTokens.accentBitcoin,
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: BitcoinBabiesTokens.surfaceCardWhite,
-                                  width: 2,
-                                ),
-                              ),
-                              child: const Icon(
-                                Icons.camera_alt_outlined,
-                                size: 14,
-                                color: BitcoinBabiesTokens.surfaceEspresso,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
                     ),
                   ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          // Upload Photo button aligned beside overlapping avatar
-          Padding(
-            padding: const EdgeInsetsDirectional.only(start: 102),
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: <Widget>[
-                OutlinedButton.icon(
+          const SizedBox(height: 36),
+
+          // Exactly 2 consistent 44dp upload buttons (`Upload Profile` + `Upload Cover`)
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: OutlinedButton.icon(
                   key: const Key('profile_upload_avatar_btn'),
                   onPressed: _isUploadingPhoto
                       ? null
                       : () => _pickAndUploadImage(isBanner: false),
                   style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(44, 40),
+                    minimumSize: const Size(44, 44),
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
+                      horizontal: 10,
+                      vertical: 10,
                     ),
                   ),
-                  icon: const Icon(Icons.add_a_photo_outlined, size: 16),
-                  label: const Text('Upload Photo'),
+                  icon: const Icon(Icons.person_outline, size: 16),
+                  label: const Text(
+                    'Upload Profile',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
                 ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  key: const Key('profile_upload_cover_btn'),
+                  onPressed: _isUploadingPhoto
+                      ? null
+                      : () => _pickAndUploadImage(isBanner: true),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 10,
+                    ),
+                  ),
+                  icon: const Icon(Icons.photo_outlined, size: 16),
+                  label: const Text(
+                    'Upload Cover',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+
+          if (hasAvatarBytes || hasCoverBytes) ...<Widget>[
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 12,
+              runSpacing: 2,
+              children: <Widget>[
                 if (hasAvatarBytes)
                   TextButton(
                     key: const Key('profile_remove_avatar_btn'),
                     onPressed: () => _clearImage(isBanner: false),
-                    child: const Text('Remove Photo'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 44),
+                      foregroundColor: BitcoinBabiesTokens.inkMuted,
+                    ),
+                    child: const Text('Remove Profile'),
                   ),
                 if (hasCoverBytes)
                   TextButton(
                     key: const Key('profile_remove_cover_btn'),
                     onPressed: () => _clearImage(isBanner: true),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 44),
+                      foregroundColor: BitcoinBabiesTokens.inkMuted,
+                    ),
                     child: const Text('Remove Cover'),
                   ),
               ],
             ),
-          ),
-          const SizedBox(height: 14),
+          ],
+          const SizedBox(height: 10),
           // Calm Privacy Caption
           const Row(
             key: Key('profile_exif_badge'),
@@ -1037,7 +945,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
           ),
           const SizedBox(height: 4),
           const Text(
-            'Friends and customers can send you Bitcoin or zap your posts using this address.',
+            'Linked directly to your Bitcoin wallet in this app. Friends and customers can send you Bitcoin or zap your posts using this address.',
             style: TextStyle(
               fontSize: 12.5,
               height: 1.35,
@@ -1263,78 +1171,38 @@ class _EditProfilePageState extends State<EditProfilePage> {
             ),
           ],
 
-          // Collapsible Custom External Lightning Address Disclosure (ZERO "BYO"!)
-          const Padding(
-            padding: EdgeInsets.only(top: 14, bottom: 4),
-            child: Divider(
-              height: 1,
-              thickness: 1,
-              color: BitcoinBabiesTokens.hairlineWarm,
-            ),
-          ),
-          InkWell(
-            key: const Key('profile_toggle_own_address_btn'),
-            onTap: () => setState(
-              () => _showOwnAddressDrawer = !_showOwnAddressDrawer,
-            ),
-            borderRadius: BorderRadius.circular(12),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 10),
+          // Read-only notice if an External Lightning Address is active (configured in Settings -> Advanced Wallet Settings)
+          if (_activeProfile.lud16State == Lud16States.activeByoOverride) ...<Widget>[
+            const SizedBox(height: 12),
+            Container(
+              key: const Key('profile_external_address_active_notice'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: BitcoinBabiesTokens.statusCautionTint,
+                borderRadius: BorderRadius.circular(14),
+              ),
               child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  const Expanded(
+                  const Icon(
+                    Icons.open_in_new_outlined,
+                    size: 16,
+                    color: BitcoinBabiesTokens.statusCaution,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
                     child: Text(
-                      'Already have your own Lightning Address?',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: BitcoinBabiesTokens.inkSecondary,
+                      'Using external address ${_activeProfile.lud16 ?? ''}. Payments go to that other wallet. Change or turn this off in Settings → Advanced Wallet Settings.',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        height: 1.35,
+                        fontWeight: FontWeight.w600,
+                        color: BitcoinBabiesTokens.statusCaution,
                       ),
                     ),
                   ),
-                  Icon(
-                    _showOwnAddressDrawer
-                        ? Icons.expand_less
-                        : Icons.expand_more,
-                    size: 20,
-                    color: BitcoinBabiesTokens.inkSecondary,
-                  ),
                 ],
-              ),
-            ),
-          ),
-          if (_showOwnAddressDrawer) ...<Widget>[
-            const SizedBox(height: 4),
-            const Text(
-              'Use a Lightning Address from another Bitcoin wallet you already have.',
-              style: TextStyle(
-                fontSize: 12,
-                color: BitcoinBabiesTokens.inkSecondary,
-              ),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              key: const Key('profile_byo_lud16_input'),
-              controller: _byoLud16Controller,
-              focusNode: _byoFocus,
-              autocorrect: false,
-              enableSuggestions: false,
-              scrollPadding: _keyboardSafeScrollPadding,
-              decoration: _softInputDecoration(
-                label: 'Your Lightning Address',
-                hint: 'you@yourwallet.com',
-              ),
-            ),
-            const SizedBox(height: 10),
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton(
-                key: const Key('profile_set_byo_btn'),
-                onPressed: _setCustomAddress,
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(double.infinity, 44),
-                ),
-                child: const Text('Use My Own Address'),
               ),
             ),
           ],

@@ -265,10 +265,11 @@ void main() {
       );
       expect(quizOk['status'], equals('ok'));
 
-      // 3. Create real mainnet BOLT11 invoice + credit settled receive via test harness
+      // 3. Create real mainnet BIP-173-checksummed BOLT11 invoice + credit settled receive via test harness
       final WalletOperationResult invOk = facade.createReceiveInvoice(4200);
       expect(invOk.success, isTrue);
-      expect(invOk.invoiceOrReceipt, startsWith('lnbc4200n1p'));
+      expect(invOk.invoiceOrReceipt, startsWith('lnbc42000n1'));
+      expect(decodeMainnetBolt11Sats(invOk.invoiceOrReceipt!), equals(4200));
 
       final Map<String, dynamic> credit = facade.creditSettledReceiveForTest(
         idempotencyKey: 'ffi-in-kimbo-1',
@@ -1684,7 +1685,10 @@ void main() {
       final String tok1 = facade1.loadPosDisplayState().displayToken;
       facade1.publishToPosDisplay(
         amountSats: 2500,
-        invoice: 'lnbc25000n1pqpzry9x8gf2tvdw0s',
+        invoice: encodeBech32(
+          'lnbc25000n',
+          const <int>[1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        ),
       );
 
       facade1.lockAndWipeWebSession();
@@ -1718,5 +1722,265 @@ void main() {
     expect(picBuf2.every((int b) => b == 0), isTrue);
     expect(banBuf2.every((int b) => b == 0), isTrue);
     expect(facade2.loadPosDisplayState().displayToken, isNot(equals(tok2)));
+  });
+
+  test(
+      'Finetune Round 2 live Rust FFI parity: PublishMarketListing (kind: 30402) + 9th C-ABI query_market_listings_json + photo cache zeroization + ResetToCommunityLightningAddress (Personal & Shop PIN + 72h notice) + real BIP-173 Bech32 invoices',
+      () {
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+    );
+    try {
+      // 1. Provision Personal + Shop vaults and unlock both via real 3-word quizzes
+      expect(facade.provisionNativeAccount('369258')['status'], equals('ok'));
+      final List<String> personalWords =
+          (facade.getBackupWords()['words'] as List<dynamic>).cast<String>();
+      expect(
+        facade.completeBackupQuiz(
+          <int>[0, 4, 11],
+          <String>[personalWords[0], personalWords[4], personalWords[11]],
+        )['status'],
+        equals('ok'),
+      );
+
+      expect(facade.provisionShopAccount('654321')['status'], equals('ok'));
+      final List<String> shopWords =
+          (facade.getShopBackupWords()['words'] as List<dynamic>)
+              .cast<String>();
+      expect(
+        facade.completeShopBackupQuiz(
+          <int>[1, 5, 9],
+          <String>[shopWords[1], shopWords[5], shopWords[9]],
+        )['status'],
+        equals('ok'),
+      );
+
+      // 2. Real Rust BIP-173 Bech32 invoice checksum verification via pure-Dart decodeMainnetBolt11Sats & parseDmPaymentRequest
+      final WalletOperationResult rxInv = facade.createReceiveInvoice(3500);
+      expect(rxInv.success, isTrue);
+      expect(rxInv.invoiceOrReceipt, isNotNull);
+      expect(decodeMainnetBolt11Sats(rxInv.invoiceOrReceipt!), equals(3500));
+
+      final String dmWire = formatDmPaymentRequest(
+        amountSats: 3500,
+        bolt11Invoice: rxInv.invoiceOrReceipt!,
+        fiatAmountDisplay: '350 KES',
+        note: 'Fresh mangoes',
+      );
+      final ParsedDmPaymentRequest? parsedDm = parseDmPaymentRequest(dmWire);
+      expect(parsedDm, isNotNull);
+      expect(parsedDm!.verifiedAmountSats, equals(3500));
+      expect(parsedDm.sanitizedNote, equals('Fresh mangoes'));
+      expect(parsedDm.hasAmountMismatchWarning, isFalse);
+
+      // 3. PublishMarketListing (kind: 30402) with EXIF-stripped photo, NULL optional category & member discount badge
+      final Uint8List validPng = Uint8List.fromList(<int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54,
+        0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+        0x0D, 0x0A, 0x2D, 0xB4,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+      ]);
+      final MarketListingPublishResult pubOk = facade.publishMarketListing(
+        title: 'Kimbo Hibiscus Tea',
+        description: 'Sun-dried Kimbo petals in a 250g pouch.',
+        priceSats: 2500,
+        priceAmountStr: '250',
+        currency: 'KES',
+        category: null,
+        discountLabel: 'Harvest · 5% off',
+        photoBytes: validPng,
+      );
+      expect(pubOk.success, isTrue);
+      expect(pubOk.listing, isNotNull);
+      expect(facade.cachedListingPhotoCount, equals(1));
+
+      // Query via 9th production C-ABI export `pca_runtime_query_market_listings_json`
+      final Map<String, dynamic> rawMkt = facade.queryRawMarketListings();
+      expect(rawMkt['status'], equals('ok'));
+      final List<dynamic> rawListings = rawMkt['listings'] as List<dynamic>;
+      expect(rawListings, isNotEmpty);
+
+      final List<MarketProductItem> loadedListings = facade.loadMarketListings();
+      final MarketProductItem liveItem = loadedListings.firstWhere(
+        (MarketProductItem p) => p.name == 'Kimbo Hibiscus Tea',
+      );
+      expect(liveItem.category, isNull);
+      expect(liveItem.priceSats, equals(2500));
+      expect(liveItem.photoBytes, isNotNull);
+      final Uint8List cachedPhotoRef = liveItem.photoBytes!;
+      expect(cachedPhotoRef.any((int b) => b != 0), isTrue);
+
+      // Reserved trust word in member discount_label & >1 BTC rejected fail-closed in Rust!
+      final MarketListingPublishResult reservedReject =
+          facade.publishMarketListing(
+        title: 'Spoofed Stall',
+        description: 'Trying to claim verified status',
+        priceSats: 1000,
+        priceAmountStr: '100',
+        currency: 'KES',
+        discountLabel: 'Verified Official Deal',
+      );
+      expect(reservedReject.success, isFalse);
+
+      final MarketListingPublishResult overCapReject =
+          facade.publishMarketListing(
+        title: 'Over Cap',
+        description: 'Exceeds 1 BTC',
+        priceSats: 100000001,
+        priceAmountStr: '100000001',
+        currency: 'SATS',
+      );
+      expect(overCapReject.success, isFalse);
+
+      // 4. ResetToCommunityLightningAddress (Personal + Shop PIN + prior handle restore + 72h notice)
+      final ProfileOperationResult claimPersonal =
+          facade.reserveLightningHandle(isShop: false, handle: 'grace_kimbo');
+      expect(claimPersonal.success, isTrue);
+      final String personalCommunityAddr =
+          facade.loadOwnProfile(isShop: false).lud16!;
+      expect(personalCommunityAddr, startsWith('grace_kimbo@'));
+
+      final ProfileOperationResult personalByo =
+          facade.setCustomByoLightningAddress(
+        isShop: false,
+        lud16: 'grace@external.example.org',
+      );
+      expect(personalByo.success, isTrue);
+      expect(
+        facade.loadOwnProfile(isShop: false).lud16State,
+        equals(Lud16States.activeByoOverride),
+      );
+
+      final ProfileOperationResult personalReset =
+          facade.resetToCommunityLightningAddress(isShop: false);
+      expect(personalReset.success, isTrue);
+      expect(
+        facade.loadOwnProfile(isShop: false).lud16State,
+        equals(Lud16States.activeSparkBound),
+      );
+      expect(
+        facade.loadOwnProfile(isShop: false).lud16,
+        equals(personalCommunityAddr),
+      );
+
+      // Shop: claim handle -> BYO with Shop PIN -> revert with Shop PIN preserves 72h anti-swap notice!
+      expect(facade.unlockShopSpendPin('654321').success, isTrue);
+      final ProfileOperationResult claimShop =
+          facade.reserveLightningHandle(isShop: true, handle: 'mama_grace_shop');
+      expect(claimShop.success, isTrue);
+      final String shopCommunityAddr =
+          facade.loadOwnProfile(isShop: true).lud16!;
+
+      expect(facade.unlockShopSpendPin('654321').success, isTrue);
+      final ProfileOperationResult shopByo =
+          facade.setCustomByoLightningAddress(
+        isShop: true,
+        lud16: 'shop@external.example.org',
+      );
+      expect(shopByo.success, isTrue);
+      expect(
+        facade.loadOwnProfile(isShop: true).lud16State,
+        equals(Lud16States.activeByoOverride),
+      );
+
+      // QA-FT2-05: Locked Shop PIN revert MUST fail closed with PIN_LOCKED_COOLDOWN!
+      facade.advanceVirtualClockForTest(301);
+      final ProfileOperationResult shopResetLocked =
+          facade.resetToCommunityLightningAddress(isShop: true);
+      expect(shopResetLocked.success, isFalse);
+      expect(shopResetLocked.errorCode, equals('PIN_LOCKED_COOLDOWN'));
+      expect(
+        facade.loadOwnProfile(isShop: true).lud16State,
+        equals(Lud16States.activeByoOverride),
+      );
+
+      expect(facade.unlockShopSpendPin('654321').success, isTrue);
+      final ProfileOperationResult shopReset =
+          facade.resetToCommunityLightningAddress(isShop: true);
+      expect(shopReset.success, isTrue);
+      expect(
+        facade.loadOwnProfile(isShop: true).lud16State,
+        equals(Lud16States.activeSparkBound),
+      );
+      expect(
+        facade.loadOwnProfile(isShop: true).lud16,
+        equals(shopCommunityAddr),
+      );
+      expect(
+        facade.loadOwnProfile(isShop: true).payoutTargetChangedRecently,
+        isTrue,
+      );
+
+      // 5. lockAndWipeWebSession zeroizes cached listing photo bytes in-place!
+      facade.lockAndWipeWebSession();
+      expect(facade.cachedListingPhotoCount, equals(0));
+      expect(cachedPhotoRef.every((int b) => b == 0), isTrue);
+    } finally {
+      facade.dispose();
+    }
+  });
+
+  test(
+      'QA-FT2-05 & CR-FT2-03 live Rust FFI parity: SetByoLightningAddress (no prior handle) -> ResetToCommunityLightningAddress (Unclaimed) -> updateOwnProfile (PublishProfileMetadata) succeeds cleanly',
+      () {
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+    );
+    try {
+      expect(facade.provisionNativeAccount('369258')['status'], equals('ok'));
+      final List<String> words =
+          (facade.getBackupWords()['words'] as List<dynamic>).cast<String>();
+      expect(
+        facade.completeBackupQuiz(
+          <int>[0, 4, 11],
+          <String>[words[0], words[4], words[11]],
+        )['status'],
+        equals('ok'),
+      );
+
+      // No prior community handle claimed -> set external BYO address directly
+      final ProfileOperationResult setByo = facade.setCustomByoLightningAddress(
+        isShop: false,
+        lud16: 'fresh@external.example.org',
+      );
+      expect(setByo.success, isTrue);
+      expect(
+        facade.loadOwnProfile(isShop: false).lud16State,
+        equals(Lud16States.activeByoOverride),
+      );
+
+      // Revert with NO prior community handle -> transitions cleanly to Unclaimed (`lud16 == null`)
+      final ProfileOperationResult resetUnclaimed =
+          facade.resetToCommunityLightningAddress(isShop: false);
+      expect(resetUnclaimed.success, isTrue);
+      expect(
+        facade.loadOwnProfile(isShop: false).lud16State,
+        equals(Lud16States.unclaimed),
+      );
+      expect(facade.loadOwnProfile(isShop: false).lud16, isNull);
+
+      // Subsequent PublishProfileMetadata (`updateOwnProfile`) MUST succeed cleanly with Unclaimed slot!
+      final ProfileOperationResult pubProfile = facade.updateOwnProfile(
+        isShop: false,
+        displayName: 'Grace Fresh',
+        about: 'Profile updated cleanly after switching back from external address.',
+      );
+      expect(pubProfile.success, isTrue);
+      expect(
+        facade.loadOwnProfile(isShop: false).displayName,
+        equals('Grace Fresh'),
+      );
+      expect(facade.loadOwnProfile(isShop: false).lud16, isNull);
+      expect(
+        facade.loadOwnProfile(isShop: false).lud16State,
+        equals(Lud16States.unclaimed),
+      );
+    } finally {
+      facade.dispose();
+    }
   });
 }

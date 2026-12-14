@@ -126,9 +126,9 @@ Widget buildWeatherIconWidget(
   }
 }
 
-/// Interactive fixed-width (`48×36px`) weather slot that cross-fades between the
-/// city weather vector icon and bold tabular `#F7931A` temperature (`23°C`) for
-/// 5 seconds on tap, with zero horizontal layout shift of the header title.
+/// Interactive fixed-width (`48×44px`) weather slot that cross-fades strictly in place
+/// (`AlignmentDirectional.centerStart`) between the city weather vector icon and bold tabular
+/// `#F7931A` temperature (`23°C`) for 5 seconds on tap, with `0.0px` horizontal layout shift.
 class InteractiveHeaderWeatherSlot extends StatefulWidget {
   const InteractiveHeaderWeatherSlot({
     super.key,
@@ -185,7 +185,7 @@ class _InteractiveHeaderWeatherSlotState
           'Weather: $condition, ${widget.temperatureCelsius} degrees Celsius. Tap to show temperature.',
       child: SizedBox(
         width: 48,
-        height: 36,
+        height: 44,
         child: Material(
           color: Colors.transparent,
           child: InkWell(
@@ -197,25 +197,42 @@ class _InteractiveHeaderWeatherSlotState
               child: AnimatedSwitcher(
                 duration: disableAnimations
                     ? Duration.zero
-                    : const Duration(milliseconds: 220),
+                    : const Duration(milliseconds: 200),
+                switchInCurve: Curves.easeOut,
+                switchOutCurve: Curves.easeIn,
+                layoutBuilder:
+                    (Widget? currentChild, List<Widget> previousChildren) {
+                  return Stack(
+                    alignment: AlignmentDirectional.centerStart,
+                    children: <Widget>[
+                      ...previousChildren,
+                      if (currentChild != null) currentChild,
+                    ],
+                  );
+                },
                 transitionBuilder:
                     (Widget child, Animation<double> animation) =>
                         FadeTransition(opacity: animation, child: child),
                 child: _showTemperature
                     ? KeyedSubtree(
                         key: const Key('header_weather_temp_text'),
-                        child: Directionality(
-                          textDirection: TextDirection.ltr,
-                          child: Text(
-                            '${widget.temperatureCelsius}°C',
-                            key: const Key('header_weather_temp'),
-                            maxLines: 1,
-                            softWrap: false,
-                            style: const TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w800,
-                              color: BitcoinBabiesTokens.accentBitcoin,
-                              fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: Text(
+                              '${widget.temperatureCelsius}°C',
+                              key: const Key('header_weather_temp'),
+                              maxLines: 1,
+                              softWrap: false,
+                              style: const TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w800,
+                                color: BitcoinBabiesTokens.accentBitcoin,
+                                fontFeatures:
+                                    BitcoinBabiesTokens.tabularFigures,
+                              ),
                             ),
                           ),
                         ),
@@ -309,7 +326,7 @@ class EspressoMasterHeader extends StatelessWidget {
       child: SafeArea(
         bottom: false,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 10, 12, 16),
+          padding: const EdgeInsets.fromLTRB(16, 6, 12, 14),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
@@ -340,7 +357,7 @@ class EspressoMasterHeader extends StatelessWidget {
                   const SizedBox(width: 4),
                   SizedBox(
                     width: 44,
-                    height: 36,
+                    height: 44,
                     child: Align(
                       alignment: AlignmentDirectional.centerEnd,
                       child: IconButton(
@@ -349,7 +366,7 @@ class EspressoMasterHeader extends StatelessWidget {
                         padding: EdgeInsets.zero,
                         constraints: const BoxConstraints(
                           minWidth: 44,
-                          minHeight: 36,
+                          minHeight: 44,
                         ),
                         icon: const Icon(
                           Icons.notifications_outlined,

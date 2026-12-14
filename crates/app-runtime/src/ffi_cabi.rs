@@ -12,7 +12,8 @@
 #![allow(unsafe_code)]
 
 use crate::queries::{
-    CommunityStateDto, PrivateDmRecordDto, ProfileSlotSnapshotDto, WalletSnapshotDto,
+    CommunityStateDto, MarketListingDto, PrivateDmRecordDto, ProfileSlotSnapshotDto,
+    WalletSnapshotDto,
 };
 use crate::{
     parse_relay_scope_compat, AppRuntime, OsCsprngEntropy, RuntimeCommand, RuntimeCommandResponse,
@@ -107,6 +108,13 @@ struct ProfileStateResponseJson {
 struct PrivateDmsResponseJson {
     status: &'static str,
     dms: Vec<PrivateDmRecordDto>,
+}
+
+/// Read-only serialization wrapper for active-community NIP-99 (`kind: 30402`) Market Listings.
+#[derive(Serialize)]
+struct MarketListingsResponseJson {
+    status: &'static str,
+    listings: Vec<MarketListingDto>,
 }
 
 /// # Safety
@@ -764,6 +772,45 @@ pub unsafe extern "C" fn pca_runtime_query_private_dms_json(
                 ErrorCode::KeystoreUnavailable,
                 trace_id,
                 "failed to serialize private DMs",
+            ),
+        }
+    }));
+    outcome.unwrap_or_else(|_| {
+        err_response_json(
+            ErrorCode::KeystoreUnavailable,
+            "ffi-panic",
+            "panic caught across FFI boundary",
+        )
+    })
+}
+
+/// Projects read-only active-community NIP-99 (`kind: 30402`) Market Listings:
+/// `{"status":"ok","listings":[...]}`.
+///
+/// # Safety
+/// `handle` must be a live `PcaRuntimeHandle` and `trace_utf8` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn pca_runtime_query_market_listings_json(
+    handle: *mut PcaRuntimeHandle,
+    trace_utf8: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_response_json(ErrorCode::KeystoreUnavailable, "ffi-null", "null handle");
+        }
+        // SAFETY: Validated non-null handle and caller-owned C string.
+        let trace_id = unsafe { cstr_to_str(trace_utf8) }.unwrap_or("ffi-market-listings");
+        let h = unsafe { &*handle };
+        let listings = h.runtime.query_market_listings();
+        match serde_json::to_string(&MarketListingsResponseJson {
+            status: "ok",
+            listings,
+        }) {
+            Ok(payload) => json_to_cstr(payload),
+            Err(_) => err_response_json(
+                ErrorCode::KeystoreUnavailable,
+                trace_id,
+                "failed to serialize market listings",
             ),
         }
     }));
@@ -1454,7 +1501,7 @@ mod tests {
             ))
         };
         assert_eq!(pos_ok["status"], "ok");
-        assert!(pos_ok["message"].as_str().unwrap().starts_with("lnbc3500n1p"));
+        assert!(pos_ok["message"].as_str().unwrap().starts_with("lnbc35000n1p"));
 
         let revoke_cmd = CString::new(format!(
             r#"{{"command":"revoke_staff_delegation","shop_pubkey":"{shop_pubkey}","staff_pubkey":"{cashier_pk}","auto_pause_offers":true}}"#
@@ -1496,7 +1543,7 @@ mod tests {
         assert!(owner_pos["message"]
             .as_str()
             .unwrap()
-            .starts_with("lnbc4200n1p"));
+            .starts_with("lnbc42000n1p"));
 
         // SEC-P4S4-02 negative FFI checks: non-owner targeting a victim `shop_pubkey` fails closed with RELAY_MEMBERSHIP_DENIED
         let victim_shop_pubkey = "f".repeat(64);
@@ -1899,6 +1946,149 @@ mod tests {
             ))
         };
         assert_eq!(byo_ok["status"], "ok");
+
+        // Revert Shop BYO back to prior community handle ("kibera_stall_v2@kijiji.app") with 72h anti-swap stamp!
+        let reset_shop_cmd = CString::new(
+            r#"{"command":"reset_to_community_lightning_address","slot":"shop"}"#,
+        )
+        .unwrap();
+        let reset_shop = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                reset_shop_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(reset_shop["status"], "ok");
+        let reset_payload: serde_json::Value =
+            serde_json::from_str(reset_shop["message"].as_str().unwrap()).unwrap();
+        assert_eq!(reset_payload["state"], "ACTIVE_SPARK_BOUND");
+        assert_eq!(reset_payload["lud16"], "kibera_stall_v2@kijiji.app");
+        assert_eq!(reset_payload["payout_target_changed_recently"], true);
+
+        unsafe { pca_runtime_drop(handle) };
+    }
+
+    #[test]
+    fn ffi_query_market_listings_30402_null_guard_publish_replace_and_wipe() {
+        let trace = CString::new("t-ffi-mkt").unwrap();
+
+        // 1. Null handle fails closed with KEYSTORE_UNAVAILABLE
+        let null_resp = unsafe {
+            read_and_free(pca_runtime_query_market_listings_json(
+                std::ptr::null_mut(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(null_resp["status"], "err");
+        assert_eq!(null_resp["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        // 2. Provision native vault and verify empty initial list
+        let handle = pca_runtime_new(0);
+        assert!(!handle.is_null());
+        let empty = unsafe {
+            read_and_free(pca_runtime_query_market_listings_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(empty["status"], "ok");
+        assert_eq!(empty["listings"].as_array().unwrap().len(), 0);
+
+        let pin = CString::new("246810").unwrap();
+        let prov = unsafe {
+            read_and_free(pca_runtime_provision_native(
+                handle,
+                pin.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(prov["status"], "ok");
+        let personal_pk = prov["message"].as_str().unwrap().to_string();
+
+        // Shop slot fails closed before provision_shop
+        let shop_unprov_cmd = CString::new(
+            r#"{"command":"publish_market_listing","slot":"shop","title":"Avocados","description":"Fresh","price_sats":3000,"price_amount_str":"300","currency":"KES","category":"Food & Groceries"}"#,
+        )
+        .unwrap();
+        let shop_unprov = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                shop_unprov_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(shop_unprov["status"], "err");
+        assert_eq!(shop_unprov["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        // Publish valid member_p2p listing
+        let pub_cmd = CString::new(format!(
+            r#"{{"command":"publish_market_listing","listing_id":"lst_avocados","title":"Fresh Hass Avocados","description":"Picked today at Kimbo Stall 4","price_sats":3000,"price_amount_str":"300","currency":"KES","category":"Food & Groceries","discount_label":"-10% Sats Deal","image_ref":"blossom://{}"}}"#,
+            "a".repeat(64)
+        ))
+        .unwrap();
+        let pub_resp = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                pub_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(pub_resp["status"], "ok");
+
+        let queried = unsafe {
+            read_and_free(pca_runtime_query_market_listings_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(queried["status"], "ok");
+        let arr = queried["listings"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["listing_id"], "lst_avocados");
+        assert_eq!(arr[0]["author_pubkey"], personal_pk);
+        assert_eq!(arr[0]["price_sats"], 3000);
+        assert_eq!(arr[0]["event"]["kind"], 30402);
+
+        // Update same listing_id replaces existing entry (still 1 listing!)
+        let upd_cmd = CString::new(
+            r#"{"command":"publish_market_listing","listing_id":"lst_avocados","title":"Fresh Hass Avocados","description":"Updated price","price_sats":2500,"price_amount_str":"250","currency":"KES","category":"Food & Groceries"}"#,
+        )
+        .unwrap();
+        let upd_resp = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                upd_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(upd_resp["status"], "ok");
+
+        let queried2 = unsafe {
+            read_and_free(pca_runtime_query_market_listings_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(queried2["listings"].as_array().unwrap().len(), 1);
+        assert_eq!(queried2["listings"][0]["price_sats"], 2500);
+
+        // LockAndWipeSession wipes market listings cleanly
+        let wipe_cmd = CString::new(r#"{"command":"lock_and_wipe_session"}"#).unwrap();
+        let _ = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                wipe_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        let after_wipe = unsafe {
+            read_and_free(pca_runtime_query_market_listings_json(
+                handle,
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(after_wipe["listings"].as_array().unwrap().len(), 0);
 
         unsafe { pca_runtime_drop(handle) };
     }

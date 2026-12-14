@@ -54,23 +54,11 @@ void main() {
       equals(Lud16States.reservedPendingBackup),
     );
 
-    // Custom external Lightning Address rejected while locked with WALLET_BACKUP_REQUIRED + LTR trace_id
-    await tester.ensureVisible(
-      find.byKey(const Key('profile_toggle_own_address_btn')),
-    );
-    await tester.tap(find.byKey(const Key('profile_toggle_own_address_btn')));
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.byKey(const Key('profile_byo_lud16_input')));
-    await tester.enterText(
-      find.byKey(const Key('profile_byo_lud16_input')),
-      'grace@mywallet.example',
-    );
-    await tester.ensureVisible(find.byKey(const Key('profile_set_byo_btn')));
-    await tester.tap(find.byKey(const Key('profile_set_byo_btn')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('profile_error_banner')), findsOneWidget);
-    expect(find.byKey(const Key('profile_error_trace_id')), findsOneWidget);
-    expect(find.textContaining('WALLET_BACKUP_REQUIRED'), findsOneWidget);
+    // External Lightning Address controls were cleanly relocated out of EditProfilePage
+    // into Settings -> Advanced Wallet Settings (Round 2 UX Spec §5.B-C).
+    expect(find.byKey(const Key('profile_toggle_own_address_btn')), findsNothing);
+    expect(find.byKey(const Key('profile_byo_lud16_input')), findsNothing);
+    expect(find.byKey(const Key('profile_set_byo_btn')), findsNothing);
 
     // Edit personal display name & bio and save
     await tester.ensureVisible(
@@ -81,11 +69,14 @@ void main() {
       'Grace Wanjiku Kimbo',
     );
     await tester.ensureVisible(find.byKey(const Key('profile_about_input')));
+    await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const Key('profile_about_input')),
       'Community savings organizer and weekly market regular.',
     );
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const Key('profile_save_btn')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('profile_save_btn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('profile_success_banner')), findsOneWidget);
@@ -110,10 +101,42 @@ void main() {
     await tester.ensureVisible(find.byKey(const Key('shop_72h_antiswap_badge')));
     expect(find.byKey(const Key('shop_72h_antiswap_badge')), findsOneWidget);
 
-    // Close EditProfilePage and complete 3-Word Sovereign Backup Quiz
+    // Close EditProfilePage -> verify External Lightning Address while locked fails closed in Settings -> Advanced Wallet Settings
     await tester.tap(find.byKey(const Key('profiles_sheet_close_btn')));
     await tester.pumpAndSettle();
 
+    await tester.drag(find.byType(ListView).first, const Offset(0, -360));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_advanced_wallet_toggle')));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, -320));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_external_ln_switch')));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, -240));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('settings_external_ln_input')),
+      'grace@mywallet.example',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_external_ln_save_btn')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const Key('settings_external_ln_status_banner')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const Key('settings_external_ln_error_trace_id')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('WALLET_BACKUP_REQUIRED'), findsOneWidget);
+
+    // Scroll back to top of Settings and complete 3-Word Sovereign Backup Quiz
+    await tester.drag(find.byType(ListView).first, const Offset(0, 600));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, 600));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('open_backup_quiz_btn')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('backup_proceed_quiz_btn')));
@@ -139,38 +162,60 @@ void main() {
       equals(Lud16States.activeSparkBound),
     );
 
-    // Reopen EditProfilePage -> Ready to receive + Shop custom address triggers 72h notice!
+    // Reopen EditProfilePage -> Ready to receive; then set Shop custom address in Settings -> Advanced Wallet Settings -> triggers 72h notice!
+    await tester.drag(find.byType(ListView).first, const Offset(0, 500));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('settings_profiles_tile')));
     await tester.pumpAndSettle();
     await tester.ensureVisible(
       find.byKey(const Key('profile_lud16_status_badge')),
     );
     expect(find.text('Ready to receive'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('profiles_sheet_close_btn')));
+    await tester.pumpAndSettle();
 
+    await tester.drag(find.byType(ListView).first, const Offset(0, -600));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_external_ln_slot_shop')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_external_ln_switch')));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, -240));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('settings_external_ln_shop_pin_input')),
+      '369258',
+    );
+    await tester.enterText(
+      find.byKey(const Key('settings_external_ln_input')),
+      'till@mamagrace.example',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_external_ln_save_btn')));
+    await tester.pumpAndSettle();
+
+    expect(
+      facade.loadOwnProfile(isShop: true).payoutTargetChangedRecently,
+      isTrue,
+    );
+
+    // Scroll back to top -> reopen EditProfilePage -> Shop tab displays the 72h payout change warning + read-only external address notice
+    await tester.drag(find.byType(ListView).first, const Offset(0, 600));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, 600));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_profiles_tile')));
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const Key('profile_tab_shop')));
     await tester.tap(find.byKey(const Key('profile_tab_shop')));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(
-      find.byKey(const Key('profile_toggle_own_address_btn')),
-    );
-    await tester.tap(find.byKey(const Key('profile_toggle_own_address_btn')));
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.byKey(const Key('profile_byo_lud16_input')));
-    await tester.enterText(
-      find.byKey(const Key('profile_byo_lud16_input')),
-      'till@mamagrace.example',
-    );
-    await tester.ensureVisible(find.byKey(const Key('profile_set_byo_btn')));
-    await tester.tap(find.byKey(const Key('profile_set_byo_btn')));
-    await tester.pumpAndSettle();
-
     await tester.ensureVisible(
       find.byKey(const Key('shop_payout_changed_warning')),
     );
     expect(find.byKey(const Key('shop_payout_changed_warning')), findsOneWidget);
     expect(
-      facade.loadOwnProfile(isShop: true).payoutTargetChangedRecently,
-      isTrue,
+      find.byKey(const Key('profile_external_address_active_notice')),
+      findsOneWidget,
     );
     expect(tester.takeException(), isNull);
   });
@@ -230,7 +275,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Switch Townsquare to DMs scope -> active NIP-17 thread appears!
-    await tester.tap(find.text('DMs'));
+    await tester.tap(find.byKey(const Key('townsquare_dms_btn')));
     await tester.pumpAndSettle();
     expect(
       find.byKey(const Key('dm_thread_card_${FakeAppRuntimeFacade.aminaPubkey}')),
@@ -537,7 +582,7 @@ void main() {
     await tester.tap(find.byKey(const Key('report_close_btn')));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('DMs'));
+    await tester.tap(find.byKey(const Key('townsquare_dms_btn')));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const Key('townsquare_new_dm_btn')));
     await tester.tap(find.byKey(const Key('townsquare_new_dm_btn')));

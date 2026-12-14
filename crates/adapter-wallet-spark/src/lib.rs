@@ -6,6 +6,10 @@
 //! L1 dust-floor (`< 546 sats`) & `> 20%` fee-warning helpers, redacted `Debug` output, and
 //! zeroized session-wipe support (`DAG-01`, `DAG-05`).
 
+use bech32::{
+    primitives::{checksum::Checksum, decode::CheckedHrpstring},
+    Bech32, ByteIterExt, Fe32, Fe32IterExt, Hrp,
+};
 use core_ports::{PaymentReceipt, WalletPaymentPort};
 use core_protocol_engine::{
     commerce::{
@@ -33,6 +37,22 @@ pub use core_protocol_engine::commerce::is_dust_exit_warning;
 const MODULE_BOUNDARY: &str = "adapter-wallet-spark";
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 const MAX_LABEL_LEN: usize = 120;
+const MAX_INVOICE_SATS: u64 = 100_000_000;
+const MAX_BOLT11_LEN: usize = 2048;
+
+/// BIP-173 Bech32 checksum profile extended strictly to BOLT11's `2048`-char ceiling
+/// (`bech32::Bech32::CODE_LENGTH` caps SegWit addresses at 1023, while real multi-hop BOLT11
+/// invoices can span up to 2048 chars with identical BIP-173 polymod generators & residue).
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Bolt11Bech32 {}
+
+impl Checksum for Bolt11Bech32 {
+    type MidstateRepr = <Bech32 as Checksum>::MidstateRepr;
+    const CODE_LENGTH: usize = MAX_BOLT11_LEN;
+    const CHECKSUM_LENGTH: usize = Bech32::CHECKSUM_LENGTH;
+    const GENERATOR_SH: [Self::MidstateRepr; 5] = Bech32::GENERATOR_SH;
+    const TARGET_RESIDUE: Self::MidstateRepr = Bech32::TARGET_RESIDUE;
+}
 
 /// Metadata recorded when a Spark/BOLT11 receive invoice is generated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +74,8 @@ pub struct BoundLightningAddressRecord {
     pub reserved_until_unix: Option<i64>,
     pub updated_at_unix: i64,
     pub payout_target_changed_at_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_community_handle: Option<String>,
 }
 
 /// Deterministic settlement behavior hook for offline rail & crash-reconciliation tests.
@@ -289,7 +311,7 @@ impl SparkWalletAdapter {
 
         let record = BoundLightningAddressRecord {
             slot,
-            handle: norm_handle,
+            handle: norm_handle.clone(),
             domain: domain_lower,
             lud16,
             state,
@@ -297,8 +319,11 @@ impl SparkWalletAdapter {
             reserved_until_unix,
             updated_at_unix: now_unix,
             payout_target_changed_at_unix,
+            prior_community_handle: Some(norm_handle),
         };
-        guard.bound_addresses.insert(slot, record.clone());
+        if let Some(mut old) = guard.bound_addresses.insert(slot, record.clone()) {
+            zeroize_bound_address(&mut old);
+        }
         Ok(record)
     }
 
@@ -363,6 +388,21 @@ impl SparkWalletAdapter {
             .map(|r| r.address_rail_mode)
             .unwrap_or(CommunityLnurlMode::SharedFallbackDomain);
 
+        let prior_community_handle = guard.bound_addresses.get(&slot).and_then(|r| {
+            if r.prior_community_handle.is_some() {
+                r.prior_community_handle.clone()
+            } else if matches!(
+                r.state,
+                LightningAddressState::ActiveSparkBound
+                    | LightningAddressState::ReservedPendingBackup
+            ) && !r.handle.is_empty()
+            {
+                Some(r.handle.clone())
+            } else {
+                None
+            }
+        });
+
         let record = BoundLightningAddressRecord {
             slot,
             handle,
@@ -377,8 +417,102 @@ impl SparkWalletAdapter {
             } else {
                 None
             },
+            prior_community_handle,
         };
-        guard.bound_addresses.insert(slot, record.clone());
+        if let Some(mut old) = guard.bound_addresses.insert(slot, record.clone()) {
+            zeroize_bound_address(&mut old);
+        }
+        Ok(record)
+    }
+
+    /// Reverts `slot` from an external BYO Lightning Address back to the app-managed community
+    /// Spark wallet address (`SEC-FT2-03`).
+    /// - When `prior_community_handle` exists, restores `ActiveSparkBound` with
+    ///   `<prior_community_handle>@<community_domain>`.
+    /// - When `prior_community_handle` is `None`, transitions cleanly to `Unclaimed` while still
+    ///   stamping `payout_target_changed_at_unix = Some(now_unix)` on `ProfileSlot::Shop` (72h anti-swap!).
+    pub fn reset_to_community_lightning_address(
+        &self,
+        slot: ProfileSlot,
+        community_domain: &str,
+        mode: CommunityLnurlMode,
+        backup_state: WalletBackupState,
+        now_unix: i64,
+        trace_id: &str,
+    ) -> Result<BoundLightningAddressRecord, DomainError> {
+        require_wallet_backup_active(backup_state, trace_id)?;
+        if now_unix <= 0 {
+            return Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+                    .with_detail("Lightning Address reset timestamp must be > 0"),
+            );
+        }
+        let domain_lower = community_domain.trim().to_ascii_lowercase();
+        if !is_valid_public_fqdn(&domain_lower) {
+            return Err(
+                DomainError::new(ErrorCode::ProfileMetadataInvalid, MODULE_BOUNDARY, trace_id)
+                    .with_detail("community LNURL domain must be a valid public lowercase FQDN"),
+            );
+        }
+
+        let mut guard = self.state.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+        })?;
+
+        let existing_prior = guard.bound_addresses.get(&slot).and_then(|r| {
+            r.prior_community_handle.clone().or_else(|| {
+                if matches!(
+                    r.state,
+                    LightningAddressState::ActiveSparkBound
+                        | LightningAddressState::ReservedPendingBackup
+                ) && !r.handle.is_empty()
+                {
+                    Some(r.handle.clone())
+                } else {
+                    None
+                }
+            })
+        });
+
+        let payout_target_changed_at_unix = if slot == ProfileSlot::Shop {
+            Some(now_unix)
+        } else {
+            None
+        };
+
+        let record = if let Some(raw_prior) = existing_prior {
+            let prior_h = normalize_and_validate_handle(&raw_prior, trace_id)?;
+            let lud16 = format!("{prior_h}@{domain_lower}");
+            BoundLightningAddressRecord {
+                slot,
+                handle: prior_h.clone(),
+                domain: domain_lower,
+                lud16,
+                state: LightningAddressState::ActiveSparkBound,
+                address_rail_mode: mode,
+                reserved_until_unix: None,
+                updated_at_unix: now_unix,
+                payout_target_changed_at_unix,
+                prior_community_handle: Some(prior_h),
+            }
+        } else {
+            BoundLightningAddressRecord {
+                slot,
+                handle: String::new(),
+                domain: domain_lower,
+                lud16: String::new(),
+                state: LightningAddressState::Unclaimed,
+                address_rail_mode: mode,
+                reserved_until_unix: None,
+                updated_at_unix: now_unix,
+                payout_target_changed_at_unix,
+                prior_community_handle: None,
+            }
+        };
+
+        if let Some(mut old) = guard.bound_addresses.insert(slot, record.clone()) {
+            zeroize_bound_address(&mut old);
+        }
         Ok(record)
     }
 
@@ -638,12 +772,7 @@ impl SparkWalletAdapter {
         }
         guard.activities.clear();
         for (_, mut addr) in std::mem::take(&mut guard.bound_addresses) {
-            addr.handle.zeroize();
-            addr.domain.zeroize();
-            addr.lud16.zeroize();
-            addr.updated_at_unix = 0;
-            addr.reserved_until_unix = None;
-            addr.payout_target_changed_at_unix = None;
+            zeroize_bound_address(&mut addr);
         }
         guard.balance_sats = 0;
         guard.invoice_seq = 0;
@@ -657,13 +786,13 @@ impl WalletPaymentPort for SparkWalletAdapter {
         amount_sats: u64,
         now_unix: i64,
     ) -> Result<String, DomainError> {
-        if amount_sats == 0 {
+        if amount_sats == 0 || amount_sats > MAX_INVOICE_SATS {
             return Err(DomainError::new(
                 ErrorCode::WalletInvoiceMalformed,
                 MODULE_BOUNDARY,
                 "spark-receive",
             )
-            .with_detail("receive invoice amount must be > 0 sats"));
+            .with_detail("receive invoice amount must be within 1..=100_000_000 sats"));
         }
         if now_unix <= 0 {
             return Err(DomainError::new(
@@ -692,10 +821,33 @@ impl WalletPaymentPort for SparkWalletAdapter {
         })?;
         guard.invoice_seq = seq;
 
+        let nano = amount_sats.checked_mul(10).ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                MODULE_BOUNDARY,
+                "spark-receive",
+            )
+            .with_detail("invoice nano-BTC conversion overflow")
+        })?;
+        let hrp = Hrp::parse(&format!("lnbc{nano}n")).map_err(|_| {
+            DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                MODULE_BOUNDARY,
+                "spark-receive",
+            )
+            .with_detail("invalid BOLT11 HRP")
+        })?;
+
         let preimage = format!("spark-invoice-v1:{seq}:{amount_sats}:{now_unix}");
         let digest = Sha256::digest(preimage.as_bytes());
-        let prefix_hex = hex::encode(&digest[..16]);
-        let invoice = format!("lnbc{amount_sats}n1p{prefix_hex}");
+        let mut data_fe5: Vec<Fe32> = Vec::with_capacity(27);
+        data_fe5.push(Fe32::P);
+        data_fe5.extend(digest[..16].iter().copied().bytes_to_fes());
+        let invoice: String = data_fe5
+            .into_iter()
+            .with_checksum::<Bech32>(&hrp)
+            .chars()
+            .collect();
 
         guard.pending_invoices.push(PendingInvoiceRecord {
             invoice: invoice.clone(),
@@ -847,9 +999,20 @@ pub fn validate_bitcoin_payment_target(
         );
     }
 
-    // 4. Mainnet BOLT11 (`lnbc...`).
+    // 4. Mainnet BOLT11 (`lnbc...`) with real BIP-173 Bech32 polymod & HRP amount cross-check (`SEC-FT2-01`).
     if lower.starts_with("lnbc") {
-        validate_mainnet_bolt11(trimmed, &lower, trace_id)?;
+        if let Some(decoded_sats) = validate_mainnet_bolt11(trimmed, trace_id)? {
+            if decoded_sats != amount_sats {
+                return Err(DomainError::new(
+                    ErrorCode::WalletPaymentTargetMismatch,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail(
+                    "BOLT11 invoice HRP amount disagrees with requested payment amount_sats",
+                ));
+            }
+        }
         return Ok(ValidatedPaymentTarget {
             kind: PaymentTargetKind::Bolt11Mainnet,
             canonical_target: lower,
@@ -1085,54 +1248,134 @@ fn is_uniform_ascii_case(s: &str) -> bool {
     !(has_upper && has_lower)
 }
 
-fn validate_mainnet_bolt11(raw: &str, lower: &str, trace_id: &str) -> Result<(), DomainError> {
-    if !is_uniform_ascii_case(raw) || lower.len() < 20 || lower.len() > 2048 {
+fn zeroize_bound_address(addr: &mut BoundLightningAddressRecord) {
+    addr.handle.zeroize();
+    addr.domain.zeroize();
+    addr.lud16.zeroize();
+    if let Some(ref mut prior) = addr.prior_community_handle {
+        prior.zeroize();
+    }
+    addr.prior_community_handle = None;
+    addr.updated_at_unix = 0;
+    addr.reserved_until_unix = None;
+    addr.payout_target_changed_at_unix = None;
+}
+
+/// Validates a mainnet BOLT11 invoice via real BIP-173 Bech32 polymod checksum (`bech32 = "0.11"`),
+/// uniform case, length `<= 2048`, mainnet `lnbc` HRP, and strict integer satoshi HRP decoding
+/// (`1..=100_000_000` sats, rejecting leading zeros, unknown multipliers, or sub-satoshi fractions).
+/// Returns `Ok(Some(sats))` for explicit-amount invoices or `Ok(None)` for amountless `lnbc1...`.
+fn validate_mainnet_bolt11(raw: &str, trace_id: &str) -> Result<Option<u64>, DomainError> {
+    if !is_uniform_ascii_case(raw) || raw.len() < 20 || raw.len() > MAX_BOLT11_LEN {
         return Err(
             DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
                 .with_detail("malformed BOLT11 mainnet invoice"),
         );
     }
 
-    let rem = &lower[4..];
-    let digits_end = rem.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let checked = CheckedHrpstring::new::<Bolt11Bech32>(raw).map_err(|_| {
+        DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+            .with_detail("invalid BOLT11 Bech32 encoding or BIP-173 checksum")
+    })?;
 
-    let payload = if digits_end > 0 {
-        let sep_pos = match rem.as_bytes().get(digits_end) {
-            Some(b'm' | b'u' | b'n' | b'p') => digits_end + 1,
-            _ => digits_end,
-        };
-        if rem.as_bytes().get(sep_pos) == Some(&b'1') {
-            &rem[sep_pos + 1..]
-        } else if digits_end == 1 && rem.starts_with('1') {
-            // Amountless BOLT11 (`lnbc1<payload>`)
-            &rem[1..]
-        } else {
+    if checked.data_part_ascii_no_checksum().len() < 6 {
+        return Err(
+            DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+                .with_detail("BOLT11 payload shorter than minimum length"),
+        );
+    }
+
+    let hrp_lower = checked.hrp().as_str().to_ascii_lowercase();
+    let Some(amount_part) = hrp_lower.strip_prefix("lnbc") else {
+        return Err(
+            DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+                .with_detail("BOLT11 must use Bitcoin mainnet lnbc HRP"),
+        );
+    };
+
+    parse_bolt11_hrp_amount_sats(amount_part, trace_id)
+}
+
+fn parse_bolt11_hrp_amount_sats(
+    amount_part: &str,
+    trace_id: &str,
+) -> Result<Option<u64>, DomainError> {
+    if amount_part.is_empty() {
+        return Ok(None);
+    }
+
+    let bytes = amount_part.as_bytes();
+    let (digits_str, mult) = match bytes.last().copied() {
+        Some(m @ (b'm' | b'u' | b'n' | b'p')) => (&amount_part[..bytes.len() - 1], Some(m)),
+        Some(b'0'..=b'9') => (amount_part, None),
+        _ => {
             return Err(DomainError::new(
                 ErrorCode::WalletInvoiceMalformed,
                 MODULE_BOUNDARY,
                 trace_id,
             )
-            .with_detail("invalid BOLT11 amount/separator format"));
+            .with_detail("invalid BOLT11 HRP amount multiplier"));
         }
-    } else {
-        return Err(
-            DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
-                .with_detail("missing BOLT11 separator '1'"),
-        );
     };
 
-    if payload.len() < 12
-        || !payload
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    let digit_bytes = digits_str.as_bytes();
+    if digit_bytes.is_empty()
+        || digit_bytes.len() > 15
+        || !(b'1'..=b'9').contains(&digit_bytes[0])
+        || !digit_bytes.iter().all(u8::is_ascii_digit)
     {
         return Err(
             DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
-                .with_detail("invalid BOLT11 payload characters or length"),
+                .with_detail("invalid BOLT11 HRP digits or forbidden leading zero"),
         );
     }
 
-    Ok(())
+    let value: u128 = digits_str.parse::<u128>().map_err(|_| {
+        DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+            .with_detail("BOLT11 HRP amount parse overflow")
+    })?;
+
+    let sats_u128 = match mult {
+        None => value.checked_mul(100_000_000),
+        Some(b'm') => value.checked_mul(100_000),
+        Some(b'u') => value.checked_mul(100),
+        Some(b'n') => {
+            if value % 10 != 0 {
+                return Err(DomainError::new(
+                    ErrorCode::WalletInvoiceMalformed,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("sub-satoshi nano-BTC BOLT11 invoice rejected"));
+            }
+            Some(value / 10)
+        }
+        Some(b'p') => {
+            if value % 10_000 != 0 {
+                return Err(DomainError::new(
+                    ErrorCode::WalletInvoiceMalformed,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("sub-satoshi pico-BTC BOLT11 invoice rejected"));
+            }
+            Some(value / 10_000)
+        }
+        Some(_) => None,
+    }
+    .ok_or_else(|| {
+        DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+            .with_detail("BOLT11 HRP satoshi conversion overflow")
+    })?;
+
+    if sats_u128 == 0 || sats_u128 > u128::from(MAX_INVOICE_SATS) {
+        return Err(
+            DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+                .with_detail("BOLT11 HRP amount out of bounds (must be 1..=100_000_000 sats)"),
+        );
+    }
+
+    Ok(Some(sats_u128 as u64))
 }
 
 fn validate_mainnet_spark_address(
@@ -1265,4 +1508,192 @@ fn validate_lightning_address(lower: &str, trace_id: &str) -> Result<(), DomainE
 
 fn is_valid_public_domain(domain: &str) -> bool {
     is_valid_public_fqdn(domain)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod bolt11_and_reset_tests {
+    use super::*;
+
+    fn encode_test_bolt11(hrp_str: &str) -> String {
+        let hrp = Hrp::parse(hrp_str).unwrap();
+        let data: Vec<Fe32> = std::iter::once(Fe32::P)
+            .chain([0x42u8; 16].iter().copied().bytes_to_fes())
+            .collect();
+        data.into_iter().with_checksum::<Bech32>(&hrp).chars().collect()
+    }
+
+    #[test]
+    fn bolt11_bech32_checksum_sanity_and_hrp_cross_check() {
+        Bolt11Bech32::sanity_check();
+
+        let wallet = SparkWalletAdapter::new(500_000);
+        // Out-of-bounds (> 1 BTC) invoice creation rejected
+        assert_eq!(
+            wallet
+                .create_receive_invoice(100_000_001, 1_700_000_000)
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletInvoiceMalformed
+        );
+
+        let inv = wallet.create_receive_invoice(2_500, 1_700_000_000).unwrap();
+        assert!(inv.starts_with("lnbc25000n1p"));
+        // Verify with standard bech32::Bech32 decoder
+        let checked = CheckedHrpstring::new::<Bech32>(&inv).unwrap();
+        assert_eq!(checked.hrp().as_str(), "lnbc25000n");
+
+        // Exact amount passes (both lowercase and uniform uppercase)
+        assert_eq!(
+            validate_bitcoin_payment_target(&inv, 2_500, "t-ok")
+                .unwrap()
+                .kind,
+            PaymentTargetKind::Bolt11Mainnet
+        );
+        assert_eq!(
+            validate_bitcoin_payment_target(&inv.to_ascii_uppercase(), 2_500, "t-upper")
+                .unwrap()
+                .kind,
+            PaymentTargetKind::Bolt11Mainnet
+        );
+
+        // Mismatched amount_sats fails closed with WalletPaymentTargetMismatch
+        assert_eq!(
+            validate_bitcoin_payment_target(&inv, 2_501, "t-mismatch")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletPaymentTargetMismatch
+        );
+
+        // Tampered checksum character fails closed with WalletInvoiceMalformed
+        let mut tampered = inv.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'q' { 'p' } else { 'q' });
+        assert_eq!(
+            validate_bitcoin_payment_target(&tampered, 2_500, "t-badck")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletInvoiceMalformed
+        );
+
+        // Valid amountless BOLT11 accepted
+        let amountless = encode_test_bolt11("lnbc");
+        assert_eq!(
+            validate_bitcoin_payment_target(&amountless, 1_234, "t-amtless")
+                .unwrap()
+                .kind,
+            PaymentTargetKind::Bolt11Mainnet
+        );
+
+        // Sub-satoshi, leading zero, zero amount, and > 1 BTC rejected
+        for bad_hrp in ["lnbc15n", "lnbc500p", "lnbc0500n", "lnbc0n", "lnbc2", "lnbc1001m"] {
+            let bad = encode_test_bolt11(bad_hrp);
+            assert_eq!(
+                validate_bitcoin_payment_target(&bad, 1_000, "t-badhrp")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::WalletInvoiceMalformed,
+                "expected reject for HRP {bad_hrp}"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_to_community_lightning_address_restores_prior_or_unclaimed_and_stamps_shop_antiswap() {
+        let wallet = SparkWalletAdapter::new(0);
+        let now = 1_700_000_000;
+
+        // 1. Reserve Personal community handle -> BYO override -> second BYO override -> reset restores original handle
+        let res = wallet
+            .reserve_lightning_handle(
+                ProfileSlot::Personal,
+                "mama_grace",
+                "kijiji.app",
+                CommunityLnurlMode::SharedFallbackDomain,
+                now,
+                WalletBackupState::Active,
+                "t-res",
+            )
+            .unwrap();
+        assert_eq!(res.prior_community_handle.as_deref(), Some("mama_grace"));
+
+        let byo1 = wallet
+            .set_byo_lightning_address(
+                ProfileSlot::Personal,
+                "grace@blink.sv",
+                WalletBackupState::Active,
+                now + 10,
+                "t-byo1",
+            )
+            .unwrap();
+        assert_eq!(byo1.state, LightningAddressState::ActiveByoOverride);
+        assert_eq!(byo1.prior_community_handle.as_deref(), Some("mama_grace"));
+
+        let byo2 = wallet
+            .set_byo_lightning_address(
+                ProfileSlot::Personal,
+                "grace2@getalby.com",
+                WalletBackupState::Active,
+                now + 20,
+                "t-byo2",
+            )
+            .unwrap();
+        assert_eq!(byo2.prior_community_handle.as_deref(), Some("mama_grace"));
+
+        let restored = wallet
+            .reset_to_community_lightning_address(
+                ProfileSlot::Personal,
+                "kimbo.example",
+                CommunityLnurlMode::BreezManagedCustomDomain,
+                WalletBackupState::Active,
+                now + 30,
+                "t-rst",
+            )
+            .unwrap();
+        assert_eq!(restored.state, LightningAddressState::ActiveSparkBound);
+        assert_eq!(restored.handle, "mama_grace");
+        assert_eq!(restored.lud16, "mama_grace@kimbo.example");
+        assert_eq!(restored.payout_target_changed_at_unix, None);
+
+        // 2. Shop with NO prior community handle -> BYO override -> reset transitions to Unclaimed AND stamps 72h anti-swap!
+        let _ = wallet
+            .set_byo_lightning_address(
+                ProfileSlot::Shop,
+                "stall@pay.kimbo.example",
+                WalletBackupState::Active,
+                now + 40,
+                "t-shop-byo",
+            )
+            .unwrap();
+        let shop_unclaimed = wallet
+            .reset_to_community_lightning_address(
+                ProfileSlot::Shop,
+                "kijiji.app",
+                CommunityLnurlMode::SharedFallbackDomain,
+                WalletBackupState::Active,
+                now + 100,
+                "t-shop-rst",
+            )
+            .unwrap();
+        assert_eq!(shop_unclaimed.state, LightningAddressState::Unclaimed);
+        assert!(shop_unclaimed.handle.is_empty());
+        assert!(shop_unclaimed.lud16.is_empty());
+        assert_eq!(shop_unclaimed.payout_target_changed_at_unix, Some(now + 100));
+
+        // 3. Decision A2 enforced fail-closed
+        assert_eq!(
+            wallet
+                .reset_to_community_lightning_address(
+                    ProfileSlot::Personal,
+                    "kijiji.app",
+                    CommunityLnurlMode::SharedFallbackDomain,
+                    WalletBackupState::LockedUnbacked,
+                    now + 120,
+                    "t-locked",
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletBackupRequired
+        );
+    }
 }

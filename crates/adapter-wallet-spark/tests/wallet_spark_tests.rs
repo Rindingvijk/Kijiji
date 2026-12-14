@@ -9,7 +9,6 @@ use core_ports::{ClockPort, WalletPaymentPort};
 use core_types::{ErrorCode, PaymentStatus, L1_DUST_MIN_SATS, PAYMENT_DUPLICATE_WINDOW_SECONDS};
 use test_doubles::VirtualClock;
 
-const VALID_BOLT11: &str = "lnbc2500n1p0123456789abcdef0123456789abcdef";
 const VALID_SPARK: &str = "spark1qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const VALID_LNURL: &str = "https://shop.kibera.example/.well-known/lnurlp/mama";
 const VALID_LNADDR: &str = "mama.grace@kibera.example";
@@ -43,7 +42,7 @@ fn receive_invoice_generation_is_deterministic_and_validates_inputs() {
     let inv1 = w1.create_receive_invoice(2_500, clock.now_unix()).unwrap();
     let inv2 = w2.create_receive_invoice(2_500, clock.now_unix()).unwrap();
     assert_eq!(inv1, inv2);
-    assert!(inv1.starts_with("lnbc2500n1p"));
+    assert!(inv1.starts_with("lnbc25000n1p"));
     assert_eq!(w1.pending_invoices().len(), 1);
     assert_eq!(w1.pending_invoices()[0].amount_sats, 2_500);
     assert_eq!(w1.pending_invoices()[0].created_at_unix, clock.now_unix());
@@ -62,11 +61,15 @@ fn receive_invoice_generation_is_deterministic_and_validates_inputs() {
 fn settled_send_debits_balance_supports_all_bitcoin_rails_and_idempotency_replay() {
     let clock = VirtualClock::new(1_700_000_000);
     let wallet = SparkWalletAdapter::new(50_000);
+    let valid_bolt11_owned = SparkWalletAdapter::new(0)
+        .create_receive_invoice(2_500, clock.now_unix())
+        .unwrap();
+    let valid_bolt11 = valid_bolt11_owned.as_str();
 
     // Zero-amount execute_payment & credit_incoming_payment rejected fail-closed (`QA-P4S3-02`)
     assert_eq!(
         wallet
-            .execute_payment("idem-zero-send", VALID_BOLT11, 0, Some("auth-ok"), clock.now_unix())
+            .execute_payment("idem-zero-send", valid_bolt11, 0, Some("auth-ok"), clock.now_unix())
             .unwrap_err()
             .code,
         ErrorCode::WalletInvoiceMalformed
@@ -82,7 +85,7 @@ fn settled_send_debits_balance_supports_all_bitcoin_rails_and_idempotency_replay
     // Missing or empty spend auth token rejected fail-closed
     assert_eq!(
         wallet
-            .execute_payment("idem-notok", VALID_BOLT11, 1_000, None, clock.now_unix())
+            .execute_payment("idem-notok", valid_bolt11, 1_000, None, clock.now_unix())
             .unwrap_err()
             .code,
         ErrorCode::PinLockedCooldown
@@ -91,7 +94,7 @@ fn settled_send_debits_balance_supports_all_bitcoin_rails_and_idempotency_replay
         wallet
             .execute_payment(
                 "idem-blanktok",
-                VALID_BOLT11,
+                valid_bolt11,
                 1_000,
                 Some("   "),
                 clock.now_unix()
@@ -105,7 +108,7 @@ fn settled_send_debits_balance_supports_all_bitcoin_rails_and_idempotency_replay
     let r1 = wallet
         .execute_payment_with_label(
             "idem-bolt11",
-            VALID_BOLT11,
+            valid_bolt11,
             2_500,
             "Mama Grace Produce",
             Some("spend-token-secret-xyz"),
@@ -180,7 +183,7 @@ fn settled_send_debits_balance_supports_all_bitcoin_rails_and_idempotency_replay
     let replay = wallet
         .execute_payment(
             "idem-bolt11",
-            VALID_BOLT11,
+            valid_bolt11,
             2_500,
             Some("spend-token-secret-xyz"),
             clock.now_unix() + 5,
@@ -207,7 +210,7 @@ fn settled_send_debits_balance_supports_all_bitcoin_rails_and_idempotency_replay
         wallet
             .execute_payment(
                 "idem-bolt11",
-                VALID_BOLT11,
+                valid_bolt11,
                 9_999,
                 Some("spend-token-secret-xyz"),
                 clock.now_unix() + 5

@@ -833,7 +833,9 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                     Directionality(
                       textDirection: TextDirection.ltr,
                       child: Text(
-                        '${formatGroupedInt(item.priceSats)} sats · ${item.category}',
+                        item.category != null && item.category!.isNotEmpty
+                            ? '${formatGroupedInt(item.priceSats)} sats · ${item.category}'
+                            : '${formatGroupedInt(item.priceSats)} sats',
                         style: const TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
@@ -852,7 +854,15 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                     vertical: 4,
                   ),
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceSunGold,
+                    color: item.isVerifiedMerchantDiscount
+                        ? BitcoinBabiesTokens.surfaceSunGold
+                        : BitcoinBabiesTokens.surfacePaper,
+                    border: item.isVerifiedMerchantDiscount
+                        ? null
+                        : Border.all(
+                            color: BitcoinBabiesTokens.accentBitcoin,
+                            width: 1,
+                          ),
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: Text(
