@@ -592,14 +592,18 @@ void main() {
         isTrue,
       );
 
-      // Zapping a newly Rust-published Townsquare post increments its zapsSats immediately (`QA-P4S4-02`)
+      // Slice 6 (`SEC-P4S5-CODE-06` (a)): Townsquare post zap routes strictly through Rust `send_nip57_zap`
+      // (ZERO Dart-only fake counter bypass when author lacks lud16 or offline live-tls is disabled!)
       final String livePostId = signedEnv['id'] as String;
-      facade.zapTownsquarePost(livePostId, 21);
+      final WalletOperationResult livePostZapRes =
+          facade.zapTownsquarePost(livePostId, 21);
+      expect(livePostZapRes.success, isFalse);
+      expect(livePostZapRes.errorCode, isNotNull);
       final TownsquarePostItem zappedLivePost = facade
           .loadTownsquareFeed(scope: TownsquareScope.community)
           .firstWhere((TownsquarePostItem p) => p.id == livePostId);
-      expect(zappedLivePost.zapsSats, equals(21));
-      expect(facade.rustPostZapDeltaCountForTest, equals(1));
+      expect(zappedLivePost.zapsSats, equals(0));
+      expect(facade.rustPostZapDeltaCountForTest, equals(0));
 
       // 4. NIP-70 Scope Firewall blocks Community-origin content targeting Public International relay!
       final TownsquarePublishResult leakBlocked = facade.publishTownsquarePost(
@@ -1979,6 +1983,246 @@ void main() {
         facade.loadOwnProfile(isShop: false).lud16State,
         equals(Lud16States.unclaimed),
       );
+    } finally {
+      facade.dispose();
+    }
+  });
+
+  test(
+      'Slice 6 live Rust FFI parity: target-bound single-use 72h anti-swap confirmation (executeSendPayment), Rust<->Dart SHA-256 parity, TOCTOU/replay/BOLT11 isolation & SendNip57Zap over pca_runtime_dispatch_json',
+      () {
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+    );
+    try {
+      const String merchantPk =
+          'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+
+      // 1. Provision Personal vault, verify Decision A2 blocks SendNip57Zap before quiz
+      expect(facade.provisionNativeAccount('246810')['status'], equals('ok'));
+      final WalletOperationResult zapLockedA2 = facade.sendNip57Zap(
+        recipientPubkey: merchantPk,
+        recipientLud16: 'mamagrace@kijiji.app',
+        amountSats: 500,
+        scope: 'LOCAL_COMMUNITY',
+      );
+      expect(zapLockedA2.success, isFalse);
+      expect(zapLockedA2.errorCode, equals('WALLET_BACKUP_REQUIRED'));
+
+      final List<String> words =
+          (facade.getBackupWords()['words'] as List<dynamic>).cast<String>();
+      expect(
+        facade.completeBackupQuiz(
+          <int>[0, 4, 11],
+          <String>[words[0], words[4], words[11]],
+        )['status'],
+        equals('ok'),
+      );
+      expect(
+        facade.creditSettledReceiveForTest(
+          idempotencyKey: 's6-fund-1',
+          label: 'Slice 6 Funding',
+          amountSats: 100000,
+        )['status'],
+        equals('ok'),
+      );
+
+      // 2. Spend PIN locked -> SendNip57Zap fails closed (`PIN_LOCKED_COOLDOWN`)
+      final WalletOperationResult zapNoPin = facade.sendNip57Zap(
+        recipientPubkey: merchantPk,
+        recipientLud16: 'mamagrace@kijiji.app',
+        amountSats: 500,
+        scope: 'LOCAL_COMMUNITY',
+      );
+      expect(zapNoPin.success, isFalse);
+      expect(zapNoPin.errorCode, equals('PIN_LOCKED_COOLDOWN'));
+
+      // Unlock Personal PIN ONLY -> Shop slot MUST STILL fail closed (`SEC-P4S6-SPEC-02`)!
+      expect(facade.unlockSpendPin('246810').success, isTrue);
+      final WalletOperationResult zapShopUnprovisioned = facade.sendNip57Zap(
+        recipientPubkey: merchantPk,
+        recipientLud16: 'mamagrace@kijiji.app',
+        amountSats: 500,
+        scope: 'LOCAL_COMMUNITY',
+        isShopSlot: true,
+      );
+      expect(zapShopUnprovisioned.success, isFalse);
+      expect(
+        zapShopUnprovisioned.errorCode,
+        anyOf(equals('KEYSTORE_UNAVAILABLE'), equals('PIN_LOCKED_COOLDOWN')),
+      );
+
+      // 3. Target-bound 72h anti-swap confirmation via Rust execute_send_payment:
+      //    First sighting pins `mamagrace@kijiji.app` inside Rust persistence.
+      final WalletOperationResult firstPay = facade.executeSendPayment(
+        'mamagrace@kijiji.app',
+        1000,
+        memo: 'First sighting',
+        merchantPubkey: merchantPk,
+        idempotencyKey: 's6-pay-1',
+      );
+      expect(firstPay.success, isTrue);
+
+      // Equivalent HTTPS LNURL form hashes identically -> ZERO false swap!
+      facade.advanceVirtualClockForTest(125);
+      final WalletOperationResult equivPay = facade.executeSendPayment(
+        'https://kijiji.app:443/.well-known/lnurlp/mamagrace/',
+        1000,
+        memo: 'Equivalent HTTPS form',
+        merchantPubkey: merchantPk,
+        idempotencyKey: 's6-pay-2',
+      );
+      expect(equivPay.success, isTrue);
+
+      // Ephemeral mainnet BOLT11 invoice NEVER overwrites Rust's merchant pin!
+      final String ephemeralBolt11 = encodeBech32(
+        'lnbc15000n',
+        const <int>[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+      );
+      final WalletOperationResult bolt11Pay = facade.executeSendPayment(
+        ephemeralBolt11,
+        1500,
+        memo: 'Ephemeral invoice',
+        merchantPubkey: merchantPk,
+        idempotencyKey: 's6-pay-bolt11',
+      );
+      expect(bolt11Pay.success, isTrue);
+
+      // Silent swap to target A (`newshop@kijiji.app`) -> Rust fails closed with `WALLET_PAYOUT_TARGET_RECENTLY_CHANGED`
+      // and returns `confirm_target_sha256=<64hex>` matching Dart's `classifyAndHashPayoutTargetV1` BIT-FOR-BIT!
+      final WalletOperationResult swapBlockedA = facade.executeSendPayment(
+        'newshop@kijiji.app',
+        1200,
+        memo: 'Swapped target A',
+        merchantPubkey: merchantPk,
+        idempotencyKey: 's6-pay-swap-a-1',
+      );
+      expect(swapBlockedA.success, isFalse);
+      expect(swapBlockedA.requiresPayoutTargetChangeConfirmation, isTrue);
+      final String rustDigestA = swapBlockedA.pendingConfirmTargetSha256!;
+      final String dartDigestA = AppRuntimeFacade.classifyAndHashPayoutTargetV1(
+        'newshop@kijiji.app',
+      ).targetSha256;
+      expect(rustDigestA, equals(dartDigestA));
+      // Plain-language message must NEVER leak raw confirm_target_sha256=<hex>
+      expect(swapBlockedA.message, isNot(contains(rustDigestA)));
+
+      // TOCTOU defense: presenting target A's digest for swapped target B (`attacker@evil.example`) FAILS CLOSED!
+      final WalletOperationResult toctouTargetB = facade.executeSendPayment(
+        'attacker@evil.example',
+        1200,
+        memo: 'Swapped target B',
+        merchantPubkey: merchantPk,
+        confirmedTargetSha256: rustDigestA,
+        idempotencyKey: 's6-pay-toctou-b',
+      );
+      expect(toctouTargetB.success, isFalse);
+      expect(toctouTargetB.requiresPayoutTargetChangeConfirmation, isTrue);
+      expect(
+        toctouTargetB.pendingConfirmTargetSha256,
+        isNot(equals(rustDigestA)),
+      );
+
+      // Confirming target A with its exact single-use digest succeeds ONCE!
+      final WalletOperationResult confirmAOk = facade.executeSendPayment(
+        'newshop@kijiji.app',
+        1200,
+        memo: 'Confirmed target A',
+        merchantPubkey: merchantPk,
+        confirmedTargetSha256: rustDigestA,
+        idempotencyKey: 's6-pay-swap-a-ok',
+      );
+      expect(confirmAOk.success, isTrue);
+
+      // Replaying consumed target A digest within 72h FAILS CLOSED!
+      facade.advanceVirtualClockForTest(125);
+      final WalletOperationResult replayBlocked = facade.executeSendPayment(
+        'newshop@kijiji.app',
+        1300,
+        memo: 'Replay consumed confirm',
+        merchantPubkey: merchantPk,
+        confirmedTargetSha256: rustDigestA,
+        idempotencyKey: 's6-pay-swap-a-replay',
+      );
+      expect(replayBlocked.success, isFalse);
+      expect(replayBlocked.requiresPayoutTargetChangeConfirmation, isTrue);
+
+      // 4. SendNip57Zap over `pca_runtime_dispatch_json`:
+      //    SSRF / plaintext HTTP / Dual-Scope Firewall / 72h challenge / offline fail-closed transport!
+      expect(facade.unlockSpendPin('246810').success, isTrue);
+
+      final WalletOperationResult zapHttpBlocked = facade.sendNip57Zap(
+        recipientPubkey: merchantPk,
+        recipientLud16: 'http://evil.example/.well-known/lnurlp/shop',
+        amountSats: 500,
+        scope: 'LOCAL_COMMUNITY',
+      );
+      expect(zapHttpBlocked.success, isFalse);
+      expect(
+        zapHttpBlocked.errorCode,
+        equals('WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED'),
+      );
+
+      final WalletOperationResult zapSsrfBlocked = facade.sendNip57Zap(
+        recipientPubkey: merchantPk,
+        recipientLud16: 'shop@hidden.onion',
+        amountSats: 500,
+        scope: 'LOCAL_COMMUNITY',
+      );
+      expect(zapSsrfBlocked.success, isFalse);
+      expect(zapSsrfBlocked.errorCode, equals('WALLET_LNURL_SSRF_BLOCKED'));
+
+      // Target-bound 72h anti-swap challenge inside Rust `send_nip57_zap` (swapped from pinned `newshop@kijiji.app`)
+      final WalletOperationResult zapSwapBlocked = facade.sendNip57Zap(
+        recipientPubkey: merchantPk,
+        recipientLud16: 'another@kijiji.app',
+        amountSats: 500,
+        scope: 'LOCAL_COMMUNITY',
+      );
+      expect(zapSwapBlocked.success, isFalse);
+      expect(zapSwapBlocked.requiresPayoutTargetChangeConfirmation, isTrue);
+      final String zapChallengeHash = zapSwapBlocked.pendingConfirmTargetSha256!;
+      expect(
+        zapChallengeHash,
+        equals(
+          AppRuntimeFacade.classifyAndHashPayoutTargetV1('another@kijiji.app')
+              .targetSha256,
+        ),
+      );
+
+      // Dual-Scope Firewall blocks LOCAL_COMMUNITY origin -> PUBLIC_INTERNATIONAL scope!
+      final WalletOperationResult zapCrossScope = facade.sendNip57Zap(
+        recipientPubkey: merchantPk,
+        recipientLud16: 'another@kijiji.app',
+        amountSats: 500,
+        scope: 'PUBLIC_INTERNATIONAL',
+        originScope: 'LOCAL_COMMUNITY',
+        confirmedTargetSha256: zapChallengeHash,
+      );
+      expect(zapCrossScope.success, isFalse);
+      expect(zapCrossScope.errorCode, equals('RELAY_SCOPE_LEAK_BLOCKED'));
+
+      // Valid LOCAL_COMMUNITY zap with fresh challenge passes Steps 1–5 (including BIP-340 signing)
+      // and fails closed cleanly at Step 6 offline DisabledLiveTlsConnector (`WALLET_SSP_UNREACHABLE`)!
+      final WalletOperationResult zapSwapChallenge2 = facade.sendNip57Zap(
+        recipientPubkey: merchantPk,
+        recipientLud16: 'another@kijiji.app',
+        amountSats: 500,
+        scope: 'LOCAL_COMMUNITY',
+      );
+      expect(zapSwapChallenge2.requiresPayoutTargetChangeConfirmation, isTrue);
+      final WalletOperationResult zapOfflineSsp = facade.sendNip57Zap(
+        recipientPubkey: merchantPk,
+        recipientLud16: 'another@kijiji.app',
+        amountSats: 500,
+        scope: 'LOCAL_COMMUNITY',
+        originScope: 'LOCAL_COMMUNITY',
+        channelScope: 'maternal_cohort',
+        comment: 'Private note stripped on Mode B/C',
+        confirmedTargetSha256: zapSwapChallenge2.pendingConfirmTargetSha256,
+      );
+      expect(zapOfflineSsp.success, isFalse);
+      expect(zapOfflineSsp.errorCode, equals('WALLET_SSP_UNREACHABLE'));
     } finally {
       facade.dispose();
     }

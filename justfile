@@ -22,14 +22,29 @@ lint-rust:
 check-zero-lopdf:
     node -e "const cp=require('child_process');const out=cp.execFileSync('cargo',['tree','--offline','-p','relay-server'],{encoding:'utf8'});if(/\blopdf\b/i.test(out)){console.error('FATAL: lopdf found in relay-server');process.exit(1);}console.log('PASS: 0 lopdf deps in services/relay-server (SEC-P3-03)');"
 
-# Assert SEC-P4S3-01/SEC-P4S3-10 zero test-harness FFI symbols exported in production default-feature cdylib (+ QA-P4S4-03/SEC-P4S5-CODE-03 positive symbol assertions)
+# Assert SEC-P4S3-01/SEC-P4S3-10 + QA-FT2-06 genuine PE/ELF/Mach-O export-table hygiene (17 prod / 0 test)
 check-prod-ffi-exports:
+    node --test scripts/check_prod_ffi_exports.test.mjs
     cargo build -p app-runtime --offline --target-dir target/prod-verify
-    node -e "const fs=require('fs'),path=require('path');const dir=path.join('target','prod-verify','debug');const candidates=['app_runtime.dll','libapp_runtime.so','libapp_runtime.dylib'].map(f=>path.join(dir,f)).filter(p=>fs.existsSync(p));if(candidates.length===0){console.error('FATAL: production app-runtime cdylib not found in '+dir);process.exit(1);}const required=['pca_runtime_new','pca_runtime_provision_shop','pca_runtime_get_shop_backup_words_json','pca_runtime_complete_shop_backup_quiz','pca_runtime_query_townsquare_feed_json','pca_runtime_query_wallet_snapshot_json','pca_runtime_query_profile_state_json','pca_runtime_query_private_dms_json','pca_runtime_query_market_listings_json'];const forbidden=['pca_runtime_new_with_virtual_clock','pca_runtime_advance_virtual_clock','pca_runtime_credit_settled_receive_for_test','pca_runtime_set_settlement_mode_for_test'];for(const bin of candidates){const buf=fs.readFileSync(bin);const missing=required.filter(s=>!buf.includes(Buffer.from(s)));if(missing.length>0){console.error('FATAL: expected production FFI symbols missing in '+bin+': '+missing.join(', '));process.exit(1);}const leaked=forbidden.filter(s=>buf.includes(Buffer.from(s)));if(leaked.length>0){console.error('FATAL: test-harness FFI symbols leaked into production cdylib '+bin+': '+leaked.join(', '));process.exit(1);}console.log('PASS: all '+required.length+' required production FFI symbols present and 0 test-harness symbols in '+bin);}"
+    node scripts/check_prod_ffi_exports.mjs --dir target/prod-verify/debug
 
 # Run Antigravity lifecycle hook guard self-tests
 test-hooks:
     node --test .agents/hooks/guard.test.mjs
+
+# Run portable governance, hook tests, export-table self-tests, secret, DAG-03 & CI SHA-pin checks
+check-governance: test-hooks
+    node --test scripts/check_prod_ffi_exports.test.mjs
+    node scripts/check_governance_ci.mjs
+
+# Build offline Web Companion (--no-web-resources-cdn) without external CDN dependencies
+[working-directory: 'apps/client_flutter']
+build-web-offline:
+    flutter build web --no-pub --no-web-resources-cdn
+
+# Build offline Web Companion (--no-web-resources-cdn) & verify SHA-384 SRI + strict CSP
+verify-web-build-sri: build-web-offline
+    node scripts/verify_web_sri_and_csp.mjs
 
 # Run Flutter tests only (assumes `build-ffi-test-dylib` is already up to date)
 [working-directory: 'apps/client_flutter']
@@ -45,7 +60,7 @@ lint-flutter:
     dart analyze --fatal-infos
 
 # Full 3x repeated zero-flake R3 verification gate (Pillar R3.5 — explicit 3x execution in body!)
-verify-r3-gate: test-hooks lint-rust check-zero-lopdf check-prod-ffi-exports build-ffi-test-dylib lint-flutter
+verify-r3-gate: check-governance lint-rust check-zero-lopdf check-prod-ffi-exports build-ffi-test-dylib lint-flutter
     just test-rust
     just test-rust
     just test-rust

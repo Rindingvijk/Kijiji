@@ -170,6 +170,20 @@ pub trait WalletPaymentPort: Send + Sync {
         -> Result<PaymentReceipt, DomainError>;
 }
 
+/// Sub-port of #6 `WalletPaymentPort` (`BC-03` Tier 1 Immutable — `SEC-P4S5-CODE-06` (c)).
+/// Strict SSRF-pinned HTTPS JSON GET transport for LNURL-pay (`LUD-06`/`LUD-16`/`NIP-57`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LnurlHttpResponse {
+    pub status_code: u16,
+    pub body: Vec<u8>,
+}
+
+pub trait LnurlHttpClientPort: Send + Sync {
+    /// Fetches a bounded (`<= 32 KiB`) HTTP 200 `application/json` HTTPS payload with `0` redirects,
+    /// `<= 5s` total timeout, post-DNS global-unicast IP filtering, and socket-level IP+SNI pinning.
+    fn get_https_json(&self, url: &str, trace_id: &str) -> Result<LnurlHttpResponse, DomainError>;
+}
+
 /// 7. `MerchantDelegationPort` (`INT-04`, `INT-05`) — Tier 1 Immutable (Decision A1).
 pub trait MerchantDelegationPort: Send + Sync {
     fn issue_staff_pairing(

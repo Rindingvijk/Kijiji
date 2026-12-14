@@ -5,6 +5,7 @@ use crate::classroom::reject_raw_html_or_script;
 use crate::handles_and_profiles::{
     has_forbidden_control_or_bidi, is_canonical_hex64, validate_public_https_url,
 };
+use crate::ssrf::{is_valid_public_fqdn, validate_lnurl_https_url};
 use core_ports::ExchangeRateSnapshot;
 use core_redaction::contains_gps_pattern;
 use core_types::{
@@ -15,6 +16,14 @@ use core_types::{
     MERCHANT_DISCOUNT_MAX_EXPIRY_SECONDS, MERCHANT_MAX_ACTIVE_DISCOUNTS,
     MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS, QUICK_ZAP_CAP_SATS,
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Canonical `LocalPersistencePort` namespace for zero-PII customer-side merchant payout pins (`SEC-P4S6-SPEC-04`).
+pub const NS_MERCHANT_PAYOUT_PINS: &str = "merchant_payout_pins";
+
+/// Mandatory schema version for [`MerchantPayoutPinRecord`].
+pub const MERCHANT_PAYOUT_PIN_SCHEMA_VERSION: u8 = 1;
 
 /// Strict 6-item category allowlist for `kind: 30402` (`member_p2p`) community market listings.
 pub const MARKET_LISTING_CATEGORIES: &[&str] = &[
@@ -103,6 +112,498 @@ pub fn check_merchant_payout_target_change(
     }
 
     Ok(())
+}
+
+/// Customer-side payout target classification separating persistent reusable merchant targets from
+/// single-use ephemeral BOLT11 invoices (`SEC-P4S6-SPEC-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayoutTargetClass {
+    /// Reusable merchant target pinned in `LocalPersistencePort` (`merchant_payout_pins`):
+    /// - `LightningAddress` (`local@domain`) AND `LnurlHttps` (`https://domain[:443]/.well-known/lnurlp/local[/]`)
+    ///   BOTH canonicalize identically to `https://{domain_lower}/.well-known/lnurlp/{local_lower}`.
+    /// - Static `SparkAddress` (`spark1...`): trimmed + ASCII lowercase.
+    /// - Static L1 Bitcoin address: trimmed + ASCII lowercase for Bech32/Bech32m (`bc1...`),
+    ///   exact case-preserved for Base58 (`1...`/`3...`).
+    ///
+    /// Digest: `lower_hex(SHA-256("pca:payout-target:v1:" || canonical_target))`.
+    ReusableMerchantTarget { target_sha256: String },
+
+    /// Single-use ephemeral mainnet BOLT11 invoice (`lnbc...`):
+    /// - MUST STILL enforce the 72h warning on `relay_payout_target_updated_at_unix` using
+    ///   `lower_hex(SHA-256("pca:payout-target:v1:bolt11:" || invoice_lower))`.
+    /// - MUST NEVER be hashed into or overwrite `merchant_payout_pins[merchant_pubkey]`!
+    EphemeralBolt11Mainnet { challenge_target_sha256: String },
+}
+
+impl PayoutTargetClass {
+    /// Returns the canonical 64-hex target digest used for target-bound single-use confirmations.
+    #[must_use]
+    pub fn challenge_sha256(&self) -> &str {
+        match self {
+            Self::ReusableMerchantTarget { target_sha256 } => target_sha256.as_str(),
+            Self::EphemeralBolt11Mainnet {
+                challenge_target_sha256,
+            } => challenge_target_sha256.as_str(),
+        }
+    }
+}
+
+/// Zero-PII persistent customer-side merchant payout pin stored in `LocalPersistencePort`
+/// under namespace `merchant_payout_pins` (`SEC-P4S6-SPEC-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MerchantPayoutPinRecord {
+    pub schema_version: u8,
+    pub merchant_pubkey_hex64: String,
+    pub target_sha256: String,
+    pub first_seen_unix: i64,
+    pub last_seen_unix: i64,
+    pub last_changed_unix: Option<i64>,
+}
+
+/// Decoded persistence row state passed into [`evaluate_customer_payout_pin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredPayoutPinState {
+    Missing,
+    Valid(MerchantPayoutPinRecord),
+    Corrupt,
+}
+
+/// Deterministic decision returned by [`evaluate_customer_payout_pin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayoutPinDecision {
+    /// Payment may proceed; persist `next_record` ONLY AFTER wallet settlement succeeds!
+    Allow { next_record: MerchantPayoutPinRecord },
+    /// Payment MUST abort fail-closed with `ErrorCode::WalletPayoutTargetRecentlyChanged`
+    /// and issue a volatile target-bound confirmation challenge for `expected_target_sha256`.
+    RequireConfirmation {
+        expected_target_sha256: String,
+        reason: &'static str,
+    },
+}
+
+/// Domain-separated SHA-256 digest for reusable payout targets (`SEC-P4S6-SPEC-04`).
+#[must_use]
+pub fn hash_payout_target_v1(canonical_target: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"pca:payout-target:v1:");
+    hasher.update(canonical_target.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Domain-separated SHA-256 digest for ephemeral mainnet BOLT11 confirmation challenges (`SEC-P4S6-SPEC-04`).
+#[must_use]
+pub fn hash_ephemeral_bolt11_v1(invoice_lower: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"pca:payout-target:v1:bolt11:");
+    hasher.update(invoice_lower.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Returns `true` if `ts_unix` is within the 72h warning window OR future-dated (`clock_now < ts`).
+#[must_use]
+pub fn is_timestamp_within_72h_or_future(ts_unix: i64, clock_now_unix: i64) -> bool {
+    let age = clock_now_unix.saturating_sub(ts_unix);
+    age < 0 || (age as u64) <= MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS
+}
+
+fn is_valid_lnurl_local_handle(local_lower: &str) -> bool {
+    !local_lower.is_empty()
+        && local_lower.len() <= 64
+        && !local_lower.starts_with('.')
+        && !local_lower.ends_with('.')
+        && !local_lower.contains("..")
+        && local_lower.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'.' | b'_' | b'-' | b'+')
+        })
+}
+
+/// Canonicalizes a `SendNip57Zap` recipient target accepting BOTH `local@domain` AND
+/// `https://domain[:443]/.well-known/lnurlp/local[/]`, returning
+/// `(recipient_domain_lower, canonical_lnurlp_url, target_sha256)` (`SEC-P4S6-SPEC-04`, `SEC-P4S6-SPEC-09`).
+///
+/// - `http://` -> `ErrorCode::WalletPlaintextHttpLnurlBlocked`
+/// - non-public domain / IP literal / non-443 / `@` userinfo / Punycode / malformed URL -> `ErrorCode::WalletLnurlSsrfBlocked`
+/// - malformed local handle -> `ErrorCode::HandleFormatInvalid`
+pub fn canonicalize_lnurl_recipient(
+    raw: &str,
+    trace_id: &str,
+) -> Result<(String, String, String), DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.is_ascii()
+        || has_forbidden_control_or_bidi(trimmed, false)
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'#')
+    {
+        return Err(DomainError::new(
+            ErrorCode::WalletLnurlSsrfBlocked,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("malformed LNURL recipient identifier"));
+    }
+
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        return Err(DomainError::new(
+            ErrorCode::WalletPlaintextHttpLnurlBlocked,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("plaintext http:// LNURL blocked fail-closed"));
+    }
+
+    if trimmed.contains("://") {
+        let validated = validate_lnurl_https_url(trimmed, trace_id)?;
+        let stripped_path = validated.path_and_query.trim_end_matches('/');
+        let prefix = "/.well-known/lnurlp/";
+        if stripped_path.len() <= prefix.len()
+            || !stripped_path[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return Err(DomainError::new(
+                ErrorCode::WalletLnurlSsrfBlocked,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("LNURL recipient URL must use /.well-known/lnurlp/<handle> path"));
+        }
+        let local_raw = &stripped_path[prefix.len()..];
+        if local_raw.contains('/') || local_raw.contains('?') {
+            return Err(DomainError::new(
+                ErrorCode::WalletLnurlSsrfBlocked,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("unexpected extra path/query segments in LNURL recipient URL"));
+        }
+        let local_lower = local_raw.to_ascii_lowercase();
+        if !is_valid_lnurl_local_handle(&local_lower) {
+            return Err(DomainError::new(
+                ErrorCode::HandleFormatInvalid,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("invalid LNURL local handle"));
+        }
+        let canonical_url = format!("https://{}/.well-known/lnurlp/{local_lower}", validated.fqdn);
+        let digest = hash_payout_target_v1(&canonical_url);
+        return Ok((validated.fqdn, canonical_url, digest));
+    }
+
+    if trimmed.contains('/') || trimmed.contains('?') {
+        return Err(DomainError::new(
+            ErrorCode::WalletLnurlSsrfBlocked,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("malformed Lightning Address containing path/query characters"));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let Some((local, domain)) = lower.split_once('@') else {
+        return Err(DomainError::new(
+            ErrorCode::HandleFormatInvalid,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("recipient_lud16 must be user@domain or https://.../.well-known/lnurlp/user"));
+    };
+
+    if domain.contains('@') || !is_valid_public_fqdn(domain) {
+        return Err(DomainError::new(
+            ErrorCode::WalletLnurlSsrfBlocked,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("recipient_lud16 domain must be a valid public FQDN"));
+    }
+
+    if !is_valid_lnurl_local_handle(local) {
+        return Err(DomainError::new(
+            ErrorCode::HandleFormatInvalid,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("invalid recipient_lud16 local handle"));
+    }
+
+    let canonical_url = format!("https://{domain}/.well-known/lnurlp/{local}");
+    let digest = hash_payout_target_v1(&canonical_url);
+    Ok((domain.to_string(), canonical_url, digest))
+}
+
+/// Classifies and hashes any Bitcoin-only payment target into [`PayoutTargetClass`] (`SEC-P4S6-SPEC-04`).
+///
+/// Guarantees that `local@domain` and `https://domain[:443]/.well-known/lnurlp/local[/]`
+/// ALWAYS produce the exact same `ReusableMerchantTarget { target_sha256 }` digest!
+pub fn classify_and_hash_payout_target_v1(
+    raw_target: &str,
+    trace_id: &str,
+) -> Result<PayoutTargetClass, DomainError> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty()
+        || !trimmed.is_ascii()
+        || has_forbidden_control_or_bidi(trimmed, false)
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+    {
+        return Err(DomainError::new(
+            ErrorCode::WalletInvoiceMalformed,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("empty or malformed payment target"));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 1. Plaintext http:// strictly blocked fail-closed (`NEG-03`)
+    if lower.starts_with("http://") {
+        return Err(DomainError::new(
+            ErrorCode::WalletPlaintextHttpLnurlBlocked,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("plaintext http:// LNURL blocked fail-closed"));
+    }
+
+    // 2. HTTPS LNURL endpoint -> unify /.well-known/lnurlp/<local>[/] identically with local@domain!
+    if lower.starts_with("https://") {
+        let validated = validate_lnurl_https_url(trimmed, trace_id)?;
+        let stripped = validated.path_and_query.trim_end_matches('/');
+        let prefix = "/.well-known/lnurlp/";
+        let canonical = if stripped.len() > prefix.len()
+            && stripped[..prefix.len()].eq_ignore_ascii_case(prefix)
+            && !stripped[prefix.len()..].contains('/')
+            && !stripped[prefix.len()..].contains('?')
+        {
+            let local_lower = stripped[prefix.len()..].to_ascii_lowercase();
+            format!("https://{}/.well-known/lnurlp/{local_lower}", validated.fqdn)
+        } else if stripped.is_empty() {
+            format!("https://{}", validated.fqdn)
+        } else {
+            format!("https://{}{stripped}", validated.fqdn)
+        };
+        return Ok(PayoutTargetClass::ReusableMerchantTarget {
+            target_sha256: hash_payout_target_v1(&canonical),
+        });
+    }
+
+    // 3. Lightning Address (`local@domain`) -> canonicalizes IDENTICALLY to `https://domain/.well-known/lnurlp/local`
+    if trimmed.contains('@') {
+        let (_, _, target_sha256) = canonicalize_lnurl_recipient(trimmed, trace_id)?;
+        return Ok(PayoutTargetClass::ReusableMerchantTarget { target_sha256 });
+    }
+
+    // 4. Mainnet BOLT11 (`lnbc...`, excluding `lnbcrt...`) -> Ephemeral single-use invoice (NEVER overwrites pin!)
+    if lower.starts_with("lnbc") && !lower.starts_with("lnbcrt") {
+        return Ok(PayoutTargetClass::EphemeralBolt11Mainnet {
+            challenge_target_sha256: hash_ephemeral_bolt11_v1(&lower),
+        });
+    }
+
+    // 5. Static Mainnet Spark address (`spark1...`)
+    if lower.starts_with("spark1") {
+        return Ok(PayoutTargetClass::ReusableMerchantTarget {
+            target_sha256: hash_payout_target_v1(&lower),
+        });
+    }
+
+    // 6. Static Mainnet Bitcoin L1 Bech32/Bech32m (`bc1...`, lowercased) or Base58 (`1...`/`3...`, case-preserved)
+    if lower.starts_with("bc1q") || lower.starts_with("bc1p") {
+        return Ok(PayoutTargetClass::ReusableMerchantTarget {
+            target_sha256: hash_payout_target_v1(&lower),
+        });
+    }
+    if trimmed.starts_with('1') || trimmed.starts_with('3') {
+        return Ok(PayoutTargetClass::ReusableMerchantTarget {
+            target_sha256: hash_payout_target_v1(trimmed),
+        });
+    }
+
+    Err(DomainError::new(
+        ErrorCode::WalletInvoiceMalformed,
+        "core-protocol-engine::commerce",
+        trace_id,
+    )
+    .with_detail("unsupported payment target for payout pin classification"))
+}
+
+/// Strictly decodes and validates a `LocalPersistencePort` `merchant_payout_pins` row (`SEC-P4S6-SPEC-04`).
+/// Any JSON error, schema version mismatch, key mismatch, or invalid `target_sha256` returns `Err`
+/// so callers fail closed as Row 9 (Corrupt Row).
+pub fn decode_and_verify_payout_pin_record(
+    bytes: &[u8],
+    queried_pk: &str,
+) -> Result<MerchantPayoutPinRecord, &'static str> {
+    if !is_canonical_hex64(queried_pk) {
+        return Err("queried merchant_pubkey is not canonical 64-char lowercase hex");
+    }
+    let rec: MerchantPayoutPinRecord =
+        serde_json::from_slice(bytes).map_err(|_| "corrupt merchant payout pin JSON")?;
+    if rec.schema_version != MERCHANT_PAYOUT_PIN_SCHEMA_VERSION {
+        return Err("unsupported merchant payout pin schema_version");
+    }
+    if rec.merchant_pubkey_hex64 != queried_pk {
+        return Err("merchant payout pin pubkey mismatch");
+    }
+    if !is_canonical_hex64(&rec.target_sha256) {
+        return Err("merchant payout pin target_sha256 is not canonical 64-char lowercase hex");
+    }
+    Ok(rec)
+}
+
+/// Pure 9-row customer-side 72h anti-swap decision engine (`SEC-P4S6-SPEC-04`, Contract §2.4).
+///
+/// Strictly uses injected `clock_now_unix` (`ClockPort`, `SEC-P3-05`) and requires caller-verified
+/// single-use target-bound confirmation (`confirmation_verified_and_consumed`) before allowing
+/// recently-changed, swapped, or corrupted pins.
+pub fn evaluate_customer_payout_pin(
+    merchant_pubkey_hex64: &str,
+    presented_target_sha256: &str,
+    stored_state: &StoredPayoutPinState,
+    relay_payout_target_updated_at_unix: Option<i64>,
+    confirmation_verified_and_consumed: bool,
+    clock_now_unix: i64,
+    trace_id: &str,
+) -> Result<PayoutPinDecision, DomainError> {
+    if !is_canonical_hex64(merchant_pubkey_hex64) {
+        return Err(DomainError::new(
+            ErrorCode::ProfileMetadataInvalid,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("merchant_pubkey must be canonical 64-char lowercase hex"));
+    }
+    if !is_canonical_hex64(presented_target_sha256) {
+        return Err(DomainError::new(
+            ErrorCode::WalletInvoiceMalformed,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("presented_target_sha256 must be canonical 64-char lowercase hex"));
+    }
+
+    match stored_state {
+        // Rows 1, 2, 3: First Sighting (`None`)
+        StoredPayoutPinState::Missing => {
+            if let Some(relay_ts) = relay_payout_target_updated_at_unix {
+                if is_timestamp_within_72h_or_future(relay_ts, clock_now_unix) {
+                    if !confirmation_verified_and_consumed {
+                        return Ok(PayoutPinDecision::RequireConfirmation {
+                            expected_target_sha256: presented_target_sha256.to_string(),
+                            reason: "merchant payout target changed within 72h (or future-dated) on first sighting",
+                        });
+                    }
+                    return Ok(PayoutPinDecision::Allow {
+                        next_record: MerchantPayoutPinRecord {
+                            schema_version: MERCHANT_PAYOUT_PIN_SCHEMA_VERSION,
+                            merchant_pubkey_hex64: merchant_pubkey_hex64.to_string(),
+                            target_sha256: presented_target_sha256.to_string(),
+                            first_seen_unix: clock_now_unix,
+                            last_seen_unix: clock_now_unix,
+                            last_changed_unix: Some(relay_ts),
+                        },
+                    });
+                }
+            }
+            Ok(PayoutPinDecision::Allow {
+                next_record: MerchantPayoutPinRecord {
+                    schema_version: MERCHANT_PAYOUT_PIN_SCHEMA_VERSION,
+                    merchant_pubkey_hex64: merchant_pubkey_hex64.to_string(),
+                    target_sha256: presented_target_sha256.to_string(),
+                    first_seen_unix: clock_now_unix,
+                    last_seen_unix: clock_now_unix,
+                    last_changed_unix: relay_payout_target_updated_at_unix,
+                },
+            })
+        }
+
+        // Rows 4, 5, 6 (same target) & Rows 7, 8 (SWAP DETECTED!)
+        StoredPayoutPinState::Valid(existing) => {
+            if existing.target_sha256 == presented_target_sha256 {
+                let effective_changed =
+                    match (existing.last_changed_unix, relay_payout_target_updated_at_unix) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                if let Some(ts) = effective_changed {
+                    if is_timestamp_within_72h_or_future(ts, clock_now_unix) {
+                        if !confirmation_verified_and_consumed {
+                            return Ok(PayoutPinDecision::RequireConfirmation {
+                                expected_target_sha256: presented_target_sha256.to_string(),
+                                reason: "pinned merchant payout target changed within last 72h (or future-dated)",
+                            });
+                        }
+                        return Ok(PayoutPinDecision::Allow {
+                            next_record: MerchantPayoutPinRecord {
+                                schema_version: MERCHANT_PAYOUT_PIN_SCHEMA_VERSION,
+                                merchant_pubkey_hex64: merchant_pubkey_hex64.to_string(),
+                                target_sha256: existing.target_sha256.clone(),
+                                first_seen_unix: existing.first_seen_unix,
+                                last_seen_unix: clock_now_unix,
+                                last_changed_unix: Some(ts),
+                            },
+                        });
+                    }
+                }
+                // Row 4: unchanged and > 72h (or None) -> preserve first_seen & last_changed, update last_seen
+                Ok(PayoutPinDecision::Allow {
+                    next_record: MerchantPayoutPinRecord {
+                        schema_version: MERCHANT_PAYOUT_PIN_SCHEMA_VERSION,
+                        merchant_pubkey_hex64: merchant_pubkey_hex64.to_string(),
+                        target_sha256: existing.target_sha256.clone(),
+                        first_seen_unix: existing.first_seen_unix,
+                        last_seen_unix: clock_now_unix,
+                        last_changed_unix: existing.last_changed_unix,
+                    },
+                })
+            } else {
+                // Rows 7 & 8: DIFFERENT target_sha256 -> SWAP DETECTED regardless of relay_ts!
+                if !confirmation_verified_and_consumed {
+                    return Ok(PayoutPinDecision::RequireConfirmation {
+                        expected_target_sha256: presented_target_sha256.to_string(),
+                        reason: "merchant payout target differs from customer-pinned target (swap detected)",
+                    });
+                }
+                Ok(PayoutPinDecision::Allow {
+                    next_record: MerchantPayoutPinRecord {
+                        schema_version: MERCHANT_PAYOUT_PIN_SCHEMA_VERSION,
+                        merchant_pubkey_hex64: merchant_pubkey_hex64.to_string(),
+                        target_sha256: presented_target_sha256.to_string(),
+                        first_seen_unix: existing.first_seen_unix,
+                        last_seen_unix: clock_now_unix,
+                        last_changed_unix: Some(clock_now_unix),
+                    },
+                })
+            }
+        }
+
+        // Row 9: Corrupted row -> fail closed until explicit confirmation, self-heal with last_changed = Some(now)!
+        StoredPayoutPinState::Corrupt => {
+            if !confirmation_verified_and_consumed {
+                return Ok(PayoutPinDecision::RequireConfirmation {
+                    expected_target_sha256: presented_target_sha256.to_string(),
+                    reason: "corrupted local merchant payout pin record requires confirmation",
+                });
+            }
+            Ok(PayoutPinDecision::Allow {
+                next_record: MerchantPayoutPinRecord {
+                    schema_version: MERCHANT_PAYOUT_PIN_SCHEMA_VERSION,
+                    merchant_pubkey_hex64: merchant_pubkey_hex64.to_string(),
+                    target_sha256: presented_target_sha256.to_string(),
+                    first_seen_unix: clock_now_unix,
+                    last_seen_unix: clock_now_unix,
+                    last_changed_unix: Some(clock_now_unix),
+                },
+            })
+        }
+    }
 }
 
 /// Parses & enforces `NIP-99` `listing_type` discriminator, Decision A1 `shop_manager` anti-swap
@@ -1274,6 +1775,255 @@ mod market_listing_30402_tests {
                 .unwrap_err()
                 .code,
             ErrorCode::MarketplaceListingTypeInvalid
+        );
+    }
+
+    #[test]
+    fn payout_target_canonicalization_unifies_lud16_and_https_lnurlp_and_separates_bolt11() {
+        let a = classify_and_hash_payout_target_v1("Mama.Grace@Kijiji.App", "t-1").unwrap();
+        let b = classify_and_hash_payout_target_v1(
+            "https://kijiji.app/.well-known/lnurlp/mama.grace",
+            "t-2",
+        )
+        .unwrap();
+        let c = classify_and_hash_payout_target_v1(
+            "https://KIJIJI.APP:443/.well-known/lnurlp/MAMA.GRACE/",
+            "t-3",
+        )
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert!(matches!(a, PayoutTargetClass::ReusableMerchantTarget { .. }));
+
+        // Ephemeral BOLT11 separated cleanly
+        let b11 = classify_and_hash_payout_target_v1("LNBC100N1PFAKEINVOICE", "t-4").unwrap();
+        assert!(matches!(
+            b11,
+            PayoutTargetClass::EphemeralBolt11Mainnet { .. }
+        ));
+        assert_ne!(a.challenge_sha256(), b11.challenge_sha256());
+
+        // Plaintext HTTP blocked
+        assert_eq!(
+            classify_and_hash_payout_target_v1("http://kijiji.app/.well-known/lnurlp/grace", "t-5")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletPlaintextHttpLnurlBlocked
+        );
+
+        // Base58 preserves case while Bech32/Spark lowercase
+        let b58_a =
+            classify_and_hash_payout_target_v1("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", "t-6").unwrap();
+        let b58_b =
+            classify_and_hash_payout_target_v1("1a1zp1ep5qgefi2dmptftl5slmv7divfna", "t-7").unwrap();
+        assert_ne!(b58_a, b58_b);
+
+        let sp_a =
+            classify_and_hash_payout_target_v1("spark1qpzry9x8gf2tvdw0s3jn54khce6mua7l", "t-8")
+                .unwrap();
+        let sp_b =
+            classify_and_hash_payout_target_v1("SPARK1QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L", "t-9")
+                .unwrap();
+        assert_eq!(sp_a, sp_b);
+    }
+
+    #[test]
+    fn evaluate_customer_payout_pin_covers_all_9_contract_rows_and_corrupt_decode() {
+        let pk = "a".repeat(64);
+        let h1 = hash_payout_target_v1("https://kijiji.app/.well-known/lnurlp/grace");
+        let h2 = hash_payout_target_v1("https://evil.example/.well-known/lnurlp/attacker");
+        let now: i64 = 1_700_500_000;
+        let old_ts = now - (MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS as i64) - 1;
+        let recent_ts = now - 3_600;
+        let future_ts = now + 600;
+
+        // Row 1: First sighting, relay_ts None or >72h -> ALLOW
+        let r1 = evaluate_customer_payout_pin(
+            &pk,
+            &h1,
+            &StoredPayoutPinState::Missing,
+            Some(old_ts),
+            false,
+            now,
+            "r1",
+        )
+        .unwrap();
+        let pinned_r1 = match r1 {
+            PayoutPinDecision::Allow { next_record } => {
+                assert_eq!(next_record.first_seen_unix, now);
+                assert_eq!(next_record.last_seen_unix, now);
+                assert_eq!(next_record.last_changed_unix, Some(old_ts));
+                next_record
+            }
+            other => panic!("Row 1 expected Allow, got {other:?}"),
+        };
+
+        // Row 2: First sighting, recent or future relay_ts, unconfirmed -> BLOCK
+        for ts in [recent_ts, future_ts] {
+            let r2 = evaluate_customer_payout_pin(
+                &pk,
+                &h1,
+                &StoredPayoutPinState::Missing,
+                Some(ts),
+                false,
+                now,
+                "r2",
+            )
+            .unwrap();
+            assert!(matches!(
+                r2,
+                PayoutPinDecision::RequireConfirmation {
+                    expected_target_sha256,
+                    ..
+                } if expected_target_sha256 == h1
+            ));
+        }
+
+        // Row 3: First sighting, recent relay_ts, confirmed -> ALLOW with last_changed = Some(recent_ts)
+        let r3 = evaluate_customer_payout_pin(
+            &pk,
+            &h1,
+            &StoredPayoutPinState::Missing,
+            Some(recent_ts),
+            true,
+            now,
+            "r3",
+        )
+        .unwrap();
+        assert!(matches!(
+            r3,
+            PayoutPinDecision::Allow { next_record } if next_record.last_changed_unix == Some(recent_ts)
+        ));
+
+        // Row 4: Existing same target, >72h -> ALLOW preserving first_seen & last_changed
+        let r4 = evaluate_customer_payout_pin(
+            &pk,
+            &h1,
+            &StoredPayoutPinState::Valid(pinned_r1.clone()),
+            None,
+            false,
+            now + 100,
+            "r4",
+        )
+        .unwrap();
+        assert!(matches!(
+            r4,
+            PayoutPinDecision::Allow { next_record }
+                if next_record.first_seen_unix == now
+                    && next_record.last_seen_unix == now + 100
+                    && next_record.last_changed_unix == Some(old_ts)
+        ));
+
+        // Row 5 & 6: Existing same target, recent effective_changed -> BLOCK unconfirmed, ALLOW confirmed
+        let r5 = evaluate_customer_payout_pin(
+            &pk,
+            &h1,
+            &StoredPayoutPinState::Valid(pinned_r1.clone()),
+            Some(recent_ts),
+            false,
+            now + 100,
+            "r5",
+        )
+        .unwrap();
+        assert!(matches!(r5, PayoutPinDecision::RequireConfirmation { .. }));
+        let r6 = evaluate_customer_payout_pin(
+            &pk,
+            &h1,
+            &StoredPayoutPinState::Valid(pinned_r1.clone()),
+            Some(recent_ts),
+            true,
+            now + 100,
+            "r6",
+        )
+        .unwrap();
+        assert!(matches!(
+            r6,
+            PayoutPinDecision::Allow { next_record } if next_record.last_changed_unix == Some(recent_ts)
+        ));
+
+        // Row 7 & 8: Swap detected (h2 != h1) even when relay_ts is None or >72h old!
+        let r7 = evaluate_customer_payout_pin(
+            &pk,
+            &h2,
+            &StoredPayoutPinState::Valid(pinned_r1.clone()),
+            None,
+            false,
+            now + 200,
+            "r7",
+        )
+        .unwrap();
+        assert!(matches!(
+            r7,
+            PayoutPinDecision::RequireConfirmation {
+                expected_target_sha256,
+                ..
+            } if expected_target_sha256 == h2
+        ));
+        let r8 = evaluate_customer_payout_pin(
+            &pk,
+            &h2,
+            &StoredPayoutPinState::Valid(pinned_r1.clone()),
+            None,
+            true,
+            now + 200,
+            "r8",
+        )
+        .unwrap();
+        assert!(matches!(
+            r8,
+            PayoutPinDecision::Allow { next_record }
+                if next_record.target_sha256 == h2
+                    && next_record.first_seen_unix == now
+                    && next_record.last_seen_unix == now + 200
+                    && next_record.last_changed_unix == Some(now + 200)
+        ));
+
+        // Row 9: Corrupt row -> BLOCK unconfirmed; ALLOW confirmed with last_changed_unix = Some(now)!
+        let r9_blk = evaluate_customer_payout_pin(
+            &pk,
+            &h1,
+            &StoredPayoutPinState::Corrupt,
+            None,
+            false,
+            now + 300,
+            "r9-blk",
+        )
+        .unwrap();
+        assert!(matches!(
+            r9_blk,
+            PayoutPinDecision::RequireConfirmation { .. }
+        ));
+        let r9_ok = evaluate_customer_payout_pin(
+            &pk,
+            &h1,
+            &StoredPayoutPinState::Corrupt,
+            None,
+            true,
+            now + 300,
+            "r9-ok",
+        )
+        .unwrap();
+        assert!(matches!(
+            r9_ok,
+            PayoutPinDecision::Allow { next_record }
+                if next_record.target_sha256 == h1
+                    && next_record.first_seen_unix == now + 300
+                    && next_record.last_changed_unix == Some(now + 300)
+        ));
+
+        // Strict decode validation
+        let good_bytes = serde_json::to_vec(&pinned_r1).unwrap();
+        assert_eq!(
+            decode_and_verify_payout_pin_record(&good_bytes, &pk).unwrap(),
+            pinned_r1
+        );
+        assert!(decode_and_verify_payout_pin_record(b"{bad json", &pk).is_err());
+        assert!(decode_and_verify_payout_pin_record(&good_bytes, &"b".repeat(64)).is_err());
+        let mut bad_ver = pinned_r1;
+        bad_ver.schema_version = 2;
+        assert!(
+            decode_and_verify_payout_pin_record(&serde_json::to_vec(&bad_ver).unwrap(), &pk)
+                .is_err()
         );
     }
 }

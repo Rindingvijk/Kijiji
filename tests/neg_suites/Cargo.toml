@@ -14,6 +14,7 @@ core-custody = { path = "../../crates/core-custody", features = ["test-fast-kdf"
 adapter-admission = { path = "../../crates/adapter-admission" }
 adapter-wallet-spark = { path = "../../crates/adapter-wallet-spark" }
 adapter-push-allowlist = { path = "../../crates/adapter-push-allowlist" }
+app-runtime = { path = "../../crates/app-runtime" }
 relay-server = { path = "../../services/relay-server" }
 test-doubles = { path = "../../crates/test-doubles" }
 axum = { version = "0.8", features = ["ws"] }

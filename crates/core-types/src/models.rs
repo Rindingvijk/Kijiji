@@ -42,6 +42,14 @@ impl CommunityRole {
     pub const fn is_merchant_staff(self) -> bool {
         matches!(self, Self::ShopManager | Self::CashierPos)
     }
+
+    #[must_use]
+    pub const fn can_manage_pos_display(self) -> bool {
+        matches!(
+            self,
+            Self::VerifiedMerchant | Self::ShopManager | Self::CashierPos
+        )
+    }
 }
 
 /// Decision A3 Hybrid Blossom Media Storage Classes.
@@ -363,9 +371,10 @@ pub enum LightningAddressState {
 }
 
 /// Separated identity profile slot (`D5` + Decision A1: Personal vs Verified Shop).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileSlot {
+    #[default]
     Personal,
     Shop,
 }

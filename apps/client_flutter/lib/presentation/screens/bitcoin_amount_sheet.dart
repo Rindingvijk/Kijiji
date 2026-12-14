@@ -34,6 +34,13 @@ Future<WalletOperationResult?> showBitcoinAmountSheet({
   required HomeSnapshot snapshot,
   String? recipientTarget,
   String? recipientDisplayName,
+  String? recipientPubkey,
+  String? zapScope,
+  String? zapOriginScope,
+  String? zapTargetEventId,
+  String? zapTargetAddress,
+  String? zapChannelScope,
+  int? relayPayoutTargetUpdatedAtUnix,
   String? itemTitle,
   int? initialAmountSats,
   bool initialOnChainTab = false,
@@ -54,6 +61,13 @@ Future<WalletOperationResult?> showBitcoinAmountSheet({
         snapshot: snapshot,
         recipientTarget: recipientTarget,
         recipientDisplayName: recipientDisplayName,
+        recipientPubkey: recipientPubkey,
+        zapScope: zapScope,
+        zapOriginScope: zapOriginScope,
+        zapTargetEventId: zapTargetEventId,
+        zapTargetAddress: zapTargetAddress,
+        zapChannelScope: zapChannelScope,
+        relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
         itemTitle: itemTitle,
         initialAmountSats: initialAmountSats,
         initialOnChainTab: initialOnChainTab,
@@ -77,6 +91,13 @@ class BitcoinAmountSheet extends StatefulWidget {
     required this.snapshot,
     this.recipientTarget,
     this.recipientDisplayName,
+    this.recipientPubkey,
+    this.zapScope,
+    this.zapOriginScope,
+    this.zapTargetEventId,
+    this.zapTargetAddress,
+    this.zapChannelScope,
+    this.relayPayoutTargetUpdatedAtUnix,
     this.itemTitle,
     this.initialAmountSats,
     this.initialOnChainTab = false,
@@ -94,6 +115,13 @@ class BitcoinAmountSheet extends StatefulWidget {
   final HomeSnapshot snapshot;
   final String? recipientTarget;
   final String? recipientDisplayName;
+  final String? recipientPubkey;
+  final String? zapScope;
+  final String? zapOriginScope;
+  final String? zapTargetEventId;
+  final String? zapTargetAddress;
+  final String? zapChannelScope;
+  final int? relayPayoutTargetUpdatedAtUnix;
   final String? itemTitle;
   final int? initialAmountSats;
   final bool initialOnChainTab;
@@ -146,6 +174,13 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   String? _errorMessage;
   String? _errorTraceId;
 
+  // Target-bound volatile single-use 72h payout change confirmation (`SEC-P4S6-SPEC-04`).
+  // Strictly NEVER a bare boolean; cleared immediately on recipient edit and post-submit!
+  String? _pendingConfirmTargetSha256;
+  String? _confirmedTargetSha256;
+  String? _selectedContactPubkey;
+  int? _selectedContactPayoutUpdatedAtUnix;
+
   String? _sentDmPeerPubkey;
   String? _sentDmPeerName;
   String? _dmRequestError;
@@ -176,7 +211,31 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   @override
+  void didUpdateWidget(covariant BitcoinAmountSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.recipientTarget != widget.recipientTarget ||
+        oldWidget.recipientPubkey != widget.recipientPubkey ||
+        oldWidget.mode != widget.mode ||
+        oldWidget.relayPayoutTargetUpdatedAtUnix !=
+            widget.relayPayoutTargetUpdatedAtUnix) {
+      _clearPendingPayoutConfirmation();
+      _selectedContactPubkey = null;
+      _selectedContactPayoutUpdatedAtUnix = null;
+      if (oldWidget.recipientTarget != widget.recipientTarget &&
+          widget.mode == BitcoinAmountSheetMode.send) {
+        _recipientController.text = widget.recipientTarget?.trim() ?? '';
+      }
+    }
+  }
+
+  void _clearPendingPayoutConfirmation() {
+    _pendingConfirmTargetSha256 = null;
+    _confirmedTargetSha256 = null;
+  }
+
+  @override
   void dispose() {
+    _clearPendingPayoutConfirmation();
     _recipientController.dispose();
     _memoController.dispose();
     _sheetFocus.dispose();
@@ -479,6 +538,12 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   void _submitAction() {
+    // Capture and immediately consume any single-use target-bound confirmation digest
+    // so it can NEVER linger across retries or recipient edits (`SEC-P4S6-SPEC-04`).
+    final String? confirmedHash = _confirmedTargetSha256;
+    _confirmedTargetSha256 = null;
+    _pendingConfirmTargetSha256 = null;
+
     final int sats = _currentAmountSats;
     if (sats <= 0) {
       setState(() {
@@ -515,7 +580,51 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           });
           return;
         }
-        res = widget.facade.executeSendPayment(target, sats, memo: memo);
+        String? effectiveMerchantPubkey =
+            widget.recipientPubkey?.trim().isNotEmpty == true
+                ? widget.recipientPubkey!.trim()
+                : _selectedContactPubkey;
+        int? effectiveRelayUpdatedAt =
+            widget.relayPayoutTargetUpdatedAtUnix ??
+                _selectedContactPayoutUpdatedAtUnix;
+        if (effectiveMerchantPubkey == null) {
+          final UserProfileModel? matched =
+              widget.facade.findProfileByLud16OrName(target);
+          if (matched != null &&
+              matched.lud16 != null &&
+              matched.lud16!.toLowerCase() == target.toLowerCase()) {
+            effectiveMerchantPubkey = matched.pubkey;
+            effectiveRelayUpdatedAt ??= matched.payoutTargetUpdatedAtUnix;
+          }
+        }
+
+        if (widget.mode == BitcoinAmountSheetMode.profileZap &&
+            effectiveMerchantPubkey != null &&
+            effectiveMerchantPubkey.isNotEmpty) {
+          final String effectiveScope = widget.zapScope ?? 'LOCAL_COMMUNITY';
+          res = widget.facade.sendNip57Zap(
+            recipientPubkey: effectiveMerchantPubkey,
+            recipientLud16: target,
+            amountSats: sats,
+            scope: effectiveScope,
+            originScope: widget.zapOriginScope ?? effectiveScope,
+            targetEventId: widget.zapTargetEventId,
+            targetAddress: widget.zapTargetAddress,
+            channelScope: widget.zapChannelScope,
+            comment: memo,
+            relayPayoutTargetUpdatedAtUnix: effectiveRelayUpdatedAt,
+            confirmedTargetSha256: confirmedHash,
+          );
+        } else {
+          res = widget.facade.executeSendPayment(
+            target,
+            sats,
+            memo: memo,
+            merchantPubkey: effectiveMerchantPubkey,
+            relayPayoutTargetUpdatedAtUnix: effectiveRelayUpdatedAt,
+            confirmedTargetSha256: confirmedHash,
+          );
+        }
         break;
       case BitcoinAmountSheetMode.receive:
         res = widget.facade.createReceiveInvoice(sats, memo: memo);
@@ -537,7 +646,16 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     }
 
     if (!res.success) {
+      if (res.requiresPayoutTargetChangeConfirmation) {
+        setState(() {
+          _pendingConfirmTargetSha256 = res.pendingConfirmTargetSha256;
+          _errorMessage = null;
+          _errorTraceId = res.traceId;
+        });
+        return;
+      }
       setState(() {
+        _pendingConfirmTargetSha256 = null;
         _errorMessage = _friendlyErrorMessage(res);
         _errorTraceId = res.traceId;
       });
@@ -551,6 +669,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       _completedFiatMinor = fiatMinor;
       _errorMessage = null;
       _errorTraceId = null;
+      _pendingConfirmTargetSha256 = null;
+      _confirmedTargetSha256 = null;
       _copiedPrimary = false;
       _copiedDisplayLink = false;
       _hideSwitchCard = false;
@@ -573,6 +693,17 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         return 'Unlock your Spend PIN in Wallet or Settings to confirm sending.';
       case 'WALLET_DUPLICATE_PAYMENT_GUARD':
         return 'This exact payment was just sent. Wait a moment to avoid paying twice.';
+      case 'WALLET_PAYOUT_TARGET_RECENTLY_CHANGED':
+        return 'This shop changed its payment address within the last 72 hours. Double-check directly with them before paying.';
+      case 'WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED':
+      case 'WALLET_LNURL_SSRF_BLOCKED':
+        return 'That payment address cannot be reached safely. Please verify the address.';
+      case 'RELAY_SCOPE_LEAK_BLOCKED':
+        return 'Community privacy protection kept this local payment inside your community.';
+      case 'WALLET_SSP_UNREACHABLE':
+        return 'Could not reach the recipient payment server right now. Please try again shortly.';
+      case 'WALLET_ZAP_RECEIPT_INVALID':
+        return 'Could not verify this payment request. Please check the recipient and try again.';
       default:
         return res.message;
     }
@@ -1703,6 +1834,111 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         const SizedBox(height: 6),
         _buildRecipientAndNoteRow(context),
 
+        // Target-bound single-use 72-hour payout change confirmation card (`SEC-P4S6-SPEC-04`)
+        if (_pendingConfirmTargetSha256 != null) ...<Widget>[
+          const SizedBox(height: 8),
+          Container(
+            key: const Key('amount_sheet_payout_change_confirm_card'),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: BitcoinBabiesTokens.statusCautionTint,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: BitcoinBabiesTokens.statusCaution.withValues(alpha: 0.4),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                const Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Icon(
+                      Icons.gpp_maybe_outlined,
+                      size: 18,
+                      color: BitcoinBabiesTokens.statusCaution,
+                    ),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            'Payment address changed recently',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              color: BitcoinBabiesTokens.statusCaution,
+                            ),
+                          ),
+                          SizedBox(height: 4),
+                          Text(
+                            'This shop\'s payment address changed within the last 72 hours. Verify directly with the recipient before sending Bitcoin.',
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 1.35,
+                              color: BitcoinBabiesTokens.inkPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: OutlinedButton(
+                        key: const Key('amount_sheet_cancel_payout_change_btn'),
+                        onPressed: () {
+                          setState(() {
+                            _clearPendingPayoutConfirmation();
+                          });
+                        },
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(44, 44),
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        ),
+                        child: const Text(
+                          'Cancel',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: FilledButton(
+                        key: const Key('amount_sheet_confirm_payout_change_btn'),
+                        onPressed: () {
+                          final String? pendingHash =
+                              _pendingConfirmTargetSha256;
+                          if (pendingHash == null) return;
+                          _confirmedTargetSha256 = pendingHash;
+                          _pendingConfirmTargetSha256 = null;
+                          _submitAction();
+                        },
+                        style: FilledButton.styleFrom(
+                          backgroundColor: BitcoinBabiesTokens.statusCaution,
+                          foregroundColor: const Color(0xFFFFFFFF),
+                          minimumSize: const Size(44, 44),
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        ),
+                        child: const Text(
+                          'Confirm & Pay',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+
         // Inline error banner (never clears entered amount!)
         if (_errorMessage != null) ...<Widget>[
           const SizedBox(height: 8),
@@ -1910,7 +2146,11 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             controller: _recipientController,
             focusNode: _recipientFocus,
             autocorrect: false,
-            onChanged: (_) => setState(() {}),
+            onChanged: (_) => setState(() {
+              _clearPendingPayoutConfirmation();
+              _selectedContactPubkey = null;
+              _selectedContactPayoutUpdatedAtUnix = null;
+            }),
             decoration: InputDecoration(
               labelText: 'Lightning Address or Neighbor',
               hintText: 'e.g. mamagrace@kijiji.app',
@@ -1944,8 +2184,16 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                         ),
                       ),
                       onPressed: () {
+                        final UserProfileModel? contactProfile =
+                            c.pubkey != null
+                                ? widget.facade.loadPublicProfile(c.pubkey!)
+                                : null;
                         setState(() {
+                          _clearPendingPayoutConfirmation();
                           _recipientController.text = c.lud16;
+                          _selectedContactPubkey = c.pubkey;
+                          _selectedContactPayoutUpdatedAtUnix =
+                              contactProfile?.payoutTargetUpdatedAtUnix;
                           _showRecipientEditor = false;
                         });
                       },

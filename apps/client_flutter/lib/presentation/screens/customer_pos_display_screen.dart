@@ -40,48 +40,32 @@ class CustomerPosDisplayScreen extends StatefulWidget {
     this.paidResetDuration = const Duration(seconds: 5),
   })  : _facade = facade,
         _standaloneToken = null,
-        _standaloneShopName = null,
-        _standaloneAmountSats = null,
-        _standaloneFiatMajor = null,
-        _standaloneFiatCurrency = 'KES',
-        _standaloneInvoice = null,
-        _standaloneItemMemo = null;
+        _sessionClient = null,
+        pollInterval = null;
 
-  /// Standalone strictly read-only Web/tablet mode booted from `/?pos_display=<token>`.
-  /// Holds ZERO [AppRuntimeFacade], ZERO wallet keys, ZERO balance, ZERO owner navigation.
+  /// Standalone strictly read-only Web/tablet mode booted from `/?pos_display=pos_<32hex>`.
+  /// Holds ZERO [AppRuntimeFacade], ZERO wallet keys, ZERO balance, ZERO owner navigation,
+  /// and ZERO URL-injected invoice/amount parameters (`SEC-P4S6-SPEC-05`).
   const CustomerPosDisplayScreen.readOnlyFromToken({
     super.key,
     required String displayToken,
-    String shopName = 'Community Shop',
-    int? initialAmountSats,
-    int? initialFiatMajor,
-    String fiatCurrency = 'KES',
-    String? initialInvoice,
-    String? itemMemo,
+    PosDisplaySessionClient? sessionClient,
+    this.pollInterval = const Duration(seconds: 3),
     this.initialDaylightMode = false,
     this.paidResetDuration = const Duration(seconds: 5),
   })  : _facade = null,
         isPreviewMode = false,
         _standaloneToken = displayToken,
-        _standaloneShopName = shopName,
-        _standaloneAmountSats = initialAmountSats,
-        _standaloneFiatMajor = initialFiatMajor,
-        _standaloneFiatCurrency = fiatCurrency,
-        _standaloneInvoice = initialInvoice,
-        _standaloneItemMemo = itemMemo;
+        _sessionClient = sessionClient;
 
   final AppRuntimeFacade? _facade;
   final bool isPreviewMode;
   final bool initialDaylightMode;
   final Duration paidResetDuration;
+  final Duration? pollInterval;
 
   final String? _standaloneToken;
-  final String? _standaloneShopName;
-  final int? _standaloneAmountSats;
-  final int? _standaloneFiatMajor;
-  final String _standaloneFiatCurrency;
-  final String? _standaloneInvoice;
-  final String? _standaloneItemMemo;
+  final PosDisplaySessionClient? _sessionClient;
 
   @override
   State<CustomerPosDisplayScreen> createState() =>
@@ -89,7 +73,7 @@ class CustomerPosDisplayScreen extends StatefulWidget {
 }
 
 class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
-  static final RegExp _validTokenPattern = RegExp(r'^[A-Za-z0-9_-]{16,128}$');
+  static final RegExp _validTokenPattern = validPosDisplayTokenPattern;
   static final RegExp _validCurrencyPattern = RegExp(r'^[A-Z]{3,5}$');
   static final RegExp _validMainnetSparkPattern = RegExp(
     r'^spark1[02-9ac-hj-np-z]{6,200}$',
@@ -101,10 +85,22 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
   late bool _isDaylightMode = widget.initialDaylightMode;
   late PosDisplayInvoiceState _state;
   bool _tokenInvalid = false;
+  bool _dismissedPaidSession = false;
+  bool _fetchInFlight = false;
+  int _fetchEpoch = 0;
+  PosDisplaySessionClient? _ownedSessionClient;
   Uint8List? _shopPhotoBytes;
   Timer? _paidResetTimer;
   Timer? _countdownTicker;
+  Timer? _pollTimer;
   int _secondsRemaining = 5;
+
+  PosDisplaySessionClient _resolveSessionClient() {
+    if (widget._sessionClient != null) {
+      return widget._sessionClient!;
+    }
+    return _ownedSessionClient ??= createDefaultPosDisplaySessionClient();
+  }
 
   @override
   void initState() {
@@ -119,15 +115,14 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
   void didUpdateWidget(covariant CustomerPosDisplayScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget._standaloneToken != widget._standaloneToken ||
-        oldWidget._standaloneInvoice != widget._standaloneInvoice ||
-        oldWidget._standaloneAmountSats != widget._standaloneAmountSats ||
-        oldWidget._standaloneFiatMajor != widget._standaloneFiatMajor ||
-        oldWidget._standaloneShopName != widget._standaloneShopName ||
-        oldWidget._standaloneFiatCurrency != widget._standaloneFiatCurrency ||
-        oldWidget._standaloneItemMemo != widget._standaloneItemMemo ||
+        oldWidget._sessionClient != widget._sessionClient ||
+        oldWidget.pollInterval != widget.pollInterval ||
         oldWidget._facade != widget._facade) {
       _cancelTimers();
+      _cancelPolling();
+      _fetchEpoch++;
       _tokenInvalid = false;
+      _dismissedPaidSession = false;
       _initDisplayState();
       if (_state.isPaid) {
         _startPaidResetTimers();
@@ -137,7 +132,11 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
 
   @override
   void dispose() {
+    _fetchEpoch++;
     _cancelTimers();
+    _cancelPolling();
+    _ownedSessionClient?.dispose();
+    _ownedSessionClient = null;
     super.dispose();
   }
 
@@ -173,60 +172,171 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
       return;
     }
 
+    _state = PosDisplayInvoiceState(
+      shopName: 'Community Shop',
+      displayToken: rawToken,
+      fiatCurrency: 'KES',
+    );
+    unawaited(_fetchStandaloneSession());
+    final Duration? interval = widget.pollInterval;
+    if (interval != null && interval > Duration.zero) {
+      _pollTimer = Timer.periodic(interval, (_) {
+        unawaited(_fetchStandaloneSession());
+      });
+    }
+  }
+
+  Future<void> _fetchStandaloneSession() async {
+    if (widget._facade != null || _tokenInvalid || _fetchInFlight) {
+      return;
+    }
+    final String token = (widget._standaloneToken ?? '').trim();
+    if (!_validTokenPattern.hasMatch(token)) {
+      return;
+    }
+    _fetchInFlight = true;
+    final int epoch = _fetchEpoch;
+    try {
+      final PosDisplaySessionSnapshot? snap =
+          await _resolveSessionClient().fetchSession(token);
+      if (!mounted || epoch != _fetchEpoch) {
+        return;
+      }
+      _applyStandaloneSnapshot(token, snap);
+    } on Object {
+      if (!mounted || epoch != _fetchEpoch) {
+        return;
+      }
+      if (_state.hasActiveInvoice) {
+        setState(() {
+          _state = _state.copyWith(
+            clearAmountSats: true,
+            clearFiatMajor: true,
+            clearInvoice: true,
+            isPaid: false,
+            clearCreatedAtLabel: true,
+            clearItemMemo: true,
+          );
+        });
+      }
+    } finally {
+      _fetchInFlight = false;
+    }
+  }
+
+  void _applyStandaloneSnapshot(
+    String token,
+    PosDisplaySessionSnapshot? snap,
+  ) {
+    if (snap == null || snap.isExpired || snap.isNotFound) {
+      if (_state.isPaid) {
+        // Allow active 5s green celebration to complete naturally; QR is already cleared.
+        return;
+      }
+      if (_state.hasActiveInvoice || _state.invoice != null) {
+        setState(() {
+          _state = _state.copyWith(
+            clearAmountSats: true,
+            clearFiatMajor: true,
+            clearInvoice: true,
+            isPaid: false,
+            clearCreatedAtLabel: true,
+            clearItemMemo: true,
+          );
+        });
+      }
+      return;
+    }
+
     final String safeShop = _sanitizeQueryText(
-      widget._standaloneShopName ?? 'Community Shop',
+      snap.shopName,
       maxLen: 64,
       fallback: 'Community Shop',
     );
     final String cleanedCurrency = _sanitizeQueryText(
-      widget._standaloneFiatCurrency,
+      snap.fiatCurrency,
       maxLen: 5,
       fallback: 'KES',
     ).toUpperCase();
     final String safeCurrency = _validCurrencyPattern.hasMatch(cleanedCurrency)
         ? cleanedCurrency
         : 'KES';
-    final String? rawMemo = widget._standaloneItemMemo?.trim();
-    final String? safeMemo = (rawMemo != null && rawMemo.isNotEmpty)
-        ? _sanitizeQueryText(rawMemo, maxLen: 80, fallback: '')
-        : null;
-    final int? rawSats = widget._standaloneAmountSats;
+    final int? rawSats = snap.amountSats;
     final int? safeSats =
         (rawSats != null && rawSats >= 1 && rawSats <= maxPosDisplaySats)
             ? rawSats
             : null;
-    final int? rawFiat = widget._standaloneFiatMajor;
+    final int? rawFiat = snap.fiatMajor;
     final int? safeFiat =
         (rawFiat != null && rawFiat >= 1 && rawFiat <= maxPosDisplayFiatMajor)
             ? rawFiat
             : null;
 
-    // Strict fail-closed invoice allowlist + canonical BIP-173 BOLT11-vs-sats amount integrity check (`SEC-FT1-02`, `SEC-FT2-01`)
-    final String? rawInvoice = widget._standaloneInvoice?.trim();
-    String? validatedInvoice;
-    if (rawInvoice != null && rawInvoice.isNotEmpty) {
-      final int? decodedSats = decodeMainnetBolt11Sats(rawInvoice);
-      if (decodedSats != null && safeSats != null && decodedSats == safeSats) {
-        validatedInvoice = rawInvoice.toLowerCase();
-      } else if (_validMainnetSparkPattern.hasMatch(rawInvoice) &&
-          safeSats != null) {
-        validatedInvoice = rawInvoice;
+    if (snap.isPaid) {
+      if (_state.isPaid || _dismissedPaidSession) {
+        return;
       }
+      setState(() {
+        _state = PosDisplayInvoiceState(
+          shopName: safeShop,
+          displayToken: token,
+          amountSats: safeSats,
+          fiatMajor: safeFiat,
+          fiatCurrency: safeCurrency,
+          invoice: null,
+          isPaid: true,
+        );
+      });
+      _startPaidResetTimers();
+      return;
     }
 
-    _state = PosDisplayInvoiceState(
-      shopName: safeShop,
-      displayToken: rawToken,
-      amountSats: validatedInvoice != null ? safeSats : null,
-      fiatMajor: validatedInvoice != null ? safeFiat : null,
-      fiatCurrency: safeCurrency,
-      invoice: validatedInvoice,
-      isPaid: false,
-      createdAtLabel: validatedInvoice != null ? 'Just now' : null,
-      itemMemo: (validatedInvoice != null && safeMemo != null && safeMemo.isNotEmpty)
-          ? safeMemo
-          : null,
-    );
+    if (snap.isActive) {
+      _dismissedPaidSession = false;
+      final String? rawMemo = snap.itemMemo?.trim();
+      final String? safeMemo = (rawMemo != null && rawMemo.isNotEmpty)
+          ? _sanitizeQueryText(rawMemo, maxLen: 80, fallback: '')
+          : null;
+
+      // Client-side invoice integrity defense-in-depth (`SEC-P4S6-SPEC-05`, `SEC-FT2-01`):
+      // verify BIP-173 mainnet BOLT11 amount == snapshot.amountSats OR strict mainnet Spark address!
+      final String? rawInvoice = snap.invoice?.trim();
+      String? validatedInvoice;
+      if (rawInvoice != null && rawInvoice.isNotEmpty) {
+        final int? decodedSats = decodeMainnetBolt11Sats(rawInvoice);
+        if (decodedSats != null &&
+            safeSats != null &&
+            decodedSats == safeSats) {
+          validatedInvoice = rawInvoice.toLowerCase();
+        } else if (_validMainnetSparkPattern.hasMatch(rawInvoice) &&
+            safeSats != null) {
+          validatedInvoice = rawInvoice;
+        }
+      }
+
+      setState(() {
+        _state = PosDisplayInvoiceState(
+          shopName: safeShop,
+          displayToken: token,
+          amountSats: validatedInvoice != null ? safeSats : null,
+          fiatMajor: validatedInvoice != null ? safeFiat : null,
+          fiatCurrency: safeCurrency,
+          invoice: validatedInvoice,
+          isPaid: false,
+          createdAtLabel: validatedInvoice != null ? 'Just now' : null,
+          itemMemo: (validatedInvoice != null &&
+                  safeMemo != null &&
+                  safeMemo.isNotEmpty)
+              ? safeMemo
+              : null,
+        );
+      });
+    }
+  }
+
+  void _cancelPolling() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
   }
 
   void _cancelTimers() {
@@ -256,6 +366,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
 
     _paidResetTimer = Timer(widget.paidResetDuration, () {
       _cancelTimers();
+      _dismissedPaidSession = true;
       widget._facade?.clearPosDisplay();
       if (mounted) {
         setState(() {

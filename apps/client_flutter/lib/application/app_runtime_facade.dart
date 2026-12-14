@@ -12,12 +12,41 @@ import '../core/security/security_guards.dart';
 import 'community_models.dart';
 import 'dm_payment_request_parser.dart';
 import 'image_picker_service.dart';
+import 'pos_display_session_client.dart';
 
 export '../core/security/security_guards.dart'
     show RateFreshnessBand, WalletBackupState, WebAuthMode;
 export 'community_models.dart';
 export 'dm_payment_request_parser.dart';
 export 'image_picker_service.dart';
+export 'pos_display_session_client.dart';
+
+/// Payout target classification matching Rust `core_protocol_engine::commerce::PayoutTargetClass` (`SEC-P4S6-SPEC-04`).
+enum PayoutTargetClass {
+  /// Reusable merchant target pinned in `merchant_payout_pins` (unified `lud16`/`https://.../.well-known/lnurlp/...`, static Spark, L1).
+  reusableMerchantTarget,
+
+  /// Single-use ephemeral mainnet BOLT11 invoice (`lnbc...`); enforces 72h relay check but NEVER overwrites merchant pins.
+  ephemeralBolt11Mainnet,
+}
+
+/// Canonicalized payout target + domain-separated SHA-256 digest (`SEC-P4S6-SPEC-04`).
+class ClassifiedPayoutTarget {
+  const ClassifiedPayoutTarget({
+    required this.targetClass,
+    required this.targetSha256,
+    required this.canonicalTarget,
+    this.recipientDomain,
+  });
+
+  final PayoutTargetClass targetClass;
+  final String targetSha256;
+  final String canonicalTarget;
+  final String? recipientDomain;
+
+  bool get isEphemeralBolt11 =>
+      targetClass == PayoutTargetClass.ephemeralBolt11Mainnet;
+}
 
 enum ViewState {
   normal,
@@ -171,6 +200,27 @@ abstract class AppRuntimeFacade {
     String target,
     int amountSats, {
     String memo = '',
+    String? merchantPubkey,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
+  });
+
+  /// Signed NIP-57 Zap execution (`SEC-P4S5-CODE-06` (a)(b), `ARCH-P4S6-001` §1.3).
+  WalletOperationResult sendNip57Zap({
+    required String recipientPubkey,
+    required String recipientLud16,
+    required int amountSats,
+    required String scope,
+    String? originScope,
+    String? targetEventId,
+    String? targetAddress,
+    String? channelScope,
+    String comment = '',
+    bool isShopSlot = false,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
   });
 
   /// Whether one-tap demo backup unlock is permitted (`true` for offline fake only; `false` on live Rust FFI).
@@ -187,7 +237,12 @@ abstract class AppRuntimeFacade {
 
   /// Read/write community feed, market, and classroom projections.
   List<TownsquarePostItem> loadTownsquareFeed({required TownsquareScope scope});
-  void zapTownsquarePost(String postId, int sats);
+  WalletOperationResult zapTownsquarePost(
+    String postId,
+    int sats, {
+    String? confirmedTargetSha256,
+    int? relayPayoutTargetUpdatedAtUnix,
+  });
   TownsquarePublishResult publishTownsquarePost({
     required TownsquareScope scope,
     TownsquareScope? originScope,
@@ -257,45 +312,45 @@ abstract class AppRuntimeFacade {
     String baseOrigin = 'https://pay.kimbo.example',
   });
 
-  /// Generates a fresh 128-bit read-only Customer POS Display token (strictly
-  /// independent of any wallet keys, seeds, or Nostr pubkeys).
+  /// Generates a fresh 128-bit lowercase read-only Customer POS Display token
+  /// matching `^pos_[0-9a-f]{32}$` (strictly independent of any wallet keys/pubkeys).
   static String generateReadOnlyPosDisplayToken() {
     final Random rng = Random.secure();
-    final StringBuffer hex = StringBuffer();
+    final StringBuffer hex = StringBuffer('pos_');
     for (int i = 0; i < 16; i++) {
       hex.write(rng.nextInt(256).toRadixString(16).padLeft(2, '0'));
     }
     return hex.toString();
   }
 
-  /// Formats a strictly read-only share URL for `/?pos_display=<token>`.
+  /// Formats a strictly token-only read-only share URL: `$normalizedOrigin/?pos_display=<token>`.
+  ///
+  /// Security invariant (`SEC-P4S6-SPEC-05`): emits ONLY `?pos_display=<token>` with ZERO
+  /// `inv=`, `sats=`, `fiat=`, `currency=`, or `shop=` query parameters!
   static String buildShareUrlForPosDisplay(
-    PosDisplayInvoiceState state, {
-    String baseOrigin = 'https://pay.kimbo.example',
-  }) {
+    String origin,
+    String token,
+  ) {
+    final String cleanToken = token.trim();
+    if (!isValidPosDisplayToken(cleanToken)) {
+      throw ArgumentError.value(
+        token,
+        'token',
+        'POS display token must match ^pos_[0-9a-f]{32}\$',
+      );
+    }
     final Uri fallback = Uri.parse('https://pay.kimbo.example');
-    final Uri? candidate = Uri.tryParse(baseOrigin.trim());
+    final Uri? candidate = Uri.tryParse(origin.trim());
     final Uri parsed = (candidate != null &&
             candidate.scheme == 'https' &&
             candidate.host.isNotEmpty &&
             candidate.userInfo.isEmpty)
         ? candidate
         : fallback;
-    final Map<String, String> params = <String, String>{
-      'pos_display': state.displayToken,
-      'shop': state.shopName,
-      'currency': state.fiatCurrency,
-    };
-    if (state.hasActiveInvoice && state.amountSats != null) {
-      params['sats'] = '${state.amountSats}';
-      if (state.fiatMajor != null) {
-        params['fiat'] = '${state.fiatMajor}';
-      }
-      if (state.invoice != null) {
-        params['inv'] = state.invoice!;
-      }
-    }
-    return parsed.replace(queryParameters: params).toString();
+    final String normalizedOrigin = parsed.hasPort
+        ? '${parsed.scheme}://${parsed.host}:${parsed.port}'
+        : '${parsed.scheme}://${parsed.host}';
+    return '$normalizedOrigin/?pos_display=$cleanToken';
   }
 
   /// Detects when an outbound payment targets a merchant belonging to a different
@@ -372,7 +427,7 @@ abstract class AppRuntimeFacade {
     }
   }
 
-  /// Strict public FQDN check matching Rust `core_protocol_engine::handles_and_profiles::is_valid_public_fqdn`.
+  /// Strict public FQDN check matching Rust `core_protocol_engine::ssrf::is_valid_public_fqdn` (`SEC-P4S6-SPEC-09`).
   static bool isValidPublicFqdn(String domain) {
     if (domain.isEmpty ||
         domain.length > 253 ||
@@ -385,7 +440,10 @@ abstract class AppRuntimeFacade {
         domain.endsWith('.internal') ||
         domain.endsWith('.arpa') ||
         domain.endsWith('.lan') ||
-        domain.endsWith('.home')) {
+        domain.endsWith('.home') ||
+        domain.endsWith('.onion') ||
+        domain.endsWith('.corp') ||
+        domain.endsWith('.intranet')) {
       return false;
     }
     for (int i = 0; i < domain.length; i++) {
@@ -463,6 +521,216 @@ abstract class AppRuntimeFacade {
       return null;
     }
     return lower;
+  }
+
+  /// Validates the local handle part of a `lud16` / `/.well-known/lnurlp/<local>` target.
+  static bool isValidLud16LocalPart(String local) {
+    if (local.isEmpty ||
+        local.length > 64 ||
+        local.startsWith('.') ||
+        local.endsWith('.') ||
+        local.startsWith('-') ||
+        local.endsWith('-') ||
+        local.contains('..')) {
+      return false;
+    }
+    for (int i = 0; i < local.length; i++) {
+      final int c = local.codeUnitAt(i);
+      final bool ok = (c >= 97 && c <= 122) ||
+          (c >= 48 && c <= 57) ||
+          c == 46 ||
+          c == 95 ||
+          c == 45;
+      if (!ok) return false;
+    }
+    return true;
+  }
+
+  /// Returns `true` when [channelScope] represents a restricted community channel
+  /// (e.g., maternal, cohort, board, steward, private) whose zap comments MUST be
+  /// stripped before leaving the device to an external/Mode B/Mode C LNURL server.
+  static bool isRestrictedChannelScope(String? channelScope) {
+    if (channelScope == null) return false;
+    final String lower = channelScope.trim().toLowerCase();
+    if (lower.isEmpty ||
+        lower == 'general' ||
+        lower == 'public' ||
+        lower == 'townsquare' ||
+        lower == 'announcements' ||
+        lower == 'market') {
+      return false;
+    }
+    return true;
+  }
+
+  /// Normalizes a RelayScope wire string (`LOCAL_COMMUNITY` / `local_community` /
+  /// `PUBLIC_INTERNATIONAL` / `public_international`) or returns `null` if invalid.
+  static String? normalizeRelayScopeWire(String raw) {
+    switch (raw.trim().toLowerCase()) {
+      case 'local_community':
+      case 'community':
+        return 'local_community';
+      case 'public_international':
+      case 'international':
+        return 'public_international';
+      default:
+        return null;
+    }
+  }
+
+  /// Domain-separated SHA-256 classification matching Rust `core_protocol_engine::commerce::classify_and_hash_payout_target_v1` (`SEC-P4S6-SPEC-04`).
+  ///
+  /// - `LightningAddress` (`local@domain`) and `https://domain[:443]/.well-known/lnurlp/local[/]`
+  ///   BOTH canonicalize identically to `https://{domain_lower}/.well-known/lnurlp/{local_lower}`.
+  /// - Reusable digest: `SHA-256("pca:payout-target:v1:" + canonical)`.
+  /// - Ephemeral mainnet BOLT11 digest: `SHA-256("pca:payout-target:v1:bolt11:" + inv_lower)`.
+  ///
+  /// Throws [FormatException] carrying a canonical `ErrorCode` string if [rawTarget] uses
+  /// plaintext `http://` (`WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED`) or fails strict LNURL SSRF
+  /// checks when [strictLnurlOnly] is `true`.
+  static ClassifiedPayoutTarget classifyAndHashPayoutTargetV1(
+    String rawTarget, {
+    bool strictLnurlOnly = false,
+  }) {
+    final String trimmed = rawTarget.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException('WALLET_INVOICE_MALFORMED');
+    }
+    final String lower = trimmed.toLowerCase();
+    if (lower.startsWith('http://')) {
+      throw const FormatException('WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED');
+    }
+
+    // 1. Unified Lightning Address (`local@domain`) -> `https://{domain}/.well-known/lnurlp/{local}`
+    if (trimmed.contains('@') && !lower.startsWith('https://')) {
+      final String? validLud16 = validateLud16FormatStrict(trimmed);
+      if (validLud16 == null) {
+        final int atIdx = lower.indexOf('@');
+        if (atIdx > 0 && atIdx == lower.lastIndexOf('@')) {
+          final String domain = lower.substring(atIdx + 1);
+          if (!isValidPublicFqdn(domain)) {
+            throw const FormatException('WALLET_LNURL_SSRF_BLOCKED');
+          }
+        }
+        throw const FormatException('HANDLE_FORMAT_INVALID');
+      }
+      final int atIdx = validLud16.indexOf('@');
+      final String local = validLud16.substring(0, atIdx);
+      final String domain = validLud16.substring(atIdx + 1);
+      final String canonical = 'https://$domain/.well-known/lnurlp/$local';
+      final String digest = sha256Hex(
+        Uint8List.fromList(utf8.encode('pca:payout-target:v1:$canonical')),
+      );
+      return ClassifiedPayoutTarget(
+        targetClass: PayoutTargetClass.reusableMerchantTarget,
+        targetSha256: digest,
+        canonicalTarget: canonical,
+        recipientDomain: domain,
+      );
+    }
+
+    // 2. Unified HTTPS LNURL (`https://domain[:443]/.well-known/lnurlp/local[/]`)
+    if (lower.startsWith('https://')) {
+      if (trimmed.length > 2048 ||
+          trimmed.contains(r'\') ||
+          trimmed.contains('#') ||
+          trimmed.contains('@') ||
+          RegExp(r'[\s\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]')
+              .hasMatch(trimmed)) {
+        throw const FormatException('WALLET_LNURL_SSRF_BLOCKED');
+      }
+      final Uri? uri = Uri.tryParse(trimmed);
+      if (uri == null ||
+          uri.scheme.toLowerCase() != 'https' ||
+          uri.userInfo.isNotEmpty ||
+          (uri.hasPort && uri.port != 443)) {
+        throw const FormatException('WALLET_LNURL_SSRF_BLOCKED');
+      }
+      final String domain = uri.host.toLowerCase();
+      if (!isValidPublicFqdn(domain)) {
+        throw const FormatException('WALLET_LNURL_SSRF_BLOCKED');
+      }
+      String path = uri.path;
+      if (path.length > 1 && path.endsWith('/')) {
+        path = path.substring(0, path.length - 1);
+      }
+      const String wellKnownPrefix = '/.well-known/lnurlp/';
+      final String lowerPath = path.toLowerCase();
+      if (lowerPath.startsWith(wellKnownPrefix)) {
+        final String local = lowerPath.substring(wellKnownPrefix.length);
+        if (local.contains('/') || !isValidLud16LocalPart(local) || uri.hasQuery) {
+          throw const FormatException('HANDLE_FORMAT_INVALID');
+        }
+        final String canonical = 'https://$domain$wellKnownPrefix$local';
+        final String digest = sha256Hex(
+          Uint8List.fromList(utf8.encode('pca:payout-target:v1:$canonical')),
+        );
+        return ClassifiedPayoutTarget(
+          targetClass: PayoutTargetClass.reusableMerchantTarget,
+          targetSha256: digest,
+          canonicalTarget: canonical,
+          recipientDomain: domain,
+        );
+      }
+      if (strictLnurlOnly) {
+        throw const FormatException('WALLET_LNURL_SSRF_BLOCKED');
+      }
+      final String canonical =
+          'https://$domain$path${uri.hasQuery ? '?${uri.query}' : ''}';
+      final String digest = sha256Hex(
+        Uint8List.fromList(utf8.encode('pca:payout-target:v1:$canonical')),
+      );
+      return ClassifiedPayoutTarget(
+        targetClass: PayoutTargetClass.reusableMerchantTarget,
+        targetSha256: digest,
+        canonicalTarget: canonical,
+        recipientDomain: domain,
+      );
+    }
+
+    if (strictLnurlOnly) {
+      if (trimmed.contains('://')) {
+        throw const FormatException('WALLET_LNURL_SSRF_BLOCKED');
+      }
+      throw const FormatException('HANDLE_FORMAT_INVALID');
+    }
+
+    // 3. Ephemeral mainnet BOLT11 invoice (`lnbc...`, optional `lightning:` scheme)
+    final String stripped = lower.startsWith('lightning:')
+        ? trimmed.substring('lightning:'.length).trim()
+        : trimmed;
+    final String strippedLower = stripped.toLowerCase();
+    if (strippedLower.startsWith('lnbc') &&
+        !strippedLower.startsWith('lnbcrt')) {
+      final String digest = sha256Hex(
+        Uint8List.fromList(
+          utf8.encode('pca:payout-target:v1:bolt11:$strippedLower'),
+        ),
+      );
+      return ClassifiedPayoutTarget(
+        targetClass: PayoutTargetClass.ephemeralBolt11Mainnet,
+        targetSha256: digest,
+        canonicalTarget: strippedLower,
+      );
+    }
+
+    // 4. Static Spark (`spark1...`) & Bech32/Bech32m L1 (`bc1...`) -> lowercase; Base58 (`1...`/`3...`) -> exact case
+    final String canonical;
+    if (lower.startsWith('spark1') || lower.startsWith('bc1')) {
+      canonical = lower;
+    } else if (trimmed.startsWith('1') || trimmed.startsWith('3')) {
+      canonical = trimmed;
+    } else {
+      canonical = lower;
+    }
+    final String digest = sha256Hex(
+      Uint8List.fromList(utf8.encode('pca:payout-target:v1:$canonical')),
+    );
+    return ClassifiedPayoutTarget(
+      targetClass: PayoutTargetClass.reusableMerchantTarget,
+      targetSha256: digest,
+      canonicalTarget: canonical,
+    );
   }
 
   /// Checks whether a `member_p2p` free-text discount badge contains any reserved trust word (`SEC-FT2-05`).
@@ -669,11 +937,49 @@ class BoundedListingPhotoCache {
   }
 }
 
+class _MerchantPayoutPinRecord {
+  const _MerchantPayoutPinRecord({
+    required this.merchantPubkeyHex64,
+    required this.targetSha256,
+    required this.firstSeenUnix,
+    required this.lastSeenUnix,
+    this.lastChangedUnix,
+  });
+
+  final String merchantPubkeyHex64;
+  final String targetSha256;
+  final int firstSeenUnix;
+  final int lastSeenUnix;
+  final int? lastChangedUnix;
+}
+
+class _RecentZapAttempt {
+  const _RecentZapAttempt({
+    required this.idempotencyKey,
+    required this.slot,
+    required this.recipientPubkey,
+    required this.targetEventId,
+    required this.targetAddress,
+    required this.amountSats,
+    required this.timestampUnix,
+  });
+
+  final String idempotencyKey;
+  final String slot;
+  final String recipientPubkey;
+  final String? targetEventId;
+  final String? targetAddress;
+  final int amountSats;
+  final int timestampUnix;
+}
+
 /// Deterministic offline fake runtime used in Walking Skeleton, Master-Shell v2 & headless tests.
 class FakeAppRuntimeFacade implements AppRuntimeFacade {
   FakeAppRuntimeFacade({
     this.walletBackupState = WalletBackupState.lockedUnbacked,
     this.balanceSats = 124500,
+    this.shopBalanceSats = 50000,
+    this.requirePersonalSpendPin = false,
     this.satsPerFiatMajorX100 = 1000, // 10.00 sats per 1 KES => 1,000 sats ≈ 100 KES
     this.rateFetchedAtUnix = 1700000000,
     this.nowUnix = 1700000300,
@@ -816,6 +1122,19 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   static const String faithPubkey =
       '061728394a5b6c7d8e9f01a2b3c4d5e6061728394a5b6c7d8e9f01a2b3c4d5e6';
   static const int staffPairingTtlSecs = 300;
+  static const int merchantPayoutTargetChangedWarnSeconds = 72 * 3600;
+  static const int payoutConfirmationTtlSeconds = 120;
+  static const int maxPendingPayoutConfirmations = 64;
+  static const int paymentDuplicateWindowSeconds = 120;
+  static const int maxZapCommentChars = 140;
+  static final RegExp _hex64Pattern = RegExp(r'^[0-9a-f]{64}$');
+  static final RegExp _asciiGraphicIdemPattern = RegExp(r'^[\x21-\x7E]{1,128}$');
+  static const Set<int> _zappableAddressableKinds = <int>{
+    30023,
+    30402,
+    31922,
+    31923,
+  };
 
   /// Standard BIP-39 deterministic synthetic test vector words (zero real funds/keys).
   static const List<String> _syntheticBackupWords = <String>[
@@ -835,6 +1154,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
 
   WalletBackupState walletBackupState;
   int balanceSats;
+  int shopBalanceSats;
+  bool requirePersonalSpendPin;
   int satsPerFiatMajorX100;
   int rateFetchedAtUnix;
   int nowUnix;
@@ -874,8 +1195,20 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final List<UserProfileModel> _extraPeerProfiles;
   final BoundedListingPhotoCache _listingPhotoCache =
       BoundedListingPhotoCache();
+  // Durable customer-side merchant payout target pins (SHA-256 only, zero plaintext PII).
+  // Preserved across lockAndWipeWebSession() (`SEC-P4S6-SPEC-04`).
+  final Map<String, _MerchantPayoutPinRecord> _merchantPayoutPins =
+      <String, _MerchantPayoutPinRecord>{};
+  // Volatile 120s single-use target-bound payout change challenges; cleared on lockAndWipeWebSession().
+  final Map<String, int> _pendingPayoutConfirmations = <String, int>{};
+  // Volatile 120s pre-debit NIP-57 zap duplicate guard; cleared on lockAndWipeWebSession().
+  final List<_RecentZapAttempt> _recentZapAttempts = <_RecentZapAttempt>[];
+  final Map<String, UserProfileModel> _peerProfileOverrides =
+      <String, UserProfileModel>{};
   String? _priorPersonalCommunityHandle;
   String? _priorShopCommunityHandle;
+  bool _personalSpendPinUnlocked = false;
+  int? _personalSpendPinUnlockedAtUnix;
   bool _shopSpendPinUnlocked = false;
   int? _shopSpendPinUnlockedAtUnix;
   int _txCounter = 1;
@@ -887,11 +1220,272 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   int _contactCounter = 10;
   int _reportCounter = 1;
 
+  bool get _isPersonalPinSessionActive =>
+      !requirePersonalSpendPin ||
+      (_personalSpendPinUnlocked &&
+          _personalSpendPinUnlockedAtUnix != null &&
+          nowUnix >= _personalSpendPinUnlockedAtUnix! &&
+          (nowUnix - _personalSpendPinUnlockedAtUnix!) <= 300);
+
   bool get _isShopPinSessionActive =>
       _shopSpendPinUnlocked &&
       _shopSpendPinUnlockedAtUnix != null &&
       nowUnix >= _shopSpendPinUnlockedAtUnix! &&
       (nowUnix - _shopSpendPinUnlockedAtUnix!) <= 300;
+
+  /// Number of pending volatile target-bound 72h confirmation challenges.
+  int get pendingPayoutConfirmationsCountForTest =>
+      _pendingPayoutConfirmations.length;
+
+  /// Number of tracked 120s recent zap attempts.
+  int get recentZapAttemptsCountForTest => _recentZapAttempts.length;
+
+  /// Returns the pinned SHA-256 target digest for [merchantPubkey] (zero plaintext).
+  String? pinnedMerchantTargetSha256ForTest(String merchantPubkey) =>
+      _merchantPayoutPins[merchantPubkey]?.targetSha256;
+
+  /// Simulates a relay/profile update changing a peer merchant's `lud16` in offline tests.
+  void updatePeerProfileLud16ForTest(
+    String pubkey,
+    String newLud16, {
+    int? payoutTargetUpdatedAtUnix,
+    bool? payoutTargetChangedRecently,
+  }) {
+    final UserProfileModel? existing = loadPublicProfile(pubkey);
+    if (existing == null) return;
+    final UserProfileModel updated = existing.copyWith(
+      lud16: newLud16,
+      payoutTargetChangedRecently:
+          payoutTargetChangedRecently ?? existing.payoutTargetChangedRecently,
+      payoutTargetUpdatedAtUnix: payoutTargetUpdatedAtUnix,
+      clearPayoutTargetUpdatedAtUnix: payoutTargetUpdatedAtUnix == null,
+    );
+    if (pubkey == _personalProfile.pubkey) {
+      _personalProfile = updated;
+    } else if (pubkey == _shopProfile.pubkey) {
+      _shopProfile = updated;
+    } else {
+      _peerProfileOverrides[pubkey] = updated;
+    }
+  }
+
+  /// Injects a deterministic Townsquare post for offline tests (e.g. restricted-channel zaps).
+  void injectTownsquarePostForTest(TownsquarePostItem post) {
+    if (post.isInternational) {
+      _internationalFeed.insert(0, post);
+    } else {
+      _communityFeed.insert(0, post);
+    }
+  }
+
+  static bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length) return false;
+    int diff = 0;
+    for (int i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
+
+  bool _isWithin72hOrFuture(int ts) =>
+      nowUnix < ts || (nowUnix - ts) <= merchantPayoutTargetChangedWarnSeconds;
+
+  void _prunePendingPayoutConfirmations() {
+    _pendingPayoutConfirmations.removeWhere(
+      (String _, int issuedAt) =>
+          nowUnix < issuedAt ||
+          (nowUnix - issuedAt) > payoutConfirmationTtlSeconds,
+    );
+  }
+
+  String _pendingConfirmKey(String? merchantPubkey, String targetSha256) =>
+      '${merchantPubkey ?? ''}::$targetSha256';
+
+  bool _tryConsumePendingPayoutConfirmation(
+    String? merchantPubkey,
+    String targetSha256,
+    String? confirmedTargetSha256,
+  ) {
+    _prunePendingPayoutConfirmations();
+    if (confirmedTargetSha256 == null) return false;
+    final String provided = confirmedTargetSha256.trim();
+    if (!_hex64Pattern.hasMatch(provided)) return false;
+    if (!_constantTimeEquals(provided, targetSha256)) return false;
+    final String key = _pendingConfirmKey(merchantPubkey, targetSha256);
+    final int? issuedAt = _pendingPayoutConfirmations[key];
+    if (issuedAt == null ||
+        nowUnix < issuedAt ||
+        (nowUnix - issuedAt) > payoutConfirmationTtlSeconds) {
+      _pendingPayoutConfirmations.remove(key);
+      return false;
+    }
+    _pendingPayoutConfirmations.remove(key);
+    return true;
+  }
+
+  void _issuePendingPayoutConfirmation(
+    String? merchantPubkey,
+    String targetSha256,
+  ) {
+    _prunePendingPayoutConfirmations();
+    final String key = _pendingConfirmKey(merchantPubkey, targetSha256);
+    _pendingPayoutConfirmations.remove(key);
+    while (_pendingPayoutConfirmations.length >= maxPendingPayoutConfirmations) {
+      _pendingPayoutConfirmations.remove(_pendingPayoutConfirmations.keys.first);
+    }
+    _pendingPayoutConfirmations[key] = nowUnix;
+  }
+
+  static int? _maxOptInt(int? a, int? b) {
+    if (a == null) return b;
+    if (b == null) return a;
+    return a >= b ? a : b;
+  }
+
+  /// Evaluates the 9-row customer-side persistent `last_seen_target` 72h anti-swap
+  /// state machine (`ARCH-P4S6-001` §2.4, `SEC-P4S6-SPEC-04`).
+  ///
+  /// Returns `(error, wasSwapConfirmed)`. When `error == null`, payment may proceed and
+  /// [_commitMerchantPayoutPinAfterSuccess] MUST be called ONLY after debit succeeds!
+  ({WalletOperationResult? error, bool wasSwapConfirmed})
+      _verifyMerchantPayoutPinBeforeSpend({
+    required String? merchantPubkey,
+    required ClassifiedPayoutTarget classified,
+    required int? relayPayoutTargetUpdatedAtUnix,
+    required String? confirmedTargetSha256,
+    required String traceId,
+  }) {
+    if (merchantPubkey != null && !_hex64Pattern.hasMatch(merchantPubkey)) {
+      return (
+        error: WalletOperationResult(
+          success: false,
+          errorCode: 'PROFILE_METADATA_INVALID',
+          message: 'Recipient identity key is invalid.',
+          traceId: traceId,
+        ),
+        wasSwapConfirmed: false,
+      );
+    }
+
+    final String digest = classified.targetSha256;
+    WalletOperationResult blockWithChallenge() {
+      _issuePendingPayoutConfirmation(merchantPubkey, digest);
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_PAYOUT_TARGET_RECENTLY_CHANGED',
+        pendingConfirmTargetSha256: digest,
+        message:
+            'This recipient\'s payment address changed within the last 72 hours. Verify directly with them before paying.',
+        traceId: traceId,
+      );
+    }
+
+    // Ephemeral mainnet BOLT11 OR no merchantPubkey: check relay 72h window, NEVER touch merchant_payout_pins!
+    if (classified.isEphemeralBolt11 || merchantPubkey == null) {
+      if (relayPayoutTargetUpdatedAtUnix != null &&
+          _isWithin72hOrFuture(relayPayoutTargetUpdatedAtUnix)) {
+        final bool confirmed = _tryConsumePendingPayoutConfirmation(
+          merchantPubkey,
+          digest,
+          confirmedTargetSha256,
+        );
+        if (!confirmed) {
+          return (error: blockWithChallenge(), wasSwapConfirmed: false);
+        }
+      }
+      return (error: null, wasSwapConfirmed: false);
+    }
+
+    final _MerchantPayoutPinRecord? existing = _merchantPayoutPins[merchantPubkey];
+    // Rows 1–3: First sighting
+    if (existing == null) {
+      if (relayPayoutTargetUpdatedAtUnix != null &&
+          _isWithin72hOrFuture(relayPayoutTargetUpdatedAtUnix)) {
+        final bool confirmed = _tryConsumePendingPayoutConfirmation(
+          merchantPubkey,
+          digest,
+          confirmedTargetSha256,
+        );
+        if (!confirmed) {
+          return (error: blockWithChallenge(), wasSwapConfirmed: false);
+        }
+      }
+      return (error: null, wasSwapConfirmed: false);
+    }
+
+    // Rows 4–6: Existing record with SAME target_sha256
+    if (_constantTimeEquals(existing.targetSha256, digest)) {
+      final int? effectiveChanged = _maxOptInt(
+        existing.lastChangedUnix,
+        relayPayoutTargetUpdatedAtUnix,
+      );
+      if (effectiveChanged != null && _isWithin72hOrFuture(effectiveChanged)) {
+        final bool confirmed = _tryConsumePendingPayoutConfirmation(
+          merchantPubkey,
+          digest,
+          confirmedTargetSha256,
+        );
+        if (!confirmed) {
+          return (error: blockWithChallenge(), wasSwapConfirmed: false);
+        }
+      }
+      return (error: null, wasSwapConfirmed: false);
+    }
+
+    // Rows 7–8: Existing record with DIFFERENT target_sha256 (SWAP DETECTED!)
+    final bool confirmed = _tryConsumePendingPayoutConfirmation(
+      merchantPubkey,
+      digest,
+      confirmedTargetSha256,
+    );
+    if (!confirmed) {
+      return (error: blockWithChallenge(), wasSwapConfirmed: false);
+    }
+    return (error: null, wasSwapConfirmed: true);
+  }
+
+  /// Commits customer-side merchant payout pin ONLY after payment/zap debit succeeds.
+  /// Ephemeral BOLT11 invoices NEVER overwrite merchant pins (`SEC-P4S6-SPEC-04`).
+  void _commitMerchantPayoutPinAfterSuccess({
+    required String? merchantPubkey,
+    required ClassifiedPayoutTarget classified,
+    required bool wasSwapConfirmed,
+    required int? relayPayoutTargetUpdatedAtUnix,
+  }) {
+    if (merchantPubkey == null || classified.isEphemeralBolt11) {
+      return;
+    }
+    final _MerchantPayoutPinRecord? existing = _merchantPayoutPins[merchantPubkey];
+    if (existing == null) {
+      _merchantPayoutPins[merchantPubkey] = _MerchantPayoutPinRecord(
+        merchantPubkeyHex64: merchantPubkey,
+        targetSha256: classified.targetSha256,
+        firstSeenUnix: nowUnix,
+        lastSeenUnix: nowUnix,
+        lastChangedUnix: relayPayoutTargetUpdatedAtUnix,
+      );
+      return;
+    }
+    if (wasSwapConfirmed ||
+        !_constantTimeEquals(existing.targetSha256, classified.targetSha256)) {
+      _merchantPayoutPins[merchantPubkey] = _MerchantPayoutPinRecord(
+        merchantPubkeyHex64: merchantPubkey,
+        targetSha256: classified.targetSha256,
+        firstSeenUnix: existing.firstSeenUnix,
+        lastSeenUnix: nowUnix,
+        lastChangedUnix: nowUnix,
+      );
+      return;
+    }
+    _merchantPayoutPins[merchantPubkey] = _MerchantPayoutPinRecord(
+      merchantPubkeyHex64: merchantPubkey,
+      targetSha256: existing.targetSha256,
+      firstSeenUnix: existing.firstSeenUnix,
+      lastSeenUnix: nowUnix,
+      lastChangedUnix:
+          _maxOptInt(existing.lastChangedUnix, relayPayoutTargetUpdatedAtUnix),
+    );
+  }
 
   /// Test helper allowing deterministic injection of incoming peer DMs (e.g. DM payment requests).
   void injectIncomingDmForTest({
@@ -1548,6 +2142,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     String target,
     int amountSats, {
     String memo = '',
+    String? merchantPubkey,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
   }) {
     final String traceId = _nextTrace('wallet');
     final String? blockCode =
@@ -1560,6 +2158,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
+    if (!_isPersonalPinSessionActive) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Unlock your Spend PIN before sending Bitcoin.',
+        traceId: traceId,
+      );
+    }
     final String cleanTarget = target.trim();
     if (cleanTarget.isEmpty) {
       return WalletOperationResult(
@@ -1569,7 +2175,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    if (amountSats <= 0) {
+    if (amountSats <= 0 || amountSats > maxBolt11AmountSats) {
       return WalletOperationResult(
         success: false,
         errorCode: 'WALLET_INVOICE_MALFORMED',
@@ -1577,6 +2183,35 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
+
+    final ClassifiedPayoutTarget classified;
+    try {
+      classified = AppRuntimeFacade.classifyAndHashPayoutTargetV1(cleanTarget);
+    } on FormatException catch (e) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: e.message,
+        message: 'That payment address cannot be used safely.',
+        traceId: traceId,
+      );
+    }
+
+    final String? cleanMerchantPk =
+        (merchantPubkey != null && merchantPubkey.trim().isNotEmpty)
+            ? merchantPubkey.trim()
+            : null;
+    final ({WalletOperationResult? error, bool wasSwapConfirmed}) pinCheck =
+        _verifyMerchantPayoutPinBeforeSpend(
+      merchantPubkey: cleanMerchantPk,
+      classified: classified,
+      relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
+      confirmedTargetSha256: confirmedTargetSha256,
+      traceId: traceId,
+    );
+    if (pinCheck.error != null) {
+      return pinCheck.error!;
+    }
+
     if (amountSats > balanceSats) {
       return WalletOperationResult(
         success: false,
@@ -1587,10 +2222,18 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     }
     final int seq = _txCounter++;
     balanceSats -= amountSats;
+    _commitMerchantPayoutPinAfterSuccess(
+      merchantPubkey: cleanMerchantPk,
+      classified: classified,
+      wasSwapConfirmed: pinCheck.wasSwapConfirmed,
+      relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
+    );
     _activities.insert(
       0,
       WalletActivityItem(
-        id: 'tx_$seq',
+        id: idempotencyKey?.trim().isNotEmpty == true
+            ? idempotencyKey!.trim()
+            : 'tx_$seq',
         title: memo.trim().isEmpty ? 'Paid $cleanTarget' : memo.trim(),
         counterparty: cleanTarget,
         amountSats: amountSats,
@@ -1612,6 +2255,360 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       traceId: traceId,
       crossCommunitySwitchHint: switchHint,
     );
+  }
+
+  @override
+  WalletOperationResult sendNip57Zap({
+    required String recipientPubkey,
+    required String recipientLud16,
+    required int amountSats,
+    required String scope,
+    String? originScope,
+    String? targetEventId,
+    String? targetAddress,
+    String? channelScope,
+    String comment = '',
+    bool isShopSlot = false,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
+  }) {
+    final String traceId = _nextTrace('zap');
+    // Step 1: Web read-only, Decision A2 backup & slot-isolated Spend PIN
+    if (isWebSurface) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message:
+            'Your phone holds your Bitcoin wallet keys. Open the mobile app to send a zap.',
+        traceId: traceId,
+      );
+    }
+    final String? blockCode =
+        WalletActivationGuard.blockReasonCode(walletBackupState);
+    if (blockCode != null) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: blockCode,
+        message: 'Back up your 12 recovery words before sending Bitcoin.',
+        traceId: traceId,
+      );
+    }
+    if (isShopSlot) {
+      if (!_isShopPinSessionActive) {
+        return WalletOperationResult(
+          success: false,
+          errorCode: 'PIN_LOCKED_COOLDOWN',
+          message: 'Unlock your Shop PIN to send from your shop wallet.',
+          traceId: traceId,
+        );
+      }
+    } else if (!_isPersonalPinSessionActive) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Unlock your Spend PIN before sending Bitcoin.',
+        traceId: traceId,
+      );
+    }
+
+    // Step 2: Input bounds & unified canonical target validation
+    final String effectiveIdemKey = (idempotencyKey == null ||
+            idempotencyKey.trim().isEmpty)
+        ? 'fake-zap-${_txCounter + 1}'
+        : idempotencyKey.trim();
+    if (!_asciiGraphicIdemPattern.hasMatch(effectiveIdemKey)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Invalid payment reference.',
+        traceId: traceId,
+      );
+    }
+    if (amountSats < 1 || amountSats > maxBolt11AmountSats) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Enter an amount between 1 and 100,000,000 sats.',
+        traceId: traceId,
+      );
+    }
+    final String cleanRecipientPk = recipientPubkey.trim();
+    if (!_hex64Pattern.hasMatch(cleanRecipientPk)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PROFILE_METADATA_INVALID',
+        message: 'Recipient identity key is invalid.',
+        traceId: traceId,
+      );
+    }
+
+    final ClassifiedPayoutTarget classified;
+    try {
+      classified = AppRuntimeFacade.classifyAndHashPayoutTargetV1(
+        recipientLud16,
+        strictLnurlOnly: true,
+      );
+    } on FormatException catch (e) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: e.message,
+        message: 'Recipient Lightning Address is invalid or not permitted.',
+        traceId: traceId,
+      );
+    }
+
+    final String? cleanEventId =
+        (targetEventId != null && targetEventId.trim().isNotEmpty)
+            ? targetEventId.trim()
+            : null;
+    if (cleanEventId != null &&
+        !_hex64Pattern.hasMatch(cleanEventId) &&
+        !_communityFeed.any((TownsquarePostItem p) => p.id == cleanEventId) &&
+        !_internationalFeed.any((TownsquarePostItem p) => p.id == cleanEventId)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_ZAP_RECEIPT_INVALID',
+        message: 'Target post reference is invalid.',
+        traceId: traceId,
+      );
+    }
+
+    final String? cleanAddress =
+        (targetAddress != null && targetAddress.trim().isNotEmpty)
+            ? targetAddress.trim()
+            : null;
+    if (cleanAddress != null) {
+      final List<String> parts = cleanAddress.split(':');
+      final int? addrKind = parts.length >= 3 ? int.tryParse(parts[0]) : null;
+      final String addrPk = parts.length >= 3 ? parts[1] : '';
+      final String addrSlug =
+          parts.length >= 3 ? parts.sublist(2).join(':') : '';
+      if (addrKind == null ||
+          !_zappableAddressableKinds.contains(addrKind) ||
+          !_hex64Pattern.hasMatch(addrPk) ||
+          addrSlug.isEmpty) {
+        return WalletOperationResult(
+          success: false,
+          errorCode: 'WALLET_ZAP_RECEIPT_INVALID',
+          message: 'Target addressable coordinate is invalid.',
+          traceId: traceId,
+        );
+      }
+    }
+
+    // Step 3: Scope & Dual-Scope Privacy Firewall (`originScope` -> `scope`)
+    final String? normalizedScope =
+        AppRuntimeFacade.normalizeRelayScopeWire(scope);
+    if (normalizedScope == null) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+        message: 'Unknown relay scope.',
+        traceId: traceId,
+      );
+    }
+    final String effectiveOrigin = originScope != null
+        ? (AppRuntimeFacade.normalizeRelayScopeWire(originScope) ??
+            'local_community')
+        : normalizedScope;
+    if (effectiveOrigin == 'local_community' &&
+        normalizedScope == 'public_international') {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+        message:
+            'Community Privacy Protection blocked sending a local community zap to public international relays.',
+        traceId: traceId,
+      );
+    }
+
+    // Step 4: Customer-side Target-Bound 72h Anti-Swap Gate BEFORE debit!
+    final ({WalletOperationResult? error, bool wasSwapConfirmed}) pinCheck =
+        _verifyMerchantPayoutPinBeforeSpend(
+      merchantPubkey: cleanRecipientPk,
+      classified: classified,
+      relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
+      confirmedTargetSha256: confirmedTargetSha256,
+      traceId: traceId,
+    );
+    if (pinCheck.error != null) {
+      return pinCheck.error!;
+    }
+
+    // Step 5: Mode B/C restricted-channel comment stripping + hygiene
+    final CommunitySummaryModel activeComm = loadActiveCommunity();
+    final String railUpper = activeComm.addressRailMode.trim().toUpperCase();
+    final bool isSelfHostedModeA =
+        railUpper == 'SELF_HOSTED_COMMUNITY_LNURL' || railUpper == 'MODE_A';
+    final bool isExternalLnurl = !isSelfHostedModeA ||
+        (classified.recipientDomain ?? '') !=
+            activeComm.lnurlDomain.trim().toLowerCase();
+    final bool isRestrictedChannel =
+        AppRuntimeFacade.isRestrictedChannelScope(channelScope);
+
+    String effectiveComment = comment.trim();
+    if (normalizedScope == 'local_community' &&
+        isRestrictedChannel &&
+        isExternalLnurl) {
+      // Security invariant (`SEC-P4S6-SPEC-03`): strip restricted channel comment before Mode B/C/external LNURL!
+      effectiveComment = '';
+    }
+    if (effectiveComment.runes.length > maxZapCommentChars ||
+        _containsHtmlOrBidiViolation(effectiveComment)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_ZAP_RECEIPT_INVALID',
+        message: 'Payment note must be 140 plain-text characters or fewer.',
+        traceId: traceId,
+      );
+    }
+    if (_containsZeroGpsViolation(effectiveComment)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'ZERO_GPS_VIOLATION',
+        message:
+            'For your privacy, exact GPS coordinates and map links are not allowed.',
+        traceId: traceId,
+      );
+    }
+
+    // Step 6: Pre-debit 120s duplicate-payment guard (`SEC-P4S6-SPEC-08`)
+    final String slotWire = isShopSlot ? 'shop' : 'personal';
+    _recentZapAttempts.removeWhere(
+      (_RecentZapAttempt a) =>
+          nowUnix < a.timestampUnix ||
+          (nowUnix - a.timestampUnix) >= paymentDuplicateWindowSeconds,
+    );
+    final bool isDuplicate = _recentZapAttempts.any(
+      (_RecentZapAttempt a) =>
+          a.idempotencyKey == effectiveIdemKey ||
+          (a.slot == slotWire &&
+              a.recipientPubkey == cleanRecipientPk &&
+              a.targetEventId == cleanEventId &&
+              a.targetAddress == cleanAddress &&
+              a.amountSats == amountSats),
+    );
+    if (isDuplicate) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_DUPLICATE_PAYMENT_GUARD',
+        message:
+            'This exact zap was just sent. Wait a moment to avoid paying twice.',
+        traceId: traceId,
+      );
+    }
+
+    // Step 7: Slot-isolated wallet balance debit (`SEC-P4S6-SPEC-02`)
+    final int availableSats = isShopSlot ? shopBalanceSats : balanceSats;
+    if (amountSats > availableSats) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_INSUFFICIENT_BALANCE',
+        message: 'Not enough Bitcoin balance for this payment.',
+        traceId: traceId,
+      );
+    }
+
+    final int seq = _txCounter++;
+    if (isShopSlot) {
+      shopBalanceSats -= amountSats;
+    } else {
+      balanceSats -= amountSats;
+    }
+
+    _recentZapAttempts.add(
+      _RecentZapAttempt(
+        idempotencyKey: effectiveIdemKey,
+        slot: slotWire,
+        recipientPubkey: cleanRecipientPk,
+        targetEventId: cleanEventId,
+        targetAddress: cleanAddress,
+        amountSats: amountSats,
+        timestampUnix: nowUnix,
+      ),
+    );
+
+    _commitMerchantPayoutPinAfterSuccess(
+      merchantPubkey: cleanRecipientPk,
+      classified: classified,
+      wasSwapConfirmed: pinCheck.wasSwapConfirmed,
+      relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
+    );
+
+    if (!isShopSlot) {
+      _activities.insert(
+        0,
+        WalletActivityItem(
+          id: effectiveIdemKey,
+          title: 'Zap · ${cleanRecipientPk.substring(0, 8)}',
+          counterparty: 'Zap · ${cleanRecipientPk.substring(0, 8)}',
+          amountSats: amountSats,
+          timestampLabel: 'Just now',
+          isIncoming: false,
+        ),
+      );
+    }
+
+    if (cleanEventId != null) {
+      _incrementLocalFeedPostZaps(cleanEventId, amountSats);
+    }
+
+    final List<List<String>> tags = <List<String>>[
+      if (normalizedScope == 'local_community') <String>['-'],
+      if (normalizedScope == 'local_community')
+        <String>['relays', activeComm.relayUrl]
+      else
+        <String>['relays', ..._publicRelays],
+      <String>['amount', '${amountSats * 1000}'],
+      <String>['p', cleanRecipientPk],
+      if (cleanEventId != null) <String>['e', cleanEventId],
+      if (cleanAddress != null) <String>['a', cleanAddress],
+    ];
+    final String signerPubkey =
+        isShopSlot ? _shopProfile.pubkey : _personalProfile.pubkey;
+    final String zapRequestJson = jsonEncode(<String, dynamic>{
+      'kind': 9734,
+      'pubkey': signerPubkey,
+      'created_at': nowUnix,
+      'tags': tags,
+      'content': effectiveComment,
+    });
+    final CrossCommunitySwitchHint? switchHint =
+        AppRuntimeFacade.detectCrossCommunitySwitchHint(
+      activeCommunityId: _activeCommunityId,
+      target: recipientLud16,
+      allowDemoInviteCode: supportsDemoBackupUnlock,
+      knownCommunities: _communities,
+    );
+
+    return WalletOperationResult(
+      success: true,
+      invoiceOrReceipt: 'zap_receipt_${seq.toString().padLeft(4, '0')}',
+      zapRequestEventJson: zapRequestJson,
+      message: 'Sent ${formatGroupedInt(amountSats)} sats',
+      traceId: traceId,
+      crossCommunitySwitchHint: switchHint,
+    );
+  }
+
+  void _incrementLocalFeedPostZaps(String postId, int sats) {
+    for (int i = 0; i < _communityFeed.length; i++) {
+      if (_communityFeed[i].id == postId) {
+        _communityFeed[i] = _communityFeed[i].copyWith(
+          zapsSats: _communityFeed[i].zapsSats + sats,
+        );
+        return;
+      }
+    }
+    for (int i = 0; i < _internationalFeed.length; i++) {
+      if (_internationalFeed[i].id == postId) {
+        _internationalFeed[i] = _internationalFeed[i].copyWith(
+          zapsSats: _internationalFeed[i].zapsSats + sats,
+        );
+        return;
+      }
+    }
   }
 
   @override
@@ -1710,6 +2707,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
+    _personalSpendPinUnlocked = true;
+    _personalSpendPinUnlockedAtUnix = nowUnix;
     return WalletOperationResult(
       success: true,
       message: 'Spend PIN unlocked for 300s.',
@@ -1780,24 +2779,59 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
-  void zapTownsquarePost(String postId, int sats) {
-    if (sats <= 0) return;
-    for (int i = 0; i < _communityFeed.length; i++) {
-      if (_communityFeed[i].id == postId) {
-        _communityFeed[i] = _communityFeed[i].copyWith(
-          zapsSats: _communityFeed[i].zapsSats + sats,
-        );
-        return;
+  WalletOperationResult zapTownsquarePost(
+    String postId,
+    int sats, {
+    String? confirmedTargetSha256,
+    int? relayPayoutTargetUpdatedAtUnix,
+  }) {
+    final String traceId = _nextTrace('post-zap');
+    if (sats <= 0) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Enter an amount above 0.',
+        traceId: traceId,
+      );
+    }
+    TownsquarePostItem? targetPost;
+    for (final TownsquarePostItem p in _communityFeed) {
+      if (p.id == postId) {
+        targetPost = p;
+        break;
       }
     }
-    for (int i = 0; i < _internationalFeed.length; i++) {
-      if (_internationalFeed[i].id == postId) {
-        _internationalFeed[i] = _internationalFeed[i].copyWith(
-          zapsSats: _internationalFeed[i].zapsSats + sats,
+    targetPost ??= _internationalFeed.cast<TownsquarePostItem?>().firstWhere(
+          (TownsquarePostItem? p) => p != null && p.id == postId,
+          orElse: () => null,
         );
-        return;
-      }
+    if (targetPost == null || targetPost.authorPubkey == null) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_ZAP_RECEIPT_INVALID',
+        message: 'Post could not be found.',
+        traceId: traceId,
+      );
     }
+    final UserProfileModel? authorProfile =
+        loadPublicProfile(targetPost.authorPubkey!);
+    final String recipientLud16 = authorProfile?.lud16 ?? '';
+    final String postScope = targetPost.isInternational
+        ? 'PUBLIC_INTERNATIONAL'
+        : 'LOCAL_COMMUNITY';
+    return sendNip57Zap(
+      recipientPubkey: targetPost.authorPubkey!,
+      recipientLud16: recipientLud16,
+      amountSats: sats,
+      scope: postScope,
+      originScope: postScope,
+      targetEventId: targetPost.id,
+      channelScope: targetPost.channelScope,
+      relayPayoutTargetUpdatedAtUnix:
+          relayPayoutTargetUpdatedAtUnix ??
+              authorProfile?.payoutTargetUpdatedAtUnix,
+      confirmedTargetSha256: confirmedTargetSha256,
+    );
   }
 
   @override
@@ -2533,8 +3567,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     String baseOrigin = 'https://pay.kimbo.example',
   }) =>
       AppRuntimeFacade.buildShareUrlForPosDisplay(
-        loadPosDisplayState(),
-        baseOrigin: baseOrigin,
+        baseOrigin,
+        loadPosDisplayState().displayToken,
       );
 
   @override
@@ -2565,8 +3599,12 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
       fiatCurrency: loadActiveCommunity().localCurrency,
     );
+    _personalSpendPinUnlocked = false;
+    _personalSpendPinUnlockedAtUnix = null;
     _shopSpendPinUnlocked = false;
     _shopSpendPinUnlockedAtUnix = null;
+    _pendingPayoutConfirmations.clear();
+    _recentZapAttempts.clear();
     _priorPersonalCommunityHandle = null;
     _priorShopCommunityHandle = null;
     _pendingPairings.clear();
@@ -2625,14 +3663,22 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
 
   @override
   List<UserProfileModel> loadKnownProfiles() {
-    final List<UserProfileModel> all = <UserProfileModel>[
-      _personalProfile,
-      _shopProfile,
-      ..._seedPeerProfiles,
-      ..._extraPeerProfiles,
-    ];
+    final Map<String, UserProfileModel> byPubkey = <String, UserProfileModel>{
+      _personalProfile.pubkey: _personalProfile,
+      _shopProfile.pubkey: _shopProfile,
+    };
+    for (final UserProfileModel p in _seedPeerProfiles) {
+      byPubkey[p.pubkey] = _peerProfileOverrides[p.pubkey] ?? p;
+    }
+    for (final UserProfileModel p in _extraPeerProfiles) {
+      byPubkey[p.pubkey] = _peerProfileOverrides[p.pubkey] ?? p;
+    }
+    for (final MapEntry<String, UserProfileModel> entry
+        in _peerProfileOverrides.entries) {
+      byPubkey.putIfAbsent(entry.key, () => entry.value);
+    }
     return List<UserProfileModel>.unmodifiable(
-      all.map(
+      byPubkey.values.map(
         (UserProfileModel p) =>
             p.copyWith(isFollowing: _followedPubkeys.contains(p.pubkey)),
       ),
@@ -2700,6 +3746,9 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       clearNip05: nextState != Lud16States.activeSparkBound,
       payoutTargetChangedRecently:
           shopPayoutChanged || current.payoutTargetChangedRecently,
+      payoutTargetUpdatedAtUnix: shopPayoutChanged
+          ? nowUnix
+          : current.payoutTargetUpdatedAtUnix,
     );
     if (isShop) {
       _shopProfile = updated;
@@ -2781,6 +3830,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       addressRailMode: 'BYO_LIGHTNING_ADDRESS',
       payoutTargetChangedRecently:
           isShop ? true : current.payoutTargetChangedRecently,
+      payoutTargetUpdatedAtUnix:
+          isShop ? nowUnix : current.payoutTargetUpdatedAtUnix,
     );
     if (isShop) {
       _shopProfile = updated;
@@ -2845,6 +3896,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         nip05: restoredLud16,
         payoutTargetChangedRecently:
             isShop ? true : current.payoutTargetChangedRecently,
+        payoutTargetUpdatedAtUnix:
+            isShop ? nowUnix : current.payoutTargetUpdatedAtUnix,
       );
     } else {
       updated = current.copyWith(
@@ -2855,6 +3908,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         addressRailMode: activeComm.addressRailMode,
         payoutTargetChangedRecently:
             isShop ? true : current.payoutTargetChangedRecently,
+        payoutTargetUpdatedAtUnix:
+            isShop ? nowUnix : current.payoutTargetUpdatedAtUnix,
       );
     }
     if (isShop) {

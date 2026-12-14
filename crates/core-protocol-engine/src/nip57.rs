@@ -6,6 +6,7 @@ use crate::{
     directory_and_gps::enforce_zero_gps_on_event,
     handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64},
     nip42::canonicalize_wss_relay_url,
+    ssrf::is_valid_public_fqdn,
 };
 use core_types::{DomainError, ErrorCode, NostrEventEnvelope};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,8 @@ const MODULE_BOUNDARY: &str = "core-protocol-engine::nip57";
 pub const KIND_ZAP_REQUEST: u16 = 9734;
 pub const KIND_ZAP_RECEIPT: u16 = 9735;
 pub const MAX_ZAP_COMMENT_CHARS: usize = 140;
+pub const MAX_PUBLIC_ZAP_RELAYS: usize = 8;
+pub const MAX_BOLT11_AMOUNT_SATS: u64 = 100_000_000;
 pub const DEFAULT_BOLT11_EXPIRY_SECONDS: u64 = 3_600;
 const MAX_BOLT11_LEN: usize = 2_048;
 
@@ -349,6 +352,100 @@ pub fn parse_bolt11_for_nip57(
     })
 }
 
+/// Validates a mainnet Bech32 BOLT11 invoice for POS display & payment amount binding (`SEC-P4S6-SPEC-05`):
+/// enforces uniform ASCII case, length `20..=2048`, full BIP-173 Bech32 checksum, mainnet `lnbc`
+/// HRP, non-amountless whole-satoshi amount (`1..=100_000_000` sats), and exact equality
+/// `decoded_sats == expected_sats`.
+///
+/// Hard-rejects `lntb`, `lnbcrt`, amountless `lnbc1...`, sub-satoshi msat, bad Bech32 checksums
+/// (`WalletInvoiceMalformed`), and amount mismatches (`WalletPaymentTargetMismatch`).
+pub fn validate_mainnet_bolt11_amount_sats(
+    raw_invoice: &str,
+    expected_sats: u64,
+    trace_id: &str,
+) -> Result<u64, DomainError> {
+    let malformed = |detail: &'static str| {
+        DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+            .with_detail(detail)
+    };
+
+    if expected_sats == 0 || expected_sats > MAX_BOLT11_AMOUNT_SATS {
+        return Err(malformed(
+            "expected_sats must be within 1..=100_000_000 sats",
+        ));
+    }
+    if raw_invoice.len() < 20
+        || raw_invoice.len() > MAX_BOLT11_LEN
+        || !raw_invoice.is_ascii()
+        || raw_invoice.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || !is_uniform_ascii_case(raw_invoice)
+    {
+        return Err(malformed(
+            "BOLT11 failed length, ASCII hygiene, or uniform-case check",
+        ));
+    }
+
+    let lower = raw_invoice.to_ascii_lowercase();
+    let Some((hrp, data_part)) = lower.rsplit_once('1') else {
+        return Err(malformed("BOLT11 missing Bech32 separator '1'"));
+    };
+
+    let Some(amount_part) = hrp.strip_prefix("lnbc") else {
+        return Err(malformed(
+            "BOLT11 must use Bitcoin mainnet lnbc HRP (testnet/regtest rejected)",
+        ));
+    };
+
+    if amount_part.is_empty() {
+        return Err(malformed(
+            "amountless lnbc BOLT11 invoice rejected where explicit sats amount is required",
+        ));
+    }
+
+    // Minimum data: 6 payload chars + 6 checksum chars = 12 Bech32 data chars
+    if data_part.len() < 12 {
+        return Err(malformed("BOLT11 data payload shorter than minimum length"));
+    }
+
+    let mut data_fe5 = Vec::with_capacity(data_part.len());
+    for b in data_part.bytes() {
+        data_fe5.push(
+            bech32_char_to_fe5(b).ok_or_else(|| malformed("invalid Bech32 character in BOLT11"))?,
+        );
+    }
+
+    if !bech32_verify_checksum(hrp, &data_fe5) {
+        return Err(malformed("BOLT11 BIP-173 Bech32 checksum verification failed"));
+    }
+
+    let Some(Some(amount_msat)) = parse_bolt11_amount_msat(amount_part) else {
+        return Err(malformed("BOLT11 invalid mainnet HRP amount specification"));
+    };
+    if amount_msat < 1_000 || amount_msat % 1_000 != 0 {
+        return Err(malformed(
+            "BOLT11 sub-satoshi millisatoshi amount rejected (whole satoshis required)",
+        ));
+    }
+
+    let decoded_sats = amount_msat / 1_000;
+    if decoded_sats == 0 || decoded_sats > MAX_BOLT11_AMOUNT_SATS {
+        return Err(malformed(
+            "BOLT11 decoded satoshis outside 1..=100_000_000 sats bounds",
+        ));
+    }
+
+    if decoded_sats != expected_sats {
+        return Err(DomainError::new(
+            ErrorCode::WalletPaymentTargetMismatch,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("BOLT11 decoded amount_sats disagrees with expected_sats"));
+    }
+
+    Ok(decoded_sats)
+}
+
 /// Deterministic mainnet Bech32 BOLT11 encoder producing genuine spec-compliant invoices carrying
 /// `amount_msat`, `timestamp_unix`, `p` (`payment_hash`), `h` (`description_hash`), `x` (`expiry`),
 /// 65-byte signature payload, and valid BIP-173 Bech32 checksum (for offline Spark adapter & tests).
@@ -617,6 +714,329 @@ pub fn validate_local_zap_request_9734(
         return Err(
             DomainError::new(ErrorCode::RelayScopeLeakBlocked, MODULE_BOUNDARY, trace_id)
                 .with_detail("restricted-channel zap comments forced empty for external LNURL"),
+        );
+    }
+
+    if req.content.chars().count() > MAX_ZAP_COMMENT_CHARS
+        || has_forbidden_control_or_bidi(&req.content, false)
+    {
+        return Err(
+            DomainError::new(ErrorCode::WalletZapReceiptInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("kind:9734 comment exceeds 140 chars or contains control/BiDi chars"),
+        );
+    }
+
+    reject_raw_html_or_script(&req.content, trace_id).map_err(|_| {
+        DomainError::new(ErrorCode::WalletZapReceiptInvalid, MODULE_BOUNDARY, trace_id)
+            .with_detail("HTML/script rejected in kind:9734 comment")
+    })?;
+
+    enforce_zero_gps_on_event(req, trace_id)?;
+    Ok(())
+}
+
+/// Extracts the normalized lowercase bare host from a `wss://`, `ws://`, `https://`, or `http://` URL.
+fn extract_url_host_lower(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .split_once("://")
+        .map(|(_, r)| r)?;
+    let authority = match rest.find(['/', '?', '#']) {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host_part = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split_once(']')?.0
+    } else if let Some((h, _)) = authority.rsplit_once(':') {
+        h
+    } else {
+        authority
+    };
+    let host = host_part.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// Validates and canonicalizes a public-FQDN `wss://` relay URL (`SEC-P4S6-SPEC-08`):
+/// rejects plaintext `ws://`, control/BiDi/`\`/`#`/`@`, non-443 ports, IP literals, Punycode,
+/// and private/local/onion/corp/intranet domains.
+pub fn validate_public_wss_relay_url(raw: &str, trace_id: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || has_forbidden_control_or_bidi(trimmed, false)
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'#')
+    {
+        return Err(
+            DomainError::new(ErrorCode::RelayScopeLeakBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("public wss relay URL failed character/length hygiene"),
+        );
+    }
+
+    let canonical = canonicalize_wss_relay_url(trimmed, trace_id).map_err(|_| {
+        DomainError::new(ErrorCode::RelayScopeLeakBlocked, MODULE_BOUNDARY, trace_id)
+            .with_detail("public zap relay must use tls wss://")
+    })?;
+
+    let rest = canonical
+        .strip_prefix("wss://")
+        .ok_or_else(|| {
+            DomainError::new(ErrorCode::RelayScopeLeakBlocked, MODULE_BOUNDARY, trace_id)
+        })?;
+    let authority = match rest.find(['/', '?']) {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+    {
+        return Err(
+            DomainError::new(ErrorCode::RelayScopeLeakBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("userinfo or IPv6 literal forbidden in public wss relay URL"),
+        );
+    }
+    let (host_raw, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(DomainError::new(
+                ErrorCode::RelayScopeLeakBlocked,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("malformed authority in public wss relay URL"));
+        }
+        let p = p_str.parse::<u16>().map_err(|_| {
+            DomainError::new(ErrorCode::RelayScopeLeakBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("invalid port in public wss relay URL")
+        })?;
+        (h, p)
+    } else {
+        (authority, 443u16)
+    };
+    if port != 443 || !is_valid_public_fqdn(host_raw) {
+        return Err(
+            DomainError::new(ErrorCode::RelayScopeLeakBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("public wss relay URL must use port 443 and a valid public FQDN"),
+        );
+    }
+
+    Ok(canonical)
+}
+
+fn contains_private_relay_or_origin(haystack: &str, known_private_relays: &[&str]) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    let haystack_host = extract_url_host_lower(haystack);
+    for &priv_raw in known_private_relays {
+        let norm_url = priv_raw.trim().trim_end_matches('/').to_ascii_lowercase();
+        if !norm_url.is_empty() && lower.contains(&norm_url) {
+            return true;
+        }
+        if let Some(priv_host) = extract_url_host_lower(priv_raw) {
+            if haystack_host.as_deref() == Some(priv_host.as_str())
+                || (priv_host.contains('.') && lower.contains(&priv_host))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates a `PublicInternational` `NIP-57` Zap Request (`kind: 9734`) (`SEC-P4S6-SPEC-08`):
+/// - Rejects ANY `["-"]` tag (of any length) and ANY `h`/`d`/`cohort` tag (`RelayScopeLeakBlocked`).
+/// - Requires exact single `relays` tag with `1..=8` valid public-FQDN `wss://` relays (port 443,
+///   no IP literals, no private/local/onion/corp/intranet domains, zero match with `known_private_relays`).
+/// - Rejects smuggled private community relay or Blossom URLs/hosts across ALL tags (`tag.iter().skip(1)`)
+///   and `req.content`, and rejects non-public `ws://`/`wss://` URLs in any tag.
+/// - Validates `p`/`e`/`a`/`P`/`amount` cardinalities and comment HTML/BiDi/control-char/Zero-GPS hygiene (`<= 140` chars).
+pub fn validate_public_zap_request_9734(
+    req: &NostrEventEnvelope,
+    known_private_relays: &[&str],
+    trace_id: &str,
+) -> Result<(), DomainError> {
+    if req.kind != KIND_ZAP_REQUEST {
+        return Err(
+            DomainError::new(ErrorCode::WalletZapReceiptInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("expected kind:9734 zap request"),
+        );
+    }
+
+    let mut relays_tag_count = 0usize;
+    let mut p_count = 0usize;
+    let mut e_count = 0usize;
+    let mut a_count = 0usize;
+    let mut cap_p_count = 0usize;
+    let mut amount_count = 0usize;
+
+    for tag in &req.tags {
+        let Some(key) = tag.first().map(String::as_str) else {
+            continue;
+        };
+
+        if key == "-" {
+            return Err(
+                DomainError::new(ErrorCode::RelayScopeLeakBlocked, MODULE_BOUNDARY, trace_id)
+                    .with_detail("NIP-70 ['-'] tag forbidden on PublicInternational kind:9734"),
+            );
+        }
+
+        match key {
+            "h" | "d" | "cohort" => {
+                return Err(DomainError::new(
+                    ErrorCode::RelayScopeLeakBlocked,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("private channel h/d/cohort tags forbidden on PublicInternational kind:9734"));
+            }
+            "relays" => {
+                relays_tag_count += 1;
+                if relays_tag_count > 1 || tag.len() < 2 || tag.len() > 1 + MAX_PUBLIC_ZAP_RELAYS {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayScopeLeakBlocked,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail(
+                        "PublicInternational kind:9734 requires single relays tag with 1..=8 public wss URLs",
+                    ));
+                }
+                for val in tag.iter().skip(1) {
+                    let canonical = validate_public_wss_relay_url(val, trace_id)?;
+                    if contains_private_relay_or_origin(&canonical, known_private_relays)
+                        || contains_private_relay_or_origin(val, known_private_relays)
+                    {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayScopeLeakBlocked,
+                            MODULE_BOUNDARY,
+                            trace_id,
+                        )
+                        .with_detail(
+                            "private community relay or Blossom URL blocked from PublicInternational kind:9734 relays tag",
+                        ));
+                    }
+                }
+            }
+            "p" => {
+                p_count += 1;
+                if tag.len() < 2 || !is_canonical_hex64(&tag[1]) {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletZapReceiptInvalid,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("invalid p-tag on PublicInternational kind:9734"));
+                }
+            }
+            "e" => {
+                e_count += 1;
+                if tag.len() < 2 || !is_canonical_hex64(&tag[1]) {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletZapReceiptInvalid,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("invalid e-tag on PublicInternational kind:9734"));
+                }
+            }
+            "a" => {
+                a_count += 1;
+                let Some(coord) = tag.get(1).map(String::as_str) else {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletZapReceiptInvalid,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    ));
+                };
+                let Some((a_kind, _, _)) = parse_addressable_coord(coord) else {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletZapReceiptInvalid,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("invalid a-tag coordinate on PublicInternational kind:9734"));
+                };
+                if !is_zappable_addressable_kind(a_kind) {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletZapReceiptInvalid,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("a-tag kind not in zappable addressable allowlist"));
+                }
+            }
+            "P" => {
+                cap_p_count += 1;
+                if tag.len() < 2 || !is_canonical_hex64(&tag[1]) {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletZapReceiptInvalid,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("invalid P-tag on PublicInternational kind:9734"));
+                }
+            }
+            "amount" => {
+                amount_count += 1;
+                let parsed = tag.get(1).and_then(|v| v.parse::<u64>().ok());
+                if parsed.is_none_or(|m| m < 1_000) {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletZapReceiptInvalid,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("amount tag must be >= 1000 msat"));
+                }
+            }
+            _ => {}
+        }
+
+        // Scan ALL tag values beyond index 0 for smuggled private relay/Blossom URLs or non-public ws/wss relays
+        for val in tag.iter().skip(1) {
+            if contains_private_relay_or_origin(val, known_private_relays) {
+                return Err(DomainError::new(
+                    ErrorCode::RelayScopeLeakBlocked,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("private community relay or Blossom URL smuggled in kind:9734 tag"));
+            }
+            let lower = val.to_ascii_lowercase();
+            if lower.starts_with("wss://") || lower.starts_with("ws://") {
+                let _ = validate_public_wss_relay_url(val, trace_id)?;
+            }
+        }
+    }
+
+    if relays_tag_count != 1 {
+        return Err(
+            DomainError::new(ErrorCode::RelayScopeLeakBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("PublicInternational kind:9734 missing single public relays tag"),
+        );
+    }
+
+    if p_count != 1 || e_count > 1 || a_count > 1 || cap_p_count > 1 || amount_count > 1 {
+        return Err(
+            DomainError::new(ErrorCode::WalletZapReceiptInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("invalid tag cardinality on PublicInternational kind:9734"),
+        );
+    }
+
+    if contains_private_relay_or_origin(&req.content, known_private_relays) {
+        return Err(
+            DomainError::new(ErrorCode::RelayScopeLeakBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail(
+                    "private community relay or Blossom URL smuggled in PublicInternational kind:9734 content",
+                ),
         );
     }
 
@@ -955,5 +1375,154 @@ mod tests {
         );
         // Mode A self-hosted LNURL allows clean comment
         assert!(validate_local_zap_request_9734(&restricted_comment, wss, true, false, "t-ma").is_ok());
+    }
+
+    #[test]
+    fn public_zap_request_9734_rejects_nip70_private_relays_ip_literals_and_smuggling() {
+        let sender_pk = "a".repeat(64);
+        let recipient_pk = "b".repeat(64);
+        let priv_relays = [
+            "wss://kimbo.bitcoinbabies.org",
+            "https://media.kimbo.bitcoinbabies.org",
+        ];
+
+        let valid_pub = NostrEventEnvelope {
+            id: "1".repeat(64),
+            pubkey: sender_pk.clone(),
+            created_at: 1_700_000_000,
+            kind: 9734,
+            tags: vec![
+                vec!["relays".to_string(), "wss://relay.damus.io".to_string()],
+                vec!["amount".to_string(), "21000".to_string()],
+                vec!["p".to_string(), recipient_pk.clone()],
+            ],
+            content: "Great guide!".to_string(),
+            sig: "0".repeat(128),
+        };
+        assert!(validate_public_zap_request_9734(&valid_pub, &priv_relays, "t-pub-ok").is_ok());
+
+        // Rejects ["-"] of any length
+        for dash in [vec!["-".to_string()], vec!["-".to_string(), "extra".to_string()]] {
+            let mut ev = valid_pub.clone();
+            ev.tags.insert(0, dash);
+            assert_eq!(
+                validate_public_zap_request_9734(&ev, &priv_relays, "t-dash")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayScopeLeakBlocked
+            );
+        }
+
+        // Rejects h / d / cohort
+        for key in ["h", "d", "cohort"] {
+            let mut ev = valid_pub.clone();
+            ev.tags.push(vec![key.to_string(), "maternal-cohort".to_string()]);
+            assert_eq!(
+                validate_public_zap_request_9734(&ev, &priv_relays, "t-ch")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayScopeLeakBlocked
+            );
+        }
+
+        // Rejects IP literal, private TLD, ws://, and known private relay / Blossom smuggling
+        for bad_relay in [
+            "wss://127.0.0.1",
+            "wss://relay.local",
+            "wss://hidden.onion",
+            "ws://relay.damus.io",
+            "wss://kimbo.bitcoinbabies.org",
+            "wss://kimbo.bitcoinbabies.org:443/",
+            "wss://media.kimbo.bitcoinbabies.org",
+        ] {
+            let mut ev = valid_pub.clone();
+            ev.tags[0] = vec!["relays".to_string(), bad_relay.to_string()];
+            assert_eq!(
+                validate_public_zap_request_9734(&ev, &priv_relays, "t-bad-r")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayScopeLeakBlocked,
+                "expected reject for relay {bad_relay}"
+            );
+        }
+
+        // Rejects smuggled private relay in non-relays tag AND in content
+        let mut smuggled_tag = valid_pub.clone();
+        smuggled_tag.tags.push(vec![
+            "e".to_string(),
+            "c".repeat(64),
+            "wss://kimbo.bitcoinbabies.org".to_string(),
+        ]);
+        assert_eq!(
+            validate_public_zap_request_9734(&smuggled_tag, &priv_relays, "t-smug-tag")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+
+        let mut smuggled_content = valid_pub;
+        smuggled_content.content =
+            "Join https://media.kimbo.bitcoinbabies.org/blossom/abc".to_string();
+        assert_eq!(
+            validate_public_zap_request_9734(&smuggled_content, &priv_relays, "t-smug-body")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+    }
+
+    #[test]
+    fn validate_mainnet_bolt11_amount_sats_enforces_checksum_mainnet_and_exact_amount() {
+        let ph = [0x11u8; 32];
+        let dh = [0x22u8; 32];
+        let sig = [0x33u8; 65];
+        let inv = encode_deterministic_bolt11_for_nip57(Some(12_500_000), 1_700_000_000, 300, &ph, &dh, &sig);
+        assert_eq!(
+            validate_mainnet_bolt11_amount_sats(&inv, 12_500, "t-ok").unwrap(),
+            12_500
+        );
+        assert_eq!(
+            validate_mainnet_bolt11_amount_sats(&inv.to_ascii_uppercase(), 12_500, "t-up").unwrap(),
+            12_500
+        );
+        // Amount mismatch -> WalletPaymentTargetMismatch
+        assert_eq!(
+            validate_mainnet_bolt11_amount_sats(&inv, 12_501, "t-mis")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletPaymentTargetMismatch
+        );
+        // Amountless -> WalletInvoiceMalformed
+        let amtless = encode_deterministic_bolt11_for_nip57(None, 1_700_000_000, 300, &ph, &dh, &sig);
+        assert_eq!(
+            validate_mainnet_bolt11_amount_sats(&amtless, 12_500, "t-amtless")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletInvoiceMalformed
+        );
+        // Sub-satoshi (1500 msat = 1.5 sats) -> WalletInvoiceMalformed
+        let subsat = encode_deterministic_bolt11_for_nip57(Some(1_500), 1_700_000_000, 300, &ph, &dh, &sig);
+        assert_eq!(
+            validate_mainnet_bolt11_amount_sats(&subsat, 1, "t-subsat")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletInvoiceMalformed
+        );
+        // Testnet HRP & bad checksum -> WalletInvoiceMalformed
+        let mut tampered = inv.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'q' { 'p' } else { 'q' });
+        assert_eq!(
+            validate_mainnet_bolt11_amount_sats(&tampered, 12_500, "t-badck")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletInvoiceMalformed
+        );
+        assert_eq!(
+            validate_mainnet_bolt11_amount_sats("lntb125u1p000000000000000", 12_500, "t-tb")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletInvoiceMalformed
+        );
     }
 }

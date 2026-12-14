@@ -151,6 +151,8 @@ class WalletOperationResult {
     required this.message,
     this.errorCode,
     this.invoiceOrReceipt,
+    this.zapRequestEventJson,
+    this.pendingConfirmTargetSha256,
     this.traceId,
     this.crossCommunitySwitchHint,
   });
@@ -159,8 +161,27 @@ class WalletOperationResult {
   final String message;
   final String? errorCode;
   final String? invoiceOrReceipt;
+  final String? zapRequestEventJson;
+
+  /// Canonical 64-char lowercase hex digest returned in `DomainError.safe_detail`
+  /// (`confirm_target_sha256=<64hex>`) on `WALLET_PAYOUT_TARGET_RECENTLY_CHANGED`.
+  final String? pendingConfirmTargetSha256;
   final String? traceId;
   final CrossCommunitySwitchHint? crossCommunitySwitchHint;
+
+  static final RegExp _hex64Pattern = RegExp(r'^[0-9a-f]{64}$');
+
+  /// True when payment/zap was blocked by the 72-hour anti-swap guard and requires
+  /// a single-use user confirmation bound strictly to [pendingConfirmTargetSha256].
+  bool get requiresPayoutTargetChangeConfirmation =>
+      !success &&
+      errorCode == 'WALLET_PAYOUT_TARGET_RECENTLY_CHANGED' &&
+      pendingConfirmTargetSha256 != null &&
+      _hex64Pattern.hasMatch(pendingConfirmTargetSha256!);
+
+  /// Alias matching `ARCH-P4S6-001` §1.3 naming.
+  bool get requiresPayoutChangeConfirmation =>
+      requiresPayoutTargetChangeConfirmation;
 }
 
 class BackupWordsResult {
@@ -278,6 +299,7 @@ class TownsquarePostItem {
     this.articleHeadline,
     this.isInternational = false,
     this.createdAtUnix = 0,
+    this.channelScope,
   });
 
   final String id;
@@ -301,11 +323,13 @@ class TownsquarePostItem {
   final String? articleHeadline;
   final bool isInternational;
   final int createdAtUnix;
+  final String? channelScope;
 
   TownsquarePostItem copyWith({
     int? zapsSats,
     String? authorPubkey,
     int? createdAtUnix,
+    String? channelScope,
   }) {
     return TownsquarePostItem(
       id: id,
@@ -329,6 +353,7 @@ class TownsquarePostItem {
       articleHeadline: articleHeadline,
       isInternational: isInternational,
       createdAtUnix: createdAtUnix ?? this.createdAtUnix,
+      channelScope: channelScope ?? this.channelScope,
     );
   }
 }
@@ -491,6 +516,7 @@ class UserProfileModel {
     this.linkedShopPubkey,
     this.linkedOwnerPubkey,
     this.payoutTargetChangedRecently = false,
+    this.payoutTargetUpdatedAtUnix,
     this.isFollowing = false,
   });
 
@@ -518,6 +544,7 @@ class UserProfileModel {
   final String? linkedShopPubkey;
   final String? linkedOwnerPubkey;
   final bool payoutTargetChangedRecently;
+  final int? payoutTargetUpdatedAtUnix;
   final bool isFollowing;
 
   bool get isLud16Active =>
@@ -579,6 +606,8 @@ class UserProfileModel {
     String? linkedShopPubkey,
     String? linkedOwnerPubkey,
     bool? payoutTargetChangedRecently,
+    int? payoutTargetUpdatedAtUnix,
+    bool clearPayoutTargetUpdatedAtUnix = false,
     bool? isFollowing,
   }) {
     return UserProfileModel(
@@ -610,6 +639,9 @@ class UserProfileModel {
       linkedOwnerPubkey: linkedOwnerPubkey ?? this.linkedOwnerPubkey,
       payoutTargetChangedRecently:
           payoutTargetChangedRecently ?? this.payoutTargetChangedRecently,
+      payoutTargetUpdatedAtUnix: clearPayoutTargetUpdatedAtUnix
+          ? null
+          : (payoutTargetUpdatedAtUnix ?? this.payoutTargetUpdatedAtUnix),
       isFollowing: isFollowing ?? this.isFollowing,
     );
   }

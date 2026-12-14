@@ -13,3 +13,11 @@ pub mod moderation_and_blossom;
 pub mod nip42;
 pub mod nip57;
 pub mod scope_firewall;
+pub mod ssrf;
+
+pub use commerce::{
+    classify_and_hash_payout_target_v1, decode_and_verify_payout_pin_record,
+    evaluate_customer_payout_pin, MerchantPayoutPinRecord, PayoutPinDecision, PayoutTargetClass,
+    StoredPayoutPinState, NS_MERCHANT_PAYOUT_PINS,
+};
+pub use nip57::{validate_mainnet_bolt11_amount_sats, validate_public_zap_request_9734};

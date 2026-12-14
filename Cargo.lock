@@ -44,6 +44,7 @@ name = "adapter-push-allowlist"
 version = "0.1.0"
 dependencies = [
  "core-ports",
+ "core-protocol-engine",
  "core-types",
  "serde",
  "serde_json",
@@ -76,14 +77,21 @@ version = "0.1.0"
 dependencies = [
  "adapter-wallet-spark",
  "bech32",
+ "bytes",
  "core-ports",
  "core-protocol-engine",
  "core-types",
  "hex",
+ "http",
+ "http-body-util",
+ "httparse",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
  "sha2",
  "test-doubles",
+ "tokio",
  "zeroize",
 ]
 
@@ -1269,6 +1277,7 @@ dependencies = [
  "adapter-admission",
  "adapter-push-allowlist",
  "adapter-wallet-spark",
+ "app-runtime",
  "axum",
  "core-custody",
  "core-ports",

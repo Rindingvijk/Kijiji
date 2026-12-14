@@ -11,8 +11,9 @@ use adapter_push_allowlist::{
 };
 use core_ports::{
     AiAssistantPort, AiAssistantRequest, AiAssistantResponse, BlindWakeFrame, BlobDescriptor,
-    ClockPort, EntropyPort, LocalPersistencePort, MediaBlobPort, MediaScanVerdict,
-    ModerationSafetyPort, PaymentReceipt, PushNotificationPort, WalletPaymentPort,
+    ClockPort, EntropyPort, LnurlHttpClientPort, LnurlHttpResponse, LocalPersistencePort,
+    MediaBlobPort, MediaScanVerdict, ModerationSafetyPort, PaymentReceipt, PushNotificationPort,
+    WalletPaymentPort,
 };
 use core_protocol_engine::{
     channel_acl::{
@@ -27,7 +28,9 @@ use core_protocol_engine::{
         is_class_b2_hard_ttl_expired, sha256_hex, validate_ai_assistant_egress,
         validate_media_bytes_and_mime, verify_delete_capability_token,
     },
+    nip57::encode_deterministic_bolt11_for_nip57,
     scope_firewall::validate_outbound_scope,
+    ssrf::{validate_lnurl_https_url, validate_resolved_dial_ips_with_code},
 };
 use core_redaction::scrub_text_value;
 use core_types::{
@@ -1272,4 +1275,346 @@ impl AiAssistantPort for MockAiAssistantAdapter {
             cited_context_refs: vec!["public_classroom_lesson".to_string()],
         })
     }
+}
+
+const MOCK_LNURL_MAX_BODY_BYTES: usize = 32 * 1024;
+
+/// Canned raw HTTP response injected into [`MockLnurlHttpClient`] for transport fault testing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockLnurlRawResponse {
+    pub status_code: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+/// Deterministic `NIP-57` LNURL-pay endpoint configuration for [`MockLnurlHttpClient`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockNip57EndpointConfig {
+    pub lnurlp_url: String,
+    pub callback_url: String,
+    pub nostr_pubkey: String,
+    pub min_sendable_msat: u64,
+    pub max_sendable_msat: u64,
+    pub comment_allowed: Option<u32>,
+    pub invoice_timestamp_unix: u64,
+    pub invoice_expiry_seconds: u64,
+    pub override_bolt11_amount_msat: Option<Option<u64>>,
+    pub tamper_description_hash: bool,
+}
+
+/// 10. `MockLnurlHttpClient` (`BC-03` offline deterministic LNURL-pay & `NIP-57` transport double).
+///
+/// Always executes real `core_protocol_engine::ssrf::validate_lnurl_https_url`, optional simulated
+/// DNS IP validation via `validate_resolved_dial_ips_with_code`, `0`-redirect check, HTTP `200`,
+/// `Content-Type: application/json*`, and `<= 32 KiB` body cap before returning canned metadata or
+/// `encode_deterministic_bolt11_for_nip57` invoices bound to the exact received `kind: 9734` event!
+#[derive(Default)]
+pub struct MockLnurlHttpClient {
+    dns_records: Mutex<BTreeMap<String, Vec<IpAddr>>>,
+    raw_routes: Mutex<BTreeMap<String, MockLnurlRawResponse>>,
+    nip57_endpoints: Mutex<Vec<MockNip57EndpointConfig>>,
+    captured_urls: Mutex<Vec<String>>,
+    captured_nostr_requests: Mutex<Vec<String>>,
+    invoice_seq: AtomicU64,
+}
+
+impl MockLnurlHttpClient {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mock_dns(&self, host: &str, ips: Vec<IpAddr>) {
+        if let Ok(mut g) = self.dns_records.lock() {
+            g.insert(host.to_ascii_lowercase(), ips);
+        }
+    }
+
+    pub fn register_raw_response(&self, url: impl Into<String>, response: MockLnurlRawResponse) {
+        if let Ok(mut g) = self.raw_routes.lock() {
+            g.insert(url.into(), response);
+        }
+    }
+
+    pub fn register_nip57_endpoint(&self, config: MockNip57EndpointConfig) {
+        if let Ok(mut g) = self.nip57_endpoints.lock() {
+            g.retain(|e| e.lnurlp_url != config.lnurlp_url);
+            g.push(config);
+        }
+    }
+
+    #[must_use]
+    pub fn captured_urls(&self) -> Vec<String> {
+        self.captured_urls
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn captured_nostr_requests(&self) -> Vec<String> {
+        self.captured_nostr_requests
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn request_count(&self) -> usize {
+        self.captured_urls.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn enforce_transport_invariants(
+        raw: MockLnurlRawResponse,
+        trace_id: &str,
+    ) -> Result<LnurlHttpResponse, DomainError> {
+        if (300..400).contains(&raw.status_code) {
+            return Err(DomainError::new(
+                ErrorCode::WalletLnurlSsrfBlocked,
+                "test-doubles::lnurl_http",
+                trace_id,
+            )
+            .with_detail("HTTP redirects blocked on LNURL transport (max_redirects=0)"));
+        }
+        if raw.status_code != 200 {
+            return Err(DomainError::new(
+                ErrorCode::WalletSspUnreachable,
+                "test-doubles::lnurl_http",
+                trace_id,
+            )
+            .with_detail("LNURL server returned non-200 HTTP status"));
+        }
+        let media_type = raw
+            .content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !media_type.eq_ignore_ascii_case("application/json") {
+            return Err(DomainError::new(
+                ErrorCode::WalletLnurlSsrfBlocked,
+                "test-doubles::lnurl_http",
+                trace_id,
+            )
+            .with_detail("LNURL response Content-Type must be application/json"));
+        }
+        if raw.body.len() > MOCK_LNURL_MAX_BODY_BYTES {
+            return Err(DomainError::new(
+                ErrorCode::WalletLnurlSsrfBlocked,
+                "test-doubles::lnurl_http",
+                trace_id,
+            )
+            .with_detail("LNURL response body exceeded 32 KiB cap"));
+        }
+        Ok(LnurlHttpResponse {
+            status_code: raw.status_code,
+            body: raw.body,
+        })
+    }
+}
+
+impl LnurlHttpClientPort for MockLnurlHttpClient {
+    fn get_https_json(&self, url: &str, trace_id: &str) -> Result<LnurlHttpResponse, DomainError> {
+        // 1. Always enforce canonical zero-I/O SSRF URL validation first!
+        let validated = validate_lnurl_https_url(url, trace_id)?;
+
+        // 2. If mocked DNS records exist for this host, enforce post-DNS global-unicast validation!
+        let mocked_ips = self
+            .dns_records
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&validated.fqdn).cloned());
+        if let Some(ips) = mocked_ips {
+            let _ = validate_resolved_dial_ips_with_code(
+                &ips,
+                ErrorCode::WalletLnurlSsrfBlocked,
+                "test-doubles::lnurl_http",
+                trace_id,
+            )?;
+        }
+
+        let canonical = validated.canonical_url();
+        if let Ok(mut g) = self.captured_urls.lock() {
+            g.push(canonical.clone());
+        }
+
+        // 3. Exact raw route match (supports testing redirects, 500s, text/html, >32 KiB, ERROR JSON)
+        if let Some(raw) = self
+            .raw_routes
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&canonical).or_else(|| g.get(url)).cloned())
+        {
+            return Self::enforce_transport_invariants(raw, trace_id);
+        }
+
+        // 4. Dynamic NIP-57 payRequest & callback handler
+        let endpoints = self
+            .nip57_endpoints
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        for ep in &endpoints {
+            let ep_lnurlp_norm = validate_lnurl_https_url(&ep.lnurlp_url, trace_id)
+                .map(|v| v.canonical_url())
+                .unwrap_or_else(|_| ep.lnurlp_url.clone());
+            if canonical == ep_lnurlp_norm {
+                let mut payload = serde_json::json!({
+                    "tag": "payRequest",
+                    "callback": ep.callback_url,
+                    "minSendable": ep.min_sendable_msat,
+                    "maxSendable": ep.max_sendable_msat,
+                    "allowsNostr": true,
+                    "nostrPubkey": ep.nostr_pubkey,
+                    "metadata": "[[\"text/plain\",\"Zap\"]]",
+                });
+                if let Some(ca) = ep.comment_allowed {
+                    payload["commentAllowed"] = serde_json::json!(ca);
+                }
+                return Self::enforce_transport_invariants(
+                    MockLnurlRawResponse {
+                        status_code: 200,
+                        content_type: "application/json".to_string(),
+                        body: serde_json::to_vec(&payload).unwrap_or_default(),
+                    },
+                    trace_id,
+                );
+            }
+
+            let ep_cb_norm = validate_lnurl_https_url(&ep.callback_url, trace_id)
+                .map(|v| v.canonical_url())
+                .unwrap_or_else(|_| ep.callback_url.clone());
+            let (base_url, query_str) = match canonical.split_once('?') {
+                Some((b, q)) => (b, q),
+                None => (canonical.as_str(), ""),
+            };
+            let ep_cb_base = ep_cb_norm.split('?').next().unwrap_or(ep_cb_norm.as_str());
+            if base_url == ep_cb_base {
+                let mut amount_msat: Option<u64> = None;
+                let mut nostr_raw: Option<String> = None;
+                for pair in query_str.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k == "amount" {
+                            amount_msat = v.parse::<u64>().ok();
+                        } else if k == "nostr" {
+                            nostr_raw = percent_decode_utf8(v);
+                        }
+                    }
+                }
+                let Some(req_amount_msat) = amount_msat else {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletInvoiceMalformed,
+                        "test-doubles::lnurl_http",
+                        trace_id,
+                    )
+                    .with_detail("mock LNURL callback missing amount query param"));
+                };
+                let Some(nostr_json) = nostr_raw else {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletZapReceiptInvalid,
+                        "test-doubles::lnurl_http",
+                        trace_id,
+                    )
+                    .with_detail("mock LNURL callback missing nostr query param"));
+                };
+                if let Ok(mut g) = self.captured_nostr_requests.lock() {
+                    g.push(nostr_json.clone());
+                }
+
+                let seq = self.invoice_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let ph_hex = sha256_hex(format!("mock-payment-hash:{seq}:{req_amount_msat}").as_bytes());
+                let dh_hex = if ep.tamper_description_hash {
+                    sha256_hex(b"tampered-description-hash")
+                } else {
+                    sha256_hex(nostr_json.as_bytes())
+                };
+                let ph_bytes = hex_to_32_bytes(&ph_hex);
+                let dh_bytes = hex_to_32_bytes(&dh_hex);
+                let sig_bytes = [0x5au8; 65];
+                let invoice_amt = ep
+                    .override_bolt11_amount_msat
+                    .unwrap_or(Some(req_amount_msat));
+                let bolt11 = encode_deterministic_bolt11_for_nip57(
+                    invoice_amt,
+                    ep.invoice_timestamp_unix,
+                    ep.invoice_expiry_seconds,
+                    &ph_bytes,
+                    &dh_bytes,
+                    &sig_bytes,
+                );
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "pr": bolt11,
+                    "routes": [],
+                }))
+                .unwrap_or_default();
+                return Self::enforce_transport_invariants(
+                    MockLnurlRawResponse {
+                        status_code: 200,
+                        content_type: "application/json".to_string(),
+                        body,
+                    },
+                    trace_id,
+                );
+            }
+        }
+
+        Err(DomainError::new(
+            ErrorCode::WalletSspUnreachable,
+            "test-doubles::lnurl_http",
+            trace_id,
+        )
+        .with_detail("mock LNURL endpoint not registered"))
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = hex_nibble(bytes[i + 1])?;
+                let lo = hex_nibble(bytes[i + 2])?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_to_32_bytes(hex_str: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let bytes = hex_str.as_bytes();
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = bytes.get(i * 2).and_then(|&b| hex_nibble(b)).unwrap_or(0);
+        let lo = bytes
+            .get(i * 2 + 1)
+            .and_then(|&b| hex_nibble(b))
+            .unwrap_or(0);
+        *slot = (hi << 4) | lo;
+    }
+    out
 }

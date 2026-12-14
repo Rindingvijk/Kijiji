@@ -84,6 +84,8 @@ fn make_mode_a_config(
             expose_public_nip05,
             allow_custom_byo_lud16: true,
         }),
+        lnurl_min_sendable_msats: 1_000,
+        lnurl_max_sendable_msats: 10_000_000_000,
     }
 }
 

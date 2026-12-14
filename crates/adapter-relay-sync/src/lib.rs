@@ -31,6 +31,13 @@ const MAX_CLIENT_WS_MESSAGE_BYTES: usize = 512 * 1024;
 const MAX_CLIENT_WS_FRAME_BYTES: usize = 64 * 1024;
 const MIN_NIP42_CHALLENGE_LEN: usize = 16;
 
+/// Indicates whether opt-in live `wss://` TLS transport (`live-relay-tls`) is compiled in.
+/// Always `false` under default offline R3 CI builds (`PHASE_4_SLICE_6_LIVE_BOUNDARIES_AND_R3_CONTRACT.md` §3.5).
+#[must_use]
+pub const fn is_live_relay_tls_enabled() -> bool {
+    cfg!(feature = "live-relay-tls")
+}
+
 /// Typed Nostr client-visible inbound relay frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayInboundFrame {

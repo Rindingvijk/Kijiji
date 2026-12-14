@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# Opt-in Phase 5 live-network TLS feature stub for wss:// relay WebSockets (off by default in R3 CI).
+live-relay-tls = []
+
 [dependencies]
 core-types = { path = "../core-types" }
 core-ports = { path = "../core-ports" }

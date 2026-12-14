@@ -26,7 +26,7 @@ use axum::{
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, put},
+    routing::{get, post, put},
     Extension, Json, Router,
 };
 use core_custody::{is_canonical_lower_hex, verify_nostr_event_signature};
@@ -37,11 +37,13 @@ use core_protocol_engine::{
         check_governance_kind_write, check_news_and_calendar_write, extract_event_channel_scopes,
         ChannelAclPolicy, KIND_NIP59_GIFT_WRAP,
     },
+    classroom::reject_raw_html_or_script,
     commerce::{validate_market_listing_30402, validate_nip99_marketplace_event},
     directory_and_gps::enforce_zero_gps_on_event,
     handles_and_profiles::{
-        confusable_skeleton, handle_skeleton, normalize_and_validate_handle,
-        normalize_and_validate_handle_for_community, validate_profile_metadata,
+        confusable_skeleton, handle_skeleton, has_forbidden_control_or_bidi, is_canonical_hex64,
+        normalize_and_validate_handle, normalize_and_validate_handle_for_community,
+        validate_profile_metadata,
     },
     moderation_and_blossom::{
         is_class_b2_hard_ttl_expired, sha256_hex, validate_media_bytes_and_mime,
@@ -50,10 +52,11 @@ use core_protocol_engine::{
     nip42::verify_nip42_auth_event,
     nip57::{
         is_zappable_addressable_kind, is_zappable_kind, parse_addressable_coord,
-        verify_local_zap_receipt_envelope, KIND_ZAP_RECEIPT,
+        validate_mainnet_bolt11_amount_sats, verify_local_zap_receipt_envelope, KIND_ZAP_RECEIPT,
     },
     scope_firewall::validate_outbound_scope,
 };
+use core_redaction::{contains_gps_pattern, scrub_text_value, RedactionClass};
 use core_types::{
     CircularEconomyNip11V1, CommunityLnurlMode, CommunityRole, DomainError, ErrorCode, MediaClass,
     NostrEventEnvelope, NostrProfileMetadata, RelayScope, DEFAULT_FALLBACK_LNURL_DOMAIN,
@@ -108,6 +111,120 @@ const MAX_PUBLIC_IP_LIMITER_ENTRIES: usize = 10_000;
 const PUBLIC_IP_ENTRY_TTL_SECONDS: i64 = 86_400;
 const PUBLIC_DISCOVERY_MAX_REQ_PER_MIN: usize = 60;
 const HANDLE_PUT_MAX_BODY_BYTES: usize = 4 * 1024;
+
+/// Pre-live authenticated 2nd-screen POS read-only session channel bounds (`ARCH-P4S6-001` §6.2, `SEC-P4S6-SPEC-05`).
+const POS_DISPLAY_MAX_BODY_BYTES: usize = 4 * 1024;
+const POS_DISPLAY_MAX_TTL_SECONDS: u64 = 300;
+const POS_DISPLAY_PAID_GRACE_SECONDS: i64 = 15;
+const POS_DISPLAY_MAX_ACTIVE_PER_CREATOR: usize = 5;
+const POS_DISPLAY_MAX_GLOBAL_SESSIONS: usize = 1_000;
+const POS_DISPLAY_IP_MAX_REQ_PER_MIN: usize = 120;
+const POS_DISPLAY_IP_LIMITER_MAX_ENTRIES: usize = 4_096;
+const POS_DISPLAY_IP_ENTRY_TTL_SECONDS: i64 = 86_400;
+const POS_DISPLAY_MAX_AMOUNT_SATS: u64 = 100_000_000;
+const POS_DISPLAY_MAX_FIAT_MAJOR: u64 = 100_000_000;
+const POS_DISPLAY_MAX_SHOP_NAME_CHARS: usize = 64;
+const POS_DISPLAY_MAX_INVOICE_BYTES: usize = 2_048;
+
+fn zeroize_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+}
+
+#[derive(Default)]
+struct PosDisplayIpRateLimiter {
+    entries: HashMap<String, (i64, Vec<i64>)>,
+}
+
+impl PosDisplayIpRateLimiter {
+    fn try_consume(&mut self, ip_key: &str, now_unix: i64) -> bool {
+        if self.entries.len() >= POS_DISPLAY_IP_LIMITER_MAX_ENTRIES
+            && !self.entries.contains_key(ip_key)
+        {
+            self.entries.retain(|_, (last_seen, _)| {
+                now_unix.saturating_sub(*last_seen) < POS_DISPLAY_IP_ENTRY_TTL_SECONDS
+            });
+            if self.entries.len() >= POS_DISPLAY_IP_LIMITER_MAX_ENTRIES {
+                return false;
+            }
+        }
+        let (last_seen, window) = self
+            .entries
+            .entry(ip_key.to_string())
+            .or_insert_with(|| (now_unix, Vec::new()));
+        *last_seen = now_unix;
+        window.retain(|&ts| now_unix.saturating_sub(ts) < 60);
+        if window.len() >= POS_DISPLAY_IP_MAX_REQ_PER_MIN {
+            return false;
+        }
+        window.push(now_unix);
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PosSessionStatus {
+    Pending,
+    Paid,
+}
+
+impl PosSessionStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Paid => "paid",
+        }
+    }
+}
+
+/// Strictly RAM-only volatile 2nd-screen POS session record (`SEC-P4S6-SPEC-05`, ZERO disk persistence!).
+struct PosDisplaySession {
+    creator_pubkey: String,
+    shop_pubkey: String,
+    status: PosSessionStatus,
+    amount_sats: u64,
+    invoice: Option<String>,
+    created_at_unix: i64,
+    expires_at_unix: i64,
+    settled_at_unix: Option<i64>,
+    shop_name: Option<String>,
+    fiat_currency: Option<String>,
+    fiat_major: Option<u64>,
+}
+
+impl Drop for PosDisplaySession {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.creator_pubkey);
+        zeroize_string(&mut self.shop_pubkey);
+        if let Some(ref mut inv) = self.invoice {
+            zeroize_string(inv);
+        }
+        if let Some(ref mut name) = self.shop_name {
+            zeroize_string(name);
+        }
+        if let Some(ref mut cur) = self.fiat_currency {
+            zeroize_string(cur);
+        }
+    }
+}
+
+#[derive(Default)]
+struct PosDisplaySessionStore {
+    sessions: BTreeMap<String, PosDisplaySession>,
+}
+
+impl PosDisplaySessionStore {
+    fn prune_expired(&mut self, now_unix: i64) {
+        self.sessions.retain(|_, s| {
+            let within_expiry = now_unix < s.expires_at_unix;
+            let within_paid_grace = s
+                .settled_at_unix
+                .is_none_or(|st| now_unix.saturating_sub(st) < POS_DISPLAY_PAID_GRACE_SECONDS);
+            within_expiry && within_paid_grace
+        });
+    }
+}
 
 #[derive(Default)]
 struct PublicIpRateLimiter {
@@ -167,6 +284,10 @@ pub struct RelayAppState {
     blossom_auth_replay: Mutex<BlossomReplayCache>,
     /// Bounded RAM-only IP rate limiter for `/.well-known/nostr.json` & Mode A `/.well-known/lnurlp/{handle}` (`SEC-P4S5-07`).
     public_discovery_ip_limiter: Mutex<PublicIpRateLimiter>,
+    /// Bounded RAM-only volatile 2nd-screen POS read-only display session store (`SEC-P4S6-SPEC-05`).
+    pos_display_sessions: Mutex<PosDisplaySessionStore>,
+    /// Dedicated RAM-only IP rate limiter (`120 req/min`, `<= 4_096` IPs) for `GET /api/v1/pos-display/sessions/{token}`.
+    pos_display_ip_limiter: Mutex<PosDisplayIpRateLimiter>,
     /// Volatile per-learner Class B-2 rolling 24h upload timestamps & cumulative bytes (zero DB pubkey link!).
     homework_quota_tracker: Mutex<HashMap<String, (Vec<i64>, u64)>>,
     /// ClockPort-driven rolling 24h counter of accepted `verified_merchant_discount` `#discounts`
@@ -206,6 +327,8 @@ impl RelayAppState {
             blossom_rate_window_per_pubkey: Mutex::new(HashMap::new()),
             blossom_auth_replay: Mutex::new(BlossomReplayCache::default()),
             public_discovery_ip_limiter: Mutex::new(PublicIpRateLimiter::default()),
+            pos_display_sessions: Mutex::new(PosDisplaySessionStore::default()),
+            pos_display_ip_limiter: Mutex::new(PosDisplayIpRateLimiter::default()),
             homework_quota_tracker: Mutex::new(HashMap::new()),
             merchant_promo_broadcasts_24h: Mutex::new(HashMap::new()),
             strict_quarantine: Mutex::new(false),
@@ -248,6 +371,33 @@ impl RelayAppState {
             .lock()
             .map(|g| g.entries.len())
             .unwrap_or(0)
+    }
+
+    /// Returns the number of currently stored volatile RAM POS display sessions.
+    #[must_use]
+    pub fn pos_display_session_count(&self) -> usize {
+        self.pos_display_sessions
+            .lock()
+            .map(|g| g.sessions.len())
+            .unwrap_or(0)
+    }
+
+    /// Returns the number of tracked IP keys inside the bounded RAM POS display IP rate limiter.
+    #[must_use]
+    pub fn pos_display_ip_limiter_len(&self) -> usize {
+        self.pos_display_ip_limiter
+            .lock()
+            .map(|g| g.entries.len())
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` if `pubkey_hex64` matches the configured non-human LNURL signer or Mode A zap publisher (`SEC-P4S6-SPEC-06`).
+    #[must_use]
+    fn is_configured_lnurl_service_pubkey(&self, pubkey_hex64: &str) -> bool {
+        self.config.lnurl_profile.as_ref().is_some_and(|lp| {
+            lp.authoritative_lnurl_nostr_pubkey == pubkey_hex64
+                || lp.zap_receipt_publisher_pubkey.as_deref() == Some(pubkey_hex64)
+        })
     }
 
     /// Fails CLOSED (`true` = quarantined) if the mutex is ever poisoned (`CR-P4S1-02`).
@@ -416,21 +566,17 @@ impl RelayAppState {
         is_banned: bool,
         trace_id: &str,
     ) -> Result<(), DomainError> {
-        // SEC-P4S5-01 & SEC-P4S5-02: Non-human LNURL signer & Mode A publisher keys MUST NEVER
-        // collide with human community_members!
-        if let Some(ref lp) = self.config.lnurl_profile {
-            if lp.authoritative_lnurl_nostr_pubkey == pubkey_hex64
-                || lp.zap_receipt_publisher_pubkey.as_deref() == Some(pubkey_hex64)
-            {
-                return Err(DomainError::new(
-                    ErrorCode::RelayMembershipDenied,
-                    "relay-server::ws_transport",
-                    trace_id,
-                )
-                .with_detail(
-                    "non-human LNURL signer / Mode A zap publisher pubkey cannot be added as human member",
-                ));
-            }
+        // SEC-P4S5-01, SEC-P4S5-02 & SEC-P4S6-SPEC-06: Non-human LNURL signer & Mode A publisher
+        // keys MUST NEVER collide with human community_members!
+        if self.is_configured_lnurl_service_pubkey(pubkey_hex64) {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "relay-server::ws_transport",
+                trace_id,
+            )
+            .with_detail(
+                "non-human LNURL signer / Mode A zap publisher pubkey cannot be added as human member",
+            ));
         }
         let now = self.clock.now_unix();
         let roles_json = serde_json::to_string(roles).map_err(|_| {
@@ -507,6 +653,17 @@ impl RelayAppState {
         revoked_scope: Option<&str>,
         trace_id: &str,
     ) -> Result<usize, DomainError> {
+        // SEC-P4S6-SPEC-06: Never allow LNURL service pubkeys to be inserted/escalated via live member mutation!
+        if self.is_configured_lnurl_service_pubkey(pubkey_hex64) {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "relay-server::ws_transport",
+                trace_id,
+            )
+            .with_detail(
+                "non-human LNURL signer / Mode A zap publisher pubkey cannot be stored in community_members",
+            ));
+        }
         let now = self.clock.now_unix();
         let roles_json = serde_json::to_string(new_roles).map_err(|_| {
             DomainError::new(
@@ -584,6 +741,18 @@ impl RelayAppState {
         for row in rows {
             let is_banned: i64 = row.get("is_banned");
             let pk: String = row.get("pubkey_hex64");
+            // SEC-P4S6-SPEC-06: Fail closed at boot if an existing human community_members row
+            // collides with the configured non-human LNURL signer or Mode A publisher pubkey!
+            if self.is_configured_lnurl_service_pubkey(&pk) {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::ws_transport",
+                    trace_id,
+                )
+                .with_detail(
+                    "existing community_members row collides with configured non-human LNURL pubkey",
+                ));
+            }
             if is_banned != 0 {
                 let _ = self.subscriptions.apply_member_acl_update(
                     &self.config.community_slug,
@@ -696,6 +865,126 @@ impl RelayAppState {
         }
 
         Ok((None, None, false))
+    }
+
+    /// Resolves authoritative `shop_pubkey` for `POST /api/v1/pos-display/sessions` (`SEC-P4S6-SPEC-05`):
+    /// - Requires active non-banned member with `role.can_manage_pos_display()`
+    ///   (`VerifiedMerchant | ShopManager | CashierPos` ONLY — non-merchant `Owner`/`BoardAdmin`/`Neighbor`
+    ///   receive `ErrorCode::RelayMembershipDenied`).
+    /// - For `ShopManager` / `CashierPos`, verifies non-null `delegated_shop_pubkey` pointing to an
+    ///   active, non-banned `VerifiedMerchant` owner (`ErrorCode::MerchantDelegationRevoked` on failure).
+    async fn resolve_active_pos_shop_pubkey(&self, caller_pk: &str) -> Result<String, ErrorCode> {
+        let row = sqlx::query(
+            "SELECT roles_json, delegated_shop_pubkey, is_banned FROM community_members \
+             WHERE pubkey_hex64 = ?1 LIMIT 1",
+        )
+        .bind(caller_pk)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| ErrorCode::RelayUnreachable)?;
+
+        let Some(row) = row else {
+            return Err(ErrorCode::RelayMembershipDenied);
+        };
+        let is_banned: i64 = row.get("is_banned");
+        if is_banned != 0 {
+            return Err(ErrorCode::RelayMembershipDenied);
+        }
+        let roles_json: String = row.get("roles_json");
+        let roles: Vec<CommunityRole> =
+            serde_json::from_str(&roles_json).map_err(|_| ErrorCode::RelayMembershipDenied)?;
+
+        if !roles.iter().any(|r| r.can_manage_pos_display()) {
+            return Err(ErrorCode::RelayMembershipDenied);
+        }
+
+        if roles.contains(&CommunityRole::VerifiedMerchant) {
+            return Ok(caller_pk.to_string());
+        }
+
+        // Delegated `ShopManager` or `CashierPos`: must reference an active non-banned `VerifiedMerchant`!
+        let delegated_shop: Option<String> = row.get("delegated_shop_pubkey");
+        let Some(shop_pk) = delegated_shop.filter(|pk| is_canonical_hex64(pk)) else {
+            return Err(ErrorCode::MerchantDelegationRevoked);
+        };
+        if !self.is_active_verified_merchant(&shop_pk).await {
+            return Err(ErrorCode::MerchantDelegationRevoked);
+        }
+        Ok(shop_pk)
+    }
+
+    async fn is_active_verified_merchant(&self, pubkey_hex64: &str) -> bool {
+        let Ok(Some(row)) = sqlx::query(
+            "SELECT roles_json, is_banned FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
+        )
+        .bind(pubkey_hex64)
+        .fetch_optional(&self.pool)
+        .await
+        else {
+            return false;
+        };
+        let is_banned: i64 = row.get("is_banned");
+        if is_banned != 0 {
+            return false;
+        }
+        let roles_json: String = row.get("roles_json");
+        let Ok(roles) = serde_json::from_str::<Vec<CommunityRole>>(&roles_json) else {
+            return false;
+        };
+        roles.contains(&CommunityRole::VerifiedMerchant)
+    }
+
+    /// Re-verifies on EVERY `GET` (and creator-side mutation) that BOTH `shop_pubkey` AND
+    /// `creator_pubkey` (plus staff `delegated_shop_pubkey`) remain active & unrevoked (`SEC-P4S6-SPEC-05`).
+    async fn is_pos_session_still_authorized(&self, creator_pk: &str, shop_pk: &str) -> bool {
+        if !self.is_active_verified_merchant(shop_pk).await {
+            return false;
+        }
+        if creator_pk == shop_pk {
+            return true;
+        }
+        let Ok(Some(row)) = sqlx::query(
+            "SELECT roles_json, delegated_shop_pubkey, is_banned FROM community_members \
+             WHERE pubkey_hex64 = ?1 LIMIT 1",
+        )
+        .bind(creator_pk)
+        .fetch_optional(&self.pool)
+        .await
+        else {
+            return false;
+        };
+        let is_banned: i64 = row.get("is_banned");
+        if is_banned != 0 {
+            return false;
+        }
+        let roles_json: String = row.get("roles_json");
+        let Ok(roles) = serde_json::from_str::<Vec<CommunityRole>>(&roles_json) else {
+            return false;
+        };
+        if !roles.iter().any(|r| r.is_merchant_staff()) {
+            return false;
+        }
+        let delegated_shop: Option<String> = row.get("delegated_shop_pubkey");
+        delegated_shop.as_deref() == Some(shop_pk)
+    }
+
+    /// Authorizes `POST .../settle` & `DELETE .../{token}` strictly for the active session creator
+    /// OR the active `VerifiedMerchant` owning `shop_pubkey` (`SEC-P4S6-SPEC-05`).
+    async fn can_caller_mutate_pos_session(
+        &self,
+        caller_pk: &str,
+        creator_pk: &str,
+        shop_pk: &str,
+    ) -> bool {
+        if caller_pk == shop_pk {
+            return self.is_active_verified_merchant(shop_pk).await;
+        }
+        if caller_pk == creator_pk {
+            return self
+                .is_pos_session_still_authorized(creator_pk, shop_pk)
+                .await;
+        }
+        false
     }
 
     fn try_acquire_pubkey_socket(&self, pubkey: &str) -> bool {
@@ -1118,6 +1407,13 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
         .layer(DefaultBodyLimit::max(MEDIA_PDF_MAX_BYTES as usize));
     let handle_put_route =
         put(handle_put_handler).layer(DefaultBodyLimit::max(HANDLE_PUT_MAX_BODY_BYTES));
+    let pos_display_create_route =
+        post(pos_display_create_handler).layer(DefaultBodyLimit::max(POS_DISPLAY_MAX_BODY_BYTES));
+    let pos_display_item_route = get(pos_display_get_handler)
+        .delete(pos_display_delete_handler)
+        .layer(DefaultBodyLimit::max(POS_DISPLAY_MAX_BODY_BYTES));
+    let pos_display_settle_route =
+        post(pos_display_settle_handler).layer(DefaultBodyLimit::max(POS_DISPLAY_MAX_BODY_BYTES));
     Router::new()
         .route("/", get(root_nip11_or_ws))
         .route("/ws", get(ws_upgrade_handler))
@@ -1129,6 +1425,15 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
             get(well_known_lnurlp_handler),
         )
         .route("/api/v1/handles/{slot}", handle_put_route)
+        .route("/api/v1/pos-display/sessions", pos_display_create_route)
+        .route(
+            "/api/v1/pos-display/sessions/{token}",
+            pos_display_item_route,
+        )
+        .route(
+            "/api/v1/pos-display/sessions/{token}/settle",
+            pos_display_settle_route,
+        )
         .route("/blossom/upload", upload_route)
         .route(
             "/blossom/{sha256}",
@@ -3962,8 +4267,8 @@ async fn well_known_lnurlp_handler(
         Json(serde_json::json!({
             "tag": "payRequest",
             "callback": format!("https://{}/lnurlp/{norm_handle}/callback", lp.lnurl_domain),
-            "minSendable": 1_000u64,
-            "maxSendable": 10_000_000_000u64,
+            "minSendable": state.config.lnurl_min_sendable_msats,
+            "maxSendable": state.config.lnurl_max_sendable_msats,
             "metadata": metadata,
             "commentAllowed": 140u32,
             "allowsNostr": true,
@@ -4400,12 +4705,564 @@ async fn handle_put_handler(
         .into_response()
 }
 
+// =========================================================================
+// Phase 4 Slice 6: Pre-Live Authenticated 2nd-Screen POS Read-Only Session Channel
+// (`ARCH-P4S6-001` §6.2, `SEC-P4S6-SPEC-05`)
+// - Strictly RAM-only bounded volatile store (`<= 1_000` global, `<= 5`/creator, TTL `<= 300s`)
+// - Dedicated `PosDisplayIpRateLimiter` (`120 req/min`, `<= 4_096` IPs, loopback rightmost XFF)
+// - ZERO `Access-Control-Allow-Origin: *`, ALWAYS `Cache-Control: no-store` / `Pragma: no-cache`
+//   / `X-Content-Type-Options: nosniff` / `Referrer-Policy: no-referrer` on EVERY response
+// - Uniform `404` `{ "error_code": "WALLET_INVOICE_EXPIRED" }` (zero existence/revocation/cross-shop oracle!)
+// =========================================================================
+
+fn pos_display_security_headers() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h
+}
+
+fn attach_pos_display_headers(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+fn pos_display_json_response(status: StatusCode, body: Value) -> Response {
+    (status, pos_display_security_headers(), Json(body)).into_response()
+}
+
+fn pos_display_error_response(status: StatusCode, code: ErrorCode) -> Response {
+    pos_display_json_response(status, serde_json::json!({ "error_code": code.as_str() }))
+}
+
+fn pos_display_uniform_not_found() -> Response {
+    pos_display_error_response(StatusCode::NOT_FOUND, ErrorCode::WalletInvoiceExpired)
+}
+
+fn is_valid_pos_display_token(token: &str) -> bool {
+    token.len() == 36
+        && token.starts_with("pos_")
+        && is_canonical_lower_hex(&token[4..], 32)
+}
+
+fn generate_pos_display_token(entropy: &dyn EntropyPort) -> String {
+    let mut raw = [0u8; 16];
+    entropy.fill_bytes(&mut raw);
+    let token = format!("pos_{}", hex::encode(raw));
+    raw.fill(0);
+    std::hint::black_box(&raw);
+    token
+}
+
+/// Validates strict mainnet Spark address syntax `^spark1[02-9ac-hj-np-z]{6,200}$` (`SEC-P4S6-SPEC-05`).
+fn is_valid_mainnet_spark_address(raw: &str) -> bool {
+    let Some(data) = raw.strip_prefix("spark1") else {
+        return false;
+    };
+    (6..=200).contains(&data.len())
+        && data.bytes().all(|b| {
+            matches!(
+                b,
+                b'0' | b'2'..=b'9' | b'a' | b'c'..=b'h' | b'j'..=b'n' | b'p'..=b'z'
+            )
+        })
+}
+
+fn validate_pos_display_invoice(invoice: &str, amount_sats: u64) -> Result<(), ErrorCode> {
+    if invoice.is_empty()
+        || invoice.len() > POS_DISPLAY_MAX_INVOICE_BYTES
+        || !invoice.is_ascii()
+        || invoice.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || invoice.contains('<')
+        || invoice.contains('>')
+        || has_forbidden_control_or_bidi(invoice, false)
+    {
+        return Err(ErrorCode::WalletInvoiceMalformed);
+    }
+    if invoice.starts_with("spark1") {
+        if is_valid_mainnet_spark_address(invoice) {
+            return Ok(());
+        }
+        return Err(ErrorCode::WalletInvoiceMalformed);
+    }
+    validate_mainnet_bolt11_amount_sats(invoice, amount_sats, "pos-display-create")
+        .map(|_| ())
+        .map_err(|err| err.code)
+}
+
+fn validate_pos_display_shop_name(raw: &str) -> Result<String, ErrorCode> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > POS_DISPLAY_MAX_SHOP_NAME_CHARS
+        || trimmed.contains('<')
+        || trimmed.contains('>')
+        || has_forbidden_control_or_bidi(trimmed, false)
+        || reject_raw_html_or_script(trimmed, "pos-display-shop-name").is_err()
+    {
+        return Err(ErrorCode::WalletInvoiceMalformed);
+    }
+    if contains_gps_pattern(&trimmed.to_ascii_lowercase()) {
+        return Err(ErrorCode::ZeroGpsViolation);
+    }
+    let scrub = scrub_text_value(trimmed);
+    if scrub.matched_classes.iter().any(|c| {
+        matches!(
+            c,
+            RedactionClass::MemberPersonalPii | RedactionClass::GpsOrFineGeohash
+        )
+    }) {
+        return Err(ErrorCode::WalletInvoiceMalformed);
+    }
+    Ok(trimmed.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PosDisplayCreateRequest {
+    amount_sats: u64,
+    invoice: String,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
+    #[serde(default)]
+    shop_name: Option<String>,
+    #[serde(default)]
+    fiat_currency: Option<String>,
+    #[serde(default)]
+    fiat_major: Option<u64>,
+}
+
+/// Endpoint 1 — `POST /api/v1/pos-display/sessions` (`SEC-P4S6-SPEC-05`).
+async fn pos_display_create_handler(
+    State(state): State<Arc<RelayAppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body_sha = sha256_hex(&body);
+    let (caller_pk, _roles) = match authenticate_nip98_for_origin(
+        &headers,
+        &state,
+        &state.relay_https_origin,
+        "POST",
+        "/api/v1/pos-display/sessions",
+        Some(&body_sha),
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => return attach_pos_display_headers(err.into_response()),
+    };
+
+    let shop_pubkey = match state.resolve_active_pos_shop_pubkey(&caller_pk).await {
+        Ok(pk) => pk,
+        Err(code) => {
+            let status = if code == ErrorCode::RelayUnreachable {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            return pos_display_error_response(status, code);
+        }
+    };
+
+    let Ok(req) = serde_json::from_slice::<PosDisplayCreateRequest>(&body) else {
+        return pos_display_error_response(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::WalletInvoiceMalformed,
+        );
+    };
+
+    if !(1..=POS_DISPLAY_MAX_AMOUNT_SATS).contains(&req.amount_sats) {
+        return pos_display_error_response(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::WalletInvoiceMalformed,
+        );
+    }
+
+    let ttl_seconds = req.ttl_seconds.unwrap_or(POS_DISPLAY_MAX_TTL_SECONDS);
+    if !(1..=POS_DISPLAY_MAX_TTL_SECONDS).contains(&ttl_seconds) {
+        return pos_display_error_response(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::WalletInvoiceMalformed,
+        );
+    }
+
+    if let Err(code) = validate_pos_display_invoice(&req.invoice, req.amount_sats) {
+        return pos_display_error_response(StatusCode::BAD_REQUEST, code);
+    }
+
+    let shop_name = match req.shop_name.as_deref() {
+        None => None,
+        Some(raw) => match validate_pos_display_shop_name(raw) {
+            Ok(clean) => Some(clean),
+            Err(code) => return pos_display_error_response(StatusCode::BAD_REQUEST, code),
+        },
+    };
+
+    let fiat_currency = match req.fiat_currency {
+        None => None,
+        Some(cur) => {
+            if cur.len() != 3 || !cur.bytes().all(|b| b.is_ascii_uppercase()) {
+                return pos_display_error_response(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::WalletInvoiceMalformed,
+                );
+            }
+            Some(cur)
+        }
+    };
+
+    if let Some(fm) = req.fiat_major {
+        if !(1..=POS_DISPLAY_MAX_FIAT_MAJOR).contains(&fm) {
+            return pos_display_error_response(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::WalletInvoiceMalformed,
+            );
+        }
+    }
+
+    let now = state.clock.now_unix();
+    let expires_at_unix = now.saturating_add(ttl_seconds as i64);
+
+    let Ok(mut store) = state.pos_display_sessions.lock() else {
+        return pos_display_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        );
+    };
+    store.prune_expired(now);
+
+    // Enforce max 5 concurrent active sessions per creator_pubkey (evicting oldest for same creator)
+    loop {
+        let mut creator_keys: Vec<(i64, String)> = store
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.creator_pubkey == caller_pk)
+            .map(|(k, s)| (s.created_at_unix, k.clone()))
+            .collect();
+        if creator_keys.len() < POS_DISPLAY_MAX_ACTIVE_PER_CREATOR {
+            break;
+        }
+        creator_keys.sort();
+        if let Some((_, oldest_tok)) = creator_keys.first() {
+            store.sessions.remove(oldest_tok);
+        } else {
+            break;
+        }
+    }
+
+    if store.sessions.len() >= POS_DISPLAY_MAX_GLOBAL_SESSIONS {
+        return pos_display_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RelayRateLimited,
+        );
+    }
+
+    let mut token = generate_pos_display_token(state.entropy.as_ref());
+    for _ in 0..4 {
+        if !store.sessions.contains_key(&token) {
+            break;
+        }
+        token = generate_pos_display_token(state.entropy.as_ref());
+    }
+    if store.sessions.contains_key(&token) {
+        return pos_display_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        );
+    }
+
+    store.sessions.insert(
+        token.clone(),
+        PosDisplaySession {
+            creator_pubkey: caller_pk,
+            shop_pubkey,
+            status: PosSessionStatus::Pending,
+            amount_sats: req.amount_sats,
+            invoice: Some(req.invoice),
+            created_at_unix: now,
+            expires_at_unix,
+            settled_at_unix: None,
+            shop_name,
+            fiat_currency,
+            fiat_major: req.fiat_major,
+        },
+    );
+
+    pos_display_json_response(
+        StatusCode::CREATED,
+        serde_json::json!({
+            "token": token,
+            "status": PosSessionStatus::Pending.as_str(),
+            "expires_at_unix": expires_at_unix,
+        }),
+    )
+}
+
+/// Endpoint 2 — `GET /api/v1/pos-display/sessions/{token}` (Unauthenticated Read-Only Poll, `SEC-P4S6-SPEC-05`).
+async fn pos_display_get_handler(
+    State(state): State<Arc<RelayAppState>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    let ip_key = extract_public_discovery_ip_key(&headers, connect_info.map(|Extension(ci)| ci));
+    let now = state.clock.now_unix();
+    let allowed = state
+        .pos_display_ip_limiter
+        .lock()
+        .is_ok_and(|mut lim| lim.try_consume(&ip_key, now));
+    if !allowed {
+        return pos_display_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RelayRateLimited,
+        );
+    }
+
+    if !is_valid_pos_display_token(&token) {
+        return pos_display_uniform_not_found();
+    }
+
+    let snapshot = {
+        let Ok(mut store) = state.pos_display_sessions.lock() else {
+            return pos_display_uniform_not_found();
+        };
+        store.prune_expired(now);
+        store.sessions.get(&token).map(|s| {
+            let invoice = if s.status == PosSessionStatus::Paid {
+                None
+            } else {
+                s.invoice.clone()
+            };
+            (
+                s.creator_pubkey.clone(),
+                s.shop_pubkey.clone(),
+                s.status,
+                s.amount_sats,
+                invoice,
+                s.expires_at_unix,
+                s.shop_name.clone(),
+                s.fiat_currency.clone(),
+                s.fiat_major,
+            )
+        })
+    };
+
+    let Some((
+        creator_pk,
+        shop_pk,
+        status,
+        amount_sats,
+        invoice,
+        expires_at_unix,
+        shop_name,
+        fiat_currency,
+        fiat_major,
+    )) = snapshot
+    else {
+        return pos_display_uniform_not_found();
+    };
+
+    // Live Revocation / Ban Re-Verification on EVERY `GET` (`SEC-P4S6-SPEC-05`)!
+    if !state
+        .is_pos_session_still_authorized(&creator_pk, &shop_pk)
+        .await
+    {
+        if let Ok(mut store) = state.pos_display_sessions.lock() {
+            store.sessions.remove(&token);
+        }
+        return pos_display_uniform_not_found();
+    }
+
+    pos_display_json_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "status": status.as_str(),
+            "amount_sats": amount_sats,
+            "invoice": invoice,
+            "expires_at_unix": expires_at_unix,
+            "shop_name": shop_name,
+            "fiat_currency": fiat_currency,
+            "fiat_major": fiat_major,
+        }),
+    )
+}
+
+/// Endpoint 3a — `POST /api/v1/pos-display/sessions/{token}/settle` (`SEC-P4S6-SPEC-05`).
+async fn pos_display_settle_handler(
+    State(state): State<Arc<RelayAppState>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body_sha = sha256_hex(&body);
+    let expected_path = format!("/api/v1/pos-display/sessions/{token}/settle");
+    let (caller_pk, _roles) = match authenticate_nip98_for_origin(
+        &headers,
+        &state,
+        &state.relay_https_origin,
+        "POST",
+        &expected_path,
+        Some(&body_sha),
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => return attach_pos_display_headers(err.into_response()),
+    };
+
+    if !is_valid_pos_display_token(&token) {
+        return pos_display_uniform_not_found();
+    }
+
+    let now = state.clock.now_unix();
+    let owner_pair = {
+        let Ok(mut store) = state.pos_display_sessions.lock() else {
+            return pos_display_uniform_not_found();
+        };
+        store.prune_expired(now);
+        store
+            .sessions
+            .get(&token)
+            .map(|s| (s.creator_pubkey.clone(), s.shop_pubkey.clone()))
+    };
+
+    let Some((creator_pk, shop_pk)) = owner_pair else {
+        return pos_display_uniform_not_found();
+    };
+
+    if !state
+        .can_caller_mutate_pos_session(&caller_pk, &creator_pk, &shop_pk)
+        .await
+    {
+        return pos_display_uniform_not_found();
+    }
+
+    let Ok(mut store) = state.pos_display_sessions.lock() else {
+        return pos_display_uniform_not_found();
+    };
+    store.prune_expired(now);
+    let Some(session) = store.sessions.get_mut(&token) else {
+        return pos_display_uniform_not_found();
+    };
+    if session.creator_pubkey != creator_pk || session.shop_pubkey != shop_pk {
+        return pos_display_uniform_not_found();
+    }
+
+    if session.status != PosSessionStatus::Paid {
+        session.status = PosSessionStatus::Paid;
+        if let Some(mut inv) = session.invoice.take() {
+            zeroize_string(&mut inv);
+        }
+        session.settled_at_unix = Some(now);
+        session.expires_at_unix = session
+            .expires_at_unix
+            .min(now.saturating_add(POS_DISPLAY_PAID_GRACE_SECONDS));
+    }
+    let next_expires_at = session.expires_at_unix;
+
+    pos_display_json_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "token": token,
+            "status": PosSessionStatus::Paid.as_str(),
+            "expires_at_unix": next_expires_at,
+        }),
+    )
+}
+
+/// Endpoint 3b — `DELETE /api/v1/pos-display/sessions/{token}` (`SEC-P4S6-SPEC-05`).
+async fn pos_display_delete_handler(
+    State(state): State<Arc<RelayAppState>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let expected_path = format!("/api/v1/pos-display/sessions/{token}");
+    let (caller_pk, _roles) = match authenticate_nip98_for_origin(
+        &headers,
+        &state,
+        &state.relay_https_origin,
+        "DELETE",
+        &expected_path,
+        None,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => return attach_pos_display_headers(err.into_response()),
+    };
+
+    if !is_valid_pos_display_token(&token) {
+        return pos_display_uniform_not_found();
+    }
+
+    let now = state.clock.now_unix();
+    let owner_pair = {
+        let Ok(mut store) = state.pos_display_sessions.lock() else {
+            return pos_display_uniform_not_found();
+        };
+        store.prune_expired(now);
+        store
+            .sessions
+            .get(&token)
+            .map(|s| (s.creator_pubkey.clone(), s.shop_pubkey.clone()))
+    };
+
+    let Some((creator_pk, shop_pk)) = owner_pair else {
+        return pos_display_uniform_not_found();
+    };
+
+    if !state
+        .can_caller_mutate_pos_session(&caller_pk, &creator_pk, &shop_pk)
+        .await
+    {
+        return pos_display_uniform_not_found();
+    }
+
+    let Ok(mut store) = state.pos_display_sessions.lock() else {
+        return pos_display_uniform_not_found();
+    };
+    store.prune_expired(now);
+    let matches_owner = store
+        .sessions
+        .get(&token)
+        .is_some_and(|s| s.creator_pubkey == creator_pk && s.shop_pubkey == shop_pk);
+    if !matches_owner {
+        return pos_display_uniform_not_found();
+    }
+    store.sessions.remove(&token);
+
+    (StatusCode::NO_CONTENT, pos_display_security_headers()).into_response()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::startup_preflight::{
+        DEFAULT_LNURL_MAX_SENDABLE_MSATS, DEFAULT_LNURL_MIN_SENDABLE_MSATS,
+    };
     use core_protocol_engine::nip42::RelayBootConfig;
     use core_types::DirectoryCard7Fields;
+    use std::collections::BTreeSet;
     use test_doubles::{SeededDeterministicRng, VirtualClock};
 
     #[tokio::test]
@@ -4441,6 +5298,8 @@ mod tests {
                 public_classroom_preview_refs: vec![],
             },
             lnurl_profile: None,
+            lnurl_min_sendable_msats: DEFAULT_LNURL_MIN_SENDABLE_MSATS,
+            lnurl_max_sendable_msats: DEFAULT_LNURL_MAX_SENDABLE_MSATS,
         };
         let state = RelayAppState::try_new(pool, cfg, clock, rng, "t-cr07")
             .await
@@ -4471,5 +5330,264 @@ mod tests {
         assert_eq!(guard.len(), 1);
         assert!(!guard.contains_key(&merchant_a));
         assert!(guard.contains_key(&merchant_b));
+    }
+
+    fn strip_sql_comments(sql: &str) -> String {
+        sql.lines()
+            .map(|line| match line.find("--") {
+                Some(idx) => &line[..idx],
+                None => line,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn split_top_level_commas(body: &str) -> Vec<String> {
+        let mut items = Vec::new();
+        let mut cur = String::new();
+        let mut depth = 0usize;
+        for ch in body.chars() {
+            match ch {
+                '(' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    cur.push(ch);
+                }
+                ',' if depth == 0 => {
+                    let trimmed = cur.trim();
+                    if !trimmed.is_empty() {
+                        items.push(trimmed.to_string());
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+        let trimmed = cur.trim();
+        if !trimmed.is_empty() {
+            items.push(trimmed.to_string());
+        }
+        items
+    }
+
+    struct ParsedSchema {
+        tables: BTreeMap<String, Vec<(String, bool)>>,
+        indexes: BTreeSet<String>,
+        table_constraints: BTreeMap<String, Vec<String>>,
+    }
+
+    fn parse_migration_ddl(combined_sql: &str) -> ParsedSchema {
+        let cleaned = strip_sql_comments(combined_sql);
+        let mut tables: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
+        let mut indexes: BTreeSet<String> = BTreeSet::new();
+        let mut table_constraints: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+        for raw_stmt in cleaned.split(';') {
+            let stmt = raw_stmt.trim();
+            if stmt.is_empty() {
+                continue;
+            }
+            let upper = stmt.to_ascii_uppercase();
+            if upper.starts_with("CREATE TABLE") {
+                let open = stmt.find('(').unwrap();
+                let close = stmt.rfind(')').unwrap();
+                let header_tokens: Vec<&str> = stmt[..open].split_whitespace().collect();
+                let table_name = (*header_tokens.last().unwrap()).to_ascii_lowercase();
+                let body = &stmt[open + 1..close];
+                let mut cols = Vec::new();
+                let mut constraints = Vec::new();
+                for item in split_top_level_commas(body) {
+                    let item_upper = item.to_ascii_uppercase();
+                    if item_upper.starts_with("PRIMARY KEY")
+                        || item_upper.starts_with("UNIQUE")
+                        || item_upper.starts_with("FOREIGN KEY")
+                        || item_upper.starts_with("CHECK")
+                    {
+                        let normalized = item.split_whitespace().collect::<Vec<_>>().join(" ");
+                        constraints.push(normalized);
+                    } else {
+                        let col_name = item
+                            .split_whitespace()
+                            .next()
+                            .unwrap()
+                            .to_ascii_lowercase();
+                        let not_null = item_upper.contains("NOT NULL");
+                        cols.push((col_name, not_null));
+                    }
+                }
+                tables.insert(table_name.clone(), cols);
+                table_constraints.insert(table_name, constraints);
+            } else if upper.starts_with("ALTER TABLE") {
+                let tokens: Vec<&str> = stmt.split_whitespace().collect();
+                let table_name = tokens[2].to_ascii_lowercase();
+                let add_col_idx = tokens
+                    .iter()
+                    .position(|t| t.eq_ignore_ascii_case("COLUMN"))
+                    .unwrap();
+                let mut name_idx = add_col_idx + 1;
+                if tokens
+                    .get(name_idx)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("IF"))
+                {
+                    // Skip `IF NOT EXISTS`
+                    name_idx += 3;
+                }
+                let col_name = tokens[name_idx].to_ascii_lowercase();
+                let not_null = upper.contains("NOT NULL");
+                tables
+                    .entry(table_name)
+                    .or_default()
+                    .push((col_name, not_null));
+            } else if upper.starts_with("CREATE INDEX") {
+                let tokens: Vec<&str> = stmt.split_whitespace().collect();
+                let on_idx = tokens
+                    .iter()
+                    .position(|t| t.eq_ignore_ascii_case("ON"))
+                    .unwrap();
+                let idx_name = tokens[on_idx - 1].to_ascii_lowercase();
+                indexes.insert(idx_name);
+            }
+        }
+
+        ParsedSchema {
+            tables,
+            indexes,
+            table_constraints,
+        }
+    }
+
+    #[test]
+    fn cr_p4s5_09_sqlite_and_postgres_0001_0002_migrations_have_verbatim_9_table_9_index_parity() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let sqlite_0001 =
+            std::fs::read_to_string(repo_root.join("migrations/relay_sqlite/0001_initial_schema.sql"))
+                .unwrap();
+        let sqlite_0002 = std::fs::read_to_string(
+            repo_root.join("migrations/relay_sqlite/0002_handles_profiles_and_zaps.sql"),
+        )
+        .unwrap();
+        let pg_0001 = std::fs::read_to_string(
+            repo_root.join("migrations/relay_postgres/0001_initial_schema.sql"),
+        )
+        .unwrap();
+        let pg_0002 = std::fs::read_to_string(
+            repo_root.join("migrations/relay_postgres/0002_handles_profiles_and_zaps.sql"),
+        )
+        .unwrap();
+
+        let sqlite_combined = format!("{sqlite_0001}\n{sqlite_0002}");
+        let pg_combined = format!("{pg_0001}\n{pg_0002}");
+
+        let sqlite_schema = parse_migration_ddl(&sqlite_combined);
+        let pg_schema = parse_migration_ddl(&pg_combined);
+
+        let expected_tables: BTreeSet<String> = [
+            "community_members",
+            "nostr_events",
+            "blossom_blobs",
+            "blossom_denylist",
+            "backup_tombstone_ledger",
+            "moderation_audit_log",
+            "community_handles",
+            "released_handle_cooldowns",
+            "zap_receipt_payments",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let expected_indexes: BTreeSet<String> = [
+            "idx_nostr_events_created",
+            "idx_nostr_events_kind",
+            "idx_nostr_events_scope",
+            "idx_nostr_events_expiration",
+            "idx_blossom_class_created",
+            "idx_community_handles_confusable",
+            "idx_community_handles_pubkey",
+            "idx_released_cooldowns_confusable",
+            "idx_zap_receipt_payments_target",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let sqlite_table_names: BTreeSet<String> = sqlite_schema.tables.keys().cloned().collect();
+        let pg_table_names: BTreeSet<String> = pg_schema.tables.keys().cloned().collect();
+        assert_eq!(sqlite_table_names, expected_tables);
+        assert_eq!(pg_table_names, expected_tables);
+        assert_eq!(sqlite_schema.indexes, expected_indexes);
+        assert_eq!(pg_schema.indexes, expected_indexes);
+
+        // Column names & NOT NULL parity across all 9 tables (including 0002 ALTER TABLE column!)
+        for table in &expected_tables {
+            assert_eq!(
+                sqlite_schema.tables.get(table),
+                pg_schema.tables.get(table),
+                "column/NOT NULL mismatch on table {table}"
+            );
+            assert_eq!(
+                sqlite_schema.table_constraints.get(table),
+                pg_schema.table_constraints.get(table),
+                "table-level constraint mismatch on table {table}"
+            );
+        }
+        assert!(
+            pg_schema
+                .table_constraints
+                .get("backup_tombstone_ledger")
+                .unwrap()
+                .iter()
+                .any(|c| c == "PRIMARY KEY (artifact_type, artifact_id)")
+        );
+
+        // Zero SQLite-only syntax in PostgreSQL migrations (strip string literals so `'blob'` in CHECK doesn't match `BLOB` type!)
+        let pg_no_comments = strip_sql_comments(&pg_combined);
+        let mut pg_no_strings = String::with_capacity(pg_no_comments.len());
+        let mut in_single_quote = false;
+        for ch in pg_no_comments.chars() {
+            if ch == '\'' {
+                in_single_quote = !in_single_quote;
+                pg_no_strings.push(' ');
+            } else if !in_single_quote {
+                pg_no_strings.push(ch);
+            }
+        }
+        let pg_tokens: Vec<&str> = pg_no_strings
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|t| !t.is_empty())
+            .collect();
+        for forbidden in ["BLOB", "AUTOINCREMENT", "PRAGMA"] {
+            assert!(
+                !pg_tokens.iter().any(|t| t.eq_ignore_ascii_case(forbidden)),
+                "forbidden SQLite token {forbidden} found in relay_postgres migrations"
+            );
+        }
+
+        // Mandatory PostgreSQL CHECK constraints & BYTEA payload type
+        let pg_norm = pg_no_comments.split_whitespace().collect::<Vec<_>>().join(" ");
+        for required in [
+            "CHECK (kind NOT IN (22242, 27235))",
+            "CHECK (storage_class != 'B-2' OR uploader_pubkey IS NULL)",
+            "CHECK (is_banned IN (0, 1))",
+            "CHECK (size_bytes >= 0)",
+            "CHECK (artifact_type IN ('event', 'blob'))",
+            "CHECK (storage_class IN ('A', 'B-1', 'B-2'))",
+            "CHECK (scan_status IN ('CLEAN', 'QUARANTINED', 'MATCH_BLOCKED'))",
+            "CHECK (profile_slot IN ('personal', 'shop'))",
+            "CHECK (status IN ('reserved_pending_backup', 'active'))",
+            "CHECK (amount_msat > 0)",
+            "payload BYTEA NOT NULL",
+        ] {
+            assert!(
+                pg_norm.contains(required),
+                "missing required PostgreSQL DDL clause: {required}"
+            );
+        }
     }
 }

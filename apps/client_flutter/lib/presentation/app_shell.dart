@@ -1299,18 +1299,25 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               mode: BitcoinAmountSheetMode.marketPay,
               recipientTarget: target,
               recipientDisplayName: item.merchantName,
+              recipientPubkey: item.merchantPubkey,
               itemTitle: item.name,
               initialAmountSats: item.priceSats,
               payoutTargetChangedRecently:
                   merchantProfile?.payoutTargetChangedRecently ?? false,
+              relayPayoutTargetUpdatedAtUnix:
+                  merchantProfile?.payoutTargetUpdatedAtUnix,
             );
           },
           onClearSearch: () {
             _marketSearchController.clear();
             setState(() => _marketQuery = '');
           },
-          onOpenProfile: (String pubkey) =>
-              _openPublicProfileSheet(context, pubkey),
+          onOpenProfile: (String pubkey) => _openPublicProfileSheet(
+            context,
+            pubkey,
+            zapScope: 'LOCAL_COMMUNITY',
+            zapOriginScope: 'LOCAL_COMMUNITY',
+          ),
         );
       case AppTab.classroom:
         return ClassroomTabBody(
@@ -1336,9 +1343,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               ? widget.facade.loadPrivateDms()
               : const <PrivateDmMessage>[],
           onZapPost: (String postId) {
-            setState(() {
-              widget.facade.zapTownsquarePost(postId, 21);
-            });
+            _handleTownsquarePostZap(context, postId).ignore();
           },
           onToggleSave: (String postId) {
             setState(() {
@@ -1365,10 +1370,13 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               mode: BitcoinAmountSheetMode.marketPay,
               recipientTarget: authorProfile?.lud16 ?? post.authorName,
               recipientDisplayName: post.authorName,
+              recipientPubkey: post.authorPubkey,
               itemTitle: post.discountBadge ?? 'Community Deal',
               initialAmountSats: 2100,
               payoutTargetChangedRecently:
                   authorProfile?.payoutTargetChangedRecently ?? false,
+              relayPayoutTargetUpdatedAtUnix:
+                  authorProfile?.payoutTargetUpdatedAtUnix,
             );
           },
           onBackToCommunity: () {
@@ -1377,8 +1385,18 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               _townsquareFilter = TownsquareFilter.all;
             });
           },
-          onOpenProfile: (String pubkey) =>
-              _openPublicProfileSheet(context, pubkey),
+          onOpenProfile: (String pubkey) {
+            final String activeScopeWire =
+                _townsquareScope == TownsquareScope.international
+                    ? 'PUBLIC_INTERNATIONAL'
+                    : 'LOCAL_COMMUNITY';
+            _openPublicProfileSheet(
+              context,
+              pubkey,
+              zapScope: activeScopeWire,
+              zapOriginScope: activeScopeWire,
+            );
+          },
           onReportPost: (TownsquarePostItem post) => _openReportContentSheet(
             context,
             targetRef: post.id,
@@ -1486,11 +1504,231 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     ).ignore();
   }
 
-  void _openPublicProfileSheet(BuildContext context, String pubkey) {
+  Future<void> _handleTownsquarePostZap(
+    BuildContext context,
+    String postId, {
+    int amountSats = 21,
+  }) async {
+    final List<TownsquarePostItem> feed =
+        widget.facade.loadTownsquareFeed(scope: _townsquareScope);
+    final TownsquarePostItem? post = feed.cast<TownsquarePostItem?>().firstWhere(
+          (TownsquarePostItem? p) => p != null && p.id == postId,
+          orElse: () => null,
+        );
+    final UserProfileModel? authorProfile =
+        (post != null && post.authorPubkey != null)
+            ? widget.facade.loadPublicProfile(post.authorPubkey!)
+            : null;
+    final String postScope = (post?.isInternational ?? false)
+        ? 'PUBLIC_INTERNATIONAL'
+        : 'LOCAL_COMMUNITY';
+
+    WalletOperationResult res;
+    if (post != null &&
+        post.authorPubkey != null &&
+        authorProfile?.lud16 != null &&
+        authorProfile!.lud16!.isNotEmpty) {
+      res = widget.facade.sendNip57Zap(
+        recipientPubkey: post.authorPubkey!,
+        recipientLud16: authorProfile.lud16!,
+        amountSats: amountSats,
+        scope: postScope,
+        originScope: postScope,
+        targetEventId: post.id,
+        channelScope: post.channelScope,
+        relayPayoutTargetUpdatedAtUnix: authorProfile.payoutTargetUpdatedAtUnix,
+      );
+    } else {
+      res = widget.facade.zapTownsquarePost(
+        postId,
+        amountSats,
+        relayPayoutTargetUpdatedAtUnix: authorProfile?.payoutTargetUpdatedAtUnix,
+      );
+    }
+
+    if (res.success) {
+      if (mounted) {
+        setState(() => _lastWalletOperation = res);
+      }
+      return;
+    }
+
+    if (res.requiresPayoutTargetChangeConfirmation &&
+        res.pendingConfirmTargetSha256 != null) {
+      final String pendingHash = res.pendingConfirmTargetSha256!;
+      final String recipientLabel =
+          authorProfile?.displayName ?? post?.authorName ?? 'this recipient';
+      final bool? confirmed = await showDialog<bool>(
+        context: context,
+        builder: (BuildContext dialogContext) {
+          return AlertDialog(
+            key: const Key('post_zap_payout_change_dialog'),
+            backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(22),
+            ),
+            title: const Text(
+              'Payment address changed recently',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                color: BitcoinBabiesTokens.inkPrimary,
+              ),
+            ),
+            content: Text(
+              'The payment address for $recipientLabel changed within the last 72 hours. Verify directly with them before sending $amountSats sats.',
+              style: const TextStyle(
+                fontSize: 13.5,
+                height: 1.4,
+                color: BitcoinBabiesTokens.inkSecondary,
+              ),
+            ),
+            actions: <Widget>[
+              TextButton(
+                key: const Key('post_zap_payout_change_cancel_btn'),
+                style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                key: const Key('post_zap_payout_change_confirm_btn'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: BitcoinBabiesTokens.statusCaution,
+                  foregroundColor: const Color(0xFFFFFFFF),
+                  minimumSize: const Size(44, 44),
+                ),
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('Confirm & Zap'),
+              ),
+            ],
+          );
+        },
+      );
+      if (!mounted || confirmed != true) {
+        return;
+      }
+      final WalletOperationResult retryRes = (post != null &&
+              post.authorPubkey != null &&
+              authorProfile?.lud16 != null &&
+              authorProfile!.lud16!.isNotEmpty)
+          ? widget.facade.sendNip57Zap(
+              recipientPubkey: post.authorPubkey!,
+              recipientLud16: authorProfile.lud16!,
+              amountSats: amountSats,
+              scope: postScope,
+              originScope: postScope,
+              targetEventId: post.id,
+              channelScope: post.channelScope,
+              relayPayoutTargetUpdatedAtUnix:
+                  authorProfile.payoutTargetUpdatedAtUnix,
+              confirmedTargetSha256: pendingHash,
+            )
+          : widget.facade.zapTownsquarePost(
+              postId,
+              amountSats,
+              relayPayoutTargetUpdatedAtUnix:
+                  authorProfile?.payoutTargetUpdatedAtUnix,
+              confirmedTargetSha256: pendingHash,
+            );
+      if (mounted) {
+        setState(() => _lastWalletOperation = retryRes);
+      }
+      if (!retryRes.success && mounted) {
+        _showPostZapErrorSnackBar(context, retryRes);
+      }
+      return;
+    }
+
+    if (mounted) {
+      _showPostZapErrorSnackBar(context, res);
+    }
+  }
+
+  String _friendlyPostZapErrorMessage(WalletOperationResult res) {
+    switch (res.errorCode) {
+      case 'KEYSTORE_UNAVAILABLE':
+        return 'Your phone holds your Bitcoin wallet keys. Open the mobile app to send a zap.';
+      case 'WALLET_BACKUP_REQUIRED':
+        return 'Back up your 12 recovery words and complete the 3-word check first.';
+      case 'WALLET_INSUFFICIENT_BALANCE':
+        return 'Not enough Bitcoin balance for this zap.';
+      case 'PIN_LOCKED_COOLDOWN':
+        return 'Unlock your Spend PIN in Wallet or Settings to confirm sending.';
+      case 'WALLET_DUPLICATE_PAYMENT_GUARD':
+        return 'This exact zap was just sent. Wait a moment to avoid paying twice.';
+      case 'WALLET_PAYOUT_TARGET_RECENTLY_CHANGED':
+        return 'This payment address changed within the last 72 hours. Double-check directly with the recipient before sending.';
+      case 'WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED':
+      case 'WALLET_LNURL_SSRF_BLOCKED':
+        return 'That payment address cannot be reached safely. Please verify the address.';
+      case 'RELAY_SCOPE_LEAK_BLOCKED':
+        return 'Community privacy protection kept this local zap inside your community.';
+      case 'WALLET_SSP_UNREACHABLE':
+      case 'RELAY_UNREACHABLE':
+        return 'Could not reach the recipient payment server right now. Please try again shortly.';
+      case 'WALLET_ZAP_RECEIPT_INVALID':
+      case 'WALLET_INVOICE_MALFORMED':
+      case 'WALLET_INVOICE_EXPIRED':
+      case 'WALLET_PAYMENT_TARGET_MISMATCH':
+        return 'Could not verify this payment request. Please check the recipient and try again.';
+      case 'PROFILE_METADATA_INVALID':
+        return 'Could not verify this recipient right now. Please try again.';
+      case 'ZERO_GPS_VIOLATION':
+        return 'For your privacy, exact location coordinates and map links are not allowed.';
+      default:
+        return 'Could not complete zap right now. Please try again.';
+    }
+  }
+
+  void _showPostZapErrorSnackBar(
+    BuildContext context,
+    WalletOperationResult res,
+  ) {
+    final String friendly = _friendlyPostZapErrorMessage(res);
+    final String? traceId = res.traceId?.trim();
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          key: const Key('post_zap_error_snackbar'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(friendly),
+              if (traceId != null && traceId.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 2),
+                Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: Text(
+                    'trace_id: $traceId',
+                    key: const Key('post_zap_error_trace_id'),
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+  }
+
+  void _openPublicProfileSheet(
+    BuildContext context,
+    String pubkey, {
+    String zapScope = 'LOCAL_COMMUNITY',
+    String? zapOriginScope,
+  }) {
+    final String effectiveOrigin = zapOriginScope ?? zapScope;
     showPublicProfileSheet(
       context: context,
       facade: widget.facade,
       initialPubkey: pubkey,
+      zapScope: zapScope,
+      zapOriginScope: effectiveOrigin,
       onMessageProfile: (UserProfileModel profile) {
         _openPrivateDmsSheet(context, initialPeerPubkey: profile.pubkey);
       },
@@ -1502,8 +1740,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           mode: BitcoinAmountSheetMode.profileZap,
           recipientTarget: profile.lud16 ?? profile.displayName,
           recipientDisplayName: profile.displayName,
+          recipientPubkey: profile.pubkey,
+          zapScope: zapScope,
+          zapOriginScope: effectiveOrigin,
           initialAmountSats: 1500,
           payoutTargetChangedRecently: profile.payoutTargetChangedRecently,
+          relayPayoutTargetUpdatedAtUnix: profile.payoutTargetUpdatedAtUnix,
         );
       },
       onReportProfile: (UserProfileModel profile) {
@@ -1580,13 +1822,23 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       context: context,
       facade: widget.facade,
       onPayContact: (WalletContactItem contact) {
+        final UserProfileModel? contactProfile = contact.pubkey != null
+            ? widget.facade.loadPublicProfile(contact.pubkey!)
+            : null;
         _openAmountSheet(
           context,
           snapshot: widget.facade.loadHomeSnapshot(),
           mode: BitcoinAmountSheetMode.profileZap,
           recipientTarget: contact.lud16,
           recipientDisplayName: contact.displayName,
+          recipientPubkey: contact.pubkey,
+          zapScope: 'LOCAL_COMMUNITY',
+          zapOriginScope: 'LOCAL_COMMUNITY',
           initialAmountSats: 1500,
+          payoutTargetChangedRecently:
+              contactProfile?.payoutTargetChangedRecently ?? false,
+          relayPayoutTargetUpdatedAtUnix:
+              contactProfile?.payoutTargetUpdatedAtUnix,
         );
       },
       onOpenProfile: (String pubkey) =>
@@ -1638,6 +1890,13 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     required BitcoinAmountSheetMode mode,
     String? recipientTarget,
     String? recipientDisplayName,
+    String? recipientPubkey,
+    String? zapScope,
+    String? zapOriginScope,
+    String? zapTargetEventId,
+    String? zapTargetAddress,
+    String? zapChannelScope,
+    int? relayPayoutTargetUpdatedAtUnix,
     String? itemTitle,
     int? initialAmountSats,
     bool initialOnChainTab = false,
@@ -1650,6 +1909,13 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       snapshot: snapshot,
       recipientTarget: recipientTarget,
       recipientDisplayName: recipientDisplayName,
+      recipientPubkey: recipientPubkey,
+      zapScope: zapScope,
+      zapOriginScope: zapOriginScope,
+      zapTargetEventId: zapTargetEventId,
+      zapTargetAddress: zapTargetAddress,
+      zapChannelScope: zapChannelScope,
+      relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
       itemTitle: itemTitle,
       initialAmountSats: initialAmountSats,
       initialOnChainTab: initialOnChainTab,

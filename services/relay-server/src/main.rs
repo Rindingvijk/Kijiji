@@ -7,7 +7,7 @@ use core_ports::{ClockPort, EntropyPort};
 use core_protocol_engine::nip42::RelayBootConfig;
 use core_types::{DirectoryCard7Fields, ErrorCode};
 use relay_server::{
-    startup_preflight::RelayServerConfig,
+    startup_preflight::{parse_lnurl_env_config, RelayServerConfig},
     ws_transport::{build_router, init_sqlite_pool, RelayAppState},
 };
 use std::env;
@@ -36,7 +36,7 @@ impl EntropyPort for OsCsprngEntropy {
     }
 }
 
-fn emit_boot_error(code: ErrorCode, detail: &str) {
+fn emit_boot_error(code: ErrorCode, detail: &'static str) {
     let payload = serde_json::json!({
         "level": "ERROR",
         "module_boundary": "relay-server::main",
@@ -66,13 +66,30 @@ async fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     };
-    if db_url.trim().is_empty() || db_url.contains(":memory:") {
+    let db_url_lower = db_url.to_ascii_lowercase();
+    if db_url.trim().is_empty()
+        || db_url_lower.contains(":memory:")
+        || db_url_lower.contains("mode=memory")
+    {
         emit_boot_error(
             ErrorCode::RelayFailClosedMisconfigured,
-            "ephemeral SQLite :memory: URL forbidden in production binary",
+            "ephemeral SQLite :memory: / mode=memory URL forbidden in production binary",
         );
         return ExitCode::FAILURE;
     }
+
+    // SEC-P4S5-CODE-06 (d) & SEC-P4S6-SPEC-06: Fail closed on any partial/malformed PCA_LNURL_*
+    // BEFORE DB init or TcpListener::bind; NEVER echo raw environment values to stderr!
+    let parsed_lnurl = match parse_lnurl_env_config(|k| env::var(k).ok(), "boot") {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            emit_boot_error(
+                e.code,
+                "invalid PCA_LNURL_* environment configuration (fail-closed pre-bind exit)",
+            );
+            return ExitCode::FAILURE;
+        }
+    };
 
     let cfg = RelayServerConfig {
         community_slug: env::var("PCA_COMMUNITY_SLUG").unwrap_or_default(),
@@ -101,7 +118,9 @@ async fn main() -> ExitCode {
             local_currency: env::var("PCA_LOCAL_CURRENCY").unwrap_or_else(|_| "KES".to_string()),
             public_classroom_preview_refs: vec![],
         },
-        lnurl_profile: None,
+        lnurl_profile: parsed_lnurl.profile,
+        lnurl_min_sendable_msats: parsed_lnurl.min_sendable_msats,
+        lnurl_max_sendable_msats: parsed_lnurl.max_sendable_msats,
     };
 
     let pool = match init_sqlite_pool(&db_url).await {

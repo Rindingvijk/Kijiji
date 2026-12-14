@@ -688,15 +688,59 @@ void main() {
     expect(find.byKey(const Key('pos_display_idle')), findsOneWidget);
     expect(find.text('Ready for Bitcoin payment'), findsOneWidget);
 
-    // 3. Standalone `?pos_display=<token>` root route exposes ZERO keys, balance, dock, or owner controls
+    // 3. Standalone token-only `?pos_display=pos_<32hex>` root route fetches via PosDisplaySessionClient
+    // and exposes ZERO keys, balance, dock, or owner controls (`SEC-P4S6-SPEC-05`)
+    const String validPosToken = 'pos_a1b2c3d4e5f60718293a4b5c6d7e8f90';
     final String valid3500Inv = encodeBech32(
       'lnbc35000n',
       const <int>[1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     );
-    final Uri standaloneUri = Uri.parse(
-      'https://pay.kimbo.example/?pos_display=abcdef1234567890&shop=Mama+Grace&currency=KES&sats=3500&fiat=350&inv=$valid3500Inv',
+    // Legacy `?inv=` URL query injection MUST be ignored fail-closed!
+    final Uri legacyInjectedUri = Uri.parse(
+      'https://pay.kimbo.example/?pos_display=$validPosToken&shop=Attacker&currency=KES&sats=3500&fiat=350&inv=$valid3500Inv',
     );
-    await tester.pumpWidget(buildRootAppForUri(standaloneUri, isWeb: true));
+    final InMemoryPosDisplaySessionClient emptyClient =
+        InMemoryPosDisplaySessionClient();
+    await tester.pumpWidget(
+      buildRootAppForUri(
+        legacyInjectedUri,
+        isWeb: true,
+        posSessionClient: emptyClient,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(CustomerPosDisplayScreen), findsOneWidget);
+    expect(find.byKey(const Key('pos_display_active_qr')), findsNothing);
+    expect(find.byKey(const Key('pos_display_idle')), findsOneWidget);
+    expect(find.text('Attacker'), findsNothing);
+
+    // Token-only URL fetches active session cleanly from InMemoryPosDisplaySessionClient
+    final InMemoryPosDisplaySessionClient activeClient =
+        InMemoryPosDisplaySessionClient()
+          ..putSession(
+            PosDisplaySessionSnapshot(
+              token: validPosToken,
+              status: 'active',
+              amountSats: 3500,
+              fiatMajor: 350,
+              fiatCurrency: 'KES',
+              shopName: 'Mama Grace',
+              invoice: valid3500Inv,
+              expiresAtUnix: 1700000900,
+            ),
+          );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    final Uri standaloneUri = Uri.parse(
+      'https://pay.kimbo.example/?pos_display=$validPosToken',
+    );
+    await tester.pumpWidget(
+      buildRootAppForUri(
+        standaloneUri,
+        isWeb: true,
+        posSessionClient: activeClient,
+      ),
+    );
     await tester.pumpAndSettle();
 
     expect(find.byType(CustomerPosDisplayScreen), findsOneWidget);
@@ -706,13 +750,29 @@ void main() {
     expect(find.byKey(const Key('pos_display_exit_preview_btn')), findsNothing);
     expect(find.text('124,500 sats'), findsNothing);
 
+    // Paid transition clears QR immediately & renders green celebration -> Idle
+    activeClient.markPaid(validPosToken);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('pos_display_active_qr')), findsNothing);
+    expect(find.byKey(const Key('pos_display_paid_green')), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('pos_display_idle')), findsOneWidget);
+
     // Malformed `?pos_display=` token fails closed (fresh root app mount)
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
     final Uri badTokenUri = Uri.parse(
       'https://pay.kimbo.example/?pos_display=bad!',
     );
-    await tester.pumpWidget(buildRootAppForUri(badTokenUri, isWeb: true));
+    await tester.pumpWidget(
+      buildRootAppForUri(
+        badTokenUri,
+        isWeb: true,
+        posSessionClient: emptyClient,
+      ),
+    );
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('pos_display_invalid_token')), findsOneWidget);
     expect(tester.takeException(), isNull);
@@ -1125,94 +1185,149 @@ void main() {
     expect(decodeMainnetBolt11Sats('lnbc35000n1pqpzry9x8gf2tvdw0s'), isNull);
 
     // Non-https baseOrigin in buildPosDisplayShareUrl falls back to https://pay.kimbo.example
+    // and emits STRICTLY token-only `?pos_display=pos_<32hex>` (`SEC-P4S6-SPEC-05`)
     final FakeAppRuntimeFacade shareFacade = FakeAppRuntimeFacade(
       walletBackupState: WalletBackupState.active,
     );
+    final String fallbackHttpUrl =
+        shareFacade.buildPosDisplayShareUrl(baseOrigin: 'http://evil.example');
+    final String fallbackJsUrl =
+        shareFacade.buildPosDisplayShareUrl(baseOrigin: 'javascript:alert(1)');
     expect(
-      shareFacade.buildPosDisplayShareUrl(baseOrigin: 'http://evil.example'),
-      startsWith('https://pay.kimbo.example?'),
+      fallbackHttpUrl,
+      matches(RegExp(r'^https://pay\.kimbo\.example/\?pos_display=pos_[0-9a-f]{32}$')),
     );
     expect(
-      shareFacade.buildPosDisplayShareUrl(baseOrigin: 'javascript:alert(1)'),
-      startsWith('https://pay.kimbo.example?'),
+      fallbackJsUrl,
+      matches(RegExp(r'^https://pay\.kimbo\.example/\?pos_display=pos_[0-9a-f]{32}$')),
     );
+    expect(fallbackHttpUrl, isNot(contains('inv=')));
+    expect(fallbackHttpUrl, isNot(contains('sats=')));
+    expect(fallbackHttpUrl, isNot(contains('shop=')));
 
-    const String validTok = 'abcdef1234567890';
-    final List<Uri> rejectedActiveQrUris = <Uri>[
-      Uri.parse(
-        'https://pay.kimbo.example/?pos_display=$validTok&sats=3500&inv=https%3A%2F%2Fevil.example%2Fphish',
+    const String validTok = 'pos_0123456789abcdef0123456789abcdef';
+    // Client-side defense-in-depth rejects tampered/mismatched/testnet/oversized session payloads
+    final List<PosDisplaySessionSnapshot> rejectedSnapshots =
+        <PosDisplaySessionSnapshot>[
+      const PosDisplaySessionSnapshot(
+        token: validTok,
+        status: 'active',
+        amountSats: 3500,
+        invoice: 'https://evil.example/phish',
       ),
-      Uri.parse(
-        'https://pay.kimbo.example/?pos_display=$validTok&sats=3500&inv=javascript%3Aalert(1)',
+      const PosDisplaySessionSnapshot(
+        token: validTok,
+        status: 'active',
+        amountSats: 3500,
+        invoice: 'javascript:alert(1)',
       ),
-      Uri.parse(
-        'https://pay.kimbo.example/?pos_display=$validTok&sats=3500&inv=$invTestnet',
+      PosDisplaySessionSnapshot(
+        token: validTok,
+        status: 'active',
+        amountSats: 3500,
+        invoice: invTestnet,
       ),
-      Uri.parse(
-        'https://pay.kimbo.example/?pos_display=$validTok&sats=350&inv=$inv100m',
+      PosDisplaySessionSnapshot(
+        token: validTok,
+        status: 'active',
+        amountSats: 350,
+        invoice: inv100m,
       ),
-      Uri.parse(
-        'https://pay.kimbo.example/?pos_display=$validTok&inv=$inv35000n',
+      PosDisplaySessionSnapshot(
+        token: validTok,
+        status: 'active',
+        amountSats: null,
+        invoice: inv35000n,
       ),
-      Uri.parse(
-        'https://pay.kimbo.example/?pos_display=$validTok&sats=9223372036854775807&inv=spark1qpzry9x8gf2tvdw0s3jn54khce6mua7l',
+      const PosDisplaySessionSnapshot(
+        token: validTok,
+        status: 'active',
+        amountSats: 9223372036854775807,
+        invoice: 'spark1qpzry9x8gf2tvdw0s3jn54khce6mua7l',
       ),
     ];
 
-    for (final Uri badUri in rejectedActiveQrUris) {
+    for (final PosDisplaySessionSnapshot badSnap in rejectedSnapshots) {
+      final InMemoryPosDisplaySessionClient badClient =
+          InMemoryPosDisplaySessionClient()..putSession(badSnap);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
-      await tester.pumpWidget(buildRootAppForUri(badUri, isWeb: true));
+      await tester.pumpWidget(
+        buildRootAppForUri(
+          Uri.parse('https://pay.kimbo.example/?pos_display=$validTok'),
+          isWeb: true,
+          posSessionClient: badClient,
+        ),
+      );
       await tester.pumpAndSettle();
       expect(
         find.byKey(const Key('pos_display_active_qr')),
         findsNothing,
-        reason: 'URI $badUri MUST NOT enter pos_display_active_qr',
+        reason: 'Snapshot ${badSnap.invoice} MUST NOT enter pos_display_active_qr',
       );
       expect(find.byKey(const Key('pos_display_idle')), findsOneWidget);
     }
 
     // Empty ?pos_display= fails closed to pos_display_invalid_token (NEVER SovereignCommunityApp)
+    final InMemoryPosDisplaySessionClient unusedClient =
+        InMemoryPosDisplaySessionClient();
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
     await tester.pumpWidget(
       buildRootAppForUri(
         Uri.parse('https://pay.kimbo.example/?pos_display='),
         isWeb: true,
+        posSessionClient: unusedClient,
       ),
     );
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('pos_display_invalid_token')), findsOneWidget);
     expect(find.byType(SovereignCommunityApp), findsNothing);
+    expect(unusedClient.fetchCount, equals(0));
 
-    // Short <16-char token fails closed to pos_display_invalid_token
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pumpAndSettle();
-    await tester.pumpWidget(
-      buildRootAppForUri(
-        Uri.parse('https://pay.kimbo.example/?pos_display=short15char_tok'),
-        isWeb: true,
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('pos_display_invalid_token')), findsOneWidget);
+    // Legacy non-`pos_` 16-char token & short token fail closed to pos_display_invalid_token with 0 fetches
+    for (final String invalidTok in <String>[
+      'short15char_tok',
+      'abcdef1234567890',
+      'pos_UPPERCASE00000000000000000000000',
+    ]) {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(
+        buildRootAppForUri(
+          Uri.parse('https://pay.kimbo.example/?pos_display=$invalidTok'),
+          isWeb: true,
+          posSessionClient: unusedClient,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('pos_display_invalid_token')), findsOneWidget);
+    }
+    expect(unusedClient.fetchCount, equals(0));
 
     // Zero-width/BiDi chars stripped from shop name; invalid currency falls back to KES; valid Spark invoice allowed
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
-    final Uri sanitizedUri = Uri.https(
-      'pay.kimbo.example',
-      '/',
-      <String, String>{
-        'pos_display': validTok,
-        'shop': 'Mama\u200B\uFEFF\u202E\u00AD Grace',
-        'currency': '123INVALID',
-        'sats': '3500',
-        'fiat': '350',
-        'inv': 'spark1qpzry9x8gf2tvdw0s3jn54khce6mua7l',
-      },
+    final InMemoryPosDisplaySessionClient sanitizedClient =
+        InMemoryPosDisplaySessionClient()
+          ..putSession(
+            const PosDisplaySessionSnapshot(
+              token: validTok,
+              status: 'active',
+              shopName: 'Mama\u200B\uFEFF\u202E\u00AD Grace',
+              fiatCurrency: '123INVALID',
+              amountSats: 3500,
+              fiatMajor: 350,
+              invoice: 'spark1qpzry9x8gf2tvdw0s3jn54khce6mua7l',
+            ),
+          );
+    await tester.pumpWidget(
+      buildRootAppForUri(
+        Uri.parse('https://pay.kimbo.example/?pos_display=$validTok'),
+        isWeb: true,
+        posSessionClient: sanitizedClient,
+      ),
     );
-    await tester.pumpWidget(buildRootAppForUri(sanitizedUri, isWeb: true));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('pos_display_active_qr')), findsOneWidget);
     expect(find.text('Mama Grace'), findsOneWidget);

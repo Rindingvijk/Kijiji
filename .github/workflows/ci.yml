@@ -1,0 +1,195 @@
+name: Phase 4 R3 Verification Pipeline
+
+on:
+  push:
+    branches: ["master", "main"]
+  pull_request:
+    branches: ["master", "main"]
+
+# Strict least-privilege permissions (zero write scopes, zero secrets in PR CI)
+permissions:
+  contents: read
+
+concurrency:
+  group: pca-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  SQLX_OFFLINE: "true"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Governance, Antigravity Hooks, Rule Caps, Secret Hygiene, DAG-03,
+  #        Workflow SHA-Pinning Self-Audit & PR Blast-Radius Diff-Cap Guard
+  # ---------------------------------------------------------------------------
+  governance-and-hooks:
+    name: "Job 1: Governance, Hooks, Secrets & DAG-03"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository (full history on PR for diff-cap audit)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Setup pinned Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.13.1"
+
+      - name: Run Antigravity lifecycle hook self-tests (.agents/hooks/guard.test.mjs)
+        run: node --test .agents/hooks/guard.test.mjs
+
+      - name: Run production FFI export-table parser self-tests (QA-FT2-06)
+        run: node --test scripts/check_prod_ffi_exports.test.mjs
+
+      - name: Run portable governance, rule-cap, secret, DAG-03 & SHA-pin checks
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_BRANCH_NAME: ${{ github.head_ref }}
+        run: node scripts/check_governance_ci.mjs
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Rust Clippy (Default + Test Harness), Zero-lopdf, Cross-Platform
+  #        Export-Table FFI Audit, cargo-deny & 3x Zero-Flake Rust Test Gate
+  # ---------------------------------------------------------------------------
+  rust-lint-security-and-3x-test:
+    name: "Job 2: Rust Lint, Security, FFI Export Table & 3x Tests"
+    needs: [governance-and-hooks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned Node.js 22 (for check-zero-lopdf & check-prod-ffi-exports)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.13.1"
+
+      - name: Setup pinned Rust toolchain + clippy
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-rust-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-rust-
+
+      - name: Setup pinned just runner
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.59.0"
+
+      - name: Prefetch locked Cargo crates (strictly --locked)
+        run: cargo fetch --locked
+
+      - name: Lint Rust workspace & test-ffi-harness parity (-D warnings)
+        run: just lint-rust
+
+      - name: Verify SEC-P3-03 zero lopdf in services/relay-server
+        run: just check-zero-lopdf
+
+      - name: Verify QA-FT2-06 production FFI export table (ELF/PE/Mach-O, 17 prod / 0 test)
+        run: just check-prod-ffi-exports
+
+      - name: Run cargo-deny policy check against root deny.toml (licenses, bans, sources, advisories)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories licenses bans sources
+          arguments: --locked
+
+      - name: Run Rust test suite 3x consecutively (Pillar R3.5 zero-flake gate)
+        run: |
+          for run in 1 2 3; do
+            echo "=== Rust Test Run ${run}/3 (SQLX_OFFLINE=true, --offline) ==="
+            just test-rust
+          done
+
+  # ---------------------------------------------------------------------------
+  # Job 3: Host FFI cdylib Build, Dart Analyze, 3x Flutter + Live FFI Parity
+  #        Tests & Offline Web Build with SHA-384 SRI + Strict CSP Verification
+  # ---------------------------------------------------------------------------
+  flutter-lint-and-3x-test:
+    name: "Job 3: Flutter Analyze, 3x FFI-Parity Tests & Offline Web SRI"
+    needs: [governance-and-hooks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned Node.js 22 (for Web SHA-384 SRI & CSP verification)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.13.1"
+
+      - name: Setup pinned Rust toolchain (host test-ffi-harness cdylib)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-ffi-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ffi-
+
+      - name: Setup pinned just runner
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.59.0"
+
+      - name: Setup pinned Flutter SDK
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: "3.50.2"
+          channel: "stable"
+          cache: true
+
+      - name: Prefetch locked Cargo crates & Flutter pub dependencies
+        run: |
+          cargo fetch --locked
+          cd apps/client_flutter && flutter pub get --enforce-lockfile
+
+      - name: Build host Rust app-runtime cdylib with test-ffi-harness
+        run: just build-ffi-test-dylib
+
+      - name: Run Dart static analyzer (--fatal-infos)
+        run: just lint-flutter
+
+      - name: Run Flutter test suite 3x consecutively including live Rust FFI parity (0 flakes)
+        run: |
+          for run in 1 2 3; do
+            echo "=== Flutter Test Run ${run}/3 (--no-pub --concurrency=4) ==="
+            just test-flutter-only
+          done
+
+      - name: Build offline Web Companion (--no-web-resources-cdn) & verify SHA-384 SRI + CSP
+        run: just verify-web-build-sri

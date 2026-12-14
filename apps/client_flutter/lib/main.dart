@@ -7,35 +7,26 @@ import 'presentation/screens/customer_pos_display_screen.dart';
 import 'presentation/theme.dart';
 
 /// Builds either the strictly read-only 2nd-screen Customer POS Display (when
-/// launched on Web with `?pos_display=<token>`) or the main [SovereignCommunityApp].
-Widget buildRootAppForUri(Uri baseUri, {required bool isWeb}) {
+/// launched on Web with `?pos_display=pos_<32hex>`) or the main [SovereignCommunityApp].
+///
+/// Security invariant (`SEC-P4S6-SPEC-05`): parses ONLY `pos_display` token and
+/// unconditionally ignores legacy `inv`, `sats`, `fiat`, `currency`, `shop`, or `memo`
+/// URL query parameters so crafted links can never inject an invoice or amount.
+Widget buildRootAppForUri(
+  Uri baseUri, {
+  required bool isWeb,
+  PosDisplaySessionClient? posSessionClient,
+}) {
   if (isWeb && baseUri.queryParameters.containsKey('pos_display')) {
     final String posDisplayToken =
         (baseUri.queryParameters['pos_display'] ?? '').trim();
-    final String? rawShop = baseUri.queryParameters['shop']?.trim();
-    final String shopName =
-        (rawShop != null && rawShop.isNotEmpty) ? rawShop : 'Community Shop';
-    final int? initialSats =
-        int.tryParse(baseUri.queryParameters['sats']?.trim() ?? '');
-    final int? initialFiat =
-        int.tryParse(baseUri.queryParameters['fiat']?.trim() ?? '');
-    final String? rawCurrency = baseUri.queryParameters['currency']?.trim();
-    final String currency =
-        (rawCurrency != null && rawCurrency.isNotEmpty) ? rawCurrency : 'KES';
-    final String? rawInv = baseUri.queryParameters['inv']?.trim();
-    final String? initialInvoice =
-        (rawInv != null && rawInv.isNotEmpty) ? rawInv : null;
 
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       theme: buildBitcoinBabiesTheme(),
       home: CustomerPosDisplayScreen.readOnlyFromToken(
         displayToken: posDisplayToken,
-        shopName: shopName,
-        initialAmountSats: initialSats,
-        initialFiatMajor: initialFiat,
-        fiatCurrency: currency,
-        initialInvoice: initialInvoice,
+        sessionClient: posSessionClient,
       ),
     );
   }

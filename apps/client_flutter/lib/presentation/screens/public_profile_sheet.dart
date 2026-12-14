@@ -14,15 +14,18 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
+import 'bitcoin_amount_sheet.dart';
 
 Future<void> showPublicProfileSheet({
   required BuildContext context,
   required AppRuntimeFacade facade,
   required String initialPubkey,
   required ValueChanged<UserProfileModel> onMessageProfile,
-  required ValueChanged<UserProfileModel> onPayProfile,
+  ValueChanged<UserProfileModel>? onPayProfile,
   required ValueChanged<UserProfileModel> onReportProfile,
   required VoidCallback onFollowChanged,
+  String zapScope = 'LOCAL_COMMUNITY',
+  String? zapOriginScope,
 }) {
   return showRoundedCommunitySheet<void>(
     context: context,
@@ -34,6 +37,8 @@ Future<void> showPublicProfileSheet({
         onPayProfile: onPayProfile,
         onReportProfile: onReportProfile,
         onFollowChanged: onFollowChanged,
+        zapScope: zapScope,
+        zapOriginScope: zapOriginScope,
       );
     },
   );
@@ -45,17 +50,21 @@ class PublicProfileSheet extends StatefulWidget {
     required this.facade,
     required this.initialPubkey,
     required this.onMessageProfile,
-    required this.onPayProfile,
+    this.onPayProfile,
     required this.onReportProfile,
     required this.onFollowChanged,
+    this.zapScope = 'LOCAL_COMMUNITY',
+    this.zapOriginScope,
   });
 
   final AppRuntimeFacade facade;
   final String initialPubkey;
   final ValueChanged<UserProfileModel> onMessageProfile;
-  final ValueChanged<UserProfileModel> onPayProfile;
+  final ValueChanged<UserProfileModel>? onPayProfile;
   final ValueChanged<UserProfileModel> onReportProfile;
   final VoidCallback onFollowChanged;
+  final String zapScope;
+  final String? zapOriginScope;
 
   @override
   State<PublicProfileSheet> createState() => _PublicProfileSheetState();
@@ -91,6 +100,31 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
       _copiedLud16 = false;
       _copiedNpub = false;
     });
+  }
+
+  void _openProfilePayOrZap(BuildContext context, UserProfileModel profile) {
+    final NavigatorState nav = Navigator.of(context);
+    final BuildContext rootContext = nav.context;
+    nav.pop();
+    if (widget.onPayProfile != null) {
+      widget.onPayProfile!(profile);
+      return;
+    }
+    showBitcoinAmountSheet(
+      context: rootContext,
+      mode: BitcoinAmountSheetMode.profileZap,
+      facade: widget.facade,
+      snapshot: widget.facade.loadHomeSnapshot(),
+      recipientTarget: profile.lud16 ?? profile.displayName,
+      recipientDisplayName: profile.displayName,
+      recipientPubkey: profile.pubkey,
+      zapScope: widget.zapScope,
+      zapOriginScope: widget.zapOriginScope ?? widget.zapScope,
+      initialAmountSats: 1500,
+      payoutTargetChangedRecently: profile.payoutTargetChangedRecently,
+      relayPayoutTargetUpdatedAtUnix: profile.payoutTargetUpdatedAtUnix,
+      onStateChanged: widget.onFollowChanged,
+    ).ignore();
   }
 
   @override
@@ -619,10 +653,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                       ),
                       FilledButton.icon(
                         key: const Key('public_profile_pay_btn'),
-                        onPressed: () {
-                          Navigator.of(context).pop();
-                          widget.onPayProfile(profile);
-                        },
+                        onPressed: () => _openProfilePayOrZap(context, profile),
                         style: FilledButton.styleFrom(
                           backgroundColor: BitcoinBabiesTokens.accentBitcoin,
                           foregroundColor: BitcoinBabiesTokens.surfaceEspresso,
@@ -898,10 +929,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           width: double.infinity,
           child: FilledButton.icon(
             key: const Key('public_profile_pay_shop_btn'),
-            onPressed: () {
-              Navigator.of(context).pop();
-              widget.onPayProfile(profile);
-            },
+            onPressed: () => _openProfilePayOrZap(context, profile),
             style: FilledButton.styleFrom(
               backgroundColor: BitcoinBabiesTokens.surfaceEspresso,
               foregroundColor: const Color(0xFFFFFFFF),

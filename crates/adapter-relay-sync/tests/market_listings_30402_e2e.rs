@@ -60,6 +60,8 @@ fn build_relay_cfg(owner_pk: &str) -> RelayServerConfig {
             public_classroom_preview_refs: vec![],
         },
         lnurl_profile: None,
+        lnurl_min_sendable_msats: 1_000,
+        lnurl_max_sendable_msats: 10_000_000_000,
     }
 }
 

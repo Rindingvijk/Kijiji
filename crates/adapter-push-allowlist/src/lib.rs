@@ -11,9 +11,13 @@
 //!    Teredo `2001::/32`, doc `2001:db8::/32`, unspecified, multicast, CGNAT, and `169.254.169.254`).
 
 use core_ports::BlindWakeFrame;
+use core_protocol_engine::ssrf::{
+    is_forbidden_ssrf_ip as canonical_is_forbidden_ssrf_ip,
+    validate_resolved_dial_ip_with_code, validate_resolved_dial_ips_with_code,
+};
 use core_types::{DomainError, ErrorCode};
 use serde_json::Value;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 
 /// Hard redirect ceiling for UnifiedPush outbound HTTP clients (`ADR-0005` §4 #1).
 pub const UNIFIEDPUSH_MAX_REDIRECTS: usize = 0;
@@ -188,6 +192,12 @@ pub fn validate_unifiedpush_url(
         || lower_host.ends_with(".localhost")
         || lower_host.ends_with(".local")
         || lower_host.ends_with(".internal")
+        || lower_host.ends_with(".arpa")
+        || lower_host.ends_with(".lan")
+        || lower_host.ends_with(".home")
+        || lower_host.ends_with(".onion")
+        || lower_host.ends_with(".corp")
+        || lower_host.ends_with(".intranet")
     {
         return Err(DomainError::new(
             ErrorCode::PushSsrfBlocked,
@@ -283,96 +293,30 @@ pub fn check_http_redirect_forbidden(status_code: u16, trace_id: &str) -> Result
     Ok(())
 }
 
-/// Post-DNS dial-time IP validator defeating DNS rebinding, IPv4-mapped/compatible IPv6 bypasses,
-/// RFC1918, loopback, link-local, ULA, unspecified, multicast, CGNAT, 6to4, Teredo, and cloud metadata.
+/// Post-DNS dial-time IP validator delegating to canonical `core_protocol_engine::ssrf`
+/// parameterized with `ErrorCode::PushSsrfBlocked` (`SEC-P4S6-SPEC-09`).
 pub fn validate_resolved_dial_ip(ip: IpAddr, trace_id: &str) -> Result<(), DomainError> {
-    if is_forbidden_ssrf_ip(ip) {
-        return Err(DomainError::new(
-            ErrorCode::PushSsrfBlocked,
-            "adapter-push-allowlist",
-            trace_id,
-        )
-        .with_detail("resolved dial IP falls inside blocked private/special range"));
-    }
-    Ok(())
+    validate_resolved_dial_ip_with_code(
+        ip,
+        ErrorCode::PushSsrfBlocked,
+        "adapter-push-allowlist",
+        trace_id,
+    )
 }
 
-/// Validates ALL resolved IPs for a hostname (fails closed if ANY resolved IP is forbidden or empty).
+/// Validates ALL resolved IPs for a hostname (fails closed if ANY resolved IP is forbidden or empty),
+/// delegating to canonical `core_protocol_engine::ssrf` parameterized with `ErrorCode::PushSsrfBlocked`.
 pub fn validate_resolved_dial_ips(ips: &[IpAddr], trace_id: &str) -> Result<(), DomainError> {
-    if ips.is_empty() {
-        return Err(DomainError::new(
-            ErrorCode::PushSsrfBlocked,
-            "adapter-push-allowlist",
-            trace_id,
-        )
-        .with_detail("empty DNS resolution set"));
-    }
-    for &ip in ips {
-        validate_resolved_dial_ip(ip, trace_id)?;
-    }
+    let _ = validate_resolved_dial_ips_with_code(
+        ips,
+        ErrorCode::PushSsrfBlocked,
+        "adapter-push-allowlist",
+        trace_id,
+    )?;
     Ok(())
 }
 
 #[must_use]
 pub fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
-        IpAddr::V6(v6) => is_forbidden_ipv6(v6),
-    }
-}
-
-fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    // 0.0.0.0/8 (unspecified)
-    o[0] == 0
-        // 10.0.0.0/8 (RFC1918)
-        || o[0] == 10
-        // 100.64.0.0/10 (CGNAT / shared address space)
-        || (o[0] == 100 && (64..=127).contains(&o[1]))
-        // 127.0.0.0/8 (loopback)
-        || o[0] == 127
-        // 169.254.0.0/16 (link-local & cloud metadata 169.254.169.254)
-        || (o[0] == 169 && o[1] == 254)
-        // 172.16.0.0/12 (RFC1918)
-        || (o[0] == 172 && (16..=31).contains(&o[1]))
-        // 192.0.0.0/24 (IETF protocol assignments) & 192.0.2.0/24 (TEST-NET-1)
-        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
-        // 192.88.99.0/24 (6to4 relay anycast)
-        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
-        // 192.168.0.0/16 (RFC1918)
-        || (o[0] == 192 && o[1] == 168)
-        // 198.18.0.0/15 (benchmarking) & 198.51.100.0/24 (TEST-NET-2)
-        || (o[0] == 198 && ((18..=19).contains(&o[1]) || (o[1] == 51 && o[2] == 100)))
-        // 203.0.113.0/24 (TEST-NET-3)
-        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-        // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved + broadcast 255.255.255.255)
-        || o[0] >= 224
-}
-
-/// Fail-closed IPv6 SSRF guard (`SEC-P4S0-05`): permits ONLY public global unicast `2000::/3`,
-/// excluding special/tunnel/doc blocks (`2001::/32` Teredo, `2001:2::/48` benchmarking,
-/// `2001:10::/28` ORCHID, `2001:20::/28` ORCHIDv2, `2001:db8::/32` documentation, `2002::/16` 6to4).
-/// Automatically blocks `::`, `::1`, `::/96` (IPv4-compatible), `::ffff:0:0/96` (IPv4-mapped),
-/// `::ffff:0:0:0/96`, `64:ff9b::/96`, `64:ff9b:1::/48`, `100::/64`, `fc00::/7`, `fe80::/10`, `ff00::/8`.
-fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
-    let segs = ip.segments();
-    // Must be inside Global Unicast `2000::/3` (`0x2000..=0x3fff`)
-    if (segs[0] & 0xe000) != 0x2000 {
-        return true;
-    }
-    // Block 6to4 `2002::/16` (can tunnel arbitrary private IPv4!)
-    if segs[0] == 0x2002 {
-        return true;
-    }
-    // Block `2001::` special-use sub-blocks
-    if segs[0] == 0x2001
-        && (segs[1] == 0x0000 // Teredo `2001::/32`
-            || (segs[1] == 0x0002 && segs[2] == 0x0000) // Benchmarking `2001:2::/48`
-            || (segs[1] & 0xfff0) == 0x0010 // ORCHID `2001:10::/28`
-            || (segs[1] & 0xfff0) == 0x0020 // ORCHIDv2 `2001:20::/28`
-            || segs[1] == 0x0db8) // Documentation `2001:db8::/32`
-    {
-        return true;
-    }
-    false
+    canonical_is_forbidden_ssrf_ip(ip)
 }

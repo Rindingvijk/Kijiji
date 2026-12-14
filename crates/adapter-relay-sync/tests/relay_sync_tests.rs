@@ -55,6 +55,8 @@ async fn dual_scope_client_authenticates_publishes_streams_live_closed_and_block
             public_classroom_preview_refs: vec!["btc-101".to_string()],
         },
         lnurl_profile: None,
+        lnurl_min_sendable_msats: 1_000,
+        lnurl_max_sendable_msats: 10_000_000_000,
     };
 
     let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();

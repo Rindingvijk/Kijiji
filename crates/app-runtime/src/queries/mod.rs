@@ -148,6 +148,8 @@ pub struct CommunityStateDto {
     pub blossom_url: String,
     pub lnurl_domain: String,
     pub address_rail_mode: CommunityLnurlMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authoritative_lnurl_nostr_pubkey: Option<String>,
     pub fiat_currency: String,
     pub city_weather_code: CityWeatherCode,
     pub role: CommunityRole,

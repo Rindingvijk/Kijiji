@@ -129,6 +129,9 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "claim_code",
             "pairing_code",
             "pos_pairing",
+            "pos_display_token",
+            "pos_session_token",
+            "pos_display_url",
             "delegation_token",
             "transfer_code",
             "address_transfer",
@@ -291,7 +294,7 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         push_unique(&mut matched, RedactionClass::Nip42OrNip98Auth);
     }
 
-    // Class 7: Invite / POS pairing URIs & raw pair_/del_/inv_/xfer_ tokens (`SEC-P4S4-03`, `SEC-P4S5-06`)
+    // Class 7: Invite / POS pairing URIs & raw pair_/del_/inv_/xfer_/pos_ tokens (`SEC-P4S4-03`, `SEC-P4S5-06`, `SEC-P4S6-SPEC-10`)
     if (lower.contains("nostr+community://") && lower.contains("invite="))
         || lower.contains("pos_pair:")
         || lower.contains("invite_code=")
@@ -299,6 +302,7 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_hex_prefixed_token(&lower, "del_", 16)
         || contains_hex_prefixed_token(&lower, "inv_", 16)
         || contains_hex_prefixed_token(&lower, "xfer_", 16)
+        || contains_hex_prefixed_token(&lower, "pos_", 16)
     {
         push_unique(&mut matched, RedactionClass::InviteOrPosPairingCode);
     }
@@ -883,6 +887,72 @@ mod tests {
             "shared_fallback_domain",
         ] {
             assert!(!scrub_text_value(benign).had_leak(), "false positive on {benign}");
+        }
+    }
+
+    #[test]
+    fn slice6_sec_p4s6_spec10_redacts_pos_display_tokens_urls_and_keys() {
+        for key in [
+            "pos_display_token",
+            "pos_session_token",
+            "pos_display_url",
+            "merchant_pos_display_token_raw",
+            "POS_SESSION_TOKEN",
+        ] {
+            assert_eq!(
+                classify_forbidden_key(key),
+                Some(RedactionClass::InviteOrPosPairingCode),
+                "expected Class 7 for key {key}"
+            );
+            let gate = RedactionGate::new();
+            let err = gate.emit(sample_record(key, "opaque-value")).unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+            assert!(gate.assert_zero_deny_list_leaks().is_ok());
+        }
+
+        let pos_32 = "pos_a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        for leaked in [
+            pos_32,
+            "POS_A1B2C3D4E5F60718293A4B5C6D7E8F90",
+            "https://shop.kimbo.example/?pos_display=pos_a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            r#"{"token":"pos_a1b2c3d4e5f60718293a4b5c6d7e8f90"}"#,
+            "GET /api/v1/pos-display/sessions/pos_0123456789abcdef0123456789abcdef",
+            "pos_0123456789abcdef",
+        ] {
+            let outcome = scrub_text_value(leaked);
+            assert!(outcome.had_leak(), "expected leak detection for {leaked}");
+            assert_eq!(outcome.scrubbed, REDACTED_TOKEN);
+            assert!(
+                outcome
+                    .matched_classes
+                    .contains(&RedactionClass::InviteOrPosPairingCode),
+                "expected InviteOrPosPairingCode for {leaked}, got {:?}",
+                outcome.matched_classes
+            );
+
+            let gate = RedactionGate::new();
+            let err = gate.emit(sample_record("detail", leaked)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+            assert!(gate.assert_zero_deny_list_leaks().is_ok());
+        }
+
+        // Benign strings avoid false positives
+        for benign in [
+            "pos_0123456789abcde", // 15 hex chars (< 16)
+            "my_pos_0123456789abcdef0123456789abcdef",
+            "deposit_0123456789abcdef0123456789abcdef",
+            "pos_counter_ready",
+            "position_1234567890abcdef",
+        ] {
+            let outcome = scrub_text_value(benign);
+            assert!(
+                !outcome.had_leak(),
+                "false positive on {benign:?}: {:?}",
+                outcome.matched_classes
+            );
+            assert_eq!(outcome.scrubbed, benign);
         }
     }
 }

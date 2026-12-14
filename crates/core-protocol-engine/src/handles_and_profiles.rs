@@ -273,44 +273,11 @@ pub fn is_canonical_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Validates a strict public lowercase FQDN (`SEC-P4S5-03`): rejects IP literals, `.localhost`,
-/// `.local`, `.internal`, `.arpa`, `.lan`, `.home`, uppercase, control chars, and `xn--` Punycode.
+/// Validates a strict public lowercase FQDN (`SEC-P4S5-03`, `SEC-P4S6-SPEC-09`):
+/// delegates directly to canonical [`crate::ssrf::is_valid_public_fqdn`].
 #[must_use]
 pub fn is_valid_public_fqdn(domain: &str) -> bool {
-    if domain.is_empty()
-        || domain.len() > 253
-        || !domain.is_ascii()
-        || !domain.contains('.')
-        || domain.starts_with('.')
-        || domain.ends_with('.')
-        || domain == "localhost"
-        || domain.ends_with(".localhost")
-        || domain.ends_with(".local")
-        || domain.ends_with(".internal")
-        || domain.ends_with(".arpa")
-        || domain.ends_with(".lan")
-        || domain.ends_with(".home")
-    {
-        return false;
-    }
-
-    let mut last_label = "";
-    for label in domain.split('.') {
-        if label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || label.starts_with("xn--")
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return false;
-        }
-        last_label = label;
-    }
-
-    last_label.len() >= 2 && last_label.bytes().all(|b| b.is_ascii_lowercase())
+    crate::ssrf::is_valid_public_fqdn(domain)
 }
 
 /// Resolves the effective `(CommunityLnurlMode, domain)` from a Community Relay's `NIP-11` document,

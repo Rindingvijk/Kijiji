@@ -5,16 +5,20 @@
 use adapter_wallet_spark::SparkSettlementMode;
 use app_runtime::{
     queries::CityWeatherCode, security::RuntimeWebAuthMode, AppRuntime, RedactedPin,
-    RuntimeCommand, RuntimeCommandResponse,
+    RuntimeCommand, RuntimeCommandResponse, SendNip57ZapReceiptDto,
 };
 use core_custody::{verify_nostr_event_signature, SeparatedKeyVault};
-use core_ports::{ActivityDirection, ClockPort, PaymentReceipt};
+use core_ports::{ActivityDirection, ClockPort, LocalPersistencePort, PaymentReceipt};
+use core_protocol_engine::commerce::NS_MERCHANT_PAYOUT_PINS;
 use core_types::{
-    CommunityRole, ErrorCode, NostrEventEnvelope, PaymentStatus, RateFreshnessBand, RelayScope,
-    WalletBackupState,
+    CommunityLnurlMode, CommunityRole, ErrorCode, NostrEventEnvelope, PaymentStatus, ProfileSlot,
+    RateFreshnessBand, RelayScope, WalletBackupState, MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS,
 };
 use std::sync::Arc;
-use test_doubles::{SeededDeterministicRng, VirtualClock};
+use test_doubles::{
+    InMemoryLocalPersistence, MockLnurlHttpClient, MockNip57EndpointConfig, SeededDeterministicRng,
+    VirtualClock,
+};
 
 #[test]
 fn native_runtime_enforces_clockport_decision_a2_pin_gated_seed_and_home_snapshot_parity() {
@@ -319,6 +323,9 @@ fn web_companion_runtime_enforces_dart_parity_and_forbids_seeds_and_nip04() {
                 target: "mama@kibera.example".to_string(),
                 amount_sats: 1_000,
                 label: "Web Attempt".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
             },
             "t-web-spark-send",
         ),
@@ -385,6 +392,9 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 target: "mama.grace@kibera.example".to_string(),
                 amount_sats: 1_000,
                 label: "Groceries".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
             },
             "t-s3-a2-send",
         ),
@@ -447,6 +457,9 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 target: "mama.grace@kibera.example".to_string(),
                 amount_sats: 2_500,
                 label: "Mama Grace Groceries".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
             },
             "t-s3-send-nopin",
         ),
@@ -469,6 +482,9 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
         target: "mama.grace@kibera.example".to_string(),
         amount_sats: 2_500,
         label: "Mama Grace Groceries".to_string(),
+        merchant_pubkey: None,
+        confirmed_target_sha256: None,
+        relay_payout_target_updated_at_unix: None,
     };
     let send_dbg = format!("{send_cmd:?}");
     assert!(send_dbg.contains("<REDACTED_TARGET>"));
@@ -501,6 +517,9 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 target: "mama.grace@kibera.example".to_string(),
                 amount_sats: 2_500,
                 label: "Mama Grace Groceries".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
             },
             "t-s3-dup",
         ),
@@ -516,6 +535,9 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
             target: "mama.grace@kibera.example".to_string(),
             amount_sats: 2_500,
             label: "Mama Grace Groceries".to_string(),
+            merchant_pubkey: None,
+            confirmed_target_sha256: None,
+            relay_payout_target_updated_at_unix: None,
         },
         "t-s3-replay",
     );
@@ -532,6 +554,9 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 target: "spark1qpzry9x8gf2tvdw0s3jn54khce6mua7l:pending".to_string(),
                 amount_sats: 5_000,
                 label: "Magic Suffix Attempt".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
             },
             "t-s3-pend-spark",
         ),
@@ -544,6 +569,9 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 target: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4:pending".to_string(),
                 amount_sats: 5_000,
                 label: "Magic L1 Suffix Attempt".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
             },
             "t-s3-pend-l1",
         ),
@@ -569,6 +597,9 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 target: "http://evil.example/lnurlp".to_string(),
                 amount_sats: 1_000,
                 label: "Insecure".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
             },
             "t-s3-http",
         ),
@@ -581,6 +612,9 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 target: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string(),
                 amount_sats: 545,
                 label: "Dust".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
             },
             "t-s3-dust",
         ),
@@ -605,6 +639,9 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 target: "mama.grace@kibera.example".to_string(),
                 amount_sats: 1_000,
                 label: "Post Wipe".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
             },
             "t-s3-post-wipe",
         ),
@@ -649,6 +686,9 @@ fn spark_wallet_test_harness_pending_settlement_mode_and_reconcile_parity() {
             target: "spark1qpzry9x8gf2tvdw0s3jn54khce6mua7l".to_string(),
             amount_sats: 12_000,
             label: "Solar Coop".to_string(),
+            merchant_pubkey: None,
+            confirmed_target_sha256: None,
+            relay_payout_target_updated_at_unix: None,
         },
         "t-pend-send-1",
     );
@@ -693,6 +733,9 @@ fn spark_wallet_test_harness_pending_settlement_mode_and_reconcile_parity() {
             target: "mama.grace@kibera.example".to_string(),
             amount_sats: 8_000,
             label: "Timeout Invoice".to_string(),
+            merchant_pubkey: None,
+            confirmed_target_sha256: None,
+            relay_payout_target_updated_at_unix: None,
         },
         "t-pend-fail-send",
     );
@@ -1067,6 +1110,9 @@ fn slice4_backup_quiz_indices_nip49_townsquare_signing_merchant_pos_and_redactio
                 target: "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".to_string(),
                 amount_sats: 1_000,
                 label: "L1 Cold Storage".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
             },
             "t-s4-b58-ok",
         ),
@@ -1079,6 +1125,9 @@ fn slice4_backup_quiz_indices_nip49_townsquare_signing_merchant_pos_and_redactio
                 target: "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn".to_string(),
                 amount_sats: 1_000,
                 label: "Testnet Rejected".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
             },
             "t-s4-b58-testnet",
         ),
@@ -1914,4 +1963,847 @@ fn slice5_remediation_shop_vault_strict_fail_closed_pin_isolation_cross_slot_and
         ),
         RuntimeCommandResponse::Err { error } if error.code == ErrorCode::ZeroGpsViolation
     ));
+}
+
+fn activate_personal_and_shop(
+    rt: &AppRuntime,
+    rng: &SeededDeterministicRng,
+    personal_pin: &str,
+    shop_pin: &str,
+) -> (String, String) {
+    let p_pk = rt
+        .provision_native_account(rng, personal_pin, "t-s6-p-prov")
+        .unwrap();
+    let p_words = rt
+        .security()
+        .wallet_words_for_backup("t-s6-p-words")
+        .unwrap()
+        .words()
+        .to_vec();
+    rt.complete_backup_quiz(
+        [0, 4, 8],
+        [&p_words[0], &p_words[4], &p_words[8]],
+        "t-s6-p-quiz",
+    )
+    .unwrap();
+
+    let s_pk = rt
+        .provision_shop_account(rng, shop_pin, "t-s6-s-prov")
+        .unwrap();
+    let s_words = rt
+        .security()
+        .shop_wallet_words_for_backup("t-s6-s-words")
+        .unwrap()
+        .words()
+        .to_vec();
+    rt.complete_shop_backup_quiz(
+        [1, 5, 9],
+        [&s_words[1], &s_words[5], &s_words[9]],
+        "t-s6-s-quiz",
+    )
+    .unwrap();
+
+    (p_pk, s_pk)
+}
+
+#[test]
+fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and_step6_validation() {
+    let clock = Arc::new(VirtualClock::new(1_700_800_000));
+    let rng = Arc::new(SeededDeterministicRng::new(6001));
+    let persistence = Arc::new(InMemoryLocalPersistence::new());
+    let lnurl = Arc::new(MockLnurlHttpClient::new());
+    let rt = AppRuntime::new_with_ports(
+        false,
+        clock.clone(),
+        rng.clone(),
+        persistence.clone(),
+        lnurl.clone(),
+    );
+
+    let (_personal_pk, shop_pk) = activate_personal_and_shop(&rt, &rng, "246810", "135790");
+    rt.credit_settled_receive("in-s6-p", "Personal Seed", 50_000, "t-s6-p-in")
+        .unwrap();
+    rt.credit_settled_receive_for_slot(
+        ProfileSlot::Shop,
+        "in-s6-s",
+        "Shop Seed",
+        30_000,
+        "t-s6-s-in",
+    )
+    .unwrap();
+
+    let recipient_pk = "d".repeat(64);
+    let lnurl_signer_pk = "e".repeat(64);
+    lnurl.register_nip57_endpoint(MockNip57EndpointConfig {
+        lnurlp_url: "https://kijiji.app/.well-known/lnurlp/grace".to_string(),
+        callback_url: "https://kijiji.app/lnurlp/grace/callback".to_string(),
+        nostr_pubkey: lnurl_signer_pk.clone(),
+        min_sendable_msat: 1_000,
+        max_sendable_msat: 10_000_000_000,
+        comment_allowed: Some(140),
+        invoice_timestamp_unix: 1_700_800_000,
+        invoice_expiry_seconds: 600,
+        override_bolt11_amount_msat: None,
+        tamper_description_hash: false,
+    });
+
+    // 1. Unlock ONLY Personal Spend PIN -> Shop slot zap MUST fail closed (`PinLockedCooldown`), 0 HTTP calls!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::UnlockSpendPin {
+                pin: RedactedPin::from("246810"),
+            },
+            "t-s6-pin-p",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    let shop_zap_cmd = RuntimeCommand::SendNip57Zap {
+        idempotency_key: "zap-shop-locked".to_string(),
+        slot: ProfileSlot::Shop,
+        recipient_pubkey: recipient_pk.clone(),
+        recipient_lud16: "grace@kijiji.app".to_string(),
+        amount_sats: 1_000,
+        scope: RelayScope::LocalCommunity,
+        origin_scope: None,
+        target_event_id: None,
+        target_address: None,
+        comment: "Secret note".to_string(),
+        is_restricted_channel: false,
+        public_relays: vec![],
+        confirmed_target_sha256: None,
+        relay_payout_target_updated_at_unix: None,
+    };
+    // Redacted Debug check (`SEC-P4S6-SPEC-11`)
+    let dbg_str = format!("{shop_zap_cmd:?}");
+    assert!(dbg_str.contains("<REDACTED_PUBKEY>"));
+    assert!(dbg_str.contains("<REDACTED_LUD16>"));
+    assert!(dbg_str.contains("<REDACTED_COMMENT>"));
+    assert!(!dbg_str.contains(&recipient_pk));
+    assert!(!dbg_str.contains("grace@kijiji.app"));
+    assert!(!dbg_str.contains("Secret note"));
+
+    assert!(matches!(
+        rt.execute_command(shop_zap_cmd, "t-s6-shop-locked"),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+    ));
+    assert_eq!(lnurl.request_count(), 0);
+    assert_eq!(rt.query_wallet_snapshot().balance_sats, 50_000);
+    assert_eq!(
+        rt.query_wallet_snapshot_for_slot(ProfileSlot::Shop).balance_sats,
+        30_000
+    );
+
+    // 2. Unlock Shop Spend PIN -> Shop slot zap signs with `shop_pk` & debits ONLY `shop_wallet` (`SEC-P4S6-SPEC-02`)!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::UnlockShopSpendPin {
+                pin: RedactedPin::from("135790"),
+            },
+            "t-s6-pin-s",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    let shop_ok = rt.execute_command(
+        RuntimeCommand::SendNip57Zap {
+            idempotency_key: "zap-shop-1".to_string(),
+            slot: ProfileSlot::Shop,
+            recipient_pubkey: recipient_pk.clone(),
+            recipient_lud16: "grace@kijiji.app".to_string(),
+            amount_sats: 1_000,
+            scope: RelayScope::LocalCommunity,
+            origin_scope: None,
+            target_event_id: None,
+            target_address: None,
+            comment: "Maternal private context".to_string(),
+            is_restricted_channel: true, // Mode C -> MUST strip comment to ""!
+            public_relays: vec![],
+            confirmed_target_sha256: None,
+            relay_payout_target_updated_at_unix: None,
+        },
+        "t-s6-shop-ok",
+    );
+    let shop_dto: SendNip57ZapReceiptDto = match shop_ok {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        RuntimeCommandResponse::Err { error } => panic!("unexpected shop zap error: {error}"),
+    };
+    verify_nostr_event_signature(&shop_dto.zap_request_event, "t-s6-sig").unwrap();
+    assert_eq!(shop_dto.zap_request_event.pubkey, shop_pk);
+    assert!(shop_dto.zap_request_event.has_nip70_protected_tag());
+    // SEC-P4S6-SPEC-03: restricted channel on Mode C strips comment BEFORE signing/HTTP!
+    assert!(shop_dto.zap_request_event.content.is_empty());
+    let sent_nostr = lnurl.captured_nostr_requests();
+    assert!(!sent_nostr.last().unwrap().contains("Maternal private context"));
+    // Shop wallet debited ONLY; Personal wallet & activities untouched!
+    assert_eq!(
+        rt.query_wallet_snapshot_for_slot(ProfileSlot::Shop).balance_sats,
+        29_000
+    );
+    assert_eq!(rt.query_wallet_snapshot().balance_sats, 50_000);
+    assert_eq!(rt.query_wallet_snapshot().activities.len(), 1); // only seed credit
+    let shop_acts = rt.query_wallet_snapshot_for_slot(ProfileSlot::Shop).activities;
+    assert_eq!(shop_acts[0].label, format!("Zap · {}", &recipient_pk[..8]));
+    assert!(!shop_acts[0].label.contains("grace@kijiji.app"));
+    // DTO Debug redacts zap_request_event & bolt11_payment_hash (`SEC-P4S6-SPEC-11`)
+    let dto_dbg = format!("{shop_dto:?}");
+    assert!(dto_dbg.contains("<REDACTED_ZAP_REQUEST_EVENT>"));
+    assert!(dto_dbg.contains("<REDACTED_PAYMENT_HASH>"));
+    assert!(!dto_dbg.contains(&shop_dto.bolt11_payment_hash));
+
+    // 3. Pre-HTTP 120s duplicate guard blocks immediate repeat with 0 additional HTTP calls!
+    let reqs_before_dup = lnurl.request_count();
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SendNip57Zap {
+                idempotency_key: "zap-shop-dup-different-key".to_string(),
+                slot: ProfileSlot::Shop,
+                recipient_pubkey: recipient_pk.clone(),
+                recipient_lud16: "grace@kijiji.app".to_string(),
+                amount_sats: 1_000,
+                scope: RelayScope::LocalCommunity,
+                origin_scope: None,
+                target_event_id: None,
+                target_address: None,
+                comment: String::new(),
+                is_restricted_channel: false,
+                public_relays: vec![],
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-s6-dup",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletDuplicatePaymentGuard
+    ));
+    assert_eq!(lnurl.request_count(), reqs_before_dup);
+
+    // 4. Dual-Scope Firewall: LocalCommunity origin -> PublicInternational zap blocked (0 HTTP calls)!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SendNip57Zap {
+                idempotency_key: "zap-cross-scope".to_string(),
+                slot: ProfileSlot::Personal,
+                recipient_pubkey: recipient_pk.clone(),
+                recipient_lud16: "grace@kijiji.app".to_string(),
+                amount_sats: 500,
+                scope: RelayScope::PublicInternational,
+                origin_scope: Some(RelayScope::LocalCommunity),
+                target_event_id: None,
+                target_address: None,
+                comment: String::new(),
+                is_restricted_channel: false,
+                public_relays: vec!["wss://relay.damus.io".to_string()],
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-s6-cross",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayScopeLeakBlocked
+    ));
+    assert_eq!(lnurl.request_count(), reqs_before_dup);
+
+    // Smuggling catalog community relay (Kilifi) or Blossom host into PublicInternational fails closed!
+    for smuggled in [
+        "wss://kilifi.circular.example",
+        "wss://media.kimbo.bitcoinbabies.org",
+    ] {
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SendNip57Zap {
+                    idempotency_key: format!("zap-smug-{smuggled}"),
+                    slot: ProfileSlot::Personal,
+                    recipient_pubkey: recipient_pk.clone(),
+                    recipient_lud16: "grace@kijiji.app".to_string(),
+                    amount_sats: 500,
+                    scope: RelayScope::PublicInternational,
+                    origin_scope: Some(RelayScope::PublicInternational),
+                    target_event_id: None,
+                    target_address: None,
+                    comment: String::new(),
+                    is_restricted_channel: false,
+                    public_relays: vec![smuggled.to_string()],
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: None,
+                },
+                "t-s6-smug",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayScopeLeakBlocked
+        ));
+    }
+    assert_eq!(lnurl.request_count(), reqs_before_dup);
+
+    // 5. Mode A self-hosted LNURL preserves restricted-channel comment & enforces authoritative NIP-11 pubkey pin!
+    let mode_a_pk = "f".repeat(64);
+    rt.configure_active_community_lnurl_profile(
+        CommunityLnurlMode::SelfHostedCommunityLnurl,
+        "kimbo.circular.example",
+        Some(mode_a_pk.clone()),
+        "t-s6-modea",
+    )
+    .unwrap();
+    let mode_a_recipient = "c".repeat(64);
+    lnurl.register_nip57_endpoint(MockNip57EndpointConfig {
+        lnurlp_url: "https://kimbo.circular.example/.well-known/lnurlp/amina".to_string(),
+        callback_url: "https://kimbo.circular.example/lnurlp/amina/callback".to_string(),
+        nostr_pubkey: "9".repeat(64), // WRONG pubkey vs NIP-11 pin -> MUST fail!
+        min_sendable_msat: 1_000,
+        max_sendable_msat: 10_000_000_000,
+        comment_allowed: Some(140),
+        invoice_timestamp_unix: 1_700_800_000,
+        invoice_expiry_seconds: 600,
+        override_bolt11_amount_msat: None,
+        tamper_description_hash: false,
+    });
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SendNip57Zap {
+                idempotency_key: "zap-modea-badpin".to_string(),
+                slot: ProfileSlot::Personal,
+                recipient_pubkey: mode_a_recipient.clone(),
+                recipient_lud16: "amina@kimbo.circular.example".to_string(),
+                amount_sats: 1_500,
+                scope: RelayScope::LocalCommunity,
+                origin_scope: None,
+                target_event_id: None,
+                target_address: None,
+                comment: "Mode A self-hosted note".to_string(),
+                is_restricted_channel: true,
+                public_relays: vec![],
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-s6-badpin",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletZapReceiptInvalid
+    ));
+    // Step 6 deterministic failure released the pre-HTTP guard -> fixing NIP-11 pubkey allows immediate retry!
+    lnurl.register_nip57_endpoint(MockNip57EndpointConfig {
+        lnurlp_url: "https://kimbo.circular.example/.well-known/lnurlp/amina".to_string(),
+        callback_url: "https://kimbo.circular.example/lnurlp/amina/callback".to_string(),
+        nostr_pubkey: mode_a_pk,
+        min_sendable_msat: 1_000,
+        max_sendable_msat: 10_000_000_000,
+        comment_allowed: Some(140),
+        invoice_timestamp_unix: 1_700_800_000,
+        invoice_expiry_seconds: 600,
+        override_bolt11_amount_msat: None,
+        tamper_description_hash: false,
+    });
+    let mode_a_ok = rt.execute_command(
+        RuntimeCommand::SendNip57Zap {
+            idempotency_key: "zap-modea-ok".to_string(),
+            slot: ProfileSlot::Personal,
+            recipient_pubkey: mode_a_recipient,
+            recipient_lud16: "amina@kimbo.circular.example".to_string(),
+            amount_sats: 1_500,
+            scope: RelayScope::LocalCommunity,
+            origin_scope: None,
+            target_event_id: None,
+            target_address: None,
+            comment: "Mode A self-hosted note".to_string(),
+            is_restricted_channel: true,
+            public_relays: vec![],
+            confirmed_target_sha256: None,
+            relay_payout_target_updated_at_unix: None,
+        },
+        "t-s6-modea-ok",
+    );
+    let mode_a_dto: SendNip57ZapReceiptDto = match mode_a_ok {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        RuntimeCommandResponse::Err { error } => panic!("unexpected Mode A zap error: {error}"),
+    };
+    assert_eq!(mode_a_dto.zap_request_event.content, "Mode A self-hosted note");
+    assert_eq!(rt.query_wallet_snapshot().balance_sats, 48_500);
+
+    // 6. Anti-self-sign, tampered amount, tampered description_hash, and expired BOLT11 fail closed!
+    let self_sign_recipient = "8".repeat(64);
+    lnurl.register_nip57_endpoint(MockNip57EndpointConfig {
+        lnurlp_url: "https://pay.example.org/.well-known/lnurlp/self".to_string(),
+        callback_url: "https://pay.example.org/cb/self".to_string(),
+        nostr_pubkey: self_sign_recipient.clone(), // == recipient_pubkey!
+        min_sendable_msat: 1_000,
+        max_sendable_msat: 10_000_000_000,
+        comment_allowed: Some(140),
+        invoice_timestamp_unix: 1_700_800_000,
+        invoice_expiry_seconds: 600,
+        override_bolt11_amount_msat: None,
+        tamper_description_hash: false,
+    });
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SendNip57Zap {
+                idempotency_key: "zap-selfsign".to_string(),
+                slot: ProfileSlot::Personal,
+                recipient_pubkey: self_sign_recipient,
+                recipient_lud16: "self@pay.example.org".to_string(),
+                amount_sats: 1_000,
+                scope: RelayScope::PublicInternational,
+                origin_scope: Some(RelayScope::PublicInternational),
+                target_event_id: None,
+                target_address: None,
+                comment: String::new(),
+                is_restricted_channel: false,
+                public_relays: vec!["wss://relay.damus.io".to_string()],
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-s6-self",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletZapReceiptInvalid
+    ));
+
+    let fault_recipient = "7".repeat(64);
+    // Tampered BOLT11 amount -> WalletPaymentTargetMismatch
+    lnurl.register_nip57_endpoint(MockNip57EndpointConfig {
+        lnurlp_url: "https://pay.example.org/.well-known/lnurlp/fault".to_string(),
+        callback_url: "https://pay.example.org/cb/fault".to_string(),
+        nostr_pubkey: lnurl_signer_pk.clone(),
+        min_sendable_msat: 1_000,
+        max_sendable_msat: 10_000_000_000,
+        comment_allowed: Some(140),
+        invoice_timestamp_unix: 1_700_800_000,
+        invoice_expiry_seconds: 600,
+        override_bolt11_amount_msat: Some(Some(9_999_000)),
+        tamper_description_hash: false,
+    });
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SendNip57Zap {
+                idempotency_key: "zap-badamt".to_string(),
+                slot: ProfileSlot::Personal,
+                recipient_pubkey: fault_recipient.clone(),
+                recipient_lud16: "fault@pay.example.org".to_string(),
+                amount_sats: 1_000,
+                scope: RelayScope::PublicInternational,
+                origin_scope: Some(RelayScope::PublicInternational),
+                target_event_id: None,
+                target_address: None,
+                comment: String::new(),
+                is_restricted_channel: false,
+                public_relays: vec!["wss://relay.damus.io".to_string()],
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-s6-badamt",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletPaymentTargetMismatch
+    ));
+
+    // Tampered description_hash -> WalletPaymentTargetMismatch
+    lnurl.register_nip57_endpoint(MockNip57EndpointConfig {
+        lnurlp_url: "https://pay.example.org/.well-known/lnurlp/fault".to_string(),
+        callback_url: "https://pay.example.org/cb/fault".to_string(),
+        nostr_pubkey: lnurl_signer_pk.clone(),
+        min_sendable_msat: 1_000,
+        max_sendable_msat: 10_000_000_000,
+        comment_allowed: Some(140),
+        invoice_timestamp_unix: 1_700_800_000,
+        invoice_expiry_seconds: 600,
+        override_bolt11_amount_msat: None,
+        tamper_description_hash: true,
+    });
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SendNip57Zap {
+                idempotency_key: "zap-baddh".to_string(),
+                slot: ProfileSlot::Personal,
+                recipient_pubkey: fault_recipient.clone(),
+                recipient_lud16: "fault@pay.example.org".to_string(),
+                amount_sats: 1_000,
+                scope: RelayScope::PublicInternational,
+                origin_scope: Some(RelayScope::PublicInternational),
+                target_event_id: None,
+                target_address: None,
+                comment: String::new(),
+                is_restricted_channel: false,
+                public_relays: vec!["wss://relay.damus.io".to_string()],
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-s6-baddh",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletPaymentTargetMismatch
+    ));
+
+    // Expired BOLT11 via ClockPort -> WalletInvoiceExpired
+    lnurl.register_nip57_endpoint(MockNip57EndpointConfig {
+        lnurlp_url: "https://pay.example.org/.well-known/lnurlp/fault".to_string(),
+        callback_url: "https://pay.example.org/cb/fault".to_string(),
+        nostr_pubkey: lnurl_signer_pk,
+        min_sendable_msat: 1_000,
+        max_sendable_msat: 10_000_000_000,
+        comment_allowed: Some(140),
+        invoice_timestamp_unix: 1_700_799_000,
+        invoice_expiry_seconds: 600, // expired at 1_700_799_600 < now 1_700_800_000
+        override_bolt11_amount_msat: None,
+        tamper_description_hash: false,
+    });
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::SendNip57Zap {
+                idempotency_key: "zap-expired".to_string(),
+                slot: ProfileSlot::Personal,
+                recipient_pubkey: fault_recipient,
+                recipient_lud16: "fault@pay.example.org".to_string(),
+                amount_sats: 1_000,
+                scope: RelayScope::PublicInternational,
+                origin_scope: Some(RelayScope::PublicInternational),
+                target_event_id: None,
+                target_address: None,
+                comment: String::new(),
+                is_restricted_channel: false,
+                public_relays: vec!["wss://relay.damus.io".to_string()],
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-s6-exp",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletInvoiceExpired
+    ));
+    assert_eq!(rt.query_wallet_snapshot().balance_sats, 48_500);
+    // Zero secret/PII bytes persisted into LocalPersistencePort!
+    persistence.assert_zero_secret_bytes("t-s6-zero-pii").unwrap();
+}
+
+#[test]
+fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart_and_bolt11_separation() {
+    let clock = Arc::new(VirtualClock::new(1_700_900_000));
+    let rng = Arc::new(SeededDeterministicRng::new(6002));
+    let persistence = Arc::new(InMemoryLocalPersistence::new());
+    let lnurl = Arc::new(MockLnurlHttpClient::new());
+    let rt = AppRuntime::new_with_ports(
+        false,
+        clock.clone(),
+        rng.clone(),
+        persistence.clone(),
+        lnurl.clone(),
+    );
+
+    let (_p_pk, _s_pk) = activate_personal_and_shop(&rt, &rng, "246810", "135790");
+    rt.credit_settled_receive("in-s6-as", "Seed", 100_000, "t-as-in")
+        .unwrap();
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::UnlockSpendPin {
+                pin: RedactedPin::from("246810"),
+            },
+            "t-as-pin",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    let merchant_pk = "a".repeat(64);
+
+    // 1. First sighting of `mama@kijiji.app` succeeds & stores ONLY zero-PII SHA-256 pin!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "as-pay-1".to_string(),
+                target: "mama@kijiji.app".to_string(),
+                amount_sats: 1_000,
+                label: "Groceries".to_string(),
+                merchant_pubkey: Some(merchant_pk.clone()),
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-as-1",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    persistence.assert_zero_secret_bytes("t-as-pii-1").unwrap();
+
+    // 2. Representation toggle to equivalent `https://KIJIJI.APP:443/.well-known/lnurlp/MAMA/`
+    //    hashes identically -> zero false positive!
+    clock.advance_seconds(125);
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "as-pay-2".to_string(),
+                target: "https://KIJIJI.APP:443/.well-known/lnurlp/MAMA/".to_string(),
+                amount_sats: 1_100,
+                label: "Groceries 2".to_string(),
+                merchant_pubkey: Some(merchant_pk.clone()),
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-as-2",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    // 3. Ephemeral BOLT11 invoice with recent relay_ts warns WITHOUT overwriting `merchant_payout_pins[merchant_pk]`!
+    let bolt11_inv = match rt.execute_command(
+        RuntimeCommand::CreateReceiveInvoice { amount_sats: 1_200 },
+        "t-as-inv",
+    ) {
+        RuntimeCommandResponse::Ok { message } => message,
+        other => panic!("expected invoice, got {other:?}"),
+    };
+    let pin_before_bolt11 = persistence
+        .get(NS_MERCHANT_PAYOUT_PINS, &merchant_pk)
+        .unwrap()
+        .unwrap();
+    let b11_err = match rt.execute_command(
+        RuntimeCommand::ExecuteSendPayment {
+            idempotency_key: "as-pay-b11-1".to_string(),
+            target: bolt11_inv.clone(),
+            amount_sats: 1_200,
+            label: "Counter Invoice".to_string(),
+            merchant_pubkey: Some(merchant_pk.clone()),
+            confirmed_target_sha256: None,
+            relay_payout_target_updated_at_unix: Some(clock.now_unix() - 60),
+        },
+        "t-as-b11-warn",
+    ) {
+        RuntimeCommandResponse::Err { error } => error,
+        other => panic!("expected 72h warning on ephemeral BOLT11, got {other:?}"),
+    };
+    assert_eq!(b11_err.code, ErrorCode::WalletPayoutTargetRecentlyChanged);
+    let b11_hash = b11_err
+        .safe_detail
+        .as_deref()
+        .unwrap()
+        .strip_prefix("confirm_target_sha256=")
+        .unwrap()
+        .to_string();
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "as-pay-b11-2".to_string(),
+                target: bolt11_inv,
+                amount_sats: 1_200,
+                label: "Counter Invoice".to_string(),
+                merchant_pubkey: Some(merchant_pk.clone()),
+                confirmed_target_sha256: Some(b11_hash),
+                relay_payout_target_updated_at_unix: Some(clock.now_unix() - 60),
+            },
+            "t-as-b11-ok",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert_eq!(
+        persistence
+            .get(NS_MERCHANT_PAYOUT_PINS, &merchant_pk)
+            .unwrap()
+            .unwrap(),
+        pin_before_bolt11,
+        "ephemeral BOLT11 MUST NEVER overwrite pinned merchant target!"
+    );
+
+    // 4. `merchant_pubkey: None` STILL enforces 72h warning when `relay_payout_target_updated_at_unix` is recent!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "as-none-pk".to_string(),
+                target: "other@kijiji.app".to_string(),
+                amount_sats: 1_000,
+                label: "Anon".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: Some(clock.now_unix() - 10),
+            },
+            "t-as-none-pk",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletPayoutTargetRecentlyChanged
+    ));
+
+    // Malformed `merchant_pubkey` fails closed with `ProfileMetadataInvalid` (never skips pinning!)
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "as-bad-pk".to_string(),
+                target: "mama@kijiji.app".to_string(),
+                amount_sats: 1_000,
+                label: "Bad PK".to_string(),
+                merchant_pubkey: Some("not-hex64".to_string()),
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-as-bad-pk",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::ProfileMetadataInvalid
+    ));
+
+    // 5. `LockAndWipeSession` (`wipe_all_volatile_state`) MUST PRESERVE durable `merchant_payout_pins`,
+    //    AND cold restart via `reload_from_snapshot()` MUST retain the pin!
+    assert!(matches!(
+        rt.execute_command(RuntimeCommand::LockAndWipeSession, "t-as-wipe"),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(persistence
+        .get(NS_MERCHANT_PAYOUT_PINS, &merchant_pk)
+        .unwrap()
+        .is_some());
+
+    let restarted_persistence = Arc::new(persistence.reload_from_snapshot());
+    let rt2 = AppRuntime::new_with_ports(
+        false,
+        clock.clone(),
+        rng.clone(),
+        restarted_persistence.clone(),
+        lnurl.clone(),
+    );
+    let (_p2, _s2) = activate_personal_and_shop(&rt2, &rng, "246810", "135790");
+    rt2.credit_settled_receive("in-s6-as2", "Seed2", 100_000, "t-as2-in")
+        .unwrap();
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::UnlockSpendPin {
+                pin: RedactedPin::from("246810"),
+            },
+            "t-as2-pin",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    // 6. Silent swap to `attacker@evil.example` (even with `relay_ts: None`!) -> BLOCKED!
+    let swap_err = match rt2.execute_command(
+        RuntimeCommand::ExecuteSendPayment {
+            idempotency_key: "as-swap-1".to_string(),
+            target: "attacker@evil.example".to_string(),
+            amount_sats: 2_000,
+            label: "Swapped".to_string(),
+            merchant_pubkey: Some(merchant_pk.clone()),
+            confirmed_target_sha256: None,
+            relay_payout_target_updated_at_unix: None,
+        },
+        "t-as-swap-blk",
+    ) {
+        RuntimeCommandResponse::Err { error } => error,
+        other => panic!("expected swap block after restart, got {other:?}"),
+    };
+    assert_eq!(swap_err.code, ErrorCode::WalletPayoutTargetRecentlyChanged);
+    let swap_hash = swap_err
+        .safe_detail
+        .as_deref()
+        .unwrap()
+        .strip_prefix("confirm_target_sha256=")
+        .unwrap()
+        .to_string();
+    assert_eq!(swap_hash.len(), 64);
+
+    // TOCTOU: using `swap_hash` to pay a DIFFERENT target (`evil2@evil.example`) MUST fail closed!
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "as-toctou".to_string(),
+                target: "evil2@evil.example".to_string(),
+                amount_sats: 2_000,
+                label: "TOCTOU".to_string(),
+                merchant_pubkey: Some(merchant_pk.clone()),
+                confirmed_target_sha256: Some(swap_hash.clone()),
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-as-toctou",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletPayoutTargetRecentlyChanged
+    ));
+
+    // Confirming exact `swap_hash` succeeds and stamps `last_changed_unix = Some(now)`!
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "as-swap-confirm".to_string(),
+                target: "attacker@evil.example".to_string(),
+                amount_sats: 2_000,
+                label: "Confirmed Swap".to_string(),
+                merchant_pubkey: Some(merchant_pk.clone()),
+                confirmed_target_sha256: Some(swap_hash.clone()),
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-as-swap-ok",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    // Replaying the exact same single-use `swap_hash` on a follow-up payment within 72h MUST fail closed!
+    clock.advance_seconds(125);
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "as-swap-replay".to_string(),
+                target: "attacker@evil.example".to_string(),
+                amount_sats: 2_100,
+                label: "Replay Confirm".to_string(),
+                merchant_pubkey: Some(merchant_pk.clone()),
+                confirmed_target_sha256: Some(swap_hash),
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-as-swap-replay",
+        ),
+        RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletPayoutTargetRecentlyChanged
+    ));
+
+    // After > 72h elapses, follow-up payment to the newly pinned target succeeds without warning!
+    clock.advance_seconds(MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS as i64 + 10);
+    // Re-unlock Spend PIN (auto-locked after 300s)
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::UnlockSpendPin {
+                pin: RedactedPin::from("246810"),
+            },
+            "t-as2-pin2",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "as-post-72h".to_string(),
+                target: "attacker@evil.example".to_string(),
+                amount_sats: 2_200,
+                label: "After 72h".to_string(),
+                merchant_pubkey: Some(merchant_pk.clone()),
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-as-post-72h",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    // 7. Corrupt row in `merchant_payout_pins` fails closed until confirmed, then self-heals with `last_changed = Some(now)`!
+    restarted_persistence
+        .put(NS_MERCHANT_PAYOUT_PINS, &merchant_pk, b"{corrupt".to_vec())
+        .unwrap();
+    let corrupt_err = match rt2.execute_command(
+        RuntimeCommand::ExecuteSendPayment {
+            idempotency_key: "as-corrupt-1".to_string(),
+            target: "attacker@evil.example".to_string(),
+            amount_sats: 2_300,
+            label: "Corrupt Check".to_string(),
+            merchant_pubkey: Some(merchant_pk.clone()),
+            confirmed_target_sha256: None,
+            relay_payout_target_updated_at_unix: None,
+        },
+        "t-as-corrupt-1",
+    ) {
+        RuntimeCommandResponse::Err { error } => error,
+        other => panic!("expected corrupt pin block, got {other:?}"),
+    };
+    assert_eq!(corrupt_err.code, ErrorCode::WalletPayoutTargetRecentlyChanged);
+    let heal_hash = corrupt_err
+        .safe_detail
+        .as_deref()
+        .unwrap()
+        .strip_prefix("confirm_target_sha256=")
+        .unwrap()
+        .to_string();
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "as-corrupt-heal".to_string(),
+                target: "attacker@evil.example".to_string(),
+                amount_sats: 2_300,
+                label: "Corrupt Heal".to_string(),
+                merchant_pubkey: Some(merchant_pk.clone()),
+                confirmed_target_sha256: Some(heal_hash),
+                relay_payout_target_updated_at_unix: None,
+            },
+            "t-as-corrupt-heal",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    restarted_persistence
+        .assert_zero_secret_bytes("t-as-pii-final")
+        .unwrap();
 }

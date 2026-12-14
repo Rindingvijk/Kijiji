@@ -746,16 +746,37 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
   }
 
-  static ({String code, String message, String? traceId}) _extractError(
+  static final RegExp _confirmTargetSha256Pattern = RegExp(
+    r'confirm_target_sha256=([0-9a-f]{64})',
+  );
+
+  static ({
+    String code,
+    String message,
+    String? traceId,
+    String? pendingConfirmTargetSha256,
+  }) _extractError(
     Map<String, dynamic> resp,
   ) {
     final Map<String, dynamic> err = resp['error'] as Map<String, dynamic>;
     final String code = err['code'] as String;
     final String? safeDetail = err['safe_detail'] as String?;
+    String? pendingConfirmHash;
+    if (safeDetail != null && safeDetail.isNotEmpty) {
+      final RegExpMatch? match =
+          _confirmTargetSha256Pattern.firstMatch(safeDetail);
+      if (match != null) {
+        pendingConfirmHash = match.group(1);
+      }
+    }
+    final String message = code == 'WALLET_PAYOUT_TARGET_RECENTLY_CHANGED'
+        ? 'This recipient\'s payment address changed within the last 72 hours. Verify directly with them before paying.'
+        : ((safeDetail != null && safeDetail.isNotEmpty) ? safeDetail : code);
     return (
       code: code,
-      message: (safeDetail != null && safeDetail.isNotEmpty) ? safeDetail : code,
+      message: message,
       traceId: err['trace_id'] as String?,
+      pendingConfirmTargetSha256: pendingConfirmHash,
     );
   }
 
@@ -895,8 +916,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: effectiveTraceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return WalletOperationResult(
       success: false,
       errorCode: err.code,
@@ -928,8 +953,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: effectiveTraceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return WalletOperationResult(
       success: false,
       errorCode: err.code,
@@ -1132,8 +1161,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return WalletOperationResult(
       success: false,
       errorCode: err.code,
@@ -1147,23 +1180,40 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     String target,
     int amountSats, {
     String memo = '',
+    String? merchantPubkey,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
     String? idempotencyKey,
   }) {
     _ensureOpen();
     _guardNoNul(target, 'target');
     _guardNoNul(memo, 'memo');
+    if (merchantPubkey != null) {
+      _guardNoNul(merchantPubkey, 'merchantPubkey');
+    }
+    if (confirmedTargetSha256 != null) {
+      _guardNoNul(confirmedTargetSha256, 'confirmedTargetSha256');
+    }
     final String key = idempotencyKey ?? 'dart-send-${_cmdCounter++}';
     _guardNoNul(key, 'idempotencyKey');
     final String traceId = 'dart-ffi-send-$key';
+    final Map<String, dynamic> cmd = <String, dynamic>{
+      'command': 'execute_send_payment',
+      'idempotency_key': key,
+      'target': target,
+      'amount_sats': amountSats,
+      'label': memo.isEmpty ? target : memo,
+      if (merchantPubkey != null && merchantPubkey.trim().isNotEmpty)
+        'merchant_pubkey': merchantPubkey.trim(),
+      if (relayPayoutTargetUpdatedAtUnix != null)
+        'relay_payout_target_updated_at_unix': relayPayoutTargetUpdatedAtUnix,
+      if (confirmedTargetSha256 != null &&
+          confirmedTargetSha256.trim().isNotEmpty)
+        'confirmed_target_sha256': confirmedTargetSha256.trim(),
+    };
     final Map<String, dynamic> resp = _lib.dispatch(
       _handle,
-      <String, dynamic>{
-        'command': 'execute_send_payment',
-        'idempotency_key': key,
-        'target': target,
-        'amount_sats': amountSats,
-        'label': memo.isEmpty ? target : memo,
-      },
+      cmd,
       traceId,
     );
     if (resp['status'] == 'ok') {
@@ -1183,12 +1233,142 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         crossCommunitySwitchHint: switchHint,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return WalletOperationResult(
       success: false,
       errorCode: err.code,
       message: err.message,
+      pendingConfirmTargetSha256: err.pendingConfirmTargetSha256,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult sendNip57Zap({
+    required String recipientPubkey,
+    required String recipientLud16,
+    required int amountSats,
+    required String scope,
+    String? originScope,
+    String? targetEventId,
+    String? targetAddress,
+    String? channelScope,
+    String comment = '',
+    bool isShopSlot = false,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
+  }) {
+    _ensureOpen();
+    _guardNoNul(recipientPubkey, 'recipientPubkey');
+    _guardNoNul(recipientLud16, 'recipientLud16');
+    _guardNoNul(scope, 'scope');
+    if (originScope != null) _guardNoNul(originScope, 'originScope');
+    if (targetEventId != null) _guardNoNul(targetEventId, 'targetEventId');
+    if (targetAddress != null) _guardNoNul(targetAddress, 'targetAddress');
+    if (channelScope != null) _guardNoNul(channelScope, 'channelScope');
+    _guardNoNul(comment, 'comment');
+    if (confirmedTargetSha256 != null) {
+      _guardNoNul(confirmedTargetSha256, 'confirmedTargetSha256');
+    }
+    final String key =
+        (idempotencyKey != null && idempotencyKey.trim().isNotEmpty)
+            ? idempotencyKey.trim()
+            : 'dart-zap-${_cmdCounter++}';
+    _guardNoNul(key, 'idempotencyKey');
+    final String traceId = 'dart-ffi-zap-$key';
+
+    final String scopeWire =
+        AppRuntimeFacade.normalizeRelayScopeWire(scope) ?? scope.trim();
+    final String? originScopeWire = originScope != null
+        ? (AppRuntimeFacade.normalizeRelayScopeWire(originScope) ??
+            originScope.trim())
+        : null;
+    final bool isRestricted =
+        AppRuntimeFacade.isRestrictedChannelScope(channelScope);
+
+    final Map<String, dynamic> cmd = <String, dynamic>{
+      'command': 'send_nip57_zap',
+      'idempotency_key': key,
+      'slot': isShopSlot ? 'shop' : 'personal',
+      'recipient_pubkey': recipientPubkey.trim(),
+      'recipient_lud16': recipientLud16.trim(),
+      'amount_sats': amountSats,
+      'scope': scopeWire,
+      if (originScopeWire != null) 'origin_scope': originScopeWire,
+      if (targetEventId != null && targetEventId.trim().isNotEmpty)
+        'target_event_id': targetEventId.trim(),
+      if (targetAddress != null && targetAddress.trim().isNotEmpty)
+        'target_address': targetAddress.trim(),
+      'comment': comment,
+      'is_restricted_channel': isRestricted,
+      if (scopeWire == 'public_international')
+        'public_relays': List<String>.of(_publicRelays),
+      if (confirmedTargetSha256 != null &&
+          confirmedTargetSha256.trim().isNotEmpty)
+        'confirmed_target_sha256': confirmedTargetSha256.trim(),
+      if (relayPayoutTargetUpdatedAtUnix != null)
+        'relay_payout_target_updated_at_unix': relayPayoutTargetUpdatedAtUnix,
+    };
+
+    final Map<String, dynamic> resp = _lib.dispatch(_handle, cmd, traceId);
+    if (resp['status'] == 'ok') {
+      final String? rawPayload = resp['message'] as String?;
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(rawPayload);
+      String? zapReqJson;
+      String? receiptRef;
+      if (dto != null) {
+        final Object? rawZapReq = dto['zap_request_event'];
+        if (rawZapReq != null) {
+          zapReqJson = jsonEncode(rawZapReq);
+        }
+        final Map<String, dynamic>? payReceipt =
+            _tryDecodeJsonMap(dto['payment_receipt']);
+        receiptRef = _nonEmptyString(payReceipt?['idempotency_key']) ??
+            _nonEmptyString(dto['bolt11_payment_hash']) ??
+            rawPayload;
+      } else {
+        receiptRef = rawPayload;
+      }
+      if (targetEventId != null && targetEventId.trim().isNotEmpty) {
+        final String cleanId = targetEventId.trim();
+        _rustPostZapDeltas[cleanId] =
+            (_rustPostZapDeltas[cleanId] ?? 0) + amountSats;
+      }
+      final String activeCommId = _cachedActiveCommunity?.id ?? 'kimbo_ruiru';
+      final CrossCommunitySwitchHint? switchHint =
+          AppRuntimeFacade.detectCrossCommunitySwitchHint(
+        activeCommunityId: activeCommId,
+        target: recipientLud16,
+        allowDemoInviteCode: supportsDemoBackupUnlock,
+        knownCommunities: _cachedCommunities,
+      );
+      return WalletOperationResult(
+        success: true,
+        message: 'Payment sent.',
+        invoiceOrReceipt: receiptRef,
+        zapRequestEventJson: zapReqJson,
+        traceId: traceId,
+        crossCommunitySwitchHint: switchHint,
+      );
+    }
+
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return WalletOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      pendingConfirmTargetSha256: err.pendingConfirmTargetSha256,
       traceId: err.traceId ?? traceId,
     );
   }
@@ -1217,8 +1397,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return BackupWordsResult(
       success: false,
       words: const <String>[],
@@ -1238,8 +1422,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       traceId,
     );
     if (resp['status'] != 'ok') {
-      final ({String code, String message, String? traceId}) err =
-          _extractError(resp);
+      final ({
+        String code,
+        String message,
+        String? traceId,
+        String? pendingConfirmTargetSha256,
+      }) err = _extractError(resp);
       throw StateError(
         'generate_backup_quiz_indices failed (${err.code}): ${err.message} '
         '[trace_id=${err.traceId ?? traceId}]',
@@ -1285,8 +1473,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return WalletOperationResult(
       success: false,
       errorCode: err.code,
@@ -1316,8 +1508,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return WalletOperationResult(
       success: false,
       errorCode: err.code,
@@ -1337,8 +1533,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final Map<String, dynamic> resp =
         _lib.queryTownsquareFeed(_handle, scopeWire, traceId);
     if (resp['status'] != 'ok') {
-      final ({String code, String message, String? traceId}) err =
-          _extractError(resp);
+      final ({
+        String code,
+        String message,
+        String? traceId,
+        String? pendingConfirmTargetSha256,
+      }) err = _extractError(resp);
       throw StateError(
         'pca_runtime_query_townsquare_feed_json failed (${err.code}): '
         '${err.message} [trace_id=${err.traceId ?? traceId}]',
@@ -1361,14 +1561,16 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final List<dynamic> rawTags = (env['tags'] as List<dynamic>?) ?? <dynamic>[];
 
     String? discountPct;
+    String? channelScope;
     for (final dynamic rawTag in rawTags) {
       if (rawTag is List<dynamic> && rawTag.length >= 2) {
         final String key = rawTag[0].toString();
+        if (key == 'h' && channelScope == null) {
+          channelScope = rawTag[1].toString();
+        }
         if (key == 'discount_pct') {
           discountPct = rawTag[1].toString();
-          break;
-        }
-        if (discountPct == null &&
+        } else if (discountPct == null &&
             (key == 'discount_percent' || key == 'discount')) {
           discountPct = rawTag[1].toString();
         }
@@ -1396,6 +1598,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       discountCtaLabel: isDiscount ? 'Pay & Claim' : null,
       isInternational: isInternational,
       createdAtUnix: (env['created_at'] as num?)?.toInt() ?? 0,
+      channelScope: channelScope,
     );
   }
 
@@ -1449,8 +1652,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return TownsquarePublishResult(
       success: false,
       errorCode: err.code,
@@ -1495,10 +1702,67 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
-  void zapTownsquarePost(String postId, int sats) {
-    if (sats <= 0) return;
-    _rustPostZapDeltas[postId] = (_rustPostZapDeltas[postId] ?? 0) + sats;
-    _contentDelegate.zapTownsquarePost(postId, sats);
+  WalletOperationResult zapTownsquarePost(
+    String postId,
+    int sats, {
+    String? confirmedTargetSha256,
+    int? relayPayoutTargetUpdatedAtUnix,
+  }) {
+    _ensureOpen();
+    _guardNoNul(postId, 'postId');
+    final String traceId = 'dart-ffi-post-zap-${_cmdCounter++}';
+    if (sats <= 0) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Enter an amount above 0.',
+        traceId: traceId,
+      );
+    }
+    TownsquarePostItem? targetPost;
+    for (final TownsquarePostItem p
+        in loadTownsquareFeed(scope: TownsquareScope.community)) {
+      if (p.id == postId) {
+        targetPost = p;
+        break;
+      }
+    }
+    if (targetPost == null) {
+      for (final TownsquarePostItem p
+          in loadTownsquareFeed(scope: TownsquareScope.international)) {
+        if (p.id == postId) {
+          targetPost = p;
+          break;
+        }
+      }
+    }
+    if (targetPost == null || targetPost.authorPubkey == null) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_ZAP_RECEIPT_INVALID',
+        message: 'Post could not be found.',
+        traceId: traceId,
+      );
+    }
+    final UserProfileModel? authorProfile =
+        loadPublicProfile(targetPost.authorPubkey!);
+    final String recipientLud16 = authorProfile?.lud16 ?? '';
+    final String postScope = targetPost.isInternational
+        ? 'PUBLIC_INTERNATIONAL'
+        : 'LOCAL_COMMUNITY';
+    return sendNip57Zap(
+      recipientPubkey: targetPost.authorPubkey!,
+      recipientLud16: recipientLud16,
+      amountSats: sats,
+      scope: postScope,
+      originScope: postScope,
+      targetEventId: targetPost.id,
+      channelScope: targetPost.channelScope,
+      relayPayoutTargetUpdatedAtUnix:
+          relayPayoutTargetUpdatedAtUnix ??
+              authorProfile?.payoutTargetUpdatedAtUnix,
+      confirmedTargetSha256: confirmedTargetSha256,
+    );
   }
 
   MarketProductItem _parseMarketListingMap(Map<String, dynamic> map) {
@@ -1695,8 +1959,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         );
       }
 
-      final ({String code, String message, String? traceId}) err =
-          _extractError(resp);
+      final ({
+        String code,
+        String message,
+        String? traceId,
+        String? pendingConfirmTargetSha256,
+      }) err = _extractError(resp);
       return MarketListingPublishResult(
         success: false,
         errorCode: err.code,
@@ -1766,8 +2034,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return StaffPairingResult(
       success: false,
       errorCode: err.code,
@@ -1819,8 +2091,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return StaffPairingResult(
       success: false,
       errorCode: err.code,
@@ -1868,8 +2144,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return StaffPairingResult(
       success: false,
       errorCode: err.code,
@@ -1920,8 +2200,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return WalletOperationResult(
       success: false,
       errorCode: err.code,
@@ -1994,8 +2278,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     String baseOrigin = 'https://pay.kimbo.example',
   }) =>
       AppRuntimeFacade.buildShareUrlForPosDisplay(
-        loadPosDisplayState(),
-        baseOrigin: baseOrigin,
+        baseOrigin,
+        loadPosDisplayState().displayToken,
       );
 
   @override
@@ -2136,9 +2420,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
     final String railMode = _nonEmptyString(map['address_rail_mode']) ??
         'COMMUNITY_SPARK_MANAGED';
+    final int? payoutUpdatedAt =
+        (map['payout_target_updated_at_unix'] as num?)?.toInt() ??
+            (map['payout_target_changed_at_unix'] as num?)?.toInt();
     final bool payoutChanged =
         (map['payout_target_changed_recently'] as bool?) ??
-            (map['payout_target_changed_at_unix'] != null);
+            (payoutUpdatedAt != null);
     final String? picUrl = _nonEmptyString(map['picture_url']) ??
         _nonEmptyString(map['picture']) ??
         _localProfilePictureAssets[slotKey];
@@ -2171,6 +2458,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       linkedShopPubkey: _nonEmptyString(map['linked_shop_pubkey']),
       linkedOwnerPubkey: _nonEmptyString(map['linked_owner_pubkey']),
       payoutTargetChangedRecently: payoutChanged,
+      payoutTargetUpdatedAtUnix: payoutUpdatedAt,
       isFollowing: _followedPubkeys.contains(pubkey),
     );
   }
@@ -2292,8 +2580,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String traceId = 'dart-ffi-profile-state-${_cmdCounter++}';
     final Map<String, dynamic> resp = _lib.queryProfileState(_handle, traceId);
     if (resp['status'] != 'ok') {
-      final ({String code, String message, String? traceId}) err =
-          _extractError(resp);
+      final ({
+        String code,
+        String message,
+        String? traceId,
+        String? pendingConfirmTargetSha256,
+      }) err = _extractError(resp);
       throw StateError(
         'pca_runtime_query_profile_state_json failed (${err.code}): '
         '${err.message} [trace_id=${err.traceId ?? traceId}]',
@@ -2466,8 +2758,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return ProfileOperationResult(
       success: false,
       errorCode: err.code,
@@ -2515,8 +2811,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return ProfileOperationResult(
       success: false,
       errorCode: err.code,
@@ -2565,8 +2865,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return ProfileOperationResult(
       success: false,
       errorCode: err.code,
@@ -2665,8 +2969,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return ProfileOperationResult(
       success: false,
       errorCode: err.code,
@@ -2788,8 +3096,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return CommunityOperationResult(
       success: false,
       errorCode: err.code,
@@ -2824,8 +3136,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return CommunityOperationResult(
       success: false,
       errorCode: err.code,
@@ -2932,8 +3248,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String traceId = 'dart-ffi-dms-${_cmdCounter++}';
     final Map<String, dynamic> resp = _lib.queryPrivateDms(_handle, traceId);
     if (resp['status'] != 'ok') {
-      final ({String code, String message, String? traceId}) err =
-          _extractError(resp);
+      final ({
+        String code,
+        String message,
+        String? traceId,
+        String? pendingConfirmTargetSha256,
+      }) err = _extractError(resp);
       throw StateError(
         'pca_runtime_query_private_dms_json failed (${err.code}): '
         '${err.message} [trace_id=${err.traceId ?? traceId}]',
@@ -2998,8 +3318,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return DmOperationResult(
       success: false,
       errorCode: err.code,
@@ -3068,8 +3392,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final ({String code, String message, String? traceId}) err =
-        _extractError(resp);
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
     return ReportOperationResult(
       success: false,
       errorCode: err.code,

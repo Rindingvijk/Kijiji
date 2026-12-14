@@ -5,6 +5,12 @@
 //! duplicate-payment protection (`NEG-07`), idempotent `PENDING_VERIFICATION` reconciliation,
 //! L1 dust-floor (`< 546 sats`) & `> 20%` fee-warning helpers, redacted `Debug` output, and
 //! zeroized session-wipe support (`DAG-01`, `DAG-05`).
+//!
+//! Opt-in Phase 5 live-network feature gates (`default = []` for 100% offline-deterministic R3 CI):
+//! - `live-tls`: activates pure-Rust TLS 1.3+ pinned SNI/X.509 connector in [`lnurl_http`].
+//! - `live-spark-sdk`: activates Bitcoin-only `breez-sdk-spark` adapter (`ADR-0003` §4.1, runtime API key injection).
+
+pub mod lnurl_http;
 
 use bech32::{
     primitives::{checksum::Checksum, decode::CheckedHrpstring},
