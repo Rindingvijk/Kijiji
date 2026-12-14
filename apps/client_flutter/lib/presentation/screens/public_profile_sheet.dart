@@ -13,6 +13,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/rounded_sheet.dart';
 
 Future<void> showPublicProfileSheet({
   required BuildContext context,
@@ -23,15 +24,8 @@ Future<void> showPublicProfileSheet({
   required ValueChanged<UserProfileModel> onReportProfile,
   required VoidCallback onFollowChanged,
 }) {
-  return showModalBottomSheet<void>(
+  return showRoundedCommunitySheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(
-        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
-      ),
-    ),
     builder: (BuildContext sheetContext) {
       return PublicProfileSheet(
         facade: facade,
@@ -84,7 +78,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
       pubkey: _currentPubkey,
       isShopProfile: false,
       displayName: 'Member $shortKey',
-      about: 'Community member on the Kimbo Nostr relay.',
+      about: 'Member of your local Bitcoin community.',
       isFollowing: widget.facade.isFollowingPubkey(_currentPubkey),
     );
   }
@@ -137,109 +131,126 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         )
         .toList();
 
-    final double maxH = MediaQuery.of(context).size.height * 0.88;
     final Color bannerBg = profile.isShopProfile
         ? BitcoinBabiesTokens.surfaceSunGold
         : Color(profile.bannerColorHex);
 
-    return ConstrainedBox(
+    return RoundedSheetFrame(
       key: const Key('public_profile_sheet'),
-      constraints: BoxConstraints(maxHeight: maxH),
-      child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(
-          0,
-          0,
-          0,
-          MediaQuery.of(context).viewInsets.bottom + 24,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            // Cover Banner + Overlapping Avatar
-            Stack(
-              clipBehavior: Clip.none,
-              children: <Widget>[
-                Container(
-                  height: 92,
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    color: bannerBg,
-                    borderRadius: const BorderRadius.vertical(
-                      top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
-                    ),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: profile.bannerAssetPath != null &&
-                          profile.bannerAssetPath!.startsWith('assets/')
-                      ? Opacity(
-                          opacity: 0.25,
-                          child: Image.asset(
-                            profile.bannerAssetPath!,
-                            fit: BoxFit.cover,
-                          ),
-                        )
-                      : null,
-                ),
-                Positioned(
-                  top: 8,
-                  right: 8,
-                  child: Material(
-                    color: BitcoinBabiesTokens.surfaceCardWhite
-                        .withValues(alpha: 0.9),
-                    shape: const CircleBorder(),
-                    child: IconButton(
-                      key: const Key('public_profile_close_btn'),
-                      tooltip: 'Close',
-                      constraints:
-                          const BoxConstraints(minWidth: 36, minHeight: 36),
-                      padding: EdgeInsets.zero,
-                      icon: const Icon(
-                        Icons.close,
-                        size: 19,
-                        color: BitcoinBabiesTokens.surfaceEspresso,
-                      ),
-                      onPressed: () => Navigator.of(context).pop(),
-                    ),
+      showDragHandle: false,
+      showCloseButton: false,
+      showHeaderDivider: false,
+      bodyPadding: EdgeInsets.fromLTRB(
+        0,
+        0,
+        0,
+        MediaQuery.viewInsetsOf(context).bottom + 24,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          // Cover Banner + Overlapping Avatar (clipped cleanly inside RoundedSheetFrame 28px radius!)
+          Stack(
+            clipBehavior: Clip.none,
+            children: <Widget>[
+              Container(
+                height: 96,
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  color: bannerBg,
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
                   ),
                 ),
-                Positioned(
-                  left: 18,
-                  bottom: -26,
-                  child: Container(
-                    width: 64,
-                    height: 64,
-                    padding: const EdgeInsets.all(3),
-                    decoration: const BoxDecoration(
-                      color: BitcoinBabiesTokens.surfaceCardWhite,
-                      shape: BoxShape.circle,
-                      boxShadow: BitcoinBabiesTokens.cardShadow,
+                clipBehavior: Clip.antiAlias,
+                child: profile.bannerBytes != null
+                    ? Image.memory(
+                        profile.bannerBytes!,
+                        key: const Key('public_profile_banner_memory_image'),
+                        fit: BoxFit.cover,
+                        gaplessPlayback: true,
+                      )
+                    : (profile.bannerAssetPath != null &&
+                            profile.bannerAssetPath!.startsWith('assets/')
+                        ? Opacity(
+                            opacity: 0.25,
+                            child: Image.asset(
+                              profile.bannerAssetPath!,
+                              fit: BoxFit.cover,
+                            ),
+                          )
+                        : null),
+              ),
+              Positioned(
+                top: 8,
+                right: 8,
+                child: Material(
+                  color: BitcoinBabiesTokens.surfaceCardWhite
+                      .withValues(alpha: 0.9),
+                  shape: const CircleBorder(),
+                  child: IconButton(
+                    key: const Key('public_profile_close_btn'),
+                    tooltip: 'Close',
+                    constraints:
+                        const BoxConstraints(minWidth: 40, minHeight: 40),
+                    padding: EdgeInsets.zero,
+                    icon: const Icon(
+                      Icons.close,
+                      size: 19,
+                      color: BitcoinBabiesTokens.surfaceEspresso,
                     ),
-                    child: ClipOval(
-                      child: Container(
-                        color: BitcoinBabiesTokens.surfacePaper,
-                        child: profile.pictureAssetPath != null &&
-                                profile.pictureAssetPath!.startsWith('assets/')
-                            ? Image.asset(
-                                profile.pictureAssetPath!,
-                                fit: BoxFit.cover,
-                              )
-                            : Center(
-                                child: Text(
-                                  profile.initials,
-                                  style: const TextStyle(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.w800,
-                                    color: BitcoinBabiesTokens.inkPrimary,
-                                  ),
-                                ),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 18,
+                bottom: -26,
+                child: Container(
+                  width: 64,
+                  height: 64,
+                  padding: const EdgeInsets.all(3),
+                  decoration: const BoxDecoration(
+                    color: BitcoinBabiesTokens.surfaceCardWhite,
+                    shape: BoxShape.circle,
+                    boxShadow: BitcoinBabiesTokens.cardShadow,
+                  ),
+                  child: ClipOval(
+                    child: Container(
+                      color: BitcoinBabiesTokens.surfacePaper,
+                      child: profile.pictureBytes != null
+                          ? Image.memory(
+                              profile.pictureBytes!,
+                              key: const Key(
+                                'public_profile_avatar_memory_image',
                               ),
-                      ),
+                              fit: BoxFit.cover,
+                              gaplessPlayback: true,
+                            )
+                          : (profile.pictureAssetPath != null &&
+                                  profile.pictureAssetPath!
+                                      .startsWith('assets/')
+                              ? Image.asset(
+                                  profile.pictureAssetPath!,
+                                  fit: BoxFit.cover,
+                                )
+                              : Center(
+                                  child: Text(
+                                    profile.initials,
+                                    style: const TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w800,
+                                      color: BitcoinBabiesTokens.inkPrimary,
+                                    ),
+                                  ),
+                                )),
                     ),
                   ),
                 ),
-              ],
-            ),
+              ),
+            ],
+          ),
             const SizedBox(height: 34),
 
             Padding(
@@ -356,7 +367,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                           SizedBox(width: 6),
                           Expanded(
                             child: Text(
-                              '72h Anti-Swap Guard: Shop payout address changed recently.',
+                              '72-Hour Safety Notice: This shop changed its payment address recently.',
                               style: TextStyle(
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w700,
@@ -685,7 +696,6 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             ),
           ],
         ),
-      ),
     );
   }
 

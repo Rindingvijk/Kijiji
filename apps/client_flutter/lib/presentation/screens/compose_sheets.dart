@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/rounded_sheet.dart';
 
 Future<void> showTownsquareComposeSheet({
   required BuildContext context,
@@ -18,15 +19,8 @@ Future<void> showTownsquareComposeSheet({
     int? discountPercent,
   }) onPublish,
 }) {
-  return showModalBottomSheet<void>(
+  return showRoundedCommunitySheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(
-        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
-      ),
-    ),
     builder: (BuildContext sheetContext) {
       return TownsquareComposeSheet(
         scope: scope,
@@ -101,44 +95,17 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
   Widget build(BuildContext context) {
     final bool isInternational = _isInternational;
     final bool showDiscount = !isInternational && _isDiscount;
-    final double maxH = MediaQuery.of(context).size.height * 0.85;
 
-    return ConstrainedBox(
+    return RoundedSheetFrame(
       key: const Key('townsquare_compose_sheet'),
-      constraints: BoxConstraints(maxHeight: maxH),
-      child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(
-          18,
-          16,
-          18,
-          MediaQuery.of(context).viewInsets.bottom + 24,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 12),
-                decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceCappuccino,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-              ),
-            ),
-            const Text(
-              'New Townsquare Post',
-              style: TextStyle(
-                fontSize: 17,
-                fontWeight: FontWeight.w800,
-                color: BitcoinBabiesTokens.inkPrimary,
-              ),
-            ),
-            const SizedBox(height: 8),
-            // Explicit NIP-70 Scope Badge
-            Container(
+      title: 'New Townsquare Post',
+      maxHeightFraction: 0.85,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          // Explicit Community vs International Scope Badge
+          Container(
               key: const Key('compose_scope_badge'),
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               decoration: BoxDecoration(
@@ -230,7 +197,7 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
               minLines: 3,
               decoration: InputDecoration(
                 hintText: showDiscount
-                    ? 'Describe your Spark sats deal for Kimbo neighbors…'
+                    ? 'Describe your Bitcoin deal for local neighbors…'
                     : 'Share a community update, market tip, or hello…',
                 filled: true,
                 fillColor: BitcoinBabiesTokens.surfaceEditorialTint,
@@ -295,7 +262,6 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
               ),
             ),
           ],
-        ),
       ),
     );
   }
@@ -310,15 +276,8 @@ Future<void> showMarketAddProductSheet({
     required bool hasTenPercentDeal,
   }) onAddProduct,
 }) {
-  return showModalBottomSheet<void>(
+  return showRoundedCommunitySheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(
-        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
-      ),
-    ),
     builder: (BuildContext sheetContext) {
       return MarketAddProductSheet(onAddProduct: onAddProduct);
     },
@@ -386,42 +345,15 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final double maxH = MediaQuery.of(context).size.height * 0.85;
-    return ConstrainedBox(
+    return RoundedSheetFrame(
       key: const Key('market_add_product_sheet'),
-      constraints: BoxConstraints(maxHeight: maxH),
-      child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(
-          18,
-          16,
-          18,
-          MediaQuery.of(context).viewInsets.bottom + 24,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 12),
-                decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceCappuccino,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-              ),
-            ),
-            const Text(
-              'Add Market Product',
-              style: TextStyle(
-                fontSize: 17,
-                fontWeight: FontWeight.w800,
-                color: BitcoinBabiesTokens.inkPrimary,
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
+      title: 'Add Market Product',
+      maxHeightFraction: 0.85,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          TextField(
               key: const Key('market_product_name_input'),
               controller: _nameController,
               decoration: InputDecoration(
@@ -513,7 +445,6 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               ),
             ),
           ],
-        ),
       ),
     );
   }

@@ -31,14 +31,27 @@ class MarketTabBody extends StatelessWidget {
   final VoidCallback onClearSearch;
   final ValueChanged<String>? onOpenProfile;
 
+  static const MarketProductItem _visitingKilifiProduct = MarketProductItem(
+    id: 'prod_kilifi_visit',
+    name: 'Coastal Coconut Oil (Visiting Stall)',
+    merchantName: 'Mama Amina · Kilifi',
+    priceSats: 3500,
+    category: 'Kilifi Circular Economy',
+  );
+
   @override
   Widget build(BuildContext context) {
     final String needle = searchQuery.trim().toLowerCase();
 
     if (section == MarketSection.products) {
+      final List<MarketProductItem> catalog = <MarketProductItem>[
+        ...products,
+        if (snapshot.communityShortName.toLowerCase().contains('kimbo'))
+          _visitingKilifiProduct,
+      ];
       final List<MarketProductItem> filtered = needle.isEmpty
-          ? products
-          : products
+          ? catalog
+          : catalog
               .where(
                 (MarketProductItem p) =>
                     p.name.toLowerCase().contains(needle) ||
@@ -53,9 +66,9 @@ class MarketTabBody extends StatelessWidget {
             padding: const EdgeInsets.only(bottom: 100),
             child: EmptyStateStickerView(
               assetPath: 'assets/stickers/discounts_empty.png',
-              title: 'No matching stalls in Kimbo',
+              title: 'No matching stalls nearby',
               subtitle:
-                  'Try another search term or explore verified community merchants accepting Spark sats.',
+                  'Try another search term or explore verified community merchants accepting instant Bitcoin.',
               ctaLabel: 'Show All Products',
               onCtaPressed: onClearSearch,
             ),
@@ -185,6 +198,7 @@ class MarketTabBody extends StatelessWidget {
                             ),
                             const SizedBox(width: 8),
                             FilledButton(
+                              key: Key('market_pay_btn_${item.id}'),
                               onPressed: () => onPayProduct(item),
                               style: FilledButton.styleFrom(
                                 minimumSize: const Size(44, 36),
@@ -251,7 +265,7 @@ class MarketTabBody extends StatelessWidget {
                     ),
                     SizedBox(height: 2),
                     Text(
-                      '34 verified circular-economy merchants · Zero GPS tracking',
+                      '34 verified local merchants · Your location is never tracked',
                       style: TextStyle(
                         fontSize: 12,
                         color: BitcoinBabiesTokens.inkSecondary,

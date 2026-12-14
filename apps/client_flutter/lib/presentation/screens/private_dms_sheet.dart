@@ -11,6 +11,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/rounded_sheet.dart';
 
 Future<void> showPrivateDmsSheet({
   required BuildContext context,
@@ -18,15 +19,8 @@ Future<void> showPrivateDmsSheet({
   required VoidCallback onMessageSent,
   String? initialPeerPubkey,
 }) {
-  return showModalBottomSheet<void>(
+  return showRoundedCommunitySheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(
-        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
-      ),
-    ),
     builder: (BuildContext sheetContext) {
       return PrivateDmsSheet(
         facade: facade,
@@ -119,7 +113,6 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final double maxH = MediaQuery.of(context).size.height * 0.88;
     final List<UserProfileModel> peers = _availablePeers();
     final UserProfileModel? selectedPeer = _selectedPeerPubkey != null
         ? widget.facade.loadPublicProfile(_selectedPeerPubkey!)
@@ -128,116 +121,93 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
         ? widget.facade.loadPrivateDms(peerPubkey: _selectedPeerPubkey)
         : const <PrivateDmMessage>[];
 
-    return ConstrainedBox(
+    return RoundedSheetFrame(
       key: const Key('private_dms_sheet'),
-      constraints: BoxConstraints(maxHeight: maxH),
-      child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(
-          16,
-          14,
-          16,
-          MediaQuery.of(context).viewInsets.bottom + 24,
+      leading: Container(
+        width: 36,
+        height: 36,
+        decoration: BoxDecoration(
+          color: BitcoinBabiesTokens.surfaceEspresso,
+          borderRadius: BorderRadius.circular(12),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 12),
-                decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceCappuccino,
-                  borderRadius: BorderRadius.circular(999),
+        child: const Icon(
+          Icons.lock_outline,
+          size: 19,
+          color: BitcoinBabiesTokens.accentBitcoin,
+        ),
+      ),
+      title: 'Private Messages',
+      subtitle: 'End-to-end encrypted on your device',
+      closeButtonKey: const Key('private_dms_close_btn'),
+      footer: Row(
+        children: <Widget>[
+          Expanded(
+            child: TextField(
+              key: const Key('dm_message_input'),
+              controller: _messageController,
+              textInputAction: TextInputAction.send,
+              onSubmitted: (_) => _sendMessage(),
+              decoration: InputDecoration(
+                hintText: 'Write a private message…',
+                isDense: true,
+                filled: true,
+                fillColor: BitcoinBabiesTokens.surfacePaper,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide.none,
                 ),
               ),
             ),
-            Row(
+          ),
+          const SizedBox(width: 8),
+          FilledButton(
+            key: const Key('dm_send_btn'),
+            onPressed: _sendMessage,
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(44, 44),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+            ),
+            child: const Icon(Icons.send_outlined, size: 18),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          // Private Encryption Pill
+          Container(
+            key: const Key('dm_nip17_badge'),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: BitcoinBabiesTokens.statusPositiveTint,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceEspresso,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const Icon(
-                    Icons.lock_outline,
-                    size: 19,
-                    color: BitcoinBabiesTokens.accentBitcoin,
-                  ),
+                Icon(
+                  Icons.verified_user_outlined,
+                  size: 14,
+                  color: BitcoinBabiesTokens.statusPositive,
                 ),
-                const SizedBox(width: 10),
-                const Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text(
-                        'Private Messages',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.inkPrimary,
-                        ),
-                      ),
-                      Text(
-                        'End-to-end encrypted on your device',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: BitcoinBabiesTokens.inkSecondary,
-                        ),
-                      ),
-                    ],
+                SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    'Private · End-to-End Encrypted',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                      color: BitcoinBabiesTokens.statusPositive,
+                    ),
                   ),
-                ),
-                IconButton(
-                  key: const Key('private_dms_close_btn'),
-                  tooltip: 'Close',
-                  icon: const Icon(Icons.close, size: 20),
-                  onPressed: () => Navigator.of(context).pop(),
                 ),
               ],
             ),
-            const SizedBox(height: 10),
-
-            // Security Protocol Pill
-            Container(
-              key: const Key('dm_nip17_badge'),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.statusPositiveTint,
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: const Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(
-                    Icons.verified_user_outlined,
-                    size: 14,
-                    color: BitcoinBabiesTokens.statusPositive,
-                  ),
-                  SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      'NIP-17 Gift-Wrapped · E2EE · NIP-04 Blocked',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.statusPositive,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
+          ),
+          const SizedBox(height: 12),
 
             // Peer Header (locked when opened from a specific profile) or Peer Picker
             if (widget.initialPeerPubkey != null)
@@ -348,7 +318,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                       child: Padding(
                         padding: const EdgeInsets.symmetric(vertical: 16),
                         child: Text(
-                          'Start an encrypted NIP-17 chat with ${selectedPeer?.displayName ?? 'this neighbor'}.',
+                          'Start a private encrypted chat with ${selectedPeer?.displayName ?? 'this neighbor'}.',
                           textAlign: TextAlign.center,
                           style: const TextStyle(
                             fontSize: 12.5,
@@ -449,43 +419,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                 ),
               ),
             ],
-            const SizedBox(height: 12),
-
-            // Message Compose Bar
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: TextField(
-                    key: const Key('dm_message_input'),
-                    controller: _messageController,
-                    textInputAction: TextInputAction.send,
-                    onSubmitted: (_) => _sendMessage(),
-                    decoration: InputDecoration(
-                      hintText: 'Write an encrypted NIP-17 message…',
-                      isDense: true,
-                      filled: true,
-                      fillColor: BitcoinBabiesTokens.surfacePaper,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(14),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton(
-                  key: const Key('dm_send_btn'),
-                  onPressed: _sendMessage,
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(44, 44),
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                  ),
-                  child: const Icon(Icons.send_outlined, size: 18),
-                ),
-              ],
-            ),
-          ],
-        ),
+        ],
       ),
     );
   }

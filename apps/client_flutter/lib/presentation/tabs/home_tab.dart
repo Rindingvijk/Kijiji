@@ -534,7 +534,7 @@ class HomeTabBody extends StatelessWidget {
                   ),
                   const SizedBox(height: 4),
                   const Text(
-                    'Offline Nostr Lesson · 4 min',
+                    'Offline Lesson · 4 min',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(

@@ -1,0 +1,242 @@
+/// Shared Rounded-Corner Modal Sheet Helper & Pinned-Header Frame (`MODAL-CLIP-01`).
+///
+/// Enforces `clipBehavior: Clip.antiAlias` and top `28px` `ClipRRect` across 100% of
+/// modal bottom sheets, separating the pinned drag handle + header from the scrolling
+/// body so scrolling cards NEVER clip flat against curved modal corners.
+///
+/// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi` or `lib/core/security/` imports.
+
+import 'package:material_ui/material_ui.dart';
+
+import '../theme.dart';
+
+/// Canonical modal bottom-sheet launcher enforcing `MODAL-CLIP-01` anti-aliased
+/// `28px` top corner clipping and `isScrollControlled: true`.
+Future<T?> showRoundedCommunitySheet<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+  Color backgroundColor = BitcoinBabiesTokens.surfaceCardWhite,
+  bool isDismissible = true,
+  bool enableDrag = true,
+}) {
+  return showModalBottomSheet<T>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    isDismissible: isDismissible,
+    enableDrag: enableDrag,
+    clipBehavior: Clip.antiAlias,
+    backgroundColor: backgroundColor,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(
+        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+      ),
+    ),
+    builder: (BuildContext sheetContext) {
+      return ClipRRect(
+        borderRadius: const BorderRadius.vertical(
+          top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+        ),
+        child: builder(sheetContext),
+      );
+    },
+  );
+}
+
+/// Reusable modal sheet layout frame with:
+/// - `ClipRRect` top `28px` rounded corners
+/// - `ConstrainedBox(maxHeight: 0.90 * screenH)`
+/// - Pinned non-scrolling drag handle + title/header + close button + hairline divider
+/// - `Flexible(child: SingleChildScrollView(...))` scrolling body (or custom child)
+/// - Optional pinned bottom footer above keyboard insets
+class RoundedSheetFrame extends StatelessWidget {
+  const RoundedSheetFrame({
+    super.key,
+    required this.child,
+    this.title,
+    this.subtitle,
+    this.leading,
+    this.headerContent,
+    this.footer,
+    this.backgroundColor = BitcoinBabiesTokens.surfaceCardWhite,
+    this.maxHeightFraction = 0.90,
+    this.showDragHandle = true,
+    this.showCloseButton = true,
+    this.closeButtonKey,
+    this.onClose,
+    this.showHeaderDivider = true,
+    this.scrollable = true,
+    this.bodyPadding,
+  });
+
+  final Widget child;
+  final String? title;
+  final String? subtitle;
+  final Widget? leading;
+
+  /// Optional custom widget placed inside the pinned top row (replaces [title]/[subtitle]).
+  final Widget? headerContent;
+
+  /// Optional pinned bottom bar rendered below the scrollable body.
+  final Widget? footer;
+  final Color backgroundColor;
+  final double maxHeightFraction;
+  final bool showDragHandle;
+  final bool showCloseButton;
+  final Key? closeButtonKey;
+  final VoidCallback? onClose;
+  final bool showHeaderDivider;
+  final bool scrollable;
+  final EdgeInsetsGeometry? bodyPadding;
+
+  @override
+  Widget build(BuildContext context) {
+    final double screenH = MediaQuery.sizeOf(context).height;
+    final double bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+    final bool hasHeaderRow =
+        headerContent != null || title != null || showCloseButton;
+
+    final EdgeInsetsGeometry resolvedPadding = bodyPadding ??
+        EdgeInsets.fromLTRB(
+          16,
+          12,
+          16,
+          (footer == null ? bottomInset + bottomSafe : 0) + 20,
+        );
+
+    return ClipRRect(
+      borderRadius: const BorderRadius.vertical(
+        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+      ),
+      child: Material(
+        color: backgroundColor,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: screenH * maxHeightFraction),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              if (showDragHandle)
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    margin: const EdgeInsets.only(top: 12, bottom: 8),
+                    decoration: BoxDecoration(
+                      color: BitcoinBabiesTokens.surfaceCappuccino,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+              if (hasHeaderRow)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 2, 8, 10),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: <Widget>[
+                      if (headerContent != null)
+                        Expanded(child: headerContent!)
+                      else ...<Widget>[
+                        if (leading != null) ...<Widget>[
+                          leading!,
+                          const SizedBox(width: 10),
+                        ],
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              if (title != null)
+                                Text(
+                                  title!,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 16.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: BitcoinBabiesTokens.inkPrimary,
+                                  ),
+                                ),
+                              if (subtitle != null &&
+                                  subtitle!.trim().isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 2),
+                                  child: Text(
+                                    subtitle!,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      color: BitcoinBabiesTokens.inkSecondary,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                      if (showCloseButton) ...<Widget>[
+                        const SizedBox(width: 4),
+                        SizedBox(
+                          width: 44,
+                          height: 44,
+                          child: IconButton(
+                            key: closeButtonKey,
+                            tooltip: 'Close',
+                            icon: const Icon(
+                              Icons.close,
+                              size: 20,
+                              color: BitcoinBabiesTokens.inkPrimary,
+                            ),
+                            onPressed:
+                                onClose ?? () => Navigator.of(context).pop(),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              if (hasHeaderRow && showHeaderDivider)
+                const Divider(
+                  height: 1,
+                  thickness: 1,
+                  color: BitcoinBabiesTokens.hairlineWarm,
+                ),
+              if (scrollable)
+                Flexible(
+                  child: SingleChildScrollView(
+                    keyboardDismissBehavior:
+                        ScrollViewKeyboardDismissBehavior.onDrag,
+                    padding: resolvedPadding,
+                    child: child,
+                  ),
+                )
+              else
+                Flexible(child: child),
+              if (footer != null)
+                Container(
+                  decoration: const BoxDecoration(
+                    color: BitcoinBabiesTokens.surfaceCardWhite,
+                    border: Border(
+                      top: BorderSide(
+                        color: BitcoinBabiesTokens.hairlineWarm,
+                        width: 1,
+                      ),
+                    ),
+                  ),
+                  padding: EdgeInsets.fromLTRB(
+                    16,
+                    10,
+                    16,
+                    bottomInset + bottomSafe + 12,
+                  ),
+                  child: footer,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

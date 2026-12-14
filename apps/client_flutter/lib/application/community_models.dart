@@ -3,6 +3,8 @@
 /// Pure Dart data models shared between `AppRuntimeFacade` and Tier-3 Presentation.
 /// Zero Flutter UI imports and zero Tier-1 crypto/FFI imports.
 
+import 'dart:typed_data';
+
 enum TownsquarePostKind { note, discount, event, article }
 
 enum TownsquareFilter { all, discounts, photos, events }
@@ -44,6 +46,84 @@ class WalletActivityItem {
   final String status;
 }
 
+/// Organic post-payment suggestion when a member pays a merchant belonging to
+/// a different community than their currently active home community.
+class CrossCommunitySwitchHint {
+  const CrossCommunitySwitchHint({
+    required this.communityId,
+    required this.communityName,
+    required this.relayUrl,
+    this.demoInviteCode,
+  });
+
+  final String communityId;
+  final String communityName;
+  final String relayUrl;
+  final String? demoInviteCode;
+}
+
+/// Strictly read-only 2nd-screen Customer POS Display state (ZERO wallet keys,
+/// ZERO balance, ZERO transaction history).
+class PosDisplayInvoiceState {
+  const PosDisplayInvoiceState({
+    required this.shopName,
+    required this.displayToken,
+    this.amountSats,
+    this.fiatMajor,
+    this.fiatCurrency = 'KES',
+    this.invoice,
+    this.isPaid = false,
+    this.createdAtLabel,
+    this.itemMemo,
+  });
+
+  final String shopName;
+  final String displayToken;
+  final int? amountSats;
+  final int? fiatMajor;
+  final String fiatCurrency;
+  final String? invoice;
+  final bool isPaid;
+  final String? createdAtLabel;
+  final String? itemMemo;
+
+  bool get hasActiveInvoice =>
+      !isPaid &&
+      invoice != null &&
+      invoice!.trim().isNotEmpty &&
+      (amountSats ?? 0) > 0;
+
+  PosDisplayInvoiceState copyWith({
+    String? shopName,
+    String? displayToken,
+    int? amountSats,
+    bool clearAmountSats = false,
+    int? fiatMajor,
+    bool clearFiatMajor = false,
+    String? fiatCurrency,
+    String? invoice,
+    bool clearInvoice = false,
+    bool? isPaid,
+    String? createdAtLabel,
+    bool clearCreatedAtLabel = false,
+    String? itemMemo,
+    bool clearItemMemo = false,
+  }) {
+    return PosDisplayInvoiceState(
+      shopName: shopName ?? this.shopName,
+      displayToken: displayToken ?? this.displayToken,
+      amountSats: clearAmountSats ? null : (amountSats ?? this.amountSats),
+      fiatMajor: clearFiatMajor ? null : (fiatMajor ?? this.fiatMajor),
+      fiatCurrency: fiatCurrency ?? this.fiatCurrency,
+      invoice: clearInvoice ? null : (invoice ?? this.invoice),
+      isPaid: isPaid ?? this.isPaid,
+      createdAtLabel:
+          clearCreatedAtLabel ? null : (createdAtLabel ?? this.createdAtLabel),
+      itemMemo: clearItemMemo ? null : (itemMemo ?? this.itemMemo),
+    );
+  }
+}
+
 class WalletOperationResult {
   const WalletOperationResult({
     required this.success,
@@ -51,6 +131,7 @@ class WalletOperationResult {
     this.errorCode,
     this.invoiceOrReceipt,
     this.traceId,
+    this.crossCommunitySwitchHint,
   });
 
   final bool success;
@@ -58,6 +139,7 @@ class WalletOperationResult {
   final String? errorCode;
   final String? invoiceOrReceipt;
   final String? traceId;
+  final CrossCommunitySwitchHint? crossCommunitySwitchHint;
 }
 
 class BackupWordsResult {
@@ -339,8 +421,10 @@ class UserProfileModel {
     this.nip05,
     this.about = '',
     this.pictureAssetPath,
+    this.pictureBytes,
     this.bannerColorHex = 0xFF33251F,
     this.bannerAssetPath,
+    this.bannerBytes,
     this.website,
     this.neighborhoodLabel,
     this.roleBadge = 'Community Member',
@@ -360,8 +444,14 @@ class UserProfileModel {
   final String? nip05;
   final String about;
   final String? pictureAssetPath;
+
+  /// Volatile RAM-only EXIF-stripped profile photo bytes (wiped on lock/dispose).
+  final Uint8List? pictureBytes;
   final int bannerColorHex;
   final String? bannerAssetPath;
+
+  /// Volatile RAM-only EXIF-stripped cover banner photo bytes (wiped on lock/dispose).
+  final Uint8List? bannerBytes;
   final String? website;
   final String? neighborhoodLabel;
   final String roleBadge;
@@ -414,9 +504,13 @@ class UserProfileModel {
     String? about,
     String? pictureAssetPath,
     bool clearPictureAssetPath = false,
+    Uint8List? pictureBytes,
+    bool clearPictureBytes = false,
     int? bannerColorHex,
     String? bannerAssetPath,
     bool clearBannerAssetPath = false,
+    Uint8List? bannerBytes,
+    bool clearBannerBytes = false,
     String? website,
     bool clearWebsite = false,
     String? neighborhoodLabel,
@@ -440,10 +534,13 @@ class UserProfileModel {
       pictureAssetPath: clearPictureAssetPath
           ? null
           : (pictureAssetPath ?? this.pictureAssetPath),
+      pictureBytes:
+          clearPictureBytes ? null : (pictureBytes ?? this.pictureBytes),
       bannerColorHex: bannerColorHex ?? this.bannerColorHex,
       bannerAssetPath: clearBannerAssetPath
           ? null
           : (bannerAssetPath ?? this.bannerAssetPath),
+      bannerBytes: clearBannerBytes ? null : (bannerBytes ?? this.bannerBytes),
       website: clearWebsite ? null : (website ?? this.website),
       neighborhoodLabel: clearNeighborhoodLabel
           ? null
@@ -458,7 +555,7 @@ class UserProfileModel {
   }
 }
 
-/// Multi-community summary & closed invite 7-field non-PII preview DTO.
+/// Multi-community summary & closed invite non-PII preview DTO.
 class CommunitySummaryModel {
   const CommunitySummaryModel({
     required this.id,
@@ -474,6 +571,7 @@ class CommunitySummaryModel {
     required this.localCurrency,
     required this.welcomeSummary,
     required this.isJoined,
+    this.cityTemperatureCelsius = 23,
   });
 
   final String id;
@@ -490,15 +588,18 @@ class CommunitySummaryModel {
   final String welcomeSummary;
   final bool isJoined;
 
-  String get displayDomainLabel => isMockupFallbackDomain
-      ? 'Mockup fallback · $lnurlDomain'
-      : lnurlDomain;
+  /// City-level Zero-GPS temperature (°C) broadcast by the Community Server.
+  final int cityTemperatureCelsius;
+
+  String get displayDomainLabel =>
+      isMockupFallbackDomain ? 'Demo domain · $lnurlDomain' : lnurlDomain;
 
   CommunitySummaryModel copyWith({
     bool? isJoined,
     String? relayUrl,
     String? lnurlDomain,
     bool? isMockupFallbackDomain,
+    int? cityTemperatureCelsius,
   }) {
     return CommunitySummaryModel(
       id: id,
@@ -515,11 +616,13 @@ class CommunitySummaryModel {
       localCurrency: localCurrency,
       welcomeSummary: welcomeSummary,
       isJoined: isJoined ?? this.isJoined,
+      cityTemperatureCelsius:
+          cityTemperatureCelsius ?? this.cityTemperatureCelsius,
     );
   }
 }
 
-/// End-to-end encrypted NIP-17 Gift-Wrapped Direct Message item.
+/// End-to-end encrypted private Direct Message item.
 class PrivateDmMessage {
   const PrivateDmMessage({
     required this.id,
@@ -528,7 +631,7 @@ class PrivateDmMessage {
     required this.body,
     required this.timestampLabel,
     required this.isOutgoing,
-    this.protocolLabel = 'NIP-17 Gift-Wrapped',
+    this.protocolLabel = 'Private · End-to-End Encrypted',
   });
 
   final String id;

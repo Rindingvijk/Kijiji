@@ -24,6 +24,9 @@ class BitcoinBabiesTokens {
   static const Color statusDangerTint = Color(0xFFFDECEC);
   static const Color statusCaution = Color(0xFFB45309);
   static const Color statusCautionTint = Color(0xFFFFF6E5);
+  static const Color statusPaidCelebration = Color(0xFF15803D);
+  static const Color statusPaidCelebrationSub = Color(0xFFDCFCE7);
+  static const Color hairlineWarm = Color(0xFFEDE4D7);
 
   // Typography & Icon Inks (WCAG 2.1 AA high-contrast pairs)
   static const Color inkPrimary = Color(0xFF1E1512);
@@ -118,7 +121,7 @@ ThemeData buildBitcoinBabiesTheme() {
       ),
     ),
     dividerTheme: const DividerThemeData(
-      color: Color(0xFFEBE1D5),
+      color: BitcoinBabiesTokens.hairlineWarm,
       thickness: 1,
     ),
     filledButtonTheme: FilledButtonThemeData(

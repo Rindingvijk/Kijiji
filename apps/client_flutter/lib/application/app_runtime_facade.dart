@@ -5,13 +5,17 @@
 /// bindings so Presentation has ZERO direct Tier-1 imports (`DAG-03`).
 
 import 'dart:convert';
+import 'dart:math';
+import 'dart:typed_data';
 
 import '../core/security/security_guards.dart';
 import 'community_models.dart';
+import 'image_picker_service.dart';
 
 export '../core/security/security_guards.dart'
     show RateFreshnessBand, WalletBackupState, WebAuthMode;
 export 'community_models.dart';
+export 'image_picker_service.dart';
 
 enum ViewState {
   normal,
@@ -44,6 +48,7 @@ class HomeSnapshot {
     required this.latestNewsTitle,
     this.communityShortName = 'Kimbo, Ruiru',
     this.cityWeatherCode = 'rainy',
+    this.cityTemperatureCelsius = 23,
     this.memberDisplayName = 'Grace Wanjiku',
     this.memberNpubShort = 'npub1q8x…9k4m',
     this.completedLessons = 3,
@@ -57,6 +62,9 @@ class HomeSnapshot {
 
   /// City-level Zero-GPS weather code sourced strictly from Community Relay (`SEC-P1-002`).
   final String cityWeatherCode;
+
+  /// City-level Zero-GPS temperature (°C) broadcast by the Community Server (`SEC-P1-002`).
+  final int cityTemperatureCelsius;
   final String memberDisplayName;
   final String memberNpubShort;
   final int completedLessons;
@@ -79,6 +87,9 @@ class HomeSnapshot {
         fetchedAtUnix: rateFetchedAtUnix,
         nowUnix: nowUnix,
       );
+
+  /// Alias for [rateFreshness] used by amount-sheet callers.
+  RateFreshnessBand get fiatRateFreshness => rateFreshness;
 
   bool get isWalletUnlocked =>
       WalletActivationGuard.canReceiveOrSend(walletBackupState);
@@ -216,6 +227,135 @@ abstract class AppRuntimeFacade {
     required int amountSats,
   });
 
+  /// Strictly read-only 2nd-screen Customer POS Display state (ZERO keys/balance!).
+  PosDisplayInvoiceState loadPosDisplayState();
+  void publishToPosDisplay({
+    required int amountSats,
+    required String invoice,
+    String? itemMemo,
+  });
+  void markPosDisplayPaid();
+  void clearPosDisplay();
+  String rotatePosDisplayToken();
+  String buildPosDisplayShareUrl({
+    String baseOrigin = 'https://pay.kimbo.example',
+  });
+
+  /// Generates a fresh 128-bit read-only Customer POS Display token (strictly
+  /// independent of any wallet keys, seeds, or Nostr pubkeys).
+  static String generateReadOnlyPosDisplayToken() {
+    final Random rng = Random.secure();
+    final StringBuffer hex = StringBuffer();
+    for (int i = 0; i < 16; i++) {
+      hex.write(rng.nextInt(256).toRadixString(16).padLeft(2, '0'));
+    }
+    return hex.toString();
+  }
+
+  /// Formats a strictly read-only share URL for `/?pos_display=<token>`.
+  static String buildShareUrlForPosDisplay(
+    PosDisplayInvoiceState state, {
+    String baseOrigin = 'https://pay.kimbo.example',
+  }) {
+    final Uri fallback = Uri.parse('https://pay.kimbo.example');
+    final Uri? candidate = Uri.tryParse(baseOrigin.trim());
+    final Uri parsed = (candidate != null &&
+            candidate.scheme == 'https' &&
+            candidate.host.isNotEmpty &&
+            candidate.userInfo.isEmpty)
+        ? candidate
+        : fallback;
+    final Map<String, String> params = <String, String>{
+      'pos_display': state.displayToken,
+      'shop': state.shopName,
+      'currency': state.fiatCurrency,
+    };
+    if (state.hasActiveInvoice && state.amountSats != null) {
+      params['sats'] = '${state.amountSats}';
+      if (state.fiatMajor != null) {
+        params['fiat'] = '${state.fiatMajor}';
+      }
+      if (state.invoice != null) {
+        params['inv'] = state.invoice!;
+      }
+    }
+    return parsed.replace(queryParameters: params).toString();
+  }
+
+  /// Detects when an outbound payment targets a merchant belonging to a different
+  /// community than the currently active home community so the UI can offer an
+  /// organic, non-blocking "Switch Community?" prompt (never silent auto-switch).
+  ///
+  /// Security (`SEC-FT1-06`): matches strictly on structured payment [target]
+  /// (NEVER untrusted free-form memo) and emits `demoInviteCode` ONLY when
+  /// [allowDemoInviteCode] is explicitly enabled (offline demo fake only).
+  static CrossCommunitySwitchHint? detectCrossCommunitySwitchHint({
+    required String activeCommunityId,
+    required String target,
+    required bool allowDemoInviteCode,
+    List<CommunitySummaryModel> knownCommunities =
+        const <CommunitySummaryModel>[],
+  }) {
+    final String activeNorm = activeCommunityId.trim().toLowerCase();
+    final String targetNorm = target.trim().toLowerCase();
+    if (targetNorm.isEmpty) {
+      return null;
+    }
+
+    for (final CommunitySummaryModel comm in knownCommunities) {
+      final String commIdNorm = comm.id.trim().toLowerCase();
+      if (commIdNorm == activeNorm) continue;
+      final String domainNorm = comm.lnurlDomain.trim().toLowerCase();
+      final String shortFirst =
+          comm.shortName.split(',').first.trim().toLowerCase();
+      if ((domainNorm.isNotEmpty && targetNorm.contains(domainNorm)) ||
+          (shortFirst.length >= 4 && targetNorm.contains(shortFirst))) {
+        return CrossCommunitySwitchHint(
+          communityId: comm.id,
+          communityName: comm.name,
+          relayUrl: comm.relayUrl,
+          demoInviteCode: allowDemoInviteCode
+              ? (commIdNorm.contains('kilifi')
+                  ? 'KIMBO-KILIFI-2026'
+                  : (commIdNorm.contains('kimbo') ? 'KILIFI-KIMBO-2026' : null))
+              : null,
+        );
+      }
+    }
+
+    if (activeNorm.contains('kimbo') &&
+        (targetNorm.contains('kilifi.circular.example') ||
+            targetNorm.contains('kilifi'))) {
+      return CrossCommunitySwitchHint(
+        communityId: 'kilifi_circular',
+        communityName: 'Kilifi Circular Economy',
+        relayUrl: 'wss://kilifi.circular.example',
+        demoInviteCode: allowDemoInviteCode ? 'KIMBO-KILIFI-2026' : null,
+      );
+    }
+
+    if (activeNorm.contains('kilifi') &&
+        (targetNorm.contains('kimbo') ||
+            targetNorm.contains('ruiru') ||
+            targetNorm.contains('kijiji.app'))) {
+      return CrossCommunitySwitchHint(
+        communityId: 'kimbo_ruiru',
+        communityName: 'Bitcoin Babies · Kimbo, Ruiru',
+        relayUrl: 'wss://relay.kimbo.example',
+        demoInviteCode: allowDemoInviteCode ? 'KILIFI-KIMBO-2026' : null,
+      );
+    }
+
+    return null;
+  }
+
+  /// Overwrites volatile image byte buffers with zeroes on lock/wipe/dispose.
+  static void zeroizeByteBuffer(Uint8List? bytes) {
+    if (bytes != null && bytes.isNotEmpty) {
+      bytes.fillRange(0, bytes.length, 0);
+    }
+  }
+
   /// `OQ-EXP-04` Web Companion Session methods routed cleanly through Tier-2 Application layer.
   void pairWebViaNip46({required String encryptionScheme});
   void connectWebNip07({required bool extensionPresent});
@@ -225,6 +365,7 @@ abstract class AppRuntimeFacade {
   /// Relays, Private NIP-17 DMs, Wallet Contacts & Confidential Reports.
   UserProfileModel loadOwnProfile({required bool isShop});
   UserProfileModel? loadPublicProfile(String pubkey);
+  UserProfileModel? findProfileByLud16OrName(String query);
   UserProfileModel? loadVerifiedLinkedProfile(UserProfileModel profile);
   List<UserProfileModel> loadKnownProfiles();
 
@@ -277,6 +418,16 @@ abstract class AppRuntimeFacade {
     String? linkedShopPubkey,
     String? linkedOwnerPubkey,
   });
+
+  /// Validates (magic-byte allowlist + <= 2 MiB + EXIF/metadata strip) and stores
+  /// profile/cover photo bytes strictly in volatile RAM (wiped on lock/dispose).
+  ProfileOperationResult updateOwnProfileImageBytes({
+    required bool isShop,
+    Uint8List? pictureBytes,
+    Uint8List? bannerBytes,
+    bool clearPicture = false,
+    bool clearBanner = false,
+  });
   List<CommunitySummaryModel> loadJoinedCommunities();
   CommunitySummaryModel loadActiveCommunity();
   CommunitySummaryModel previewClosedCommunityByInvite(String inviteCode);
@@ -320,6 +471,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     this.communityName = 'Bitcoin Babies · Kimbo, Ruiru',
     this.communityShortName = 'Kimbo, Ruiru',
     this.cityWeatherCode = 'rainy',
+    this.cityTemperatureCelsius = 23,
     this.shopName = 'Mama Grace',
     this.nextEventTitle = '10:00 · Saturday Market · Kimbo Center',
     this.latestNewsTitle = 'Weekly Sats Savings',
@@ -354,6 +506,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         approxMemberCount: 420,
         verifiedMerchantCount: 34,
         weatherCode: cityWeatherCode,
+        cityTemperatureCelsius: cityTemperatureCelsius,
         localCurrency: 'KES',
         welcomeSummary:
             'Daily sats for mothers, fresh produce, tailoring & solar savings.',
@@ -370,12 +523,18 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         approxMemberCount: 195,
         verifiedMerchantCount: 18,
         weatherCode: 'sunny',
+        cityTemperatureCelsius: 29,
         localCurrency: 'KES',
         welcomeSummary:
             'Coastal farmers, tuk-tuk drivers & youth savings circles trading in sats.',
         isJoined: false,
       ),
     ];
+    _posDisplayState = PosDisplayInvoiceState(
+      shopName: shopName,
+      displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
+      fiatCurrency: 'KES',
+    );
     final String initialLud16State =
         walletBackupState == WalletBackupState.active
             ? Lud16States.activeSparkBound
@@ -408,7 +567,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
       nip05: 'mamagrace@kijiji.app',
       about:
-          'Fresh sukuma wiki, mangoes, avocados, and daily produce bundles accepting instant Spark sats at Stall #4.',
+          'Fresh sukuma wiki, mangoes, avocados, and daily produce bundles accepting instant Bitcoin sats at Stall #4.',
       pictureAssetPath: 'assets/illustrations/market_stall.png',
       bannerColorHex: 0xFFF9C53D,
       bannerAssetPath: 'assets/illustrations/market_stall.png',
@@ -460,6 +619,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   String communityName;
   String communityShortName;
   String cityWeatherCode;
+  int cityTemperatureCelsius;
   String shopName;
   String nextEventTitle;
   String latestNewsTitle;
@@ -482,6 +642,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   late UserProfileModel _personalProfile;
   late UserProfileModel _shopProfile;
   late List<CommunitySummaryModel> _communities;
+  late PosDisplayInvoiceState _posDisplayState;
   String _activeCommunityId = 'kimbo_ruiru';
   final Set<String> _followedPubkeys = <String>{aminaPubkey};
   final List<String> _publicRelays;
@@ -564,7 +725,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
       nip05: 'coachjohn@kijiji.app',
       about:
-          'Youth football coach, Bitcoin educator, and community steward helping stalls onboard to Spark.',
+          'Youth football coach, Bitcoin educator, and community steward helping stalls accept Bitcoin.',
       pictureAssetPath: 'assets/stickers/classroom_empty.png',
       bannerColorHex: 0xFF33251F,
       neighborhoodLabel: 'Kimbo Youth Field · Ruiru',
@@ -580,7 +741,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
       nip05: 'ruirumill@kijiji.app',
       about:
-          'Stone-ground organic maize flour (unga), beans, and millet with instant Spark checkout.',
+          'Stone-ground organic maize flour (unga), beans, and millet with instant Bitcoin checkout.',
       pictureAssetPath: 'assets/illustrations/market_stall.png',
       bannerColorHex: 0xFFF9C53D,
       bannerAssetPath: 'assets/illustrations/market_stall.png',
@@ -706,7 +867,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       authorPubkey: defaultShopPubkey,
       timestampLabel: '12m ago',
       body:
-          'Fresh sukuma wiki, mangoes, and unga bundles ready at Kimbo Center stall #4. Pay with Spark sats before 5 PM.',
+          'Fresh sukuma wiki, mangoes, and unga bundles ready at Kimbo Center stall #4. Pay with Bitcoin sats before 5 PM.',
       repliesCount: 4,
       repostsCount: 7,
       zapsSats: 420,
@@ -839,8 +1000,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isCompleted: true,
       isDripLocked: false,
       lessonBodyPlainText:
-          'Every Bitcoin divides into 100,000,000 satoshis (sats). With self-custody on Spark, your phone hardware chip holds your keys directly—no bank branch, no third-party freeze, and instant everyday payments across Kimbo Center.\n\nKey takeaway: When you verify your 12 recovery words on paper, only you control your family savings even if your phone is lost or replaced.',
-      quizQuestion: 'Who controls the signing keys in a self-custody Spark wallet?',
+          'Every Bitcoin divides into 100,000,000 satoshis (sats). With self-custody, your phone hardware chip holds your keys directly—no bank branch, no third-party freeze, and instant everyday payments across Kimbo Center.\n\nKey takeaway: When you verify your 12 recovery words on paper, only you control your family savings even if your phone is lost or replaced.',
+      quizQuestion: 'Who controls the signing keys in a self-custody Bitcoin wallet?',
       quizChoices: <String>[
         'Only you, via your device hardware chip & 12 written words',
         'A remote bank manager who approves each grocery purchase',
@@ -873,7 +1034,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     ),
     ClassroomTrackItem(
       id: 'lesson_3',
-      title: 'Lesson 3 · Paying Merchants with Spark',
+      title: 'Lesson 3 · Paying Merchants with Bitcoin',
       summary: 'Instant QR scans, checking sats amounts, and receipts.',
       durationLabel: '7 min audio',
       formatLabel: 'Offline Audio + PDF',
@@ -923,7 +1084,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isCompleted: false,
       isDripLocked: true,
       lessonBodyPlainText:
-          'Decision A1 Receive-Only Cashier delegation lets shop staff create POS invoices without ever holding spend keys or editing your payout address. Owners can revoke any staff device in one tap.',
+          'Receive-Only Cashier delegation lets shop staff create POS invoices without ever holding spend keys or editing your payout address. Owners can revoke any staff device in one tap.',
       quizQuestion: 'Can a Receive-Only Cashier spend funds from the shop wallet?',
       quizChoices: <String>[
         'No — cashiers can only generate POS receive invoices',
@@ -931,7 +1092,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       ],
       correctChoiceIndex: 0,
       quizExplanation:
-          'Decision A1 enforces strict receive-only POS delegation with instant owner revocation.',
+          'Receive-Only Cashier permissions keep shop spending keys strictly with the owner, with instant revocation.',
     ),
   ];
 
@@ -948,6 +1109,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       communityName: communityName,
       communityShortName: communityShortName,
       cityWeatherCode: cityWeatherCode,
+      cityTemperatureCelsius: cityTemperatureCelsius,
       memberDisplayName: _personalProfile.displayName,
       memberNpubShort: _personalProfile.shortNpub,
       walletBackupState: walletBackupState,
@@ -1008,37 +1170,50 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   List<WalletActivityItem> loadWalletActivities() =>
       List<WalletActivityItem>.unmodifiable(_activities);
 
+  static const String _bech32Charset = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+
+  static String _encodeBech32Seq(int seq) {
+    final int n = seq.abs();
+    return '${_bech32Charset[(n >> 15) & 31]}'
+        '${_bech32Charset[(n >> 10) & 31]}'
+        '${_bech32Charset[(n >> 5) & 31]}'
+        '${_bech32Charset[n & 31]}';
+  }
+
   @override
   WalletOperationResult createReceiveInvoice(
     int amountSats, {
     String memo = '',
   }) {
+    final String traceId = _nextTrace('wallet');
     final String? blockCode =
         WalletActivationGuard.blockReasonCode(walletBackupState);
     if (blockCode != null) {
       return WalletOperationResult(
         success: false,
         errorCode: blockCode,
-        message: 'Complete Sovereign Backup Kit before receiving sats.',
+        message: 'Back up your 12 recovery words before receiving Bitcoin.',
+        traceId: traceId,
       );
     }
     if (amountSats <= 0) {
-      return const WalletOperationResult(
+      return WalletOperationResult(
         success: false,
         errorCode: 'WALLET_INVOICE_MALFORMED',
-        message: 'Enter a positive sats amount.',
+        message: 'Enter an amount above 0.',
+        traceId: traceId,
       );
     }
     final int seq = _txCounter++;
     final String invoice =
-        'lnbc${amountSats}0n1psparkkimbo${seq.toString().padLeft(4, '0')}';
+        'lnbc${amountSats}0n1pqpzry9x8gf2tvdw0s${_encodeBech32Seq(seq)}';
     balanceSats += amountSats;
     _activities.insert(
       0,
       WalletActivityItem(
         id: 'rx_$seq',
-        title: memo.trim().isEmpty ? 'Spark Receive' : memo.trim(),
-        counterparty: 'Kimbo Spark Peer',
+        title: memo.trim().isEmpty ? 'Received Bitcoin' : memo.trim(),
+        counterparty: 'Neighbor Payment',
         amountSats: amountSats,
         timestampLabel: 'Just now',
         isIncoming: true,
@@ -1047,7 +1222,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     return WalletOperationResult(
       success: true,
       invoiceOrReceipt: invoice,
-      message: 'Received ${formatGroupedInt(amountSats)} sats via Spark',
+      message: 'Received ${formatGroupedInt(amountSats)} sats',
+      traceId: traceId,
     );
   }
 
@@ -1057,35 +1233,40 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     int amountSats, {
     String memo = '',
   }) {
+    final String traceId = _nextTrace('wallet');
     final String? blockCode =
         WalletActivationGuard.blockReasonCode(walletBackupState);
     if (blockCode != null) {
       return WalletOperationResult(
         success: false,
         errorCode: blockCode,
-        message: 'Complete Sovereign Backup Kit before sending sats.',
+        message: 'Back up your 12 recovery words before sending Bitcoin.',
+        traceId: traceId,
       );
     }
     final String cleanTarget = target.trim();
     if (cleanTarget.isEmpty) {
-      return const WalletOperationResult(
+      return WalletOperationResult(
         success: false,
         errorCode: 'WALLET_INVOICE_MALFORMED',
         message: 'Enter a neighbor or merchant recipient.',
+        traceId: traceId,
       );
     }
     if (amountSats <= 0) {
-      return const WalletOperationResult(
+      return WalletOperationResult(
         success: false,
         errorCode: 'WALLET_INVOICE_MALFORMED',
-        message: 'Enter a positive sats amount.',
+        message: 'Enter an amount above 0.',
+        traceId: traceId,
       );
     }
     if (amountSats > balanceSats) {
-      return const WalletOperationResult(
+      return WalletOperationResult(
         success: false,
         errorCode: 'WALLET_INSUFFICIENT_BALANCE',
-        message: 'Insufficient sats balance.',
+        message: 'Not enough Bitcoin balance for this payment.',
+        traceId: traceId,
       );
     }
     final int seq = _txCounter++;
@@ -1101,10 +1282,19 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         isIncoming: false,
       ),
     );
+    final CrossCommunitySwitchHint? switchHint =
+        AppRuntimeFacade.detectCrossCommunitySwitchHint(
+      activeCommunityId: _activeCommunityId,
+      target: cleanTarget,
+      allowDemoInviteCode: supportsDemoBackupUnlock,
+      knownCommunities: _communities,
+    );
     return WalletOperationResult(
       success: true,
-      invoiceOrReceipt: 'spark_receipt_${seq.toString().padLeft(4, '0')}',
+      invoiceOrReceipt: 'btc_receipt_${seq.toString().padLeft(4, '0')}',
       message: 'Sent ${formatGroupedInt(amountSats)} sats to $cleanTarget',
+      traceId: traceId,
+      crossCommunitySwitchHint: switchHint,
     );
   }
 
@@ -1252,7 +1442,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       success: true,
       invoiceOrReceipt:
           'ncryptsec1qgg9947rlpvke7h5y0demo0kimbo0backup0card0nip49',
-      message: 'Encrypted NIP-49 Nostr Backup Card ready to save offline.',
+      message: 'Encrypted recovery card ready to save offline.',
       traceId: traceId,
     );
   }
@@ -1344,7 +1534,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         success: false,
         errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
         message:
-            'NIP-70 Scope Firewall blocked community-origin content from international relay.',
+            'Community Privacy Protection kept your local post inside your community.',
         traceId: traceId,
       );
     }
@@ -1352,7 +1542,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       return TownsquarePublishResult(
         success: false,
         errorCode: 'ZERO_GPS_VIOLATION',
-        message: 'Zero-GPS invariant blocked coordinates or map link in post.',
+        message:
+            'For your privacy, exact GPS coordinates and map links are not allowed.',
         traceId: traceId,
       );
     }
@@ -1689,14 +1880,79 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     }
     final int seq = _txCounter++;
     final String invoice =
-        'lnbc${amountSats}0n1pposkimbo${seq.toString().padLeft(4, '0')}';
+        'lnbc${amountSats}0n1ps3jn54khce6mua7l${_encodeBech32Seq(seq)}';
     return WalletOperationResult(
       success: true,
       invoiceOrReceipt: invoice,
-      message: 'POS Invoice ready for ${formatGroupedInt(amountSats)} sats',
+      message: 'Payment request ready for ${formatGroupedInt(amountSats)} sats',
       traceId: traceId,
     );
   }
+
+  @override
+  PosDisplayInvoiceState loadPosDisplayState() {
+    final CommunitySummaryModel activeComm = loadActiveCommunity();
+    return _posDisplayState.copyWith(
+      shopName: shopName,
+      fiatCurrency: activeComm.localCurrency,
+    );
+  }
+
+  @override
+  void publishToPosDisplay({
+    required int amountSats,
+    required String invoice,
+    String? itemMemo,
+  }) {
+    final HomeSnapshot snap = loadHomeSnapshot();
+    final int? fiatMajor = snap.fiatMajorForSats(amountSats);
+    _posDisplayState = PosDisplayInvoiceState(
+      shopName: shopName,
+      displayToken: _posDisplayState.displayToken,
+      amountSats: amountSats,
+      fiatMajor: fiatMajor,
+      fiatCurrency: snap.fiatCurrency,
+      invoice: invoice.trim(),
+      isPaid: false,
+      createdAtLabel: 'Just now',
+      itemMemo: (itemMemo != null && itemMemo.trim().isNotEmpty)
+          ? itemMemo.trim()
+          : null,
+    );
+  }
+
+  @override
+  void markPosDisplayPaid() {
+    _posDisplayState = _posDisplayState.copyWith(isPaid: true);
+  }
+
+  @override
+  void clearPosDisplay() {
+    _posDisplayState = _posDisplayState.copyWith(
+      clearAmountSats: true,
+      clearFiatMajor: true,
+      clearInvoice: true,
+      isPaid: false,
+      clearCreatedAtLabel: true,
+      clearItemMemo: true,
+    );
+  }
+
+  @override
+  String rotatePosDisplayToken() {
+    final String nextToken = AppRuntimeFacade.generateReadOnlyPosDisplayToken();
+    _posDisplayState = _posDisplayState.copyWith(displayToken: nextToken);
+    return nextToken;
+  }
+
+  @override
+  String buildPosDisplayShareUrl({
+    String baseOrigin = 'https://pay.kimbo.example',
+  }) =>
+      AppRuntimeFacade.buildShareUrlForPosDisplay(
+        loadPosDisplayState(),
+        baseOrigin: baseOrigin,
+      );
 
   @override
   void pairWebViaNip46({required String encryptionScheme}) =>
@@ -1708,6 +1964,23 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
 
   @override
   void lockAndWipeWebSession() {
+    AppRuntimeFacade.zeroizeByteBuffer(_personalProfile.pictureBytes);
+    AppRuntimeFacade.zeroizeByteBuffer(_personalProfile.bannerBytes);
+    AppRuntimeFacade.zeroizeByteBuffer(_shopProfile.pictureBytes);
+    AppRuntimeFacade.zeroizeByteBuffer(_shopProfile.bannerBytes);
+    _personalProfile = _personalProfile.copyWith(
+      clearPictureBytes: true,
+      clearBannerBytes: true,
+    );
+    _shopProfile = _shopProfile.copyWith(
+      clearPictureBytes: true,
+      clearBannerBytes: true,
+    );
+    _posDisplayState = PosDisplayInvoiceState(
+      shopName: shopName,
+      displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
+      fiatCurrency: loadActiveCommunity().localCurrency,
+    );
     _pendingPairings.clear();
     _staffMembers.clear();
     _privateDms.clear();
@@ -1727,6 +2000,26 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     if (clean.isEmpty) return null;
     for (final UserProfileModel p in loadKnownProfiles()) {
       if (p.pubkey == clean) {
+        return p;
+      }
+    }
+    return null;
+  }
+
+  @override
+  UserProfileModel? findProfileByLud16OrName(String query) {
+    final String clean = query.trim().toLowerCase();
+    if (clean.isEmpty) return null;
+    for (final UserProfileModel p in loadKnownProfiles()) {
+      if (p.lud16?.toLowerCase() == clean ||
+          p.displayName.toLowerCase() == clean ||
+          p.handle?.toLowerCase() == clean) {
+        return p;
+      }
+    }
+    for (final UserProfileModel p in loadKnownProfiles()) {
+      if (p.displayName.toLowerCase().contains(clean) ||
+          (p.lud16 != null && p.lud16!.toLowerCase().contains(clean))) {
         return p;
       }
     }
@@ -1826,8 +2119,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       lud16: lud16,
       lud16State: nextState,
       message: nextState == Lud16States.activeSparkBound
-          ? 'Lightning Address $lud16 is Active & Spark-bound.'
-          : 'Handle $lud16 reserved — complete 3-Word Quiz to activate.',
+          ? 'Lightning Address $lud16 is ready to receive.'
+          : 'Name $lud16 saved — complete your 3-word backup check to activate.',
       traceId: traceId,
     );
   }
@@ -1852,7 +2145,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       return ProfileOperationResult(
         success: false,
         errorCode: blockCode,
-        message: 'Complete Sovereign Backup Kit before setting a custom BYO address.',
+        message: 'Back up your 12 recovery words before setting a custom Lightning Address.',
         traceId: traceId,
       );
     }
@@ -1887,8 +2180,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       lud16: normalized,
       lud16State: Lud16States.activeByoOverride,
       message: isShop
-          ? 'Shop BYO Lightning Address updated (72h Anti-Swap Guard active).'
-          : 'Custom BYO Lightning Address $normalized active.',
+          ? 'Your shop\'s Lightning Address updated (72-hour safety notice active).'
+          : 'Your Lightning Address $normalized is ready to receive.',
       traceId: traceId,
     );
   }
@@ -1952,7 +2245,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
           success: false,
           errorCode: 'ZERO_GPS_VIOLATION',
           message:
-              'Zero-GPS invariant blocked coordinates or map links in profile metadata.',
+              'For your privacy, exact GPS coordinates and map links are not allowed in your profile.',
           traceId: traceId,
         );
       }
@@ -2003,8 +2296,70 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       lud16: updated.lud16,
       lud16State: updated.lud16State,
       message: isShop
-          ? 'Shop profile published (kind: 0).'
-          : 'Personal profile published (kind: 0).',
+          ? 'Shop profile saved.'
+          : 'Personal profile saved.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  ProfileOperationResult updateOwnProfileImageBytes({
+    required bool isShop,
+    Uint8List? pictureBytes,
+    Uint8List? bannerBytes,
+    bool clearPicture = false,
+    bool clearBanner = false,
+  }) {
+    final String traceId = _nextTrace('profile-img');
+    Uint8List? cleanPic;
+    Uint8List? cleanBanner;
+    try {
+      if (pictureBytes != null) {
+        cleanPic = sanitizePickedImageBytes(pictureBytes).bytes;
+      }
+      if (bannerBytes != null) {
+        cleanBanner = sanitizePickedImageBytes(bannerBytes).bytes;
+      }
+    } on ImageValidationException catch (e) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: traceId,
+      );
+    } on FormatException catch (e) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'IMAGE_FORMAT_UNSUPPORTED',
+        message: e.message,
+        traceId: traceId,
+      );
+    }
+
+    final UserProfileModel current = isShop ? _shopProfile : _personalProfile;
+    if (clearPicture || cleanPic != null) {
+      AppRuntimeFacade.zeroizeByteBuffer(current.pictureBytes);
+    }
+    if (clearBanner || cleanBanner != null) {
+      AppRuntimeFacade.zeroizeByteBuffer(current.bannerBytes);
+    }
+    final UserProfileModel updated = current.copyWith(
+      pictureBytes: cleanPic,
+      clearPictureBytes: clearPicture,
+      bannerBytes: cleanBanner,
+      clearBannerBytes: clearBanner,
+    );
+    if (isShop) {
+      _shopProfile = updated;
+    } else {
+      _personalProfile = updated;
+    }
+    return ProfileOperationResult(
+      success: true,
+      profile: updated,
+      lud16: updated.lud16,
+      lud16State: updated.lud16State,
+      message: 'Photo updated with location metadata removed.',
       traceId: traceId,
     );
   }
@@ -2024,12 +2379,19 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   @override
   CommunitySummaryModel previewClosedCommunityByInvite(String inviteCode) {
     final String clean = inviteCode.trim();
+    final String upper = clean.toUpperCase();
+    if (upper == 'KILIFI-KIMBO-2026') {
+      return _communities.firstWhere(
+        (CommunitySummaryModel c) => c.id == 'kimbo_ruiru',
+        orElse: () => _communities.first,
+      );
+    }
     final CommunitySummaryModel kilifi = _communities.firstWhere(
       (CommunitySummaryModel c) => c.id == 'kilifi_circular',
       orElse: () => _communities.last,
     );
     if (clean.isEmpty ||
-        clean.toUpperCase() == 'KIMBO-KILIFI-2026' ||
+        upper == 'KIMBO-KILIFI-2026' ||
         clean.toLowerCase().startsWith('inv_')) {
       return kilifi;
     }
@@ -2044,9 +2406,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       approxMemberCount: 120,
       verifiedMerchantCount: 12,
       weatherCode: 'sunny',
+      cityTemperatureCelsius: 27,
       localCurrency: 'KES',
       welcomeSummary:
-          'Invite-only Bitcoin circular economy community protected by NIP-42 & NIP-70.',
+          'Invite-only Bitcoin circular economy community for local neighbors and merchants.',
       isJoined: false,
     );
   }
@@ -2081,7 +2444,9 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       (CommunitySummaryModel c) =>
           c.relayUrl.toLowerCase() == cleanRelay.toLowerCase() ||
           (cleanInvite.toUpperCase() == 'KIMBO-KILIFI-2026' &&
-              c.id == 'kilifi_circular'),
+              c.id == 'kilifi_circular') ||
+          (cleanInvite.toUpperCase() == 'KILIFI-KIMBO-2026' &&
+              c.id == 'kimbo_ruiru'),
     );
     if (existingIdx >= 0) {
       final CommunitySummaryModel joined =
@@ -2091,7 +2456,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         success: true,
         community: joined,
         relayUrl: joined.relayUrl,
-        message: 'Joined ${joined.name} via NIP-42 invite.',
+        message: 'Joined ${joined.name}.',
         traceId: traceId,
       );
     }
@@ -2105,7 +2470,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       success: true,
       community: preview,
       relayUrl: preview.relayUrl,
-      message: 'Joined ${preview.name} via NIP-42 invite.',
+      message: 'Joined ${preview.name}.',
       traceId: traceId,
     );
   }
@@ -2129,6 +2494,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     communityName = target.name;
     communityShortName = target.shortName;
     cityWeatherCode = target.weatherCode;
+    cityTemperatureCelsius = target.cityTemperatureCelsius;
     // Update community-managed handles to active community domain (preserving BYO override!)
     if (_personalProfile.lud16State != Lud16States.activeByoOverride &&
         _personalProfile.handle != null) {
@@ -2215,7 +2581,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         success: false,
         errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
         message:
-            'Private Community Relay cannot be added to International Public Relays (NIP-70 Firewall).',
+            'Your private community server stays separate from international public relays to protect local posts.',
         traceId: traceId,
       );
     }
@@ -2261,7 +2627,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       return DmOperationResult(
         success: false,
         errorCode: 'RELAY_NIP04_FORBIDDEN',
-        message: 'Legacy NIP-04 DMs are permanently forbidden; use NIP-17 Gift-Wrap.',
+        message: 'Unencrypted legacy direct messages are blocked for your privacy.',
         traceId: traceId,
       );
     }
@@ -2287,13 +2653,13 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       body: cleanBody,
       timestampLabel: 'Just now',
       isOutgoing: true,
-      protocolLabel: 'NIP-17 Gift-Wrapped',
+      protocolLabel: 'Private · End-to-End Encrypted',
     );
     _privateDms.add(dm);
     return DmOperationResult(
       success: true,
       dm: dm,
-      message: 'Encrypted NIP-17 Gift-Wrap message delivered.',
+      message: 'Private encrypted message sent.',
       traceId: traceId,
     );
   }
@@ -2353,7 +2719,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       category: cleanCat,
       rawEventJson: rawJson,
       message:
-          'Confidential NIP-56/NIP-59 report sealed with ephemeral keys and routed to Stewards.',
+          'Sent confidentially to community stewards — your identity is never shared.',
       traceId: traceId,
     );
   }

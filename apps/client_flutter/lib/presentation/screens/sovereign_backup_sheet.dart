@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/rounded_sheet.dart';
 
 Future<void> showSovereignBackupSheet({
   required BuildContext context,
@@ -15,15 +16,8 @@ Future<void> showSovereignBackupSheet({
   required bool initiallyUnlocked,
   required VoidCallback onWalletUnlocked,
 }) {
-  return showModalBottomSheet<void>(
+  return showRoundedCommunitySheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(
-        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
-      ),
-    ),
     builder: (BuildContext sheetContext) {
       return SovereignBackupSheet(
         facade: facade,
@@ -209,102 +203,35 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final double maxSheetHeight = MediaQuery.of(context).size.height * 0.88;
-    return ConstrainedBox(
+    return RoundedSheetFrame(
       key: const Key('sovereign_backup_sheet'),
-      constraints: BoxConstraints(maxHeight: maxSheetHeight),
-      child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(
-          18,
-          16,
-          18,
-          MediaQuery.of(context).viewInsets.bottom + 24,
+      leading: Container(
+        width: 36,
+        height: 36,
+        decoration: BoxDecoration(
+          color: _isUnlocked
+              ? BitcoinBabiesTokens.statusPositiveTint
+              : BitcoinBabiesTokens.surfaceSunGold,
+          borderRadius: BorderRadius.circular(12),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 14),
-                decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceCappuccino,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-              ),
-            ),
-            Row(
-              children: <Widget>[
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: _isUnlocked
-                        ? BitcoinBabiesTokens.statusPositiveTint
-                        : BitcoinBabiesTokens.surfaceSunGold,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Icon(
-                    _isUnlocked
-                        ? Icons.verified_user_outlined
-                        : Icons.vpn_key_outlined,
-                    size: 19,
-                    color: _isUnlocked
-                        ? BitcoinBabiesTokens.statusPositive
-                        : BitcoinBabiesTokens.surfaceEspresso,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text(
-                        _isUnlocked
-                            ? 'Sovereign Backup Verified'
-                            : (_step == 0
-                                ? 'Step 1 of 2 · Write Your 12 Words'
-                                : 'Step 2 of 2 · 3-Word Quiz'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.inkPrimary,
-                        ),
-                      ),
-                      const Text(
-                        'Decision A2 Self-Custody · Zero Cloud Copies',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: BitcoinBabiesTokens.inkSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  key: const Key('backup_sheet_close_btn'),
-                  tooltip: 'Close',
-                  icon: const Icon(Icons.close, size: 20),
-                  onPressed: () => Navigator.of(context).pop(),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            if (_isUnlocked)
-              _buildVerifiedAndNip49Body()
-            else if (_step == 0)
-              _buildStepOneWords()
-            else
-              _buildStepTwoQuiz(),
-          ],
+        child: Icon(
+          _isUnlocked ? Icons.verified_user_outlined : Icons.vpn_key_outlined,
+          size: 19,
+          color: _isUnlocked
+              ? BitcoinBabiesTokens.statusPositive
+              : BitcoinBabiesTokens.surfaceEspresso,
         ),
       ),
+      title: _isUnlocked
+          ? 'Sovereign Backup Verified'
+          : (_step == 0
+              ? 'Step 1 of 2 · Write Your 12 Words'
+              : 'Step 2 of 2 · 3-Word Quiz'),
+      subtitle: 'Self-Custody Backup · Stored only on your phone',
+      closeButtonKey: const Key('backup_sheet_close_btn'),
+      child: _isUnlocked
+          ? _buildVerifiedAndNip49Body()
+          : (_step == 0 ? _buildStepOneWords() : _buildStepTwoQuiz()),
     );
   }
 
@@ -473,7 +400,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         const Text(
-          'Confirm 3 words from your paper backup to activate instant Spark Receive & Send.',
+          'Confirm 3 words from your paper backup to activate sending and receiving Bitcoin.',
           style: TextStyle(
             fontSize: 13,
             color: BitcoinBabiesTokens.inkSecondary,
@@ -577,7 +504,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
               SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'Spark Wallet is Active! Receive & Send are now unlocked.',
+                  'Bitcoin Wallet is Active! Sending and receiving are now unlocked.',
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w800,
@@ -590,7 +517,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
         ),
         const SizedBox(height: 14),
         const Text(
-          'Optional · Encrypted Nostr Backup Card (NIP-49)',
+          'Optional · Encrypted Recovery Card',
           style: TextStyle(
             fontSize: 13.5,
             fontWeight: FontWeight.w800,
@@ -599,7 +526,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
         ),
         const SizedBox(height: 4),
         const Text(
-          'Encrypt your Nostr identity key with a passphrase (ncryptsec1…) for safe offline storage.',
+          'Encrypt your identity key with a passphrase for safe offline storage.',
           style: TextStyle(
             fontSize: 12,
             color: BitcoinBabiesTokens.inkSecondary,
@@ -648,7 +575,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
           child: OutlinedButton(
             key: const Key('nip49_export_btn'),
             onPressed: _exportNip49,
-            child: const Text('Export Encrypted Nostr Card'),
+            child: const Text('Export Encrypted Recovery Card'),
           ),
         ),
         if (_nip49Error != null) ...<Widget>[
@@ -714,7 +641,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                       setState(() => _copiedNip49 = true);
                     },
                     icon: const Icon(Icons.copy_outlined, size: 16),
-                    label: Text(_copiedNip49 ? 'Copied' : 'Copy ncryptsec'),
+                    label: Text(_copiedNip49 ? 'Copied' : 'Copy Recovery Code'),
                   ),
                 ),
               ],

@@ -13,6 +13,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/rounded_sheet.dart';
 
 Future<void> showWalletContactsSheet({
   required BuildContext context,
@@ -21,15 +22,8 @@ Future<void> showWalletContactsSheet({
   required ValueChanged<String> onOpenProfile,
   required VoidCallback onContactsChanged,
 }) {
-  return showModalBottomSheet<void>(
+  return showRoundedCommunitySheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(
-        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
-      ),
-    ),
     builder: (BuildContext sheetContext) {
       return WalletContactsSheet(
         facade: facade,
@@ -168,100 +162,75 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final double maxH = MediaQuery.of(context).size.height * 0.88;
     final List<WalletContactItem> contacts = widget.facade.loadWalletContacts();
 
-    return ConstrainedBox(
+    return RoundedSheetFrame(
       key: const Key('wallet_contacts_sheet'),
-      constraints: BoxConstraints(maxHeight: maxH),
-      child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(
-          16,
-          14,
-          16,
-          MediaQuery.of(context).viewInsets.bottom + 24,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 12),
-                decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceCappuccino,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-              ),
+      closeButtonKey: const Key('contacts_close_btn'),
+      headerContent: Row(
+        children: <Widget>[
+          Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(
+              color: BitcoinBabiesTokens.surfaceSunGold,
+              borderRadius: BorderRadius.circular(12),
             ),
-            Row(
+            child: const Icon(
+              Icons.contacts_outlined,
+              size: 19,
+              color: BitcoinBabiesTokens.surfaceEspresso,
+            ),
+          ),
+          const SizedBox(width: 10),
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceSunGold,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const Icon(
-                    Icons.contacts_outlined,
-                    size: 19,
-                    color: BitcoinBabiesTokens.surfaceEspresso,
+                Text(
+                  'Community Contacts',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: BitcoinBabiesTokens.inkPrimary,
                   ),
                 ),
-                const SizedBox(width: 10),
-                const Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text(
-                        'Community Contacts',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.inkPrimary,
-                        ),
-                      ),
-                      Text(
-                        '1-tap Spark payments to trusted neighbors',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: BitcoinBabiesTokens.inkSecondary,
-                        ),
-                      ),
-                    ],
+                Text(
+                  '1-tap Bitcoin payments to trusted neighbors',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: BitcoinBabiesTokens.inkSecondary,
                   ),
-                ),
-                OutlinedButton(
-                  key: const Key('contacts_toggle_add_btn'),
-                  onPressed: () => setState(() {
-                    _showAddForm = !_showAddForm;
-                    _error = null;
-                  }),
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(44, 34),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 4,
-                    ),
-                  ),
-                  child: Text(_showAddForm ? 'Cancel' : '+ Add'),
-                ),
-                IconButton(
-                  key: const Key('contacts_close_btn'),
-                  tooltip: 'Close',
-                  icon: const Icon(Icons.close, size: 20),
-                  onPressed: () => Navigator.of(context).pop(),
                 ),
               ],
             ),
-            const SizedBox(height: 12),
+          ),
+          const SizedBox(width: 6),
+          OutlinedButton(
+            key: const Key('contacts_toggle_add_btn'),
+            onPressed: () => setState(() {
+              _showAddForm = !_showAddForm;
+              _error = null;
+            }),
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(44, 36),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: 4,
+              ),
+            ),
+            child: Text(_showAddForm ? 'Cancel' : '+ Add'),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
 
             if (_showAddForm) ...<Widget>[
               Container(
@@ -306,7 +275,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                       autocorrect: false,
                       enableSuggestions: false,
                       decoration: InputDecoration(
-                        labelText: 'Lightning Address (lud16)',
+                        labelText: 'Lightning Address',
                         hintText: 'njeri@kijiji.app',
                         isDense: true,
                         filled: true,
@@ -367,7 +336,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                   assetPath: 'assets/stickers/contacts_empty.png',
                   title: 'No contacts saved yet',
                   subtitle:
-                      'Save trusted neighbors and verified Kimbo merchants for 1-tap Spark payments.',
+                      'Save trusted neighbors and local merchants for 1-tap Bitcoin payments.',
                   ctaLabel: 'Add First Contact',
                   onCtaPressed: () => setState(() => _showAddForm = true),
                   imageSize: 140,
@@ -481,8 +450,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                   ),
                 );
               }),
-          ],
-        ),
+        ],
       ),
     );
   }

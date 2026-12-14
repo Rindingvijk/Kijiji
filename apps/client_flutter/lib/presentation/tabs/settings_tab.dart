@@ -1,7 +1,10 @@
-/// Settings Tab Body (`docs/design/DESIGN.md` v2 — Slice 4 Backup Quiz & Merchant POS entrypoints).
+/// Settings Tab Body (`FINETUNE_ROUND_1_UX_SPEC.md` §1, §7 & §8).
 ///
-/// Keeps Sovereign Backup Kit card lean so `Key('toggle_dock_labels')` stays visible
-/// without scrolling even at `320x640`!
+/// Keeps Backup card lean so `Key('toggle_dock_labels')` stays visible above the fold
+/// without scrolling even at `320×640`!
+/// Hosts the relocated `Key('language_switcher')` chips AND the `isWebSurface`
+/// Browser Session Security card (`Key('lock_and_wipe_web_session')`).
+///
 /// Strictly Tier 3 (`DAG-03`): ZERO imports of `lib/core/security/` or `dart:ffi`.
 
 import 'package:material_ui/material_ui.dart';
@@ -25,6 +28,8 @@ class SettingsTabBody extends StatelessWidget {
     this.onOpenProfiles,
     this.onOpenCommunitiesRelays,
     this.activeCommunity,
+    this.isWebSurface = false,
+    this.onLockAndWipeWebSession,
   });
 
   final HomeSnapshot snapshot;
@@ -38,6 +43,8 @@ class SettingsTabBody extends StatelessWidget {
   final VoidCallback? onOpenProfiles;
   final VoidCallback? onOpenCommunitiesRelays;
   final CommunitySummaryModel? activeCommunity;
+  final bool isWebSurface;
+  final VoidCallback? onLockAndWipeWebSession;
 
   @override
   Widget build(BuildContext context) {
@@ -60,10 +67,10 @@ class SettingsTabBody extends StatelessWidget {
                 children: <Widget>[
                   Image.asset(
                     'assets/stickers/sovereign_key_door.png',
-                    width: 44,
-                    height: 44,
+                    width: 42,
+                    height: 42,
                     fit: BoxFit.contain,
-                    semanticLabel: 'Sovereign Backup Kit',
+                    semanticLabel: 'Wallet Backup Kit',
                   ),
                   const SizedBox(width: 10),
                   Expanded(
@@ -87,8 +94,8 @@ class SettingsTabBody extends StatelessWidget {
                         const SizedBox(height: 2),
                         Text(
                           unlocked
-                              ? 'Spark Self-Custody active · NIP-49 ready.'
-                              : 'Verify your 12-word key to unlock Spark Wallet.',
+                              ? 'Self-custody active · Recovery card ready.'
+                              : 'Verify your 12 recovery words to unlock your Bitcoin wallet.',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -116,7 +123,7 @@ class SettingsTabBody extends StatelessWidget {
                         ),
                       ),
                       child: Text(
-                        unlocked ? 'Backup & NIP-49 Card' : '3-Word Quiz',
+                        unlocked ? 'Backup & Recovery Card' : '3-Word Quiz',
                         maxLines: 1,
                         softWrap: false,
                         overflow: TextOverflow.ellipsis,
@@ -208,7 +215,7 @@ class SettingsTabBody extends StatelessWidget {
                     ),
                   ),
                   subtitle: const Text(
-                    'Edit bio, avatar & Lightning Address (lud16)',
+                    'Edit photo, bio & Lightning Address',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -237,7 +244,7 @@ class SettingsTabBody extends StatelessWidget {
                     ),
                   ),
                   title: const Text(
-                    'Communities & Relays',
+                    'Community & Relays',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -248,8 +255,8 @@ class SettingsTabBody extends StatelessWidget {
                   ),
                   subtitle: Text(
                     activeCommunity != null
-                        ? '${activeCommunity!.shortName} · ${activeCommunity!.displayDomainLabel}'
-                        : 'Join via invite code & manage public wss:// relays',
+                        ? '${activeCommunity!.shortName} · ${activeCommunity!.isMockupFallbackDomain ? 'Demo domain' : activeCommunity!.lnurlDomain}'
+                        : 'Switch community & manage relays',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -272,7 +279,7 @@ class SettingsTabBody extends StatelessWidget {
                     radius: 18,
                     backgroundColor: BitcoinBabiesTokens.surfaceSunGold,
                     child: Icon(
-                      Icons.point_of_sale_outlined,
+                      Icons.storefront_outlined,
                       size: 18,
                       color: BitcoinBabiesTokens.surfaceEspresso,
                     ),
@@ -288,7 +295,7 @@ class SettingsTabBody extends StatelessWidget {
                     ),
                   ),
                   subtitle: const Text(
-                    'POS Till & Decision A1 Staff Delegation',
+                    'Shop Profile, Cashiers & Customer Display',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -319,11 +326,13 @@ class SettingsTabBody extends StatelessWidget {
                     ),
                     const SizedBox(height: 8),
                     Wrap(
+                      key: const Key('language_switcher'),
                       spacing: 8,
                       runSpacing: 6,
                       children: AppLanguage.values.map((AppLanguage lang) {
                         final bool selected = lang == language;
                         return ChoiceChip(
+                          key: Key('lang_chip_${lang.code}'),
                           label: Text(lang.code.toUpperCase()),
                           selected: selected,
                           selectedColor: BitcoinBabiesTokens.surfaceSunGold,
@@ -339,9 +348,82 @@ class SettingsTabBody extends StatelessWidget {
             ],
           ),
         ),
+
+        // Browser Session Security Card (OQ-EXP-04 relocated cleanly out of header!)
+        if (isWebSurface && onLockAndWipeWebSession != null) ...<Widget>[
+          const SizedBox(height: 12),
+          BorderlessCard(
+            key: const Key('settings_web_security_card'),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(
+                        color: BitcoinBabiesTokens.statusDangerTint,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Icon(
+                        Icons.lock_outline,
+                        size: 20,
+                        color: BitcoinBabiesTokens.statusDanger,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            'Lock & Wipe Browser Session',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w800,
+                              color: BitcoinBabiesTokens.inkPrimary,
+                            ),
+                          ),
+                          SizedBox(height: 3),
+                          Text(
+                            'Clear your temporary web session from this browser. Your phone keys and wallet are untouched.',
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 1.35,
+                              color: BitcoinBabiesTokens.inkSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    key: const Key('lock_and_wipe_web_session'),
+                    onPressed: onLockAndWipeWebSession,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: BitcoinBabiesTokens.statusDanger,
+                      side: const BorderSide(
+                        color: BitcoinBabiesTokens.statusDanger,
+                      ),
+                      minimumSize: const Size(double.infinity, 44),
+                    ),
+                    icon: const Icon(Icons.lock_outline, size: 17),
+                    label: const Text('Lock & Wipe Session'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 12),
 
-        // Community Relay & Zero-GPS Privacy Card
+        // Community Privacy Card (Plain Language!)
         BorderlessCard(
           child: Row(
             children: <Widget>[
@@ -352,7 +434,7 @@ class SettingsTabBody extends StatelessWidget {
               const SizedBox(width: 12),
               Expanded(
                 child: Text(
-                  '${snapshot.communityShortName} · Zero-GPS Relay Weather & NIP-70 Scope Firewall active',
+                  '${snapshot.communityShortName} · City-level weather & Community Privacy Protection active',
                   style: const TextStyle(
                     fontSize: 12.5,
                     color: BitcoinBabiesTokens.inkSecondary,

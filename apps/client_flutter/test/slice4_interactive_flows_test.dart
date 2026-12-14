@@ -276,14 +276,17 @@ void main() {
     await tester.pumpWidget(SovereignCommunityApp(facade: facade));
     await tester.pumpAndSettle();
 
-    // Tap Open Till on Home Bento Left card
+    // Tap Open Till on Home Bento Left card -> opens universal BitcoinAmountSheet(mode: shopPos)
     await tester.tap(find.byKey(const Key('home_open_till_btn')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('merchant_pos_sheet')), findsOneWidget);
+    expect(find.byKey(const Key('bitcoin_amount_sheet')), findsOneWidget);
 
-    // Tab 1: POS Till -> generate invoice inside qrQuietZoneBackground (#FFFFFF)
-    await tester.enterText(find.byKey(const Key('pos_amount_input')), '3200');
-    await tester.tap(find.byKey(const Key('pos_generate_invoice_btn')));
+    // Enter 320 KES (= 3,200 sats) -> generate invoice inside qrQuietZoneBackground (#FFFFFF)
+    await tester.tap(find.byKey(const Key('keypad_digit_3')));
+    await tester.tap(find.byKey(const Key('keypad_digit_2')));
+    await tester.tap(find.byKey(const Key('keypad_digit_0')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('amount_sheet_primary_cta')));
     await tester.pumpAndSettle();
 
     final Finder qrCardFinder = find.byKey(const Key('pos_invoice_qr_card'));
@@ -297,22 +300,32 @@ void main() {
       tester.widget<Text>(find.byKey(const Key('pos_invoice_text'))).data,
       startsWith('lnbc3200'),
     );
-
-    // Tab 2: Staff · Decision A1 -> issue 5-min pairing code -> pair cashier -> 1-tap Revoke
-    await tester.tap(find.byKey(const Key('pos_tab_staff')));
+    await tester.tap(find.byKey(const Key('amount_sheet_close_btn')));
     await tester.pumpAndSettle();
 
+    // Settings -> My Shop (Shop Management ONLY — zero POS keypad!) -> pair & revoke Receive-Only Cashier
+    await tester.tap(find.byKey(const Key('dock_tab_settings')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('settings_my_shop_tile')));
+    await tester.tap(find.byKey(const Key('settings_my_shop_tile')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('merchant_pos_sheet')), findsOneWidget);
+    expect(find.byKey(const Key('keypad_digit_1')), findsNothing);
+
+    await tester.ensureVisible(find.byKey(const Key('pos_issue_staff_code_btn')));
     await tester.tap(find.byKey(const Key('pos_issue_staff_code_btn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('pos_pairing_code_card')), findsOneWidget);
     expect(find.byKey(const Key('pos_pairing_code_text')), findsOneWidget);
 
+    await tester.ensureVisible(find.byKey(const Key('pos_claim_pairing_btn')));
     await tester.tap(find.byKey(const Key('pos_claim_pairing_btn')));
     await tester.pumpAndSettle();
     expect(facade.loadMerchantStaff().length, 1);
     expect(facade.loadMerchantStaff().first.isRevoked, isFalse);
 
     final String staffKey = facade.loadMerchantStaff().first.staffPubkey;
+    await tester.ensureVisible(find.byKey(Key('pos_revoke_staff_$staffKey')));
     await tester.tap(find.byKey(Key('pos_revoke_staff_$staffKey')));
     await tester.pumpAndSettle();
     expect(facade.loadMerchantStaff().first.isRevoked, isTrue);
@@ -461,28 +474,27 @@ void main() {
     await tester.tap(find.byKey(const Key('backup_sheet_close_btn')));
     await tester.pumpAndSettle();
 
-    // 2. MerchantPosSheet at 320x640: 0 sats invoice rejected with error banner + trace_id
+    // 2. Shop POS BitcoinAmountSheet at 320x640: 0 KES keeps primary CTA disabled with 0 overflow
     await tester.tap(find.byKey(const Key('home_open_till_btn')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('merchant_pos_sheet')), findsOneWidget);
-
-    await tester.enterText(find.byKey(const Key('pos_amount_input')), '0');
-    await tester.ensureVisible(find.byKey(const Key('pos_generate_invoice_btn')));
-    await tester.tap(find.byKey(const Key('pos_generate_invoice_btn')));
-    await tester.pumpAndSettle();
-
-    expect(find.byKey(const Key('pos_error_banner')), findsOneWidget);
-    expect(find.byKey(const Key('pos_error_trace_id')), findsOneWidget);
-    expect(
-      tester.widget<Text>(find.byKey(const Key('pos_error_trace_id'))).data,
-      startsWith('trace_id: fake-'),
+    expect(find.byKey(const Key('bitcoin_amount_sheet')), findsOneWidget);
+    final FilledButton zeroCta = tester.widget<FilledButton>(
+      find.byKey(const Key('amount_sheet_primary_cta')),
     );
+    expect(zeroCta.onPressed, isNull);
     expect(find.byKey(const Key('pos_invoice_qr_card')), findsNothing);
     expect(tester.takeException(), isNull);
-
-    // Switch to Staff tab at 320x640, pair #1, close & reopen, pair #2 (no counter collision!)
-    await tester.tap(find.byKey(const Key('pos_tab_staff')));
+    await tester.tap(find.byKey(const Key('amount_sheet_close_btn')));
     await tester.pumpAndSettle();
+
+    // Settings -> My Shop at 320x640: pair #1, close & reopen, pair #2 (no counter collision!)
+    await tester.tap(find.byKey(const Key('dock_tab_settings')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('settings_my_shop_tile')));
+    await tester.tap(find.byKey(const Key('settings_my_shop_tile')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('merchant_pos_sheet')), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('pos_issue_staff_code_btn')));
     await tester.tap(find.byKey(const Key('pos_issue_staff_code_btn')));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const Key('pos_claim_pairing_btn')));
@@ -492,14 +504,13 @@ void main() {
     final String firstStaffPubkey = facade.loadMerchantStaff().first.staffPubkey;
     expect(tester.takeException(), isNull);
 
-    Navigator.of(tester.element(find.byKey(const Key('merchant_pos_sheet'))))
-        .pop();
+    await tester.tap(find.byKey(const Key('shop_mgmt_close_btn')));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(const Key('home_open_till_btn')));
+    await tester.ensureVisible(find.byKey(const Key('settings_my_shop_tile')));
+    await tester.tap(find.byKey(const Key('settings_my_shop_tile')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('pos_tab_staff')));
-    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('pos_issue_staff_code_btn')));
     await tester.tap(find.byKey(const Key('pos_issue_staff_code_btn')));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const Key('pos_claim_pairing_btn')));
@@ -512,8 +523,7 @@ void main() {
     );
     expect(tester.takeException(), isNull);
 
-    Navigator.of(tester.element(find.byKey(const Key('merchant_pos_sheet'))))
-        .pop();
+    await tester.tap(find.byKey(const Key('shop_mgmt_close_btn')));
     await tester.pumpAndSettle();
 
     // 3. TownsquareComposeSheet at 320x640: empty post rejected + trace_id; International hides Merchant Discount

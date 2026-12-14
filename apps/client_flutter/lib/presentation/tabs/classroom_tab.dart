@@ -85,7 +85,7 @@ class ClassroomTabBody extends StatelessWidget {
                       ),
                       SizedBox(height: 4),
                       Text(
-                        'Nostr kind 30023 · Offline mastery check',
+                        'Offline Community Lesson · Quick mastery check',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(

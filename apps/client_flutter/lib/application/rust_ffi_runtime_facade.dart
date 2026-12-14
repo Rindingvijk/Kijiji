@@ -12,6 +12,7 @@
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
@@ -628,6 +629,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   final List<WalletContactItem> _walletContacts = <WalletContactItem>[];
   final Map<String, String> _localProfilePictureAssets = <String, String>{};
   final Map<String, String> _localProfileBannerAssets = <String, String>{};
+  final Map<String, Uint8List> _localProfilePictureBytes = <String, Uint8List>{};
+  final Map<String, Uint8List> _localProfileBannerBytes = <String, Uint8List>{};
+  PosDisplayInvoiceState _posDisplayState = PosDisplayInvoiceState(
+    shopName: 'Mama Grace',
+    displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
+    fiatCurrency: 'KES',
+  );
   int _contactCounter = 100;
 
   @override
@@ -661,9 +669,25 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       _followedPubkeys.length +
       _walletContacts.length +
       _localProfilePictureAssets.length +
-      _localProfileBannerAssets.length;
+      _localProfileBannerAssets.length +
+      _localProfilePictureBytes.length +
+      _localProfileBannerBytes.length +
+      (_posDisplayState.hasActiveInvoice || _posDisplayState.isPaid ? 1 : 0);
 
   void _clearSlice5Caches() {
+    for (final Uint8List b in _localProfilePictureBytes.values) {
+      AppRuntimeFacade.zeroizeByteBuffer(b);
+    }
+    for (final Uint8List b in _localProfileBannerBytes.values) {
+      AppRuntimeFacade.zeroizeByteBuffer(b);
+    }
+    _localProfilePictureBytes.clear();
+    _localProfileBannerBytes.clear();
+    _posDisplayState = PosDisplayInvoiceState(
+      shopName: 'Mama Grace',
+      displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
+      fiatCurrency: 'KES',
+    );
     _cachedPersonalProfile = null;
     _cachedShopProfile = null;
     _cachedActiveCommunity = null;
@@ -963,12 +987,16 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _cachedPersonalProfile?.displayName ?? contentSnap.memberDisplayName;
     final String shopDisplayName =
         _cachedShopProfile?.displayName ?? 'Mama Grace';
+    final int cityTempC = (w['city_temperature_celsius'] as num?)?.toInt() ??
+        _cachedActiveCommunity?.cityTemperatureCelsius ??
+        (communityName.toLowerCase().contains('kilifi') ? 29 : 23);
     return HomeSnapshot(
       communityName: communityName,
       communityShortName: communityShortName,
       cityWeatherCode: (w['city_weather_code'] as String?) ??
           _cachedActiveCommunity?.weatherCode ??
           'rainy',
+      cityTemperatureCelsius: cityTempC,
       memberDisplayName: memberDisplayName,
       memberNpubShort: _cachedPersonalProfile?.shortNpub ??
           (_provisionedPubkey != null && _provisionedPubkey!.length >= 10
@@ -998,12 +1026,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       final Map<String, dynamic> m = entry as Map<String, dynamic>;
       final bool isIncoming = (m['direction'] as String) == 'receive';
       final String label = (m['label'] as String).isEmpty
-          ? (isIncoming ? 'Spark Receive' : 'Spark Payment')
+          ? (isIncoming ? 'Received Bitcoin' : 'Sent Bitcoin')
           : m['label'] as String;
       return WalletActivityItem(
         id: m['idempotency_key'] as String,
         title: label,
-        counterparty: isIncoming ? 'Spark Inbound' : 'Spark Outbound',
+        counterparty: isIncoming ? 'Incoming Payment' : 'Outgoing Payment',
         amountSats: (m['amount_sats'] as num).toInt(),
         timestampLabel: 'Unix ${(m['timestamp_unix'] as num).toInt()}',
         isIncoming: isIncoming,
@@ -1065,7 +1093,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       final String invoice = resp['message'] as String;
       return WalletOperationResult(
         success: true,
-        message: 'Created Spark invoice for ${formatGroupedInt(amountSats)} sats.',
+        message:
+            'Payment request ready for ${formatGroupedInt(amountSats)} sats.',
         invoiceOrReceipt: invoice,
         traceId: traceId,
       );
@@ -1076,7 +1105,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       success: false,
       errorCode: err.code,
       message: err.message,
-      traceId: err.traceId,
+      traceId: err.traceId ?? traceId,
     );
   }
 
@@ -1105,11 +1134,20 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       traceId,
     );
     if (resp['status'] == 'ok') {
+      final String activeCommId = _cachedActiveCommunity?.id ?? 'kimbo_ruiru';
+      final CrossCommunitySwitchHint? switchHint =
+          AppRuntimeFacade.detectCrossCommunitySwitchHint(
+        activeCommunityId: activeCommId,
+        target: target,
+        allowDemoInviteCode: supportsDemoBackupUnlock,
+        knownCommunities: _cachedCommunities,
+      );
       return WalletOperationResult(
         success: true,
-        message: 'Payment submitted via Rust Spark adapter.',
+        message: 'Payment sent.',
         invoiceOrReceipt: resp['message'] as String,
         traceId: traceId,
+        crossCommunitySwitchHint: switchHint,
       );
     }
     final ({String code, String message, String? traceId}) err =
@@ -1118,7 +1156,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       success: false,
       errorCode: err.code,
       message: err.message,
-      traceId: err.traceId,
+      traceId: err.traceId ?? traceId,
     );
   }
 
@@ -1241,7 +1279,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       return WalletOperationResult(
         success: true,
         invoiceOrReceipt: resp['message'] as String,
-        message: 'Encrypted NIP-49 Nostr Backup Card exported.',
+        message: 'Encrypted recovery card ready to save offline.',
         traceId: traceId,
       );
     }
@@ -1316,7 +1354,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       authorName: isDiscount ? 'Verified Shop ($shortKey)' : 'Member $shortKey',
       authorInitials: initials,
       authorPubkey: pubkey.isEmpty ? null : pubkey,
-      timestampLabel: 'Signed · BIP-340',
+      timestampLabel: 'Verified',
       body: content,
       repliesCount: 0,
       repostsCount: 0,
@@ -1487,7 +1525,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       return StaffPairingResult(
         success: true,
         pairingCode: code,
-        message: 'Issued 5-minute staff pairing code via Rust.',
+        message: '5-minute cashier pairing code ready.',
         traceId: traceId,
       );
     }
@@ -1540,7 +1578,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       return StaffPairingResult(
         success: true,
         delegationToken: token,
-        message: 'Staff delegation claimed via Rust Decision A1.',
+        message: 'Receive-Only Cashier paired cleanly.',
         traceId: traceId,
       );
     }
@@ -1654,6 +1692,74 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       traceId: err.traceId ?? traceId,
     );
   }
+
+  @override
+  PosDisplayInvoiceState loadPosDisplayState() {
+    final String shopTitle =
+        _cachedShopProfile?.displayName ?? 'Mama Grace';
+    final String currency =
+        _cachedActiveCommunity?.localCurrency ?? _posDisplayState.fiatCurrency;
+    return _posDisplayState.copyWith(
+      shopName: shopTitle,
+      fiatCurrency: currency,
+    );
+  }
+
+  @override
+  void publishToPosDisplay({
+    required int amountSats,
+    required String invoice,
+    String? itemMemo,
+  }) {
+    final HomeSnapshot snap = loadHomeSnapshot();
+    final int? fiatMajor = snap.fiatMajorForSats(amountSats);
+    _posDisplayState = PosDisplayInvoiceState(
+      shopName: snap.shopName,
+      displayToken: _posDisplayState.displayToken,
+      amountSats: amountSats,
+      fiatMajor: fiatMajor,
+      fiatCurrency: snap.fiatCurrency,
+      invoice: invoice.trim(),
+      isPaid: false,
+      createdAtLabel: 'Just now',
+      itemMemo: (itemMemo != null && itemMemo.trim().isNotEmpty)
+          ? itemMemo.trim()
+          : null,
+    );
+  }
+
+  @override
+  void markPosDisplayPaid() {
+    _posDisplayState = _posDisplayState.copyWith(isPaid: true);
+  }
+
+  @override
+  void clearPosDisplay() {
+    _posDisplayState = _posDisplayState.copyWith(
+      clearAmountSats: true,
+      clearFiatMajor: true,
+      clearInvoice: true,
+      isPaid: false,
+      clearCreatedAtLabel: true,
+      clearItemMemo: true,
+    );
+  }
+
+  @override
+  String rotatePosDisplayToken() {
+    final String nextToken = AppRuntimeFacade.generateReadOnlyPosDisplayToken();
+    _posDisplayState = _posDisplayState.copyWith(displayToken: nextToken);
+    return nextToken;
+  }
+
+  @override
+  String buildPosDisplayShareUrl({
+    String baseOrigin = 'https://pay.kimbo.example',
+  }) =>
+      AppRuntimeFacade.buildShareUrlForPosDisplay(
+        loadPosDisplayState(),
+        baseOrigin: baseOrigin,
+      );
 
   @override
   void pairWebViaNip46({required String encryptionScheme}) {
@@ -1816,8 +1922,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           (isShop
               ? 'assets/illustrations/market_stall.png'
               : 'assets/stickers/profile_setup.png'),
+      pictureBytes: _localProfilePictureBytes[slotKey],
       bannerColorHex: isShop ? 0xFFF9C53D : 0xFF33251F,
       bannerAssetPath: banUrl,
+      bannerBytes: _localProfileBannerBytes[slotKey],
       website: _nonEmptyString(map['website']),
       neighborhoodLabel: _nonEmptyString(map['neighborhood_label']) ??
           _nonEmptyString(map['neighborhood']),
@@ -1866,11 +1974,16 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String weatherCode = _nonEmptyString(map['weather_code']) ??
         _nonEmptyString(map['city_weather_code']) ??
         'rainy';
+    final int cityTempC =
+        ((map['city_temperature_celsius'] ?? map['temperature_celsius'])
+                as num?)
+            ?.toInt() ??
+            (id.toLowerCase().contains('kilifi') ? 29 : 23);
     final String localCurrency = _nonEmptyString(map['local_currency']) ??
         _nonEmptyString(map['fiat_currency']) ??
         'KES';
     final String welcomeSummary = _nonEmptyString(map['welcome_summary']) ??
-        'Bitcoin circular economy community protected by NIP-42 & NIP-70.';
+        'Private Bitcoin circular economy community for local neighbors and merchants.';
     final bool isJoined = (map['is_joined'] as bool?) ?? isJoinedDefault;
 
     return CommunitySummaryModel(
@@ -1884,6 +1997,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       approxMemberCount: approxMembers,
       verifiedMerchantCount: verifiedMerchants,
       weatherCode: weatherCode,
+      cityTemperatureCelsius: cityTempC,
       localCurrency: localCurrency,
       welcomeSummary: welcomeSummary,
       isJoined: isJoined,
@@ -1922,7 +2036,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             _nonEmptyString(map['protocol']) ??
             'nip17';
     final String protoLabel = protoRaw.toLowerCase() == 'nip17'
-        ? 'NIP-17 Gift-Wrapped'
+        ? 'Private · End-to-End Encrypted'
         : protoRaw;
 
     return PrivateDmMessage(
@@ -2017,6 +2131,26 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
+  UserProfileModel? findProfileByLud16OrName(String query) {
+    final String clean = query.trim().toLowerCase();
+    if (clean.isEmpty) return null;
+    for (final UserProfileModel p in loadKnownProfiles()) {
+      if (p.lud16?.toLowerCase() == clean ||
+          p.displayName.toLowerCase() == clean ||
+          p.handle?.toLowerCase() == clean) {
+        return p;
+      }
+    }
+    for (final UserProfileModel p in loadKnownProfiles()) {
+      if (p.displayName.toLowerCase().contains(clean) ||
+          (p.lud16 != null && p.lud16!.toLowerCase().contains(clean))) {
+        return p;
+      }
+    }
+    return null;
+  }
+
+  @override
   UserProfileModel? loadVerifiedLinkedProfile(UserProfileModel profile) =>
       AppRuntimeFacade.resolveVerifiedLinkedProfile(this, profile);
 
@@ -2090,8 +2224,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         lud16: lud16,
         lud16State: state,
         message: state == Lud16States.activeSparkBound
-            ? 'Lightning Address ${lud16 ?? handle} is Active & Spark-bound.'
-            : 'Handle ${lud16 ?? handle} reserved pending 3-Word Quiz.',
+            ? 'Lightning Address ${lud16 ?? handle} is ready to receive.'
+            : 'Name ${lud16 ?? handle} saved — complete your 3-word backup check to activate.',
         traceId: traceId,
       );
     }
@@ -2138,7 +2272,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         profile: updated,
         lud16: effectiveLud16,
         lud16State: state,
-        message: 'Custom BYO Lightning Address updated via Rust.',
+        message: isShop
+            ? 'Your shop\'s Lightning Address updated.'
+            : 'Your Lightning Address is ready to receive.',
         traceId: traceId,
       );
     }
@@ -2238,7 +2374,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         rawEventJson: rawJson,
         lud16: updated?.lud16,
         lud16State: updated?.lud16State,
-        message: 'Signed & published kind: 0 profile via Rust BIP-340 Schnorr.',
+        message: isShop ? 'Shop profile saved.' : 'Personal profile saved.',
         traceId: traceId,
       );
     }
@@ -2249,6 +2385,72 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       errorCode: err.code,
       message: err.message,
       traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  ProfileOperationResult updateOwnProfileImageBytes({
+    required bool isShop,
+    Uint8List? pictureBytes,
+    Uint8List? bannerBytes,
+    bool clearPicture = false,
+    bool clearBanner = false,
+  }) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-profile-img-${_cmdCounter++}';
+    final String slot = isShop ? 'shop' : 'personal';
+    Uint8List? cleanPic;
+    Uint8List? cleanBanner;
+    try {
+      if (pictureBytes != null) {
+        cleanPic = sanitizePickedImageBytes(pictureBytes).bytes;
+      }
+      if (bannerBytes != null) {
+        cleanBanner = sanitizePickedImageBytes(bannerBytes).bytes;
+      }
+    } on ImageValidationException catch (e) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: traceId,
+      );
+    } on FormatException catch (e) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'IMAGE_FORMAT_UNSUPPORTED',
+        message: e.message,
+        traceId: traceId,
+      );
+    }
+
+    if (clearPicture || cleanPic != null) {
+      AppRuntimeFacade.zeroizeByteBuffer(_localProfilePictureBytes.remove(slot));
+      if (cleanPic != null) {
+        _localProfilePictureBytes[slot] = cleanPic;
+      }
+    }
+    if (clearBanner || cleanBanner != null) {
+      AppRuntimeFacade.zeroizeByteBuffer(_localProfileBannerBytes.remove(slot));
+      if (cleanBanner != null) {
+        _localProfileBannerBytes[slot] = cleanBanner;
+      }
+    }
+
+    try {
+      _refreshProfileStateFromRust();
+    } on StateError {
+      // Allow volatile local preview even before profile state query succeeds.
+    }
+    final UserProfileModel? updated =
+        isShop ? _cachedShopProfile : _cachedPersonalProfile;
+    return ProfileOperationResult(
+      success: true,
+      profile: updated,
+      lud16: updated?.lud16,
+      lud16State: updated?.lud16State,
+      message: 'Photo updated with location metadata removed.',
+      traceId: traceId,
     );
   }
 
@@ -2295,7 +2497,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         success: true,
         community: joined,
         relayUrl: joined?.relayUrl ?? relayUrl,
-        message: 'Joined ${joined?.name ?? 'community'} via Rust NIP-42.',
+        message: 'Joined ${joined?.name ?? 'community'}.',
         traceId: traceId,
       );
     }
@@ -2505,7 +2707,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       return DmOperationResult(
         success: true,
         dm: dm,
-        message: 'Encrypted NIP-17 Gift-Wrap DM sent via Rust.',
+        message: 'Private encrypted message sent.',
         traceId: traceId,
       );
     }
@@ -2575,7 +2777,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         category: _nonEmptyString(dto?['category']) ?? category,
         rawEventJson: rawJson,
         message:
-            'Confidential NIP-56/NIP-59 report sealed with double-ephemeral keys.',
+            'Sent confidentially to community stewards — your identity is never shared.',
         traceId: traceId,
       );
     }

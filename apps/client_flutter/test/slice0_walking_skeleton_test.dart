@@ -138,8 +138,10 @@ void main() {
       expect(innerDir.textDirection, TextDirection.ltr);
     }
 
-    // Wallet tab chunked L1 address + balance stay LTR-isolated with exact 4-char chunks
+    // Wallet tab -> Receive/QR opens On-Chain Bitcoin address isolated in LTR with exact 4-char chunks
     await tester.tap(find.byKey(const Key('dock_tab_wallet')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('wallet_action_qr_btn')));
     await tester.pumpAndSettle();
     final Finder addrFinder = find.byKey(const Key('chunked_l1_address_ltr'));
     expect(addrFinder, findsOneWidget);
@@ -177,6 +179,16 @@ void main() {
     expect(find.byKey(const Key('web_oq_exp_04_gate')), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('web_pair_nip46_btn')));
+    await tester.pumpAndSettle();
+    // Lock & Wipe Browser Session lives cleanly in Settings -> Browser Session Security (not in header!)
+    expect(find.byKey(const Key('lock_and_wipe_web_session')), findsNothing);
+    await tester.tap(find.byKey(const Key('dock_tab_settings')));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('lock_and_wipe_web_session')),
+      200,
+      scrollable: find.byType(Scrollable).last,
+    );
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('lock_and_wipe_web_session')), findsOneWidget);
 

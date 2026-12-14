@@ -7,21 +7,15 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/rounded_sheet.dart';
 
 Future<void> showClassroomLessonSheet({
   required BuildContext context,
   required ClassroomTrackItem lesson,
   required ValueChanged<String> onLessonCompleted,
 }) {
-  return showModalBottomSheet<void>(
+  return showRoundedCommunitySheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(
-        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
-      ),
-    ),
     builder: (BuildContext sheetContext) {
       return ClassroomLessonSheet(
         lesson: lesson,
@@ -68,99 +62,72 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
   @override
   Widget build(BuildContext context) {
     final ClassroomTrackItem lesson = widget.lesson;
-    final double maxH = MediaQuery.of(context).size.height * 0.88;
 
-    return ConstrainedBox(
+    return RoundedSheetFrame(
       key: const Key('classroom_lesson_sheet'),
-      constraints: BoxConstraints(maxHeight: maxH),
-      child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(
-          18,
-          16,
-          18,
-          MediaQuery.of(context).viewInsets.bottom + 24,
+      headerContent: Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: Container(
+          padding: const EdgeInsets.symmetric(
+            horizontal: 9,
+            vertical: 4,
+          ),
+          decoration: BoxDecoration(
+            color: BitcoinBabiesTokens.surfaceEditorialTint,
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: const Text(
+            'OFFLINE LESSON',
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.6,
+              color: BitcoinBabiesTokens.accentBitcoin,
+            ),
+          ),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 12),
-                decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceCappuccino,
-                  borderRadius: BorderRadius.circular(999),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            lesson.title,
+            style: const TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.w800,
+              color: BitcoinBabiesTokens.inkPrimary,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '${lesson.durationLabel} · ${lesson.formatLabel}',
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: BitcoinBabiesTokens.inkMuted,
+              fontFeatures: BitcoinBabiesTokens.tabularFigures,
+            ),
+          ),
+          const SizedBox(height: 12),
+          if (lesson.isDripLocked) ...<Widget>[
+            Container(
+              key: const Key('classroom_drip_locked_banner'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: BitcoinBabiesTokens.statusCautionTint,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: const Text(
+                'Unlocks in Week 2 — finish your active lessons first.',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: BitcoinBabiesTokens.statusCaution,
                 ),
               ),
             ),
-            Row(
-              children: <Widget>[
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 9,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceEditorialTint,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: const Text(
-                    'OFFLINE NOSTR · KIND 30023',
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 0.6,
-                      color: BitcoinBabiesTokens.accentBitcoin,
-                    ),
-                  ),
-                ),
-                const Spacer(),
-                IconButton(
-                  tooltip: 'Close',
-                  icon: const Icon(Icons.close, size: 20),
-                  onPressed: () => Navigator.of(context).pop(),
-                ),
-              ],
-            ),
-            Text(
-              lesson.title,
-              style: const TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.w800,
-                color: BitcoinBabiesTokens.inkPrimary,
-              ),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              '${lesson.durationLabel} · ${lesson.formatLabel}',
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-                color: BitcoinBabiesTokens.inkMuted,
-                fontFeatures: BitcoinBabiesTokens.tabularFigures,
-              ),
-            ),
-            const SizedBox(height: 12),
-            if (lesson.isDripLocked) ...<Widget>[
-              Container(
-                key: const Key('classroom_drip_locked_banner'),
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.statusCautionTint,
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: const Text(
-                  'This lesson unlocks in Week 2 of your cohort drip schedule (CLASSROOM_DRIP_LOCKED). Complete active lessons first.',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.statusCaution,
-                  ),
-                ),
-              ),
               const SizedBox(height: 14),
               SizedBox(
                 width: double.infinity,
@@ -343,8 +310,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                 ),
               ),
             ],
-          ],
-        ),
+        ],
       ),
     );
   }

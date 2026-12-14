@@ -12,6 +12,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/rounded_sheet.dart';
 
 Future<void> showReportContentSheet({
   required BuildContext context,
@@ -19,15 +20,8 @@ Future<void> showReportContentSheet({
   required String targetRef,
   required String targetLabel,
 }) {
-  return showModalBottomSheet<void>(
+  return showRoundedCommunitySheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(
-        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
-      ),
-    ),
     builder: (BuildContext sheetContext) {
       return ReportContentSheet(
         facade: facade,
@@ -97,117 +91,61 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final double maxH = MediaQuery.of(context).size.height * 0.88;
     final ReportOperationResult? res = _result;
 
-    return ConstrainedBox(
+    return RoundedSheetFrame(
       key: const Key('report_content_sheet'),
-      constraints: BoxConstraints(maxHeight: maxH),
-      child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(
-          16,
-          14,
-          16,
-          MediaQuery.of(context).viewInsets.bottom + 24,
+      leading: Container(
+        width: 36,
+        height: 36,
+        decoration: BoxDecoration(
+          color: BitcoinBabiesTokens.surfaceEspresso,
+          borderRadius: BorderRadius.circular(12),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 12),
-                decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceCappuccino,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-              ),
+        child: const Icon(
+          Icons.flag_outlined,
+          size: 19,
+          color: BitcoinBabiesTokens.accentBitcoin,
+        ),
+      ),
+      title: 'Confidential Report',
+      subtitle: 'Anonymous Steward Alert',
+      closeButtonKey: const Key('report_close_btn'),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          // Privacy Assurance Banner
+          Container(
+            key: const Key('report_privacy_assurance'),
+            width: double.infinity,
+            padding: const EdgeInsets.all(11),
+            decoration: BoxDecoration(
+              color: BitcoinBabiesTokens.statusPositiveTint,
+              borderRadius: BorderRadius.circular(14),
             ),
-            Row(
+            child: const Row(
               children: <Widget>[
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceEspresso,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const Icon(
-                    Icons.flag_outlined,
-                    size: 19,
-                    color: BitcoinBabiesTokens.accentBitcoin,
-                  ),
+                Icon(
+                  Icons.verified_user_outlined,
+                  size: 18,
+                  color: BitcoinBabiesTokens.statusPositive,
                 ),
-                const SizedBox(width: 10),
-                const Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text(
-                        'Confidential Report',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.inkPrimary,
-                        ),
-                      ),
-                      Text(
-                        'Anonymous NIP-56 / NIP-59 Steward Alert',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: BitcoinBabiesTokens.inkSecondary,
-                        ),
-                      ),
-                    ],
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Sent confidentially to community stewards — your identity is never shared.',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: BitcoinBabiesTokens.statusPositive,
+                    ),
                   ),
-                ),
-                IconButton(
-                  key: const Key('report_close_btn'),
-                  tooltip: 'Close',
-                  icon: const Icon(Icons.close, size: 20),
-                  onPressed: () => Navigator.of(context).pop(),
                 ),
               ],
             ),
-            const SizedBox(height: 10),
-
-            // Privacy Assurance Banner
-            Container(
-              key: const Key('report_privacy_assurance'),
-              width: double.infinity,
-              padding: const EdgeInsets.all(11),
-              decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.statusPositiveTint,
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: const Row(
-                children: <Widget>[
-                  Icon(
-                    Icons.verified_user_outlined,
-                    size: 18,
-                    color: BitcoinBabiesTokens.statusPositive,
-                  ),
-                  SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Double-ephemeral Gift-Wrap to Stewards · Your npub is never exposed',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: BitcoinBabiesTokens.statusPositive,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
+          ),
+          const SizedBox(height: 10),
 
             // Target Summary
             Container(
@@ -387,8 +325,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                 ),
               ),
             ],
-          ],
-        ),
+        ],
       ),
     );
   }

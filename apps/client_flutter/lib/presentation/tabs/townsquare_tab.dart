@@ -120,7 +120,7 @@ class TownsquareTabBody extends StatelessWidget {
                   assetPath: 'assets/stickers/direct_messages_empty.png',
                   title: 'No direct messages yet',
                   subtitle:
-                      'Private NIP-17 chats with neighbors and merchants stay end-to-end encrypted on your device.',
+                      'Private chats with neighbors and merchants stay end-to-end encrypted on your device.',
                   ctaLabel: 'Back to Community',
                   onCtaPressed: onBackToCommunity,
                 ),

@@ -28,9 +28,9 @@ class WorkshopTabBody extends StatelessWidget {
           const EmptyStateStickerView(
             key: Key('workshop_empty_sticker'),
             assetPath: 'assets/stickers/workshop_empty.png',
-            title: 'Community Workshop · R1.1',
+            title: 'Community Tools · Preview',
             subtitle:
-                'Tap any quick prompt in the header to test plain-text community guidance — zero clickable links, zero wallet/DM access.',
+                'Tap any quick prompt in the header to test plain-text community guidance — zero clickable links, zero wallet or message access.',
             imageSize: 152,
           ),
       ],

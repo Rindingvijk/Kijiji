@@ -28,12 +28,15 @@ void main() {
     await tester.tap(find.byKey(const Key('settings_profiles_tile')));
     await tester.pumpAndSettle();
 
+    expect(find.byKey(const Key('edit_profile_page')), findsOneWidget);
     expect(find.byKey(const Key('profiles_settings_sheet')), findsOneWidget);
     expect(find.byKey(const Key('profile_header_personal')), findsOneWidget);
     expect(find.byKey(const Key('profile_exif_badge')), findsOneWidget);
-    expect(find.text('Mockup fallback · kijiji.app'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('profile_domain_label')));
+    expect(find.text('Demo domain'), findsOneWidget);
 
     // Reserve personal handle while LockedUnbacked -> RESERVED_PENDING_BACKUP
+    await tester.ensureVisible(find.byKey(const Key('profile_handle_input')));
     await tester.enterText(
       find.byKey(const Key('profile_handle_input')),
       'grace_kimbo',
@@ -45,13 +48,19 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('grace_kimbo@kijiji.app'), findsOneWidget);
-    expect(find.text('Reserved until 3-Word Quiz'), findsOneWidget);
+    expect(find.text('Complete backup to activate'), findsOneWidget);
     expect(
       facade.loadOwnProfile(isShop: false).lud16State,
       equals(Lud16States.reservedPendingBackup),
     );
 
-    // Custom BYO rejected while locked with WALLET_BACKUP_REQUIRED + LTR trace_id
+    // Custom external Lightning Address rejected while locked with WALLET_BACKUP_REQUIRED + LTR trace_id
+    await tester.ensureVisible(
+      find.byKey(const Key('profile_toggle_own_address_btn')),
+    );
+    await tester.tap(find.byKey(const Key('profile_toggle_own_address_btn')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('profile_byo_lud16_input')));
     await tester.enterText(
       find.byKey(const Key('profile_byo_lud16_input')),
       'grace@mywallet.example',
@@ -64,10 +73,14 @@ void main() {
     expect(find.textContaining('WALLET_BACKUP_REQUIRED'), findsOneWidget);
 
     // Edit personal display name & bio and save
+    await tester.ensureVisible(
+      find.byKey(const Key('profile_display_name_input')),
+    );
     await tester.enterText(
       find.byKey(const Key('profile_display_name_input')),
       'Grace Wanjiku Kimbo',
     );
+    await tester.ensureVisible(find.byKey(const Key('profile_about_input')));
     await tester.enterText(
       find.byKey(const Key('profile_about_input')),
       'Community savings organizer and weekly market regular.',
@@ -81,7 +94,7 @@ void main() {
       equals('Grace Wanjiku Kimbo'),
     );
 
-    // Switch to My Shop Profile -> unmistakably Sun-Gold (#F9C53D) + Owner Only + 72h Anti-Swap Guard
+    // Switch to Shop Profile -> unmistakably Sun-Gold (#F9C53D) + Owner Only + 72-Hour Safety Notice
     await tester.ensureVisible(find.byKey(const Key('profile_tab_shop')));
     await tester.tap(find.byKey(const Key('profile_tab_shop')));
     await tester.pumpAndSettle();
@@ -94,9 +107,10 @@ void main() {
       equals(BitcoinBabiesTokens.surfaceSunGold),
     );
     expect(find.byKey(const Key('shop_owner_only_badge')), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('shop_72h_antiswap_badge')));
     expect(find.byKey(const Key('shop_72h_antiswap_badge')), findsOneWidget);
 
-    // Close Profiles sheet and complete 3-Word Sovereign Backup Quiz
+    // Close EditProfilePage and complete 3-Word Sovereign Backup Quiz
     await tester.tap(find.byKey(const Key('profiles_sheet_close_btn')));
     await tester.pumpAndSettle();
 
@@ -125,13 +139,23 @@ void main() {
       equals(Lud16States.activeSparkBound),
     );
 
-    // Reopen Profiles -> Active Spark Wallet Bound + Shop BYO triggers 72h anti-swap warning banner!
+    // Reopen EditProfilePage -> Ready to receive + Shop custom address triggers 72h notice!
     await tester.tap(find.byKey(const Key('settings_profiles_tile')));
     await tester.pumpAndSettle();
-    expect(find.text('Active · Spark Wallet Bound'), findsOneWidget);
+    await tester.ensureVisible(
+      find.byKey(const Key('profile_lud16_status_badge')),
+    );
+    expect(find.text('Ready to receive'), findsOneWidget);
 
+    await tester.ensureVisible(find.byKey(const Key('profile_tab_shop')));
     await tester.tap(find.byKey(const Key('profile_tab_shop')));
     await tester.pumpAndSettle();
+    await tester.ensureVisible(
+      find.byKey(const Key('profile_toggle_own_address_btn')),
+    );
+    await tester.tap(find.byKey(const Key('profile_toggle_own_address_btn')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('profile_byo_lud16_input')));
     await tester.enterText(
       find.byKey(const Key('profile_byo_lud16_input')),
       'till@mamagrace.example',
@@ -140,6 +164,9 @@ void main() {
     await tester.tap(find.byKey(const Key('profile_set_byo_btn')));
     await tester.pumpAndSettle();
 
+    await tester.ensureVisible(
+      find.byKey(const Key('shop_payout_changed_warning')),
+    );
     expect(find.byKey(const Key('shop_payout_changed_warning')), findsOneWidget);
     expect(
       facade.loadOwnProfile(isShop: true).payoutTargetChangedRecently,
@@ -245,15 +272,19 @@ void main() {
       equals('Mama Grace Fresh Produce'),
     );
 
-    // Tap Zap / Pay -> closes PublicProfileSheet and opens Wallet Send pre-filled with shop lud16!
+    // Tap Zap / Pay -> closes PublicProfileSheet and opens BitcoinAmountSheet(mode: profileZap) staying on Market!
     await tester.ensureVisible(find.byKey(const Key('public_profile_pay_btn')));
     await tester.tap(find.byKey(const Key('public_profile_pay_btn')));
     await tester.pumpAndSettle();
 
-    final TextField targetField = tester.widget<TextField>(
-      find.byKey(const Key('wallet_send_target_input')),
+    expect(find.byKey(const Key('bitcoin_amount_sheet')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('amount_sheet_mode_pill')),
+        matching: find.textContaining('Mama Grace Fresh Produce'),
+      ),
+      findsOneWidget,
     );
-    expect(targetField.controller?.text, equals('mamagrace@kijiji.app'));
     expect(tester.takeException(), isNull);
   });
 
@@ -279,10 +310,14 @@ void main() {
     await tester.tap(find.byKey(const Key('settings_communities_relays_tile')));
     await tester.pumpAndSettle();
 
-    expect(find.byKey(const Key('communities_relays_sheet')), findsOneWidget);
+    expect(find.byKey(const Key('community_relays_page')), findsOneWidget);
+    expect(find.byKey(const Key('my_community_active_card')), findsOneWidget);
     expect(find.byKey(const Key('locked_community_relay_card')), findsOneWidget);
 
-    // Enter KIMBO-KILIFI-2026 -> Preview Invite -> 7-field non-PII closed preview card
+    // Enter KIMBO-KILIFI-2026 -> Preview -> Community Preview card
+    await tester.ensureVisible(
+      find.byKey(const Key('community_invite_code_input')),
+    );
     await tester.enterText(
       find.byKey(const Key('community_invite_code_input')),
       'KIMBO-KILIFI-2026',
@@ -298,15 +333,9 @@ void main() {
     );
     expect(find.text('Kilifi Circular Economy'), findsOneWidget);
 
-    // Join Community -> Switch active community to Kilifi
+    // Switch Community -> atomically joins and activates Kilifi Circular Economy!
+    await tester.ensureVisible(find.byKey(const Key('community_join_btn')));
     await tester.tap(find.byKey(const Key('community_join_btn')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('community_row_kilifi_circular')), findsOneWidget);
-
-    await tester.ensureVisible(
-      find.byKey(const Key('switch_community_kilifi_circular')),
-    );
-    await tester.tap(find.byKey(const Key('switch_community_kilifi_circular')));
     await tester.pumpAndSettle();
     expect(
       find.byKey(const Key('active_community_badge_kilifi_circular')),
@@ -314,6 +343,7 @@ void main() {
     );
 
     // Test International Public Relays fail-closed guard: reject ws:// and private community relay
+    await tester.ensureVisible(find.byKey(const Key('public_relay_url_input')));
     await tester.enterText(
       find.byKey(const Key('public_relay_url_input')),
       'ws://insecure.relay.example',
@@ -333,10 +363,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('RELAY_SCOPE_LEAK_BLOCKED'), findsOneWidget);
 
-    // Close sheet & return to Home -> Espresso Master Header shows Kilifi Circular Economy live!
-    await tester.ensureVisible(
-      find.byKey(const Key('communities_sheet_close_btn')),
-    );
+    // Back to Settings -> Home -> Espresso Master Header shows Kilifi Circular Economy live!
     await tester.tap(find.byKey(const Key('communities_sheet_close_btn')));
     await tester.pumpAndSettle();
 
@@ -402,12 +429,15 @@ void main() {
     await tester.tap(find.byKey(Key('contact_pay_btn_$newId')));
     await tester.pumpAndSettle();
 
-    final TextField sendTarget = tester.widget<TextField>(
-      find.byKey(const Key('wallet_send_target_input')),
+    expect(find.byKey(const Key('bitcoin_amount_sheet')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('amount_sheet_mode_pill')),
+        matching: find.textContaining('Mama Njeri Bakery'),
+      ),
+      findsOneWidget,
     );
-    expect(sendTarget.controller?.text, equals('njeri@kijiji.app'));
-    Navigator.of(tester.element(find.byKey(const Key('wallet_send_target_input'))))
-        .pop();
+    await tester.tap(find.byKey(const Key('amount_sheet_close_btn')));
     await tester.pumpAndSettle();
 
     // 2. Townsquare Confidential Report sheet (NIP-56/NIP-59)

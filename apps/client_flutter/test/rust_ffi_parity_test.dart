@@ -7,6 +7,7 @@
 
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart' as mui;
@@ -757,21 +758,19 @@ void main() {
       equals(WalletBackupState.lockedUnbacked),
     );
 
-    // Tapping Wallet -> QR while locked MUST fail closed (no L1 deposit QR sheet opens!)
+    // Tapping Wallet -> QR while locked MUST fail closed (no L1 deposit QR shown — backup gate rendered!)
     await tester.tap(find.byKey(const mui.Key('dock_tab_wallet')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const mui.Key('wallet_action_qr_btn')));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(
-      find.byKey(const mui.Key('wallet_qr_deposit_sheet')),
-      findsNothing,
-    );
-    expect(find.byIcon(mui.Icons.qr_code_2), findsNothing);
-    expect(
-      find.byKey(const mui.Key('wallet_qr_locked_snackbar')),
+      find.byKey(const mui.Key('amount_sheet_backup_locked_card')),
       findsOneWidget,
     );
+    expect(find.byIcon(mui.Icons.qr_code_2), findsNothing);
+    await tester.tap(find.byKey(const mui.Key('amount_sheet_close_btn')));
+    await tester.pumpAndSettle();
 
     // Tapping Settings -> 3-Word Quiz opens real SovereignBackupSheet backed by Rust CSPRNG + unlocks Active!
     await tester.tap(find.byKey(const mui.Key('dock_tab_settings')));
@@ -1061,10 +1060,14 @@ void main() {
     await tester.tap(find.byKey(const mui.Key('backup_sheet_close_btn')));
     await tester.pumpAndSettle();
 
-    // 3. MerchantPosSheet on live FFI uses facade.activeShopPubkey & requires real 64-hex cashier pubkey (`SEC-P4S4-02`, `SEC-P4S4-05`)
+    // 3. Home Open Till opens BitcoinAmountSheet(mode: shopPos) using facade.activeShopPubkey
     await tester.tap(find.byKey(const mui.Key('home_open_till_btn')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const mui.Key('pos_generate_invoice_btn')));
+    await tester.tap(find.byKey(const mui.Key('keypad_digit_2')));
+    await tester.tap(find.byKey(const mui.Key('keypad_digit_5')));
+    await tester.tap(find.byKey(const mui.Key('keypad_digit_0')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const mui.Key('amount_sheet_primary_cta')));
     await tester.pumpAndSettle();
     expect(
       tester
@@ -1072,9 +1075,20 @@ void main() {
           .data,
       startsWith('lnbc'),
     );
-
-    await tester.tap(find.byKey(const mui.Key('pos_tab_staff')));
+    await tester.tap(find.byKey(const mui.Key('amount_sheet_close_btn')));
     await tester.pumpAndSettle();
+
+    // Settings -> My Shop requires real 64-hex cashier pubkey on live FFI (`SEC-P4S4-02`, `SEC-P4S4-05`)
+    await tester.tap(find.byKey(const mui.Key('dock_tab_settings')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(
+      find.byKey(const mui.Key('settings_my_shop_tile')),
+    );
+    await tester.tap(find.byKey(const mui.Key('settings_my_shop_tile')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(
+      find.byKey(const mui.Key('pos_issue_staff_code_btn')),
+    );
     await tester.tap(find.byKey(const mui.Key('pos_issue_staff_code_btn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const mui.Key('pos_staff_pubkey_input')), findsOneWidget);
@@ -1451,7 +1465,10 @@ void main() {
       findsOneWidget,
     );
 
-    // Reserve handle while LockedUnbacked -> UI displays reserved_lud16 + Reserved badge!
+    // Reserve handle while LockedUnbacked -> UI displays reserved_lud16 + Complete backup to activate!
+    await tester.ensureVisible(
+      find.byKey(const mui.Key('profile_handle_input')),
+    );
     await tester.enterText(
       find.byKey(const mui.Key('profile_handle_input')),
       'grace_kimbo',
@@ -1468,10 +1485,10 @@ void main() {
           .data,
       equals('grace_kimbo@kijiji.app'),
     );
-    expect(find.text('Reserved until 3-Word Quiz'), findsOneWidget);
+    expect(find.text('Complete backup to activate'), findsOneWidget);
     expect(facade.loadOwnProfile(isShop: false).nip05, isNull);
 
-    // Close Profiles sheet & complete real Rust 3-Word Decision A2 Quiz
+    // Close EditProfilePage & complete real Rust 3-Word Decision A2 Quiz
     await tester.tap(find.byKey(const mui.Key('profiles_sheet_close_btn')));
     await tester.pumpAndSettle();
 
@@ -1500,16 +1517,19 @@ void main() {
     await tester.tap(find.byKey(const mui.Key('backup_sheet_close_btn')));
     await tester.pumpAndSettle();
 
-    // Reopen ProfilesSettingsSheet -> reserved handle is now Active · Spark Wallet Bound!
+    // Reopen EditProfilePage -> reserved handle is now Ready to receive!
     await tester.tap(find.byKey(const mui.Key('settings_profiles_tile')));
     await tester.pumpAndSettle();
+    await tester.ensureVisible(
+      find.byKey(const mui.Key('profile_current_lud16')),
+    );
     expect(
       tester
           .widget<mui.Text>(find.byKey(const mui.Key('profile_current_lud16')))
           .data,
       equals('grace_kimbo@kijiji.app'),
     );
-    expect(find.text('Active · Spark Wallet Bound'), findsOneWidget);
+    expect(find.text('Ready to receive'), findsOneWidget);
     expect(
       facade.loadOwnProfile(isShop: false).nip05,
       equals('grace_kimbo@kijiji.app'),
@@ -1564,5 +1584,139 @@ void main() {
     } finally {
       facade.dispose();
     }
+  });
+
+  test(
+      'SEC-FT1-04, SEC-FT1-06 & CR-FT1-05: RustFfiRuntimeFacade zeroizes image bytes & rotates POS token on lockAndWipeWebSession() and dispose(), omits demoInviteCode on live cross-community hint, ignores memo, and smooths copy',
+      () {
+    final Uint8List validPng = Uint8List.fromList(<int>[
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+      0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+      0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54,
+      0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05,
+      0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
+      0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+      0xAE, 0x42, 0x60, 0x82,
+    ]);
+
+    // 1. Provision & unlock active RustFfiRuntimeFacade -> verify SEC-FT1-06, CR-FT1-05 & lockAndWipeWebSession zeroization
+    final RustFfiRuntimeFacade facade1 = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+      isMerchantOrStaff: true,
+    );
+    try {
+      expect(facade1.provisionNativeAccount('246810')['status'], equals('ok'));
+      final List<String> words = facade1.fetchBackupWords().words;
+      final List<int> quizIdx = facade1.generateBackupQuizIndices();
+      expect(
+        facade1
+            .submitBackupQuiz(
+              quizIdx,
+              <String>[words[quizIdx[0]], words[quizIdx[1]], words[quizIdx[2]]],
+            )
+            .success,
+        isTrue,
+      );
+      expect(
+        facade1.creditSettledReceiveForTest(
+          idempotencyKey: 'ft1-credit-1',
+          label: 'Funding',
+          amountSats: 50000,
+        )['status'],
+        equals('ok'),
+      );
+      expect(facade1.unlockSpendPin('246810').success, isTrue);
+
+      // CR-FT1-05: smooth user-facing copy on live Rust FFI
+      final TownsquarePublishResult postRes = facade1.publishTownsquarePost(
+        scope: TownsquareScope.community,
+        content: 'Kimbo morning produce update',
+      );
+      expect(postRes.success, isTrue);
+      expect(postRes.post?.timestampLabel, equals('Verified'));
+
+      final StaffPairingResult staffRes = facade1.issueStaffPairing(
+        shopPubkey: facade1.activeShopPubkey,
+      );
+      expect(staffRes.success, isTrue);
+      expect(staffRes.message, equals('5-minute cashier pairing code ready.'));
+
+      // SEC-FT1-06: free-form memo "kilifi" NEVER triggers switch hint on local recipient
+      final WalletOperationResult localMemoSend = facade1.executeSendPayment(
+        'mama.grace@kimbo.example',
+        1000,
+        memo: 'kilifi vacation fund',
+        idempotencyKey: 'ft1-send-memo-only',
+      );
+      expect(localMemoSend.success, isTrue);
+      expect(localMemoSend.crossCommunitySwitchHint, isNull);
+
+      // SEC-FT1-06: cross-community target on live Rust FFI returns hint with demoInviteCode == null!
+      final WalletOperationResult crossSend = facade1.executeSendPayment(
+        'mama.amina@kilifi.circular.example',
+        1200,
+        memo: 'Mangoes',
+        idempotencyKey: 'ft1-send-kilifi',
+      );
+      expect(crossSend.success, isTrue);
+      expect(crossSend.crossCommunitySwitchHint, isNotNull);
+      expect(
+        crossSend.crossCommunitySwitchHint!.communityId,
+        equals('kilifi_circular'),
+      );
+      expect(crossSend.crossCommunitySwitchHint!.demoInviteCode, isNull);
+
+      // SEC-FT1-04: upload image bytes + publish POS -> lockAndWipeWebSession() zeroizes bytes in-place & rotates token!
+      final ProfileOperationResult img1 = facade1.updateOwnProfileImageBytes(
+        isShop: false,
+        pictureBytes: validPng,
+        bannerBytes: validPng,
+      );
+      expect(img1.success, isTrue);
+      final UserProfileModel prof1 = facade1.loadOwnProfile(isShop: false);
+      final Uint8List picBuf1 = prof1.pictureBytes!;
+      final Uint8List banBuf1 = prof1.bannerBytes!;
+      expect(picBuf1.any((int b) => b != 0), isTrue);
+      expect(banBuf1.any((int b) => b != 0), isTrue);
+
+      final String tok1 = facade1.loadPosDisplayState().displayToken;
+      facade1.publishToPosDisplay(
+        amountSats: 2500,
+        invoice: 'lnbc25000n1pqpzry9x8gf2tvdw0s',
+      );
+
+      facade1.lockAndWipeWebSession();
+      expect(picBuf1.every((int b) => b == 0), isTrue);
+      expect(banBuf1.every((int b) => b == 0), isTrue);
+      expect(facade1.loadPosDisplayState().hasActiveInvoice, isFalse);
+      expect(facade1.loadPosDisplayState().displayToken, isNot(equals(tok1)));
+    } finally {
+      facade1.dispose();
+    }
+
+    // 2. Verify dispose() ALSO zeroizes pictureBytes/bannerBytes in-place & rotates POS displayToken!
+    final RustFfiRuntimeFacade facade2 = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+    );
+    expect(facade2.provisionNativeAccount('246810')['status'], equals('ok'));
+    final ProfileOperationResult img2 = facade2.updateOwnProfileImageBytes(
+      isShop: false,
+      pictureBytes: validPng,
+      bannerBytes: validPng,
+    );
+    expect(img2.success, isTrue);
+    final UserProfileModel prof2 = facade2.loadOwnProfile(isShop: false);
+    final Uint8List picBuf2 = prof2.pictureBytes!;
+    final Uint8List banBuf2 = prof2.bannerBytes!;
+    expect(picBuf2.any((int b) => b != 0), isTrue);
+    expect(banBuf2.any((int b) => b != 0), isTrue);
+    final String tok2 = facade2.loadPosDisplayState().displayToken;
+
+    facade2.dispose();
+    expect(picBuf2.every((int b) => b == 0), isTrue);
+    expect(banBuf2.every((int b) => b == 0), isTrue);
+    expect(facade2.loadPosDisplayState().displayToken, isNot(equals(tok2)));
   });
 }

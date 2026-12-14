@@ -3,35 +3,235 @@
 /// - Uniform 7-Tab Floating Cappuccino Dock (`#E2D2BE`, zero black border, 320px-safe WCAG targets)
 /// - Desktop Sidebar (`>= 900px`) preserving `desktop_sidebar` & `desktop_workshop_reserved_slot`
 
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import 'handsaw_icon.dart';
+import 'rain_cloud_icon.dart';
 
-/// Maps Zero-GPS community-level weather codes (`SEC-P1-002`) to clean vector icons.
+/// Maps Zero-GPS community-level weather codes (`SEC-P1-002`) to clean vector `IconData`
+/// across the 5 canonical conditions (note: [buildWeatherIconWidget] renders custom
+/// [RainCloudIcon] for rainy conditions).
 IconData weatherIconForCode(String cityWeatherCode) {
-  switch (cityWeatherCode.toLowerCase()) {
+  switch (cityWeatherCode.trim().toLowerCase()) {
     case 'sunny':
     case 'clear':
       return Icons.wb_sunny_outlined;
-    case 'partly_cloudy':
-      return Icons.wb_cloudy_outlined;
     case 'cloudy':
+    case 'partly_cloudy':
     case 'overcast':
-      return Icons.cloud_outlined;
     case 'windy':
-      return Icons.air;
+      return Icons.cloud_outlined;
     case 'clear_night':
+    case 'night':
+    case 'moon':
       return Icons.nights_stay_outlined;
     case 'storm':
     case 'stormy':
     case 'thunderstorm':
       return Icons.thunderstorm_outlined;
     case 'rainy':
+    case 'rain':
+    case 'showers':
     default:
-      return Icons.water_drop_outlined;
+      return Icons.cloudy_snowing;
+  }
+}
+
+/// Plain-language condition label for accessibility announcements.
+String weatherConditionLabel(String cityWeatherCode) {
+  switch (cityWeatherCode.trim().toLowerCase()) {
+    case 'sunny':
+    case 'clear':
+      return 'Sunny';
+    case 'cloudy':
+    case 'partly_cloudy':
+    case 'overcast':
+    case 'windy':
+      return 'Cloudy';
+    case 'clear_night':
+    case 'night':
+    case 'moon':
+      return 'Clear night';
+    case 'storm':
+    case 'stormy':
+    case 'thunderstorm':
+      return 'Stormy';
+    case 'rainy':
+    case 'rain':
+    case 'showers':
+    default:
+      return 'Rainy';
+  }
+}
+
+/// Builds the exact 5-condition weather vector widget (`#F7931A`, open-line weight),
+/// rendering custom [RainCloudIcon] (cloud + 3 angled raindrops) for rainy conditions.
+Widget buildWeatherIconWidget(
+  String cityWeatherCode, {
+  Key? key,
+  Color color = BitcoinBabiesTokens.accentBitcoin,
+  double size = 20.0,
+}) {
+  switch (cityWeatherCode.trim().toLowerCase()) {
+    case 'sunny':
+    case 'clear':
+      return Icon(
+        Icons.wb_sunny_outlined,
+        key: key,
+        size: size,
+        color: color,
+      );
+    case 'cloudy':
+    case 'partly_cloudy':
+    case 'overcast':
+    case 'windy':
+      return Icon(
+        Icons.cloud_outlined,
+        key: key,
+        size: size,
+        color: color,
+      );
+    case 'clear_night':
+    case 'night':
+    case 'moon':
+      return Icon(
+        Icons.nights_stay_outlined,
+        key: key,
+        size: size,
+        color: color,
+      );
+    case 'storm':
+    case 'stormy':
+    case 'thunderstorm':
+      return Icon(
+        Icons.thunderstorm_outlined,
+        key: key,
+        size: size,
+        color: color,
+      );
+    case 'rainy':
+    case 'rain':
+    case 'showers':
+    default:
+      return RainCloudIcon(
+        key: key,
+        size: size,
+        color: color,
+      );
+  }
+}
+
+/// Interactive fixed-width (`48×36px`) weather slot that cross-fades between the
+/// city weather vector icon and bold tabular `#F7931A` temperature (`23°C`) for
+/// 5 seconds on tap, with zero horizontal layout shift of the header title.
+class InteractiveHeaderWeatherSlot extends StatefulWidget {
+  const InteractiveHeaderWeatherSlot({
+    super.key,
+    required this.weatherCode,
+    required this.temperatureCelsius,
+    this.revertDuration = const Duration(seconds: 5),
+  });
+
+  final String weatherCode;
+  final int temperatureCelsius;
+  final Duration revertDuration;
+
+  @override
+  State<InteractiveHeaderWeatherSlot> createState() =>
+      _InteractiveHeaderWeatherSlotState();
+}
+
+class _InteractiveHeaderWeatherSlotState
+    extends State<InteractiveHeaderWeatherSlot> {
+  bool _showTemperature = false;
+  Timer? _revertTimer;
+
+  @override
+  void dispose() {
+    _revertTimer?.cancel();
+    _revertTimer = null;
+    super.dispose();
+  }
+
+  void _toggleTemperature() {
+    _revertTimer?.cancel();
+    _revertTimer = null;
+    if (_showTemperature) {
+      setState(() => _showTemperature = false);
+      return;
+    }
+    setState(() => _showTemperature = true);
+    _revertTimer = Timer(widget.revertDuration, () {
+      _revertTimer = null;
+      if (mounted) {
+        setState(() => _showTemperature = false);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final String condition = weatherConditionLabel(widget.weatherCode);
+
+    return Semantics(
+      button: true,
+      label:
+          'Weather: $condition, ${widget.temperatureCelsius} degrees Celsius. Tap to show temperature.',
+      child: SizedBox(
+        width: 48,
+        height: 36,
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            key: const Key('header_weather_btn'),
+            onTap: _toggleTemperature,
+            borderRadius: BorderRadius.circular(10),
+            child: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: AnimatedSwitcher(
+                duration: disableAnimations
+                    ? Duration.zero
+                    : const Duration(milliseconds: 220),
+                transitionBuilder:
+                    (Widget child, Animation<double> animation) =>
+                        FadeTransition(opacity: animation, child: child),
+                child: _showTemperature
+                    ? KeyedSubtree(
+                        key: const Key('header_weather_temp_text'),
+                        child: Directionality(
+                          textDirection: TextDirection.ltr,
+                          child: Text(
+                            '${widget.temperatureCelsius}°C',
+                            key: const Key('header_weather_temp'),
+                            maxLines: 1,
+                            softWrap: false,
+                            style: const TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                              color: BitcoinBabiesTokens.accentBitcoin,
+                              fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                            ),
+                          ),
+                        ),
+                      )
+                    : buildWeatherIconWidget(
+                        widget.weatherCode,
+                        key: const Key('header_weather_icon'),
+                        size: 20,
+                        color: BitcoinBabiesTokens.accentBitcoin,
+                      ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -64,14 +264,19 @@ Widget buildTabOutlinedIcon({
 }
 
 /// Uniform Adaptive Deep Espresso Header (`#1E1512`) shared identically across all 7 tabs.
+///
+/// Top row strictly contains ONLY 3 elements (`FINETUNE_ROUND_1_UX_SPEC.md` §1):
+/// 1. Left: Fixed-width `InteractiveHeaderWeatherSlot` (icon <-> 5s `°C` reveal)
+/// 2. Middle: `Expanded` Community/Tab title
+/// 3. Right: Outlined white Notification bell
 class EspressoMasterHeader extends StatelessWidget {
   const EspressoMasterHeader({
     super.key,
     required this.activeTab,
     required this.snapshot,
     required this.language,
-    required this.isWebSurface,
-    required this.onLanguageSelected,
+    this.isWebSurface = false,
+    this.onLanguageSelected,
     required this.onNotificationsPressed,
     this.onLockAndWipeWebSession,
     this.adaptiveContent,
@@ -80,9 +285,15 @@ class EspressoMasterHeader extends StatelessWidget {
   final AppTab activeTab;
   final HomeSnapshot snapshot;
   final AppLanguage language;
+
+  /// Retained as an optional backward-compatible parameter; Web Lock & Wipe now lives in Settings.
   final bool isWebSurface;
-  final ValueChanged<AppLanguage> onLanguageSelected;
+
+  /// Retained as an optional backward-compatible parameter; Language now lives in Settings.
+  final ValueChanged<AppLanguage>? onLanguageSelected;
   final VoidCallback onNotificationsPressed;
+
+  /// Retained as an optional backward-compatible parameter; Web Lock & Wipe now lives in Settings.
   final VoidCallback? onLockAndWipeWebSession;
   final Widget? adaptiveContent;
 
@@ -103,16 +314,15 @@ class EspressoMasterHeader extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              // Fixed Top Row (100% uniform position across all 7 tabs)
+              // Fixed 3-Element Top Row (100% uniform position across all 7 tabs)
               Row(
                 children: <Widget>[
-                  Icon(
-                    weatherIconForCode(snapshot.cityWeatherCode),
-                    key: const Key('header_weather_icon'),
-                    size: 20,
-                    color: BitcoinBabiesTokens.accentBitcoin,
+                  InteractiveHeaderWeatherSlot(
+                    key: const Key('header_weather_slot'),
+                    weatherCode: snapshot.cityWeatherCode,
+                    temperatureCelsius: snapshot.cityTemperatureCelsius,
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 4),
                   Expanded(
                     child: Text(
                       headerTitle,
@@ -127,51 +337,29 @@ class EspressoMasterHeader extends StatelessWidget {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  _LanguageCompactMenu(
-                    language: language,
-                    onSelected: onLanguageSelected,
-                  ),
-                  const SizedBox(width: 2),
+                  const SizedBox(width: 4),
                   SizedBox(
-                    width: 36,
+                    width: 44,
                     height: 36,
-                    child: IconButton(
-                      key: const Key('header_notifications_btn'),
-                      tooltip: AppStrings.tabLabel(language, 'notifications'),
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(
-                        minWidth: 36,
-                        minHeight: 36,
-                      ),
-                      icon: const Icon(
-                        Icons.notifications_outlined,
-                        size: 22,
-                        color: Color(0xFFFFFFFF),
-                      ),
-                      onPressed: onNotificationsPressed,
-                    ),
-                  ),
-                  if (isWebSurface && onLockAndWipeWebSession != null)
-                    SizedBox(
-                      width: 36,
-                      height: 36,
+                    child: Align(
+                      alignment: AlignmentDirectional.centerEnd,
                       child: IconButton(
-                        key: const Key('lock_and_wipe_web_session'),
-                        tooltip: 'Lock & Wipe Web Session',
+                        key: const Key('header_notifications_btn'),
+                        tooltip: AppStrings.tabLabel(language, 'notifications'),
                         padding: EdgeInsets.zero,
                         constraints: const BoxConstraints(
-                          minWidth: 36,
+                          minWidth: 44,
                           minHeight: 36,
                         ),
                         icon: const Icon(
-                          Icons.lock_outline,
-                          size: 20,
-                          color: BitcoinBabiesTokens.inkOnEspresso,
+                          Icons.notifications_outlined,
+                          size: 22,
+                          color: Color(0xFFFFFFFF),
                         ),
-                        onPressed: onLockAndWipeWebSession,
+                        onPressed: onNotificationsPressed,
                       ),
                     ),
+                  ),
                 ],
               ),
               if (adaptiveContent != null) ...<Widget>[
@@ -179,50 +367,6 @@ class EspressoMasterHeader extends StatelessWidget {
                 adaptiveContent!,
               ],
             ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _LanguageCompactMenu extends StatelessWidget {
-  const _LanguageCompactMenu({
-    required this.language,
-    required this.onSelected,
-  });
-
-  final AppLanguage language;
-  final ValueChanged<AppLanguage> onSelected;
-
-  @override
-  Widget build(BuildContext context) {
-    return PopupMenuButton<AppLanguage>(
-      key: const Key('language_switcher'),
-      tooltip: 'Language',
-      onSelected: onSelected,
-      itemBuilder: (BuildContext context) => AppLanguage.values
-          .map(
-            (AppLanguage lang) => PopupMenuItem<AppLanguage>(
-              value: lang,
-              child: Text(lang.code.toUpperCase()),
-            ),
-          )
-          .toList(),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-        decoration: BoxDecoration(
-          color: BitcoinBabiesTokens.surfaceEspressoElevated,
-          borderRadius: BorderRadius.circular(999),
-        ),
-        child: Text(
-          language.code.toUpperCase(),
-          maxLines: 1,
-          softWrap: false,
-          style: const TextStyle(
-            fontSize: 11,
-            fontWeight: FontWeight.w800,
-            color: BitcoinBabiesTokens.accentBitcoin,
           ),
         ),
       ),
@@ -480,7 +624,7 @@ class DesktopMasterSidebar extends StatelessWidget {
                 color: BitcoinBabiesTokens.inkSecondary,
               ),
               title: const Text(
-                'Workshop · R1.1 Sandbox',
+                'Workshop · Preview',
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,

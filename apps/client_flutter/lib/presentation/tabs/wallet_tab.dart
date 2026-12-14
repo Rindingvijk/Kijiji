@@ -1,7 +1,12 @@
-/// Wallet Tab Body (ALL members, NOT merchant-only!).
+/// Decluttered Wallet Tab Body (`FINETUNE_ROUND_1_UX_SPEC.md` §7 & §8).
 ///
-/// Decision A2 lock banner (`wallet_tab_a2_lock`), Chunked L1 Address (`chunked_l1_address_ltr`),
-/// interactive Receive/Send feedback & Activity List (or `wallet_empty.png` sticker when empty!).
+/// Features:
+/// - Friendly Backup Lock Banner when wallet backup is incomplete
+/// - Full-width Lightning Address card (`wallet_lud16_card`) with plain human status
+/// - Equal-width quick actions: `Contacts` + Sun-Gold `Shop POS` (for merchants/staff)
+/// - Recent Activity list with explicit non-color status badges (`Settled`, `Pending Verification`, `Failed`)
+/// - Raw On-Chain Bitcoin Address preview removed from main Wallet body (lives inside Receive -> On-Chain Bitcoin!)
+///
 /// Strictly Tier 3 (`DAG-03`): ZERO imports of `lib/core/security/` or `dart:ffi`.
 
 import 'package:material_ui/material_ui.dart';
@@ -17,7 +22,7 @@ class WalletTabBody extends StatelessWidget {
     required this.snapshot,
     required this.language,
     required this.lockCode,
-    required this.chunkedL1Address,
+    this.chunkedL1Address = '',
     required this.activities,
     required this.lastOperation,
     required this.onGoToBackupKit,
@@ -25,11 +30,15 @@ class WalletTabBody extends StatelessWidget {
     this.personalProfile,
     this.onOpenContacts,
     this.onOpenProfiles,
+    this.onOpenShopPos,
   });
 
   final HomeSnapshot snapshot;
   final AppLanguage language;
   final String? lockCode;
+
+  /// Retained optional parameter for backward compatibility; On-Chain Bitcoin address
+  /// now lives cleanly inside `BitcoinAmountSheet(mode: receive)` -> `Bitcoin Address (On-Chain)`.
   final String chunkedL1Address;
   final List<WalletActivityItem> activities;
   final WalletOperationResult? lastOperation;
@@ -38,13 +47,16 @@ class WalletTabBody extends StatelessWidget {
   final UserProfileModel? personalProfile;
   final VoidCallback? onOpenContacts;
   final VoidCallback? onOpenProfiles;
+  final VoidCallback? onOpenShopPos;
 
   @override
   Widget build(BuildContext context) {
+    final bool showShopPos = snapshot.isMerchantOrStaff && onOpenShopPos != null;
+
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 116),
       children: <Widget>[
-        // Decision A2 Wallet Lock Banner (when lockedUnbacked)
+        // Friendly Wallet Backup Banner (when lockedUnbacked)
         if (lockCode != null) ...<Widget>[
           BorderlessCard(
             key: const Key('wallet_tab_a2_lock'),
@@ -73,9 +85,9 @@ class WalletTabBody extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 6),
-                Text(
-                  'Blocked Receive & Send ($lockCode)',
-                  style: const TextStyle(
+                const Text(
+                  'Back up your 12 recovery words to unlock sending and receiving Bitcoin.',
+                  style: TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w600,
                     color: BitcoinBabiesTokens.inkSecondary,
@@ -89,7 +101,7 @@ class WalletTabBody extends StatelessWidget {
                     minimumSize: const Size(44, 40),
                   ),
                   child: const Text(
-                    'Open Sovereign Backup Kit',
+                    'Start Backup Check',
                     maxLines: 1,
                     softWrap: false,
                   ),
@@ -156,71 +168,126 @@ class WalletTabBody extends StatelessWidget {
           const SizedBox(height: 12),
         ],
 
-        // Wallet-bound Lightning Address (lud16) chip + compact Contacts button
-        if (onOpenProfiles != null || onOpenContacts != null) ...<Widget>[
+        // Row 1: Wallet-Linked Lightning Address Card (plain human status!)
+        if (onOpenProfiles != null) ...<Widget>[
+          BorderlessCard(
+            padding: EdgeInsets.zero,
+            child: InkWell(
+              key: const Key('wallet_lud16_card'),
+              onTap: onOpenProfiles,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 12,
+                ),
+                child: Row(
+                  children: <Widget>[
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: BitcoinBabiesTokens.surfacePaper,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Icon(
+                        Icons.bolt_outlined,
+                        size: 19,
+                        color: BitcoinBabiesTokens.accentBitcoin,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: Text(
+                              personalProfile?.lud16 ??
+                                  'Claim Lightning Address',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w800,
+                                fontFamily: 'monospace',
+                                color: BitcoinBabiesTokens.inkPrimary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            personalProfile == null
+                                ? 'Tap to set up your Lightning Address'
+                                : (personalProfile!.isLud16ReservedPendingBackup
+                                    ? 'Reserved · Backup to activate'
+                                    : (personalProfile!.isLud16Active
+                                        ? 'Active'
+                                        : 'Tap to claim your Lightning Address')),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: personalProfile
+                                          ?.isLud16ReservedPendingBackup ==
+                                      true
+                                  ? BitcoinBabiesTokens.statusCaution
+                                  : BitcoinBabiesTokens.statusPositive,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Icon(
+                      Icons.chevron_right,
+                      size: 18,
+                      color: BitcoinBabiesTokens.inkMuted,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
+
+        // Row 2: Equal-Width Quick Actions (Contacts + Sun-Gold Shop POS for merchants/staff)
+        if (onOpenContacts != null || showShopPos) ...<Widget>[
           Row(
             children: <Widget>[
-              if (onOpenProfiles != null)
+              if (onOpenContacts != null)
                 Expanded(
                   child: BorderlessCard(
                     padding: EdgeInsets.zero,
                     child: InkWell(
-                      key: const Key('wallet_lud16_card'),
-                      onTap: onOpenProfiles,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
+                      key: const Key('wallet_open_contacts_btn'),
+                      onTap: onOpenContacts,
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(
                           horizontal: 12,
-                          vertical: 10,
+                          vertical: 13,
                         ),
                         child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
                           children: <Widget>[
-                            const Icon(
-                              Icons.bolt_outlined,
+                            Icon(
+                              Icons.contacts_outlined,
                               size: 18,
-                              color: BitcoinBabiesTokens.accentBitcoin,
+                              color: BitcoinBabiesTokens.surfaceEspresso,
                             ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Directionality(
-                                    textDirection: TextDirection.ltr,
-                                    child: Text(
-                                      personalProfile?.lud16 ??
-                                          'Claim Lightning Address',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w800,
-                                        fontFamily: 'monospace',
-                                        color: BitcoinBabiesTokens.inkPrimary,
-                                      ),
-                                    ),
-                                  ),
-                                  Text(
-                                    personalProfile == null
-                                        ? 'Tap to manage handle'
-                                        : (personalProfile!
-                                                .isLud16ReservedPendingBackup
-                                            ? 'Reserved · Quiz to activate'
-                                            : (personalProfile!.isLud16Active
-                                                ? 'Active · Spark bound'
-                                                : 'Unclaimed · Tap to claim')),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
-                                      color: personalProfile
-                                                  ?.isLud16ReservedPendingBackup ==
-                                              true
-                                          ? BitcoinBabiesTokens.statusCaution
-                                          : BitcoinBabiesTokens.statusPositive,
-                                    ),
-                                  ),
-                                ],
+                            SizedBox(width: 7),
+                            Flexible(
+                              child: Text(
+                                'Contacts',
+                                maxLines: 1,
+                                softWrap: false,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w800,
+                                  color: BitcoinBabiesTokens.inkPrimary,
+                                ),
                               ),
                             ),
                           ],
@@ -229,86 +296,53 @@ class WalletTabBody extends StatelessWidget {
                     ),
                   ),
                 ),
-              if (onOpenProfiles != null && onOpenContacts != null)
-                const SizedBox(width: 8),
-              if (onOpenContacts != null)
-                BorderlessCard(
-                  padding: EdgeInsets.zero,
-                  child: InkWell(
-                    key: const Key('wallet_open_contacts_btn'),
-                    onTap: onOpenContacts,
-                    child: const Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 14,
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Icon(
-                            Icons.contacts_outlined,
-                            size: 17,
-                            color: BitcoinBabiesTokens.surfaceEspresso,
-                          ),
-                          SizedBox(width: 6),
-                          Text(
-                            'Contacts',
-                            maxLines: 1,
-                            softWrap: false,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w800,
-                              color: BitcoinBabiesTokens.inkPrimary,
+              if (onOpenContacts != null && showShopPos)
+                const SizedBox(width: 10),
+              if (showShopPos)
+                Expanded(
+                  child: BorderlessCard(
+                    color: BitcoinBabiesTokens.surfaceSunGold,
+                    padding: EdgeInsets.zero,
+                    child: InkWell(
+                      key: const Key('wallet_open_shop_pos_btn'),
+                      onTap: onOpenShopPos,
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 13,
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: <Widget>[
+                            Icon(
+                              Icons.point_of_sale_outlined,
+                              size: 18,
+                              color: BitcoinBabiesTokens.surfaceEspresso,
                             ),
-                          ),
-                        ],
+                            SizedBox(width: 7),
+                            Flexible(
+                              child: Text(
+                                'Shop POS',
+                                maxLines: 1,
+                                softWrap: false,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w800,
+                                  color: BitcoinBabiesTokens.inkPrimary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
         ],
-
-        // Chunked L1 Address Preview (LTR Isolated — SEC-EXP-05)
-        BorderlessCard(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              const Text(
-                'Chunked L1 Address Preview (LTR Isolated)',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w800,
-                  color: BitcoinBabiesTokens.inkPrimary,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceEditorialTint,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Directionality(
-                  textDirection: TextDirection.ltr,
-                  child: Text(
-                    chunkedL1Address,
-                    key: const Key('chunked_l1_address_ltr'),
-                    style: const TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 12.5,
-                      color: BitcoinBabiesTokens.inkPrimary,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
 
         const Text(
           'RECENT ACTIVITY',
@@ -325,13 +359,13 @@ class WalletTabBody extends StatelessWidget {
           EmptyStateStickerView(
             key: const Key('wallet_empty_activity'),
             assetPath: 'assets/stickers/wallet_empty.png',
-            title: 'No sats activity yet',
+            title: 'No Bitcoin activity yet',
             subtitle: snapshot.isWalletUnlocked
-                ? 'Receive your first Spark payment or pay a verified Kimbo merchant.'
-                : 'Complete your Sovereign Backup Kit to unlock instant Spark Receive & Send.',
+                ? 'Receive your first Bitcoin payment or pay a local merchant.'
+                : 'Back up your 12 recovery words to unlock sending and receiving Bitcoin.',
             ctaLabel: snapshot.isWalletUnlocked
-                ? 'Receive Sats'
-                : 'Complete Backup Kit',
+                ? 'Receive Bitcoin'
+                : 'Start Backup Check',
             onCtaPressed: snapshot.isWalletUnlocked
                 ? onOpenReceive
                 : onGoToBackupKit,

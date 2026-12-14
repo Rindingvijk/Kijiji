@@ -5,6 +5,7 @@ import 'package:project_communty_app/presentation/app_shell.dart';
 import 'package:project_communty_app/presentation/theme.dart';
 import 'package:project_communty_app/presentation/widgets/handsaw_icon.dart';
 import 'package:project_communty_app/presentation/widgets/master_chrome.dart';
+import 'package:project_communty_app/presentation/widgets/rain_cloud_icon.dart';
 
 void main() {
   const List<String> allSevenTabs = <String>[
@@ -96,7 +97,7 @@ void main() {
       );
       expect(headerBox.color, BitcoinBabiesTokens.surfaceEspresso);
 
-      final Icon weatherIcon = tester.widget<Icon>(
+      final RainCloudIcon weatherIcon = tester.widget<RainCloudIcon>(
         find.byKey(const Key('header_weather_icon')),
       );
       expect(weatherIcon.color, BitcoinBabiesTokens.accentBitcoin);
@@ -302,18 +303,28 @@ void main() {
       'assets/stickers/wallet_empty.png',
     );
 
-    // Attempting Receive while locked fails closed with WALLET_BACKUP_REQUIRED
+    // Attempting Receive while locked fails closed with Backup Gate inside BitcoinAmountSheet
     await tester.tap(find.byKey(const Key('wallet_action_receive_btn')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('wallet_operation_status_card')), findsOneWidget);
+    expect(
+      find.byKey(const Key('amount_sheet_backup_locked_card')),
+      findsOneWidget,
+    );
+    expect(find.byIcon(Icons.qr_code_2), findsNothing);
     expect(lockedMember.loadWalletActivities(), isEmpty);
+    await tester.tap(find.byKey(const Key('amount_sheet_close_btn')));
+    await tester.pumpAndSettle();
 
     // Attempting Wallet QR sheet while locked MUST fail closed (Decision A2 — CR-P4S3-03)
     await tester.tap(find.byKey(const Key('wallet_action_qr_btn')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('wallet_qr_deposit_sheet')), findsNothing);
+    expect(
+      find.byKey(const Key('amount_sheet_backup_locked_card')),
+      findsOneWidget,
+    );
     expect(find.byIcon(Icons.qr_code_2), findsNothing);
-    expect(find.byKey(const Key('wallet_qr_locked_snackbar')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('amount_sheet_close_btn')));
+    await tester.pumpAndSettle();
 
     // 2. Settings Sovereign Backup Kit unlocks wallet cleanly via AppRuntimeFacade
     await tester.tap(find.byKey(const Key('dock_tab_settings')));
@@ -327,21 +338,44 @@ void main() {
     expect(lockedMember.walletBackupState, WalletBackupState.active);
     expect(find.text('Sovereign Backup Verified'), findsOneWidget);
 
-    // 3. Return to Wallet: lock banner gone; interactive Receive & Send succeed and update balance
+    // 3. Return to Wallet: lock banner gone; universal BitcoinAmountSheet Receive & Send update balance
     await tester.tap(find.byKey(const Key('dock_tab_wallet')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('wallet_tab_a2_lock')), findsNothing);
 
     await tester.tap(find.byKey(const Key('wallet_action_receive_btn')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('wallet_confirm_receive_btn')));
+    // Enter 250 KES (= 2,500 sats at 10 sats/KES) via built-in 3x4 keypad
+    await tester.tap(find.byKey(const Key('keypad_digit_2')));
+    await tester.tap(find.byKey(const Key('keypad_digit_5')));
+    await tester.tap(find.byKey(const Key('keypad_digit_0')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('amount_sheet_primary_cta')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const Key('amount_sheet_receive_qr_card')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const Key('amount_sheet_close_btn')));
     await tester.pumpAndSettle();
     expect(find.text('127,000 sats'), findsOneWidget);
     expect(lockedMember.loadWalletActivities().length, 1);
 
     await tester.tap(find.byKey(const Key('wallet_action_send_btn')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('wallet_confirm_send_btn')));
+    await tester.tap(find.byKey(const Key('amount_sheet_recipient_chip')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('amount_quick_contact_contact_1')));
+    await tester.pumpAndSettle();
+    // Enter 150 KES (= 1,500 sats) via built-in 3x4 keypad
+    await tester.tap(find.byKey(const Key('keypad_digit_1')));
+    await tester.tap(find.byKey(const Key('keypad_digit_5')));
+    await tester.tap(find.byKey(const Key('keypad_digit_0')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('amount_sheet_primary_cta')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('amount_sheet_paid_view')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('amount_sheet_done_btn')));
     await tester.pumpAndSettle();
     expect(find.text('125,500 sats'), findsOneWidget);
     expect(lockedMember.loadWalletActivities().length, 2);
@@ -368,14 +402,15 @@ void main() {
     );
   });
 
-  test('weatherIconForCode maps all 6 canonical Rust CityWeatherCodes accurately', () {
+  test('weatherIconForCode & buildWeatherIconWidget map all 5 canonical weather conditions cleanly', () {
     expect(weatherIconForCode('sunny'), Icons.wb_sunny_outlined);
-    expect(weatherIconForCode('partly_cloudy'), Icons.wb_cloudy_outlined);
+    expect(weatherIconForCode('partly_cloudy'), Icons.cloud_outlined);
     expect(weatherIconForCode('cloudy'), Icons.cloud_outlined);
     expect(weatherIconForCode('overcast'), Icons.cloud_outlined);
     expect(weatherIconForCode('cloudy'), isNot(Icons.cloudy_snowing));
-    expect(weatherIconForCode('rainy'), Icons.water_drop_outlined);
-    expect(weatherIconForCode('windy'), Icons.air);
+    expect(weatherIconForCode('rainy'), isNot(Icons.water_drop_outlined));
+    expect(buildWeatherIconWidget('rainy'), isA<RainCloudIcon>());
+    expect(weatherIconForCode('storm'), Icons.thunderstorm_outlined);
     expect(weatherIconForCode('clear_night'), Icons.nights_stay_outlined);
   });
 

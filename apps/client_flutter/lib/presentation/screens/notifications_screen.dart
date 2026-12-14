@@ -63,7 +63,7 @@ class NotificationsScreen extends StatelessWidget {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '$communityShortName · Zero-Content Blind Push',
+                            '$communityShortName · Private notifications',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
@@ -93,7 +93,7 @@ class NotificationsScreen extends StatelessWidget {
                         assetPath: 'assets/stickers/notifications_empty.png',
                         title: 'All caught up in Kimbo',
                         subtitle:
-                            'Blind wakeup pings for Spark payments, market deals, and community events appear here — zero message content ever leaves your relay.',
+                            'Private alerts for Bitcoin payments, local deals, and community events appear here — no message text ever leaves your community.',
                         ctaLabel: 'Explore Townsquare',
                         ctaKey: const Key('notifications_explore_townsquare_btn'),
                         onCtaPressed: () {

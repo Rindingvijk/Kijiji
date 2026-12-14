@@ -1,10 +1,10 @@
-/// Multi-Community Switcher, Closed Invite Join (7-Field Non-PII Preview) & Relays/Sync Sheet.
+/// Full-Screen Master-Shell v2 Community & Relays Page (`FINETUNE_ROUND_1_UX_SPEC.md` §4).
 ///
-/// Features:
-/// - Active Communities list with instant live switching (updates Espresso Header, weather & LNURL domain)
-/// - Join Closed Community via Invite Code (`welcome_village.png`, 7-field preview, NIP-42 invite join)
-/// - Relays & Sync (`nostr_relay_sync.png`): Locked Community Relay (`NIP-42` + `NIP-70`) +
-///   editable International Public Relays (`wss://`-only fail-closed guard; private community relays blocked!).
+/// 1 Active Community Model (ZERO "Joined Communities" multi-workspace clutter!):
+/// - Card 1 (`My Community`): Your single active home community + member/shop counts
+/// - Card 2 (`Switch Community`): Warm invite-code switch card with preview & collapsible server address
+/// - Card 3 (`Relays & Sync`): Plain-English explanation of Private Community Server vs
+///   Public Nostr Relays (International) with fail-closed `wss://` & privacy firewall guards.
 ///
 /// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi`, `lib/core/security/`, or `rust_ffi_runtime_facade.dart`.
 
@@ -12,50 +12,87 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/empty_state_sticker.dart';
 
+/// Opens the full-screen [CommunityRelaysPage] via `Navigator.push`.
+Future<void> openCommunityRelaysPage({
+  required BuildContext context,
+  required AppRuntimeFacade facade,
+  required VoidCallback onCommunityChanged,
+  String? initialInviteCode,
+  String? initialRelayUrl,
+  String? suggestedCommunityName,
+}) {
+  return Navigator.of(context).push<void>(
+    MaterialPageRoute<void>(
+      builder: (BuildContext routeContext) => CommunityRelaysPage(
+        facade: facade,
+        onCommunityChanged: onCommunityChanged,
+        initialInviteCode: initialInviteCode,
+        initialRelayUrl: initialRelayUrl,
+        suggestedCommunityName: suggestedCommunityName,
+      ),
+    ),
+  );
+}
+
+/// Backward-compatible route helper delegating directly to full-screen [openCommunityRelaysPage].
 Future<void> showCommunitiesRelaysSheet({
   required BuildContext context,
   required AppRuntimeFacade facade,
   required VoidCallback onCommunityChanged,
-}) {
-  return showModalBottomSheet<void>(
-    context: context,
-    isScrollControlled: true,
-    backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(
-        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
-      ),
-    ),
-    builder: (BuildContext sheetContext) {
-      return CommunitiesRelaysSheet(
-        facade: facade,
-        onCommunityChanged: onCommunityChanged,
-      );
-    },
-  );
-}
+  String? initialInviteCode,
+  String? initialRelayUrl,
+  String? suggestedCommunityName,
+}) =>
+    openCommunityRelaysPage(
+      context: context,
+      facade: facade,
+      onCommunityChanged: onCommunityChanged,
+      initialInviteCode: initialInviteCode,
+      initialRelayUrl: initialRelayUrl,
+      suggestedCommunityName: suggestedCommunityName,
+    );
 
-class CommunitiesRelaysSheet extends StatefulWidget {
-  const CommunitiesRelaysSheet({
+/// Backward-compatible class alias pointing to [CommunityRelaysPage].
+typedef CommunitiesRelaysSheet = CommunityRelaysPage;
+
+class CommunityRelaysPage extends StatefulWidget {
+  const CommunityRelaysPage({
     super.key,
     required this.facade,
     required this.onCommunityChanged,
+    this.initialInviteCode,
+    this.initialRelayUrl,
+    this.suggestedCommunityName,
   });
 
   final AppRuntimeFacade facade;
   final VoidCallback onCommunityChanged;
+  final String? initialInviteCode;
+  final String? initialRelayUrl;
+  final String? suggestedCommunityName;
 
   @override
-  State<CommunitiesRelaysSheet> createState() => _CommunitiesRelaysSheetState();
+  State<CommunityRelaysPage> createState() => _CommunityRelaysPageState();
 }
 
-class _CommunitiesRelaysSheetState extends State<CommunitiesRelaysSheet> {
-  final TextEditingController _inviteCodeController = TextEditingController();
-  final TextEditingController _communityRelayController =
-      TextEditingController(text: 'wss://kilifi.circular.example');
+class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
+  static const EdgeInsets _keyboardSafeScrollPadding =
+      EdgeInsets.only(bottom: 140);
+
+  late final TextEditingController _inviteCodeController =
+      TextEditingController(text: widget.initialInviteCode ?? '');
+  late final TextEditingController _communityRelayController =
+      TextEditingController(
+    text: (widget.initialRelayUrl != null &&
+            widget.initialRelayUrl!.trim().isNotEmpty)
+        ? widget.initialRelayUrl!.trim()
+        : '',
+  );
   final TextEditingController _publicRelayController = TextEditingController();
 
+  bool _showCustomServerAddress = false;
   CommunitySummaryModel? _closedPreview;
   String? _communityBanner;
   String? _communityTraceId;
@@ -88,47 +125,54 @@ class _CommunitiesRelaysSheetState extends State<CommunitiesRelaysSheet> {
     });
   }
 
-  void _joinCommunity() {
-    final CommunityOperationResult res = widget.facade.joinCommunityWithInvite(
-      relayUrl: _communityRelayController.text.trim(),
-      inviteCode: _inviteCodeController.text.trim(),
-    );
-    setState(() {
-      if (res.success) {
-        _closedPreview = res.community;
-        _communityBanner = res.message;
-        _communityTraceId = null;
-        _communityIsError = false;
-      } else {
-        _communityBanner = res.errorCode != null
-            ? '${res.message} (${res.errorCode})'
-            : res.message;
-        _communityTraceId = res.traceId;
-        _communityIsError = true;
-      }
-    });
-    if (res.success) {
-      widget.onCommunityChanged();
+  void _switchCommunityWithInvite() {
+    final String code = _inviteCodeController.text.trim();
+    String relayUrl = _communityRelayController.text.trim();
+    if (!_showCustomServerAddress && widget.initialRelayUrl == null) {
+      relayUrl = code.isNotEmpty
+          ? widget.facade.previewClosedCommunityByInvite(code).relayUrl
+          : '';
+      _communityRelayController.text = relayUrl;
+    } else if (relayUrl.isEmpty && code.isNotEmpty) {
+      relayUrl = widget.facade.previewClosedCommunityByInvite(code).relayUrl;
+      _communityRelayController.text = relayUrl;
     }
-  }
 
-  void _switchCommunity(String communityId) {
-    final CommunityOperationResult res =
-        widget.facade.switchActiveCommunity(communityId);
+    final CommunityOperationResult joinRes =
+        widget.facade.joinCommunityWithInvite(
+      relayUrl: relayUrl,
+      inviteCode: code,
+    );
+
+    if (!joinRes.success || joinRes.community == null) {
+      setState(() {
+        _communityBanner = joinRes.errorCode != null
+            ? '${joinRes.message} (${joinRes.errorCode})'
+            : joinRes.message;
+        _communityTraceId = joinRes.traceId;
+        _communityIsError = true;
+      });
+      return;
+    }
+
+    final CommunityOperationResult switchRes =
+        widget.facade.switchActiveCommunity(joinRes.community!.id);
     setState(() {
-      if (res.success) {
-        _communityBanner = res.message;
+      if (switchRes.success) {
+        _closedPreview = switchRes.community ?? joinRes.community;
+        _communityBanner =
+            'Switched active community to ${(switchRes.community ?? joinRes.community)!.name}.';
         _communityTraceId = null;
         _communityIsError = false;
       } else {
-        _communityBanner = res.errorCode != null
-            ? '${res.message} (${res.errorCode})'
-            : res.message;
-        _communityTraceId = res.traceId;
+        _communityBanner = switchRes.errorCode != null
+            ? '${switchRes.message} (${switchRes.errorCode})'
+            : switchRes.message;
+        _communityTraceId = switchRes.traceId;
         _communityIsError = true;
       }
     });
-    if (res.success) {
+    if (switchRes.success) {
       widget.onCommunityChanged();
     }
   }
@@ -154,687 +198,463 @@ class _CommunitiesRelaysSheetState extends State<CommunitiesRelaysSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final double maxH = MediaQuery.of(context).size.height * 0.88;
-    final List<CommunitySummaryModel> joined =
-        widget.facade.loadJoinedCommunities();
     final CommunitySummaryModel active = widget.facade.loadActiveCommunity();
     final List<String> publicRelays = widget.facade.loadPublicRelays();
 
-    return ConstrainedBox(
-      key: const Key('communities_relays_sheet'),
-      constraints: BoxConstraints(maxHeight: maxH),
-      child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(
-          16,
-          14,
-          16,
-          MediaQuery.of(context).viewInsets.bottom + 24,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 12),
-                decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceCappuccino,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-              ),
-            ),
-            Row(
-              children: <Widget>[
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceEspresso,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const Icon(
-                    Icons.hub_outlined,
-                    size: 19,
-                    color: BitcoinBabiesTokens.accentBitcoin,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                const Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text(
-                        'Communities & Relays',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.inkPrimary,
-                        ),
-                      ),
-                      Text(
-                        'Multi-community switcher & NIP-70 Relay Firewall',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: BitcoinBabiesTokens.inkSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  key: const Key('communities_sheet_close_btn'),
-                  tooltip: 'Close',
-                  icon: const Icon(Icons.close, size: 20),
-                  onPressed: () => Navigator.of(context).pop(),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-
-            // 1. Active Communities Section
-            const Text(
-              'JOINED COMMUNITIES',
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 0.7,
-                color: BitcoinBabiesTokens.inkMuted,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Column(
-              key: const Key('communities_list_section'),
-              children: joined.map((CommunitySummaryModel comm) {
-                final bool isActive = comm.id == active.id;
-                return Container(
-                  key: Key('community_row_${comm.id}'),
-                  margin: const EdgeInsets.only(bottom: 8),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: isActive
-                        ? BitcoinBabiesTokens.surfaceSunGold
-                        : BitcoinBabiesTokens.surfacePaper,
-                    borderRadius: BorderRadius.circular(18),
-                  ),
-                  child: Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              comm.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w800,
-                                color: BitcoinBabiesTokens.inkPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              comm.displayDomainLabel,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                                color: BitcoinBabiesTokens.inkSecondary,
-                              ),
-                            ),
-                            Directionality(
-                              textDirection: TextDirection.ltr,
-                              child: Text(
-                                comm.relayUrl,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  fontFamily: 'monospace',
-                                  color: BitcoinBabiesTokens.inkMuted,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      if (isActive)
-                        Container(
-                          key: Key('active_community_badge_${comm.id}'),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: BitcoinBabiesTokens.surfaceEspresso,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: const Text(
-                            'Active',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w800,
-                              color: BitcoinBabiesTokens.accentBitcoin,
-                            ),
-                          ),
-                        )
-                      else
-                        FilledButton(
-                          key: Key('switch_community_${comm.id}'),
-                          onPressed: () => _switchCommunity(comm.id),
-                          style: FilledButton.styleFrom(
-                            minimumSize: const Size(44, 34),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 6,
-                            ),
-                          ),
-                          child: const Text('Switch'),
-                        ),
-                    ],
-                  ),
-                );
-              }).toList(),
-            ),
-            const SizedBox(height: 10),
-
-            // 2. Join Closed Community via Invite Code
-            Container(
-              key: const Key('join_community_section'),
-              width: double.infinity,
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.surfaceEditorialTint,
-                borderRadius: BorderRadius.circular(
-                  BitcoinBabiesTokens.cardRadius,
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+    return Scaffold(
+      key: const Key('community_relays_page'),
+      backgroundColor: BitcoinBabiesTokens.surfaceEspresso,
+      resizeToAvoidBottomInset: true,
+      body: Column(
+        children: <Widget>[
+          // Deep Espresso Top Bar
+          SafeArea(
+            bottom: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(8, 8, 16, 12),
+              child: Row(
                 children: <Widget>[
-                  Row(
-                    children: <Widget>[
-                      Image.asset(
-                        'assets/stickers/welcome_village.png',
-                        width: 44,
-                        height: 44,
-                        fit: BoxFit.contain,
-                        semanticLabel: 'Join Community',
+                  SizedBox(
+                    width: 44,
+                    height: 44,
+                    child: IconButton(
+                      key: const Key('communities_sheet_close_btn'),
+                      tooltip: 'Back',
+                      icon: const Icon(
+                        Icons.arrow_back,
+                        color: Color(0xFFFFFFFF),
                       ),
-                      const SizedBox(width: 10),
-                      const Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              'Join Community via Invite Code',
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w800,
-                                color: BitcoinBabiesTokens.inkPrimary,
-                              ),
-                            ),
-                            Text(
-                              '7-field non-PII preview · NIP-42 invite auth',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: BitcoinBabiesTokens.inkSecondary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
+                      onPressed: () => Navigator.of(context).pop(),
+                    ),
                   ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    key: const Key('community_invite_code_input'),
-                    controller: _inviteCodeController,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    decoration: InputDecoration(
-                      labelText: 'Invite Code',
-                      hintText: widget.facade.supportsDemoBackupUnlock
-                          ? 'Demo code: KIMBO-KILIFI-2026'
-                          : 'Paste closed community invite code',
-                      isDense: true,
-                      filled: true,
-                      fillColor: BitcoinBabiesTokens.surfaceCardWhite,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
+                  const SizedBox(width: 4),
+                  const Expanded(
+                    child: Text(
+                      'Community & Relays',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFFFFFFFF),
                       ),
                     ),
                   ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    key: const Key('community_relay_url_input'),
-                    controller: _communityRelayController,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    decoration: InputDecoration(
-                      labelText: 'Community Relay (wss://)',
-                      isDense: true,
-                      filled: true,
-                      fillColor: BitcoinBabiesTokens.surfaceCardWhite,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: OutlinedButton(
-                          key: const Key('community_preview_invite_btn'),
-                          onPressed: _previewInvite,
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(44, 38),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 6,
-                            ),
-                          ),
-                          child: const Text(
-                            'Preview Invite',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: FilledButton(
-                          key: const Key('community_join_btn'),
-                          onPressed: _joinCommunity,
-                          style: FilledButton.styleFrom(
-                            minimumSize: const Size(44, 38),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 6,
-                            ),
-                          ),
-                          child: const Text(
-                            'Join Community',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (_closedPreview != null) ...<Widget>[
-                    const SizedBox(height: 10),
-                    Container(
-                      key: const Key('community_closed_preview_card'),
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: BitcoinBabiesTokens.surfaceCardWhite,
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          const Text(
-                            'CLOSED COMMUNITY PREVIEW (7 NON-PII FIELDS)',
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 0.6,
-                              color: BitcoinBabiesTokens.accentBitcoin,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            _closedPreview!.name,
-                            style: const TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w800,
-                              color: BitcoinBabiesTokens.inkPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            _closedPreview!.welcomeSummary,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: BitcoinBabiesTokens.inkSecondary,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 4,
-                            children: <Widget>[
-                              _miniChip(
-                                '~${_closedPreview!.approxMemberCount} members',
-                              ),
-                              _miniChip(
-                                '${_closedPreview!.verifiedMerchantCount} merchants',
-                              ),
-                              _miniChip(_closedPreview!.localCurrency),
-                              _miniChip(_closedPreview!.displayDomainLabel),
-                              _miniChip('NIP-42 + NIP-70'),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                  if (_communityBanner != null) ...<Widget>[
-                    const SizedBox(height: 10),
-                    Container(
-                      key: _communityIsError
-                          ? const Key('community_error_banner')
-                          : const Key('community_success_banner'),
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: _communityIsError
-                            ? BitcoinBabiesTokens.statusDangerTint
-                            : BitcoinBabiesTokens.statusPositiveTint,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text(
-                            _communityBanner!,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                              color: _communityIsError
-                                  ? BitcoinBabiesTokens.statusDanger
-                                  : BitcoinBabiesTokens.statusPositive,
-                            ),
-                          ),
-                          if (_communityIsError &&
-                              _communityTraceId != null &&
-                              _communityTraceId!.isNotEmpty) ...<Widget>[
-                            const SizedBox(height: 4),
-                            Directionality(
-                              textDirection: TextDirection.ltr,
-                              child: Text(
-                                'trace_id: ${_communityTraceId!}',
-                                key: const Key('community_error_trace_id'),
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  fontFamily: 'monospace',
-                                  color: BitcoinBabiesTokens.inkSecondary,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
                 ],
               ),
             ),
-            const SizedBox(height: 14),
+          ),
 
-            // 3. Relays & Sync Section (nostr_relay_sync.png)
+          // Rounded 28px Warm Paper Body Sheet
+          Expanded(
+            child: ClipRRect(
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+              ),
+              child: ColoredBox(
+                color: BitcoinBabiesTokens.surfacePaper,
+                child: SingleChildScrollView(
+                  key: const Key('communities_relays_sheet'),
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  padding: EdgeInsets.fromLTRB(
+                    16,
+                    16,
+                    16,
+                    MediaQuery.viewPaddingOf(context).bottom + 36,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      // Card 1: My Community (1 Active Community!)
+                      _buildMyCommunityCard(active),
+                      const SizedBox(height: 12),
+
+                      // Card 2: Switch Community
+                      _buildSwitchCommunityCard(),
+                      const SizedBox(height: 12),
+
+                      // Card 3: Relays & Sync
+                      _buildRelaysSyncCard(active, publicRelays),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMyCommunityCard(CommunitySummaryModel active) {
+    return BorderlessCard(
+      key: const Key('my_community_active_card'),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Image.asset(
+                'assets/stickers/welcome_village.png',
+                width: 48,
+                height: 48,
+                fit: BoxFit.contain,
+                semanticLabel: 'My Community',
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    const Text(
+                      'MY COMMUNITY',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.7,
+                        color: BitcoinBabiesTokens.accentBitcoin,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      active.name,
+                      key: const Key('active_community_title'),
+                      style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w800,
+                        color: BitcoinBabiesTokens.inkPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: <Widget>[
+              Container(
+                key: Key('active_community_badge_${active.id}'),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: BitcoinBabiesTokens.surfaceEspresso,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: const Text(
+                  'Active',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w800,
+                    color: BitcoinBabiesTokens.accentBitcoin,
+                  ),
+                ),
+              ),
+              _infoPill('~${active.approxMemberCount} neighbors'),
+              _infoPill('${active.verifiedMerchantCount} local shops'),
+              _infoPill(active.localCurrency),
+            ],
+          ),
+          const SizedBox(height: 12),
+          const Text(
+            'Your lessons, local market, community feed, and weather all follow your active community.',
+            style: TextStyle(
+              fontSize: 13,
+              height: 1.4,
+              color: BitcoinBabiesTokens.inkSecondary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSwitchCommunityCard() {
+    return BorderlessCard(
+      key: const Key('switch_community_card'),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Image.asset(
+                'assets/stickers/welcome_village.png',
+                width: 42,
+                height: 42,
+                fit: BoxFit.contain,
+                semanticLabel: 'Switch Community',
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Text(
+                  'Switch Community',
+                  style: TextStyle(
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w800,
+                    color: BitcoinBabiesTokens.inkPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'Visiting or moving? Ask a local member or merchant for an invite code. Your messages, posts, and wallet history always stay safely saved on your device — you simply pause participating in your previous community until you switch back.',
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.42,
+              color: BitcoinBabiesTokens.inkSecondary,
+            ),
+          ),
+          if (widget.suggestedCommunityName != null &&
+              widget.suggestedCommunityName!.trim().isNotEmpty) ...<Widget>[
+            const SizedBox(height: 10),
             Container(
-              key: const Key('relays_sync_section'),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: BitcoinBabiesTokens.surfaceSunGold,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                'Switching to: ${widget.suggestedCommunityName!}',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                  color: BitcoinBabiesTokens.inkPrimary,
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          TextField(
+            key: const Key('community_invite_code_input'),
+            controller: _inviteCodeController,
+            autocorrect: false,
+            enableSuggestions: false,
+            scrollPadding: _keyboardSafeScrollPadding,
+            decoration: InputDecoration(
+              labelText: 'Invite Code',
+              hintText: widget.facade.supportsDemoBackupUnlock
+                  ? 'Demo code: KIMBO-KILIFI-2026'
+                  : 'Ask a local member or merchant',
+              isDense: true,
+              filled: true,
+              fillColor: BitcoinBabiesTokens.surfacePaper,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          InkWell(
+            key: const Key('community_relay_url_toggle'),
+            onTap: () => setState(
+              () => _showCustomServerAddress = !_showCustomServerAddress,
+            ),
+            borderRadius: BorderRadius.circular(10),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Row(
+                children: <Widget>[
+                  const Expanded(
+                    child: Text(
+                      'Custom server address (optional)',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: BitcoinBabiesTokens.inkSecondary,
+                      ),
+                    ),
+                  ),
+                  Icon(
+                    _showCustomServerAddress
+                        ? Icons.expand_less
+                        : Icons.expand_more,
+                    size: 18,
+                    color: BitcoinBabiesTokens.inkSecondary,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_showCustomServerAddress) ...<Widget>[
+            TextField(
+              key: const Key('community_relay_url_input'),
+              controller: _communityRelayController,
+              autocorrect: false,
+              enableSuggestions: false,
+              scrollPadding: _keyboardSafeScrollPadding,
+              decoration: InputDecoration(
+                labelText: 'Community Server Address',
+                hintText: 'wss://community.example',
+                isDense: true,
+                filled: true,
+                fillColor: BitcoinBabiesTokens.surfacePaper,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
+          const SizedBox(height: 6),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: OutlinedButton(
+                  key: const Key('community_preview_invite_btn'),
+                  onPressed: _previewInvite,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                  ),
+                  child: const Text(
+                    'Preview',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                flex: 2,
+                child: FilledButton(
+                  key: const Key('community_join_btn'),
+                  onPressed: _switchCommunityWithInvite,
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                  ),
+                  child: const Text(
+                    'Switch Community',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (_closedPreview != null) ...<Widget>[
+            const SizedBox(height: 12),
+            Container(
+              key: const Key('community_closed_preview_card'),
               width: double.infinity,
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
                 color: BitcoinBabiesTokens.surfacePaper,
-                borderRadius: BorderRadius.circular(
-                  BitcoinBabiesTokens.cardRadius,
-                ),
+                borderRadius: BorderRadius.circular(16),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  Row(
+                  const Text(
+                    'COMMUNITY PREVIEW',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0.7,
+                      color: BitcoinBabiesTokens.accentBitcoin,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    _closedPreview!.name,
+                    style: const TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w800,
+                      color: BitcoinBabiesTokens.inkPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    _closedPreview!.welcomeSummary,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      height: 1.35,
+                      color: BitcoinBabiesTokens.inkSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
                     children: <Widget>[
-                      Image.asset(
-                        'assets/stickers/nostr_relay_sync.png',
-                        width: 44,
-                        height: 44,
-                        fit: BoxFit.contain,
-                        semanticLabel: 'Relays and Sync',
+                      _previewChip(
+                        '~${_closedPreview!.approxMemberCount} neighbors',
                       ),
-                      const SizedBox(width: 10),
-                      const Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              'Relays & Sync',
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w800,
-                                color: BitcoinBabiesTokens.inkPrimary,
-                              ),
-                            ),
-                            Text(
-                              'Strict separation between Community & Public relays',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: BitcoinBabiesTokens.inkSecondary,
-                              ),
-                            ),
-                          ],
-                        ),
+                      _previewChip(
+                        '${_closedPreview!.verifiedMerchantCount} local shops',
                       ),
+                      _previewChip(_closedPreview!.localCurrency),
+                      _previewChip('Members Only'),
                     ],
                   ),
-                  const SizedBox(height: 10),
-
-                  // Locked Private Community Relay
-                  Container(
-                    key: const Key('locked_community_relay_card'),
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: BitcoinBabiesTokens.surfaceCardWhite,
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: Row(
-                      children: <Widget>[
-                        const Icon(
-                          Icons.lock_outline,
-                          size: 18,
-                          color: BitcoinBabiesTokens.statusPositive,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              const Text(
-                                'Community Relay · NIP-42 + NIP-70 Locked',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w800,
-                                  color: BitcoinBabiesTokens.statusPositive,
-                                ),
-                              ),
-                              Directionality(
-                                textDirection: TextDirection.ltr,
-                                child: Text(
-                                  active.relayUrl,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontFamily: 'monospace',
-                                    color: BitcoinBabiesTokens.inkPrimary,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-
+                  const SizedBox(height: 6),
                   const Text(
-                    'INTERNATIONAL PUBLIC RELAYS (WSS:// ONLY)',
+                    'Only basic public details are shown before you switch.',
                     style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 0.6,
+                      fontSize: 11.5,
                       color: BitcoinBabiesTokens.inkMuted,
                     ),
                   ),
-                  const SizedBox(height: 6),
-                  ...publicRelays.asMap().entries.map(
-                    (MapEntry<int, String> entry) {
-                      return Container(
-                        margin: const EdgeInsets.only(bottom: 6),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: BitcoinBabiesTokens.surfaceCardWhite,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Row(
-                          children: <Widget>[
-                            const Icon(
-                              Icons.public_outlined,
-                              size: 16,
-                              color: BitcoinBabiesTokens.inkSecondary,
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Directionality(
-                                textDirection: TextDirection.ltr,
-                                child: Text(
-                                  entry.value,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontFamily: 'monospace',
-                                    color: BitcoinBabiesTokens.inkPrimary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            IconButton(
-                              key: Key('remove_public_relay_${entry.key}'),
-                              tooltip: 'Remove relay',
-                              constraints: const BoxConstraints(
-                                minWidth: 32,
-                                minHeight: 32,
-                              ),
-                              padding: EdgeInsets.zero,
-                              icon: const Icon(
-                                Icons.delete_outline,
-                                size: 17,
-                                color: BitcoinBabiesTokens.inkMuted,
-                              ),
-                              onPressed: () {
-                                setState(() {
-                                  widget.facade.removePublicRelay(entry.value);
-                                });
-                              },
-                            ),
-                          ],
-                        ),
-                      );
-                    },
+                ],
+              ),
+            ),
+          ],
+          if (_communityBanner != null) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              key: _communityIsError
+                  ? const Key('community_error_banner')
+                  : const Key('community_success_banner'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(11),
+              decoration: BoxDecoration(
+                color: _communityIsError
+                    ? BitcoinBabiesTokens.statusDangerTint
+                    : BitcoinBabiesTokens.statusPositiveTint,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    _communityBanner!,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: _communityIsError
+                          ? BitcoinBabiesTokens.statusDanger
+                          : BitcoinBabiesTokens.statusPositive,
+                    ),
                   ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: TextField(
-                          key: const Key('public_relay_url_input'),
-                          controller: _publicRelayController,
-                          autocorrect: false,
-                          enableSuggestions: false,
-                          decoration: InputDecoration(
-                            hintText: 'wss://relay.example.org',
-                            isDense: true,
-                            filled: true,
-                            fillColor: BitcoinBabiesTokens.surfaceCardWhite,
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              borderSide: BorderSide.none,
-                            ),
-                          ),
+                  if (_communityIsError &&
+                      _communityTraceId != null &&
+                      _communityTraceId!.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 4),
+                    Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: Text(
+                        'trace_id: ${_communityTraceId!}',
+                        key: const Key('community_error_trace_id'),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontFamily: 'monospace',
+                          color: BitcoinBabiesTokens.inkSecondary,
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton(
-                        key: const Key('add_public_relay_btn'),
-                        onPressed: _addPublicRelay,
-                        style: FilledButton.styleFrom(
-                          minimumSize: const Size(44, 40),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 8,
-                          ),
-                        ),
-                        child: const Text('Add'),
-                      ),
-                    ],
-                  ),
-                  if (_relayBanner != null) ...<Widget>[
-                    const SizedBox(height: 8),
-                    Container(
-                      key: _relayIsError
-                          ? const Key('relay_error_banner')
-                          : const Key('relay_success_banner'),
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: _relayIsError
-                            ? BitcoinBabiesTokens.statusDangerTint
-                            : BitcoinBabiesTokens.statusPositiveTint,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text(
-                            _relayBanner!,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                              color: _relayIsError
-                                  ? BitcoinBabiesTokens.statusDanger
-                                  : BitcoinBabiesTokens.statusPositive,
-                            ),
-                          ),
-                          if (_relayIsError &&
-                              _relayTraceId != null &&
-                              _relayTraceId!.isNotEmpty) ...<Widget>[
-                            const SizedBox(height: 4),
-                            Directionality(
-                              textDirection: TextDirection.ltr,
-                              child: Text(
-                                'trace_id: ${_relayTraceId!}',
-                                key: const Key('relay_error_trace_id'),
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  fontFamily: 'monospace',
-                                  color: BitcoinBabiesTokens.inkSecondary,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
                       ),
                     ),
                   ],
@@ -842,14 +662,305 @@ class _CommunitiesRelaysSheetState extends State<CommunitiesRelaysSheet> {
               ),
             ),
           ],
-        ),
+        ],
       ),
     );
   }
 
-  Widget _miniChip(String text) {
+  Widget _buildRelaysSyncCard(
+    CommunitySummaryModel active,
+    List<String> publicRelays,
+  ) {
+    return BorderlessCard(
+      key: const Key('relays_sync_card'),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        key: const Key('relays_sync_section'),
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Image.asset(
+                'assets/stickers/nostr_relay_sync.png',
+                width: 44,
+                height: 44,
+                fit: BoxFit.contain,
+                semanticLabel: 'Relays and Sync',
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Text(
+                  'Relays & Sync',
+                  style: TextStyle(
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w800,
+                    color: BitcoinBabiesTokens.inkPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'Your Community Server (Private) keeps your community\'s posts, lessons, and private chats strictly inside your community. Public Nostr Relays (International) let you follow and post on global Nostr without ever sharing private community posts.',
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.42,
+              color: BitcoinBabiesTokens.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 12),
+
+          // Locked Private Community Server Row
+          Container(
+            key: const Key('locked_community_relay_card'),
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: BitcoinBabiesTokens.surfacePaper,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: <Widget>[
+                const Icon(
+                  Icons.lock_outline,
+                  size: 18,
+                  color: BitcoinBabiesTokens.statusPositive,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: <Widget>[
+                          const Text(
+                            'Community Server (Private)',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w800,
+                              color: BitcoinBabiesTokens.inkPrimary,
+                            ),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: BitcoinBabiesTokens.statusPositiveTint,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: const Text(
+                              'Members Only',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w800,
+                                color: BitcoinBabiesTokens.statusPositive,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      Directionality(
+                        textDirection: TextDirection.ltr,
+                        child: Text(
+                          active.relayUrl,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontFamily: 'monospace',
+                            color: BitcoinBabiesTokens.inkSecondary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+
+          const Text(
+            'PUBLIC NOSTR RELAYS (INTERNATIONAL)',
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.6,
+              color: BitcoinBabiesTokens.inkMuted,
+            ),
+          ),
+          const SizedBox(height: 8),
+
+          if (publicRelays.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 8),
+              child: Text(
+                'Add a public relay to browse International.',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: BitcoinBabiesTokens.inkSecondary,
+                ),
+              ),
+            )
+          else
+            ...publicRelays.asMap().entries.map(
+              (MapEntry<int, String> entry) {
+                return Container(
+                  margin: const EdgeInsets.only(bottom: 6),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: BitcoinBabiesTokens.surfacePaper,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      const Icon(
+                        Icons.public_outlined,
+                        size: 16,
+                        color: BitcoinBabiesTokens.inkSecondary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Directionality(
+                          textDirection: TextDirection.ltr,
+                          child: Text(
+                            entry.value,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontFamily: 'monospace',
+                              color: BitcoinBabiesTokens.inkPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                      SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: IconButton(
+                          key: Key('remove_public_relay_${entry.key}'),
+                          tooltip: 'Remove relay',
+                          icon: const Icon(
+                            Icons.delete_outline,
+                            size: 18,
+                            color: BitcoinBabiesTokens.inkMuted,
+                          ),
+                          onPressed: () {
+                            setState(() {
+                              widget.facade.removePublicRelay(entry.value);
+                            });
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          const SizedBox(height: 8),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: TextField(
+                  key: const Key('public_relay_url_input'),
+                  controller: _publicRelayController,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  scrollPadding: _keyboardSafeScrollPadding,
+                  decoration: InputDecoration(
+                    hintText: 'wss://relay.example.org',
+                    isDense: true,
+                    filled: true,
+                    fillColor: BitcoinBabiesTokens.surfacePaper,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                key: const Key('add_public_relay_btn'),
+                onPressed: _addPublicRelay,
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(44, 44),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                ),
+                child: const Text('Add'),
+              ),
+            ],
+          ),
+          if (_relayBanner != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Container(
+              key: _relayIsError
+                  ? const Key('relay_error_banner')
+                  : const Key('relay_success_banner'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _relayIsError
+                    ? BitcoinBabiesTokens.statusDangerTint
+                    : BitcoinBabiesTokens.statusPositiveTint,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    _relayBanner!,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: _relayIsError
+                          ? BitcoinBabiesTokens.statusDanger
+                          : BitcoinBabiesTokens.statusPositive,
+                    ),
+                  ),
+                  if (_relayIsError &&
+                      _relayTraceId != null &&
+                      _relayTraceId!.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 4),
+                    Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: Text(
+                        'trace_id: ${_relayTraceId!}',
+                        key: const Key('relay_error_trace_id'),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontFamily: 'monospace',
+                          color: BitcoinBabiesTokens.inkSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _infoPill(String text) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
         color: BitcoinBabiesTokens.surfacePaper,
         borderRadius: BorderRadius.circular(999),
@@ -857,7 +968,25 @@ class _CommunitiesRelaysSheetState extends State<CommunitiesRelaysSheet> {
       child: Text(
         text,
         style: const TextStyle(
-          fontSize: 10.5,
+          fontSize: 11.5,
+          fontWeight: FontWeight.w700,
+          color: BitcoinBabiesTokens.inkSecondary,
+        ),
+      ),
+    );
+  }
+
+  Widget _previewChip(String text) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: BitcoinBabiesTokens.surfaceCardWhite,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        text,
+        style: const TextStyle(
+          fontSize: 11,
           fontWeight: FontWeight.w700,
           color: BitcoinBabiesTokens.inkSecondary,
         ),

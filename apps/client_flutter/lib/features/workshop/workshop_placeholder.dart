@@ -44,7 +44,7 @@ class WorkshopReservedPlaceholder extends StatelessWidget {
               SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'Workshop · Community AI Helper (R1.1 Sandbox)',
+                  'Workshop · Community AI Helper',
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w800,
@@ -56,7 +56,7 @@ class WorkshopReservedPlaceholder extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           const Text(
-            'Sandboxed community tools & opt-in privacy-first assistant. Zero custody, wallet, or DM access (DAG-02).',
+            'Community tools and a privacy-first helper. Never accesses your wallet, keys, or private messages.',
             style: TextStyle(
               fontSize: 13,
               height: 1.4,
