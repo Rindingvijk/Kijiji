@@ -1,10 +1,10 @@
 # Phase 4 Exit Gate Checklist — Vertical-Slice Implementation & Walking Skeleton (`Project_Communty_App`)
 
 - **Gate Transition:** **Phase 4 (Vertical-Slice Implementation & Walking Skeleton)** → **Phase 5 (Deployment & Operations Readiness)**
-- **Date:** `2026-12-14`
+- **Date:** `2026-12-15`
 - **Governing Roadmap:** [`docs/FOUNDATIONAL_PLAN.md`](../FOUNDATIONAL_PLAN.md) (§2 & §3), [`docs/AUTOMATED_BUGFIX_PREREQUISITES.md`](../AUTOMATED_BUGFIX_PREREQUISITES.md) (§3), [`docs/ops/PHASE_4_CI_AND_R3_DRYRUN_SPEC.md`](../ops/PHASE_4_CI_AND_R3_DRYRUN_SPEC.md) (§4)
 - **Accepted ADRs Honored (`0` deviations):** `ADR-0001`, `ADR-0002`, `ADR-0003`, `ADR-0004`, `ADR-0005`
-- **Overall Gate Status:** **`READY FOR HUMAN OPERATOR PHASE 4 → PHASE 5 SIGN-OFF`** *(Unanimous `PASS` across all independent multi-agent verifier roles!)*
+- **Overall Gate Status:** **`PASSED & SIGNED OFF (2026-12-15) — PHASE 5 (DEPLOYMENT & OPERATIONS READINESS) ACTIVE`** *(Unanimous `PASS` across all independent multi-agent verifier roles + Human Operator Sign-Off on commit `08f84a6`)*
 
 ---
 
@@ -36,7 +36,7 @@
 | **`bugfix-triage`** | `BUG-DRYRUN-0001..0003` R3.1 packets, `guard.mjs` probes & R3.3 PII halt | **`PASS`** | [`PHASE_4_R3_DRYRUN_REPORT.md`](../qa/PHASE_4_R3_DRYRUN_REPORT.md) |
 | **`architect`** | Slice 6 architecture contract (`ARCH-P4S6-001`) & ADR compliance | **`PASS`** | [`PHASE_4_SLICE_6_LIVE_BOUNDARIES_AND_R3_CONTRACT.md`](../architecture/PHASE_4_SLICE_6_LIVE_BOUNDARIES_AND_R3_CONTRACT.md) |
 | **`coordinator`** | Cross-role gate aggregation, clean `master` baseline & Phase 5 readiness | **`PASS`** | This checklist |
-| **Human Operator (`Ramon Korpel`)** | Final Phase 4 → Phase 5 Exit Sign-Off | **PENDING HUMAN SIGN-OFF** | — |
+| **Human Operator (`Ramon Korpel`)** | Final Phase 4 → Phase 5 Exit Sign-Off | **`APPROVED (2026-12-15)`** | Commit `08f84a6` (Phase 4 Slices 0–6 + Finetune R1–R3) |
 
 ---
 
@@ -57,4 +57,4 @@ Per [`docs/FOUNDATIONAL_PLAN.md`](../FOUNDATIONAL_PLAN.md) §2 & [`docs/ops/DEPL
 1. Live staging bring-up: vendor/lock `rustls`/`tokio-rustls`/`webpki-roots` and Bitcoin-only `breez-sdk-spark` behind the prepared `live-tls`/`live-spark-sdk`/`live-relay-tls` Cargo features (via Human-approved Tier-1 manifest PR).
 2. Live PostgreSQL `sqlx::PgPool` runtime wiring + containerized `0001`+`0002` migration & rollback drill (`OPS-P4S6-04`).
 3. BYOR Docker Compose + Caddy reverse proxy emitting HTTP `Content-Security-Policy` (enforcing `frame-ancestors 'none'`) & `Referrer-Policy: no-referrer` headers, Prometheus/SLO alerts, canary check & single-action rollback drill.
-4. Staging soak test, sanitized telemetry pipeline verification, optional Finetune Round 3 UX polish (Public Profile calm slide-to-fullscreen), and Go-Live Gate prior to controlled Tier-3-only HITL-gated R3 activation.
+4. Staging soak test, sanitized telemetry pipeline verification, reproducible FOSS Android APK build & offline signing runbook, and Go-Live Gate prior to controlled Tier-3-only HITL-gated R3 activation. *(Note: Finetune Round 3 UX polish was completed and verified prior to sign-off in §3 above.)*
