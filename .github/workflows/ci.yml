@@ -49,6 +49,9 @@ jobs:
       - name: Run Web CSP & Caddy edge security verifier self-tests (QA-P5S1-01)
         run: node --test scripts/verify_web_sri_and_csp.test.mjs
 
+      - name: Run Stage 6 storage-parity runner self-tests (SEC-P5S2-SPEC-05)
+        run: node --test scripts/test_storage_parity.test.mjs
+
       - name: Run portable governance, rule-cap, secret, DAG-03 & SHA-pin checks
         env:
           CI_EVENT_NAME: ${{ github.event_name }}

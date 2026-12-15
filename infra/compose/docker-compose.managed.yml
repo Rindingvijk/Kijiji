@@ -35,6 +35,8 @@ services:
       - /tmp:size=32m,noexec,nosuid
     volumes:
       - relay_data:/var/lib/pca
+      # Dedicated CA-only directory (contains ONLY public `pg-ca.crt`, keeping `server.key` isolated to `postgres`)
+      - "${PCA_PG_CA_DIR:-./certs/postgres-ca}:/etc/pca/certs:ro"
     environment:
       PCA_BIND_ADDR: "0.0.0.0:8080"
       # Static RFC1918 IP of pinned Caddy edge proxy on `edge_net` (trust rightmost XFF hop ONLY from Caddy)
@@ -42,8 +44,8 @@ services:
       # Internal RFC1918 ops_net-only Prometheus listener (never published to host 0.0.0.0)
       PCA_METRICS_BIND_ADDR: "${PCA_METRICS_BIND_ADDR:-172.28.0.10:9090}"
       PCA_METRICS_ALLOW_PRIVATE_BIND: "${PCA_METRICS_ALLOW_PRIVATE_BIND:-true}"
-      # Slice 5.1 default uses SQLite WAL; Slice 5.2 switches Managed nodes to `postgres://...`
-      PCA_DATABASE_URL: "${PCA_DATABASE_URL:-sqlite:///var/lib/pca/relay.db}"
+      # Slice 5.2 Managed Path B uses PostgreSQL 16+ over TLS 1.2+ on internal `db_net` (fail-closed if omitted)
+      PCA_DATABASE_URL: "${PCA_DATABASE_URL:?set PCA_DATABASE_URL in .env}"
       PCA_COMMUNITY_SLUG: "${PCA_COMMUNITY_SLUG:?set PCA_COMMUNITY_SLUG in .env}"
       PCA_COMMUNITY_NAME: "${PCA_COMMUNITY_NAME:-Community}"
       PCA_WELCOME_SUMMARY: "${PCA_WELCOME_SUMMARY:-Closed Bitcoin circular economy community.}"
@@ -102,14 +104,53 @@ services:
     mem_limit: 512m
     cpus: 1.0
     tmpfs:
-      - /tmp:size=32m,noexec,nosuid
-      - /run/postgresql:size=16m,noexec,nosuid
+      - /run/postgresql:size=16m,mode=1777,noexec,nosuid
+      - /tmp:size=64m,noexec,nosuid
+      - /tmp/pg-tls:size=4m,mode=0700,noexec,nosuid
+    # Copy operator-mounted read-only TLS material & HBA policy into 0700 tmpfs with strict 0600 UID 70 (postgres) ownership
+    # so key/HBA permissions work identically across Linux, macOS, and Windows Docker Desktop (SEC-P5S2-SPEC-05, CR-P5S2-01).
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        if [ ! -f /etc/pca/pg-tls/server.crt ] || [ ! -f /etc/pca/pg-tls/server.key ]; then
+          echo "FATAL: Missing PostgreSQL TLS material at /etc/pca/pg-tls/server.{crt,key} (set PCA_PG_TLS_DIR)." >&2
+          exit 1
+        fi
+        if [ ! -r /etc/pca/pg-hba.conf ]; then
+          echo "FATAL: Missing readable PostgreSQL HBA policy at /etc/pca/pg-hba.conf." >&2
+          exit 1
+        fi
+        umask 077
+        cp /etc/pca/pg-tls/server.crt /tmp/pg-tls/server.crt
+        cp /etc/pca/pg-tls/server.key /tmp/pg-tls/server.key
+        cp /etc/pca/pg-hba.conf /tmp/pg-tls/pg_hba.conf
+        chown 70:70 /tmp/pg-tls /tmp/pg-tls/server.crt /tmp/pg-tls/server.key /tmp/pg-tls/pg_hba.conf
+        chmod 0700 /tmp/pg-tls
+        chmod 0600 /tmp/pg-tls/server.crt /tmp/pg-tls/server.key /tmp/pg-tls/pg_hba.conf
+        exec docker-entrypoint.sh "$$@"
+      - --
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_min_protocol_version=TLSv1.2
+      - -c
+      - ssl_cert_file=/tmp/pg-tls/server.crt
+      - -c
+      - ssl_key_file=/tmp/pg-tls/server.key
+      - -c
+      - hba_file=/tmp/pg-tls/pg_hba.conf
     environment:
       POSTGRES_DB: "${POSTGRES_DB:-pca_relay}"
       POSTGRES_USER: "${POSTGRES_USER:-pca_relay}"
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - "${PCA_PG_TLS_DIR:-./certs/postgres}:/etc/pca/pg-tls:ro"
+      - "./pg_hba.conf:/etc/pca/pg-hba.conf:ro"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pca_relay} -d ${POSTGRES_DB:-pca_relay}"]
       interval: 15s

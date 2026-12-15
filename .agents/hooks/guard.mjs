@@ -115,6 +115,7 @@ const TIER_1_EXPLICIT_GLOBS = [
   "crates/app-runtime/src/security/**",
   "migrations/**",
   "services/pdf-sanitizer-worker/**",
+  "services/relay-server/src/db.rs",
   "services/relay-server/src/startup_preflight.rs",
   "services/relay-server/src/tombstone_ledger.rs",
   "services/relay-server/src/sovereign_export.rs",

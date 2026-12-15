@@ -4,6 +4,7 @@
 //! `RELAY_FAIL_CLOSED_MISCONFIGURED`) if any mandatory closed-community security invariant
 //! is unset, weakened, or misconfigured — including distinct isolated media origin (`blossom_host != wss_host`).
 
+pub use crate::db::{validate_database_url_policy, DatabaseBackendKind, ValidatedDatabaseUrl};
 use core_protocol_engine::{
     directory_and_gps::{validate_directory_card, validate_nip11_compliance},
     handles_and_profiles::is_canonical_hex64,

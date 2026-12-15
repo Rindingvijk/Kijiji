@@ -32,11 +32,16 @@ check-prod-ffi-exports:
 test-hooks:
     node --test .agents/hooks/guard.test.mjs
 
-# Run portable governance, hook tests, export-table & CSP/Caddy self-tests, secret, DAG-03 & CI SHA-pin checks
+# Run portable governance, hook tests, export-table, CSP/Caddy & storage-parity self-tests, secret, DAG-03 & CI SHA-pin checks
 check-governance: test-hooks
     node --test scripts/check_prod_ffi_exports.test.mjs
     node --test scripts/verify_web_sri_and_csp.test.mjs
+    node --test scripts/test_storage_parity.test.mjs
     node scripts/check_governance_ci.mjs
+
+# Run Stage 6 dual-storage parity & rollback drill (SQLite WAL + live PostgreSQL 16+; NOT part of offline verify-r3-gate)
+test-storage-parity:
+    node scripts/test_storage_parity.mjs
 
 # Build offline Web Companion (--no-web-resources-cdn) without external CDN dependencies
 [working-directory: 'apps/client_flutter']

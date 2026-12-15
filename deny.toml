@@ -18,6 +18,13 @@ allow = [
     "CC0-1.0",
     "Unlicense",
 ]
+# SEC-P5S2-SPEC-02: strictly crate-scoped license exceptions (never in global allow).
+# Note: ring 0.17.14 declares valid SPDX `license = "Apache-2.0 AND ISC"` in Cargo.toml:160
+# (no `[[licenses.clarify]]` needed).
+exceptions = [
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+    { allow = ["OpenSSL"], crate = "ring" },
+]
 
 [bans]
 multiple-versions = "warn"
@@ -25,6 +32,8 @@ wildcards = "deny"
 deny = [
     # DAG-01: zero network/async runtime inside pure zero-I/O protocol core
     { name = "reqwest", wrappers = [] },
+    # SEC-P5S2-SPEC-02 / ADR-0004: zero OpenSSL dependency (pure-Rust rustls + ring + webpki-roots)
+    { name = "openssl-sys", wrappers = [] },
 ]
 
 [sources]

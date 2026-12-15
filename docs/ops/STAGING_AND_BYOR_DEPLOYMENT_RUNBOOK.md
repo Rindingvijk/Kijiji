@@ -1,9 +1,9 @@
 # Staging, BYOR Sovereign Deployment, Backup & Release Pre-Flight Runbook (`Project_Communty_App`)
 
-- **Document Status:** `Phase 5 Slice 5.1 Operational Runbook — Ready for Independent Verification (code-reviewer, security-auditor)`
+- **Document Status:** `Phase 5 Slice 5.1 + 5.2 Operational Runbook — Ready for Independent Verification (code-reviewer, security-auditor)`
 - **Owner Role:** `deploy-ops` *(Exclusive Write Path: `docs/ops/**`; independent review required per `author != verifier`)*
 - **Date (UTC):** `2026-12-15`
-- **Signed-Off Phase 4 Baseline Commit:** `08f84a6`
+- **Signed-Off Baselines:** Phase 4 Baseline `08f84a6` | Slice 5.1 Baseline `2560bca` | Slice 5.2 Tier-1 HITL Approved (`2026-12-15`, Ramon Korpel)
 - **Accepted ADRs Honored (`0` deviations):** `ADR-0001`, [`ADR-0002`](../adr/ADR-0002-client-platform-and-shared-core.md), [`ADR-0003`](../adr/ADR-0003-non-custodial-wallet-and-nostr-protocol-stack.md), [`ADR-0004`](../adr/ADR-0004-community-relay-and-blossom-stack.md), [`ADR-0005`](../adr/ADR-0005-supporting-services-push-scanning-and-cicd.md)
 - **Human Operator Approved Phase 5 Staging Strategy (`2026-12-15`, Ramon Korpel):**
   - **A1:** Start staging locally via **Docker Desktop (BYOR + Managed profiles)** first, then move to a sovereign **BYOR Linux VPS (e.g., Hetzner `CAX11`/`CX22` €4–5/mo)** for Pilot #1.
@@ -11,12 +11,13 @@
   - **A3:** Execute Slices strictly in order: **`5.1` (Packaging, Edge, Probes/Metrics, `FF_*`, Runbooks) -> `5.2` (Live PostgreSQL `PgPool` & Stage 6 Parity) -> `5.3` (Opt-in Live TLS + Bitcoin-only Spark on Signet/Testnet) -> `5.4` (Live CI, Soak, `< 60 s` Rollback, Reproducible APK & Go-Live)**.
 - **Companion & Governing References:**
   - [`docs/ops/CANARY_SLO_AND_ROLLBACK_RUNBOOK.md`](CANARY_SLO_AND_ROLLBACK_RUNBOOK.md) *(Canary Rings 0–2, 7 Synthetic Probes, Alertmanager `P0`/`P1`/`P2` Playbooks, 9 `FF_*` Kill Switches & Timed `< 60 s` Rollback Drill)*
-  - [`docs/ops/PHASE_5_EXECUTION_PLAN.md`](PHASE_5_EXECUTION_PLAN.md) *(§2.1–§2.4 Slice 5.1 Scope, §5.4 Go-Live Gates `GC5-01`–`GC5-10`)*
+  - [`docs/ops/PHASE_5_EXECUTION_PLAN.md`](PHASE_5_EXECUTION_PLAN.md) *(§2.1–§2.4 Slice 5.1 Scope, §3 Slice 5.2 Dual-Storage Parity, §5.4 Go-Live Gates `GC5-01`–`GC5-10`)*
+  - [`docs/architecture/PHASE_5_SLICE_52_DUAL_STORAGE_CONTRACT.md`](../architecture/PHASE_5_SLICE_52_DUAL_STORAGE_CONTRACT.md) *(Slice 5.2 Dual `RelayDbPool` Contract, `validate_database_url_policy`, `.down.sql` Drills, `just test-storage-parity` & Managed PostgreSQL TLS)*
   - [`docs/ops/DEPLOYMENT_AND_ROLLBACK_BASELINE.md`](DEPLOYMENT_AND_ROLLBACK_BASELINE.md) *(Environment Promotion, R3.5, R3.6 & Release Gate)*
   - [`docs/ops/PHASE_2_INTEGRATION_OPS_AND_SLAS.md`](PHASE_2_INTEGRATION_OPS_AND_SLAS.md) *(SLAs `INT-01`–`INT-09`, Fail-Closed Preflight §2.2, Backups §2.4, Sovereign Exit §2.5, Probes §5.1–§5.2)*
   - [`docs/ops/PHASE_3_HOSTING_CICD_AND_SOVEREIGNTY_EVAL.md`](PHASE_3_HOSTING_CICD_AND_SOVEREIGNTY_EVAL.md) *(BYOR `$5–$10/mo` Envelope, PDF Sandbox, Observability)*
   - [`docs/reviews/ops-phase4-slice6-gate.md`](../reviews/ops-phase4-slice6-gate.md) *(`OPS-P4S6-04` #1–#4 Closure)*
-  - Infra & Code Baselines: [`justfile`](../../justfile), [`infra/relay/Dockerfile`](../../infra/relay/Dockerfile), [`infra/pdf-sandbox/Dockerfile`](../../infra/pdf-sandbox/Dockerfile), [`infra/seccomp/pdf-worker.json`](../../infra/seccomp/pdf-worker.json), [`infra/caddy/Caddyfile`](../../infra/caddy/Caddyfile), [`infra/caddy/Caddyfile.local`](../../infra/caddy/Caddyfile.local), [`infra/compose/docker-compose.byor.yml`](../../infra/compose/docker-compose.byor.yml), [`infra/compose/docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml), [`infra/compose/.env.byor.example`](../../infra/compose/.env.byor.example), [`infra/compose/.env.managed.example`](../../infra/compose/.env.managed.example), [`infra/compose/alerts/slo_rules.yml`](../../infra/compose/alerts/slo_rules.yml), [`infra/compose/prometheus.yml`](../../infra/compose/prometheus.yml), [`infra/compose/otel-collector.yaml`](../../infra/compose/otel-collector.yaml), [`services/relay-server/src/main.rs`](../../services/relay-server/src/main.rs), [`services/relay-server/src/startup_preflight.rs`](../../services/relay-server/src/startup_preflight.rs), [`services/relay-server/src/tombstone_ledger.rs`](../../services/relay-server/src/tombstone_ledger.rs), [`services/relay-server/src/sovereign_export.rs`](../../services/relay-server/src/sovereign_export.rs), [`scripts/verify_web_sri_and_csp.mjs`](../../scripts/verify_web_sri_and_csp.mjs).
+  - Infra & Code Baselines: [`justfile`](../../justfile), [`infra/relay/Dockerfile`](../../infra/relay/Dockerfile), [`infra/pdf-sandbox/Dockerfile`](../../infra/pdf-sandbox/Dockerfile), [`infra/seccomp/pdf-worker.json`](../../infra/seccomp/pdf-worker.json), [`infra/caddy/Caddyfile`](../../infra/caddy/Caddyfile), [`infra/caddy/Caddyfile.local`](../../infra/caddy/Caddyfile.local), [`infra/compose/docker-compose.byor.yml`](../../infra/compose/docker-compose.byor.yml), [`infra/compose/docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml), [`infra/compose/docker-compose.lnurl.override.yml`](../../infra/compose/docker-compose.lnurl.override.yml), [`infra/compose/.env.byor.example`](../../infra/compose/.env.byor.example), [`infra/compose/.env.managed.example`](../../infra/compose/.env.managed.example), [`infra/compose/alerts/slo_rules.yml`](../../infra/compose/alerts/slo_rules.yml), [`infra/compose/prometheus.yml`](../../infra/compose/prometheus.yml), [`infra/compose/otel-collector.yaml`](../../infra/compose/otel-collector.yaml), [`services/relay-server/src/db.rs`](../../services/relay-server/src/db.rs), [`services/relay-server/src/main.rs`](../../services/relay-server/src/main.rs), [`services/relay-server/src/startup_preflight.rs`](../../services/relay-server/src/startup_preflight.rs), [`services/relay-server/src/tombstone_ledger.rs`](../../services/relay-server/src/tombstone_ledger.rs), [`services/relay-server/src/sovereign_export.rs`](../../services/relay-server/src/sovereign_export.rs), [`scripts/test_storage_parity.mjs`](../../scripts/test_storage_parity.mjs), [`scripts/verify_web_sri_and_csp.mjs`](../../scripts/verify_web_sri_and_csp.mjs).
 
 ---
 
@@ -27,12 +28,12 @@
 > [!CAUTION]
 > **Zero Real Secrets in Git or Docs (`10-security-invariants.md` #1):** Never commit real passwords, TLS keys, backup KEKs, `PCA_BREEZ_API_KEY`, or production `.env` files into Git. All templates use `<REDACTED_SECRET>` or synthetic placeholders only; live operator `.env` files MUST remain outside version control with `chmod 600`.
 
-### 0.1 Complete Runtime Environment Matrix (1:1 with `relay-server` & Slice 5.1 Compose Bundles)
+### 0.1 Complete Runtime Environment Matrix (1:1 with `relay-server` & Slice 5.1/5.2 Compose Bundles)
 
 | Variable | Required? | Verified Contract / Safe Value | Notes & Fail-Closed Guard |
 |---|---|---|---|
 | `PCA_BIND_ADDR` | Optional (default `127.0.0.1:8080`) | `0.0.0.0:8080` inside isolated Compose bridge (never published to host public interface; loopback `127.0.0.1:8080` on bare-metal) | Invalid `SocketAddr` fails closed pre-bind (`main.rs`). |
-| `PCA_DATABASE_URL` | **Mandatory** | **BYOR (Slice 5.1+):** `sqlite:///var/lib/pca/relay.db`<br>**Managed (Slice 5.2+):** `postgres://pca_relay:<REDACTED_SECRET>@postgres:5432/pca_relay?sslmode=require` | Rejects unset, empty, `:memory:`, or `mode=memory` case-insensitively (`main.rs`). Never echo raw URL to stderr. |
+| `PCA_DATABASE_URL` | **Mandatory** | **BYOR (Slice 5.1+):** `sqlite:///var/lib/pca/relay.db`<br>**Managed (Slice 5.2 Active):** `postgres://pca_relay:<REDACTED_SECRET>@postgres:5432/pca_relay?sslmode=verify-full&sslrootcert=/etc/pca/certs/pg-ca.crt` *(minimum non-loopback floor `sslmode=require`; `verify-full` recommended)* | Enforced pre-bind by `validate_database_url_policy` (`SEC-P5S2-SPEC-01`): rejects unset/empty/whitespace/control chars, raw or percent-decoded `:memory:`/`mode=memory`, Unix-socket/multi-host/query-`host`/`hostaddr`/duplicate-`sslmode` smuggling, and any non-loopback PostgreSQL DSN lacking explicit URI `sslmode=require\|verify-ca\|verify-full` (exact `127.0.0.1`/`::1`/`localhost` permits `sslmode=disable` strictly for local parity drills). Statement logging is hard-disabled; **zero** raw DSN/credentials/`sqlx::Error` echo to stderr, logs, `/readyz`, or `/metrics`. |
 | `REQUIRE_RELAY_MEMBERSHIP` | **Mandatory** | `true` | Boot invariant #1 (`NEG-02`); anything other than `"true"` aborts boot. |
 | `NIP42_ENFORCE_READ` | **Mandatory** | `true` | Boot invariant #2 (`REQ` auth required). |
 | `NIP42_ENFORCE_WRITE` | **Mandatory** | `true` | Boot invariant #3 (`EVENT` auth required). |
@@ -45,7 +46,7 @@
 | `PCA_COMMUNITY_NAME` / `PCA_WELCOME_SUMMARY` / `PCA_LOCAL_CURRENCY` | Recommended | Non-PII 7-field Directory Card strings; currency `KES` / `BIF` / `PKR` / `USD` / `EUR` / `ZAR` | Validated by Zero-GPS 7-field Directory Card & `NIP-11` self-check (`validate_directory_card` in `startup_preflight.rs`). |
 | `PCA_RELAY_HOST` / `PCA_MEDIA_HOST` | **Mandatory (Caddy)** | `relay.<domain>` and `media.<domain>` (local: `relay.localhost` / `media.localhost`) | Enforces strict origin separation in [`infra/caddy/Caddyfile`](../../infra/caddy/Caddyfile) & [`infra/caddy/Caddyfile.local`](../../infra/caddy/Caddyfile.local). |
 | `PCA_NTFY_HOST` | Optional (`--profile push`) | `push.<domain>` | Used only when `--profile push` is active (`binwiederhier/ntfy:v2.11.0`, non-root on unprivileged port **`2586`** with `NTFY_WEB_ROOT=disable`, `NTFY_LOG_LEVEL=fatal`, `NTFY_ENABLE_SIGNUP=false`, `NTFY_ATTACHMENT_TOTAL_SIZE_LIMIT=0`, proxied via Caddy `reverse_proxy ntfy:2586`). |
-| `PCA_TRUSTED_PROXY_IP` | Optional *(recommended behind Caddy)* | Pinned static RFC1918 IP of `caddy` on private `edge_net` (never public IP or wildcard) | Restricts forwarded client-IP trust (`X-Forwarded-For` / `X-Real-IP`) for volatile rate limiters strictly to the pinned `caddy` container IP on `edge_net`, blocking header-spoofing bypasses. Invalid IP fails closed pre-bind. |
+| `PCA_TRUSTED_PROXY_IP` | Optional *(pinned in Compose)* | Pinned static RFC1918 IP of `caddy` on private `edge_net` (`172.29.0.2` in BYOR, `172.30.0.2` in Managed; never public IP or wildcard) | Strictly reads the **rightmost `X-Forwarded-For` hop** appended by Caddy and **ignores `X-Real-IP`** when the peer IP matches `PCA_TRUSTED_PROXY_IP`, preventing client header-spoofing bypasses on volatile rate limiters. Invalid IP fails closed pre-bind. |
 | `PCA_METRICS_BIND_ADDR` | Optional (default **unset**) | **BYOR Zero-Tax:** unset/disabled (`0 MB` extra ops RAM).<br>**Managed (`docker-compose.managed.yml`):** `172.28.0.10:9090` (internal `ops_net` `172.28.0.0/24`) or loopback `127.0.0.1:9090` | Fail-closed bind guard refuses non-loopback unless `PCA_METRICS_ALLOW_PRIVATE_BIND=true` AND address is RFC1918/ULA private-only (public IPs always rejected). |
 | `PCA_METRICS_ALLOW_PRIVATE_BIND` | Optional (default `false`) | `false` (BYOR) / `true` (Managed private Docker ops network only) | Strictly `"true"` or `"false"`. Never expose metrics via Caddy or host public ports. |
 | `PCA_LNURL_*` *(9 variables)* | Optional *(all-unset OR strict via override)* | `PCA_LNURL_MODE` (`mode_a\|mode_b\|mode_c`), `PCA_LNURL_DOMAIN`, `PCA_LNURL_NIP05_DOMAIN`, `PCA_LNURL_NOSTR_PUBKEY`, `PCA_LNURL_ZAP_PUBLISHER_PUBKEY` *(Mode A required; Mode B/C forbidden)*, `PCA_LNURL_EXPOSE_PUBLIC_NIP05`, `PCA_LNURL_ALLOW_CUSTOM_BYO`, `PCA_LNURL_MIN_SENDABLE_MSATS` (`1000`), `PCA_LNURL_MAX_SENDABLE_MSATS` (`10000000000`) | If **any single** `PCA_LNURL_*` variable is set (even `""`), strict mode activates and fails closed on any partial/invalid field (`parse_lnurl_env_config` in `startup_preflight.rs`). Base Compose files intentionally omit `PCA_LNURL_*`; enable Mode A/B/C by layering `-f infra/compose/docker-compose.lnurl.override.yml` (§2.6). |
@@ -56,7 +57,7 @@
 
 ## Track 1 — Local Docker Desktop Staging (Windows PowerShell / macOS / Linux)
 
-Per Human Operator Decision **A1**, all Slice 5.1 operational validation starts on **local Docker Desktop** using synthetic data only (**zero real member PII, zero real keys, zero Mainnet sats**).
+Per Human Operator Decision **A1**, all Slice 5.1–5.2 operational validation starts on **local Docker Desktop** using synthetic data only (**zero real member PII, zero real keys, zero Mainnet sats**).
 
 ### 1.1 Local Prerequisites
 1. **Docker Desktop** (with Compose v2: `docker compose version`), **Node.js `>= 20`** (tested `22.13.1`), **`just`**, **`curl`**, and the Rust + Flutter toolchains for Web Companion pre-build.
@@ -102,9 +103,11 @@ In `infra/compose/.env.byor.local` (and `.env.managed.local`), uncomment the **L
 - `PCA_COMMUNITY_SLUG=bitcoin-babies-pilot` (or `local-staging`)
 - `PCA_COMMUNITY_NAME="Bitcoin Babies Community"` and `PCA_WELCOME_SUMMARY="Closed Bitcoin circular economy community."` *(always double-quote space-containing values)*
 - `OWNER_PUBKEY=<SYNTHETIC_64_HEX_TEST_PUBKEY>` *(synthetic test key only — zero real secrets!)*
-- `PCA_DATABASE_URL=sqlite:///var/lib/pca/relay.db`
+- `PCA_DATABASE_URL`:
+  - **BYOR (`.env.byor.local`):** `sqlite:///var/lib/pca/relay.db`
+  - **Managed (`.env.managed.local`, Slice 5.2 Active):** `postgres://pca_relay:<REDACTED_SECRET>@postgres:5432/pca_relay?sslmode=verify-full&sslrootcert=/etc/pca/certs/pg-ca.crt` *(replace `<REDACTED_SECRET>` strictly on the untracked local `.env.managed.local` matching `POSTGRES_PASSWORD`; zero real credentials committed to Git!)*
 - All 5 mandatory boolean boot flags (`REQUIRE_RELAY_MEMBERSHIP`, `NIP42_ENFORCE_READ`, `NIP42_ENFORCE_WRITE`, `REJECT_LEGACY_NIP04`, `PCA_RATE_LIMITER_ENABLED`) set to `true`.
-- On `.env.managed.local`, also set a local non-production `POSTGRES_PASSWORD=<REDACTED_SECRET>` placeholder replacement (never commit!) and retain `PCA_METRICS_BIND_ADDR=172.28.0.10:9090` + `PCA_METRICS_ALLOW_PRIVATE_BIND=true` on internal `ops_net`.
+- On `.env.managed.local`, also set a local non-production `POSTGRES_PASSWORD=<REDACTED_SECRET>` placeholder replacement (never commit!), set `PCA_PG_TLS_DIR=./certs/postgres` + `PCA_PG_CA_DIR=./certs/postgres-ca` (§1.4.1), and retain `PCA_METRICS_BIND_ADDR=172.28.0.10:9090` + `PCA_METRICS_ALLOW_PRIVATE_BIND=true` on internal `ops_net`.
 
 ### 1.3 Launch Profile A — Local BYOR Staging ([`docker-compose.byor.yml`](../../infra/compose/docker-compose.byor.yml) + [`Caddyfile.local`](../../infra/caddy/Caddyfile.local))
 
@@ -130,10 +133,90 @@ docker stats --no-stream --format "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\
 # pdf-sanitizer-worker 0 MiB idle (profile-gated `--profile pdf-worker`, invoked on-demand).
 ```
 
-### 1.4 Launch Profile B — Local Managed Staging ([`docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml))
+### 1.4 Launch Profile B — Local Managed Staging with Live PostgreSQL 16+ TLS (`Slice 5.2 Active` — [`docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml))
 
-> [!NOTE]
-> **Slice Sequencing (Decision A3):** In **Slice 5.1**, [`docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml) validates the full Managed edge (`caddy`), internal RFC1918 `ops_net` (`172.28.0.10:9090`) `/metrics` scraping, [`otel-collector.yaml`](../../infra/compose/otel-collector.yaml) (Stage-2 R3.3 redaction), `victorialogs` (`30d` retention), `prometheus` (UI strictly on host loopback **`http://127.0.0.1:9091`**), [`alerts/slo_rules.yml`](../../infra/compose/alerts/slo_rules.yml), and `postgres:16.8-alpine` container readiness while `relay-server` runs SQLite WAL. Live `sqlx::PgPool` cutover executes next in **Slice 5.2**. *(Managed `clamav/clamav:1.4.2` with bundled signatures, `CLAMAV_NO_FRESHCLAMD=true`, connected on isolated `internal: true` `scan_net` alongside `relay-server`, is gated behind `--profile scan` for lightweight local Docker Desktop testing and MUST be enabled on Production Managed hosts.)*
+> [!IMPORTANT]
+> **Slice 5.2 Active (`PHASE_5_SLICE_52_DUAL_STORAGE_CONTRACT.md` §3–§5.5):** [`docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml) now runs `relay-server` directly against **live `PostgreSQL 16.8` (`sqlx::PgPool` + `tls-rustls-ring-webpki`)** over TLS `>= 1.2` on internal `db_net`, alongside the full Managed edge (`caddy`), internal RFC1918 `ops_net` (`172.28.0.10:9090`) `/metrics` scraping, [`otel-collector.yaml`](../../infra/compose/otel-collector.yaml) (Stage-2 R3.3 redaction), `victorialogs` (`30d` retention), `prometheus` (UI strictly on host loopback **`http://127.0.0.1:9091`**), and [`alerts/slo_rules.yml`](../../infra/compose/alerts/slo_rules.yml). Because Docker service hostname `postgres` is non-loopback, `relay-server`'s fail-closed boot gate (`validate_database_url_policy`, `SEC-P5S2-SPEC-01`) **rejects** plaintext PostgreSQL connections! *(Managed `clamav/clamav:1.4.2` with bundled signatures, `CLAMAV_NO_FRESHCLAMD=true`, connected on isolated `internal: true` `scan_net` alongside `relay-server`, is gated behind `--profile scan` for lightweight local Docker Desktop testing and MUST be enabled on Production Managed hosts.)*
+
+#### Step 1.4.1 — Provision Local Staging PostgreSQL TLS `>= 1.2` Certificates (Isolated Gitignored Directories under `infra/compose/certs/`)
+
+Root `.gitignore` excludes `infra/compose/certs/`, `*.key`, `*.pem`, and `*.srl` (`SEC-P5S2-SPEC-05`) so local staging certificates and private keys **never** enter Git. Strictly isolate the **public CA certificate** (`infra/compose/certs/postgres-ca/pg-ca.crt`, mounted `:ro` into `relay-server`) from PostgreSQL's **server key material** (`infra/compose/certs/postgres/server.{crt,key}`, mounted `:ro` strictly into `postgres`), generating a server cert with SAN `DNS:postgres` (required for `sslmode=verify-full` hostname verification):
+
+```bash
+# Linux / macOS — provision strictly into two isolated gitignored directories under infra/compose/certs/
+#   1. infra/compose/certs/postgres/     -> server.crt + server.key ONLY (mounted :ro on `postgres`)
+#   2. infra/compose/certs/postgres-ca/  -> pg-ca.crt ONLY (mounted :ro on `relay-server` at /etc/pca/certs:ro)
+# (Zero real production keys; remove ca.key immediately after signing!)
+mkdir -p infra/compose/certs/postgres infra/compose/certs/postgres-ca
+chmod 700 infra/compose/certs/postgres
+chmod 755 infra/compose/certs/postgres-ca
+
+# 1. Local staging CA (`infra/compose/certs/postgres-ca/pg-ca.crt`; temp signing key in postgres/ca.key)
+#    Explicit X.509 v3 CA extensions (`CA:TRUE`, `keyCertSign`) are required by `rustls-webpki` (`sslmode=verify-full`)
+#    across macOS LibreSSL and minimal OpenSSL configs (`CR-P5S2-02`).
+openssl req -x509 -newkey rsa:4096 -sha256 -days 365 -nodes \
+  -keyout infra/compose/certs/postgres/ca.key \
+  -out infra/compose/certs/postgres-ca/pg-ca.crt \
+  -subj "/CN=PCA Staging Postgres CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"
+
+# 2. PostgreSQL server key & CSR (`server.key`, `server.crt` with SAN DNS:postgres)
+openssl req -newkey rsa:4096 -nodes \
+  -keyout infra/compose/certs/postgres/server.key \
+  -out infra/compose/certs/postgres/server.csr \
+  -subj "/CN=postgres"
+cat > infra/compose/certs/postgres/server-ext.cnf <<'EOF'
+subjectAltName=DNS:postgres,DNS:localhost,IP:127.0.0.1
+extendedKeyUsage=serverAuth
+keyUsage=digitalSignature,keyEncipherment
+EOF
+openssl x509 -req -in infra/compose/certs/postgres/server.csr \
+  -CA infra/compose/certs/postgres-ca/pg-ca.crt \
+  -CAkey infra/compose/certs/postgres/ca.key -CAcreateserial \
+  -out infra/compose/certs/postgres/server.crt -days 365 -sha256 \
+  -extfile infra/compose/certs/postgres/server-ext.cnf
+
+# 3. Lock down host permissions & remove CSR/temp files + CA private key (keep ONLY pg-ca.crt in postgres-ca/!)
+chmod 600 infra/compose/certs/postgres/server.key
+chmod 644 infra/compose/certs/postgres/server.crt infra/compose/certs/postgres-ca/pg-ca.crt
+rm -f infra/compose/certs/postgres/server.csr infra/compose/certs/postgres/server-ext.cnf \
+      infra/compose/certs/postgres-ca/pg-ca.srl infra/compose/certs/postgres/ca.key
+
+# Verify git status remains 100% clean of certs/keys!
+git status --short infra/compose/certs/
+```
+*(Windows PowerShell 5.1: run the identical `openssl` generation inside an ephemeral `alpine:3.21` container mounting `"${PWD}\infra\compose\certs:/certs"` or via Git Bash `openssl`, ensuring `infra\compose\certs\postgres-ca\pg-ca.crt` contains ONLY the public CA certificate, `infra\compose\certs\postgres\server.{crt,key}` contains the server keypair, `ca.key` is removed, and `git status --short` stays clean.)*
+
+**How Managed Compose Enforces Safe `0600` UID `70` Key Handling & `verify-full` TLS:**
+- **`postgres` Container (`/tmp/pg-tls` Copy Pattern):** `postgres:16.8-alpine` runs as UID `70` (`postgres`) and refuses TLS startup if `server.key` is world/group-readable (`> 0600`) or owned by a mismatched UID (common on Windows/macOS Docker Desktop bind mounts). Accordingly, `docker-compose.managed.yml` mounts `${PCA_PG_TLS_DIR:-./certs/postgres}` **read-only (`:ro`)** at `/etc/pca/pg-tls:ro`, copies `server.crt` and `server.key` at startup into a container-local `0700` tmpfs directory **`/tmp/pg-tls`** owned strictly by **`70:70`** with **`chmod 0600 /tmp/pg-tls/server.key`**, and starts PostgreSQL with `ssl=on`, **`ssl_min_protocol_version=TLSv1.2`**, `ssl_cert_file=/tmp/pg-tls/server.crt`, and `ssl_key_file=/tmp/pg-tls/server.key` (zero world-readable private keys!).
+- **`relay-server` Container (Isolated CA-Only Directory Mount + `verify-full`):** `relay-server` mounts the dedicated CA-only directory `${PCA_PG_CA_DIR:-./certs/postgres-ca}` strictly read-only at **`/etc/pca/certs:ro`** inside its `FROM scratch` image (exposing `/etc/pca/certs/pg-ca.crt` with zero access to `postgres/server.key`!). Using pure-Rust `sqlx` (`tls-rustls-ring-webpki`, zero OpenSSL, zero OS `/etc/ssl/certs` dependency), configure `.env.managed.local` with:
+  ```dotenv
+  # Strictly zero real passwords/keys in Git — replace <REDACTED_SECRET> only in untracked .env.managed.local!
+  PCA_PG_TLS_DIR=./certs/postgres
+  PCA_PG_CA_DIR=./certs/postgres-ca
+  PCA_DATABASE_URL=postgres://pca_relay:<REDACTED_SECRET>@postgres:5432/pca_relay?sslmode=verify-full&sslrootcert=/etc/pca/certs/pg-ca.crt
+  ```
+
+#### Step 1.4.2 — Built-In Server-Side `pg_hba.conf` Hardening (`SEC-P5S2-SPEC-05`, `CR-P5S2-01`)
+
+In addition to `relay-server`'s client-side fail-closed TLS boot gate, [`docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml) enforces server-side TLS-only authentication **out of the box** (zero manual copy or reload required) by mounting tracked `infra/compose/pg_hba.conf` read-only into `postgres`, copying it alongside the server keypair into `/tmp/pg-tls/pg_hba.conf` (`70:70`, `chmod 0600`), and starting PostgreSQL with **`-c hba_file=/tmp/pg-tls/pg_hba.conf`**:
+
+```conf
+# Tracked `infra/compose/pg_hba.conf` (enforced automatically via `-c hba_file=/tmp/pg-tls/pg_hba.conf`)
+# 1. Local Unix socket (`/run/postgresql`): `pg_isready -U pca_relay -d pca_relay` probes readiness
+#    without password auth, while `local all all scram-sha-256` protects interactive local `psql`.
+local   all             all                                     scram-sha-256
+# 2. Unconditionally reject 100% of plaintext non-TLS TCP connections (IPv4 + IPv6)
+hostnossl all           all             0.0.0.0/0               reject
+hostnossl all           all             ::/0                    reject
+# 3. Allow TLS >= 1.2 connections strictly from internal `db_net` (`samenet`) using SCRAM-SHA-256
+hostssl   all           all             samenet                 scram-sha-256
+```
+
+Steps 1.4.1 -> 1.4.2 -> 1.4.3 therefore execute verbatim with zero manual `pg_hba.conf` edits or container reloads.
+
+#### Step 1.4.3 — Bring Up Managed Profile B & Verify Live TLS `>= 1.2` + `pg_hba.conf` Enforcement
 
 ```bash
 # Linux / macOS (bring down BYOR first if binding ports 8080/8081 on same Docker Desktop host)
@@ -154,6 +237,22 @@ docker compose --env-file infra\compose\.env.managed.local `
   -f infra\compose\docker-compose.managed.yml up -d --build
 docker compose --env-file infra\compose\.env.managed.local `
   -f infra\compose\docker-compose.managed.yml ps
+```
+
+Verify active PostgreSQL TLS `>= 1.2` connections and server-side plaintext rejection:
+```bash
+# Confirm active relay-server connections use TLS >= 1.2 (`ssl = t`, `version` TLSv1.2 or TLSv1.3);
+# prompts interactively for SCRAM-SHA-256 password (never pass real passwords via CLI argv!):
+docker compose --env-file infra/compose/.env.managed.local \
+  -f infra/compose/docker-compose.managed.yml exec postgres \
+  psql -U pca_relay -d pca_relay -c \
+  "SELECT datname, usename, ssl, version, cipher FROM pg_stat_ssl JOIN pg_stat_activity USING (pid) WHERE usename = 'pca_relay';"
+
+# Confirm plaintext TCP (`sslmode=disable`) is rejected immediately before auth by `hostnossl all all 0.0.0.0/0 reject`:
+docker compose --env-file infra/compose/.env.managed.local \
+  -f infra/compose/docker-compose.managed.yml exec -T postgres \
+  psql "host=127.0.0.1 port=5432 dbname=pca_relay user=pca_relay sslmode=disable" -c "SELECT 1;"
+# Expected: non-zero exit ("pg_hba.conf rejects connection ... no encryption")
 ```
 
 Validate Prometheus alert rules syntax against [`infra/compose/alerts/slo_rules.yml`](../../infra/compose/alerts/slo_rules.yml):
@@ -182,8 +281,8 @@ curl -sfS http://127.0.0.1:8080/healthz
 # Expected 200 OK: {"status":"live"}
 
 curl -sfS http://127.0.0.1:8080/readyz
-# Expected 200 OK: {"status":"ready","redaction_halt":false,"flags_active_count":...,"db_backend":"sqlite"}
-# On dependency or redaction-halt failure -> 503: {"status":"not_ready","redaction_halt":true|false,...}
+# Expected 200 OK: {"status":"ready","redaction_halt":false,"flags_active_count":...,"db_backend":"sqlite"|"postgres"}
+# On dependency or redaction-halt failure -> 503: {"status":"not_ready","redaction_halt":true|false,...,"db_backend":"sqlite"|"postgres"}
 # Assert ZERO DB URLs, ZERO pubkeys, ZERO member counts, ZERO secrets in response body!
 ```
 *(Legacy aliases `GET /health/live` and `GET /health/ready` remain live and return identical responses.)*
@@ -203,7 +302,7 @@ curl -sfS "http://127.0.0.1:9091/api/v1/query?query=pca_feature_flag_enabled"
 #   pca_ws_active_subscriptions 0
 #   pca_pos_display_active_sessions 0
 #   pca_feature_flag_enabled{flag="FF_BLOSSOM_UPLOADS_ENABLED"} 1
-#   pca_build_info{db_backend="sqlite"} 1
+#   pca_build_info{db_backend="postgres"} 1   # (`"sqlite"` on BYOR SQLite WAL)
 # Assert ZERO pubkeys, ZERO IP addresses, ZERO URLs, ZERO dynamic user labels!
 ```
 Confirm fail-closed metrics bind guard: attempting to launch `relay-server` with `PCA_METRICS_BIND_ADDR=0.0.0.0:9090` (with `PCA_METRICS_ALLOW_PRIVATE_BIND` unset/`false`) or any public routable IP MUST exit non-zero (`RELAY_FAIL_CLOSED_MISCONFIGURED`).
@@ -300,6 +399,22 @@ docker run --rm -i --network=none --read-only --cap-drop=ALL \
 ```
 *(On Windows PowerShell 5.1, replace `$(pwd)` with `${PWD}` and pipe raw binary PDFs via `cmd /c "type clean_static_lesson.pdf | docker compose --env-file infra\compose\.env.byor.local -f infra\compose\docker-compose.byor.yml --profile pdf-worker run --rm -T pdf-sanitizer-worker > sanitized_lesson.pdf"` to avoid PowerShell text-encoding corruption of binary streams.)*
 
+### 1.6 Stage 6 Dual-Storage Parity & Reversible Rollback Drill (`just test-storage-parity` — Closes `OPS-P4S6-04` #3)
+
+While default Stage 3 R3 CI (`just verify-r3-gate` / `SQLX_OFFLINE=true cargo test --workspace --offline`) remains **100% offline** with `0` running PostgreSQL daemon and `0` `.sqlx/` macro cache, **Slice 5.2** activates the portable Stage 6 dual-storage parity gate across Windows PowerShell, macOS, and Linux (`scripts/test_storage_parity.mjs` + `services/relay-server/tests/storage_parity_tests.rs`):
+
+```powershell
+# Run from repository root (Windows PowerShell 5.1, macOS, or Linux — requires Docker running, or pre-set PCA_TEST_POSTGRES_URL)
+just test-storage-parity
+```
+
+**What `just test-storage-parity` Executes & Enforces (`PHASE_5_SLICE_52_DUAL_STORAGE_CONTRACT.md` §4–§5.4):**
+1. **Ephemeral Loopback PostgreSQL 16.8 Lifecycle (`SEC-P5S2-SPEC-05`):** Launches an ephemeral loopback-only `postgres:16.8-alpine` container bound strictly to `127.0.0.1:<port>:5432` (or connects to a pre-provisioned CI `PCA_TEST_POSTGRES_URL`), injects a random ephemeral `POSTGRES_PASSWORD` strictly via child-process `env` (**zero CLI `argv` exposure, zero DSN logging**), enforces **`PCA_REQUIRE_LIVE_POSTGRES=1`** (fail-closed — live Postgres tests can never silently skip), isolates every parallel Rust test in a validated `^test_[a-z0-9_]{1,48}$` schema, and tears down the container cleanly in a `finally` block. *(Set `PCA_POSTGRES_IMAGE=postgres:16.8-alpine@sha256:<RESOLVED_DIGEST>` in Staging/CI to pin the exact manifest digest.)*
+2. **Pillar 1 — Full `NEG-01`–`NEG-18` Wire, Security & Ops Parity:** Executes identical assertions against BOTH file-backed **SQLite WAL** and live **PostgreSQL 16+**: `NIP-42` `±300s` (`NEG-02`), `NIP-29` `h`+`d`-tag ACLs & live revocation (`NEG-13`), `NIP-70`, `NIP-04` ban, `NIP-40`, `NIP-99` A1/A5 caps, Class A/B-1/B-2 Blossom + live DB-level `CHECK (storage_class != 'B-2' OR uploader_pubkey IS NULL)` constraint rejection, Mode A handles / `rename_count_30d` (`INT4`) / `kind:9735` zap dedup, 2nd-screen POS, dynamic `/readyz` & `/metrics` `db_backend` (`"sqlite"` vs. `"postgres"`), file-backed reopen idempotency, all `11+` fail-closed `validate_database_url_policy` bypass & zero-password-echo tests (`SEC-P5S2-SPEC-01`), and a static source scan proving **`0` `.down.sql` references** anywhere under `services/relay-server/src/**`.
+3. **Pillar 2 — Drill-Only Reversible `.down.sql` Migration Rollback Check (`migrations/relay_{postgres,sqlite}/*.down.sql`):** Exercises `0001` -> `0002` -> `N-1` expand-and-contract `0001`-era query compatibility -> `0002.down.sql` -> `0002.up` -> `0001.down.sql` -> `0001` + `0002` + live `CHECK` constraint verification on both engines. **`.down.sql` scripts are strictly for Stage 6 CI & Staging drills and are NEVER embedded or auto-executed in production** (routine `< 60 s` `R3.6` rollback runs binary `N-1` cleanly on expanded schema `N`).
+4. **Pillar 3 — Immutable Tombstone Ledger Non-Resurrection (`NEG-11`):** Seeds & purges an event + Blossom blob, restores a pre-purge snapshot with Tombstone Ledger replay, and asserts **`0` resurrected events, `0` resurrected blobs**, and re-upload rejection on both engines.
+5. **Pillar 4 — Cross-Engine Sovereign Exit Export Round-Trip (`Managed PostgreSQL 16+ -> Fresh BYOR SQLite WAL`):** Exports a full signed `SovereignExportBundle` from live PostgreSQL 16+ and imports it into a fresh BYOR SQLite WAL node (plus reverse sanity check), asserting `100%` BIP-340 Schnorr signatures, `audit_log_chain` hash continuity, `uploader_pubkey == null` on Class B-2, `0` Tombstone/denylist resurrections, and byte-for-byte canonical re-export parity!
+
 ---
 
 ## Track 2 — Sovereign BYOR VPS (`$5–$10/mo`, `1–2 GB` RAM) & Start9 / Umbrel Packaging
@@ -369,7 +484,9 @@ PCA_LOCAL_CURRENCY=KES
 # Persistence (BYOR SQLite WAL — Docker named volume `relay_data` mounted at /var/lib/pca)
 PCA_DATABASE_URL=sqlite:///var/lib/pca/relay.db
 PCA_BIND_ADDR=0.0.0.0:8080
-# Pinned static RFC1918 IP of `caddy` on `edge_net` (restricts forwarded client-IP trust strictly to Caddy)
+# Compose already pins `PCA_TRUSTED_PROXY_IP` directly to Caddy's static `edge_net` IP
+# (`172.29.0.2` in `docker-compose.byor.yml`, `172.30.0.2` in `docker-compose.managed.yml`).
+# Set explicitly ONLY on custom bare-metal / external reverse-proxy topologies (reads rightmost X-Forwarded-For hop only, ignores X-Real-IP):
 # PCA_TRUSTED_PROXY_IP=<CADDY_STATIC_EDGE_NET_IP>
 
 # Mandatory 7-Point Fail-Closed Boot Invariants (NEVER weaken!)
@@ -600,9 +717,9 @@ restic forget --keep-hourly 48 --keep-daily 30 --keep-weekly 13 --prune
 date -u +%s > /var/backups/pca/last_backup_success_unix
 ```
 
-### 3.3 Managed PostgreSQL 16+ WAL Encrypted Backup (`pgBackRest` — Active Slice 5.2+)
+### 3.3 Managed PostgreSQL 16+ WAL Encrypted Backup (`pgBackRest` — Slice 5.2 Active)
 
-Managed Relay-in-a-Box guarantees **`RPO <= 15 min`** via continuous PostgreSQL 16+ WAL archiving + AEAD-encrypted `pgBackRest` (with isolated off-host cipher key `<REDACTED_SECRET>`) plus hourly off-region Garage/S3 Blossom replication:
+Managed Relay-in-a-Box guarantees **`RPO <= 15 min`** via continuous PostgreSQL 16+ WAL archiving + AEAD-encrypted `pgBackRest` (with isolated off-host cipher key `<REDACTED_SECRET>`). In **Slice 5.2**, Managed PostgreSQL stores Blossom media payloads atomically inside PostgreSQL `blossom_blobs.payload` (`BYTEA`), so `pgBackRest` WAL snapshots capture events, governance state, Tombstone Ledger, and Blossom blobs atomically in one consistent point-in-time recovery set (hourly off-region Garage/S3 replication applies to future external object-store Managed topologies):
 
 ```ini
 # /etc/pgbackrest/pgbackrest.conf (excerpt — zero real keys!)
@@ -647,7 +764,7 @@ Execute monthly (and on every disaster recovery or Slice 5.2/5.4 staging drill) 
 3. **Replay Tombstones & Purge Resurrected Artifacts BEFORE Booting Public Traffic:**
    ```sql
    -- Step A: Union latest off-host tombstones & denylist into restored DB
-   -- (SQLite: INSERT OR IGNORE; PostgreSQL: INSERT ... ON CONFLICT DO NOTHING)
+   -- (ANSI SQL on both SQLite 3.46+ & PostgreSQL 16+: INSERT ... ON CONFLICT DO NOTHING)
    -- After loading latest tombstones into backup_tombstone_ledger and hashes into blossom_denylist:
 
    -- Step B: Purge any resurrected Nostr events & linked zap_receipt_payments
@@ -667,7 +784,7 @@ Execute monthly (and on every disaster recovery or Slice 5.2/5.4 staging drill) 
     )
        OR lower(sha256) IN (SELECT lower(sha256) FROM blossom_denylist);
    ```
-   In Slice 5.1 BYOR SQLite WAL, Blossom media payloads live atomically inside `relay.db`'s `blossom_blobs` table, so Step C purges both metadata and blob bytes atomically (no separate `/var/lib/pca/blossom` directory exists). For future external object-store Managed topologies (Garage/S3), also delete any Garage/S3 objects matching any `artifact_type='blob'` tombstone or `blossom_denylist` hash!
+   In Slice 5.1/5.2, Blossom media payloads live atomically inside `blossom_blobs.payload` (`relay.db` on BYOR SQLite WAL, `BYTEA` on Managed PostgreSQL 16+), so Step C purges both metadata and blob bytes atomically (no separate `/var/lib/pca/blossom` directory exists). For future external object-store Managed topologies (Garage/S3), also delete any Garage/S3 objects matching any `artifact_type='blob'` tombstone or `blossom_denylist` hash!
 4. **Blocking Post-Replay Verification Assertions (ALL Must Return `0`):**
    ```sql
    -- 1. Zero resurrected events (MUST == 0)
@@ -694,7 +811,7 @@ Every community retains zero-lock-in exit portability per [`PHASE_2_INTEGRATION_
 
 #### Canonical Export Bundle Contents & Fail-Closed Import Verification
 Triggered by the Community `owner` via `NIP-98` authenticated request (`<= 4` exports/`24h`, max `1 / 6h`; signed download URL `15 min` TTL, refreshable within `24h`, HTTP `Range` resumable):
-- **`manifest.json` + `manifest.sig`** (Nostr `kind:30078`, `d`-tag `sovereign-export:<community_slug>`, `content: "sovereign-exit-manifest-v1"`, single `manifest_sha256` tag signed by `owner_pubkey` / Relay key; verified via BIP-340 Schnorr in [`sovereign_export.rs:524-547`](../../services/relay-server/src/sovereign_export.rs#L524-L547)).
+- **`manifest.json` + `manifest.sig`** (Nostr `kind:30078`, `d`-tag `sovereign-export:<community_slug>`, `content: "sovereign-exit-manifest-v1"`, single `manifest_sha256` tag signed by `owner_pubkey` / Relay key; verified via BIP-340 Schnorr in [`sovereign_export.rs:659-683`](../../services/relay-server/src/sovereign_export.rs#L659-L683)).
 - **`events.jsonl`** (deterministic `(created_at ASC, id ASC)` order; excludes `kind:22242`/`27235`, tombstoned IDs, and expired `NIP-40` events; `100%` BIP-340 Schnorr signatures, `NIP-04`/`NIP-70` scope, Zero-GPS, and `kind:9735` channel-scope/relay bindings verified on import).
 - **`blossom/<sha256>` + `blossom_index.json`** (`SHA-256` + `size_bytes` + MIME allowlist verified byte-for-byte; **`uploader_pubkey: null` strictly enforced on all Class B-2 blobs**).
 - **`denylist_sha256.json` + `tombstones`** (unioned with target DB tombstones/denylist; any pre-existing target rows matching imported tombstones are purged with `0` resurrections).
@@ -753,7 +870,7 @@ if ($LASTEXITCODE -ne 0) { throw "BLOCKED: slo_rules.yml validation failed" }
 *(Linux/macOS `sh`: run under `set -eu` and swap `${PWD}\...` for `$(pwd)/...`.)*
 
 ### 4.2 Phase-Gated Additional Pre-Flight Checks (Slices 5.2–5.4)
-- **Slice 5.2+ (Dual-Storage Parity):** `just test-storage-parity` (`Exit 0` across SQLite WAL + live PostgreSQL 16+ `NEG-01`–`NEG-18`, up/down rollback drill, Tombstone `0`-resurrection, Postgres -> BYOR SQLite Sovereign Export round-trip, jailed PDF/EICAR `NEG-04B`, and `>= 500` WS `1 vCPU/1 GB` BYOR bench).
+- **Slice 5.2 Active (Dual-Storage Parity — Closes `OPS-P4S6-04` #3):** `just test-storage-parity` (`Exit 0` across file-backed SQLite WAL + ephemeral loopback `postgres:16.8-alpine` with `PCA_REQUIRE_LIVE_POSTGRES=1`: `NEG-01`–`NEG-18`, drill-only `.down.sql` up/`N-1`/down/up rollback check, `0` `.down.sql` references in `services/relay-server/src/**`, Tombstone `0`-resurrection, and Managed PostgreSQL 16+ -> BYOR SQLite Sovereign Exit Export round-trip; compose alongside Stage 6 jailed PDF/EICAR `NEG-04B` & `>= 500` WS `1 vCPU/1 GB` BYOR bench).
 - **Slice 5.3+ (Opt-In Live Features):** `just check-spark-bitcoin-only` (`SEC-P3-05`: `0` non-Bitcoin/EVM/stablecoin features), `cargo deny check advisories licenses bans sources --locked`, and `0` committed `PCA_BREEZ_API_KEY` literals (`CR-P3-07`).
 - **Slice 5.4 (Live Remote CI & Reproducible APK):** Live remote `.github/workflows/ci.yml` green across Jobs 1–3, clean-room `--network=none` dual-container `SHA-256(A) == SHA-256(B)` FOSS APK diff, and offline hardware release signing ceremony.
 
@@ -762,8 +879,9 @@ if ($LASTEXITCODE -ne 0) { throw "BLOCKED: slo_rules.yml validation failed" }
 | Mandatory Gate (`DEPLOYMENT_AND_ROLLBACK_BASELINE.md` §4) | Command / Evidence Reference | Required Verifier | Status |
 |---|---|---|---|
 | `just verify-r3-gate` (`Exit 0`, `3/3` zero-flake offline) | Local / CI Job 1–3 transcript | `qa-strategist` | `[ ] PASS` |
+| `just test-storage-parity` (`Exit 0`, SQLite WAL + live PostgreSQL 16+) | Stage 6 dual-storage parity, `.down.sql` drill & Postgres -> SQLite Sovereign Exit (`OPS-P4S6-04` #3) | `qa-strategist`, `architect`, `deploy-ops` | `[ ] PASS` |
 | `just verify-web-build-sri` + `node --test scripts/verify_web_sri_and_csp.test.mjs` (`Exit 0`) | SRI hash & CSP audit output (`OPS-P4S6-04` #4) | `qa-strategist`, `security-auditor` | `[ ] PASS` |
-| Caddyfile (`Caddyfile`, `Caddyfile.local`) + `slo_rules.yml` + `@sha256:` image digests | Validation & `imagetools inspect` output | `deploy-ops`, `security-auditor` | `[ ] PASS` |
+| Caddyfile (`Caddyfile`, `Caddyfile.local`) + Managed PG TLS/`pg_hba.conf` + `slo_rules.yml` + `@sha256:` image digests | Validation, TLS `>= 1.2` & `imagetools inspect` output | `deploy-ops`, `security-auditor` | `[ ] PASS` |
 | Independent Code Review Gate | Diff & ADR compliance audit | `code-reviewer` | `[ ] PASS` |
 | Independent Security Audit Gate | SAST, secrets, CSP, R3.3 redaction, `NEG-02` | `security-auditor` | `[ ] PASS` |
 | Staging Soak (`24h`–`72h`) & Timed `< 60 s` Rollback Drill | [`CANARY_SLO_AND_ROLLBACK_RUNBOOK.md`](CANARY_SLO_AND_ROLLBACK_RUNBOOK.md) §5.4 | `deploy-ops`, `qa-strategist` | `[ ] PASS` |

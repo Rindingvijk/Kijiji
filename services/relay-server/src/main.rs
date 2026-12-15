@@ -10,11 +10,12 @@ use core_protocol_engine::nip42::RelayBootConfig;
 use core_redaction::RedactionGate;
 use core_types::{DirectoryCard7Fields, ErrorCode};
 use relay_server::{
+    db::{init_relay_db_pool, validate_database_url_policy},
     startup_preflight::{
         parse_feature_flags_env_config, parse_lnurl_env_config, parse_metrics_bind_addr,
         parse_trusted_proxy_ip, RelayServerConfig,
     },
-    ws_transport::{build_metrics_router, build_router, init_sqlite_pool, RelayAppState},
+    ws_transport::{build_metrics_router, build_router, RelayAppState},
 };
 use std::env;
 use std::io::Write;
@@ -224,22 +225,19 @@ async fn main() -> ExitCode {
         },
     };
 
-    // SEC-P4S1-12 & CR-P4S1-09: Refuse to boot with unset or ephemeral `:memory:` DB in production!
-    let Ok(db_url) = env::var("PCA_DATABASE_URL") else {
+    // SEC-P4S1-12, CR-P4S1-09 & SEC-P5S2-SPEC-01: Refuse to boot pre-DB/pre-bind on missing,
+    // non-UTF-8, ephemeral SQLite :memory:, or non-loopback PostgreSQL without strict TLS (zero raw echo!)
+    let Some(db_url) = get_env_fail_closed("PCA_DATABASE_URL") else {
         emit_boot_error(
             ErrorCode::RelayFailClosedMisconfigured,
             "PCA_DATABASE_URL is required (ephemeral in-memory DB forbidden in production)",
         );
         return ExitCode::FAILURE;
     };
-    let db_url_lower = db_url.to_ascii_lowercase();
-    if db_url.trim().is_empty()
-        || db_url_lower.contains(":memory:")
-        || db_url_lower.contains("mode=memory")
-    {
+    if let Err(e) = validate_database_url_policy(&db_url, "boot") {
         emit_boot_error(
-            ErrorCode::RelayFailClosedMisconfigured,
-            "ephemeral SQLite :memory: / mode=memory URL forbidden in production binary",
+            e.code,
+            "invalid PCA_DATABASE_URL policy (ephemeral SQLite :memory: or insecure non-loopback PostgreSQL rejected)",
         );
         return ExitCode::FAILURE;
     }
@@ -332,10 +330,10 @@ async fn main() -> ExitCode {
         lnurl_max_sendable_msats: parsed_lnurl.max_sendable_msats,
     };
 
-    let pool = match init_sqlite_pool(&db_url).await {
+    let pool = match init_relay_db_pool(&db_url, "boot").await {
         Ok(p) => p,
         Err(e) => {
-            emit_boot_error(e.code, "failed initializing SQLite WAL pool");
+            emit_boot_error(e.code, "failed initializing relay database pool");
             return ExitCode::FAILURE;
         }
     };

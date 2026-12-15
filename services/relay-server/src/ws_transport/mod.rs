@@ -11,7 +11,9 @@
 //!   `NIP-40` expiration persistence/filtering, `kind:1059` ephemeral gift-wrap + single-recipient isolation,
 //!   bounded WS channels (`64`), max WS frame (`64 KiB`), RAII socket-counter drop guard, and race-free backfill!
 
+pub use crate::db::init_sqlite_pool;
 use crate::{
+    db::{BindParam, RelayDbPool, RelayRow},
     live_revocation::LiveSubscriptionRegistry,
     sovereign_export::parse_nip40_expiration,
     startup_preflight::{
@@ -71,25 +73,16 @@ use core_types::{
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-    QueryBuilder, Row, Sqlite, SqlitePool,
-};
+use sqlx::{Postgres, QueryBuilder, Sqlite};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
-use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
 use tokio::sync::mpsc;
-
-const INITIAL_SCHEMA_SQL: &str =
-    include_str!("../../../../migrations/relay_sqlite/0001_initial_schema.sql");
-const SLICE5_MIGRATION_SQL: &str =
-    include_str!("../../../../migrations/relay_sqlite/0002_handles_profiles_and_zaps.sql");
 
 /// Hard WS frame size ceiling (`64 KiB`, `SEC-P4S1-09`).
 const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
@@ -507,7 +500,7 @@ impl RelayMetrics {
 
 /// Shared server state for the Community Relay + Embedded Blossom router.
 pub struct RelayAppState {
-    pub pool: SqlitePool,
+    pub pool: RelayDbPool,
     pub config: RelayServerConfig,
     pub blossom_host: String,
     pub relay_https_origin: String,
@@ -548,7 +541,7 @@ impl RelayAppState {
     /// Runs the 7-point fail-closed boot preflight, bootstraps `owner_pubkey_hex64` if DB is fresh
     /// (`CR-P4S1-09`), and populates the unified live ACL registry using default runtime `FF_*` flags.
     pub async fn try_new(
-        pool: SqlitePool,
+        pool: impl Into<RelayDbPool>,
         config: RelayServerConfig,
         clock: Arc<dyn ClockPort>,
         entropy: Arc<dyn EntropyPort>,
@@ -568,7 +561,7 @@ impl RelayAppState {
 
     /// Runs fail-closed boot preflight with explicit parsed [`RelayFeatureFlagsConfig`] and a fresh [`RedactionGate`].
     pub async fn try_new_with_flags(
-        pool: SqlitePool,
+        pool: impl Into<RelayDbPool>,
         config: RelayServerConfig,
         feature_flags: RelayFeatureFlagsConfig,
         clock: Arc<dyn ClockPort>,
@@ -591,7 +584,7 @@ impl RelayAppState {
     /// (defaults to loopback-only `X-Forwarded-For` trust: `trusted_proxy_ip = None`).
     #[allow(clippy::too_many_arguments)]
     pub async fn try_new_with_flags_and_redaction(
-        pool: SqlitePool,
+        pool: impl Into<RelayDbPool>,
         config: RelayServerConfig,
         feature_flags: RelayFeatureFlagsConfig,
         redaction_gate: Arc<RedactionGate>,
@@ -616,7 +609,7 @@ impl RelayAppState {
     /// `trusted_proxy_ip` (`SEC-P5S1-02`, validated fail-closed), and shared [`RedactionGate`].
     #[allow(clippy::too_many_arguments)]
     pub async fn try_new_with_ops(
-        pool: SqlitePool,
+        pool: impl Into<RelayDbPool>,
         config: RelayServerConfig,
         feature_flags: RelayFeatureFlagsConfig,
         trusted_proxy_ip: Option<IpAddr>,
@@ -625,6 +618,7 @@ impl RelayAppState {
         entropy: Arc<dyn EntropyPort>,
         trace_id: &str,
     ) -> Result<Arc<Self>, DomainError> {
+        let pool = pool.into();
         if let Some(ip) = trusted_proxy_ip {
             validate_trusted_proxy_ip(ip, trace_id)?;
         }
@@ -660,8 +654,9 @@ impl RelayAppState {
         });
 
         // Bootstrap configured OWNER_PUBKEY when starting on an empty community_members table (`CR-P4S1-09`)
-        let member_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM community_members")
-            .fetch_one(&state.pool)
+        let member_count = state
+            .pool
+            .fetch_scalar_i64("SELECT COUNT(*) FROM community_members", &[])
             .await
             .map_err(|_| {
                 DomainError::new(
@@ -773,7 +768,8 @@ impl RelayAppState {
             "# HELP pca_build_info Static relay build and storage backend metadata (zero PII or secrets)."
         );
         let _ = writeln!(out, "# TYPE pca_build_info gauge");
-        let _ = writeln!(out, "pca_build_info{{db_backend=\"sqlite\"}} 1");
+        let db_backend = self.pool.backend_name();
+        let _ = writeln!(out, "pca_build_info{{db_backend=\"{db_backend}\"}} 1");
         out
     }
 
@@ -1006,34 +1002,36 @@ impl RelayAppState {
                 trace_id,
             )
         })?;
-        sqlx::query(
-            "INSERT INTO community_members \
-             (pubkey_hex64, roles_json, enrolled_cohorts_json, pinned_payout_target, delegated_shop_pubkey, admitted_at_unix, updated_at_unix, is_banned) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7) \
-             ON CONFLICT(pubkey_hex64) DO UPDATE SET \
-             roles_json = excluded.roles_json, \
-             enrolled_cohorts_json = excluded.enrolled_cohorts_json, \
-             pinned_payout_target = COALESCE(excluded.pinned_payout_target, community_members.pinned_payout_target), \
-             delegated_shop_pubkey = COALESCE(excluded.delegated_shop_pubkey, community_members.delegated_shop_pubkey), \
-             updated_at_unix = excluded.updated_at_unix, \
-             is_banned = excluded.is_banned",
-        )
-        .bind(pubkey_hex64)
-        .bind(roles_json)
-        .bind(cohorts_json)
-        .bind(pinned_payout_target)
-        .bind(delegated_shop_pubkey)
-        .bind(now)
-        .bind(if is_banned { 1i64 } else { 0i64 })
-        .execute(&self.pool)
-        .await
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::RelayMembershipDenied,
-                "relay-server::ws_transport",
-                trace_id,
+        self.pool
+            .execute(
+                "INSERT INTO community_members \
+                 (pubkey_hex64, roles_json, enrolled_cohorts_json, pinned_payout_target, delegated_shop_pubkey, admitted_at_unix, updated_at_unix, is_banned) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7) \
+                 ON CONFLICT(pubkey_hex64) DO UPDATE SET \
+                 roles_json = excluded.roles_json, \
+                 enrolled_cohorts_json = excluded.enrolled_cohorts_json, \
+                 pinned_payout_target = COALESCE(excluded.pinned_payout_target, community_members.pinned_payout_target), \
+                 delegated_shop_pubkey = COALESCE(excluded.delegated_shop_pubkey, community_members.delegated_shop_pubkey), \
+                 updated_at_unix = excluded.updated_at_unix, \
+                 is_banned = excluded.is_banned",
+                &[
+                    BindParam::Text(pubkey_hex64),
+                    BindParam::Text(&roles_json),
+                    BindParam::Text(&cohorts_json),
+                    BindParam::OptText(pinned_payout_target),
+                    BindParam::OptText(delegated_shop_pubkey),
+                    BindParam::I64(now),
+                    BindParam::I32(i32::from(is_banned)),
+                ],
             )
-        })?;
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayMembershipDenied,
+                    "relay-server::ws_transport",
+                    trace_id,
+                )
+            })?;
 
         let next_acl = if is_banned || roles.is_empty() {
             None
@@ -1092,30 +1090,32 @@ impl RelayAppState {
                 trace_id,
             )
         })?;
-        sqlx::query(
-            "INSERT INTO community_members \
-             (pubkey_hex64, roles_json, enrolled_cohorts_json, admitted_at_unix, updated_at_unix, is_banned) \
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5) \
-             ON CONFLICT(pubkey_hex64) DO UPDATE SET \
-             roles_json = excluded.roles_json, \
-             enrolled_cohorts_json = excluded.enrolled_cohorts_json, \
-             updated_at_unix = excluded.updated_at_unix, \
-             is_banned = excluded.is_banned",
-        )
-        .bind(pubkey_hex64)
-        .bind(roles_json)
-        .bind(cohorts_json)
-        .bind(now)
-        .bind(if is_banned { 1i64 } else { 0i64 })
-        .execute(&self.pool)
-        .await
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::RelayMembershipDenied,
-                "relay-server::ws_transport",
-                trace_id,
+        self.pool
+            .execute(
+                "INSERT INTO community_members \
+                 (pubkey_hex64, roles_json, enrolled_cohorts_json, admitted_at_unix, updated_at_unix, is_banned) \
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5) \
+                 ON CONFLICT(pubkey_hex64) DO UPDATE SET \
+                 roles_json = excluded.roles_json, \
+                 enrolled_cohorts_json = excluded.enrolled_cohorts_json, \
+                 updated_at_unix = excluded.updated_at_unix, \
+                 is_banned = excluded.is_banned",
+                &[
+                    BindParam::Text(pubkey_hex64),
+                    BindParam::Text(&roles_json),
+                    BindParam::Text(&cohorts_json),
+                    BindParam::I64(now),
+                    BindParam::I32(i32::from(is_banned)),
+                ],
             )
-        })?;
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayMembershipDenied,
+                    "relay-server::ws_transport",
+                    trace_id,
+                )
+            })?;
 
         let next_acl = if is_banned || new_roles.is_empty() {
             None
@@ -1138,22 +1138,31 @@ impl RelayAppState {
     }
 
     async fn load_all_members_into_registry(&self, trace_id: &str) -> Result<(), DomainError> {
-        let rows = sqlx::query(
-            "SELECT pubkey_hex64, roles_json, enrolled_cohorts_json, is_banned FROM community_members",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::RelayFailClosedMisconfigured,
-                "relay-server::ws_transport",
-                trace_id,
+        let rows = self
+            .pool
+            .fetch_all(
+                "SELECT pubkey_hex64, roles_json, enrolled_cohorts_json, is_banned FROM community_members",
+                &[],
             )
-        })?;
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::ws_transport",
+                    trace_id,
+                )
+            })?;
 
         for row in rows {
-            let is_banned: i64 = row.get("is_banned");
-            let pk: String = row.get("pubkey_hex64");
+            let decode_err = |_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::ws_transport",
+                    trace_id,
+                )
+            };
+            let is_banned = row.try_get_i32("is_banned").map_err(decode_err)?;
+            let pk = row.try_get_string("pubkey_hex64").map_err(decode_err)?;
             // SEC-P4S6-SPEC-06: Fail closed at boot if an existing human community_members row
             // collides with the configured non-human LNURL signer or Mode A publisher pubkey!
             if self.is_configured_lnurl_service_pubkey(&pk) {
@@ -1175,8 +1184,10 @@ impl RelayAppState {
                 );
                 continue;
             }
-            let roles_json: String = row.get("roles_json");
-            let cohorts_json: String = row.get("enrolled_cohorts_json");
+            let roles_json = row.try_get_string("roles_json").map_err(decode_err)?;
+            let cohorts_json = row
+                .try_get_string("enrolled_cohorts_json")
+                .map_err(decode_err)?;
             let roles: Vec<CommunityRole> = serde_json::from_str(&roles_json).map_err(|_| {
                 DomainError::new(
                     ErrorCode::RelayFailClosedMisconfigured,
@@ -1220,59 +1231,95 @@ impl RelayAppState {
         signer_pk: &str,
         signer_roles: &[CommunityRole],
     ) -> Result<(Option<String>, Option<String>, bool), DomainError> {
-        let row = sqlx::query(
-            "SELECT pinned_payout_target, delegated_shop_pubkey FROM community_members \
-             WHERE pubkey_hex64 = ?1 AND is_banned = 0 LIMIT 1",
-        )
-        .bind(signer_pk)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::RelayMembershipDenied,
-                "relay-server::ws_transport",
-                "nip99-pin",
+        let row = self
+            .pool
+            .fetch_optional(
+                "SELECT pinned_payout_target, delegated_shop_pubkey FROM community_members \
+                 WHERE pubkey_hex64 = ?1 AND is_banned = 0 LIMIT 1",
+                &[BindParam::Text(signer_pk)],
             )
-        })?;
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayMembershipDenied,
+                    "relay-server::ws_transport",
+                    "nip99-pin",
+                )
+            })?;
         let Some(row) = row else {
             return Ok((None, None, false));
         };
 
         if signer_roles.contains(&CommunityRole::VerifiedMerchant) {
-            let pin: Option<String> = row.get("pinned_payout_target");
+            let pin = row.try_get_opt_string("pinned_payout_target").map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayMembershipDenied,
+                    "relay-server::ws_transport",
+                    "nip99-pin",
+                )
+            })?;
             return Ok((pin, Some(signer_pk.to_string()), true));
         }
 
         if signer_roles.contains(&CommunityRole::ShopManager) {
-            let shop_pk: Option<String> = row.get("delegated_shop_pubkey");
+            let shop_pk = row
+                .try_get_opt_string("delegated_shop_pubkey")
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::MerchantDelegationRevoked,
+                        "relay-server::ws_transport",
+                        "nip99-owner-pin",
+                    )
+                })?;
             let Some(owner_pk) = shop_pk else {
                 return Ok((None, None, false));
             };
-            let owner_row = sqlx::query(
-                "SELECT roles_json, pinned_payout_target, is_banned FROM community_members \
-                 WHERE pubkey_hex64 = ?1 LIMIT 1",
-            )
-            .bind(&owner_pk)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|_| {
+            let owner_row = self
+                .pool
+                .fetch_optional(
+                    "SELECT roles_json, pinned_payout_target, is_banned FROM community_members \
+                     WHERE pubkey_hex64 = ?1 LIMIT 1",
+                    &[BindParam::Text(&owner_pk)],
+                )
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::MerchantDelegationRevoked,
+                        "relay-server::ws_transport",
+                        "nip99-owner-pin",
+                    )
+                })?;
+            let Some(owner_row) = owner_row else {
+                return Ok((None, None, false));
+            };
+            let banned = owner_row.try_get_i32("is_banned").map_err(|_| {
                 DomainError::new(
                     ErrorCode::MerchantDelegationRevoked,
                     "relay-server::ws_transport",
                     "nip99-owner-pin",
                 )
             })?;
-            let Some(owner_row) = owner_row else {
-                return Ok((None, None, false));
-            };
-            let banned: i64 = owner_row.get("is_banned");
-            let owner_roles_json: String = owner_row.get("roles_json");
+            let owner_roles_json = owner_row.try_get_string("roles_json").map_err(|_| {
+                DomainError::new(
+                    ErrorCode::MerchantDelegationRevoked,
+                    "relay-server::ws_transport",
+                    "nip99-owner-pin",
+                )
+            })?;
             let owner_roles: Vec<CommunityRole> =
                 serde_json::from_str(&owner_roles_json).unwrap_or_default();
             if banned != 0 || !owner_roles.contains(&CommunityRole::VerifiedMerchant) {
                 return Ok((None, None, false));
             }
-            let pin: Option<String> = owner_row.get("pinned_payout_target");
+            let pin = owner_row
+                .try_get_opt_string("pinned_payout_target")
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::MerchantDelegationRevoked,
+                        "relay-server::ws_transport",
+                        "nip99-owner-pin",
+                    )
+                })?;
             let has_pin = pin.is_some();
             return Ok((pin, Some(owner_pk), has_pin));
         }
@@ -1287,23 +1334,28 @@ impl RelayAppState {
     /// - For `ShopManager` / `CashierPos`, verifies non-null `delegated_shop_pubkey` pointing to an
     ///   active, non-banned `VerifiedMerchant` owner (`ErrorCode::MerchantDelegationRevoked` on failure).
     async fn resolve_active_pos_shop_pubkey(&self, caller_pk: &str) -> Result<String, ErrorCode> {
-        let row = sqlx::query(
-            "SELECT roles_json, delegated_shop_pubkey, is_banned FROM community_members \
-             WHERE pubkey_hex64 = ?1 LIMIT 1",
-        )
-        .bind(caller_pk)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| ErrorCode::RelayUnreachable)?;
+        let row = self
+            .pool
+            .fetch_optional(
+                "SELECT roles_json, delegated_shop_pubkey, is_banned FROM community_members \
+                 WHERE pubkey_hex64 = ?1 LIMIT 1",
+                &[BindParam::Text(caller_pk)],
+            )
+            .await
+            .map_err(|_| ErrorCode::RelayUnreachable)?;
 
         let Some(row) = row else {
             return Err(ErrorCode::RelayMembershipDenied);
         };
-        let is_banned: i64 = row.get("is_banned");
+        let is_banned = row
+            .try_get_i32("is_banned")
+            .map_err(|_| ErrorCode::RelayUnreachable)?;
         if is_banned != 0 {
             return Err(ErrorCode::RelayMembershipDenied);
         }
-        let roles_json: String = row.get("roles_json");
+        let roles_json = row
+            .try_get_string("roles_json")
+            .map_err(|_| ErrorCode::RelayUnreachable)?;
         let roles: Vec<CommunityRole> =
             serde_json::from_str(&roles_json).map_err(|_| ErrorCode::RelayMembershipDenied)?;
 
@@ -1316,7 +1368,9 @@ impl RelayAppState {
         }
 
         // Delegated `ShopManager` or `CashierPos`: must reference an active non-banned `VerifiedMerchant`!
-        let delegated_shop: Option<String> = row.get("delegated_shop_pubkey");
+        let delegated_shop = row
+            .try_get_opt_string("delegated_shop_pubkey")
+            .map_err(|_| ErrorCode::RelayUnreachable)?;
         let Some(shop_pk) = delegated_shop.filter(|pk| is_canonical_hex64(pk)) else {
             return Err(ErrorCode::MerchantDelegationRevoked);
         };
@@ -1327,20 +1381,25 @@ impl RelayAppState {
     }
 
     async fn is_active_verified_merchant(&self, pubkey_hex64: &str) -> bool {
-        let Ok(Some(row)) = sqlx::query(
-            "SELECT roles_json, is_banned FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
-        )
-        .bind(pubkey_hex64)
-        .fetch_optional(&self.pool)
-        .await
+        let Ok(Some(row)) = self
+            .pool
+            .fetch_optional(
+                "SELECT roles_json, is_banned FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
+                &[BindParam::Text(pubkey_hex64)],
+            )
+            .await
         else {
             return false;
         };
-        let is_banned: i64 = row.get("is_banned");
+        let Ok(is_banned) = row.try_get_i32("is_banned") else {
+            return false;
+        };
         if is_banned != 0 {
             return false;
         }
-        let roles_json: String = row.get("roles_json");
+        let Ok(roles_json) = row.try_get_string("roles_json") else {
+            return false;
+        };
         let Ok(roles) = serde_json::from_str::<Vec<CommunityRole>>(&roles_json) else {
             return false;
         };
@@ -1356,28 +1415,35 @@ impl RelayAppState {
         if creator_pk == shop_pk {
             return true;
         }
-        let Ok(Some(row)) = sqlx::query(
-            "SELECT roles_json, delegated_shop_pubkey, is_banned FROM community_members \
-             WHERE pubkey_hex64 = ?1 LIMIT 1",
-        )
-        .bind(creator_pk)
-        .fetch_optional(&self.pool)
-        .await
+        let Ok(Some(row)) = self
+            .pool
+            .fetch_optional(
+                "SELECT roles_json, delegated_shop_pubkey, is_banned FROM community_members \
+                 WHERE pubkey_hex64 = ?1 LIMIT 1",
+                &[BindParam::Text(creator_pk)],
+            )
+            .await
         else {
             return false;
         };
-        let is_banned: i64 = row.get("is_banned");
+        let Ok(is_banned) = row.try_get_i32("is_banned") else {
+            return false;
+        };
         if is_banned != 0 {
             return false;
         }
-        let roles_json: String = row.get("roles_json");
+        let Ok(roles_json) = row.try_get_string("roles_json") else {
+            return false;
+        };
         let Ok(roles) = serde_json::from_str::<Vec<CommunityRole>>(&roles_json) else {
             return false;
         };
         if !roles.iter().any(|r| r.is_merchant_staff()) {
             return false;
         }
-        let delegated_shop: Option<String> = row.get("delegated_shop_pubkey");
+        let Ok(delegated_shop) = row.try_get_opt_string("delegated_shop_pubkey") else {
+            return false;
+        };
         delegated_shop.as_deref() == Some(shop_pk)
     }
 
@@ -1425,35 +1491,45 @@ impl RelayAppState {
         }
     }
 
-    /// Runs deterministic server-side `90d` Class B-2 Hard-TTL GC inside a single atomic SQLite
+    /// Runs deterministic server-side `90d` Class B-2 Hard-TTL GC inside a single atomic
     /// transaction (`CR-P4S1-01`, `SEC-P3-01`, `0` swallowed SQL errors!).
     pub async fn run_class_b2_hard_ttl_gc(&self, trace_id: &str) -> Result<u64, DomainError> {
         let now = self.clock.now_unix();
-        let rows = sqlx::query(
-            "SELECT sha256, created_at_unix FROM blossom_blobs WHERE storage_class = 'B-2'",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::BlossomQuotaExceeded,
-                "relay-server::blossom_gc",
-                trace_id,
+        let rows = self
+            .pool
+            .fetch_all(
+                "SELECT sha256, created_at_unix FROM blossom_blobs WHERE storage_class = 'B-2'",
+                &[],
             )
-        })?;
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::BlossomQuotaExceeded,
+                    "relay-server::blossom_gc",
+                    trace_id,
+                )
+            })?;
 
-        let expired_shas: Vec<String> = rows
-            .into_iter()
-            .filter_map(|row| {
-                let sha: String = row.get("sha256");
-                let created_at: i64 = row.get("created_at_unix");
-                if is_class_b2_hard_ttl_expired(created_at, now) {
-                    Some(sha)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let mut expired_shas = Vec::new();
+        for row in rows {
+            let sha = row.try_get_string("sha256").map_err(|_| {
+                DomainError::new(
+                    ErrorCode::BlossomQuotaExceeded,
+                    "relay-server::blossom_gc",
+                    trace_id,
+                )
+            })?;
+            let created_at = row.try_get_i64("created_at_unix").map_err(|_| {
+                DomainError::new(
+                    ErrorCode::BlossomQuotaExceeded,
+                    "relay-server::blossom_gc",
+                    trace_id,
+                )
+            })?;
+            if is_class_b2_hard_ttl_expired(created_at, now) {
+                expired_shas.push(sha);
+            }
+        }
 
         if expired_shas.is_empty() {
             return Ok(0);
@@ -1468,17 +1544,18 @@ impl RelayAppState {
         })?;
 
         for sha in &expired_shas {
-            sqlx::query("DELETE FROM blossom_blobs WHERE sha256 = ?1")
-                .bind(sha)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| {
-                    DomainError::new(
-                        ErrorCode::BlossomQuotaExceeded,
-                        "relay-server::blossom_gc",
-                        trace_id,
-                    )
-                })?;
+            tx.execute(
+                "DELETE FROM blossom_blobs WHERE sha256 = ?1",
+                &[BindParam::Text(sha)],
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::BlossomQuotaExceeded,
+                    "relay-server::blossom_gc",
+                    trace_id,
+                )
+            })?;
             record_tombstone_in_tx(
                 &mut tx,
                 TombstoneArtifactType::Blob,
@@ -1501,7 +1578,7 @@ impl RelayAppState {
     }
 
     /// Atomically adds a SHA-256 hash to permanent deny-list, physically deletes blob, and records
-    /// a tombstone inside ONE SQLite transaction (`CR-P4S1-01`, `BUD-09`, `0` swallowed errors!).
+    /// a tombstone inside ONE transaction (`CR-P4S1-01`, `BUD-09`, `0` swallowed errors!).
     pub async fn denylist_and_purge_blob(
         &self,
         sha256: &str,
@@ -1525,14 +1602,16 @@ impl RelayAppState {
             )
         })?;
 
-        sqlx::query(
-            "INSERT OR IGNORE INTO blossom_denylist (sha256, reason_code, added_at_unix) \
-             VALUES (?1, ?2, ?3)",
+        tx.execute(
+            "INSERT INTO blossom_denylist (sha256, reason_code, added_at_unix) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT (sha256) DO NOTHING",
+            &[
+                BindParam::Text(&norm_sha),
+                BindParam::Text(reason_code),
+                BindParam::I64(now),
+            ],
         )
-        .bind(&norm_sha)
-        .bind(reason_code)
-        .bind(now)
-        .execute(&mut *tx)
         .await
         .map_err(|_| {
             DomainError::new(
@@ -1541,17 +1620,18 @@ impl RelayAppState {
                 trace_id,
             )
         })?;
-        sqlx::query("DELETE FROM blossom_blobs WHERE lower(sha256) = ?1")
-            .bind(&norm_sha)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| {
-                DomainError::new(
-                    ErrorCode::BlossomHashDenylisted,
-                    "relay-server::blossom",
-                    trace_id,
-                )
-            })?;
+        tx.execute(
+            "DELETE FROM blossom_blobs WHERE lower(sha256) = ?1",
+            &[BindParam::Text(&norm_sha)],
+        )
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::BlossomHashDenylisted,
+                "relay-server::blossom",
+                trace_id,
+            )
+        })?;
         record_tombstone_in_tx(
             &mut tx,
             TombstoneArtifactType::Blob,
@@ -1625,20 +1705,20 @@ impl RelayAppState {
             )
         })?;
 
-        let existing = sqlx::query(
-            "SELECT storage_class, mime, uploader_pubkey, scan_status, created_at_unix \
-             FROM blossom_blobs WHERE sha256 = ?1 LIMIT 1",
-        )
-        .bind(&orig_sha)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::RelayUnreachable,
-                "relay-server::blossom_pdf_promote",
-                trace_id,
+        let existing = tx
+            .fetch_optional(
+                "SELECT storage_class, mime, uploader_pubkey, scan_status, created_at_unix \
+                 FROM blossom_blobs WHERE sha256 = ?1 LIMIT 1",
+                &[BindParam::Text(&orig_sha)],
             )
-        })?;
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "relay-server::blossom_pdf_promote",
+                    trace_id,
+                )
+            })?;
         let Some(row) = existing else {
             return Err(DomainError::new(
                 ErrorCode::BlossomHashMismatch,
@@ -1646,9 +1726,16 @@ impl RelayAppState {
                 trace_id,
             ));
         };
-        let storage_class: String = row.get("storage_class");
-        let mime: String = row.get("mime");
-        let scan_status: String = row.get("scan_status");
+        let decode_err = |_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            )
+        };
+        let storage_class = row.try_get_string("storage_class").map_err(decode_err)?;
+        let mime = row.try_get_string("mime").map_err(decode_err)?;
+        let scan_status = row.try_get_string("scan_status").map_err(decode_err)?;
         if mime != "application/pdf" || scan_status != "QUARANTINED" || storage_class == "B-2" {
             return Err(DomainError::new(
                 ErrorCode::BlossomMimeRejected,
@@ -1659,49 +1746,11 @@ impl RelayAppState {
 
         // Reject promotion if either the original or sanitized hash is in `blossom_denylist`
         // OR `backup_tombstone_ledger` (`NEG-11`, `SEC-P4S2-02`, `CR-P4S2-01`)!
-        let denied: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM blossom_denylist WHERE lower(sha256) IN (?1, ?2) LIMIT 1",
-        )
-        .bind(&orig_sha)
-        .bind(&new_sha)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::RelayUnreachable,
-                "relay-server::blossom_pdf_promote",
-                trace_id,
+        let denied = tx
+            .fetch_optional_scalar_i32(
+                "SELECT 1 FROM blossom_denylist WHERE lower(sha256) IN (?1, ?2) LIMIT 1",
+                &[BindParam::Text(&orig_sha), BindParam::Text(&new_sha)],
             )
-        })?;
-        let tombstoned: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM backup_tombstone_ledger \
-             WHERE artifact_type = 'blob' AND lower(artifact_id) IN (?1, ?2) LIMIT 1",
-        )
-        .bind(&orig_sha)
-        .bind(&new_sha)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::RelayUnreachable,
-                "relay-server::blossom_pdf_promote",
-                trace_id,
-            )
-        })?;
-        if denied.is_some() || tombstoned.is_some() {
-            return Err(DomainError::new(
-                ErrorCode::BlossomHashDenylisted,
-                "relay-server::blossom_pdf_promote",
-                trace_id,
-            ));
-        }
-
-        let uploader_pubkey: Option<String> = row.get("uploader_pubkey");
-        let created_at_unix: i64 = row.get("created_at_unix");
-
-        sqlx::query("DELETE FROM blossom_blobs WHERE sha256 = ?1")
-            .bind(&orig_sha)
-            .execute(&mut *tx)
             .await
             .map_err(|_| {
                 DomainError::new(
@@ -1710,19 +1759,59 @@ impl RelayAppState {
                     trace_id,
                 )
             })?;
+        let tombstoned = tx
+            .fetch_optional_scalar_i32(
+                "SELECT 1 FROM backup_tombstone_ledger \
+                 WHERE artifact_type = 'blob' AND lower(artifact_id) IN (?1, ?2) LIMIT 1",
+                &[BindParam::Text(&orig_sha), BindParam::Text(&new_sha)],
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "relay-server::blossom_pdf_promote",
+                    trace_id,
+                )
+            })?;
+        if denied.is_some() || tombstoned.is_some() {
+            return Err(DomainError::new(
+                ErrorCode::BlossomHashDenylisted,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            ));
+        }
 
-        sqlx::query(
+        let uploader_pubkey = row
+            .try_get_opt_string("uploader_pubkey")
+            .map_err(decode_err)?;
+        let created_at_unix = row.try_get_i64("created_at_unix").map_err(decode_err)?;
+
+        tx.execute(
+            "DELETE FROM blossom_blobs WHERE sha256 = ?1",
+            &[BindParam::Text(&orig_sha)],
+        )
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "relay-server::blossom_pdf_promote",
+                trace_id,
+            )
+        })?;
+
+        tx.execute(
             "INSERT INTO blossom_blobs \
              (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
              VALUES (?1, ?2, 'application/pdf', ?3, ?4, NULL, 'CLEAN', ?5, ?6)",
+            &[
+                BindParam::Text(&new_sha),
+                BindParam::Text(&storage_class),
+                BindParam::I64(new_size),
+                BindParam::OptText(uploader_pubkey.as_deref()),
+                BindParam::I64(created_at_unix),
+                BindParam::Bytes(sanitized_pdf_bytes),
+            ],
         )
-        .bind(&new_sha)
-        .bind(&storage_class)
-        .bind(new_size)
-        .bind(&uploader_pubkey)
-        .bind(created_at_unix)
-        .bind(sanitized_pdf_bytes)
-        .execute(&mut *tx)
         .await
         .map_err(|_| {
             DomainError::new(
@@ -1741,75 +1830,6 @@ impl RelayAppState {
         })?;
         Ok(new_sha)
     }
-}
-
-/// Initializes a SQLite WAL (or `sqlite::memory:`) pool with per-connection `PRAGMA`s and
-/// `busy_timeout = 5s` (`CR-P4S1-08`), then applies the Tier-1 initial schema.
-pub async fn init_sqlite_pool(database_url: &str) -> Result<SqlitePool, DomainError> {
-    let is_mem = database_url.contains(":memory:");
-    let max_conns = if is_mem { 1 } else { 8 };
-    let opts = SqliteConnectOptions::from_str(database_url)
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::RelayFailClosedMisconfigured,
-                "relay-server::sqlite",
-                "init-db-opts",
-            )
-            .with_detail("invalid SQLite database URL")
-        })?
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
-        .foreign_keys(true)
-        .busy_timeout(Duration::from_secs(5));
-
-    let pool = SqlitePoolOptions::new()
-        .max_connections(max_conns)
-        .connect_with(opts)
-        .await
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::RelayFailClosedMisconfigured,
-                "relay-server::sqlite",
-                "init-db",
-            )
-            .with_detail("failed connecting SQLite pool")
-        })?;
-
-    for raw_stmt in INITIAL_SCHEMA_SQL.split(';') {
-        let stmt = raw_stmt.trim();
-        if stmt.is_empty() || stmt.to_ascii_uppercase().starts_with("PRAGMA ") {
-            continue;
-        }
-        sqlx::query(stmt).execute(&pool).await.map_err(|_| {
-            DomainError::new(
-                ErrorCode::RelayFailClosedMisconfigured,
-                "relay-server::sqlite",
-                "init-schema",
-            )
-            .with_detail("failed applying relay_sqlite initial schema")
-        })?;
-    }
-    for raw_stmt in SLICE5_MIGRATION_SQL.split(';') {
-        let stmt = raw_stmt.trim();
-        if stmt.is_empty() || stmt.to_ascii_uppercase().starts_with("PRAGMA ") {
-            continue;
-        }
-        if let Err(err) = sqlx::query(stmt).execute(&pool).await {
-            // Reopening an existing SQLite DB after migration 0002 may report duplicate column on ALTER TABLE
-            let is_dup_col = stmt.to_ascii_uppercase().starts_with("ALTER TABLE ")
-                && err.to_string().to_ascii_lowercase().contains("duplicate column");
-            if !is_dup_col {
-                return Err(DomainError::new(
-                    ErrorCode::RelayFailClosedMisconfigured,
-                    "relay-server::sqlite",
-                    "init-schema-0002",
-                )
-                .with_detail("failed applying relay_sqlite migration 0002"));
-            }
-        }
-    }
-    Ok(pool)
 }
 
 /// Constructs the Axum router serving `NIP-11`, health checks, live `NIP-42` WebSocket,
@@ -1946,21 +1966,20 @@ async fn health_live() -> impl IntoResponse {
 }
 
 async fn health_ready(State(state): State<Arc<RelayAppState>>) -> impl IntoResponse {
-    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
-        .fetch_one(&state.pool)
-        .await
-        .is_ok();
+    let db_ok = state.pool.fetch_scalar_i32("SELECT 1", &[]).await.is_ok();
     let boot_ok = validate_relay_boot_preflight(&state.config.boot, "readyz").is_ok();
     let redaction_halt = state.redaction_gate.is_redaction_halt_tripped();
     let blossom_ok = if db_ok {
-        sqlx::query_scalar::<_, i64>("SELECT 1 FROM blossom_blobs LIMIT 1")
-            .fetch_optional(&state.pool)
+        state
+            .pool
+            .fetch_optional_scalar_i32("SELECT 1 FROM blossom_blobs LIMIT 1", &[])
             .await
             .is_ok()
     } else {
         false
     };
     let flags_active_count = state.feature_flags.active_count();
+    let db_backend = state.pool.backend_name();
 
     if db_ok && boot_ok && !redaction_halt && blossom_ok {
         (
@@ -1969,7 +1988,7 @@ async fn health_ready(State(state): State<Arc<RelayAppState>>) -> impl IntoRespo
                 "status": "ready",
                 "redaction_halt": false,
                 "flags_active_count": flags_active_count,
-                "db_backend": "sqlite",
+                "db_backend": db_backend,
             })),
         )
     } else {
@@ -1987,7 +2006,7 @@ async fn health_ready(State(state): State<Arc<RelayAppState>>) -> impl IntoRespo
                 "status": "not_ready",
                 "redaction_halt": redaction_halt,
                 "flags_active_count": flags_active_count,
-                "db_backend": "sqlite",
+                "db_backend": db_backend,
             })),
         )
     }
@@ -2317,6 +2336,114 @@ fn parse_req_filters(filters: &[Value]) -> Result<ParsedReqFilter, ErrorCode> {
     })
 }
 
+/// Dual-engine dynamic NIP-01 `REQ` backfill query (`ARCH-P5S2-001` §2.3 E):
+/// `sqlx::QueryBuilder<'_, Sqlite>` emits `?` natively and `QueryBuilder<'_, Postgres>` emits
+/// `$1, $2, ...` natively; `kinds` are bound strictly as `i32` (`INT4` on PostgreSQL).
+async fn fetch_req_candidate_events(
+    pool: &RelayDbPool,
+    now: i64,
+    filter: &ParsedReqFilter,
+) -> Result<Vec<RelayRow>, sqlx::Error> {
+    match pool {
+        RelayDbPool::Sqlite(sqlite_pool) => {
+            let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                "SELECT id, pubkey, created_at, kind, tags_json, content, sig, channel_scope \
+                 FROM nostr_events \
+                 WHERE (expiration_unix IS NULL OR expiration_unix > ",
+            );
+            qb.push_bind(now);
+            qb.push(")");
+            if let Some(ref kinds) = filter.kinds {
+                if !kinds.is_empty() {
+                    qb.push(" AND kind IN (");
+                    let mut sep = qb.separated(", ");
+                    for &k in kinds {
+                        sep.push_bind(i32::from(k));
+                    }
+                    qb.push(")");
+                }
+            }
+            if let Some(ref authors) = filter.authors {
+                if !authors.is_empty() {
+                    qb.push(" AND pubkey IN (");
+                    let mut sep = qb.separated(", ");
+                    for a in authors {
+                        sep.push_bind(a);
+                    }
+                    qb.push(")");
+                }
+            }
+            if let Some(ref ids) = filter.ids {
+                if !ids.is_empty() {
+                    qb.push(" AND id IN (");
+                    let mut sep = qb.separated(", ");
+                    for id in ids {
+                        sep.push_bind(id);
+                    }
+                    qb.push(")");
+                }
+            }
+            if let Some(since) = filter.since {
+                qb.push(" AND created_at >= ").push_bind(since);
+            }
+            if let Some(until) = filter.until {
+                qb.push(" AND created_at <= ").push_bind(until);
+            }
+            qb.push(" ORDER BY created_at DESC, id ASC");
+            let rows = qb.build().fetch_all(sqlite_pool).await?;
+            Ok(rows.into_iter().map(RelayRow::Sqlite).collect())
+        }
+        RelayDbPool::Postgres(pg_pool) => {
+            let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+                "SELECT id, pubkey, created_at, kind, tags_json, content, sig, channel_scope \
+                 FROM nostr_events \
+                 WHERE (expiration_unix IS NULL OR expiration_unix > ",
+            );
+            qb.push_bind(now);
+            qb.push(")");
+            if let Some(ref kinds) = filter.kinds {
+                if !kinds.is_empty() {
+                    qb.push(" AND kind IN (");
+                    let mut sep = qb.separated(", ");
+                    for &k in kinds {
+                        sep.push_bind(i32::from(k));
+                    }
+                    qb.push(")");
+                }
+            }
+            if let Some(ref authors) = filter.authors {
+                if !authors.is_empty() {
+                    qb.push(" AND pubkey IN (");
+                    let mut sep = qb.separated(", ");
+                    for a in authors {
+                        sep.push_bind(a);
+                    }
+                    qb.push(")");
+                }
+            }
+            if let Some(ref ids) = filter.ids {
+                if !ids.is_empty() {
+                    qb.push(" AND id IN (");
+                    let mut sep = qb.separated(", ");
+                    for id in ids {
+                        sep.push_bind(id);
+                    }
+                    qb.push(")");
+                }
+            }
+            if let Some(since) = filter.since {
+                qb.push(" AND created_at >= ").push_bind(since);
+            }
+            if let Some(until) = filter.until {
+                qb.push(" AND created_at <= ").push_bind(until);
+            }
+            qb.push(" ORDER BY created_at DESC, id ASC");
+            let rows = qb.build().fetch_all(pg_pool).await?;
+            Ok(rows.into_iter().map(RelayRow::Postgres).collect())
+        }
+    }
+}
+
 async fn handle_ws_connection(
     socket: WebSocket,
     state: Arc<RelayAppState>,
@@ -2598,55 +2725,10 @@ async fn handle_ws_connection(
                     }
                 };
 
-                // Query newest non-expired events from SQLite WAL with SQL WHERE pushdown (`CR` carry-forward)
+                // Query newest non-expired events with dual-engine SQL WHERE pushdown (`ARCH-P5S2-001` §2.3 E)
                 // and fail-closed DB error handling (`CR-P4S1-04`).
                 let now = state.clock.now_unix();
-                let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-                    "SELECT id, pubkey, created_at, kind, tags_json, content, sig, channel_scope \
-                     FROM nostr_events \
-                     WHERE (expiration_unix IS NULL OR expiration_unix > ",
-                );
-                qb.push_bind(now);
-                qb.push(")");
-                if let Some(ref kinds) = filter.kinds {
-                    if !kinds.is_empty() {
-                        qb.push(" AND kind IN (");
-                        let mut sep = qb.separated(", ");
-                        for &k in kinds {
-                            sep.push_bind(i64::from(k));
-                        }
-                        qb.push(")");
-                    }
-                }
-                if let Some(ref authors) = filter.authors {
-                    if !authors.is_empty() {
-                        qb.push(" AND pubkey IN (");
-                        let mut sep = qb.separated(", ");
-                        for a in authors {
-                            sep.push_bind(a);
-                        }
-                        qb.push(")");
-                    }
-                }
-                if let Some(ref ids) = filter.ids {
-                    if !ids.is_empty() {
-                        qb.push(" AND id IN (");
-                        let mut sep = qb.separated(", ");
-                        for id in ids {
-                            sep.push_bind(id);
-                        }
-                        qb.push(")");
-                    }
-                }
-                if let Some(since) = filter.since {
-                    qb.push(" AND created_at >= ").push_bind(since);
-                }
-                if let Some(until) = filter.until {
-                    qb.push(" AND created_at <= ").push_bind(until);
-                }
-                qb.push(" ORDER BY created_at DESC, id ASC");
-
-                let db_rows = qb.build().fetch_all(&state.pool).await;
+                let db_rows = fetch_req_candidate_events(&state.pool, now, &filter).await;
 
                 let Ok(rows) = db_rows else {
                     state
@@ -2674,23 +2756,38 @@ async fn handle_ws_connection(
                     if matched.len() >= filter.limit {
                         break;
                     }
-                    let tags_json: String = row.get("tags_json");
+                    let Ok(tags_json) = row.try_get_string("tags_json") else {
+                        continue;
+                    };
                     let Ok(tags) = serde_json::from_str::<Vec<Vec<String>>>(&tags_json) else {
                         continue;
                     };
-                    let kind_i64: i64 = row.get("kind");
-                    let Ok(kind) = u16::try_from(kind_i64) else {
+                    let Ok(kind_i32) = row.try_get_i32("kind") else {
                         continue;
                     };
-                    let channel_scope: Option<String> = row.get("channel_scope");
+                    let Ok(kind) = u16::try_from(kind_i32) else {
+                        continue;
+                    };
+                    let Ok(channel_scope) = row.try_get_opt_string("channel_scope") else {
+                        continue;
+                    };
+                    let (Ok(id), Ok(ev_pubkey), Ok(created_at), Ok(content), Ok(sig)) = (
+                        row.try_get_string("id"),
+                        row.try_get_string("pubkey"),
+                        row.try_get_i64("created_at"),
+                        row.try_get_string("content"),
+                        row.try_get_string("sig"),
+                    ) else {
+                        continue;
+                    };
                     let ev = NostrEventEnvelope {
-                        id: row.get("id"),
-                        pubkey: row.get("pubkey"),
-                        created_at: row.get("created_at"),
+                        id,
+                        pubkey: ev_pubkey,
+                        created_at,
                         kind,
                         tags,
-                        content: row.get("content"),
-                        sig: row.get("sig"),
+                        content,
+                        sig,
                     };
                     if !can_read_event_for_pubkey(&ev, pubkey, &roles, &policy) {
                         continue;
@@ -3045,14 +3142,15 @@ async fn handle_ws_connection(
                         .any(|h| h.trim_start_matches('#') == "discounts");
                     is_verified_merchant_promo = is_verified_merchant_discount && is_promo;
 
-                    let (active_discounts, sql_promo_count) = match sqlx::query(
-                        "SELECT kind, tags_json, created_at, expiration_unix, channel_scope \
-                         FROM nostr_events \
-                         WHERE pubkey = ?1 AND kind IN (30402, 30403)",
-                    )
-                    .bind(authed_pk)
-                    .fetch_all(&state.pool)
-                    .await
+                    let (active_discounts, sql_promo_count) = match state
+                        .pool
+                        .fetch_all(
+                            "SELECT kind, tags_json, created_at, expiration_unix, channel_scope \
+                             FROM nostr_events \
+                             WHERE pubkey = ?1 AND kind IN (30402, 30403)",
+                            &[BindParam::Text(authed_pk)],
+                        )
+                        .await
                     {
                         Ok(rows) => {
                             let incoming_d = if ev.kind == 30402 {
@@ -3064,11 +3162,24 @@ async fn handle_ws_connection(
                             let mut active_cnt: usize = 0;
                             let mut promo_cnt: usize = 0;
                             for row in rows {
-                                let row_kind: i64 = row.get("kind");
-                                let row_tags_json: String = row.get("tags_json");
-                                let row_created_at: i64 = row.get("created_at");
-                                let row_exp: Option<i64> = row.get("expiration_unix");
-                                let row_scope: Option<String> = row.get("channel_scope");
+                                let (
+                                    Ok(row_kind),
+                                    Ok(row_tags_json),
+                                    Ok(row_created_at),
+                                    Ok(row_exp),
+                                    Ok(row_scope),
+                                ) = (
+                                    row.try_get_i32("kind"),
+                                    row.try_get_string("tags_json"),
+                                    row.try_get_i64("created_at"),
+                                    row.try_get_opt_i64("expiration_unix"),
+                                    row.try_get_opt_string("channel_scope"),
+                                ) else {
+                                    // Fail closed on corrupted row storage
+                                    active_cnt = active_cnt.saturating_add(1);
+                                    promo_cnt = promo_cnt.saturating_add(1);
+                                    continue;
+                                };
                                 let Ok(row_tags) =
                                     serde_json::from_str::<Vec<Vec<String>>>(&row_tags_json)
                                 else {
@@ -3090,7 +3201,7 @@ async fn handle_ws_connection(
                                     .find(|t| t.len() >= 2 && t[0] == "d")
                                     .map(|t| t[1].as_str());
                                 let is_unexpired = row_exp.is_none_or(|exp| exp > now);
-                                let is_same_d_update = row_kind == 30402
+                                let is_same_d_update = row_kind == 30402_i32
                                     && incoming_d.is_some()
                                     && row_d == incoming_d;
                                 if is_unexpired && !is_same_d_update {
@@ -3203,22 +3314,26 @@ async fn handle_ws_connection(
                 let scope = extract_event_channel_scopes(&ev)
                     .first()
                     .map(|s| (*s).to_string());
-                let inserted = sqlx::query(
-                    "INSERT OR IGNORE INTO nostr_events \
-                     (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                )
-                .bind(&ev.id)
-                .bind(&ev.pubkey)
-                .bind(ev.created_at)
-                .bind(i64::from(ev.kind))
-                .bind(tags_json)
-                .bind(&ev.content)
-                .bind(&ev.sig)
-                .bind(&scope)
-                .bind(expiration_unix)
-                .execute(&state.pool)
-                .await;
+                let inserted = state
+                    .pool
+                    .execute(
+                        "INSERT INTO nostr_events \
+                         (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                         ON CONFLICT (id) DO NOTHING",
+                        &[
+                            BindParam::Text(&ev.id),
+                            BindParam::Text(&ev.pubkey),
+                            BindParam::I64(ev.created_at),
+                            BindParam::I32(i32::from(ev.kind)),
+                            BindParam::Text(&tags_json),
+                            BindParam::Text(&ev.content),
+                            BindParam::Text(&ev.sig),
+                            BindParam::OptText(scope.as_deref()),
+                            BindParam::OptI64(expiration_unix),
+                        ],
+                    )
+                    .await;
 
                 if inserted.is_err() {
                     state
@@ -3492,15 +3607,16 @@ async fn authenticate_blossom_member(
 }
 
 async fn is_blob_denylisted_fail_closed(
-    pool: &SqlitePool,
+    pool: &RelayDbPool,
     sha256: &str,
 ) -> Result<bool, StatusCode> {
-    sqlx::query("SELECT 1 FROM blossom_denylist WHERE lower(sha256) = ?1 LIMIT 1")
-        .bind(sha256)
-        .fetch_optional(pool)
-        .await
-        .map(|row| row.is_some())
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    pool.fetch_optional(
+        "SELECT 1 FROM blossom_denylist WHERE lower(sha256) = ?1 LIMIT 1",
+        &[BindParam::Text(sha256)],
+    )
+    .await
+    .map(|row| row.is_some())
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 async fn blossom_upload_handler(
@@ -3748,30 +3864,34 @@ async fn blossom_upload_handler(
         return auth_err(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::BlossomQuotaExceeded)
             .into_response();
     };
-    let insert_res = sqlx::query(
-        "INSERT OR IGNORE INTO blossom_blobs \
-         (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-    )
-    .bind(&sha256)
-    .bind(class_str)
-    .bind(&mime)
-    .bind(size_i64)
-    .bind(&uploader_pubkey)
-    .bind(&delete_token_hash)
-    .bind(scan_status)
-    .bind(now)
-    .bind(body.as_ref())
-    .execute(&state.pool)
-    .await;
+    let insert_res = state
+        .pool
+        .execute(
+            "INSERT INTO blossom_blobs \
+             (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT (sha256) DO NOTHING",
+            &[
+                BindParam::Text(&sha256),
+                BindParam::Text(class_str),
+                BindParam::Text(&mime),
+                BindParam::I64(size_i64),
+                BindParam::OptText(uploader_pubkey.as_deref()),
+                BindParam::OptText(delete_token_hash.as_deref()),
+                BindParam::Text(scan_status),
+                BindParam::I64(now),
+                BindParam::Bytes(body.as_ref()),
+            ],
+        )
+        .await;
 
-    let Ok(result) = insert_res else {
+    let Ok(rows_affected) = insert_res else {
         return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
             .into_response();
     };
 
     // SEC-P4S1-07 & CR-P4S1-08: Never silently downgrade storage_class or drop a new delete_token_hash on SHA collision!
-    if result.rows_affected() == 0 {
+    if rows_affected == 0 {
         return auth_err(StatusCode::CONFLICT, ErrorCode::BlossomHashMismatch).into_response();
     }
 
@@ -3869,12 +3989,13 @@ async fn blossom_get_handler(
         };
     }
 
-    let row = match sqlx::query(
-        "SELECT storage_class, mime, scan_status, payload FROM blossom_blobs WHERE sha256 = ?1 LIMIT 1",
-    )
-    .bind(&sha256)
-    .fetch_optional(&state.pool)
-    .await
+    let row = match state
+        .pool
+        .fetch_optional(
+            "SELECT storage_class, mime, scan_status, payload FROM blossom_blobs WHERE sha256 = ?1 LIMIT 1",
+            &[BindParam::Text(&sha256)],
+        )
+        .await
     {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -3901,7 +4022,15 @@ async fn blossom_get_handler(
         }
     };
 
-    let storage_class: String = row.get("storage_class");
+    let Ok(storage_class) = row.try_get_string("storage_class") else {
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        )
+        .into_response();
+    };
     if storage_class != "A" && !is_authenticated {
         return recorded_auth_err(
             &state,
@@ -3912,7 +4041,15 @@ async fn blossom_get_handler(
         .into_response();
     }
 
-    let scan_status: String = row.get("scan_status");
+    let Ok(scan_status) = row.try_get_string("scan_status") else {
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        )
+        .into_response();
+    };
     if scan_status != "CLEAN" {
         return if is_authenticated {
             recorded_auth_err(
@@ -3933,7 +4070,15 @@ async fn blossom_get_handler(
         };
     }
 
-    let payload: Vec<u8> = row.get("payload");
+    let Ok(payload) = row.try_get_bytes("payload") else {
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        )
+        .into_response();
+    };
     if sha256_hex(&payload) != sha256 {
         return auth_err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3942,7 +4087,15 @@ async fn blossom_get_handler(
         .into_response();
     }
 
-    let mime: String = row.get("mime");
+    let Ok(mime) = row.try_get_string("mime") else {
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        )
+        .into_response();
+    };
     let mut resp_headers = HeaderMap::new();
     if let Ok(ct) = HeaderValue::from_str(&mime) {
         resp_headers.insert(header::CONTENT_TYPE, ct);
@@ -4007,12 +4160,13 @@ async fn blossom_delete_handler(
             }
         };
 
-    let row = match sqlx::query(
-        "SELECT storage_class, uploader_pubkey, delete_token_hash FROM blossom_blobs WHERE sha256 = ?1 LIMIT 1",
-    )
-    .bind(&sha256)
-    .fetch_optional(&state.pool)
-    .await
+    let row = match state
+        .pool
+        .fetch_optional(
+            "SELECT storage_class, uploader_pubkey, delete_token_hash FROM blossom_blobs WHERE sha256 = ?1 LIMIT 1",
+            &[BindParam::Text(&sha256)],
+        )
+        .await
     {
         Ok(Some(r)) => r,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
@@ -4027,12 +4181,28 @@ async fn blossom_delete_handler(
         }
     };
 
-    let storage_class: String = row.get("storage_class");
+    let Ok(storage_class) = row.try_get_string("storage_class") else {
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        )
+        .into_response();
+    };
     let now = state.clock.now_unix();
 
     if storage_class == "B-2" {
         // SEC-P3-01: Zero-correlation capability-token deletion (`SHA256(token) == delete_token_hash`, 0 pubkey lookup!)
-        let stored_hash: Option<String> = row.get("delete_token_hash");
+        let Ok(stored_hash) = row.try_get_opt_string("delete_token_hash") else {
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            )
+            .into_response();
+        };
         let raw_token_hex = headers
             .get("x-delete-token")
             .and_then(|v| v.to_str().ok())
@@ -4075,7 +4245,15 @@ async fn blossom_delete_handler(
         }
     } else {
         // Class A / B-1: requires uploader or Steward auth
-        let uploader: Option<String> = row.get("uploader_pubkey");
+        let Ok(uploader) = row.try_get_opt_string("uploader_pubkey") else {
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            )
+            .into_response();
+        };
         let is_owner_or_steward =
             uploader.as_deref() == Some(caller_pk.as_str()) || roles.iter().any(|r| r.is_steward());
         if !is_owner_or_steward {
@@ -4089,7 +4267,7 @@ async fn blossom_delete_handler(
         }
     }
 
-    // CR-P4S1-01: Atomic SQLite transaction for blob delete + immutable Tombstone Ledger (`0` swallowed errors!)
+    // CR-P4S1-01: Atomic transaction for blob delete + immutable Tombstone Ledger (`0` swallowed errors!)
     let Ok(mut tx) = state.pool.begin().await else {
         return recorded_auth_err(
             &state,
@@ -4099,9 +4277,11 @@ async fn blossom_delete_handler(
         )
         .into_response();
     };
-    if sqlx::query("DELETE FROM blossom_blobs WHERE sha256 = ?1")
-        .bind(&sha256)
-        .execute(&mut *tx)
+    if tx
+        .execute(
+            "DELETE FROM blossom_blobs WHERE sha256 = ?1",
+            &[BindParam::Text(&sha256)],
+        )
         .await
         .is_err()
     {
@@ -4228,20 +4408,23 @@ async fn handle_zap_receipt_9735(
             send_zap_invalid(state, tx, &ev.id);
             return;
         }
-        let row = sqlx::query(
-            "SELECT pubkey, kind, tags_json, channel_scope FROM nostr_events \
-             WHERE id = ?1 AND (expiration_unix IS NULL OR expiration_unix > ?2) LIMIT 1",
-        )
-        .bind(e_id)
-        .bind(now_unix)
-        .fetch_optional(&state.pool)
-        .await;
+        let row = state
+            .pool
+            .fetch_optional(
+                "SELECT pubkey, kind, tags_json, channel_scope FROM nostr_events \
+                 WHERE id = ?1 AND (expiration_unix IS NULL OR expiration_unix > ?2) LIMIT 1",
+                &[BindParam::Text(e_id), BindParam::I64(now_unix)],
+            )
+            .await;
         let Ok(Some(row)) = row else {
             send_zap_invalid(state, tx, &ev.id);
             return;
         };
-        let t_kind_i64: i64 = row.get("kind");
-        let Ok(t_kind) = u16::try_from(t_kind_i64) else {
+        let Ok(t_kind_i32) = row.try_get_i32("kind") else {
+            send_zap_invalid(state, tx, &ev.id);
+            return;
+        };
+        let Ok(t_kind) = u16::try_from(t_kind_i32) else {
             send_zap_invalid(state, tx, &ev.id);
             return;
         };
@@ -4249,15 +4432,20 @@ async fn handle_zap_receipt_9735(
             send_zap_invalid(state, tx, &ev.id);
             return;
         }
-        let t_pubkey: String = row.get("pubkey");
-        let t_tags_json: String = row.get("tags_json");
+        let (Ok(t_pubkey), Ok(t_tags_json), Ok(t_scope)) = (
+            row.try_get_string("pubkey"),
+            row.try_get_string("tags_json"),
+            row.try_get_opt_string("channel_scope"),
+        ) else {
+            send_zap_invalid(state, tx, &ev.id);
+            return;
+        };
         let t_tags: Vec<Vec<String>> = serde_json::from_str(&t_tags_json).unwrap_or_default();
         let t_d = t_tags
             .iter()
             .find(|t| t.first().map(String::as_str) == Some("d") && t.len() >= 2)
             .and_then(|t| t.get(1))
             .cloned();
-        let t_scope: Option<String> = row.get("channel_scope");
         target_event_id = Some(e_id.to_string());
         target_scope = t_scope.clone();
         target_meta_from_e = Some((t_kind, t_pubkey, t_d, t_scope));
@@ -4272,37 +4460,46 @@ async fn handle_zap_receipt_9735(
             send_zap_invalid(state, tx, &ev.id);
             return;
         }
-        let rows = sqlx::query(
-            "SELECT id, tags_json, channel_scope FROM nostr_events \
-             WHERE kind = ?1 AND pubkey = ?2 \
-               AND (expiration_unix IS NULL OR expiration_unix > ?3) \
-             ORDER BY created_at DESC, id ASC",
-        )
-        .bind(i64::from(a_kind))
-        .bind(a_pk)
-        .bind(now_unix)
-        .fetch_all(&state.pool)
-        .await;
+        let rows = state
+            .pool
+            .fetch_all(
+                "SELECT id, tags_json, channel_scope FROM nostr_events \
+                 WHERE kind = ?1 AND pubkey = ?2 \
+                   AND (expiration_unix IS NULL OR expiration_unix > ?3) \
+                 ORDER BY created_at DESC, id ASC",
+                &[
+                    BindParam::I32(i32::from(a_kind)),
+                    BindParam::Text(a_pk),
+                    BindParam::I64(now_unix),
+                ],
+            )
+            .await;
         let Ok(rows) = rows else {
             send_zap_invalid(state, tx, &ev.id);
             return;
         };
         let mut matched_a: Option<(String, Option<String>)> = None;
         for row in rows {
-            let row_id: String = row.get("id");
+            let Ok(row_id) = row.try_get_string("id") else {
+                continue;
+            };
             if is_tombstoned(&state.pool, TombstoneArtifactType::Event, &row_id, "ws-9735-a-tomb")
                 .await
                 .unwrap_or(true)
             {
                 continue;
             }
-            let tags_json: String = row.get("tags_json");
+            let Ok(tags_json) = row.try_get_string("tags_json") else {
+                continue;
+            };
             let tags: Vec<Vec<String>> = serde_json::from_str(&tags_json).unwrap_or_default();
             let has_d = tags
                 .iter()
                 .any(|t| t.len() >= 2 && t[0] == "d" && t[1] == a_d);
             if has_d {
-                let sc: Option<String> = row.get("channel_scope");
+                let Ok(sc) = row.try_get_opt_string("channel_scope") else {
+                    continue;
+                };
                 matched_a = Some((row_id, sc));
                 break;
             }
@@ -4411,12 +4608,12 @@ async fn handle_zap_receipt_9735(
         return;
     };
 
-    let existing_receipt: Result<Option<String>, _> = sqlx::query_scalar(
-        "SELECT receipt_event_id FROM zap_receipt_payments WHERE payment_hash = ?1 LIMIT 1",
-    )
-    .bind(&verified.payment_hash_hex)
-    .fetch_optional(&mut *tx_db)
-    .await;
+    let existing_receipt = tx_db
+        .fetch_optional_scalar_string(
+            "SELECT receipt_event_id FROM zap_receipt_payments WHERE payment_hash = ?1 LIMIT 1",
+            &[BindParam::Text(&verified.payment_hash_hex)],
+        )
+        .await;
 
     match existing_receipt {
         Ok(Some(existing_id)) if existing_id == ev.id => {
@@ -4434,42 +4631,47 @@ async fn handle_zap_receipt_9735(
         Ok(None) => {}
     }
 
-    if sqlx::query(
-        "INSERT INTO zap_receipt_payments \
-         (payment_hash, receipt_event_id, target_event_id, recipient_pubkey, amount_msat, created_at_unix) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )
-    .bind(&verified.payment_hash_hex)
-    .bind(&ev.id)
-    .bind(&target_event_id)
-    .bind(&verified.recipient_pubkey)
-    .bind(amount_msat_i64)
-    .bind(now_unix)
-    .execute(&mut *tx_db)
-    .await
-    .is_err()
+    if tx_db
+        .execute(
+            "INSERT INTO zap_receipt_payments \
+             (payment_hash, receipt_event_id, target_event_id, recipient_pubkey, amount_msat, created_at_unix) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            &[
+                BindParam::Text(&verified.payment_hash_hex),
+                BindParam::Text(&ev.id),
+                BindParam::OptText(target_event_id.as_deref()),
+                BindParam::Text(&verified.recipient_pubkey),
+                BindParam::I64(amount_msat_i64),
+                BindParam::I64(now_unix),
+            ],
+        )
+        .await
+        .is_err()
     {
         let _ = tx_db.rollback().await;
         send_zap_invalid(state, tx, &ev.id);
         return;
     }
 
-    if sqlx::query(
-        "INSERT OR IGNORE INTO nostr_events \
-         (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
-    )
-    .bind(&ev.id)
-    .bind(&ev.pubkey)
-    .bind(ev.created_at)
-    .bind(i64::from(ev.kind))
-    .bind(tags_json)
-    .bind(&ev.content)
-    .bind(&ev.sig)
-    .bind(&target_scope)
-    .execute(&mut *tx_db)
-    .await
-    .is_err()
+    if tx_db
+        .execute(
+            "INSERT INTO nostr_events \
+             (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL) \
+             ON CONFLICT (id) DO NOTHING",
+            &[
+                BindParam::Text(&ev.id),
+                BindParam::Text(&ev.pubkey),
+                BindParam::I64(ev.created_at),
+                BindParam::I32(i32::from(ev.kind)),
+                BindParam::Text(&tags_json),
+                BindParam::Text(&ev.content),
+                BindParam::Text(&ev.sig),
+                BindParam::OptText(target_scope.as_deref()),
+            ],
+        )
+        .await
+        .is_err()
     {
         let _ = tx_db.rollback().await;
         send_zap_invalid(state, tx, &ev.id);
@@ -4584,19 +4786,21 @@ async fn handle_replaceable_kind0(
     // SEC-P4S5-CODE-04: Reject non-null `meta.lud16` matching a `reserved_pending_backup` handle row for `authed_pk`!
     if let Some(ref lud16_norm) = normalized_lud16 {
         if let Some((user, domain)) = lud16_norm.split_once('@') {
-            let reserved_match: Option<i64> = match sqlx::query_scalar(
-                "SELECT 1 FROM community_handles \
-                 WHERE pubkey_hex64 = ?1 \
-                   AND status = 'reserved_pending_backup' \
-                   AND lower(handle_normalized) = ?2 \
-                   AND lower(lnurl_domain) = ?3 \
-                 LIMIT 1",
-            )
-            .bind(authed_pk)
-            .bind(user)
-            .bind(domain)
-            .fetch_optional(&mut *tx_db)
-            .await
+            let reserved_match = match tx_db
+                .fetch_optional_scalar_i32(
+                    "SELECT 1 FROM community_handles \
+                     WHERE pubkey_hex64 = ?1 \
+                       AND status = 'reserved_pending_backup' \
+                       AND lower(handle_normalized) = ?2 \
+                       AND lower(lnurl_domain) = ?3 \
+                     LIMIT 1",
+                    &[
+                        BindParam::Text(authed_pk),
+                        BindParam::Text(user),
+                        BindParam::Text(domain),
+                    ],
+                )
+                .await
             {
                 Ok(opt) => opt,
                 Err(_) => {
@@ -4625,18 +4829,22 @@ async fn handle_replaceable_kind0(
         }
     }
 
-    let existing = sqlx::query(
-        "SELECT id, created_at FROM nostr_events WHERE kind = 0 AND pubkey = ?1 \
-         ORDER BY created_at DESC, id ASC LIMIT 1",
-    )
-    .bind(authed_pk)
-    .fetch_optional(&mut *tx_db)
-    .await;
+    let existing = tx_db
+        .fetch_optional(
+            "SELECT id, created_at FROM nostr_events WHERE kind = 0 AND pubkey = ?1 \
+             ORDER BY created_at DESC, id ASC LIMIT 1",
+            &[BindParam::Text(authed_pk)],
+        )
+        .await;
 
     match existing {
         Ok(Some(row)) => {
-            let old_id: String = row.get("id");
-            let old_ts: i64 = row.get("created_at");
+            let (Ok(old_id), Ok(old_ts)) = (row.try_get_string("id"), row.try_get_i64("created_at"))
+            else {
+                let _ = tx_db.rollback().await;
+                send_ws_unreachable(state, tx, &ev.id);
+                return;
+            };
             let is_newer =
                 ev.created_at > old_ts || (ev.created_at == old_ts && ev.id < old_id);
             if !is_newer {
@@ -4661,9 +4869,11 @@ async fn handle_replaceable_kind0(
         }
     }
 
-    if sqlx::query("DELETE FROM nostr_events WHERE kind = 0 AND pubkey = ?1")
-        .bind(authed_pk)
-        .execute(&mut *tx_db)
+    if tx_db
+        .execute(
+            "DELETE FROM nostr_events WHERE kind = 0 AND pubkey = ?1",
+            &[BindParam::Text(authed_pk)],
+        )
         .await
         .is_err()
     {
@@ -4672,20 +4882,22 @@ async fn handle_replaceable_kind0(
         return;
     }
 
-    if sqlx::query(
-        "INSERT INTO nostr_events \
-         (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
-         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, NULL, NULL)",
-    )
-    .bind(&ev.id)
-    .bind(&ev.pubkey)
-    .bind(ev.created_at)
-    .bind(tags_json)
-    .bind(&ev.content)
-    .bind(&ev.sig)
-    .execute(&mut *tx_db)
-    .await
-    .is_err()
+    if tx_db
+        .execute(
+            "INSERT INTO nostr_events \
+             (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, NULL, NULL)",
+            &[
+                BindParam::Text(&ev.id),
+                BindParam::Text(&ev.pubkey),
+                BindParam::I64(ev.created_at),
+                BindParam::Text(&tags_json),
+                BindParam::Text(&ev.content),
+                BindParam::Text(&ev.sig),
+            ],
+        )
+        .await
+        .is_err()
     {
         let _ = tx_db.rollback().await;
         send_ws_unreachable(state, tx, &ev.id);
@@ -4697,12 +4909,12 @@ async fn handle_replaceable_kind0(
         if let Some(ref lud16_norm) = normalized_lud16 {
             if let Some((user, domain)) = lud16_norm.split_once('@') {
                 let canonical_target = format!("https://{domain}/.well-known/lnurlp/{user}");
-                let current_pin: Option<String> = match sqlx::query_scalar::<_, Option<String>>(
-                    "SELECT pinned_payout_target FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
-                )
-                .bind(authed_pk)
-                .fetch_optional(&mut *tx_db)
-                .await
+                let current_pin: Option<String> = match tx_db
+                    .fetch_optional_scalar_opt_string(
+                        "SELECT pinned_payout_target FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
+                        &[BindParam::Text(authed_pk)],
+                    )
+                    .await
                 {
                     Ok(opt) => opt.flatten(),
                     Err(_) => {
@@ -4712,17 +4924,19 @@ async fn handle_replaceable_kind0(
                     }
                 };
                 if current_pin.as_deref() != Some(canonical_target.as_str())
-                    && sqlx::query(
-                        "UPDATE community_members \
-                         SET pinned_payout_target = ?1, payout_target_updated_at_unix = ?2, updated_at_unix = ?2 \
-                         WHERE pubkey_hex64 = ?3",
-                    )
-                    .bind(&canonical_target)
-                    .bind(now_unix)
-                    .bind(authed_pk)
-                    .execute(&mut *tx_db)
-                    .await
-                    .is_err()
+                    && tx_db
+                        .execute(
+                            "UPDATE community_members \
+                             SET pinned_payout_target = ?1, payout_target_updated_at_unix = ?2, updated_at_unix = ?2 \
+                             WHERE pubkey_hex64 = ?3",
+                            &[
+                                BindParam::Text(&canonical_target),
+                                BindParam::I64(now_unix),
+                                BindParam::Text(authed_pk),
+                            ],
+                        )
+                        .await
+                        .is_err()
                 {
                     let _ = tx_db.rollback().await;
                     send_ws_unreachable(state, tx, &ev.id);
@@ -4815,12 +5029,12 @@ async fn handle_parameterized_replaceable_30402(
     };
 
     let inserted_rows: u64 = if let Some(d_val) = d_val_opt {
-        let existing_rows = match sqlx::query(
-            "SELECT id, created_at, tags_json FROM nostr_events WHERE kind = 30402 AND pubkey = ?1",
-        )
-        .bind(authed_pk)
-        .fetch_all(&mut *tx_db)
-        .await
+        let existing_rows = match tx_db
+            .fetch_all(
+                "SELECT id, created_at, tags_json FROM nostr_events WHERE kind = 30402 AND pubkey = ?1",
+                &[BindParam::Text(authed_pk)],
+            )
+            .await
         {
             Ok(rows) => rows,
             Err(_) => {
@@ -4832,7 +5046,9 @@ async fn handle_parameterized_replaceable_30402(
 
         let mut matching_rows: Vec<(String, i64)> = Vec::new();
         for row in existing_rows {
-            let row_tags_json: String = row.get("tags_json");
+            let Ok(row_tags_json) = row.try_get_string("tags_json") else {
+                continue;
+            };
             let Ok(row_tags) = serde_json::from_str::<Vec<Vec<String>>>(&row_tags_json) else {
                 continue;
             };
@@ -4840,8 +5056,11 @@ async fn handle_parameterized_replaceable_30402(
                 .iter()
                 .any(|t| t.len() >= 2 && t[0] == "d" && t[1] == d_val);
             if matches_d {
-                let row_id: String = row.get("id");
-                let row_ts: i64 = row.get("created_at");
+                let (Ok(row_id), Ok(row_ts)) =
+                    (row.try_get_string("id"), row.try_get_i64("created_at"))
+                else {
+                    continue;
+                };
                 matching_rows.push((row_id, row_ts));
             }
         }
@@ -4872,14 +5091,13 @@ async fn handle_parameterized_replaceable_30402(
             }
 
             for (old_id, _) in &matching_rows {
-                if sqlx::query(
-                    "DELETE FROM nostr_events WHERE kind = 30402 AND pubkey = ?1 AND id = ?2",
-                )
-                .bind(authed_pk)
-                .bind(old_id)
-                .execute(&mut *tx_db)
-                .await
-                .is_err()
+                if tx_db
+                    .execute(
+                        "DELETE FROM nostr_events WHERE kind = 30402 AND pubkey = ?1 AND id = ?2",
+                        &[BindParam::Text(authed_pk), BindParam::Text(old_id)],
+                    )
+                    .await
+                    .is_err()
                 {
                     let _ = tx_db.rollback().await;
                     send_ws_unreachable(state, tx, &ev.id);
@@ -4888,23 +5106,25 @@ async fn handle_parameterized_replaceable_30402(
             }
         }
 
-        match sqlx::query(
-            "INSERT INTO nostr_events \
-             (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
-             VALUES (?1, ?2, ?3, 30402, ?4, ?5, ?6, ?7, ?8)",
-        )
-        .bind(&ev.id)
-        .bind(&ev.pubkey)
-        .bind(ev.created_at)
-        .bind(tags_json)
-        .bind(&ev.content)
-        .bind(&ev.sig)
-        .bind(&scope)
-        .bind(expiration_unix)
-        .execute(&mut *tx_db)
-        .await
+        match tx_db
+            .execute(
+                "INSERT INTO nostr_events \
+                 (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, 30402, ?4, ?5, ?6, ?7, ?8)",
+                &[
+                    BindParam::Text(&ev.id),
+                    BindParam::Text(&ev.pubkey),
+                    BindParam::I64(ev.created_at),
+                    BindParam::Text(&tags_json),
+                    BindParam::Text(&ev.content),
+                    BindParam::Text(&ev.sig),
+                    BindParam::OptText(scope.as_deref()),
+                    BindParam::OptI64(expiration_unix),
+                ],
+            )
+            .await
         {
-            Ok(insert_res) => insert_res.rows_affected(),
+            Ok(rows_affected) => rows_affected,
             Err(_) => {
                 let _ = tx_db.rollback().await;
                 send_ws_unreachable(state, tx, &ev.id);
@@ -4912,23 +5132,26 @@ async fn handle_parameterized_replaceable_30402(
             }
         }
     } else {
-        match sqlx::query(
-            "INSERT OR IGNORE INTO nostr_events \
-             (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
-             VALUES (?1, ?2, ?3, 30402, ?4, ?5, ?6, ?7, ?8)",
-        )
-        .bind(&ev.id)
-        .bind(&ev.pubkey)
-        .bind(ev.created_at)
-        .bind(tags_json)
-        .bind(&ev.content)
-        .bind(&ev.sig)
-        .bind(&scope)
-        .bind(expiration_unix)
-        .execute(&mut *tx_db)
-        .await
+        match tx_db
+            .execute(
+                "INSERT INTO nostr_events \
+                 (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, 30402, ?4, ?5, ?6, ?7, ?8) \
+                 ON CONFLICT (id) DO NOTHING",
+                &[
+                    BindParam::Text(&ev.id),
+                    BindParam::Text(&ev.pubkey),
+                    BindParam::I64(ev.created_at),
+                    BindParam::Text(&tags_json),
+                    BindParam::Text(&ev.content),
+                    BindParam::Text(&ev.sig),
+                    BindParam::OptText(scope.as_deref()),
+                    BindParam::OptI64(expiration_unix),
+                ],
+            )
+            .await
         {
-            Ok(insert_res) => insert_res.rows_affected(),
+            Ok(rows_affected) => rows_affected,
             Err(_) => {
                 let _ = tx_db.rollback().await;
                 send_ws_unreachable(state, tx, &ev.id);
@@ -5055,20 +5278,21 @@ async fn well_known_nostr_json_handler(
         return empty_response();
     };
 
-    let pubkey_opt: Option<String> = sqlx::query_scalar(
-        "SELECT h.pubkey_hex64 \
-         FROM community_handles h \
-         INNER JOIN community_members m ON h.pubkey_hex64 = m.pubkey_hex64 \
-         WHERE h.handle_normalized = ?1 \
-           AND h.status = 'active' \
-           AND m.is_banned = 0 \
-         LIMIT 1",
-    )
-    .bind(&norm_handle)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten();
+    let pubkey_opt = state
+        .pool
+        .fetch_optional_scalar_string(
+            "SELECT h.pubkey_hex64 \
+             FROM community_handles h \
+             INNER JOIN community_members m ON h.pubkey_hex64 = m.pubkey_hex64 \
+             WHERE h.handle_normalized = ?1 \
+               AND h.status = 'active' \
+               AND m.is_banned = 0 \
+             LIMIT 1",
+            &[BindParam::Text(&norm_handle)],
+        )
+        .await
+        .ok()
+        .flatten();
 
     let Some(pubkey) = pubkey_opt else {
         return empty_response();
@@ -5125,20 +5349,21 @@ async fn well_known_lnurlp_handler(
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let active_row: Option<String> = sqlx::query_scalar(
-        "SELECT h.pubkey_hex64 \
-         FROM community_handles h \
-         INNER JOIN community_members m ON h.pubkey_hex64 = m.pubkey_hex64 \
-         WHERE h.handle_normalized = ?1 \
-           AND h.status = 'active' \
-           AND m.is_banned = 0 \
-         LIMIT 1",
-    )
-    .bind(&norm_handle)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten();
+    let active_row = state
+        .pool
+        .fetch_optional_scalar_string(
+            "SELECT h.pubkey_hex64 \
+             FROM community_handles h \
+             INNER JOIN community_members m ON h.pubkey_hex64 = m.pubkey_hex64 \
+             WHERE h.handle_normalized = ?1 \
+               AND h.status = 'active' \
+               AND m.is_banned = 0 \
+             LIMIT 1",
+            &[BindParam::Text(&norm_handle)],
+        )
+        .await
+        .ok()
+        .flatten();
 
     if active_row.is_none() {
         return StatusCode::NOT_FOUND.into_response();
@@ -5309,33 +5534,35 @@ async fn handle_put_handler(
     };
 
     // 1. Atomically evict expired `reserved_pending_backup` rows first (`SEC-P4S5-04`)
-    if sqlx::query(
-        "DELETE FROM community_handles \
-         WHERE status = 'reserved_pending_backup' \
-           AND reserved_until_unix IS NOT NULL \
-           AND reserved_until_unix <= ?1",
-    )
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .is_err()
+    if tx
+        .execute(
+            "DELETE FROM community_handles \
+             WHERE status = 'reserved_pending_backup' \
+               AND reserved_until_unix IS NOT NULL \
+               AND reserved_until_unix <= ?1",
+            &[BindParam::I64(now)],
+        )
+        .await
+        .is_err()
     {
         let _ = tx.rollback().await;
         return relay_unreachable_response(&state);
     }
 
     // 2. Check 30-day `released_handle_cooldowns` against handle_skeleton AND confusable_skeleton (`SEC-P4S5-04`, `SEC-P4S5-08`, `CR-P4S5-01`)
-    let cooldown_hit: Option<String> = match sqlx::query_scalar(
-        "SELECT prior_pubkey_hex64 FROM released_handle_cooldowns \
-         WHERE (handle_skeleton = ?1 OR confusable_skeleton = ?2) \
-           AND cooldown_until_unix > ?3 \
-         LIMIT 1",
-    )
-    .bind(&skel)
-    .bind(&conf)
-    .bind(now)
-    .fetch_optional(&mut *tx)
-    .await
+    let cooldown_hit = match tx
+        .fetch_optional_scalar_string(
+            "SELECT prior_pubkey_hex64 FROM released_handle_cooldowns \
+             WHERE (handle_skeleton = ?1 OR confusable_skeleton = ?2) \
+               AND cooldown_until_unix > ?3 \
+             LIMIT 1",
+            &[
+                BindParam::Text(&skel),
+                BindParam::Text(&conf),
+                BindParam::I64(now),
+            ],
+        )
+        .await
     {
         Ok(opt) => opt,
         Err(_) => {
@@ -5357,16 +5584,25 @@ async fn handle_put_handler(
     }
 
     // 3. Check exact / skeleton collisions owned by another member or other slot (`CR-P4S5-01` fail-closed)
-    let collision_owner: Option<(String, String)> = match sqlx::query(
-        "SELECT pubkey_hex64, profile_slot FROM community_handles \
-         WHERE handle_normalized = ?1 OR handle_skeleton = ?2 LIMIT 1",
-    )
-    .bind(&norm_handle)
-    .bind(&skel)
-    .fetch_optional(&mut *tx)
-    .await
+    let collision_owner: Option<(String, String)> = match tx
+        .fetch_optional(
+            "SELECT pubkey_hex64, profile_slot FROM community_handles \
+             WHERE handle_normalized = ?1 OR handle_skeleton = ?2 LIMIT 1",
+            &[BindParam::Text(&norm_handle), BindParam::Text(&skel)],
+        )
+        .await
     {
-        Ok(opt) => opt.map(|r| (r.get("pubkey_hex64"), r.get("profile_slot"))),
+        Ok(Some(r)) => match (
+            r.try_get_string("pubkey_hex64"),
+            r.try_get_string("profile_slot"),
+        ) {
+            (Ok(pk), Ok(sl)) => Some((pk, sl)),
+            _ => {
+                let _ = tx.rollback().await;
+                return relay_unreachable_response(&state);
+            }
+        },
+        Ok(None) => None,
         Err(_) => {
             let _ = tx.rollback().await;
             return relay_unreachable_response(&state);
@@ -5387,15 +5623,15 @@ async fn handle_put_handler(
     }
 
     // 4. Check `confusable_skeleton` against active VerifiedMerchant / Steward handles (`SEC-P4S5-08`, `CR-P4S5-01`)
-    let confusable_rows = match sqlx::query(
-        "SELECT h.pubkey_hex64, h.profile_slot, m.roles_json \
-         FROM community_handles h \
-         INNER JOIN community_members m ON h.pubkey_hex64 = m.pubkey_hex64 \
-         WHERE h.confusable_skeleton = ?1 AND m.is_banned = 0",
-    )
-    .bind(&conf)
-    .fetch_all(&mut *tx)
-    .await
+    let confusable_rows = match tx
+        .fetch_all(
+            "SELECT h.pubkey_hex64, h.profile_slot, m.roles_json \
+             FROM community_handles h \
+             INNER JOIN community_members m ON h.pubkey_hex64 = m.pubkey_hex64 \
+             WHERE h.confusable_skeleton = ?1 AND m.is_banned = 0",
+            &[BindParam::Text(&conf)],
+        )
+        .await
     {
         Ok(rows) => rows,
         Err(_) => {
@@ -5404,12 +5640,17 @@ async fn handle_put_handler(
         }
     };
     for row in confusable_rows {
-        let other_pk: String = row.get("pubkey_hex64");
-        let other_slot: String = row.get("profile_slot");
+        let (Ok(other_pk), Ok(other_slot), Ok(roles_json)) = (
+            row.try_get_string("pubkey_hex64"),
+            row.try_get_string("profile_slot"),
+            row.try_get_string("roles_json"),
+        ) else {
+            let _ = tx.rollback().await;
+            return relay_unreachable_response(&state);
+        };
         if other_pk == caller_pk && other_slot == slot {
             continue;
         }
-        let roles_json: String = row.get("roles_json");
         let other_roles: Vec<CommunityRole> = match serde_json::from_str(&roles_json) {
             Ok(parsed) => parsed,
             Err(_) => {
@@ -5433,16 +5674,15 @@ async fn handle_put_handler(
     }
 
     // 5. Inspect caller's existing handle for `(caller_pk, slot)` and enforce anti-downgrade, rename limits + cooldowns
-    let existing_own = match sqlx::query(
-        "SELECT handle_normalized, handle_skeleton, confusable_skeleton, status, rename_count_30d, \
-         last_renamed_at_unix, created_at_unix \
-         FROM community_handles \
-         WHERE pubkey_hex64 = ?1 AND profile_slot = ?2 LIMIT 1",
-    )
-    .bind(&caller_pk)
-    .bind(&slot)
-    .fetch_optional(&mut *tx)
-    .await
+    let existing_own = match tx
+        .fetch_optional(
+            "SELECT handle_normalized, handle_skeleton, confusable_skeleton, status, rename_count_30d, \
+             last_renamed_at_unix, created_at_unix \
+             FROM community_handles \
+             WHERE pubkey_hex64 = ?1 AND profile_slot = ?2 LIMIT 1",
+            &[BindParam::Text(&caller_pk), BindParam::Text(&slot)],
+        )
+        .await
     {
         Ok(opt) => opt,
         Err(_) => {
@@ -5459,13 +5699,26 @@ async fn handle_put_handler(
 
     let (next_rename_count, next_last_renamed, created_at) = match existing_own {
         Some(row) => {
-            let old_norm: String = row.get("handle_normalized");
-            let old_skel: String = row.get("handle_skeleton");
-            let old_conf: String = row.get("confusable_skeleton");
-            let old_status: String = row.get("status");
-            let old_count: i64 = row.get("rename_count_30d");
-            let old_last_renamed: Option<i64> = row.get("last_renamed_at_unix");
-            let old_created: i64 = row.get("created_at_unix");
+            let (
+                Ok(old_norm),
+                Ok(old_skel),
+                Ok(old_conf),
+                Ok(old_status),
+                Ok(old_count),
+                Ok(old_last_renamed),
+                Ok(old_created),
+            ) = (
+                row.try_get_string("handle_normalized"),
+                row.try_get_string("handle_skeleton"),
+                row.try_get_string("confusable_skeleton"),
+                row.try_get_string("status"),
+                row.try_get_i32("rename_count_30d"),
+                row.try_get_opt_i64("last_renamed_at_unix"),
+                row.try_get_i64("created_at_unix"),
+            ) else {
+                let _ = tx.rollback().await;
+                return relay_unreachable_response(&state);
+            };
 
             // SEC-P4S5-CODE-04: Reject `active -> reserved_pending_backup` downgrade (prevents 30d cooldown bypass!)
             if old_status == "active" && req.status == "reserved_pending_backup" {
@@ -5495,8 +5748,8 @@ async fn handle_put_handler(
                     let elapsed = now.saturating_sub(ts);
                     elapsed < 0 || elapsed < rolling_window
                 });
-                let effective_count = if within_window { old_count } else { 0 };
-                if effective_count >= i64::from(MAX_HANDLE_RENAMES_PER_30D) {
+                let effective_count: i32 = if within_window { old_count } else { 0 };
+                if i64::from(effective_count) >= i64::from(MAX_HANDLE_RENAMES_PER_30D) {
                     let _ = tx.rollback().await;
                     return recorded_auth_err(
                         &state,
@@ -5509,45 +5762,49 @@ async fn handle_put_handler(
                 if caller_is_privileged {
                     let cooldown_until =
                         now.saturating_add(PRIVILEGED_HANDLE_COOLDOWN_SECONDS as i64);
-                    if sqlx::query(
-                        "INSERT OR REPLACE INTO released_handle_cooldowns \
-                         (handle_skeleton, confusable_skeleton, prior_pubkey_hex64, cooldown_until_unix) \
-                         VALUES (?1, ?2, ?3, ?4)",
-                    )
-                    .bind(&old_skel)
-                    .bind(&old_conf)
-                    .bind(&caller_pk)
-                    .bind(cooldown_until)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
+                    if tx
+                        .execute(
+                            "INSERT INTO released_handle_cooldowns \
+                             (handle_skeleton, confusable_skeleton, prior_pubkey_hex64, cooldown_until_unix) \
+                             VALUES (?1, ?2, ?3, ?4) \
+                             ON CONFLICT (handle_skeleton) DO UPDATE SET \
+                             confusable_skeleton = excluded.confusable_skeleton, \
+                             prior_pubkey_hex64 = excluded.prior_pubkey_hex64, \
+                             cooldown_until_unix = excluded.cooldown_until_unix",
+                            &[
+                                BindParam::Text(&old_skel),
+                                BindParam::Text(&old_conf),
+                                BindParam::Text(&caller_pk),
+                                BindParam::I64(cooldown_until),
+                            ],
+                        )
+                        .await
+                        .is_err()
                     {
                         let _ = tx.rollback().await;
                         return relay_unreachable_response(&state);
                     }
                 }
-                if sqlx::query(
-                    "DELETE FROM community_handles WHERE pubkey_hex64 = ?1 AND profile_slot = ?2",
-                )
-                .bind(&caller_pk)
-                .bind(&slot)
-                .execute(&mut *tx)
-                .await
-                .is_err()
+                if tx
+                    .execute(
+                        "DELETE FROM community_handles WHERE pubkey_hex64 = ?1 AND profile_slot = ?2",
+                        &[BindParam::Text(&caller_pk), BindParam::Text(&slot)],
+                    )
+                    .await
+                    .is_err()
                 {
                     let _ = tx.rollback().await;
                     return relay_unreachable_response(&state);
                 }
                 (effective_count + 1, Some(now), old_created)
             } else {
-                if sqlx::query(
-                    "DELETE FROM community_handles WHERE pubkey_hex64 = ?1 AND profile_slot = ?2",
-                )
-                .bind(&caller_pk)
-                .bind(&slot)
-                .execute(&mut *tx)
-                .await
-                .is_err()
+                if tx
+                    .execute(
+                        "DELETE FROM community_handles WHERE pubkey_hex64 = ?1 AND profile_slot = ?2",
+                        &[BindParam::Text(&caller_pk), BindParam::Text(&slot)],
+                    )
+                    .await
+                    .is_err()
                 {
                     let _ = tx.rollback().await;
                     return relay_unreachable_response(&state);
@@ -5555,32 +5812,34 @@ async fn handle_put_handler(
                 (old_count, old_last_renamed, old_created)
             }
         }
-        None => (0, None, now),
+        None => (0_i32, None, now),
     };
 
-    if sqlx::query(
-        "INSERT INTO community_handles \
-         (handle_normalized, handle_skeleton, confusable_skeleton, pubkey_hex64, profile_slot, \
-          status, lnurl_domain, lnurl_nostr_pubkey, reserved_until_unix, rename_count_30d, \
-          last_renamed_at_unix, created_at_unix, updated_at_unix) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-    )
-    .bind(&norm_handle)
-    .bind(&skel)
-    .bind(&conf)
-    .bind(&caller_pk)
-    .bind(&slot)
-    .bind(&req.status)
-    .bind(&lnurl_domain)
-    .bind(&pinned_lnurl_pk)
-    .bind(reserved_until)
-    .bind(next_rename_count)
-    .bind(next_last_renamed)
-    .bind(created_at)
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .is_err()
+    if tx
+        .execute(
+            "INSERT INTO community_handles \
+             (handle_normalized, handle_skeleton, confusable_skeleton, pubkey_hex64, profile_slot, \
+              status, lnurl_domain, lnurl_nostr_pubkey, reserved_until_unix, rename_count_30d, \
+              last_renamed_at_unix, created_at_unix, updated_at_unix) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            &[
+                BindParam::Text(&norm_handle),
+                BindParam::Text(&skel),
+                BindParam::Text(&conf),
+                BindParam::Text(&caller_pk),
+                BindParam::Text(&slot),
+                BindParam::Text(&req.status),
+                BindParam::Text(&lnurl_domain),
+                BindParam::OptText(pinned_lnurl_pk.as_deref()),
+                BindParam::OptI64(reserved_until),
+                BindParam::I32(next_rename_count),
+                BindParam::OptI64(next_last_renamed),
+                BindParam::I64(created_at),
+                BindParam::I64(now),
+            ],
+        )
+        .await
+        .is_err()
     {
         let _ = tx.rollback().await;
         return recorded_auth_err(
@@ -5595,12 +5854,12 @@ async fn handle_put_handler(
     // 6. Atomic Shop `pinned_payout_target` + `payout_target_updated_at_unix` update ONLY when changed (`CR-P4S5-05`)
     if slot == "shop" && req.status == "active" {
         let canonical_target = format!("https://{lnurl_domain}/.well-known/lnurlp/{norm_handle}");
-        let current_pin: Option<String> = match sqlx::query_scalar::<_, Option<String>>(
-            "SELECT pinned_payout_target FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
-        )
-        .bind(&caller_pk)
-        .fetch_optional(&mut *tx)
-        .await
+        let current_pin: Option<String> = match tx
+            .fetch_optional_scalar_opt_string(
+                "SELECT pinned_payout_target FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
+                &[BindParam::Text(&caller_pk)],
+            )
+            .await
         {
             Ok(opt) => opt.flatten(),
             Err(_) => {
@@ -5609,17 +5868,19 @@ async fn handle_put_handler(
             }
         };
         if current_pin.as_deref() != Some(canonical_target.as_str())
-            && sqlx::query(
-                "UPDATE community_members \
-                 SET pinned_payout_target = ?1, payout_target_updated_at_unix = ?2, updated_at_unix = ?2 \
-                 WHERE pubkey_hex64 = ?3",
-            )
-            .bind(&canonical_target)
-            .bind(now)
-            .bind(&caller_pk)
-            .execute(&mut *tx)
-            .await
-            .is_err()
+            && tx
+                .execute(
+                    "UPDATE community_members \
+                     SET pinned_payout_target = ?1, payout_target_updated_at_unix = ?2, updated_at_unix = ?2 \
+                     WHERE pubkey_hex64 = ?3",
+                    &[
+                        BindParam::Text(&canonical_target),
+                        BindParam::I64(now),
+                        BindParam::Text(&caller_pk),
+                    ],
+                )
+                .await
+                .is_err()
         {
             let _ = tx.rollback().await;
             return relay_unreachable_response(&state);

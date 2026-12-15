@@ -5,8 +5,11 @@
 //! expiration, `uploader_pubkey == null` on Class B-2, `audit_log_chain`, and unions target + bundle
 //! tombstones & denylists while purging any pre-existing target rows covered by imported tombstones!
 
-use crate::tombstone_ledger::{
-    list_tombstones, record_tombstone_in_tx, TombstoneArtifactType, TombstoneEntry,
+use crate::{
+    db::{BindParam, RelayDbPoolRef},
+    tombstone_ledger::{
+        list_tombstones, record_tombstone_in_tx, TombstoneArtifactType, TombstoneEntry,
+    },
 };
 use core_custody::{is_canonical_lower_hex, verify_nostr_event_signature, SeparatedKeyVault};
 use core_protocol_engine::{
@@ -21,7 +24,6 @@ use core_types::{
     CommunityRole, DomainError, ErrorCode, MediaClass, NostrEventEnvelope, RelayScope,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool};
 use std::collections::{BTreeMap, HashSet};
 
 const SOVEREIGN_MANIFEST_KIND: u16 = 30078;
@@ -206,15 +208,16 @@ pub fn parse_nip40_expiration(
     Ok(Some(ts))
 }
 
-/// Exports the full community state from SQLite WAL into a signed Sovereign Exit Bundle.
-pub async fn export_community_bundle(
-    pool: &SqlitePool,
+/// Exports the full community state from SQLite WAL or PostgreSQL 16+ into a signed Sovereign Exit Bundle.
+pub async fn export_community_bundle<'a>(
+    pool: impl Into<RelayDbPoolRef<'a>>,
     community_slug: &str,
     canonical_wss_url: &str,
     signer: &SeparatedKeyVault,
     exported_at_unix: i64,
     trace_id: &str,
 ) -> Result<SovereignExportBundle, DomainError> {
+    let pool = pool.into();
     let tombstones = list_tombstones(pool, trace_id).await?;
     let tombstoned_events: HashSet<String> = tombstones
         .iter()
@@ -228,54 +231,70 @@ pub async fn export_community_bundle(
         .collect();
 
     // Denylist loaded FIRST so export strictly excludes denylisted blobs as defense-in-depth (`CR-P4S1-06`)
-    let deny_rows = sqlx::query(
-        "SELECT sha256, reason_code, added_at_unix FROM blossom_denylist ORDER BY sha256 ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|_| export_err(trace_id, "failed querying blossom_denylist"))?;
+    let deny_rows = pool
+        .fetch_all(
+            "SELECT sha256, reason_code, added_at_unix FROM blossom_denylist ORDER BY sha256 ASC",
+            &[],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed querying blossom_denylist"))?;
     let mut denylist_sha256 = Vec::with_capacity(deny_rows.len());
     let mut denylisted_set = HashSet::new();
     for row in deny_rows {
-        let sha: String = row.get::<String, _>("sha256").to_ascii_lowercase();
+        let sha = row
+            .try_get_string("sha256")
+            .map_err(|_| export_err(trace_id, "failed decoding blossom_denylist sha256"))?
+            .to_ascii_lowercase();
         if !is_canonical_lower_hex(&sha, 64) {
             return Err(export_err(trace_id, "non-canonical denylist sha256"));
         }
         denylisted_set.insert(sha.clone());
         denylist_sha256.push(ExportedDenylistEntry {
             sha256: sha,
-            reason_code: row.get("reason_code"),
-            added_at_unix: row.get("added_at_unix"),
+            reason_code: row
+                .try_get_string("reason_code")
+                .map_err(|_| export_err(trace_id, "failed decoding denylist reason_code"))?,
+            added_at_unix: row
+                .try_get_i64("added_at_unix")
+                .map_err(|_| export_err(trace_id, "failed decoding denylist added_at_unix"))?,
         });
     }
 
     // 1. Events (deterministic order, excluding ephemeral kinds, tombstoned IDs, & expired NIP-40 events)
-    let event_rows = sqlx::query(
-        "SELECT id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix \
-         FROM nostr_events \
-         WHERE kind NOT IN (22242, 27235) \
-           AND (expiration_unix IS NULL OR expiration_unix > ?1) \
-         ORDER BY created_at ASC, id ASC",
-    )
-    .bind(exported_at_unix)
-    .fetch_all(pool)
-    .await
-    .map_err(|_| export_err(trace_id, "failed querying nostr_events"))?;
+    let event_rows = pool
+        .fetch_all(
+            "SELECT id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix \
+             FROM nostr_events \
+             WHERE kind NOT IN (22242, 27235) \
+               AND (expiration_unix IS NULL OR expiration_unix > ?1) \
+             ORDER BY created_at ASC, id ASC",
+            &[BindParam::I64(exported_at_unix)],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed querying nostr_events"))?;
 
     let mut events = Vec::with_capacity(event_rows.len());
     let mut event_channel_scopes = BTreeMap::new();
     for row in event_rows {
-        let id: String = row.get("id");
+        let id = row
+            .try_get_string("id")
+            .map_err(|_| export_err(trace_id, "failed decoding event id"))?;
         if tombstoned_events.contains(&id.to_ascii_lowercase()) {
             continue;
         }
-        let tags_json: String = row.get("tags_json");
+        let tags_json = row
+            .try_get_string("tags_json")
+            .map_err(|_| export_err(trace_id, "failed decoding event tags_json"))?;
         let tags: Vec<Vec<String>> = serde_json::from_str(&tags_json)
             .map_err(|_| export_err(trace_id, "corrupted event tags_json"))?;
-        let kind_i64: i64 = row.get("kind");
-        let kind = u16::try_from(kind_i64)
+        let kind_i32 = row
+            .try_get_i32("kind")
+            .map_err(|_| export_err(trace_id, "failed decoding event kind"))?;
+        let kind = u16::try_from(kind_i32)
             .map_err(|_| export_err(trace_id, "out-of-range event kind"))?;
-        let channel_scope: Option<String> = row.get("channel_scope");
+        let channel_scope = row
+            .try_get_opt_string("channel_scope")
+            .map_err(|_| export_err(trace_id, "failed decoding event channel_scope"))?;
         if let Some(sc) = channel_scope {
             if !sc.trim().is_empty() {
                 event_channel_scopes.insert(id.clone(), sc);
@@ -283,48 +302,68 @@ pub async fn export_community_bundle(
         }
         events.push(NostrEventEnvelope {
             id,
-            pubkey: row.get("pubkey"),
-            created_at: row.get("created_at"),
+            pubkey: row
+                .try_get_string("pubkey")
+                .map_err(|_| export_err(trace_id, "failed decoding event pubkey"))?,
+            created_at: row
+                .try_get_i64("created_at")
+                .map_err(|_| export_err(trace_id, "failed decoding event created_at"))?,
             kind,
             tags,
-            content: row.get("content"),
-            sig: row.get("sig"),
+            content: row
+                .try_get_string("content")
+                .map_err(|_| export_err(trace_id, "failed decoding event content"))?,
+            sig: row
+                .try_get_string("sig")
+                .map_err(|_| export_err(trace_id, "failed decoding event sig"))?,
         });
     }
 
     // 2. Blossom blobs & index (STRICT Class B-2 `uploader_pubkey == null` & exact `size_bytes` check!)
-    let blob_rows = sqlx::query(
-        "SELECT sha256, storage_class, mime, size_bytes, uploader_pubkey, \
-         delete_token_hash, scan_status, created_at_unix, payload \
-         FROM blossom_blobs ORDER BY sha256 ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|_| export_err(trace_id, "failed querying blossom_blobs"))?;
+    let blob_rows = pool
+        .fetch_all(
+            "SELECT sha256, storage_class, mime, size_bytes, uploader_pubkey, \
+             delete_token_hash, scan_status, created_at_unix, payload \
+             FROM blossom_blobs ORDER BY sha256 ASC",
+            &[],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed querying blossom_blobs"))?;
 
     let mut blossom_index = Vec::new();
     let mut blossom_blobs_hex = BTreeMap::new();
     for row in blob_rows {
-        let sha: String = row.get::<String, _>("sha256").to_ascii_lowercase();
+        let sha = row
+            .try_get_string("sha256")
+            .map_err(|_| export_err(trace_id, "failed decoding blob sha256"))?
+            .to_ascii_lowercase();
         if !is_canonical_lower_hex(&sha, 64) {
             return Err(export_err(trace_id, "non-canonical blob sha256 in DB"));
         }
         if tombstoned_blobs.contains(&sha) || denylisted_set.contains(&sha) {
             continue;
         }
-        let raw_class: String = row.get("storage_class");
+        let raw_class = row
+            .try_get_string("storage_class")
+            .map_err(|_| export_err(trace_id, "failed decoding blob storage_class"))?;
         let storage_class = parse_media_class(&raw_class, trace_id)?;
-        let uploader_pubkey: Option<String> = row.get("uploader_pubkey");
+        let uploader_pubkey = row
+            .try_get_opt_string("uploader_pubkey")
+            .map_err(|_| export_err(trace_id, "failed decoding blob uploader_pubkey"))?;
         if storage_class == MediaClass::ClassB2 && uploader_pubkey.is_some() {
             return Err(export_err(
                 trace_id,
                 "Class B-2 blob violated uploader_pubkey == null invariant on export",
             ));
         }
-        let size_i64: i64 = row.get("size_bytes");
+        let size_i64 = row
+            .try_get_i64("size_bytes")
+            .map_err(|_| export_err(trace_id, "failed decoding blob size_bytes"))?;
         let size_bytes = u64::try_from(size_i64)
             .map_err(|_| export_err(trace_id, "negative blob size_bytes in DB"))?;
-        let payload_bytes: Vec<u8> = row.get("payload");
+        let payload_bytes = row
+            .try_get_bytes("payload")
+            .map_err(|_| export_err(trace_id, "failed decoding blob payload"))?;
         if payload_bytes.len() as u64 != size_bytes || sha256_hex(&payload_bytes) != sha {
             return Err(DomainError::new(
                 ErrorCode::BlossomHashMismatch,
@@ -336,137 +375,233 @@ pub async fn export_community_bundle(
         blossom_index.push(ExportedBlobIndexEntry {
             sha256: sha,
             storage_class,
-            mime: row.get("mime"),
+            mime: row
+                .try_get_string("mime")
+                .map_err(|_| export_err(trace_id, "failed decoding blob mime"))?,
             size_bytes,
             uploader_pubkey,
-            delete_token_hash: row.get("delete_token_hash"),
-            scan_status: row.get("scan_status"),
-            created_at_unix: row.get("created_at_unix"),
+            delete_token_hash: row
+                .try_get_opt_string("delete_token_hash")
+                .map_err(|_| export_err(trace_id, "failed decoding blob delete_token_hash"))?,
+            scan_status: row
+                .try_get_string("scan_status")
+                .map_err(|_| export_err(trace_id, "failed decoding blob scan_status"))?,
+            created_at_unix: row
+                .try_get_i64("created_at_unix")
+                .map_err(|_| export_err(trace_id, "failed decoding blob created_at_unix"))?,
         });
     }
 
     // 3. Governance member roster
-    let member_rows = sqlx::query(
-        "SELECT pubkey_hex64, roles_json, enrolled_cohorts_json, pinned_payout_target, \
-         payout_target_updated_at_unix, delegated_shop_pubkey, admitted_at_unix, updated_at_unix, is_banned \
-         FROM community_members ORDER BY pubkey_hex64 ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|_| export_err(trace_id, "failed querying community_members"))?;
+    let member_rows = pool
+        .fetch_all(
+            "SELECT pubkey_hex64, roles_json, enrolled_cohorts_json, pinned_payout_target, \
+             payout_target_updated_at_unix, delegated_shop_pubkey, admitted_at_unix, updated_at_unix, is_banned \
+             FROM community_members ORDER BY pubkey_hex64 ASC",
+            &[],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed querying community_members"))?;
     let mut governance_state = Vec::with_capacity(member_rows.len());
     for row in member_rows {
-        let roles_json: String = row.get("roles_json");
-        let cohorts_json: String = row.get("enrolled_cohorts_json");
+        let roles_json = row
+            .try_get_string("roles_json")
+            .map_err(|_| export_err(trace_id, "failed decoding member roles_json"))?;
+        let cohorts_json = row
+            .try_get_string("enrolled_cohorts_json")
+            .map_err(|_| export_err(trace_id, "failed decoding member enrolled_cohorts_json"))?;
         let roles: Vec<CommunityRole> = serde_json::from_str(&roles_json)
             .map_err(|_| export_err(trace_id, "corrupted roles_json"))?;
         let enrolled_cohorts: Vec<String> = serde_json::from_str(&cohorts_json)
             .map_err(|_| export_err(trace_id, "corrupted enrolled_cohorts_json"))?;
-        let banned_i64: i64 = row.get("is_banned");
+        let banned_i32 = row
+            .try_get_i32("is_banned")
+            .map_err(|_| export_err(trace_id, "failed decoding member is_banned"))?;
         governance_state.push(ExportedMemberRecord {
-            pubkey_hex64: row.get("pubkey_hex64"),
+            pubkey_hex64: row
+                .try_get_string("pubkey_hex64")
+                .map_err(|_| export_err(trace_id, "failed decoding member pubkey_hex64"))?,
             roles,
             enrolled_cohorts,
-            pinned_payout_target: row.get("pinned_payout_target"),
-            payout_target_updated_at_unix: row.get("payout_target_updated_at_unix"),
-            delegated_shop_pubkey: row.get("delegated_shop_pubkey"),
-            admitted_at_unix: row.get("admitted_at_unix"),
-            updated_at_unix: row.get("updated_at_unix"),
-            is_banned: banned_i64 != 0,
+            pinned_payout_target: row
+                .try_get_opt_string("pinned_payout_target")
+                .map_err(|_| export_err(trace_id, "failed decoding pinned_payout_target"))?,
+            payout_target_updated_at_unix: row
+                .try_get_opt_i64("payout_target_updated_at_unix")
+                .map_err(|_| {
+                    export_err(trace_id, "failed decoding payout_target_updated_at_unix")
+                })?,
+            delegated_shop_pubkey: row
+                .try_get_opt_string("delegated_shop_pubkey")
+                .map_err(|_| export_err(trace_id, "failed decoding delegated_shop_pubkey"))?,
+            admitted_at_unix: row
+                .try_get_i64("admitted_at_unix")
+                .map_err(|_| export_err(trace_id, "failed decoding admitted_at_unix"))?,
+            updated_at_unix: row
+                .try_get_i64("updated_at_unix")
+                .map_err(|_| export_err(trace_id, "failed decoding updated_at_unix"))?,
+            is_banned: banned_i32 != 0,
         });
     }
 
     // 3b. Community handles, released handle cooldowns, and zap receipt payment dedup records (`SEC-P4S5-10`)
-    let handle_rows = sqlx::query(
-        "SELECT handle_normalized, handle_skeleton, confusable_skeleton, pubkey_hex64, profile_slot, \
-         status, lnurl_domain, lnurl_nostr_pubkey, reserved_until_unix, rename_count_30d, \
-         last_renamed_at_unix, created_at_unix, updated_at_unix \
-         FROM community_handles ORDER BY handle_normalized ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|_| export_err(trace_id, "failed querying community_handles"))?;
+    let handle_rows = pool
+        .fetch_all(
+            "SELECT handle_normalized, handle_skeleton, confusable_skeleton, pubkey_hex64, profile_slot, \
+             status, lnurl_domain, lnurl_nostr_pubkey, reserved_until_unix, rename_count_30d, \
+             last_renamed_at_unix, created_at_unix, updated_at_unix \
+             FROM community_handles ORDER BY handle_normalized ASC",
+            &[],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed querying community_handles"))?;
     let mut community_handles = Vec::with_capacity(handle_rows.len());
     for row in handle_rows {
+        let rename_count_i32 = row
+            .try_get_i32("rename_count_30d")
+            .map_err(|_| export_err(trace_id, "failed decoding handle rename_count_30d"))?;
         community_handles.push(ExportedCommunityHandleRecord {
-            handle_normalized: row.get("handle_normalized"),
-            handle_skeleton: row.get("handle_skeleton"),
-            confusable_skeleton: row.get("confusable_skeleton"),
-            pubkey_hex64: row.get("pubkey_hex64"),
-            profile_slot: row.get("profile_slot"),
-            status: row.get("status"),
-            lnurl_domain: row.get("lnurl_domain"),
-            lnurl_nostr_pubkey: row.get("lnurl_nostr_pubkey"),
-            reserved_until_unix: row.get("reserved_until_unix"),
-            rename_count_30d: row.get("rename_count_30d"),
-            last_renamed_at_unix: row.get("last_renamed_at_unix"),
-            created_at_unix: row.get("created_at_unix"),
-            updated_at_unix: row.get("updated_at_unix"),
+            handle_normalized: row
+                .try_get_string("handle_normalized")
+                .map_err(|_| export_err(trace_id, "failed decoding handle_normalized"))?,
+            handle_skeleton: row
+                .try_get_string("handle_skeleton")
+                .map_err(|_| export_err(trace_id, "failed decoding handle_skeleton"))?,
+            confusable_skeleton: row
+                .try_get_string("confusable_skeleton")
+                .map_err(|_| export_err(trace_id, "failed decoding confusable_skeleton"))?,
+            pubkey_hex64: row
+                .try_get_string("pubkey_hex64")
+                .map_err(|_| export_err(trace_id, "failed decoding handle pubkey_hex64"))?,
+            profile_slot: row
+                .try_get_string("profile_slot")
+                .map_err(|_| export_err(trace_id, "failed decoding profile_slot"))?,
+            status: row
+                .try_get_string("status")
+                .map_err(|_| export_err(trace_id, "failed decoding handle status"))?,
+            lnurl_domain: row
+                .try_get_string("lnurl_domain")
+                .map_err(|_| export_err(trace_id, "failed decoding handle lnurl_domain"))?,
+            lnurl_nostr_pubkey: row
+                .try_get_opt_string("lnurl_nostr_pubkey")
+                .map_err(|_| export_err(trace_id, "failed decoding lnurl_nostr_pubkey"))?,
+            reserved_until_unix: row
+                .try_get_opt_i64("reserved_until_unix")
+                .map_err(|_| export_err(trace_id, "failed decoding reserved_until_unix"))?,
+            rename_count_30d: i64::from(rename_count_i32),
+            last_renamed_at_unix: row
+                .try_get_opt_i64("last_renamed_at_unix")
+                .map_err(|_| export_err(trace_id, "failed decoding last_renamed_at_unix"))?,
+            created_at_unix: row
+                .try_get_i64("created_at_unix")
+                .map_err(|_| export_err(trace_id, "failed decoding handle created_at_unix"))?,
+            updated_at_unix: row
+                .try_get_i64("updated_at_unix")
+                .map_err(|_| export_err(trace_id, "failed decoding handle updated_at_unix"))?,
         });
     }
 
-    let cooldown_rows = sqlx::query(
-        "SELECT handle_skeleton, confusable_skeleton, prior_pubkey_hex64, cooldown_until_unix \
-         FROM released_handle_cooldowns ORDER BY handle_skeleton ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|_| export_err(trace_id, "failed querying released_handle_cooldowns"))?;
+    let cooldown_rows = pool
+        .fetch_all(
+            "SELECT handle_skeleton, confusable_skeleton, prior_pubkey_hex64, cooldown_until_unix \
+             FROM released_handle_cooldowns ORDER BY handle_skeleton ASC",
+            &[],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed querying released_handle_cooldowns"))?;
     let mut released_handle_cooldowns = Vec::with_capacity(cooldown_rows.len());
     for row in cooldown_rows {
         released_handle_cooldowns.push(ExportedReleasedHandleCooldownRecord {
-            handle_skeleton: row.get("handle_skeleton"),
-            confusable_skeleton: row.get("confusable_skeleton"),
-            prior_pubkey_hex64: row.get("prior_pubkey_hex64"),
-            cooldown_until_unix: row.get("cooldown_until_unix"),
+            handle_skeleton: row
+                .try_get_string("handle_skeleton")
+                .map_err(|_| export_err(trace_id, "failed decoding cooldown handle_skeleton"))?,
+            confusable_skeleton: row
+                .try_get_string("confusable_skeleton")
+                .map_err(|_| export_err(trace_id, "failed decoding cooldown confusable_skeleton"))?,
+            prior_pubkey_hex64: row
+                .try_get_string("prior_pubkey_hex64")
+                .map_err(|_| export_err(trace_id, "failed decoding prior_pubkey_hex64"))?,
+            cooldown_until_unix: row
+                .try_get_i64("cooldown_until_unix")
+                .map_err(|_| export_err(trace_id, "failed decoding cooldown_until_unix"))?,
         });
     }
 
-    let zap_rows = sqlx::query(
-        "SELECT payment_hash, receipt_event_id, target_event_id, recipient_pubkey, amount_msat, created_at_unix \
-         FROM zap_receipt_payments ORDER BY payment_hash ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|_| export_err(trace_id, "failed querying zap_receipt_payments"))?;
+    let zap_rows = pool
+        .fetch_all(
+            "SELECT payment_hash, receipt_event_id, target_event_id, recipient_pubkey, amount_msat, created_at_unix \
+             FROM zap_receipt_payments ORDER BY payment_hash ASC",
+            &[],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed querying zap_receipt_payments"))?;
     let mut zap_receipt_payments = Vec::with_capacity(zap_rows.len());
     for row in zap_rows {
-        let receipt_id: String = row.get("receipt_event_id");
+        let receipt_id = row
+            .try_get_string("receipt_event_id")
+            .map_err(|_| export_err(trace_id, "failed decoding zap receipt_event_id"))?;
         if tombstoned_events.contains(&receipt_id.to_ascii_lowercase()) {
             continue;
         }
         zap_receipt_payments.push(ExportedZapReceiptPaymentRecord {
-            payment_hash: row.get("payment_hash"),
+            payment_hash: row
+                .try_get_string("payment_hash")
+                .map_err(|_| export_err(trace_id, "failed decoding zap payment_hash"))?,
             receipt_event_id: receipt_id,
-            target_event_id: row.get("target_event_id"),
-            recipient_pubkey: row.get("recipient_pubkey"),
-            amount_msat: row.get("amount_msat"),
-            created_at_unix: row.get("created_at_unix"),
+            target_event_id: row
+                .try_get_opt_string("target_event_id")
+                .map_err(|_| export_err(trace_id, "failed decoding zap target_event_id"))?,
+            recipient_pubkey: row
+                .try_get_string("recipient_pubkey")
+                .map_err(|_| export_err(trace_id, "failed decoding zap recipient_pubkey"))?,
+            amount_msat: row
+                .try_get_i64("amount_msat")
+                .map_err(|_| export_err(trace_id, "failed decoding zap amount_msat"))?,
+            created_at_unix: row
+                .try_get_i64("created_at_unix")
+                .map_err(|_| export_err(trace_id, "failed decoding zap created_at_unix"))?,
         });
     }
 
     // 4. Audit log chain
-    let audit_rows = sqlx::query(
-        "SELECT seq, prev_hash, steward_pubkey, action, target_ref, reason_code, timestamp_unix, entry_hash \
-         FROM moderation_audit_log ORDER BY seq ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|_| export_err(trace_id, "failed querying moderation_audit_log"))?;
+    let audit_rows = pool
+        .fetch_all(
+            "SELECT seq, prev_hash, steward_pubkey, action, target_ref, reason_code, timestamp_unix, entry_hash \
+             FROM moderation_audit_log ORDER BY seq ASC",
+            &[],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed querying moderation_audit_log"))?;
     let mut audit_log_chain = Vec::with_capacity(audit_rows.len());
     for row in audit_rows {
-        let seq_i64: i64 = row.get("seq");
+        let seq_i64 = row
+            .try_get_i64("seq")
+            .map_err(|_| export_err(trace_id, "failed decoding audit seq"))?;
         let seq = u64::try_from(seq_i64)
             .map_err(|_| export_err(trace_id, "negative audit log seq in DB"))?;
         audit_log_chain.push(AuditLogEntry {
             seq,
-            prev_hash: row.get("prev_hash"),
-            steward_pubkey: row.get("steward_pubkey"),
-            action: row.get("action"),
-            target_ref: row.get("target_ref"),
-            reason_code: row.get("reason_code"),
-            timestamp_unix: row.get("timestamp_unix"),
-            entry_hash: row.get("entry_hash"),
+            prev_hash: row
+                .try_get_string("prev_hash")
+                .map_err(|_| export_err(trace_id, "failed decoding audit prev_hash"))?,
+            steward_pubkey: row
+                .try_get_string("steward_pubkey")
+                .map_err(|_| export_err(trace_id, "failed decoding audit steward_pubkey"))?,
+            action: row
+                .try_get_string("action")
+                .map_err(|_| export_err(trace_id, "failed decoding audit action"))?,
+            target_ref: row
+                .try_get_string("target_ref")
+                .map_err(|_| export_err(trace_id, "failed decoding audit target_ref"))?,
+            reason_code: row
+                .try_get_string("reason_code")
+                .map_err(|_| export_err(trace_id, "failed decoding audit reason_code"))?,
+            timestamp_unix: row
+                .try_get_i64("timestamp_unix")
+                .map_err(|_| export_err(trace_id, "failed decoding audit timestamp_unix"))?,
+            entry_hash: row
+                .try_get_string("entry_hash")
+                .map_err(|_| export_err(trace_id, "failed decoding audit entry_hash"))?,
         });
     }
     verify_audit_chain(&audit_log_chain, trace_id)?;
@@ -510,12 +645,13 @@ pub async fn export_community_bundle(
 /// BIP-340 sig), `100%` of Schnorr event signatures + `NIP-04`/`NIP-70`/`Zero-GPS`, `audit_log_chain`,
 /// Class B-2 `uploader_pubkey == null`, blob SHA-256 + `size_bytes` + MIME allowlist, and unions
 /// target + bundle tombstones/denylists (`0` resurrections, purging any matching pre-existing target rows!).
-pub async fn import_community_bundle_into_fresh_db(
-    pool: &SqlitePool,
+pub async fn import_community_bundle_into_fresh_db<'a>(
+    pool: impl Into<RelayDbPoolRef<'a>>,
     bundle: &SovereignExportBundle,
     expected_owner_pubkey: &str,
     trace_id: &str,
 ) -> Result<ImportSummary, DomainError> {
+    let pool = pool.into();
     if !is_canonical_lower_hex(expected_owner_pubkey, 64) {
         return Err(export_err(trace_id, "expected_owner_pubkey must be canonical lowercase hex"));
     }
@@ -577,14 +713,17 @@ pub async fn import_community_bundle_into_fresh_db(
         }
     }
 
-    let existing_deny_rows = sqlx::query("SELECT sha256 FROM blossom_denylist")
-        .fetch_all(pool)
+    let existing_deny_rows = pool
+        .fetch_all("SELECT sha256 FROM blossom_denylist", &[])
         .await
         .map_err(|_| export_err(trace_id, "failed querying existing target blossom_denylist"))?;
-    let mut denylisted_blobs: HashSet<String> = existing_deny_rows
-        .into_iter()
-        .map(|r| r.get::<String, _>("sha256").to_ascii_lowercase())
-        .collect();
+    let mut denylisted_blobs: HashSet<String> = HashSet::with_capacity(existing_deny_rows.len());
+    for r in existing_deny_rows {
+        let sha = r
+            .try_get_string("sha256")
+            .map_err(|_| export_err(trace_id, "failed decoding existing target blossom_denylist"))?;
+        denylisted_blobs.insert(sha.to_ascii_lowercase());
+    }
     for d in &bundle.payload.denylist_sha256 {
         let norm = d.sha256.to_ascii_lowercase();
         if !is_canonical_lower_hex(&norm, 64) {
@@ -735,17 +874,42 @@ pub async fn import_community_bundle_into_fresh_db(
         }
     }
 
-    // Validate exported handles, cooldowns, and zap_receipt_payments before committing
+    // Validate exported handles, cooldowns, and zap_receipt_payments before committing (`SEC-P5S2-SPEC-04`)
+    let mut seen_handle_norm: HashSet<String> = HashSet::new();
+    let mut seen_handle_skel: HashSet<String> = HashSet::new();
+    let mut seen_pubkey_slot: HashSet<(String, String)> = HashSet::new();
+    let mut validated_handles: Vec<(&ExportedCommunityHandleRecord, i32)> =
+        Vec::with_capacity(bundle.payload.community_handles.len());
     for h in &bundle.payload.community_handles {
+        let Ok(rename_count_i32) = i32::try_from(h.rename_count_30d) else {
+            return Err(export_err(
+                trace_id,
+                "community_handles rename_count_30d out of i32 range in bundle",
+            ));
+        };
+        let lnurl_pk_valid = h
+            .lnurl_nostr_pubkey
+            .as_deref()
+            .is_none_or(|pk| is_canonical_lower_hex(pk, 64));
         if !is_canonical_lower_hex(&h.pubkey_hex64, 64)
             || !matches!(h.profile_slot.as_str(), "personal" | "shop")
             || !matches!(h.status.as_str(), "reserved_pending_backup" | "active")
             || h.handle_normalized.is_empty()
             || h.handle_skeleton.is_empty()
             || h.confusable_skeleton.is_empty()
+            || h.lnurl_domain.is_empty()
+            || rename_count_i32 < 0
+            || !lnurl_pk_valid
+            || !seen_handle_norm.insert(h.handle_normalized.to_ascii_lowercase())
+            || !seen_handle_skel.insert(h.handle_skeleton.to_ascii_lowercase())
+            || !seen_pubkey_slot.insert((h.pubkey_hex64.clone(), h.profile_slot.clone()))
         {
-            return Err(export_err(trace_id, "invalid community_handles entry in bundle"));
+            return Err(export_err(
+                trace_id,
+                "invalid or duplicate community_handles entry in bundle",
+            ));
         }
+        validated_handles.push((h, rename_count_i32));
     }
     for c in &bundle.payload.released_handle_cooldowns {
         if !is_canonical_lower_hex(&c.prior_pubkey_hex64, 64)
@@ -759,12 +923,14 @@ pub async fn import_community_bundle_into_fresh_db(
         }
     }
     let mut seen_payment_hashes = HashSet::new();
+    let mut seen_receipt_event_ids = HashSet::new();
     for z in &bundle.payload.zap_receipt_payments {
         if !is_canonical_lower_hex(&z.payment_hash, 64)
             || !is_canonical_lower_hex(&z.receipt_event_id, 64)
             || !is_canonical_lower_hex(&z.recipient_pubkey, 64)
             || z.amount_msat <= 0
             || !seen_payment_hashes.insert(z.payment_hash.clone())
+            || !seen_receipt_event_ids.insert(z.receipt_event_id.to_ascii_lowercase())
         {
             return Err(export_err(
                 trace_id,
@@ -816,11 +982,11 @@ pub async fn import_community_bundle_into_fresh_db(
         verified_blobs.push((entry, raw_bytes));
     }
 
-    // 5. Commit atomically inside a SQLite WAL transaction (purging pre-existing tombstoned/denylisted target rows!)
+    // 5. Commit atomically inside a dual-engine transaction (purging pre-existing tombstoned/denylisted target rows!)
     let mut tx = pool
         .begin()
         .await
-        .map_err(|_| export_err(trace_id, "failed starting SQLite import transaction"))?;
+        .map_err(|_| export_err(trace_id, "failed starting Sovereign Import transaction"))?;
 
     for t in &bundle.payload.tombstones {
         record_tombstone_in_tx(
@@ -836,29 +1002,34 @@ pub async fn import_community_bundle_into_fresh_db(
 
     // Purge any pre-existing target DB rows covered by tombstones or denylist (`SEC-P4S1-10`)
     for ev_id in &tombstoned_events {
-        sqlx::query("DELETE FROM nostr_events WHERE lower(id) = ?1")
-            .bind(ev_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| export_err(trace_id, "failed purging tombstoned target event"))?;
+        tx.execute(
+            "DELETE FROM nostr_events WHERE lower(id) = ?1",
+            &[BindParam::Text(ev_id)],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed purging tombstoned target event"))?;
     }
     for blob_sha in tombstoned_blobs.union(&denylisted_blobs) {
-        sqlx::query("DELETE FROM blossom_blobs WHERE lower(sha256) = ?1")
-            .bind(blob_sha)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| export_err(trace_id, "failed purging tombstoned/denylisted target blob"))?;
+        tx.execute(
+            "DELETE FROM blossom_blobs WHERE lower(sha256) = ?1",
+            &[BindParam::Text(blob_sha)],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed purging tombstoned/denylisted target blob"))?;
     }
 
     for d in &bundle.payload.denylist_sha256 {
-        sqlx::query(
-            "INSERT OR IGNORE INTO blossom_denylist (sha256, reason_code, added_at_unix) \
-             VALUES (?1, ?2, ?3)",
+        let norm_sha = d.sha256.to_ascii_lowercase();
+        tx.execute(
+            "INSERT INTO blossom_denylist (sha256, reason_code, added_at_unix) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT (sha256) DO NOTHING",
+            &[
+                BindParam::Text(&norm_sha),
+                BindParam::Text(&d.reason_code),
+                BindParam::I64(d.added_at_unix),
+            ],
         )
-        .bind(d.sha256.to_ascii_lowercase())
-        .bind(&d.reason_code)
-        .bind(d.added_at_unix)
-        .execute(&mut *tx)
         .await
         .map_err(|_| export_err(trace_id, "failed importing blossom_denylist"))?;
     }
@@ -868,21 +1039,31 @@ pub async fn import_community_bundle_into_fresh_db(
             .map_err(|_| export_err(trace_id, "failed serializing member roles"))?;
         let cohorts_json = serde_json::to_string(&m.enrolled_cohorts)
             .map_err(|_| export_err(trace_id, "failed serializing member cohorts"))?;
-        sqlx::query(
-            "INSERT OR REPLACE INTO community_members \
+        tx.execute(
+            "INSERT INTO community_members \
              (pubkey_hex64, roles_json, enrolled_cohorts_json, pinned_payout_target, payout_target_updated_at_unix, delegated_shop_pubkey, admitted_at_unix, updated_at_unix, is_banned) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT (pubkey_hex64) DO UPDATE SET \
+             roles_json = excluded.roles_json, \
+             enrolled_cohorts_json = excluded.enrolled_cohorts_json, \
+             pinned_payout_target = excluded.pinned_payout_target, \
+             payout_target_updated_at_unix = excluded.payout_target_updated_at_unix, \
+             delegated_shop_pubkey = excluded.delegated_shop_pubkey, \
+             admitted_at_unix = excluded.admitted_at_unix, \
+             updated_at_unix = excluded.updated_at_unix, \
+             is_banned = excluded.is_banned",
+            &[
+                BindParam::Text(&m.pubkey_hex64),
+                BindParam::Text(&roles_json),
+                BindParam::Text(&cohorts_json),
+                BindParam::OptText(m.pinned_payout_target.as_deref()),
+                BindParam::OptI64(m.payout_target_updated_at_unix),
+                BindParam::OptText(m.delegated_shop_pubkey.as_deref()),
+                BindParam::I64(m.admitted_at_unix),
+                BindParam::I64(m.updated_at_unix),
+                BindParam::I32(i32::from(m.is_banned)),
+            ],
         )
-        .bind(&m.pubkey_hex64)
-        .bind(roles_json)
-        .bind(cohorts_json)
-        .bind(&m.pinned_payout_target)
-        .bind(m.payout_target_updated_at_unix)
-        .bind(&m.delegated_shop_pubkey)
-        .bind(m.admitted_at_unix)
-        .bind(m.updated_at_unix)
-        .bind(if m.is_banned { 1i64 } else { 0i64 })
-        .execute(&mut *tx)
         .await
         .map_err(|_| export_err(trace_id, "failed importing community_members"))?;
     }
@@ -891,62 +1072,86 @@ pub async fn import_community_bundle_into_fresh_db(
         let tags_json = serde_json::to_string(&ev.tags)
             .map_err(|_| export_err(trace_id, "failed serializing event tags"))?;
         let scope = resolved_event_scopes.get(&ev.id).cloned().flatten();
-        sqlx::query(
-            "INSERT OR IGNORE INTO nostr_events \
+        tx.execute(
+            "INSERT INTO nostr_events \
              (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT (id) DO NOTHING",
+            &[
+                BindParam::Text(&ev.id),
+                BindParam::Text(&ev.pubkey),
+                BindParam::I64(ev.created_at),
+                BindParam::I32(i32::from(ev.kind)),
+                BindParam::Text(&tags_json),
+                BindParam::Text(&ev.content),
+                BindParam::Text(&ev.sig),
+                BindParam::OptText(scope.as_deref()),
+                BindParam::OptI64(*exp),
+            ],
         )
-        .bind(&ev.id)
-        .bind(&ev.pubkey)
-        .bind(ev.created_at)
-        .bind(i64::from(ev.kind))
-        .bind(tags_json)
-        .bind(&ev.content)
-        .bind(&ev.sig)
-        .bind(scope)
-        .bind(*exp)
-        .execute(&mut *tx)
         .await
         .map_err(|_| export_err(trace_id, "failed importing nostr_events"))?;
     }
 
-    for h in &bundle.payload.community_handles {
-        sqlx::query(
-            "INSERT OR REPLACE INTO community_handles \
+    // SEC-P5S2-SPEC-04: Atomic pre-DELETE across all 3 unique keys + plain INSERT preserves
+    // 100% SQLite/PostgreSQL parity after pre-tx intra-bundle uniqueness verification!
+    for (h, rename_count_i32) in &validated_handles {
+        tx.execute(
+            "DELETE FROM community_handles \
+             WHERE handle_normalized = ?1 OR handle_skeleton = ?2 \
+                OR (pubkey_hex64 = ?3 AND profile_slot = ?4)",
+            &[
+                BindParam::Text(&h.handle_normalized),
+                BindParam::Text(&h.handle_skeleton),
+                BindParam::Text(&h.pubkey_hex64),
+                BindParam::Text(&h.profile_slot),
+            ],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed clearing conflicting community_handles row"))?;
+
+        tx.execute(
+            "INSERT INTO community_handles \
              (handle_normalized, handle_skeleton, confusable_skeleton, pubkey_hex64, profile_slot, \
               status, lnurl_domain, lnurl_nostr_pubkey, reserved_until_unix, rename_count_30d, \
               last_renamed_at_unix, created_at_unix, updated_at_unix) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            &[
+                BindParam::Text(&h.handle_normalized),
+                BindParam::Text(&h.handle_skeleton),
+                BindParam::Text(&h.confusable_skeleton),
+                BindParam::Text(&h.pubkey_hex64),
+                BindParam::Text(&h.profile_slot),
+                BindParam::Text(&h.status),
+                BindParam::Text(&h.lnurl_domain),
+                BindParam::OptText(h.lnurl_nostr_pubkey.as_deref()),
+                BindParam::OptI64(h.reserved_until_unix),
+                BindParam::I32(*rename_count_i32),
+                BindParam::OptI64(h.last_renamed_at_unix),
+                BindParam::I64(h.created_at_unix),
+                BindParam::I64(h.updated_at_unix),
+            ],
         )
-        .bind(&h.handle_normalized)
-        .bind(&h.handle_skeleton)
-        .bind(&h.confusable_skeleton)
-        .bind(&h.pubkey_hex64)
-        .bind(&h.profile_slot)
-        .bind(&h.status)
-        .bind(&h.lnurl_domain)
-        .bind(&h.lnurl_nostr_pubkey)
-        .bind(h.reserved_until_unix)
-        .bind(h.rename_count_30d)
-        .bind(h.last_renamed_at_unix)
-        .bind(h.created_at_unix)
-        .bind(h.updated_at_unix)
-        .execute(&mut *tx)
         .await
         .map_err(|_| export_err(trace_id, "failed importing community_handles"))?;
     }
 
     for c in &bundle.payload.released_handle_cooldowns {
-        sqlx::query(
-            "INSERT OR REPLACE INTO released_handle_cooldowns \
+        tx.execute(
+            "INSERT INTO released_handle_cooldowns \
              (handle_skeleton, confusable_skeleton, prior_pubkey_hex64, cooldown_until_unix) \
-             VALUES (?1, ?2, ?3, ?4)",
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (handle_skeleton) DO UPDATE SET \
+             confusable_skeleton = excluded.confusable_skeleton, \
+             prior_pubkey_hex64 = excluded.prior_pubkey_hex64, \
+             cooldown_until_unix = excluded.cooldown_until_unix",
+            &[
+                BindParam::Text(&c.handle_skeleton),
+                BindParam::Text(&c.confusable_skeleton),
+                BindParam::Text(&c.prior_pubkey_hex64),
+                BindParam::I64(c.cooldown_until_unix),
+            ],
         )
-        .bind(&c.handle_skeleton)
-        .bind(&c.confusable_skeleton)
-        .bind(&c.prior_pubkey_hex64)
-        .bind(c.cooldown_until_unix)
-        .execute(&mut *tx)
         .await
         .map_err(|_| export_err(trace_id, "failed importing released_handle_cooldowns"))?;
     }
@@ -955,18 +1160,20 @@ pub async fn import_community_bundle_into_fresh_db(
         if tombstoned_events.contains(&z.receipt_event_id.to_ascii_lowercase()) {
             continue;
         }
-        sqlx::query(
-            "INSERT OR IGNORE INTO zap_receipt_payments \
+        tx.execute(
+            "INSERT INTO zap_receipt_payments \
              (payment_hash, receipt_event_id, target_event_id, recipient_pubkey, amount_msat, created_at_unix) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT DO NOTHING",
+            &[
+                BindParam::Text(&z.payment_hash),
+                BindParam::Text(&z.receipt_event_id),
+                BindParam::OptText(z.target_event_id.as_deref()),
+                BindParam::Text(&z.recipient_pubkey),
+                BindParam::I64(z.amount_msat),
+                BindParam::I64(z.created_at_unix),
+            ],
         )
-        .bind(&z.payment_hash)
-        .bind(&z.receipt_event_id)
-        .bind(&z.target_event_id)
-        .bind(&z.recipient_pubkey)
-        .bind(z.amount_msat)
-        .bind(z.created_at_unix)
-        .execute(&mut *tx)
         .await
         .map_err(|_| export_err(trace_id, "failed importing zap_receipt_payments"))?;
     }
@@ -974,21 +1181,23 @@ pub async fn import_community_bundle_into_fresh_db(
     for (entry, raw_bytes) in &verified_blobs {
         let size_i64 = i64::try_from(entry.size_bytes)
             .map_err(|_| export_err(trace_id, "blob size_bytes exceeds i64::MAX"))?;
-        sqlx::query(
-            "INSERT OR IGNORE INTO blossom_blobs \
+        tx.execute(
+            "INSERT INTO blossom_blobs \
              (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT (sha256) DO NOTHING",
+            &[
+                BindParam::Text(&entry.sha256),
+                BindParam::Text(media_class_to_db(entry.storage_class)),
+                BindParam::Text(&entry.mime),
+                BindParam::I64(size_i64),
+                BindParam::OptText(entry.uploader_pubkey.as_deref()),
+                BindParam::OptText(entry.delete_token_hash.as_deref()),
+                BindParam::Text(&entry.scan_status),
+                BindParam::I64(entry.created_at_unix),
+                BindParam::Bytes(raw_bytes),
+            ],
         )
-        .bind(&entry.sha256)
-        .bind(media_class_to_db(entry.storage_class))
-        .bind(&entry.mime)
-        .bind(size_i64)
-        .bind(&entry.uploader_pubkey)
-        .bind(&entry.delete_token_hash)
-        .bind(&entry.scan_status)
-        .bind(entry.created_at_unix)
-        .bind(raw_bytes)
-        .execute(&mut *tx)
         .await
         .map_err(|_| export_err(trace_id, "failed importing blossom_blobs"))?;
     }
@@ -996,20 +1205,22 @@ pub async fn import_community_bundle_into_fresh_db(
     for entry in &bundle.payload.audit_log_chain {
         let seq_i64 = i64::try_from(entry.seq)
             .map_err(|_| export_err(trace_id, "audit seq exceeds i64::MAX"))?;
-        sqlx::query(
-            "INSERT OR IGNORE INTO moderation_audit_log \
+        tx.execute(
+            "INSERT INTO moderation_audit_log \
              (seq, prev_hash, steward_pubkey, action, target_ref, reason_code, timestamp_unix, entry_hash) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT (seq) DO NOTHING",
+            &[
+                BindParam::I64(seq_i64),
+                BindParam::Text(&entry.prev_hash),
+                BindParam::Text(&entry.steward_pubkey),
+                BindParam::Text(&entry.action),
+                BindParam::Text(&entry.target_ref),
+                BindParam::Text(&entry.reason_code),
+                BindParam::I64(entry.timestamp_unix),
+                BindParam::Text(&entry.entry_hash),
+            ],
         )
-        .bind(seq_i64)
-        .bind(&entry.prev_hash)
-        .bind(&entry.steward_pubkey)
-        .bind(&entry.action)
-        .bind(&entry.target_ref)
-        .bind(&entry.reason_code)
-        .bind(entry.timestamp_unix)
-        .bind(&entry.entry_hash)
-        .execute(&mut *tx)
         .await
         .map_err(|_| export_err(trace_id, "failed importing moderation_audit_log"))?;
     }

@@ -14,7 +14,7 @@ core-custody = { path = "../../crates/core-custody" }
 adapter-blossom-security = { path = "../../crates/adapter-blossom-security" }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "signal", "time"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "tls-rustls-ring-webpki"] }
 futures-util = "0.3"
 getrandom = "0.2"
 serde.workspace = true

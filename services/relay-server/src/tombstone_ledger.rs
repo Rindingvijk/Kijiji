@@ -1,12 +1,13 @@
 //! Tier-1 Immutable Backup Purge Tombstone Ledger (`ADR-0004` §4.1, `NEG-11`, `SEC-P4S1-10`, `CR-P4S1-01`).
 //!
 //! Enforces canonical 64-char lowercase hex on all `artifact_id`s (preventing case-variant
-//! resurrections) and supports atomic SQLite transactions alongside blob/event deletion.
+//! resurrections) and supports atomic dual-engine transactions (`SQLite WAL` and `PostgreSQL 16+`)
+//! alongside blob/event deletion.
 
+use crate::db::{BindParam, RelayDbPoolRef, RelayDbTx};
 use core_custody::is_canonical_lower_hex;
 use core_types::{DomainError, ErrorCode};
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,9 +60,9 @@ fn normalize_tombstone_id(artifact_id: &str, trace_id: &str) -> Result<String, D
     Ok(lower)
 }
 
-/// Persists an immutable purge tombstone inside an active SQLite transaction (`CR-P4S1-01`).
+/// Persists an immutable purge tombstone inside an active dual-engine transaction (`CR-P4S1-01`).
 pub async fn record_tombstone_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut RelayDbTx<'_>,
     artifact_type: TombstoneArtifactType,
     artifact_id: &str,
     purged_at_unix: i64,
@@ -69,16 +70,18 @@ pub async fn record_tombstone_in_tx(
     trace_id: &str,
 ) -> Result<(), DomainError> {
     let norm_id = normalize_tombstone_id(artifact_id, trace_id)?;
-    sqlx::query(
-        "INSERT OR IGNORE INTO backup_tombstone_ledger \
+    tx.execute(
+        "INSERT INTO backup_tombstone_ledger \
          (artifact_type, artifact_id, purged_at_unix, reason_code) \
-         VALUES (?1, ?2, ?3, ?4)",
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT (artifact_type, artifact_id) DO NOTHING",
+        &[
+            BindParam::Text(artifact_type.as_db_str()),
+            BindParam::Text(&norm_id),
+            BindParam::I64(purged_at_unix),
+            BindParam::Text(reason_code),
+        ],
     )
-    .bind(artifact_type.as_db_str())
-    .bind(norm_id)
-    .bind(purged_at_unix)
-    .bind(reason_code)
-    .execute(&mut **tx)
     .await
     .map_err(|_| {
         DomainError::new(
@@ -86,20 +89,21 @@ pub async fn record_tombstone_in_tx(
             "relay-server::tombstone_ledger",
             trace_id,
         )
-        .with_detail("failed writing tombstone entry inside SQLite transaction")
+        .with_detail("failed writing tombstone entry inside transaction")
     })?;
     Ok(())
 }
 
 /// Persists an immutable purge tombstone (idempotent on duplicate artifact).
-pub async fn record_tombstone(
-    pool: &SqlitePool,
+pub async fn record_tombstone<'a>(
+    pool: impl Into<RelayDbPoolRef<'a>>,
     artifact_type: TombstoneArtifactType,
     artifact_id: &str,
     purged_at_unix: i64,
     reason_code: &str,
     trace_id: &str,
 ) -> Result<(), DomainError> {
+    let pool = pool.into();
     let mut tx = pool.begin().await.map_err(|_| {
         DomainError::new(
             ErrorCode::ExportBundleIntegrityFailed,
@@ -127,61 +131,74 @@ pub async fn record_tombstone(
 }
 
 /// Returns `true` if the canonical lowercase artifact ID has been permanently tombstoned.
-pub async fn is_tombstoned(
-    pool: &SqlitePool,
+pub async fn is_tombstoned<'a>(
+    pool: impl Into<RelayDbPoolRef<'a>>,
     artifact_type: TombstoneArtifactType,
     artifact_id: &str,
     trace_id: &str,
 ) -> Result<bool, DomainError> {
+    let pool = pool.into();
     let norm_id = normalize_tombstone_id(artifact_id, trace_id)?;
-    let row = sqlx::query(
-        "SELECT 1 FROM backup_tombstone_ledger \
-         WHERE artifact_type = ?1 AND lower(artifact_id) = ?2 LIMIT 1",
-    )
-    .bind(artifact_type.as_db_str())
-    .bind(norm_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|_| {
-        DomainError::new(
-            ErrorCode::ExportBundleIntegrityFailed,
-            "relay-server::tombstone_ledger",
-            trace_id,
+    let row = pool
+        .fetch_optional(
+            "SELECT 1 FROM backup_tombstone_ledger \
+             WHERE artifact_type = ?1 AND lower(artifact_id) = ?2 LIMIT 1",
+            &[
+                BindParam::Text(artifact_type.as_db_str()),
+                BindParam::Text(&norm_id),
+            ],
         )
-        .with_detail("failed querying backup_tombstone_ledger")
-    })?;
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::ExportBundleIntegrityFailed,
+                "relay-server::tombstone_ledger",
+                trace_id,
+            )
+            .with_detail("failed querying backup_tombstone_ledger")
+        })?;
     Ok(row.is_some())
 }
 
 /// Lists all tombstones in deterministic `(artifact_type, artifact_id)` order.
-pub async fn list_tombstones(
-    pool: &SqlitePool,
+pub async fn list_tombstones<'a>(
+    pool: impl Into<RelayDbPoolRef<'a>>,
     trace_id: &str,
 ) -> Result<Vec<TombstoneEntry>, DomainError> {
-    let rows = sqlx::query(
-        "SELECT artifact_type, artifact_id, purged_at_unix, reason_code \
-         FROM backup_tombstone_ledger \
-         ORDER BY artifact_type ASC, artifact_id ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|_| {
-        DomainError::new(
-            ErrorCode::ExportBundleIntegrityFailed,
-            "relay-server::tombstone_ledger",
-            trace_id,
+    let pool = pool.into();
+    let rows = pool
+        .fetch_all(
+            "SELECT artifact_type, artifact_id, purged_at_unix, reason_code \
+             FROM backup_tombstone_ledger \
+             ORDER BY artifact_type ASC, artifact_id ASC",
+            &[],
         )
-    })?;
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::ExportBundleIntegrityFailed,
+                "relay-server::tombstone_ledger",
+                trace_id,
+            )
+        })?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let raw_type: String = row.get("artifact_type");
-        let raw_id: String = row.get("artifact_id");
+        let decode_err = |_| {
+            DomainError::new(
+                ErrorCode::ExportBundleIntegrityFailed,
+                "relay-server::tombstone_ledger",
+                trace_id,
+            )
+            .with_detail("failed decoding backup_tombstone_ledger row")
+        };
+        let raw_type = row.try_get_string("artifact_type").map_err(decode_err)?;
+        let raw_id = row.try_get_string("artifact_id").map_err(decode_err)?;
         out.push(TombstoneEntry {
             artifact_type: TombstoneArtifactType::from_db_str(&raw_type, trace_id)?,
             artifact_id: normalize_tombstone_id(&raw_id, trace_id)?,
-            purged_at_unix: row.get("purged_at_unix"),
-            reason_code: row.get("reason_code"),
+            purged_at_unix: row.try_get_i64("purged_at_unix").map_err(decode_err)?,
+            reason_code: row.try_get_string("reason_code").map_err(decode_err)?,
         });
     }
     Ok(out)

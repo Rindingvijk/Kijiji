@@ -12,12 +12,15 @@ apps/client_flutter/.packages
 # Secrets & local environment overrides (10-security-invariants.md #1)
 .env
 .env.*
+!.env.*.example
 *.pem
 *.key
 *.p12
 *.jks
 *.keystore
 *.minisig.key
+*.srl
+infra/compose/certs/
 key.properties
 local.properties
 mcp_config.json

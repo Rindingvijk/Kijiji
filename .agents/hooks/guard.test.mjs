@@ -218,3 +218,30 @@ test("SessionStart emits Phase 5 Active banner with HITL/Go-Live guard summary",
   assert.match(msg, /Blast-Radius Default-Deny guard enabled/);
   assert.doesNotMatch(msg, /\bPhase 4 Active\b/);
 });
+
+test("SEC-P5S2-SPEC-06: services/relay-server/src/db.rs (+ NTFS case variant) is Explicit Tier-1 and denied under PCA_AUTONOMOUS_R3=1", () => {
+  for (const rel of ["services/relay-server/src/db.rs", "SERVICES/RELAY-SERVER/SRC/DB.RS"]) {
+    const cls = classifyPath(rel);
+    assert.equal(cls.tier, 1, `Expected Tier 1 for ${rel}`);
+    assert.match(
+      cls.reason,
+      /^Explicit Tier-1 immutable path:/,
+      `Expected Explicit Tier-1 classification (not Default-Deny) for ${rel}, got: ${cls.reason}`
+    );
+    assert.doesNotMatch(cls.reason, /Default-Deny/i);
+
+    const denied = evaluateHookPayload(
+      {
+        hookEventName: "PreToolUse",
+        workspacePaths: [ROOT],
+        toolCall: {
+          name: "edit_file",
+          args: { Path: `${ROOT}/${rel}`, Replacement: "// blocked" },
+        },
+      },
+      { PCA_AUTONOMOUS_R3: "1" }
+    );
+    assert.equal(denied.decision, "deny");
+    assert.match(denied.reason, /Explicit Tier-1 immutable path:/);
+  }
+});

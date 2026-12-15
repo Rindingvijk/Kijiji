@@ -210,7 +210,7 @@ async fn neg_15_handle_reservation_404_squatting_rename_caps_cooldowns_and_zero_
     // 2. Opt-in `expose_public_nip05 == true` still enforces active-only, zero-enum, and LNURL 404 while reserved!
     let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
     let state = RelayAppState::try_new(
-        pool,
+        pool.clone(),
         make_mode_a_config(
             owner.nostr_pubkey_hex64(),
             lnurl_signer.nostr_pubkey_hex64(),
@@ -356,7 +356,7 @@ async fn neg_15_handle_reservation_404_squatting_rename_caps_cooldowns_and_zero_
         "SELECT payout_target_updated_at_unix FROM community_members WHERE pubkey_hex64 = ?1",
     )
     .bind(merchant.nostr_pubkey_hex64())
-    .fetch_one(&state.pool)
+    .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(initial_pin_ts, Some(clock.now_unix()));
@@ -376,7 +376,7 @@ async fn neg_15_handle_reservation_404_squatting_rename_caps_cooldowns_and_zero_
         "SELECT payout_target_updated_at_unix FROM community_members WHERE pubkey_hex64 = ?1",
     )
     .bind(merchant.nostr_pubkey_hex64())
-    .fetch_one(&state.pool)
+    .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(after_idem_pin_ts, initial_pin_ts);
