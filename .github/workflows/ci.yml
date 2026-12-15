@@ -55,6 +55,12 @@ jobs:
       - name: Run SEC-P3-05 Spark Bitcoin-only gate self-tests
         run: node --test scripts/check_spark_bitcoin_only.test.mjs
 
+      - name: Run GC5-09 reproducible FOSS APK verifier self-tests (SEC-P3-04)
+        run: node --test scripts/verify_reproducible_apk.test.mjs
+
+      - name: Run GC5-09 zero-CI-signing-key & Dockerfile pin static audit
+        run: node scripts/verify_reproducible_apk.mjs --audit-static-only
+
       - name: Run portable governance, rule-cap, secret, DAG-03 & SHA-pin checks
         env:
           CI_EVENT_NAME: ${{ github.event_name }}

@@ -1,0 +1,44 @@
+# Dockerfile-specific default-deny build context for `.ci/reproducible-apk/Dockerfile` (GC5-09).
+# Overrides root `.dockerignore` ONLY when building `.ci/reproducible-apk/Dockerfile` so
+# `infra/relay/Dockerfile` and `infra/pdf-sandbox/Dockerfile` keep their stricter Rust-only context.
+*
+
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!services/
+!services/**
+!migrations/
+!migrations/**
+!tests/
+!tests/**
+!apps/client_flutter/
+!apps/client_flutter/**
+!.ci/reproducible-apk/
+!.ci/reproducible-apk/**
+
+# Re-exclude all build outputs, host caches, local properties, secrets, and keystores.
+**/target
+**/target/**
+apps/client_flutter/build
+apps/client_flutter/build/**
+apps/client_flutter/.dart_tool
+apps/client_flutter/.dart_tool/**
+apps/client_flutter/android/.gradle
+apps/client_flutter/android/.gradle/**
+apps/client_flutter/android/local.properties
+apps/client_flutter/android/app/src/main/jniLibs
+apps/client_flutter/android/app/src/main/jniLibs/**
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/*.pem
+**/*.key
+**/*.keystore
+**/*.jks
+**/*.p12
+**/*.pfx
+**/key.properties

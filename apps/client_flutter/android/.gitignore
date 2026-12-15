@@ -1,0 +1,18 @@
+gradle-wrapper.jar
+gradle/wrapper/gradle-wrapper.jar
+/.gradle
+.gradle/
+/captures/
+/gradlew
+/gradlew.bat
+/local.properties
+GeneratedPluginRegistrant.java
+.cxx/
+
+# Never commit compiled native Rust libraries or release signing keystores into Git.
+app/src/main/jniLibs/**/*.so
+key.properties
+**/*.keystore
+**/*.jks
+**/*.p12
+**/*.pfx
