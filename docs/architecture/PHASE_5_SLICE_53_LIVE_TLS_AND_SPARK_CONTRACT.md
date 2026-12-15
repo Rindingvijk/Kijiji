@@ -2,7 +2,7 @@
 artifact_id: ARCH-P5S3-001
 title: "Phase 5 Slice 5.3 Architecture Contract — Opt-In Pure-Rust Live TLS (PR 5.3a) & Bitcoin-Only Spark SDK Blueprint (PR 5.3b)"
 phase: "Phase 5 (Deployment & Operations Readiness — Slice 5.3)"
-status: "Proposed (Synced with SEC-P5S3-SPEC-01..03)"
+status: "PR 5.3a Committed (92e6c7a, 3/3 PASS) | PR 5.3b Option B-1 Approved by Human Operator Ramon Korpel (2026-12-15)"
 author_role: architect
 reviewers:
   - security-auditor
@@ -18,7 +18,7 @@ parent_plans:
   - docs/ops/PHASE_5_EXECUTION_PLAN.md
   - docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md
   - docs/AUTOMATED_BUGFIX_PREREQUISITES.md
-hitl_approval: "Human Operator (Ramon Korpel) explicit Tier-1 HITL approval granted 2026-12-15 (A1: proceed with PR 5.3a live-tls + live-relay-tls; A2: lock exact non-mainnet staging network for PR 5.3b; PR 5.3b manifests gated on dedicated follow-up HITL sign-off)"
+hitl_approval: "Human Operator (Ramon Korpel) explicit Tier-1 HITL approvals granted 2026-12-15: PR 5.3a committed (92e6c7a, 3/3 PASS); PR 5.3b Option B-1 + Tier-1 Manifest + isolated Linux Docker protoc/cargo-deny verification approved (A1+A2, pinned breez/spark-sdk 0.29.0 / 9deac1b8ec7bfd338d59b66618ff0be1d26ae16c)"
 last_updated: "2026-12-15"
 ---
 
@@ -27,8 +27,8 @@ last_updated: "2026-12-15"
 ## 0. Scope, Sequencing & Non-Negotiable Invariants
 
 This contract governs the two-stage Phase 5 Slice 5.3 cutover (`docs/ops/PHASE_5_EXECUTION_PLAN.md` §4):
-- **Part A — PR 5.3a (`live-tls` + `live-relay-tls` — Approved for Immediate Execution under HITL A1):** Wires pure-Rust TLS 1.3/1.2 (`rustls` + `ring` + `tokio-rustls` + `webpki-roots`) strictly behind the two existing opt-in Cargo features (`adapter-wallet-spark/live-tls` and `adapter-relay-sync/live-relay-tls`), adding **only ONE new crate (`tokio-rustls 0.26`, `MIT OR Apache-2.0`)** to `Cargo.lock`, with **`0` new licenses in `deny.toml`**, **`0` `aws-lc-rs`/`aws-lc-sys`**, **`0` `openssl-sys`**, **`0` `reqwest`**, and **`0` `lopdf`**.
-- **Part B — PR 5.3b (`live-spark-sdk` Bitcoin-Only `breez-sdk-spark` — Dedicated Manifest HITL Sign-Off Required Before Code/Manifest Edits):** Locks the exact upstream non-mainnet Staging network (**`Network::Regtest`**, satisfying A2 with `0` real Mainnet sats), defines the `SEC-P3-05` automated gate (`scripts/check_spark_bitcoin_only.mjs`) and `CR-P3-07` zero-committed-`apiKey` runtime boundary, and surfaces all verified upstream `breez/spark-sdk` supply-chain findings honestly for Human + `security-auditor` sign-off prior to touching `Cargo.toml`/`Cargo.lock`/`deny.toml`.
+- **Part A — PR 5.3a (`live-tls` + `live-relay-tls` — Committed `92e6c7a`, `3/3` `PASS`):** Wired pure-Rust TLS 1.3/1.2 (`rustls` + `ring` + `tokio-rustls` + `webpki-roots`) strictly behind the two existing opt-in Cargo features (`adapter-wallet-spark/live-tls` and `adapter-relay-sync/live-relay-tls`), adding **only ONE new crate (`tokio-rustls 0.26`, `MIT OR Apache-2.0`)** to `Cargo.lock`, with **`0` new licenses in `deny.toml`**, **`0` `aws-lc-rs`/`aws-lc-sys`**, **`0` `openssl-sys`**, **`0` `reqwest`**, and **`0` `lopdf`**.
+- **Part B — PR 5.3b (`live-spark-sdk` Bitcoin-Only `breez-sdk-spark` `0.29.0` — Option B-1 + Tier-1 Manifest Approved `2026-12-15` by Human Operator Ramon Korpel):** Locks exact upstream tag **`0.29.0`** (immutable commit SHA **`9deac1b8ec7bfd338d59b66618ff0be1d26ae16c`**), locks the non-mainnet Staging network (**`Network::Regtest`**, satisfying A2 with `0` real Mainnet sats), records the **`ADR-0003` §4.1 #2 Addendum**, defines the `SEC-P3-05` automated gate (`scripts/check_spark_bitcoin_only.mjs`) and `CR-P3-07` zero-committed-`apiKey` runtime boundary, and specifies isolated Linux Docker verification for `protoc` + `cargo-deny`.
 
 ### Non-Negotiable Invariants Across Both Sub-PRs
 1. **100% Offline-Hermetic Default R3 CI (`default = []` Unchanged):** `crates/adapter-wallet-spark` (`default = []`) and `crates/adapter-relay-sync` (`default = []`) MUST compile zero live-TLS and zero Spark SDK crates under default workspace features. `just verify-r3-gate` and `SQLX_OFFLINE=true cargo test --workspace --offline` remain `100%` offline, `3/3` zero-flake, and untouched.
@@ -38,7 +38,7 @@ This contract governs the two-stage Phase 5 Slice 5.3 cutover (`docs/ops/PHASE_5
 5. **Strict Blast-Radius Ownership (`BOUNDED_CONTEXTS_AND_TIER_MAP.md` §4):**
    - **PR 5.3a Tier-1 Files (Covered by 2026-12-15 HITL A1):** `crates/adapter-wallet-spark/Cargo.toml`, `crates/adapter-wallet-spark/src/lnurl_http.rs`, `crates/adapter-relay-sync/Cargo.toml`, `Cargo.lock`, `justfile`, `.github/workflows/ci.yml`.
    - **PR 5.3a Tier-2 Files:** `crates/adapter-relay-sync/src/lib.rs`, `crates/adapter-relay-sync/tests/**`.
-   - **PR 5.3b Tier-1 Files (Held Pending Dedicated PR 5.3b Manifest HITL Sign-Off):** `crates/adapter-wallet-spark/Cargo.toml`, `crates/adapter-wallet-spark/src/{lib.rs,live_spark.rs}`, `Cargo.lock`, `deny.toml`, `scripts/check_spark_bitcoin_only.mjs`, `justfile`, `.github/workflows/ci.yml`, and optional `ADR-0003` §4.1 #2 addendum.
+   - **PR 5.3b Tier-1 Files (Approved under 2026-12-15 HITL Option B-1):** `crates/adapter-wallet-spark/Cargo.toml`, `crates/adapter-wallet-spark/src/{lib.rs,live_spark.rs}`, `Cargo.lock`, `deny.toml`, `scripts/check_spark_bitcoin_only.mjs`, `justfile`, `.github/workflows/ci.yml`, and `docs/adr/ADR-0003-non-custodial-wallet-and-nostr-protocol-stack.md` (§4.1 #2 Addendum).
 
 ---
 
@@ -347,25 +347,51 @@ Also confirm `cargo deny check advisories licenses bans sources --locked` contin
 
 ---
 
-# Part B — PR 5.3b Blueprint: Bitcoin-Only `breez-sdk-spark` (`live-spark-sdk`) & `SEC-P3-05` Gate
+# Part B — PR 5.3b Contract: Bitcoin-Only `breez-sdk-spark` `0.29.0` (`live-spark-sdk`) & `SEC-P3-05` Gate
 
-> **Governance Gate Notice:** Part B is a **verified architectural blueprint** for Human Operator (Ramon Korpel) + `security-auditor` Tier-1 Manifest HITL sign-off **after PR 5.3a lands**. Do **NOT** edit `Cargo.toml`, `Cargo.lock`, or `deny.toml` for `breez-sdk-spark` until Ramon explicitly approves the PR 5.3b manifest decision table below.
+> **Governance Gate Status (`APPROVED — 2026-12-15`):** Human Operator **Ramon Korpel** explicitly approved **Option B-1 + Tier-1 Manifest + isolated Linux Docker `protoc` / `cargo-deny` verification** (`2026-12-15`, A1 + A2), accompanied by the accepted **`ADR-0003` §4.1 #2 Addendum**.
 
-## 5. Direct Upstream Verification of `breez/spark-sdk` (Zero Guessing!)
+## 5. Direct Upstream Verification of `breez/spark-sdk` `0.29.0` (Zero Guessing!)
 
-Direct source-code inspection of `https://github.com/breez/spark-sdk` (`main`, verified `2026-12-15`, commit `902c39fb5ad2669bc0cdc0e2292bd4208fc294ca`) established the exact ground truth below:
+Direct source-code inspection of the shallow checkout of `https://github.com/breez/spark-sdk` release tag **`0.29.0`** (immutable 40-char commit SHA **`9deac1b8ec7bfd338d59b66618ff0be1d26ae16c`**, verified `2026-12-15`) established the exact ground truth below:
 
-| Attribute | Verified Ground Truth (Direct GitHub Source Observation) |
+| Attribute | Verified Ground Truth (Direct Tag `0.29.0` Source Observation) |
 |---|---|
-| **Crate Name & Path** | `breez-sdk-spark` (`lib.name = "breez_sdk_spark"`, `crates/breez-sdk/core/Cargo.toml:1-4,44-45`) |
-| **Distribution Method** | **Git-only release tag** (`docs/breez-sdk/src/guide/install_rust.md`): `breez-sdk-spark = { git = "https://github.com/breez/spark-sdk", tag = "<PINNED_RELEASE_TAG>" }` (NOT published on crates.io because workspace depends on `frost-core` & `frost-secp256k1-tr` from `https://github.com/lightsparkdev/frost`, pinned to rev `0248c4be09f878cac5c284244da36ef3a185b001` in `breez/spark-sdk/Cargo.toml:111-112`) |
-| **License** | **MIT License** (`breez/spark-sdk/LICENSE`, Copyright 2025 Breez) |
-| **Edition & MSRV** | `edition = "2024"`, `rust-version = "1.88"` (compatible with our CI Rust `1.100.1`) |
-| **TLS Stack** | Pure-Rust `rustls 0.23.46+` (`ring`), `rustls-webpki 0.103.16+`, `webpki-roots 1.0.11+` (`breez/spark-sdk/Cargo.toml:143-144, 166`) — **ZERO OpenSSL, ZERO `aws-lc-rs`**, already closes `RUSTSEC-2026-0381/0382/0285`! |
-| **Build Toolchain** | `crates/spark/build.rs:8-21` runs `tonic_build::compile_protos(...)` -> requires **`protoc`** on `PATH` ONLY when compiling `--features live-spark-sdk` (`0` `protoc` needed for default offline `just verify-r3-gate`!). |
-| **Optional Cargo Features (`crates/breez-sdk/core/Cargo.toml:7-42`)** | `sqlite` (`rusqlite` bundled), `postgres`, `mysql`, `db-storage-api`, `passkey`, `turnkey`, `turnkey-p256`, `uniffi`, `secp-lowmemory`, `span-trace`, `release-max-level-debug`, `test-utils`, `browser-tests` (`default` is empty `[]` — every optional feature stays OFF unless requested!). |
-| **Transitive `reqwest` (`crates/platform-utils/Cargo.toml:21`)** | `platform-utils` uses `reqwest 0.12.23` (`default-features = false`, `rustls-tls` + `ring`). Requires updating `deny.toml:34` from `{ name = "reqwest", wrappers = [] }` to **`{ name = "reqwest", wrappers = ["platform-utils"] }`** so ONLY `breez-sdk-spark`'s internal `platform-utils` may pull `reqwest`, while `core-protocol-engine`, `relay-server`, and all our workspace crates remain hard-banned! |
-| **Transitive Token / Stablecoin / Cross-Chain Reality** | `crates/spark-wallet/Cargo.toml:9-10` has an optional `tokens` feature, **HOWEVER** `breez-sdk-spark` (`crates/breez-sdk/core/Cargo.toml:58,72` + root `Cargo.toml:151`) **unconditionally depends on `spark-wallet` (`features = ["tokens"]`) AND `flashnet`** (Spark AMM/USDB crate), and compiles `stable_balance` & `cross_chain` (USDC/USDT) modules guarded at runtime by `Config::stable_balance_config: Option<StableBalanceConfig>` (`None` = OFF) and `Config::cross_chain_config: Option<CrossChainConfig>` (`None` = `CrossChainDisabled`)! |
+| **Crate Name & Path** | `breez-sdk-spark` (`lib.name = "breez_sdk_spark"`, `crates/breez-sdk/core/Cargo.toml:1-5,52-53`) |
+| **Pinned Git Release & Immutable SHA** | **Tag `0.29.0` -> rev `9deac1b8ec7bfd338d59b66618ff0be1d26ae16c`**: `breez-sdk-spark = { git = "https://github.com/breez/spark-sdk", rev = "9deac1b8ec7bfd338d59b66618ff0be1d26ae16c", default-features = false, features = ["sqlite"], optional = true }` (immutable SHA pin prevents tag-repointing supply-chain attacks; transitive `frost-core` & `frost-secp256k1-tr` pinned to `https://github.com/lightsparkdev/frost` rev **`0248c4be09f878cac5c284244da36ef3a185b001`** in `Cargo.toml:190-191`) |
+| **License** | **MIT License** (`breez/spark-sdk/LICENSE`, Copyright 2025 Breez, SHA-256 `77ee09edf920f0ab748c044daa2c41ba989110a865c3ff29aac3a270e2a28774`); verified under `cargo-deny 0.22.3` (`licenses ok, sources ok`) via `version = "=0.1.0"`-pinned `[[licenses.clarify]]` (`MIT`) on the 10 `breez/spark-sdk` workspace member crates, crate-scoped `{ allow = ["MITNFA"], crate = "hex_lit" }` (transitive from `bitcoin v0.32.103`), and removal of unused `{ allow = ["OpenSSL"], crate = "ring" }` (`SEC-P5S2-CODE-02` closed) |
+| **Edition & MSRV** | `edition = "2024"`, `rust-version = "1.88"` (`Cargo.toml:149`, `crates/breez-sdk/core/Cargo.toml:3-4` — compatible with CI Rust `1.100.1`) |
+| **TLS & SQLite Stack** | Pure-Rust `rustls 0.23.46+` (`ring`), `rustls-webpki 0.103.16+`, `webpki-roots 1.0.11+` (`Cargo.toml:231-232,288`) — **`0` OpenSSL, `0` `aws-lc-rs`**, closes `RUSTSEC-2026-0381/0382/0285`; `rusqlite 0.32.1` (`bundled`, `Cargo.toml:229`) uses `libsqlite3-sys 0.30.x`, matching `sqlx 0.8.6` with `0` native-link conflicts! |
+| **Build Toolchain** | `crates/spark/build.rs:8-21` runs `tonic_build::compile_protos(...)` -> requires **`protoc`** + standard proto includes (**`protobuf-compiler`** + **`libprotobuf-dev`** on Debian/Ubuntu Linux) ONLY when compiling `--features live-spark-sdk` (`0` `protoc` needed for default offline `just verify-r3-gate` or CI `Job 2`; isolated into parallel CI **`Job 2b`** + local Linux Docker container per Human approval). |
+| **Optional Cargo Features (`crates/breez-sdk/core/Cargo.toml:7-50`)** | `sqlite` (`rusqlite` bundled — **ONLY enabled feature**), plus **FORBIDDEN** features: **`boltz`** (`dep:boltz-client`, `L40`), `passkey`, `turnkey`, `turnkey-p256`, `postgres`, `mysql`, `db-storage-api`, `uniffi`, `test-utils`, `browser-tests` (plus diagnostic-only `secp-lowmemory`, `span-trace`, `release-max-level-debug`). Keeping `boltz` and `uniffi` OFF guarantees neither `https://github.com/breez/boltz-client` nor `https://github.com/breez/uniffi-rs` enters `Cargo.lock`! |
+| **Transitive `reqwest` (`Cargo.lock`, `platform-utils`, `breez-sdk-common`)** | Live `cargo tree --offline -i reqwest` confirms `breez/spark-sdk` `0.29.0` resolves **`reqwest 0.12.28`** (`default-features = false`, `rustls-tls` + `ring`, `0` OpenSSL) directly from **two** internal Spark SDK crates: `platform-utils` AND `breez-sdk-common`. `deny.toml` narrows `reqwest` strictly to **`{ name = "reqwest", wrappers = ["platform-utils", "breez-sdk-common"] }`** so ONLY those two internal Spark SDK crates may pull `reqwest`, while `core-protocol-engine`, `relay-server`, and all workspace crates we own remain hard-banned! |
+| **Transitive Token / Stablecoin / Cross-Chain Reality** | `Cargo.toml:246` + `crates/breez-sdk/core/Cargo.toml:69,81` **unconditionally link `spark-wallet` (`features = ["tokens"]`) AND `flashnet`**, compiling `stable_balance` & `cross_chain` modules guarded at runtime by `Config::stable_balance_config: Option<StableBalanceConfig>` (`None` = OFF) and `Config::cross_chain_config: Option<CrossChainConfig>` (`None` = `CrossChainDisabled`). |
+
+### 5.1 Exact Verified `breez_sdk_spark::Config` Field Matrix (`0.29.0`)
+Verified verbatim from `breez/spark-sdk` `0.29.0` (`crates/breez-sdk/core/src/models/mod.rs:735-882` & `default_config` in `crates/breez-sdk/core/src/sdk/mod.rs:269-309` — **all 20 fields accounted for**):
+
+| # | `Config` Field (`0.29.0`) | Type | Upstream `default_config` Value | PR 5.3b `live_spark.rs` Mandatory Policy |
+|---|---|---|---|---|
+| 1 | `api_key` | `Option<String>` | `None` | Loaded strictly from runtime `PCA_BREEZ_API_KEY` (`Zeroizing<String>`, `0` committed secrets, `CR-P3-07`); `None` allowed on `Regtest`, fail-closed on `Mainnet` if unset |
+| 2 | `network` | `Network` | caller arg | Hard-locked `Network::Regtest` under `--features live-spark-sdk`; `Network::Mainnet` ONLY behind opt-in `live-spark-mainnet` |
+| 3 | `sync_interval_secs` | `u32` | `60` | `60` (upstream default) |
+| 4 | `max_deposit_claim_fee` | `Option<MaxFee>` | `Some(Rate { sat_per_vbyte: 1 }, proportional_ppm: Some(1_000))` | Upstream default (bounded fee cap) |
+| 5 | `lnurl_domain` | `Option<String>` | `Some("breez.tips")` (Mainnet) / `None` (Regtest/Signet) | **Hard-locked `None`** (prevents silent `breez.tips` registration; community Mode A LNURL owns `<community-domain>`) |
+| 6 | `prefer_spark_over_lightning` | `bool` | `false` | `false` (preserves payment privacy default) |
+| 7 | `exit_chain_auto_fetch_enabled` | `bool` | `true` | `true` (mandatory unilateral L1 exit protection) |
+| 8 | `watchtower_fee_ladder_enabled` | `Option<bool>` | `None` (enabled for local seed signer) | `None` (unilateral L1 exit fee ladder active) |
+| 9 | `external_input_parsers` | `Option<Vec<ExternalInputParser>>` | `None` | **Hard-locked `None`** (`SEC-P3-05`) |
+| 10 | `use_default_external_input_parsers` | `bool` | `true` (`cryptoqr.net` parsers!) | **Hard-locked `false`** (`SEC-P3-05` — blocks third-party `cryptoqr.net` egress) |
+| 11 | `real_time_sync_server_url` | `Option<String>` | `Some(BREEZ_SYNC_SERVICE_URL)` | **Hard-locked `None`** (`SEC-P3-05` — zero third-party Breez RTSync metadata egress) |
+| 12 | `private_enabled_default` | `bool` | `true` | `true` (Spark private mode on) |
+| 13 | `leaf_optimization_config` | `LeafOptimizationConfig` | `{ auto_enabled: true, multiplicity: 1 }` | Upstream default (`multiplicity: 1` minimizes unilateral exit fees) |
+| 14 | `token_optimization_config` | `TokenOptimizationConfig` | `{ auto_enabled: true, target_output_count: 5, min_outputs_threshold: 50 }` | **Hard-locked `auto_enabled = false`** (`SEC-P3-05`) |
+| 15 | `stable_balance_config` | `Option<StableBalanceConfig>` | `None` | **Hard-locked `None`** (`SEC-P3-05` — zero auto BTC->USDB conversion) |
+| 16 | `max_concurrent_claims` | `u32` | `4` | `4` (upstream default; must be `> 0`) |
+| 17 | `spark_config` | `Option<SparkConfig>` | `Some(default_spark_config(network))` (`Mainnet`/`Regtest`) | Upstream default for `Regtest`/`Mainnet` |
+| 18 | `background_tasks_enabled` | `bool` | `true` | `true` (client wallet mode) |
+| 19 | `proxy` | `Option<ProxyConfig>` | `None` | `None` (or explicit user SOCKS5 config if added later) |
+| 20 | `cross_chain_config` | `Option<CrossChainConfig>` | `None` | **Hard-locked `None`** (`SEC-P3-05` — forces `CrossChainDisabled` on any USDC/USDT call) |
 
 ---
 
@@ -405,12 +431,12 @@ Per Breez's official `docs/breez-sdk/src/guide/testing.md`:
 
 ## 7. `SEC-P3-05` Bitcoin-Only Enforcement & `CR-P3-07` API Key Isolation Blueprint (PR 5.3b)
 
-### 7.1 Honest `SEC-P3-05` Architectural Choice for PR 5.3b HITL Sign-Off
-Because upstream `breez-sdk-spark` unconditionally includes `spark-wallet/tokens` and `flashnet` in its internal Cargo graph (unlike the Phase 3 assumption that a `tokens` Cargo feature could be toggled off on `breez-sdk-spark`), PR 5.3b presents two explicit options for Ramon + `security-auditor` sign-off:
+### 7.1 Approved `SEC-P3-05` Architecture (Option B-1 Approved `2026-12-15` + `ADR-0003` §4.1 #2 Addendum)
+Because upstream `breez-sdk-spark` `0.29.0` unconditionally includes `spark-wallet/tokens` and `flashnet` in its internal Cargo graph (unlike the Phase 3 assumption that a `tokens` Cargo feature could be toggled off on `breez-sdk-spark`), Human Operator **Ramon Korpel** explicitly approved **Option B-1** (`2026-12-15`), formalized in [`docs/adr/ADR-0003-non-custodial-wallet-and-nostr-protocol-stack.md`](../adr/ADR-0003-non-custodial-wallet-and-nostr-protocol-stack.md) §4.1 #2:
 
-- **Option B-1 (Recommended — Full `breez-sdk-spark` with `default-features = false, features = ["sqlite"]` + Hard-Disabled Runtime Config + Static CI AST Gate + Short `ADR-0003` §4.1 #2 Addendum):**
+- **Option B-1 (`APPROVED` — Full `breez-sdk-spark` `0.29.0` (`9deac1b8ec7bfd338d59b66618ff0be1d26ae16c`) with `default-features = false, features = ["sqlite"]` + Hard-Disabled Runtime Config + Static CI AST Gate + `ADR-0003` §4.1 #2 Addendum):**
   - Keeps full `ADR-0003` Option A alignment (instant L1 claim, unilateral exit chain auto-fetch, SQLite payment persistence, recovery bundles, Spark operator/SSP orchestration) without re-implementing wallet plumbing.
-  - Strictly disables ALL optional non-essential features on `breez-sdk-spark` (`passkey`, `turnkey`, `turnkey-p256`, `postgres`, `mysql`, `uniffi`, `db-storage-api` remain OFF).
+  - Strictly disables ALL forbidden optional features on `breez-sdk-spark` (**`boltz`**, `passkey`, `turnkey`, `turnkey-p256`, `postgres`, `mysql`, `uniffi`, `db-storage-api`, `test-utils`, `browser-tests` remain OFF).
   - Inside `crates/adapter-wallet-spark/src/live_spark.rs` (sole module permitted to import `breez_sdk_spark`!), **hard-locks** `Config`:
     - `config.stable_balance_config = None;`
     - `config.cross_chain_config = None;` *(causes upstream SDK to return `CrossChainDisabled` for any USDC/USDT call)*
@@ -418,14 +444,15 @@ Because upstream `breez-sdk-spark` unconditionally includes `spark-wallet/tokens
     - `config.use_default_external_input_parsers = false;`
     - `config.external_input_parsers = None;`
     - `config.real_time_sync_server_url = None;` *(zero third-party Breez RTSync metadata egress unless explicitly opted into in a future ADR!)*
+    - `config.lnurl_domain = None;` *(zero automatic `breez.tips` registration; community Mode A LNURL owns `<community-domain>`!)*
     - Rejects any `PaymentMethod::Token` / `PaymentDetails::Token` / `ConversionDetails` event/payment at the `WalletPaymentPort` boundary!
   - Enforces a dedicated CI script **`scripts/check_spark_bitcoin_only.mjs`** (`just check-spark-bitcoin-only`) checking **4 hard gates**:
     1. **Workspace Boundary Isolation:** `cargo tree -e features -p adapter-wallet-spark --features live-spark-sdk` confirms `breez-sdk-spark`, `spark`, `spark-wallet`, and `flashnet` appear **ONLY** when `live-spark-sdk` is enabled and **NEVER** appear in `core-protocol-engine`, `relay-server`, `core-custody`, or default `cargo tree --workspace`.
-    2. **Forbidden Optional Features:** Hard-fails if `breez-sdk-spark` enables any of `passkey`, `turnkey`, `turnkey-p256`, `postgres`, `mysql`, `uniffi`, `db-storage-api`, or if ANY crate pulls `openssl-sys` or `aws-lc-rs`/`aws-lc-sys`, or if `reqwest` appears anywhere outside `platform-utils`!
-    3. **Static Zero-Token / Zero-Stablecoin / Zero-Fiat-Onramp Source Audit:** Scans `crates/adapter-wallet-spark/src/**` and hard-fails if any file references token/stablecoin/cross-chain/fiat-onramp APIs (`StableBalanceConfig`, `CrossChainConfig`, `buy_bitcoin`, `MoonpayProvider`, `get_token_issuer`, `mint_token`, `burn_token`, `new_bridging_client`, `TokenConversion`, `PaymentMethod::Token` send paths), AND asserts `stable_balance_config = None` + `cross_chain_config = None` + `use_default_external_input_parsers = false` are explicitly set!
+    2. **Forbidden Optional Features & Crates:** Hard-fails if `breez-sdk-spark` enables any of **`boltz`**, `passkey`, `turnkey`, `turnkey-p256`, `postgres`, `mysql`, `uniffi`, `db-storage-api`, `test-utils`, or `browser-tests`, if `boltz-client` appears anywhere, if ANY crate pulls `openssl-sys` or `aws-lc-rs`/`aws-lc-sys`/`aws_lc_rs`, or if `reqwest` appears anywhere outside `platform-utils` / `breez-sdk-common`!
+    3. **Static Zero-Token / Zero-Stablecoin / Zero-Fiat-Onramp Source Audit:** Scans `crates/adapter-wallet-spark/src/**` and hard-fails if any file references token/stablecoin/cross-chain/fiat-onramp APIs (`StableBalanceConfig`, `CrossChainConfig`, `buy_bitcoin`, `MoonpayProvider`, `get_token_issuer`, `mint_token`, `burn_token`, `new_bridging_client`, `TokenConversion`, `PaymentMethod::Token` send paths), AND asserts `stable_balance_config = None`, `cross_chain_config = None`, `token_optimization_config.auto_enabled = false`, `use_default_external_input_parsers = false`, `external_input_parsers = None`, `real_time_sync_server_url = None`, and `lnurl_domain = None` are explicitly set!
     4. **Zero Mainnet-in-Staging Leak Audit:** Asserts `Network::Mainnet` appears strictly behind `#[cfg(feature = "live-spark-mainnet")]` and NEVER under bare `--features live-spark-sdk`!
-  - Accompanied by a concise Human-approved **`ADR-0003` §4.1 #2 Addendum** recording that upstream `breez-sdk-spark` links `spark-wallet/tokens` + `flashnet` internally and that `SEC-P3-05` is enforced via `default-features = false` + hard-disabled runtime config + `scripts/check_spark_bitcoin_only.mjs` AST/tree verification.
-- **Option B-2 (Alternative — Direct Low-Level `spark-wallet` with `default-features = false`):**
+  - Formalized via the accepted **`ADR-0003` §4.1 #2 Addendum** (`2026-12-15`).
+- **Option B-2 (`REJECTED` — Direct Low-Level `spark-wallet` with `default-features = false`):**
   - Physically compiles out `spark/tokens`, `spark-primitives`, `flashnet`, `MoonpayProvider`, and `cross_chain` (`0` token code in binary), **but** sacrifices `BreezSdk`'s SQLite payment store, LNURL/Lightning claim orchestration, and unilateral-exit fee ladder plumbing — effectively shifting toward rejected `ADR-0003` Option B and adding multi-week custom wallet engineering risk.
 
 ### 7.2 `CR-P3-07` Zero-Committed-`apiKey` & `WalletPaymentPort` Boundary Architecture
@@ -440,25 +467,35 @@ Because upstream `breez-sdk-spark` unconditionally includes `spark-wallet/tokens
 - **`WalletPaymentPort` Strict Trait Isolation:**
   - `LiveSparkWalletAdapter` implements `core_ports::WalletPaymentPort` (`create_receive_invoice`, `execute_payment`, `reconcile_pending_payment`) strictly inside `crates/adapter-wallet-spark/src/live_spark.rs`, wrapping async `breez_sdk_spark::BreezSdk` calls cleanly on an owned Tokio runtime handle (never panicking inside nested runtimes, matching `lnurl_http.rs:649-682`), enforcing Decision A2 backup state, Spend PIN token presence, `120s` duplicate guard (`NEG-07`), and `546`-sat L1 dust floor BEFORE any SDK call!
 
-### 7.3 Explicit PR 5.3b Tier-1 HITL Manifest Sign-Off Checklist (For Ramon After PR 5.3a)
-Before starting PR 5.3b implementation, Human Operator Ramon Korpel + `security-auditor` sign off on:
-1. **Option B-1 (`breez-sdk-spark` + `ADR-0003` §4.1 #2 addendum)** vs. Option B-2 (`spark-wallet` only).
-2. **Exact pinned Git release tag** of `https://github.com/breez/spark-sdk` (plus transitive `https://github.com/lightsparkdev/frost` rev) to allowlist in `deny.toml` `[sources].allow-git`.
-3. **Scoped `deny.toml` `[bans].deny` update:** `{ name = "reqwest", wrappers = ["platform-utils"] }` (keeping `reqwest` banned in every crate we own while allowing `breez-sdk-spark`'s `platform-utils`).
-4. **Full `cargo deny check advisories licenses bans sources --locked`** audit of `breez-sdk-spark`'s transitive dependency tree (zero unapproved licenses, zero CVEs, zero `openssl-sys`, zero `aws-lc-rs`, zero `lopdf`).
-5. **CI Job 2 `protoc` toolchain pin** strictly for the `--features live-spark-sdk` compile + Clippy + `just check-spark-bitcoin-only` check (while default `just verify-r3-gate` remains `0`-`protoc` and `100% --offline`).
+### 7.3 Signed-Off PR 5.3b Tier-1 HITL Manifest Lock (`2026-12-15`, Ramon Korpel A1 + A2)
+Approved by Human Operator Ramon Korpel (`2026-12-15`), governing PR 5.3b implementation and independent gate verification:
+1. **Approved Strategy:** **Option B-1** (`breez-sdk-spark` + `ADR-0003` §4.1 #2 Addendum + 4-gate `scripts/check_spark_bitcoin_only.mjs`).
+2. **Exact Immutable Git Pins (`deny.toml` `[sources].allow-git`):**
+   - `https://github.com/breez/spark-sdk` pinned to tag **`0.29.0`** / immutable commit SHA **`9deac1b8ec7bfd338d59b66618ff0be1d26ae16c`**
+   - Transitive `https://github.com/lightsparkdev/frost` pinned to rev **`0248c4be09f878cac5c284244da36ef3a185b001`**
+   - Zero other Git sources allowed (`boltz` & `uniffi` stay OFF, excluding `breez/boltz-client` and `breez/uniffi-rs`).
+3. **Scoped `deny.toml` Policy, `publish = false` & Human-Signed Time-Boxed Advisory Ledger (`ADR-0003` §4.1 #2(e)/(g)):**
+   - All internal workspace member `Cargo.toml` manifests set `publish = false` (preserving strict `wildcards = "deny"` on external crates).
+   - `[bans].deny`: `{ name = "reqwest", wrappers = ["platform-utils", "breez-sdk-common"] }` (keeping `reqwest` banned in every workspace crate we own while permitting `breez-sdk-spark`'s internal `platform-utils` and `breez-sdk-common` crates), plus `openssl-sys`, `aws-lc-rs`, and `aws-lc-sys` hard-banned.
+   - `[licenses]`: `{ allow = ["MITNFA"], crate = "hex_lit" }`, **`version = "=0.1.0"`-pinned** `[[licenses.clarify]]` (`MIT`) for the 10 `breez/spark-sdk` `0.29.0` workspace member crates (repo-root MIT `LICENSE` SHA-256 `77ee09edf920f0ab748c044daa2c41ba989110a865c3ff29aac3a270e2a28774`), and removal of the unused `ring` `OpenSSL` exception (`SEC-P5S2-CODE-02` closed).
+   - **Time-Boxed `[advisories].ignore` Waiver Ledger (Human Operator Ramon Korpel HITL A1, `2026-12-15`):**
+     - `RUSTSEC-2026-0387` (`crypto-bigint v0.5.5` via `k256 0.13` / `frost`): client keys gated by Spend PIN / OS keystore, `relay-server` holds zero member private keys; **removal trigger:** `k256 0.14` / `crypto-bigint >= 0.7.9` once `breez/spark-sdk` + `core-custody` adopt it.
+     - `RUSTSEC-2026-0459` (`CVE-2026-119375`, `libsqlite3-sys v0.30.1`): requires local crafted `.sqlite` + `-wal` (not remotely exploitable), SQLite dirs strictly app-private/operator-owned, Managed prod uses PostgreSQL 16.8; **removal trigger:** `libsqlite3-sys >= 0.39.0` in `sqlx` + `breez/spark-sdk`.
+4. **CI Split (`Job 2` vs Parallel `Job 2b`) & Isolated Linux Docker Verification:**
+   - **CI `Job 2` (`rust-lint-security-and-3x-test`):** Runs `cargo-deny check advisories licenses bans sources --all-features --locked` with **`0` `protoc`**, `just check-live-tls-offline`, and default `3x` offline `just test-rust` (`default = []`, `100% --offline`, `0` `protoc`).
+   - **Parallel CI `Job 2b` (opt-in Spark SDK gate) + Local Isolated Linux Docker:** Installs **`protobuf-compiler` + `libprotobuf-dev`** and executes **`just check-spark-bitcoin-only`** (`cargo clippy -p adapter-wallet-spark --features live-spark-sdk --all-targets -- -D warnings`, `cargo test -p adapter-wallet-spark --features live-spark-sdk`, and all 4 gates of `scripts/check_spark_bitcoin_only.mjs`, proving `0` unapproved licenses, `0` unwaived CVEs, `0` `openssl-sys`, `0` `aws-lc-rs`/`aws_lc_rs`, `0` `lopdf`, and `0` `boltz-client`).
 
 ---
 
-## 8. PR 5.3a Immediate Execution & Gate Verification Checklist
+## 8. PR 5.3a Execution & Gate Verification Checklist (`COMPLETED — Commit 92e6c7a, 3/3 PASS`)
 
-Before declaring **PR 5.3a** ready for independent `security-auditor`, `qa-strategist`, `code-reviewer`, and `deploy-ops` gate reviews:
-- [ ] `crates/adapter-wallet-spark/Cargo.toml` wires `live-tls` with `rustls` (`default-features = false, features = ["std", "tls12", "ring"]`), `rustls-pki-types`, `tokio-rustls` (`default-features = false, features = ["ring", "tls12"]`), and `webpki-roots = "1"`; `default = []` unchanged.
-- [ ] `crates/adapter-relay-sync/Cargo.toml` wires `live-relay-tls` with `tokio-tungstenite/rustls-tls-webpki-roots` + the same `default-features = false` `rustls`/`tokio-rustls`/`rustls-pki-types`/`webpki-roots` deps; `default = []` unchanged.
-- [ ] `Cargo.lock` adds ONLY `tokio-rustls 0.26.x` (`MIT OR Apache-2.0`); **`deny.toml` requires ZERO edits** and `cargo deny check advisories licenses bans sources --locked` exits `0`.
-- [ ] `RustlsPinnedTlsConnector::new()` & `PinnedLnurlHttpsClient::new_live_tls()` in `crates/adapter-wallet-spark/src/lnurl_http.rs` enforce: explicit `ring` provider (no `install_default`), `[&TLS13, &TLS12]`, `alpn_protocols = [b"http/1.1"]`, DNS-name-only `ServerName` (IP literals rejected pre-dial), direct `TcpStream::connect(pinned_addr)` (`0` DNS re-resolution), sanitized static error strings, and `with_root_store` gated strictly behind `#[cfg(test)]` (`SEC-P5S3-SPEC-01`).
-- [ ] `CommunityRelayClient` in `crates/adapter-relay-sync/src/lib.rs` enforces raw `extract_canonical_wss_host_port` BEFORE `canonicalize_wss_relay_url` (rejecting `url != url.trim()`, `%`, `..`, `#`, `?`, port `0`, raw IPs), single end-to-end `tokio::time::timeout_at(deadline, ...)` across TCP+TLS+WS+`NIP-42` `AUTH`, non-`101` HTTP `302` redirect fail-closed (`SEC-P5S3-SPEC-02`), explicit `Connector::Rustls(Arc<ClientConfig>)` via private `build_relay_rustls_config_with_roots` (`ring`, `[&TLS13, &TLS12]`, `alpn_protocols = [b"http/1.1"]`, `webpki-roots`), bounded `WebSocketConfig`, fail-closed when `live-relay-tls` is disabled, and `connect_and_authenticate_tls_with_connector` gated strictly behind `#[cfg(test)]` taking `RootCertStore` (`SEC-P5S3-SPEC-01`).
-- [ ] Ephemeral in-RAM DER Ed25519 X.509v3 test PKI helper uses already-locked `ring 0.17.14` + `rustls-pki-types` (**0 PEM private key headers** in Git, `just check-governance` exits `0`).
-- [ ] Offline loopback TLS 1.3 tests pass for BOTH `adapter-wallet-spark --features live-tls` (TLS 1.3 + ALPN + SNI + wrong-host reject + untrusted-CA reject + IP-literal reject + full SSRF-pinned LNURL JSON flow) AND `adapter-relay-sync --features live-relay-tls` (real `wss://` TLS 1.3 + `NIP-42` + `EVENT` + `REQ` + `CLOSED` + wrong-host reject + untrusted-CA reject + non-`101` HTTP `302` redirect-over-TLS reject + raw authority validation + single-deadline timeout).
-- [ ] `just check-live-tls-offline` passes locally and is wired into `.github/workflows/ci.yml` Job 2 (proving via `cargo tree --offline -e features` `0` `openssl-sys`, `0` `aws-lc-rs`, `0` `aws-lc-sys`, `0` `aws_lc_rs`, `0` `reqwest`, `0` `lopdf`, `0` `tokio-rustls`/`rustls`/`webpki-roots` under default features, and `0` Clippy warnings, `SEC-P5S3-SPEC-03`).
-- [ ] Default `just verify-r3-gate` remains **100% offline-green (`3/3` zero-flake)** with `default = []`.
+All **PR 5.3a** acceptance items passed independent `security-auditor`, `qa-strategist`, `code-reviewer`, and `deploy-ops` gate reviews and landed in commit **`92e6c7a`** (`3/3 PASS`):
+- [x] `crates/adapter-wallet-spark/Cargo.toml` wires `live-tls` with `rustls` (`default-features = false, features = ["std", "tls12", "ring"]`), `rustls-pki-types`, `tokio-rustls` (`default-features = false, features = ["ring", "tls12"]`), and `webpki-roots = "1"`; `default = []` unchanged.
+- [x] `crates/adapter-relay-sync/Cargo.toml` wires `live-relay-tls` with `tokio-tungstenite/rustls-tls-webpki-roots` + the same `default-features = false` `rustls`/`tokio-rustls`/`rustls-pki-types`/`webpki-roots` deps; `default = []` unchanged.
+- [x] `Cargo.lock` adds ONLY `tokio-rustls 0.26.x` (`MIT OR Apache-2.0`); **`deny.toml` required ZERO edits for PR 5.3a** and `cargo deny check advisories licenses bans sources --locked` exited `0`.
+- [x] `RustlsPinnedTlsConnector::new()` & `PinnedLnurlHttpsClient::new_live_tls()` in `crates/adapter-wallet-spark/src/lnurl_http.rs` enforce: explicit `ring` provider (no `install_default`), `[&TLS13, &TLS12]`, `alpn_protocols = [b"http/1.1"]`, DNS-name-only `ServerName` (IP literals rejected pre-dial), direct `TcpStream::connect(pinned_addr)` (`0` DNS re-resolution), sanitized static error strings, and `with_root_store` gated strictly behind `#[cfg(test)]` (`SEC-P5S3-SPEC-01`).
+- [x] `CommunityRelayClient` in `crates/adapter-relay-sync/src/lib.rs` enforces raw `extract_canonical_wss_host_port` BEFORE `canonicalize_wss_relay_url` (rejecting `url != url.trim()`, `%`, `..`, `#`, `?`, port `0`, raw IPs), single end-to-end `tokio::time::timeout_at(deadline, ...)` across TCP+TLS+WS+`NIP-42` `AUTH`, non-`101` HTTP `302` redirect fail-closed (`SEC-P5S3-SPEC-02`), explicit `Connector::Rustls(Arc<ClientConfig>)` via private `build_relay_rustls_config_with_roots` (`ring`, `[&TLS13, &TLS12]`, `alpn_protocols = [b"http/1.1"]`, `webpki-roots`), bounded `WebSocketConfig`, fail-closed when `live-relay-tls` is disabled, and `connect_and_authenticate_tls_with_connector` gated strictly behind `#[cfg(test)]` taking `RootCertStore` (`SEC-P5S3-SPEC-01`).
+- [x] Ephemeral in-RAM DER Ed25519 X.509v3 test PKI helper uses already-locked `ring 0.17.14` + `rustls-pki-types` (**0 PEM private key headers** in Git, `just check-governance` exits `0`).
+- [x] Offline loopback TLS 1.3 tests pass for BOTH `adapter-wallet-spark --features live-tls` (TLS 1.3 + ALPN + SNI + wrong-host reject + untrusted-CA reject + IP-literal reject + full SSRF-pinned LNURL JSON flow) AND `adapter-relay-sync --features live-relay-tls` (real `wss://` TLS 1.3 + `NIP-42` + `EVENT` + `REQ` + `CLOSED` + wrong-host reject + untrusted-CA reject + non-`101` HTTP `302` redirect-over-TLS reject + raw authority validation + single-deadline timeout).
+- [x] `just check-live-tls-offline` passes locally and is wired into `.github/workflows/ci.yml` Job 2 (proving via `cargo tree --offline -e features` `0` `openssl-sys`, `0` `aws-lc-rs`, `0` `aws-lc-sys`, `0` `aws_lc_rs`, `0` `reqwest`, `0` `lopdf`, `0` `tokio-rustls`/`rustls`/`webpki-roots` under default features, and `0` Clippy warnings, `SEC-P5S3-SPEC-03`).
+- [x] Default `just verify-r3-gate` remains **100% offline-green (`3/3` zero-flake)** with `default = []`.

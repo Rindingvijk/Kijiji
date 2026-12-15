@@ -3,6 +3,18 @@
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # Human-signed time-boxed waiver (Ramon Korpel 2026-12-15, ADR-0003 §4.1 #2 Addendum):
+    # crypto-bigint 0.5.5 via k256 0.13 / elliptic-curve 0.13.8 (core-custody + breez-sdk-spark/frost).
+    # Client keys gated by Spend PIN; relay-server holds zero member private keys.
+    # Removal trigger: remove as soon as breez/spark-sdk + core-custody upgrade to k256 0.14 (crypto-bigint >= 0.7.9).
+    { id = "RUSTSEC-2026-0387", reason = "Human-signed time-boxed waiver (2026-12-15, ADR-0003): upstream k256 0.13 / frost lock; remove upon k256 0.14 upgrade" },
+    # Human-signed time-boxed waiver (Ramon Korpel 2026-12-15, ADR-0003 §4.1 #2 Addendum):
+    # libsqlite3-sys 0.30.1 (CVE-2026-119375) requires local crafted .sqlite + -wal file; not remotely exploitable.
+    # SQLite dirs strictly app-private / operator-owned; Managed prod uses PostgreSQL 16.8.
+    # Removal trigger: remove as soon as sqlx + breez-sdk-spark adopt libsqlite3-sys >= 0.39.0.
+    { id = "RUSTSEC-2026-0459", reason = "Human-signed time-boxed waiver (2026-12-15, ADR-0003): local crafted -wal only, non-untrusted private SQLite dirs; remove upon libsqlite3-sys >= 0.39.0" },
+]
 
 [licenses]
 version = 2
@@ -18,26 +30,87 @@ allow = [
     "CC0-1.0",
     "Unlicense",
 ]
-# SEC-P5S2-SPEC-02: strictly crate-scoped license exceptions (never in global allow).
-# Note: ring 0.17.14 declares valid SPDX `license = "Apache-2.0 AND ISC"` in Cargo.toml:160
-# (no `[[licenses.clarify]]` needed).
+# SEC-P5S2-SPEC-02 / PR 5.3b: strictly crate-scoped permissive OSI license exceptions (never in global allow).
+# Note: ring 0.17.14 declares valid SPDX `license = "Apache-2.0 AND ISC"` in Cargo.toml:160.
 exceptions = [
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
-    { allow = ["OpenSSL"], crate = "ring" },
+    { allow = ["MITNFA"], crate = "hex_lit" },
 ]
+
+# breez/spark-sdk 0.29.0 (rev 9deac1b8ec7bfd338d59b66618ff0be1d26ae16c) declares MIT in its repo-root
+# LICENSE (Copyright 2025 Breez, SHA-256 77ee09edf920f0ab748c044daa2c41ba989110a865c3ff29aac3a270e2a28774)
+# without setting `license = "MIT"` inside individual workspace member Cargo.toml manifests.
+[[licenses.clarify]]
+crate = "breez-sdk-spark@0.1.0"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "breez-sdk-common@0.1.0"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "flashnet@0.1.0"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "lnurl-models@0.1.0"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "macros@0.1.0"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "platform-utils@0.1.0"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "spark@0.1.0"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "spark-sqlite@0.1.0"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "spark-wallet@0.1.0"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "utils@0.1.0"
+expression = "MIT"
+license-files = []
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = [
-    # DAG-01: zero network/async runtime inside pure zero-I/O protocol core
-    { name = "reqwest", wrappers = [] },
-    # SEC-P5S2-SPEC-02 / ADR-0004: zero OpenSSL dependency (pure-Rust rustls + ring + webpki-roots)
+    # DAG-01 / ADR-0003 §4.1 #2: ban reqwest across all owned crates; strictly allowlist
+    # breez-sdk-spark's internal platform-utils & breez-sdk-common crates (opt-in live-spark-sdk only).
+    { name = "reqwest", wrappers = ["platform-utils", "breez-sdk-common"] },
+    # SEC-P5S2-SPEC-02 / ARCH-P5S3-001: zero OpenSSL and zero aws-lc-rs/aws-lc-sys (pure-Rust rustls + ring).
     { name = "openssl-sys", wrappers = [] },
+    { name = "aws-lc-rs", wrappers = [] },
+    { name = "aws-lc-sys", wrappers = [] },
 ]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# ADR-0003 §4.1 #2 / ARCH-P5S3-001 §7.3 (Human-approved 2026-12-15):
+# Strictly pinned Git repos for breez-sdk-spark 0.29.0 (rev 9deac1b8...) & transitive frost (rev 0248c4be...).
+allow-git = [
+    "https://github.com/breez/spark-sdk",
+    "https://github.com/lightsparkdev/frost",
+]

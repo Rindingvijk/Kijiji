@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+publish = false
 
 [features]
 default = []
@@ -17,7 +18,14 @@ live-tls = [
     "dep:tokio-rustls",
     "dep:webpki-roots",
 ]
-live-spark-sdk = []
+# Opt-in Phase 5 Bitcoin-only breez-sdk-spark 0.29.0 adapter (Regtest locked by default; ADR-0003 §4.1 #2).
+live-spark-sdk = [
+    "live-tls",
+    "dep:breez-sdk-spark",
+    "tokio/rt-multi-thread",
+]
+# Opt-in Production Mainnet Spark gate (OFF in Staging; Slice 5.4 Human Go-Live gated).
+live-spark-mainnet = ["live-spark-sdk"]
 
 [dependencies]
 core-types = { path = "../core-types" }
@@ -36,6 +44,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pki-types = { version = "1", optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }
+breez-sdk-spark = { git = "https://github.com/breez/spark-sdk", rev = "9deac1b8ec7bfd338d59b66618ff0be1d26ae16c", default-features = false, features = ["sqlite"], optional = true }
 
 [dev-dependencies]
 adapter-wallet-spark = { path = ".", features = ["test-fault-injection"] }

@@ -1,23 +1,24 @@
 # Staging, BYOR Sovereign Deployment, Backup & Release Pre-Flight Runbook (`Project_Communty_App`)
 
-- **Document Status:** `Phase 5 Slice 5.1 + 5.2 Operational Runbook — Ready for Independent Verification (code-reviewer, security-auditor)`
+- **Document Status:** `Phase 5 Slices 5.1–5.3 Operational Runbook — Ready for Independent Verification (code-reviewer, security-auditor)`
 - **Owner Role:** `deploy-ops` *(Exclusive Write Path: `docs/ops/**`; independent review required per `author != verifier`)*
 - **Date (UTC):** `2026-12-15`
-- **Signed-Off Baselines:** Phase 4 Baseline `08f84a6` | Slice 5.1 Baseline `2560bca` | Slice 5.2 Tier-1 HITL Approved (`2026-12-15`, Ramon Korpel)
+- **Signed-Off Baselines:** Phase 4 `08f84a6` | Slice 5.1 `2560bca` | Slice 5.2 & PR 5.3a–5.3b Tier-1 HITL Approved (`2026-12-15`, Ramon Korpel)
 - **Accepted ADRs Honored (`0` deviations):** `ADR-0001`, [`ADR-0002`](../adr/ADR-0002-client-platform-and-shared-core.md), [`ADR-0003`](../adr/ADR-0003-non-custodial-wallet-and-nostr-protocol-stack.md), [`ADR-0004`](../adr/ADR-0004-community-relay-and-blossom-stack.md), [`ADR-0005`](../adr/ADR-0005-supporting-services-push-scanning-and-cicd.md)
 - **Human Operator Approved Phase 5 Staging Strategy (`2026-12-15`, Ramon Korpel):**
   - **A1:** Start staging locally via **Docker Desktop (BYOR + Managed profiles)** first, then move to a sovereign **BYOR Linux VPS (e.g., Hetzner `CAX11`/`CX22` €4–5/mo)** for Pilot #1.
   - **A2:** Stay local for Slices 5.1–5.3; connect remote Git/CI in **Slice 5.4**.
-  - **A3:** Execute Slices strictly in order: **`5.1` (Packaging, Edge, Probes/Metrics, `FF_*`, Runbooks) -> `5.2` (Live PostgreSQL `PgPool` & Stage 6 Parity) -> `5.3` (Opt-in Live TLS + Bitcoin-only Spark on Signet/Testnet) -> `5.4` (Live CI, Soak, `< 60 s` Rollback, Reproducible APK & Go-Live)**.
+  - **A3:** Execute Slices strictly in order: **`5.1` (Packaging, Edge, Probes/Metrics, `FF_*`, Runbooks) -> `5.2` (Live PostgreSQL `PgPool` & Stage 6 Parity) -> `5.3` (Opt-in Live TLS + Bitcoin-only Spark on Signet/Testnet — locked to `Network::Regtest` in PR 5.3b per `ARCH-P5S3-001` §6) -> `5.4` (Live CI, Soak, `< 60 s` Rollback, Reproducible APK & Go-Live)**.
 - **Companion & Governing References:**
   - [`docs/ops/CANARY_SLO_AND_ROLLBACK_RUNBOOK.md`](CANARY_SLO_AND_ROLLBACK_RUNBOOK.md) *(Canary Rings 0–2, 7 Synthetic Probes, Alertmanager `P0`/`P1`/`P2` Playbooks, 9 `FF_*` Kill Switches & Timed `< 60 s` Rollback Drill)*
   - [`docs/ops/PHASE_5_EXECUTION_PLAN.md`](PHASE_5_EXECUTION_PLAN.md) *(§2.1–§2.4 Slice 5.1 Scope, §3 Slice 5.2 Dual-Storage Parity, §5.4 Go-Live Gates `GC5-01`–`GC5-10`)*
   - [`docs/architecture/PHASE_5_SLICE_52_DUAL_STORAGE_CONTRACT.md`](../architecture/PHASE_5_SLICE_52_DUAL_STORAGE_CONTRACT.md) *(Slice 5.2 Dual `RelayDbPool` Contract, `validate_database_url_policy`, `.down.sql` Drills, `just test-storage-parity` & Managed PostgreSQL TLS)*
+  - [`docs/architecture/PHASE_5_SLICE_53_LIVE_TLS_AND_SPARK_CONTRACT.md`](../architecture/PHASE_5_SLICE_53_LIVE_TLS_AND_SPARK_CONTRACT.md) *(Slice 5.3 Opt-In Pure-Rust Live TLS PR 5.3a & Bitcoin-Only `breez-sdk-spark` `0.29.0` Regtest PR 5.3b)*
   - [`docs/ops/DEPLOYMENT_AND_ROLLBACK_BASELINE.md`](DEPLOYMENT_AND_ROLLBACK_BASELINE.md) *(Environment Promotion, R3.5, R3.6 & Release Gate)*
   - [`docs/ops/PHASE_2_INTEGRATION_OPS_AND_SLAS.md`](PHASE_2_INTEGRATION_OPS_AND_SLAS.md) *(SLAs `INT-01`–`INT-09`, Fail-Closed Preflight §2.2, Backups §2.4, Sovereign Exit §2.5, Probes §5.1–§5.2)*
   - [`docs/ops/PHASE_3_HOSTING_CICD_AND_SOVEREIGNTY_EVAL.md`](PHASE_3_HOSTING_CICD_AND_SOVEREIGNTY_EVAL.md) *(BYOR `$5–$10/mo` Envelope, PDF Sandbox, Observability)*
   - [`docs/reviews/ops-phase4-slice6-gate.md`](../reviews/ops-phase4-slice6-gate.md) *(`OPS-P4S6-04` #1–#4 Closure)*
-  - Infra & Code Baselines: [`justfile`](../../justfile), [`infra/relay/Dockerfile`](../../infra/relay/Dockerfile), [`infra/pdf-sandbox/Dockerfile`](../../infra/pdf-sandbox/Dockerfile), [`infra/seccomp/pdf-worker.json`](../../infra/seccomp/pdf-worker.json), [`infra/caddy/Caddyfile`](../../infra/caddy/Caddyfile), [`infra/caddy/Caddyfile.local`](../../infra/caddy/Caddyfile.local), [`infra/compose/docker-compose.byor.yml`](../../infra/compose/docker-compose.byor.yml), [`infra/compose/docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml), [`infra/compose/docker-compose.lnurl.override.yml`](../../infra/compose/docker-compose.lnurl.override.yml), [`infra/compose/.env.byor.example`](../../infra/compose/.env.byor.example), [`infra/compose/.env.managed.example`](../../infra/compose/.env.managed.example), [`infra/compose/alerts/slo_rules.yml`](../../infra/compose/alerts/slo_rules.yml), [`infra/compose/prometheus.yml`](../../infra/compose/prometheus.yml), [`infra/compose/otel-collector.yaml`](../../infra/compose/otel-collector.yaml), [`services/relay-server/src/db.rs`](../../services/relay-server/src/db.rs), [`services/relay-server/src/main.rs`](../../services/relay-server/src/main.rs), [`services/relay-server/src/startup_preflight.rs`](../../services/relay-server/src/startup_preflight.rs), [`services/relay-server/src/tombstone_ledger.rs`](../../services/relay-server/src/tombstone_ledger.rs), [`services/relay-server/src/sovereign_export.rs`](../../services/relay-server/src/sovereign_export.rs), [`scripts/test_storage_parity.mjs`](../../scripts/test_storage_parity.mjs), [`scripts/verify_web_sri_and_csp.mjs`](../../scripts/verify_web_sri_and_csp.mjs).
+  - Infra & Code Baselines: [`justfile`](../../justfile), [`infra/relay/Dockerfile`](../../infra/relay/Dockerfile), [`infra/pdf-sandbox/Dockerfile`](../../infra/pdf-sandbox/Dockerfile), [`infra/seccomp/pdf-worker.json`](../../infra/seccomp/pdf-worker.json), [`infra/caddy/Caddyfile`](../../infra/caddy/Caddyfile), [`infra/caddy/Caddyfile.local`](../../infra/caddy/Caddyfile.local), [`infra/compose/docker-compose.byor.yml`](../../infra/compose/docker-compose.byor.yml), [`infra/compose/docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml), [`infra/compose/docker-compose.lnurl.override.yml`](../../infra/compose/docker-compose.lnurl.override.yml), [`infra/compose/.env.byor.example`](../../infra/compose/.env.byor.example), [`infra/compose/.env.managed.example`](../../infra/compose/.env.managed.example), [`infra/compose/alerts/slo_rules.yml`](../../infra/compose/alerts/slo_rules.yml), [`infra/compose/prometheus.yml`](../../infra/compose/prometheus.yml), [`infra/compose/otel-collector.yaml`](../../infra/compose/otel-collector.yaml), [`crates/adapter-wallet-spark/src/live_spark.rs`](../../crates/adapter-wallet-spark/src/live_spark.rs), [`services/relay-server/src/db.rs`](../../services/relay-server/src/db.rs), [`services/relay-server/src/main.rs`](../../services/relay-server/src/main.rs), [`services/relay-server/src/startup_preflight.rs`](../../services/relay-server/src/startup_preflight.rs), [`services/relay-server/src/tombstone_ledger.rs`](../../services/relay-server/src/tombstone_ledger.rs), [`services/relay-server/src/sovereign_export.rs`](../../services/relay-server/src/sovereign_export.rs), [`scripts/check_spark_bitcoin_only.mjs`](../../scripts/check_spark_bitcoin_only.mjs), [`scripts/test_storage_parity.mjs`](../../scripts/test_storage_parity.mjs), [`scripts/verify_web_sri_and_csp.mjs`](../../scripts/verify_web_sri_and_csp.mjs).
 
 ---
 
@@ -51,7 +52,7 @@
 | `PCA_METRICS_ALLOW_PRIVATE_BIND` | Optional (default `false`) | `false` (BYOR) / `true` (Managed private Docker ops network only) | Strictly `"true"` or `"false"`. Never expose metrics via Caddy or host public ports. |
 | `PCA_LNURL_*` *(9 variables)* | Optional *(all-unset OR strict via override)* | `PCA_LNURL_MODE` (`mode_a\|mode_b\|mode_c`), `PCA_LNURL_DOMAIN`, `PCA_LNURL_NIP05_DOMAIN`, `PCA_LNURL_NOSTR_PUBKEY`, `PCA_LNURL_ZAP_PUBLISHER_PUBKEY` *(Mode A required; Mode B/C forbidden)*, `PCA_LNURL_EXPOSE_PUBLIC_NIP05`, `PCA_LNURL_ALLOW_CUSTOM_BYO`, `PCA_LNURL_MIN_SENDABLE_MSATS` (`1000`), `PCA_LNURL_MAX_SENDABLE_MSATS` (`10000000000`) | If **any single** `PCA_LNURL_*` variable is set (even `""`), strict mode activates and fails closed on any partial/invalid field (`parse_lnurl_env_config` in `startup_preflight.rs`). Base Compose files intentionally omit `PCA_LNURL_*`; enable Mode A/B/C by layering `-f infra/compose/docker-compose.lnurl.override.yml` (§2.6). |
 | `FF_*` *(9 runtime kill switches)* | Optional *(strict bool defaults)* | `FF_BLOSSOM_UPLOADS_ENABLED=true`, `FF_INT06_STRICT_QUARANTINE=false`, `FF_POS_DISPLAY_ENABLED=true`, `FF_MERCHANT_DISCOUNT_PUBLISH=true`, `FF_PUSH_BRIDGE_ENABLED=true`, `FF_CLASSROOM_FEDERATED_SYNC=true`, `FF_MANAGED_TENANT_PROVISIONING=false` *(Managed: `true`)*, `FF_PUBLIC_NOSTR_SCOPE_ENABLED=true`, `FF_FIAT_RATE_SECONDARY_ONLY=false` | Strictly `"true"` or `"false"` (`parse_feature_flags_env_config` in `startup_preflight.rs`); invalid value aborts boot fail-closed. Full matrix & incident playbooks in [`CANARY_SLO_AND_ROLLBACK_RUNBOOK.md`](CANARY_SLO_AND_ROLLBACK_RUNBOOK.md) §4. |
-| `PCA_BREEZ_API_KEY` *(Slice 5.3+ only)* | Optional *(Slice 5.3 Testnet/Signet)* | `<REDACTED_SECRET>` *(injected strictly via runtime host env, `0` commits)* | Unused in Slice 5.1/5.2; documented here per `CR-P3-07`. |
+| `PCA_BREEZ_API_KEY` *(Slice 5.3b Opt-In)* | Optional *(Regtest)* / Required *(Mainnet)* | `<REDACTED_SECRET>` *(injected strictly via runtime host/client env, `0` commits)* | Runtime-only Spark SDK key (`CR-P3-07`, `Zeroizing<String>`, redacted `Debug`). Staging `Network::Regtest` operates with or without a key; `Network::Mainnet` (`live-spark-mainnet`, OFF until Slice 5.4 Go-Live) fails closed without a runtime key while keeping `NIP-47` NWC parity. |
 
 ---
 
@@ -415,6 +416,17 @@ just test-storage-parity
 4. **Pillar 3 — Immutable Tombstone Ledger Non-Resurrection (`NEG-11`):** Seeds & purges an event + Blossom blob, restores a pre-purge snapshot with Tombstone Ledger replay, and asserts **`0` resurrected events, `0` resurrected blobs**, and re-upload rejection on both engines.
 5. **Pillar 4 — Cross-Engine Sovereign Exit Export Round-Trip (`Managed PostgreSQL 16+ -> Fresh BYOR SQLite WAL`):** Exports a full signed `SovereignExportBundle` from live PostgreSQL 16+ and imports it into a fresh BYOR SQLite WAL node (plus reverse sanity check), asserting `100%` BIP-340 Schnorr signatures, `audit_log_chain` hash continuity, `uploader_pubkey == null` on Class B-2, `0` Tombstone/denylist resurrections, and byte-for-byte canonical re-export parity!
 
+### 1.7 PR 5.3b Opt-In Staging Wallet (`live-spark-sdk`) Operational Rules (`SEC-P3-05`, `CR-P3-07`)
+
+Per Human Operator Option **B-1 + A2** approval (`2026-12-15`), [`ADR-0003`](../adr/ADR-0003-non-custodial-wallet-and-nostr-protocol-stack.md) §4.1 #2, and [`PHASE_5_SLICE_53_LIVE_TLS_AND_SPARK_CONTRACT.md`](../architecture/PHASE_5_SLICE_53_LIVE_TLS_AND_SPARK_CONTRACT.md) Part B (`breez/spark-sdk` `0.29.0`, immutable SHA `9deac1b8ec7bfd338d59b66618ff0be1d26ae16c`, `default-features = false, features = ["sqlite"]`):
+- **Strict `Network::Regtest` Lock in Staging (`0` Real Mainnet Sats):** Enabling `--features live-spark-sdk` hard-locks Staging builds to **`Network::Regtest`** (`bcrt1` / `sparkrt1` / `lnbcrt`, hard-rejecting Mainnet `bc1`/`1`/`3`/`spark1`/`lnbc` targets). `Network::Mainnet` is compile-time isolated behind a separate `live-spark-mainnet` feature that remains **OFF** until explicit Human Operator Slice 5.4 Production Go-Live Sign-Off (`GC5-10`). All non-Bitcoin / stablecoin / cross-chain / external-parser / RTSync / default-`breez.tips` fields are hard-disabled in `LiveSparkConfig`.
+- **Runtime-Only `PCA_BREEZ_API_KEY` (`CR-P3-07`):** Templates use `<REDACTED_SECRET>` strictly; **`0` API keys** ever enter Git, `Cargo.toml`, or `.github/workflows/ci.yml`. Staging `Network::Regtest` connects with **or** without `PCA_BREEZ_API_KEY`; `Network::Mainnet` fails closed (`WalletSspUnreachable`) if no runtime key is provided, preserving `100%` reproducible FOSS builds and `NIP-47` NWC (`NIP-44`-only) exit parity.
+- **Verification via `just check-spark-bitcoin-only` (`0` `protoc` in Default R3):** Because `breez/spark-sdk` compiles protobuf definitions importing well-known `google/protobuf/*.proto` schemas via `tonic_build`, run `just check-spark-bitcoin-only` on Linux or inside an isolated Linux Docker container with **`protobuf-compiler` + `libprotobuf-dev`** installed (CI runs this in dedicated parallel **Job 2b `rust-live-spark-bitcoin-only`** so Job 2 NEVER installs `protoc`, while Job 2 runs `cargo-deny --all-features --locked` with `0` `protoc`), leaving Windows hosts and default `just verify-r3-gate` strictly **`0`-`protoc` and `100% --offline`**:
+  ```bash
+  # Linux host or isolated Linux Docker container with `protobuf-compiler` + `libprotobuf-dev` installed:
+  just check-spark-bitcoin-only
+  ```
+
 ---
 
 ## Track 2 — Sovereign BYOR VPS (`$5–$10/mo`, `1–2 GB` RAM) & Start9 / Umbrel Packaging
@@ -518,7 +530,8 @@ RESTIC_PASSWORD=<REDACTED_SECRET>
 AWS_ACCESS_KEY_ID=<REDACTED_SECRET>
 AWS_SECRET_ACCESS_KEY=<REDACTED_SECRET>
 
-# Optional Slice 5.3+ Opt-In Spark Runtime Key (Testnet/Signet in Staging; omit on pure NWC/Mode-A)
+# Optional Slice 5.3b Opt-In Spark Runtime Key (Network::Regtest in Staging works with or without key; Mainnet requires runtime key; omit on pure NWC/Mode-A)
+# Note: `services/relay-server` is strictly zero-custody and ignores `PCA_BREEZ_API_KEY` (supplied exclusively to client/wallet runtimes).
 # PCA_BREEZ_API_KEY=<REDACTED_SECRET>
 ```
 
@@ -871,15 +884,16 @@ if ($LASTEXITCODE -ne 0) { throw "BLOCKED: slo_rules.yml validation failed" }
 
 ### 4.2 Phase-Gated Additional Pre-Flight Checks (Slices 5.2–5.4)
 - **Slice 5.2 Active (Dual-Storage Parity — Closes `OPS-P4S6-04` #3):** `just test-storage-parity` (`Exit 0` across file-backed SQLite WAL + ephemeral loopback `postgres:16.8-alpine` with `PCA_REQUIRE_LIVE_POSTGRES=1`: `NEG-01`–`NEG-18`, drill-only `.down.sql` up/`N-1`/down/up rollback check, `0` `.down.sql` references in `services/relay-server/src/**`, Tombstone `0`-resurrection, and Managed PostgreSQL 16+ -> BYOR SQLite Sovereign Exit Export round-trip; compose alongside Stage 6 jailed PDF/EICAR `NEG-04B` & `>= 500` WS `1 vCPU/1 GB` BYOR bench).
-- **Slice 5.3+ (Opt-In Live Features):** `just check-spark-bitcoin-only` (`SEC-P3-05`: `0` non-Bitcoin/EVM/stablecoin features), `cargo deny check advisories licenses bans sources --locked`, and `0` committed `PCA_BREEZ_API_KEY` literals (`CR-P3-07`).
+- **Slice 5.3 Active (Opt-In Live TLS & Bitcoin-Only Spark — PR 5.3a + PR 5.3b):** `just check-live-tls-offline` (`0` banned crates, default-feature isolation, loopback TLS 1.3 tests), `just check-spark-bitcoin-only` (in parallel CI Job 2b or isolated Linux Docker with `protobuf-compiler` + `libprotobuf-dev`: `SEC-P3-05` 4-gate check, `Network::Regtest` lock, `live-spark-mainnet` OFF, `0` `boltz`/`uniffi`/`openssl-sys`/`aws-lc-rs`, Clippy & unit tests), `cargo deny check advisories licenses bans sources --all-features --locked`, and `0` committed `PCA_BREEZ_API_KEY` literals (`CR-P3-07`).
 - **Slice 5.4 (Live Remote CI & Reproducible APK):** Live remote `.github/workflows/ci.yml` green across Jobs 1–3, clean-room `--network=none` dual-container `SHA-256(A) == SHA-256(B)` FOSS APK diff, and offline hardware release signing ceremony.
 
 ### 4.3 Release Pre-Flight & Production Gate Sign-Off Table (`author != verifier`)
 
 | Mandatory Gate (`DEPLOYMENT_AND_ROLLBACK_BASELINE.md` §4) | Command / Evidence Reference | Required Verifier | Status |
 |---|---|---|---|
-| `just verify-r3-gate` (`Exit 0`, `3/3` zero-flake offline) | Local / CI Job 1–3 transcript | `qa-strategist` | `[ ] PASS` |
+| `just verify-r3-gate` (`Exit 0`, `3/3` zero-flake offline, `0` `protoc`) | Local / CI Job 1–3 transcript | `qa-strategist` | `[ ] PASS` |
 | `just test-storage-parity` (`Exit 0`, SQLite WAL + live PostgreSQL 16+) | Stage 6 dual-storage parity, `.down.sql` drill & Postgres -> SQLite Sovereign Exit (`OPS-P4S6-04` #3) | `qa-strategist`, `architect`, `deploy-ops` | `[ ] PASS` |
+| `just check-live-tls-offline` + `just check-spark-bitcoin-only` (`Exit 0`) | Opt-in PR 5.3a TLS 1.3 & PR 5.3b `SEC-P3-05` Bitcoin-only / `Network::Regtest` / `CR-P3-07` gate | `qa-strategist`, `security-auditor`, `code-reviewer` | `[ ] PASS` |
 | `just verify-web-build-sri` + `node --test scripts/verify_web_sri_and_csp.test.mjs` (`Exit 0`) | SRI hash & CSP audit output (`OPS-P4S6-04` #4) | `qa-strategist`, `security-auditor` | `[ ] PASS` |
 | Caddyfile (`Caddyfile`, `Caddyfile.local`) + Managed PG TLS/`pg_hba.conf` + `slo_rules.yml` + `@sha256:` image digests | Validation, TLS `>= 1.2` & `imagetools inspect` output | `deploy-ops`, `security-auditor` | `[ ] PASS` |
 | Independent Code Review Gate | Diff & ADR compliance audit | `code-reviewer` | `[ ] PASS` |

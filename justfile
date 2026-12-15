@@ -30,6 +30,14 @@ check-live-tls-offline:
     cargo test -p adapter-wallet-spark --features live-tls --offline
     cargo test -p adapter-relay-sync --features live-relay-tls --offline
 
+# Verify opt-in PR 5.3b live-spark-sdk Bitcoin-only 4-gate audit, Clippy, offline unit tests, and Mainnet gate tests (requires protoc)
+check-spark-bitcoin-only:
+    node --test scripts/check_spark_bitcoin_only.test.mjs
+    node scripts/check_spark_bitcoin_only.mjs
+    cargo clippy -p adapter-wallet-spark --features live-spark-sdk --all-targets --offline -- -D warnings
+    cargo test -p adapter-wallet-spark --features live-spark-sdk --offline
+    cargo test -p adapter-wallet-spark --features live-spark-mainnet --offline -- live_spark::tests
+
 # Assert SEC-P4S3-01/SEC-P4S3-10 + QA-FT2-06 genuine PE/ELF/Mach-O export-table hygiene (17 prod / 0 test)
 check-prod-ffi-exports:
     node --test scripts/check_prod_ffi_exports.test.mjs
@@ -45,6 +53,7 @@ check-governance: test-hooks
     node --test scripts/check_prod_ffi_exports.test.mjs
     node --test scripts/verify_web_sri_and_csp.test.mjs
     node --test scripts/test_storage_parity.test.mjs
+    node --test scripts/check_spark_bitcoin_only.test.mjs
     node scripts/check_governance_ci.mjs
 
 # Run Stage 6 dual-storage parity & rollback drill (SQLite WAL + live PostgreSQL 16+; NOT part of offline verify-r3-gate)

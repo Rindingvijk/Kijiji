@@ -10,6 +10,7 @@
 //! - `live-tls`: activates pure-Rust TLS 1.3+ pinned SNI/X.509 connector in [`lnurl_http`].
 //! - `live-spark-sdk`: activates Bitcoin-only `breez-sdk-spark` adapter (`ADR-0003` §4.1, runtime API key injection).
 
+pub mod live_spark;
 pub mod lnurl_http;
 
 use bech32::{
@@ -39,6 +40,7 @@ use zeroize::Zeroize;
 
 pub use core_ports::{ActivityDirection, WalletActivityRecord};
 pub use core_protocol_engine::commerce::is_dust_exit_warning;
+pub use live_spark::{is_live_spark_mainnet_enabled, is_live_spark_sdk_enabled};
 pub use lnurl_http::is_live_tls_enabled;
 #[cfg(feature = "live-tls")]
 pub use lnurl_http::RustlsPinnedTlsConnector;
@@ -46,14 +48,14 @@ pub use lnurl_http::RustlsPinnedTlsConnector;
 const MODULE_BOUNDARY: &str = "adapter-wallet-spark";
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 const MAX_LABEL_LEN: usize = 120;
-const MAX_INVOICE_SATS: u64 = 100_000_000;
-const MAX_BOLT11_LEN: usize = 2048;
+pub(crate) const MAX_INVOICE_SATS: u64 = 100_000_000;
+pub(crate) const MAX_BOLT11_LEN: usize = 2048;
 
 /// BIP-173 Bech32 checksum profile extended strictly to BOLT11's `2048`-char ceiling
 /// (`bech32::Bech32::CODE_LENGTH` caps SegWit addresses at 1023, while real multi-hop BOLT11
 /// invoices can span up to 2048 chars with identical BIP-173 polymod generators & residue).
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Bolt11Bech32 {}
+pub(crate) enum Bolt11Bech32 {}
 
 impl Checksum for Bolt11Bech32 {
     type MidstateRepr = <Bech32 as Checksum>::MidstateRepr;
@@ -1157,7 +1159,7 @@ pub fn validate_bitcoin_payment_target(
 
 /// Panic-free pure-Rust Bitcoin Base58Check 25-byte decoder (`CR-P4S3-08`).
 /// Verifies `1B version + 20B payload + 4B double-SHA256 checksum` in constant time.
-fn decode_base58check_25(input: &str) -> Option<[u8; 25]> {
+pub(crate) fn decode_base58check_25(input: &str) -> Option<[u8; 25]> {
     if input.is_empty() || input.len() > 64 {
         return None;
     }
@@ -1209,7 +1211,7 @@ fn ct_eq_4(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-const fn base58_digit(b: u8) -> Option<u8> {
+pub(crate) const fn base58_digit(b: u8) -> Option<u8> {
     match b {
         b'1'..=b'9' => Some(b - b'1'),
         b'A'..=b'H' => Some(b - b'A' + 9),
@@ -1221,7 +1223,7 @@ const fn base58_digit(b: u8) -> Option<u8> {
     }
 }
 
-fn validate_idempotency_key(key: &str) -> Result<&str, DomainError> {
+pub(crate) fn validate_idempotency_key(key: &str) -> Result<&str, DomainError> {
     let trimmed = key.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN
@@ -1251,7 +1253,7 @@ fn sanitize_activity_label(raw: &str, default_label: &str) -> String {
     }
 }
 
-fn is_uniform_ascii_case(s: &str) -> bool {
+pub(crate) fn is_uniform_ascii_case(s: &str) -> bool {
     let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
     let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
     !(has_upper && has_lower)
@@ -1305,7 +1307,7 @@ fn validate_mainnet_bolt11(raw: &str, trace_id: &str) -> Result<Option<u64>, Dom
     parse_bolt11_hrp_amount_sats(amount_part, trace_id)
 }
 
-fn parse_bolt11_hrp_amount_sats(
+pub(crate) fn parse_bolt11_hrp_amount_sats(
     amount_part: &str,
     trace_id: &str,
 ) -> Result<Option<u64>, DomainError> {
