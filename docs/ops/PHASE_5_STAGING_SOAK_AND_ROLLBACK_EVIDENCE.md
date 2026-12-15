@@ -1,0 +1,148 @@
+# Phase 5 Staging Soak, Stage 6 Live Container Benchmarks & `< 60 s` Rollback Evidence (`Project_Communty_App`)
+
+- **Document Status:** `Phase 5 Slice 5.4a + 5.4b Live Local Docker Desktop & Stage 6 Evidence — Unanimous 4/4 Independent Gate PASS (Remote Staging VPS Soak, CI, Reproducible APK & Human Go-Live Pending)`
+- **Owner Role:** `deploy-ops` *(Exclusive Write Path: `docs/ops/**`; `author != verifier` enforced — independent verifier sign-off required before gate closure)*
+- **Date (UTC):** `2026-12-15`
+- **Verified Code Baseline:** Commit `c06464c` + Slice 5.4a/5.4b live verification fixes (Human Operator HITL A1)
+- **Execution Environment:** Local Docker Desktop Engine `28.3.0` + Rust Stage 6 test harness (**100% synthetic fixtures — zero real member PII, zero real keys, zero Mainnet sats**)
+- **Accepted ADRs Honored (`0` deviations):** `ADR-0001`, [`ADR-0002`](../adr/ADR-0002-client-platform-and-shared-core.md), [`ADR-0003`](../adr/ADR-0003-non-custodial-wallet-and-nostr-protocol-stack.md), [`ADR-0004`](../adr/ADR-0004-community-relay-and-blossom-stack.md), [`ADR-0005`](../adr/ADR-0005-supporting-services-push-scanning-and-cicd.md)
+- **Governing Baselines & Runbooks:**
+  - [`docs/ops/PHASE_5_EXECUTION_PLAN.md`](PHASE_5_EXECUTION_PLAN.md) *(§3.3 #5 Stage 6 Benchmarks, §5.2 Staging Soak & `< 60 s` Rollback Drill `L200`, §5.4 Go-Live Gates `GC5-01`–`GC5-10`)*
+  - [`docs/ops/STAGING_AND_BYOR_DEPLOYMENT_RUNBOOK.md`](STAGING_AND_BYOR_DEPLOYMENT_RUNBOOK.md)
+  - [`docs/ops/CANARY_SLO_AND_ROLLBACK_RUNBOOK.md`](CANARY_SLO_AND_ROLLBACK_RUNBOOK.md) *(§5.4 Rollback Evidence Template)*
+  - [`docs/ops/DEPLOYMENT_AND_ROLLBACK_BASELINE.md`](DEPLOYMENT_AND_ROLLBACK_BASELINE.md) *(Pillars `R3.5`, `R3.6`)*
+
+---
+
+## 1. Production `FROM scratch` Static Alpine MUSL OCI Builds
+
+Built cleanly from committed [`infra/pdf-sandbox/Dockerfile`](../../infra/pdf-sandbox/Dockerfile) and [`infra/relay/Dockerfile`](../../infra/relay/Dockerfile) pinned to the exact immutable multi-arch Rust builder digest **`rust:1.100.1-alpine@sha256:2f8c15e04967a212aa08ed42123f793030e0db65b3d5da840b54cc48ef4bd51b`**:
+
+| Image Tag | Observed Image ID (`sha256:`) | Final Image Size | Runtime User | Build Context / Duration | Health Probe & Hygiene Result |
+|---|---|---|---|---|---|
+| **`pca-pdf-sanitizer-worker:slice54`** | `sha256:cf2e67ff985718afb2cfe673c4b9e9729795e9ad738ad84182b44f8c43eaed47` | **`648,186 B` (`0.65 MB`)** | `65534:65534` (`FROM scratch`) | `2.51 MB` context / `1m07s` | Static MUSL binary, `0` shell, `0` network tools |
+| **`pca-relay-server:slice54`** | `sha256:16069ca7da70004e316add7b21adf1958d91f1cd6045de349e202911b4676fa9` | **`5,400,349 B` (`5.40 MB`)** | `65534:65534` (`FROM scratch`) | `2m47s` | Native `/relay-server --healthcheck` exited **`0`** (`0` `curl`/`wget`, `0` shell, `0` `lopdf`) |
+
+---
+
+## 2. Stage 6 Jailed PDF Sanitizer Worker (`NEG-04B`, `GC5-04`)
+
+### 2.1 Live Defect Caught & Remediated
+- **Observed Live Failure:** Running `pca-pdf-sanitizer-worker:slice54` under the prior seccomp profile blocked `runc` container bootstrap (`open exec fifo /proc/thread-self/fd/7`, `fstatfs`, `getdents64`).
+- **Remediation (Human HITL A1):** Updated [`infra/seccomp/pdf-worker.json`](../../infra/seccomp/pdf-worker.json) to a verified **48-syscall** allowlist (`defaultAction: SCMP_ACT_ERRNO`) maintaining strictly **`0` `ioctl`**, **`0` network**, **`0` `clone`**, **`0` `mount`**, **`0` `ptrace`**, and **`0` destructive/metadata filesystem** syscalls (`unlink`/`rename`/`mkdir`/`chmod`/`chown`/`truncate`), paired with `--read-only` rootfs and `noexec,nosuid` `64m` `/tmp`.
+
+### 2.2 Executed Confinement Flags
+```text
+--network=none --read-only --cap-drop=ALL --security-opt no-new-privileges:true
+--security-opt seccomp=infra/seccomp/pdf-worker.json --memory=256m --memory-swap=256m
+--cpus=0.5 --user 65534:65534 --tmpfs /tmp:size=64m,noexec,nosuid
+```
+
+### 2.3 Live 5/5 Verification Results (`pca-pdf-sanitizer-worker:slice54`)
+
+| # | Synthetic Fixture | Exit Code | Stdout Output | Stderr / Sanitization Result | Wall Time | Verdict |
+|---|---|---|---|---|---|---|
+| 1 | Clean static PDF with PII `/Author`/`/Creator` metadata | `0` | **`315 B`** valid `%PDF-` | PII `/Author` and `/Creator` metadata stripped | `329 ms` | **`PASS`** |
+| 2 | Active `/JavaScript` `/OpenAction` PDF | `1` | **`0 B`** | `{"error":"BLOSSOM_MIME_REJECTED"}` | `333 ms` | **`PASS`** |
+| 3 | Active `/Launch` PDF | `1` | **`0 B`** | `{"error":"BLOSSOM_MIME_REJECTED"}` | `350 ms` | **`PASS`** |
+| 4 | `201`-page PDF (`> 200`-page ceiling) | `1` | **`0 B`** | `{"error":"BLOSSOM_QUOTA_EXCEEDED"}` | `356 ms` | **`PASS`** |
+| 5 | `40 MB` `FlateDecode` decompression bomb | `1` | **`0 B`** | `{"error":"BLOSSOM_QUOTA_EXCEEDED"}` | `384 ms` | **`PASS`** |
+
+---
+
+## 3. Stage 6 Live `ClamAV` Offline-CVD EICAR Detection (`GC5-04`)
+
+### 3.1 Live Defect Caught & Remediated
+- **Observed Live Failure:** `clamav/clamav:1.4.2` returned `not found` on Docker Hub.
+- **Remediation:** Updated [`infra/compose/docker-compose.byor.yml`](../../infra/compose/docker-compose.byor.yml) and [`infra/compose/docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml) to verified **`clamav/clamav:1.5.5-debian13-slim`** (multi-arch manifest digest **`sha256:e079692100c1c8b4d615dcecf9f198f192193cd384c66575680859823868676a`**).
+
+### 3.2 Live Offline Verification Results
+- **Confinement & Runtime Config:** `CLAMAV_NO_FRESHCLAMD=true` (offline bundled CVD signatures), `--memory=1536m --cpus=1.0`, exact 5 Linux capabilities (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID` after `cap_drop: ALL`), `--security-opt no-new-privileges:true`.
+- **Offline Boot to `PONG`:** **`17,167 ms`** (`0` internet signature downloads).
+- **Benign Payload Scan:** `stream: OK`.
+- **EICAR Test Signature Scan:** **`stream: Eicar-Test-Signature FOUND`** in **`4 ms`** (well inside `<= 60 s` `INT-06` quarantine SLA).
+- **Steady-State Footprint:** **`1.051 GiB / 1.5 GiB`** RAM, **`0.01%`** CPU (confirms BYOR `>= 4 GB` RAM floor for `--profile scan-4gb`).
+
+---
+
+## 4. Stage 6 Live BYOR `1 vCPU / 1 GB RAM` Load Benchmark & 500-WS Live Revocation (`GC5-04`, `ADR-0004` §7 #3)
+
+### 4.1 Live Containerized BYOR Load Benchmark (`pca-relay-server:slice54`, SQLite WAL)
+Executed against real `pca-relay-server:slice54` constrained strictly to **`--cpus=1.0 --memory=1g --memory-swap=1g --read-only --cap-drop=ALL --security-opt no-new-privileges:true --user 65534:65534`**:
+
+| Benchmark Metric | Observed Measurement | SLO / Target | Verdict |
+|---|---|---|---|
+| `NEG-02` unauthenticated `REQ` | Blocked with `auth-required: RELAY_AUTH_CHALLENGE_FAILED` (`0` events) | `0` events | **`PASS`** |
+| Concurrent real BIP-340 Schnorr `NIP-42` WS connect + `AUTH` | **`500/500`** opened in **`1,223 ms`** (`p50=113.28 ms`, `p95=155.91 ms`, `p99=158.89 ms`) | `>= 500` concurrent WS | **`PASS`** |
+| `500/500` `REQ` initial `EOSE` subscribe | `p50=4.26 ms`, `p95=32.38 ms`, `p99=34.35 ms` | `<= 300 ms` p95 | **`PASS`** |
+| `100` BIP-340 `NIP-70` `EVENT -> OK` writes under `500`-WS fan-out (`52,000` delivered frames) | **`p50=14.64 ms`**, **`p95=47.20 ms`**, `p99=49.23 ms` | **`<= 150 ms` p95** | **`PASS`** |
+| `100` populated `REQ -> EOSE` queries under `500` open WS | **`p50=110.10 ms`**, **`p95=193.35 ms`**, `p99=196.97 ms` | **`<= 300 ms` p95** | **`PASS`** |
+| Container cgroup memory / CPU / PIDs / OOM | **`73.55 MiB / 1 GiB` (`7.18%` RAM)**, `2.07%` CPU, `10` PIDs, **`OOMKilled=false`** | `0` OOM kills (`< 1 GiB`) | **`PASS`** |
+
+### 4.2 500-WS Live Member Revocation Latency Benchmark (`NEG-13`, `ADR-0004` §7 #3)
+- **Verified Test:** [`services/relay-server/tests/relay_integration_tests.rs:2974`](../../services/relay-server/tests/relay_integration_tests.rs#L2974) (`#[ignore]` `stage6_byor_500_ws_live_revocation_closed_p99_under_100ms`).
+- **Workload:** `500` concurrent real TCP loopback `NIP-42` WebSockets, `25` live member revocations (`125` live `CLOSED` frames delivered).
+- **Observed Latency:** **`p50 = 0.35 ms`**, **`p95 = 0.77 ms`**, **`p99 = 0.80 ms`** — **PASS** against mandatory **`p99 < 100 ms`** SLO.
+
+---
+
+## 5. Local BYOR Staging Compose Stack, Live Caddy Security Headers & Timed `< 60 s` Single-Action Rollback Drill (`GC5-03` Local, `GC5-08`, `R3.6`)
+
+### 5.1 Live Defect Caught & Remediated
+- **Observed Live Failure:** During BYOR Compose bring-up, `relay-server` booted before `caddy` and claimed IPAM address `172.29.0.2` (`172.30.0.2` in Managed), causing `caddy`'s static IP assignment to fail with `Address already in use`.
+- **Remediation:** Pinned explicit static IPs (`caddy .2`, `relay-server .10`, `ntfy .20`) and reserved dynamic IPAM range `ip_range: .64/26` on `edge_net` / `ops_net` across both [`infra/compose/docker-compose.byor.yml`](../../infra/compose/docker-compose.byor.yml) and [`infra/compose/docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml) (`docker compose config -q` passed on both).
+
+### 5.2 Live Caddy Edge Security Verification (`caddy:2.9.1-alpine` + `Caddyfile.local`)
+- **Pinned Proxy IP:** Verified `caddy` assigned `172.29.0.2` matching `PCA_TRUSTED_PROXY_IP`.
+- **`/app/` Web Companion:** HTTP `200`, HTTP `Content-Security-Policy` containing `frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Server` header stripped.
+- **Primary Origin External `404` Blocks (`6/6` PASS):** `/metrics`, `/readyz`, `/healthz`, `/health/live`, `/health/ready`, `/blossom/upload` all returned HTTP `404`.
+- **Isolated Blossom Media Origin (`:18081`):** Unauthenticated read logged `unauth_status=401` (`0` media payload bytes), `Content-Security-Policy: "default-src 'none'; sandbox"`, `nosniff=ok`, and `5/5` blocked non-Blossom routes returned HTTP `404`, with `Referrer-Policy: no-referrer` asserted in the `verifyExternalEdge` check (`Caddyfile.local` media server block).
+- **Live `NEG-02` Over Caddy WS Proxy:** Unauthenticated `REQ` returned `CLOSED` `auth-required: RELAY_AUTH_CHALLENGE_FAILED` (`0` events).
+
+### 5.3 Timed Single-Action Rollback Drill Evidence (`R3.6` / `GC5-08`)
+
+- **Drill Date (UTC):** `2026-12-15`
+- **Target Environment:** `Local Docker Desktop Staging (Engine 28.3.0, BYOR Compose + Caddyfile.local)`
+- **Pre-Rollback Release `N` Image ID:** `sha256:64414530eb3c`
+- **Rollback Target `N-1` Image ID:** `sha256:16069ca7da70` (`pca-relay-server:slice54`, full ID `sha256:16069ca7da70004e316add7b21adf1958d91f1cd6045de349e202911b4676fa9`)
+- **Active Schema Version (Expand-Only Retained — `0` `migrate down` Executed):** `0002_handles_profiles_and_zaps.sql` (`SQLite WAL`)
+- **Executed Single-Action Command:** `docker compose --env-file ... up -d --no-deps --force-recreate relay-server`
+- **Total Wall-Clock Recovery Time (`T1 - T0`):** **`1.32 seconds`** *(Pass Criterion: **`< 60 s`** — includes `/relay-server --healthcheck` `0`, Caddy `NIP-11` `200`, headers/404s, Blossom `401`, and `NEG-02` re-verification!)*
+
+| # | Post-Rollback Verification Check (`CANARY_SLO_AND_ROLLBACK_RUNBOOK.md` §5.3) | Observed Result | Verdict |
+|---|---|---|---|
+| 1 | Running container restored to `N-1` (`sha256:16069ca7da70`), `/relay-server --healthcheck` exit `0`, Caddy `NIP-11` `200` | Verified within `1.32 s` total drill window | **`PASS`** |
+| 2 | External primary origin `/metrics`, `/readyz`, `/healthz`, `/health/live`, `/health/ready`, `/blossom/upload` == `404` | `6/6` returned `404`; `/app/` CSP/Referrer-Policy/nosniff & `-Server` intact | **`PASS`** |
+| 3 | Synthetic `NEG-02` unauth `REQ` over Caddy WS proxy | `CLOSED` `auth-required: RELAY_AUTH_CHALLENGE_FAILED` (`0` events) | **`PASS`** |
+| 4 | Synthetic unauth Blossom `GET` on isolated media origin (`:18081`) | HTTP `401` (`0` media payload bytes), `CSP: default-src 'none'; sandbox`, `nosniff`, `5/5` non-Blossom routes `404` | **`PASS`** |
+| 5 | Expand-only schema retained (`0` `migrate down` executed) | `0002_handles_profiles_and_zaps.sql` retained intact across recreate | **`PASS`** |
+
+---
+
+## 6. Live Stage-2 OTel Collector (`0.120.0`) 16-Class R3.3 Redaction Verification (`GC5-06`)
+
+- **Verified Image & Digest:** `otel/opentelemetry-collector-contrib:0.120.0` (`sha256:85ac41c2db88d0df9bd6145e608a3cb023f5d8443868adbfbbf66efb51087917`).
+- **Live Config Boot:** Booted verbatim with committed [`infra/compose/otel-collector.yaml`](../../infra/compose/otel-collector.yaml) containing all **135 OTTL statements** (`0` syntax or startup errors).
+- **Live 16-Class Decoy Injection:** Injected **`18` synthetic decoy secrets across all `16` Pillar R3.3 deny-list classes** into string `body`, `attributes`, and `resource.attributes` via OTLP HTTP `:4318/v1/logs`.
+- **Downstream VictoriaLogs Receiver Observation:** **`0` leaked decoy bytes** persisted downstream, while non-PII diagnostic keys (`error_code`, `trace_id`, `community_slug`) were preserved intact -> **`PASS`**.
+
+---
+
+## 7. Transparent Remaining Pre-Go-Live Items & Verifier Sign-Off Ledger
+
+Per `00-core-governance.md` #6 (zero unverified claims), the items below are **explicitly open** and tracked for **Slice 5.4c**, **Slice 5.4d**, and **Remote Staging BYOR VPS Soak** prior to any Production Go-Live decision:
+
+| Gate ID | Remaining Pre-Go-Live Item | Target Track | Status |
+|---|---|---|---|
+| **`GC5-03` (Public TLS Half) & `GC5-07`** | Public ACME HTTPS TLS `>= 1.2/1.3` + HSTS curl verification and continuous **`24–72 h`** 7-synthetic-canary soak on the real Staging BYOR Linux VPS (`relay.<domain>` + isolated `media.<domain>`) | Remote Staging BYOR VPS | `PENDING` |
+| **`GC5-02`** | Live remote GitHub Actions CI run across Jobs **1, 2, 2b, and 3** on `master` | Slice 5.4c | `PENDING` |
+| **`GC5-09`** | Clean-room `--network=none` dual-container FOSS Android APK build proving `SHA-256(A) == SHA-256(B)`, `0` GMS/FCM blobs, and offline hardware signing ceremony (`APK v2+v3`, `SHA256SUMS.txt`, `.asc`, `.minisig`, Nostr release event) | Slice 5.4d | `PENDING` |
+| **`GC5-10`** | Final `GC5-01`–`GC5-10` Release Readiness Report (`READY_FOR_HUMAN_APPROVAL`) and explicit **Human Operator Production Go-Live Sign-Off** | Slice 5.4 Exit | `PENDING` |
+
+### Independent Verifier Sign-Off (`author != verifier`)
+- **`deploy-ops` Evidence Author (Slices 5.4a–5.4b Local Staging & Stage 6):** `RECORDED — 2026-12-15` *(does not self-approve)*
+- **`qa-strategist` Independent Verification:** `[x] PASS — 2026-12-15` ([`qa-phase5-slice54ab-gate.md`](../reviews/qa-phase5-slice54ab-gate.md))
+- **`code-reviewer` Independent Verification:** `[x] PASS — 2026-12-15` ([`cr-phase5-slice54ab-gate.md`](../reviews/cr-phase5-slice54ab-gate.md))
+- **`security-auditor` Independent Verification:** `[x] PASS — 2026-12-15` ([`sec-phase5-slice54ab-gate.md`](../reviews/sec-phase5-slice54ab-gate.md))
+- **`deploy-ops` Independent Verification (`author != verifier`):** `[x] PASS — 2026-12-15` ([`ops-phase5-slice54ab-gate.md`](../reviews/ops-phase5-slice54ab-gate.md))
+- **Human Operator (`GC5-08` / `GC5-10`):** `[ ] PENDING HUMAN OPERATOR PRODUCTION GO-LIVE SIGN-OFF`

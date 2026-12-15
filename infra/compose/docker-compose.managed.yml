@@ -77,7 +77,8 @@ services:
       retries: 3
       start_period: 10s
     networks:
-      edge_net: {}
+      edge_net:
+        ipv4_address: 172.30.0.10
       db_net: {}
       scan_net: {}
       ops_net:
@@ -234,7 +235,7 @@ services:
   # profile-gated so memory-constrained local Docker Desktop tests stay lightweight).
   # Bundled-signature image boots cleanly offline on `scan_net` (`internal: true`) with freshclam disabled.
   clamav:
-    image: ${PCA_CLAMAV_IMAGE:-clamav/clamav:1.4.2}
+    image: ${PCA_CLAMAV_IMAGE:-clamav/clamav:1.5.5-debian13-slim}
     profiles:
       - scan
     restart: unless-stopped
@@ -353,6 +354,7 @@ networks:
     ipam:
       config:
         - subnet: 172.30.0.0/24
+          ip_range: 172.30.0.64/26
   db_net:
     driver: bridge
     internal: true
@@ -365,6 +367,7 @@ networks:
     ipam:
       config:
         - subnet: 172.28.0.0/24
+          ip_range: 172.28.0.64/26
   ops_ui_net:
     driver: bridge
 

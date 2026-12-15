@@ -69,8 +69,9 @@ services:
       retries: 3
       start_period: 10s
     networks:
-      - edge_net
-      - scan_net
+      edge_net:
+        ipv4_address: 172.29.0.10
+      scan_net: {}
     logging:
       driver: json-file
       options:
@@ -172,7 +173,8 @@ services:
       NTFY_ENABLE_LOGIN: "false"
       NTFY_BEHIND_PROXY: "true"
     networks:
-      - edge_net
+      edge_net:
+        ipv4_address: 172.29.0.20
     logging:
       driver: json-file
       options:
@@ -182,7 +184,7 @@ services:
   # Opt-in local ClamAV daemon strictly for >= 4 GB RAM BYOR nodes: `--profile scan-4gb`
   # Bundled-signature image boots cleanly offline on `scan_net` (`internal: true`) with freshclam disabled.
   clamav:
-    image: ${PCA_CLAMAV_IMAGE:-clamav/clamav:1.4.2}
+    image: ${PCA_CLAMAV_IMAGE:-clamav/clamav:1.5.5-debian13-slim}
     profiles:
       - scan-4gb
     restart: unless-stopped
@@ -216,6 +218,7 @@ networks:
     ipam:
       config:
         - subnet: 172.29.0.0/24
+          ip_range: 172.29.0.64/26
   scan_net:
     driver: bridge
     internal: true

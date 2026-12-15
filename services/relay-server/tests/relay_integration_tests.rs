@@ -2967,3 +2967,180 @@ async fn phase5_slice51_ops_constructor_trusted_proxy_xff_isolation_and_error_me
         "Prometheus /metrics output MUST remain 100% zero-PII"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Stage 6 BYOR 500-WS live revocation p99 < 100ms benchmark"]
+#[allow(clippy::print_stdout)]
+async fn stage6_byor_500_ws_live_revocation_closed_p99_under_100ms() {
+    let rng = Arc::new(SeededDeterministicRng::new(54));
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let now_unix = clock.now_unix();
+    let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-s6-own").unwrap();
+
+    let cfg = sample_config(owner.nostr_pubkey_hex64());
+    let canonical_wss = cfg.boot.canonical_wss_url.clone();
+    let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+    let state = RelayAppState::try_new(pool, cfg, clock, rng.clone(), "t-s6-boot")
+        .await
+        .unwrap();
+
+    // Provision 100 distinct admitted ProgramMember vaults (100 pubkeys x 5 sockets = 500 live WS).
+    let mut members: Vec<SeparatedKeyVault> = Vec::with_capacity(100);
+    for idx in 0..100 {
+        let vault = SeparatedKeyVault::generate_new(
+            rng.as_ref(),
+            "222222",
+            &format!("t-s6-m-{idx}"),
+        )
+        .unwrap();
+        state
+            .upsert_member(
+                vault.nostr_pubkey_hex64(),
+                &[CommunityRole::ProgramMember],
+                &[],
+                false,
+                &format!("t-s6-up-{idx}"),
+            )
+            .await
+            .unwrap();
+        members.push(vault);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state.clone());
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let ws_url = format!("ws://{addr}/ws");
+
+    let mut member_sockets = Vec::with_capacity(100);
+
+    // Open 500 concurrent TCP loopback WebSockets in waves of 50 (10 members x 5 sockets)
+    // to respect MAX_UNAUTH_SOCKETS = 100 while maintaining all 500 authenticated sockets open.
+    for wave_members in members.chunks(10) {
+        let wave_futs = wave_members.iter().map(|vault| {
+            let ws_url_ref = ws_url.as_str();
+            let canonical_wss_ref = canonical_wss.as_str();
+            async move {
+                let per_member_futs = (0..5).map(|_| async move {
+                    let (mut ws, _) = connect_async(ws_url_ref).await.unwrap();
+                    let challenge_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                    let parsed: Value = serde_json::from_str(&challenge_frame).unwrap();
+                    assert_eq!(parsed[0], "AUTH");
+                    let challenge = parsed[1].as_str().unwrap();
+
+                    let auth_ev = vault
+                        .sign_nip42_auth(canonical_wss_ref, canonical_wss_ref, challenge, now_unix)
+                        .unwrap();
+                    ws.send(WsMessage::Text(
+                        serde_json::json!(["AUTH", auth_ev]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                    let ok_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                    let ok_val: Value = serde_json::from_str(&ok_frame).unwrap();
+                    assert_eq!(ok_val[0], "OK");
+                    assert_eq!(ok_val[2], true);
+
+                    ws.send(WsMessage::Text(
+                        serde_json::json!(["REQ", "sub", {"kinds": [1], "#h": ["general"]}])
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    loop {
+                        let frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                        let val: Value = serde_json::from_str(&frame).unwrap();
+                        if val[0] == "EOSE" && val[1] == "sub" {
+                            break;
+                        }
+                    }
+                    ws
+                });
+                futures_util::future::join_all(per_member_futs).await
+            }
+        });
+        let wave_results = futures_util::future::join_all(wave_futs).await;
+        member_sockets.extend(wave_results);
+    }
+    assert_eq!(member_sockets.len(), 100);
+    assert_eq!(member_sockets.iter().map(Vec::len).sum::<usize>(), 500);
+
+    // Measure wall-clock revocation-to-CLOSED latency across 25 live member bans (125 CLOSED frames)
+    // while ~400-500 authenticated WebSockets remain concurrently open.
+    let mut latencies_ms: Vec<f64> = Vec::with_capacity(25);
+    let mut total_closed_frames: usize = 0;
+    let mut revoked_sockets = Vec::with_capacity(25);
+
+    for (m_idx, (member, sockets_slot)) in members
+        .iter()
+        .zip(member_sockets.iter_mut())
+        .take(25)
+        .enumerate()
+    {
+        let mut sockets = std::mem::take(sockets_slot);
+        assert_eq!(sockets.len(), 5);
+
+        let start = std::time::Instant::now();
+        let closed_cnt = state
+            .revoke_member_access_live(
+                member.nostr_pubkey_hex64(),
+                &[],
+                &[],
+                true,
+                None,
+                &format!("t-s6-rev-{m_idx}"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(closed_cnt, 5);
+
+        let recv_futs = sockets.iter_mut().map(|ws| async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let msg = ws.next().await.unwrap().unwrap();
+                    if let WsMessage::Text(txt) = msg {
+                        let f: Value = serde_json::from_str(txt.as_str()).unwrap();
+                        if f[0] == "CLOSED" && f[1] == "sub" {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("timed out awaiting CLOSED frame after live revocation");
+        });
+        futures_util::future::join_all(recv_futs).await;
+
+        latencies_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        total_closed_frames += closed_cnt;
+        revoked_sockets.push(sockets);
+    }
+
+    assert_eq!(total_closed_frames, 125);
+    latencies_ms.sort_by(f64::total_cmp);
+    let pct = |p: f64| -> f64 {
+        let n = latencies_ms.len();
+        let rank = ((p * (n as f64)).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1);
+        latencies_ms[rank]
+    };
+    let p50 = pct(0.50);
+    let p95 = pct(0.95);
+    let p99 = pct(0.99);
+
+    println!(
+        "PASS [stage6_500_ws_live_revocation_closed] open_ws=500 revoked_members=25 closed_frames={total_closed_frames} p50={p50:.2}ms p95={p95:.2}ms p99={p99:.2}ms (SLO < 100ms)"
+    );
+    assert!(
+        p99 < 100.0,
+        "Stage 6 500-WS live revocation p99 {p99:.2}ms exceeded 100ms SLO"
+    );
+
+    drop(revoked_sockets);
+    drop(member_sockets);
+    server_handle.abort();
+}
