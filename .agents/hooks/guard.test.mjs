@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import path from "node:path";
 import { classifyPath, evaluateHookPayload, handleRawStdin } from "./guard.mjs";
 
-const ROOT = "b:/Vibecode_Projects/Project_Communty_App";
+const ROOT = path.resolve(process.cwd()).replace(/\\/g, "/");
 
 test("Tier-1 explicit paths, case-variant NTFS protection & Default-Deny unmapped paths", () => {
   const tier1Paths = [
