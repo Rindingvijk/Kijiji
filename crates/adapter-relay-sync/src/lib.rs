@@ -21,8 +21,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::net::TcpStream;
+#[cfg(not(feature = "live-relay-tls"))]
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::{
-    connect_async_with_config,
     tungstenite::{protocol::WebSocketConfig, Message as WsMessage},
     MaybeTlsStream, WebSocketStream,
 };
@@ -65,13 +66,17 @@ pub enum RelayInboundFrame {
     },
 }
 
-/// Strictly extracts canonical `(bare_lowercase_host, port)` from a `wss://` relay URL (`SEC-P4S2-07`, `CR-P4S2-03`).
-/// Rejects whitespace, control chars, `\`, `@`, non-`wss://` schemes, or non-numeric ports.
+/// Strictly extracts canonical `(bare_lowercase_host, port)` from a raw `wss://` relay URL
+/// (`SEC-P4S2-07`, `CR-P4S2-03`, `SEC-P5S3-SPEC-02`, `CR-P5S3A-01`, `SEC-P5S3A-CODE-02`).
+/// Rejects leading/trailing whitespace (NO silent `.trim()`), control chars, `\`, `#` fragments,
+/// `?` query smuggling, `%` percent-encoding, `..` path/label traversal, `@` anywhere in URL,
+/// empty DNS labels (leading `.`), raw IPv4/IPv6 literals, non-`wss://` schemes, signed ports,
+/// or port `0` / non-numeric ports.
 fn extract_canonical_wss_host_port(url: &str, trace_id: &str) -> Result<(String, u16), DomainError> {
-    let trimmed = url.trim();
-    if trimmed
-        .bytes()
-        .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+    if url != url.trim()
+        || url
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
     {
         return Err(DomainError::new(
             ErrorCode::RelayFailClosedMisconfigured,
@@ -80,9 +85,24 @@ fn extract_canonical_wss_host_port(url: &str, trace_id: &str) -> Result<(String,
         )
         .with_detail("control chars, whitespace, or backslash forbidden in relay URL"));
     }
-    let Some(rest) = trimmed
+    if url.contains('#')
+        || url.contains('?')
+        || url.contains('%')
+        || url.contains("..")
+        || url.contains('@')
+    {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "adapter-relay-sync::url",
+            trace_id,
+        )
+        .with_detail(
+            "query strings, fragments, percent-encoding, dot-dot traversal, and '@' forbidden in relay URL",
+        ));
+    }
+    let Some(rest) = url
         .strip_prefix("wss://")
-        .or_else(|| trimmed.strip_prefix("WSS://"))
+        .or_else(|| url.strip_prefix("WSS://"))
     else {
         return Err(DomainError::new(
             ErrorCode::RelayFailClosedMisconfigured,
@@ -91,19 +111,38 @@ fn extract_canonical_wss_host_port(url: &str, trace_id: &str) -> Result<(String,
         )
         .with_detail("relay target must use wss://"));
     };
-    let authority = match rest.find(['/', '?', '#']) {
+    let authority = match rest.find('/') {
         Some(idx) => &rest[..idx],
         None => rest,
     };
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty()
+        || authority.contains('[')
+        || authority.contains(']')
+    {
         return Err(DomainError::new(
             ErrorCode::RelayFailClosedMisconfigured,
             "adapter-relay-sync::url",
             trace_id,
         )
-        .with_detail("empty authority or embedded credentials forbidden"));
+        .with_detail("empty authority or IPv6 literals forbidden"));
     }
     let (host_raw, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "adapter-relay-sync::url",
+                trace_id,
+            )
+            .with_detail("raw IPv6 literal forbidden in relay URL"));
+        }
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "adapter-relay-sync::url",
+                trace_id,
+            )
+            .with_detail("invalid numeric port in relay URL"));
+        }
         let parsed_port = p.parse::<u16>().map_err(|_| {
             DomainError::new(
                 ErrorCode::RelayFailClosedMisconfigured,
@@ -112,20 +151,119 @@ fn extract_canonical_wss_host_port(url: &str, trace_id: &str) -> Result<(String,
             )
             .with_detail("invalid numeric port in relay URL")
         })?;
+        if parsed_port == 0 {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "adapter-relay-sync::url",
+                trace_id,
+            )
+            .with_detail("port 0 forbidden in relay URL"));
+        }
         (h, parsed_port)
     } else {
         (authority, 443u16)
     };
-    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || !host.contains('.') {
+    if host_raw.is_empty() || host_raw.starts_with('.') {
         return Err(DomainError::new(
             ErrorCode::RelayFailClosedMisconfigured,
             "adapter-relay-sync::url",
             trace_id,
         )
-        .with_detail("relay host must be a valid FQDN"));
+        .with_detail("empty DNS label forbidden in relay host"));
+    }
+    // Permit at most a single FQDN root trailing dot (e.g. `relay.example.`) while rejecting `..`.
+    let bare_raw = host_raw.strip_suffix('.').unwrap_or(host_raw);
+    let host = bare_raw.to_ascii_lowercase();
+    if host.is_empty()
+        || host.len() > 253
+        || !host.contains('.')
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "adapter-relay-sync::url",
+            trace_id,
+        )
+        .with_detail("relay host must be a valid DNS FQDN (IP literals forbidden)"));
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let valid_labels = labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && label.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && label.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+    });
+    let tld_all_digits = labels
+        .last()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()));
+    if !valid_labels || tld_all_digits {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "adapter-relay-sync::url",
+            trace_id,
+        )
+        .with_detail("relay host must be a valid DNS FQDN"));
+    }
+    #[cfg(feature = "live-relay-tls")]
+    if rustls_pki_types::DnsName::try_from(host.clone()).is_err() {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "adapter-relay-sync::url",
+            trace_id,
+        )
+        .with_detail("relay host is not a valid TLS DNS ServerName"));
     }
     Ok((host, port))
+}
+
+/// Validates a raw `wss://` relay dial URL BEFORE calling `canonicalize_wss_relay_url`
+/// (`SEC-P5S3-SPEC-02`, `CR-P5S3A-04`), preserving `ErrorCode::SignerRelayUrlMismatch` on explicit plaintext `ws://`.
+fn validate_raw_wss_relay_url(raw_url: &str, trace_id: &str) -> Result<String, DomainError> {
+    if raw_url.len() >= 5 && raw_url[..5].eq_ignore_ascii_case("ws://") {
+        return Err(DomainError::new(
+            ErrorCode::SignerRelayUrlMismatch,
+            "adapter-relay-sync::community_client",
+            trace_id,
+        )
+        .with_detail("relay URL must use tls wss://"));
+    }
+    let _ = extract_canonical_wss_host_port(raw_url, trace_id)?;
+    canonicalize_wss_relay_url(raw_url, trace_id)
+}
+
+#[cfg(feature = "live-relay-tls")]
+fn build_relay_rustls_config_with_roots(
+    roots: rustls::RootCertStore,
+    trace_id: &str,
+) -> Result<std::sync::Arc<rustls::ClientConfig>, DomainError> {
+    // ARCH-P5S3-001 §0.2: explicit `ring` provider (zero `aws-lc-rs`/`aws-lc-sys`/`openssl-sys`).
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "adapter-relay-sync::ws",
+                trace_id,
+            )
+            .with_detail("failed configuring TLS 1.3/1.2 rustls provider")
+        })?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(std::sync::Arc::new(cfg))
+}
+
+#[cfg(feature = "live-relay-tls")]
+fn build_relay_rustls_config(
+    trace_id: &str,
+) -> Result<std::sync::Arc<rustls::ClientConfig>, DomainError> {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    build_relay_rustls_config_with_roots(roots, trace_id)
 }
 
 fn bounded_ws_config() -> WebSocketConfig {
@@ -182,9 +320,10 @@ pub struct CommunityRelayClient {
 }
 
 impl CommunityRelayClient {
-    /// Production connector: accepts a SINGLE `wss://` `canonical_relay_url`, canonicalizes it,
-    /// dials that exact origin with bounded frame caps, verifies `NIP-42` `AUTH` challenge,
-    /// and confirms matching `OK` (`SEC-P4S2-01` / `NEG-02`).
+    /// Production connector: accepts a SINGLE `wss://` `canonical_relay_url`, validates raw URL
+    /// hygiene + DNS-only FQDN BEFORE canonicalizing (`SEC-P5S3-SPEC-02`), dials THAT exact origin
+    /// with bounded frame caps and explicit `ring` TLS 1.3/1.2 (`live-relay-tls`), verifies `NIP-42`
+    /// `AUTH` challenge under a single end-to-end deadline, and confirms matching `OK` (`SEC-P4S2-01` / `NEG-02`).
     pub async fn connect_and_authenticate(
         canonical_relay_url: &str,
         vault: &SeparatedKeyVault,
@@ -192,7 +331,7 @@ impl CommunityRelayClient {
         io_timeout: Duration,
         trace_id: &str,
     ) -> Result<Self, DomainError> {
-        let canonical = canonicalize_wss_relay_url(canonical_relay_url, trace_id)?;
+        let canonical = validate_raw_wss_relay_url(canonical_relay_url, trace_id)?;
         Self::connect_internal(&canonical, &canonical, vault, now_unix, io_timeout, trace_id).await
     }
 
@@ -211,7 +350,7 @@ impl CommunityRelayClient {
         if !is_strict_loopback
             || loopback_ws_url
                 .bytes()
-                .any(|b| b <= 0x20 || b == 0x7f || b == b'@')
+                .any(|b| b <= 0x20 || b == 0x7f || b == b'@' || b == b'\\')
         {
             return Err(DomainError::new(
                 ErrorCode::SignerRelayUrlMismatch,
@@ -220,7 +359,7 @@ impl CommunityRelayClient {
             )
             .with_detail("plaintext ws:// is strictly forbidden outside 127.0.0.1 / [::1] loopback"));
         }
-        let canonical = canonicalize_wss_relay_url(canonical_relay_url, trace_id)?;
+        let canonical = validate_raw_wss_relay_url(canonical_relay_url, trace_id)?;
         Self::connect_internal(
             loopback_ws_url,
             &canonical,
@@ -243,7 +382,7 @@ impl CommunityRelayClient {
     where
         F: FnOnce(&str, &str, &str) -> Result<NostrEventEnvelope, DomainError>,
     {
-        let canonical = canonicalize_wss_relay_url(canonical_relay_url, trace_id)?;
+        let canonical = validate_raw_wss_relay_url(canonical_relay_url, trace_id)?;
         Self::connect_internal_with_signer(&canonical, &canonical, sign_nip42, io_timeout, trace_id)
             .await
     }
@@ -264,7 +403,7 @@ impl CommunityRelayClient {
         if !is_strict_loopback
             || loopback_ws_url
                 .bytes()
-                .any(|b| b <= 0x20 || b == 0x7f || b == b'@')
+                .any(|b| b <= 0x20 || b == 0x7f || b == b'@' || b == b'\\')
         {
             return Err(DomainError::new(
                 ErrorCode::SignerRelayUrlMismatch,
@@ -275,7 +414,7 @@ impl CommunityRelayClient {
                 "plaintext ws:// is strictly forbidden outside 127.0.0.1 / [::1] loopback",
             ));
         }
-        let canonical = canonicalize_wss_relay_url(canonical_relay_url, trace_id)?;
+        let canonical = validate_raw_wss_relay_url(canonical_relay_url, trace_id)?;
         Self::connect_internal_with_signer(
             loopback_ws_url,
             &canonical,
@@ -284,6 +423,67 @@ impl CommunityRelayClient {
             trace_id,
         )
         .await
+    }
+
+    /// Strictly `#[cfg(test)]`-only pinned loopback TLS 1.3 connector (`SEC-P5S3-SPEC-01`, `SEC-P5S3-SPEC-02`):
+    /// - Never compiled into non-test production binaries and never `pub`.
+    /// - Routes caller `RootCertStore` strictly through `build_relay_rustls_config_with_roots`
+    ///   (`ring` + `[&TLS13, &TLS12]` + `alpn = http/1.1` — never an arbitrary `Arc<ClientConfig>`).
+    /// - Encloses TCP + TLS + WS upgrade + NIP-42 AUTH challenge/send/OK under a single end-to-end deadline.
+    #[cfg(all(test, feature = "live-relay-tls"))]
+    async fn connect_and_authenticate_tls_with_connector<F>(
+        pinned_addr: std::net::SocketAddr,
+        canonical_relay_url: &str,
+        roots: rustls::RootCertStore,
+        sign_nip42: F,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Self, DomainError>
+    where
+        F: FnOnce(&str, &str, &str) -> Result<NostrEventEnvelope, DomainError>,
+    {
+        let canonical = validate_raw_wss_relay_url(canonical_relay_url, trace_id)?;
+        let tls_cfg = build_relay_rustls_config_with_roots(roots, trace_id)?;
+        let deadline = tokio::time::Instant::now() + io_timeout;
+
+        tokio::time::timeout_at(deadline, async {
+            let tcp = TcpStream::connect(pinned_addr).await.map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "adapter-relay-sync::ws",
+                    trace_id,
+                )
+                .with_detail("relay tcp connect failed")
+            })?;
+            let _ = tcp.set_nodelay(true);
+
+            let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+                &canonical,
+                tcp,
+                Some(bounded_ws_config()),
+                Some(tokio_tungstenite::Connector::Rustls(tls_cfg)),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "adapter-relay-sync::ws",
+                    trace_id,
+                )
+                .with_detail("relay tls or websocket handshake failed")
+            })?;
+
+            Self::complete_nip42_auth_until(ws, &canonical, sign_nip42, deadline, trace_id).await
+        })
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "adapter-relay-sync::ws",
+                trace_id,
+            )
+            .with_detail("relay connection or authentication timed out")
+        })?
     }
 
     async fn connect_internal(
@@ -316,32 +516,94 @@ impl CommunityRelayClient {
     where
         F: FnOnce(&str, &str, &str) -> Result<NostrEventEnvelope, DomainError>,
     {
-        let (ws, _) = tokio::time::timeout(
-            io_timeout,
-            connect_async_with_config(dial_url, Some(bounded_ws_config()), false),
-        )
+        // SEC-P5S3-SPEC-03: Fail closed immediately when `live-relay-tls` is disabled on `wss://`
+        // WITHOUT dialing any network socket!
+        #[cfg(not(feature = "live-relay-tls"))]
+        if dial_url.starts_with("wss://") {
+            return Err(DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "adapter-relay-sync::ws",
+                trace_id,
+            )
+            .with_detail("live-relay-tls feature not enabled"));
+        }
+
+        // SEC-P5S3-SPEC-02: Single end-to-end deadline enclosing TCP + TLS + WS upgrade + NIP-42 AUTH!
+        let deadline = tokio::time::Instant::now() + io_timeout;
+
+        #[cfg(feature = "live-relay-tls")]
+        let connector = if dial_url.starts_with("wss://") {
+            tokio_tungstenite::Connector::Rustls(build_relay_rustls_config(trace_id)?)
+        } else {
+            tokio_tungstenite::Connector::Plain
+        };
+
+        tokio::time::timeout_at(deadline, async {
+            #[cfg(feature = "live-relay-tls")]
+            let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+                dial_url,
+                Some(bounded_ws_config()),
+                false,
+                Some(connector),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "adapter-relay-sync::ws",
+                    trace_id,
+                )
+                .with_detail("relay tls or websocket handshake failed")
+            })?;
+
+            #[cfg(not(feature = "live-relay-tls"))]
+            let (ws, _) = connect_async_with_config(dial_url, Some(bounded_ws_config()), false)
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "adapter-relay-sync::ws",
+                        trace_id,
+                    )
+                    .with_detail("relay websocket handshake failed")
+                })?;
+
+            Self::complete_nip42_auth_until(
+                ws,
+                canonical_relay_url,
+                sign_nip42,
+                deadline,
+                trace_id,
+            )
+            .await
+        })
         .await
         .map_err(|_| {
             DomainError::new(
                 ErrorCode::RelayUnreachable,
-                "adapter-relay-sync::community_client",
+                "adapter-relay-sync::ws",
                 trace_id,
             )
+            .with_detail("relay connection or authentication timed out")
         })?
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::RelayUnreachable,
-                "adapter-relay-sync::community_client",
-                trace_id,
-            )
-        })?;
+    }
 
+    async fn complete_nip42_auth_until<F>(
+        ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        canonical_relay_url: &str,
+        sign_nip42: F,
+        deadline: tokio::time::Instant,
+        trace_id: &str,
+    ) -> Result<Self, DomainError>
+    where
+        F: FnOnce(&str, &str, &str) -> Result<NostrEventEnvelope, DomainError>,
+    {
         let mut client = Self {
             canonical_relay_url: canonical_relay_url.to_string(),
             ws,
         };
 
-        let challenge = match client.next_frame(io_timeout, trace_id).await? {
+        let challenge = match client.next_frame_until(deadline, trace_id).await? {
             RelayInboundFrame::Auth { challenge } if challenge.len() >= MIN_NIP42_CHALLENGE_LEN => {
                 challenge
             }
@@ -364,9 +626,9 @@ impl CommunityRelayClient {
             &challenge,
         )?;
         let auth_frame = serde_json::json!(["AUTH", auth_ev]).to_string();
-        client.send_text(auth_frame, io_timeout, trace_id).await?;
+        client.send_text_until(auth_frame, deadline, trace_id).await?;
 
-        match client.next_frame(io_timeout, trace_id).await? {
+        match client.next_frame_until(deadline, trace_id).await? {
             RelayInboundFrame::Ok {
                 event_id,
                 accepted: true,
@@ -484,6 +746,14 @@ impl CommunityRelayClient {
         trace_id: &str,
     ) -> Result<RelayInboundFrame, DomainError> {
         let deadline = tokio::time::Instant::now() + io_timeout;
+        self.next_frame_until(deadline, trace_id).await
+    }
+
+    async fn next_frame_until(
+        &mut self,
+        deadline: tokio::time::Instant,
+        trace_id: &str,
+    ) -> Result<RelayInboundFrame, DomainError> {
         loop {
             let now_inst = tokio::time::Instant::now();
             if now_inst >= deadline {
@@ -491,7 +761,8 @@ impl CommunityRelayClient {
                     ErrorCode::RelayUnreachable,
                     "adapter-relay-sync::community_client",
                     trace_id,
-                ));
+                )
+                .with_detail("relay connection or authentication timed out"));
             }
             let raw = tokio::time::timeout_at(deadline, self.ws.next())
                 .await
@@ -501,6 +772,7 @@ impl CommunityRelayClient {
                         "adapter-relay-sync::community_client",
                         trace_id,
                     )
+                    .with_detail("relay connection or authentication timed out")
                 })?
                 .ok_or_else(|| {
                     DomainError::new(
@@ -520,7 +792,8 @@ impl CommunityRelayClient {
             match raw {
                 WsMessage::Text(text) => return parse_inbound_frame(&text, trace_id),
                 WsMessage::Ping(payload) => {
-                    let _ = self.ws.send(WsMessage::Pong(payload)).await;
+                    let _ = tokio::time::timeout_at(deadline, self.ws.send(WsMessage::Pong(payload)))
+                        .await;
                 }
                 WsMessage::Close(_) => {
                     return Err(DomainError::new(
@@ -848,5 +1121,869 @@ impl AppRuntimeRelaySyncBridge {
     /// Gracefully closes the underlying WebSocket bridge.
     pub async fn close(self) {
         self.client.close().await;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use test_doubles::{SeededDeterministicRng, VirtualClock};
+
+    // -------------------------------------------------------------------------
+    // Ephemeral In-RAM Pure-Rust DER Ed25519 X.509v3 Test PKI (Zero PEM Headers! — SEC-P5S3-SPEC-05)
+    // -------------------------------------------------------------------------
+
+    mod test_der_pki {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        const ED25519_ALG_ID: &[u8] = &[0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70];
+        const OID_CN: &[u8] = &[0x06, 0x03, 0x55, 0x04, 0x03];
+        const OID_KEY_USAGE: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x0F];
+        const OID_SAN: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x11];
+        const OID_BASIC_CONSTRAINTS: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x13];
+        const OID_EXT_KEY_USAGE: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x25];
+        const OID_SERVER_AUTH: &[u8] = &[0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+
+        fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(body.len() + 4);
+            out.push(tag);
+            let len = body.len();
+            if len < 0x80 {
+                out.push(len as u8);
+            } else if len < 0x100 {
+                out.push(0x81);
+                out.push(len as u8);
+            } else {
+                out.push(0x82);
+                out.push((len >> 8) as u8);
+                out.push((len & 0xff) as u8);
+            }
+            out.extend_from_slice(body);
+            out
+        }
+
+        fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
+            let mut body = Vec::new();
+            for p in parts {
+                body.extend_from_slice(p);
+            }
+            der_tlv(0x30, &body)
+        }
+
+        fn der_set(parts: &[&[u8]]) -> Vec<u8> {
+            let mut body = Vec::new();
+            for p in parts {
+                body.extend_from_slice(p);
+            }
+            der_tlv(0x31, &body)
+        }
+
+        fn der_bit_string(bytes: &[u8], unused_bits: u8) -> Vec<u8> {
+            let mut body = Vec::with_capacity(bytes.len() + 1);
+            body.push(unused_bits);
+            body.extend_from_slice(bytes);
+            der_tlv(0x03, &body)
+        }
+
+        fn der_cn_name(cn: &str) -> Vec<u8> {
+            let atv = der_seq(&[OID_CN, &der_tlv(0x0C, cn.as_bytes())]);
+            let rdn = der_set(&[&atv]);
+            der_seq(&[&rdn])
+        }
+
+        fn der_extension(oid: &[u8], critical: bool, value_der: &[u8]) -> Vec<u8> {
+            let oct = der_tlv(0x04, value_der);
+            if critical {
+                der_seq(&[oid, &[0x01, 0x01, 0xFF], &oct])
+            } else {
+                der_seq(&[oid, &oct])
+            }
+        }
+
+        fn ed25519_pkcs8_v1_der(seed: [u8; 32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(48);
+            out.extend_from_slice(&[
+                0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x04, 0x22,
+                0x04, 0x20,
+            ]);
+            out.extend_from_slice(&seed);
+            out
+        }
+
+        pub struct EphemeralCa {
+            pub cert_der: Vec<u8>,
+            cn: String,
+            keypair: Ed25519KeyPair,
+        }
+
+        pub struct EphemeralLeaf {
+            pub cert_der: Vec<u8>,
+            pub pkcs8_der: Vec<u8>,
+        }
+
+        impl EphemeralCa {
+            pub fn generate(cn: &str, seed_byte: u8) -> Self {
+                let pkcs8 = ed25519_pkcs8_v1_der([seed_byte; 32]);
+                let keypair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pkcs8).unwrap();
+                let name = der_cn_name(cn);
+                let spki = der_seq(&[ED25519_ALG_ID, &der_bit_string(keypair.public_key().as_ref(), 0)]);
+                let validity = der_seq(&[
+                    &der_tlv(0x17, b"200101000000Z"),
+                    &der_tlv(0x17, b"491231235959Z"),
+                ]);
+                let bc = der_extension(OID_BASIC_CONSTRAINTS, true, &der_seq(&[&[0x01, 0x01, 0xFF]]));
+                let ku = der_extension(OID_KEY_USAGE, true, &der_bit_string(&[0x04], 2));
+                let exts = der_tlv(0xA3, &der_seq(&[&bc, &ku]));
+                let tbs = der_seq(&[
+                    &[0xA0, 0x03, 0x02, 0x01, 0x02],
+                    &[0x02, 0x01, 0x01],
+                    ED25519_ALG_ID,
+                    &name,
+                    &validity,
+                    &name,
+                    &spki,
+                    &exts,
+                ]);
+                let sig = keypair.sign(&tbs);
+                let cert_der = der_seq(&[&tbs, ED25519_ALG_ID, &der_bit_string(sig.as_ref(), 0)]);
+                Self {
+                    cert_der,
+                    cn: cn.to_string(),
+                    keypair,
+                }
+            }
+
+            pub fn issue_server_leaf(
+                &self,
+                dns_san: &str,
+                serial: u8,
+                seed_byte: u8,
+                not_before_utc: &str,
+                not_after_utc: &str,
+            ) -> EphemeralLeaf {
+                let pkcs8_der = ed25519_pkcs8_v1_der([seed_byte; 32]);
+                let leaf_kp = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pkcs8_der).unwrap();
+                let issuer = der_cn_name(&self.cn);
+                let subject = der_cn_name(dns_san);
+                let spki = der_seq(&[ED25519_ALG_ID, &der_bit_string(leaf_kp.public_key().as_ref(), 0)]);
+                let validity = der_seq(&[
+                    &der_tlv(0x17, not_before_utc.as_bytes()),
+                    &der_tlv(0x17, not_after_utc.as_bytes()),
+                ]);
+                let bc = der_extension(OID_BASIC_CONSTRAINTS, true, &der_seq(&[]));
+                let ku = der_extension(OID_KEY_USAGE, true, &der_bit_string(&[0x80], 7));
+                let eku = der_extension(OID_EXT_KEY_USAGE, false, &der_seq(&[OID_SERVER_AUTH]));
+                let san_entry = der_tlv(0x82, dns_san.as_bytes());
+                let san = der_extension(OID_SAN, false, &der_seq(&[&san_entry]));
+                let exts = der_tlv(0xA3, &der_seq(&[&bc, &ku, &eku, &san]));
+                let tbs = der_seq(&[
+                    &[0xA0, 0x03, 0x02, 0x01, 0x02],
+                    &[0x02, 0x01, serial],
+                    ED25519_ALG_ID,
+                    &issuer,
+                    &validity,
+                    &subject,
+                    &spki,
+                    &exts,
+                ]);
+                let sig = self.keypair.sign(&tbs);
+                let cert_der = der_seq(&[&tbs, ED25519_ALG_ID, &der_bit_string(sig.as_ref(), 0)]);
+                EphemeralLeaf {
+                    cert_der,
+                    pkcs8_der,
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ephemeral_relay_der_pki_has_zero_pem_headers() {
+        let ca = test_der_pki::EphemeralCa::generate("PCA Relay CA", 0x51);
+        let leaf = ca.issue_server_leaf(
+            "relay.test.example",
+            2,
+            0x52,
+            "200101000000Z",
+            "491231235959Z",
+        );
+        assert_eq!(ca.cert_der[0], 0x30);
+        assert_eq!(leaf.cert_der[0], 0x30);
+        assert_eq!(leaf.pkcs8_der.len(), 48);
+        assert!(!leaf.pkcs8_der.windows(5).any(|w| w == b"BEGIN"));
+    }
+
+    #[test]
+    fn sec_p5s3_spec_02_raw_wss_url_hygiene_rejects_smuggling_ips_and_port_zero() {
+        for bad_url in [
+            " wss://relay.test.example",
+            "wss://relay.test.example ",
+            "wss://relay.test.example\n",
+            "wss://relay.test.example#frag",
+            "wss://relay.test.example?token=leak",
+            "wss://relay%2etest.example",
+            "wss://user@relay.test.example",
+            "wss://.relay.test.example",
+            "wss://relay..test.example",
+            "wss://127.0.0.1",
+            "wss://127.0.0.1:443",
+            "wss://[::1]:443",
+            "wss://relay.test.example:0",
+            "wss://relay.test.example:+443/ws",
+            "wss://relay.test.example:-443/ws",
+            "wss://relay.test.example/ws/../metrics",
+            "wss://relay.test.example/ws/%2e%2e/readyz",
+            "wss://relay.test.example/ws/@admin",
+            "wss://localhost",
+            "wss://relay.1234",
+        ] {
+            let err = extract_canonical_wss_host_port(bad_url, "t-url-bad").unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::RelayFailClosedMisconfigured,
+                "expected RelayFailClosedMisconfigured for {bad_url:?}, got {err:?}"
+            );
+            assert!(
+                validate_raw_wss_relay_url(bad_url, "t-url-bad-dial").is_err(),
+                "validate_raw_wss_relay_url must reject {bad_url:?}"
+            );
+        }
+
+        // Mixed-case plaintext `ws://` schemes map deterministically to SignerRelayUrlMismatch.
+        assert_eq!(
+            validate_raw_wss_relay_url("Ws://evil.relay.example/ws", "t-ws-mixed")
+                .unwrap_err()
+                .code,
+            ErrorCode::SignerRelayUrlMismatch
+        );
+
+        // Valid canonical FQDNs & single trailing root dot still succeed.
+        assert_eq!(
+            extract_canonical_wss_host_port("wss://relay.test.example/ws", "t-ok").unwrap(),
+            ("relay.test.example".to_string(), 443)
+        );
+        assert_eq!(
+            extract_canonical_wss_host_port("wss://RELAY.TEST.EXAMPLE.:8443/", "t-ok2").unwrap(),
+            ("relay.test.example".to_string(), 8443)
+        );
+    }
+
+    #[cfg(not(feature = "live-relay-tls"))]
+    #[tokio::test]
+    async fn sec_p5s3_spec_03_default_build_fails_closed_on_wss_without_dialing() {
+        use core_ports::ClockPort;
+
+        assert!(!is_live_relay_tls_enabled());
+        let rng = SeededDeterministicRng::new(901);
+        let clock = VirtualClock::new(1_700_200_000);
+        let vault = SeparatedKeyVault::generate_new(&rng, "123456", "t-no-tls-v").unwrap();
+
+        let err = CommunityRelayClient::connect_and_authenticate(
+            "wss://relay.test.example",
+            &vault,
+            clock.now_unix(),
+            Duration::from_secs(5),
+            "t-no-tls-dial",
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.code, ErrorCode::RelayUnreachable);
+        assert_eq!(
+            err.safe_detail.as_deref(),
+            Some("live-relay-tls feature not enabled")
+        );
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    mod live_relay_tls_tests {
+        use super::*;
+        use core_ports::ClockPort;
+        use core_protocol_engine::nip42::RelayBootConfig;
+        use core_types::{CommunityRole, DirectoryCard7Fields};
+        use relay_server::{
+            startup_preflight::RelayServerConfig,
+            ws_transport::{build_router, init_sqlite_pool, RelayAppState},
+        };
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        fn make_server_acceptor(leaf: &test_der_pki::EphemeralLeaf) -> tokio_rustls::TlsAcceptor {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(leaf.cert_der.clone())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.pkcs8_der.clone())),
+                )
+                .unwrap();
+            server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg))
+        }
+
+        async fn spawn_tls_proxy(
+            acceptor: tokio_rustls::TlsAcceptor,
+            backend_addr: std::net::SocketAddr,
+            observed_sni: Arc<Mutex<Vec<Option<String>>>>,
+            handshake_ok_count: Arc<AtomicUsize>,
+        ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tls_addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                while let Ok((client_tcp, _)) = listener.accept().await {
+                    let acc = acceptor.clone();
+                    let sni_log = observed_sni.clone();
+                    let ok_cnt = handshake_ok_count.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut tls_stream) = acc.accept(client_tcp).await {
+                            let sni = tls_stream.get_ref().1.server_name().map(str::to_string);
+                            assert_eq!(
+                                tls_stream.get_ref().1.protocol_version(),
+                                Some(rustls::ProtocolVersion::TLSv1_3)
+                            );
+                            sni_log.lock().unwrap().push(sni);
+                            ok_cnt.fetch_add(1, Ordering::SeqCst);
+                            if let Ok(mut backend) = TcpStream::connect(backend_addr).await {
+                                let _ =
+                                    tokio::io::copy_bidirectional(&mut tls_stream, &mut backend)
+                                        .await;
+                            }
+                        }
+                    });
+                }
+            });
+            (tls_addr, task)
+        }
+
+        #[tokio::test]
+        async fn live_relay_tls_end_to_end_tls13_nip42_event_req_and_revocation_closed() {
+            assert!(is_live_relay_tls_enabled());
+            // Verify production Mozilla webpki-roots TLS config initializes cleanly.
+            let _prod_cfg = build_relay_rustls_config("t-prod-cfg").unwrap();
+
+            let rng = Arc::new(SeededDeterministicRng::new(991));
+            let clock = Arc::new(VirtualClock::new(1_700_300_000));
+            let owner =
+                SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-tls-own").unwrap();
+            let mother =
+                SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-tls-mom").unwrap();
+
+            let canonical_wss = "wss://relay.test.example";
+            let cfg = RelayServerConfig {
+                community_slug: "tls-offline-community".to_string(),
+                boot: RelayBootConfig {
+                    require_relay_membership: true,
+                    nip42_enforce_read: true,
+                    nip42_enforce_write: true,
+                    reject_legacy_nip04: true,
+                    canonical_wss_url: canonical_wss.to_string(),
+                    rate_limiter_enabled: true,
+                    owner_pubkey_hex64: owner.nostr_pubkey_hex64().to_string(),
+                },
+                blossom_url: "https://media.relay.test.example".to_string(),
+                max_connections_per_pubkey: 5,
+                events_per_minute_per_pubkey: 60,
+                pre_auth_timeout_secs: 15,
+                enforce_blossom_host_header: false,
+                allow_shop_manager_in_merchants: true,
+                directory_card: DirectoryCard7Fields {
+                    name: "Offline TLS Community".to_string(),
+                    welcome_summary: "Deterministic loopback TLS 1.3 relay verification.".to_string(),
+                    approx_member_count: 10,
+                    verified_merchant_count: 2,
+                    supported_languages: vec!["en".to_string()],
+                    local_currency: "KES".to_string(),
+                    public_classroom_preview_refs: vec![],
+                },
+                lnurl_profile: None,
+                lnurl_min_sendable_msats: 1_000,
+                lnurl_max_sendable_msats: 10_000_000_000,
+            };
+
+            let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+            let state = RelayAppState::try_new(pool, cfg, clock.clone(), rng.clone(), "t-tls-boot")
+                .await
+                .unwrap();
+            state
+                .upsert_member(
+                    mother.nostr_pubkey_hex64(),
+                    &[CommunityRole::ProgramMember],
+                    &[],
+                    false,
+                    "t-tls-admit",
+                )
+                .await
+                .unwrap();
+
+            let app = build_router(state.clone());
+            let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend_addr = backend_listener.local_addr().unwrap();
+            let backend_task = tokio::spawn(async move {
+                let _ = axum::serve(backend_listener, app).await;
+            });
+
+            let ca = test_der_pki::EphemeralCa::generate("PCA Relay Offline CA", 0x61);
+            let leaf = ca.issue_server_leaf(
+                "relay.test.example",
+                2,
+                0x62,
+                "200101000000Z",
+                "491231235959Z",
+            );
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(ca.cert_der.clone())).unwrap();
+
+            let observed_sni: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+            let handshake_ok = Arc::new(AtomicUsize::new(0));
+            let (tls_addr, proxy_task) = spawn_tls_proxy(
+                make_server_acceptor(&leaf),
+                backend_addr,
+                observed_sni.clone(),
+                handshake_ok.clone(),
+            )
+            .await;
+
+            let now = clock.now_unix();
+            let timeout = Duration::from_secs(5);
+
+            // Verify strict NIP-42 URL binding: dialing `/ws` against a relay booted with
+            // `canonical_wss_url = "wss://relay.test.example"` (no `/ws` suffix) fails closed.
+            let mut owner_client = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
+                tls_addr,
+                "wss://relay.test.example/ws",
+                roots.clone(),
+                |conn_url, decl_url, ch| {
+                    owner.sign_nip42_auth_with_trace(conn_url, decl_url, ch, now, "t-tls-own-sign")
+                },
+                timeout,
+                "t-tls-own-ws",
+            )
+            .await;
+            assert!(owner_client.is_err());
+
+            // Boot a second relay whose `canonical_wss_url` matches the dialed path `wss://relay.test.example/ws`.
+            let canonical_ws_path = "wss://relay.test.example/ws";
+            let cfg2 = RelayServerConfig {
+                community_slug: "tls-offline-community-2".to_string(),
+                boot: RelayBootConfig {
+                    require_relay_membership: true,
+                    nip42_enforce_read: true,
+                    nip42_enforce_write: true,
+                    reject_legacy_nip04: true,
+                    canonical_wss_url: canonical_ws_path.to_string(),
+                    rate_limiter_enabled: true,
+                    owner_pubkey_hex64: owner.nostr_pubkey_hex64().to_string(),
+                },
+                blossom_url: "https://media.relay.test.example".to_string(),
+                max_connections_per_pubkey: 5,
+                events_per_minute_per_pubkey: 60,
+                pre_auth_timeout_secs: 15,
+                enforce_blossom_host_header: false,
+                allow_shop_manager_in_merchants: true,
+                directory_card: DirectoryCard7Fields {
+                    name: "Offline TLS Community".to_string(),
+                    welcome_summary: "Deterministic loopback TLS 1.3 relay verification.".to_string(),
+                    approx_member_count: 10,
+                    verified_merchant_count: 2,
+                    supported_languages: vec!["en".to_string()],
+                    local_currency: "KES".to_string(),
+                    public_classroom_preview_refs: vec![],
+                },
+                lnurl_profile: None,
+                lnurl_min_sendable_msats: 1_000,
+                lnurl_max_sendable_msats: 10_000_000_000,
+            };
+            let pool2 = init_sqlite_pool("sqlite::memory:").await.unwrap();
+            let state2 =
+                RelayAppState::try_new(pool2, cfg2, clock.clone(), rng.clone(), "t-tls-boot2")
+                    .await
+                    .unwrap();
+            state2
+                .upsert_member(
+                    mother.nostr_pubkey_hex64(),
+                    &[CommunityRole::ProgramMember],
+                    &[],
+                    false,
+                    "t-tls-admit2",
+                )
+                .await
+                .unwrap();
+            let app2 = build_router(state2.clone());
+            let backend_listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend_addr2 = backend_listener2.local_addr().unwrap();
+            let backend_task2 = tokio::spawn(async move {
+                let _ = axum::serve(backend_listener2, app2).await;
+            });
+            let (tls_addr2, proxy_task2) = spawn_tls_proxy(
+                make_server_acceptor(&leaf),
+                backend_addr2,
+                observed_sni.clone(),
+                handshake_ok.clone(),
+            )
+            .await;
+
+            owner_client = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
+                tls_addr2,
+                canonical_ws_path,
+                roots.clone(),
+                |conn_url, decl_url, ch| {
+                    owner.sign_nip42_auth_with_trace(conn_url, decl_url, ch, now, "t-tls-own-sign")
+                },
+                timeout,
+                "t-tls-own-ok",
+            )
+            .await;
+            let mut owner_client = owner_client.unwrap();
+
+            let mut mother_client = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
+                tls_addr2,
+                canonical_ws_path,
+                roots,
+                |conn_url, decl_url, ch| {
+                    mother.sign_nip42_auth_with_trace(conn_url, decl_url, ch, now, "t-tls-mom-sign")
+                },
+                timeout,
+                "t-tls-mom-ok",
+            )
+            .await
+            .unwrap();
+
+            // Subscribe -> publish NIP-70 event -> fetch via REQ/EOSE -> live CLOSED on revocation!
+            mother_client
+                .subscribe_channel("sub-tls", "program-mothers", Some(&[1]), timeout, "t-sub")
+                .await
+                .unwrap();
+            assert_eq!(
+                mother_client.next_frame(timeout, "t-eose").await.unwrap(),
+                RelayInboundFrame::Eose {
+                    sub_id: "sub-tls".to_string(),
+                }
+            );
+
+            let note = owner
+                .sign_nostr_event(
+                    now,
+                    1,
+                    vec![
+                        vec!["-".to_string()],
+                        vec!["h".to_string(), "program-mothers".to_string()],
+                    ],
+                    "TLS 1.3 NIP-70 community update".to_string(),
+                    "t-tls-note",
+                )
+                .unwrap();
+            let (accepted, _) = owner_client
+                .publish_local_event(&note, timeout, "t-tls-pub")
+                .await
+                .unwrap();
+            assert!(accepted);
+
+            match mother_client.next_frame(timeout, "t-tls-live").await.unwrap() {
+                RelayInboundFrame::Event { sub_id, event } => {
+                    assert_eq!(sub_id, "sub-tls");
+                    assert_eq!(event.id, note.id);
+                }
+                other => panic!("expected live EVENT over TLS 1.3, got {other:?}"),
+            }
+
+            let fetched = owner_client
+                .fetch_events_until_eose(
+                    "sub-backfill",
+                    serde_json::json!({ "#h": ["program-mothers"], "kinds": [1] }),
+                    timeout,
+                    "t-tls-req",
+                )
+                .await
+                .unwrap();
+            assert_eq!(fetched.len(), 1);
+            assert_eq!(fetched[0].id, note.id);
+
+            let closed_cnt = state2
+                .revoke_member_access_live(
+                    mother.nostr_pubkey_hex64(),
+                    &[CommunityRole::Neighbor],
+                    &[],
+                    false,
+                    Some("program-mothers"),
+                    "t-tls-revoke",
+                )
+                .await
+                .unwrap();
+            assert_eq!(closed_cnt, 1);
+            match mother_client.next_frame(timeout, "t-tls-closed").await.unwrap() {
+                RelayInboundFrame::Closed { sub_id, reason } => {
+                    assert_eq!(sub_id, "sub-tls");
+                    assert!(reason.contains(ErrorCode::RelayChannelAclDenied.as_str()));
+                }
+                other => panic!("expected CLOSED after live revocation, got {other:?}"),
+            }
+
+            let snis = observed_sni.lock().unwrap().clone();
+            assert!(snis.len() >= 2);
+            assert!(snis.iter().all(|s| s.as_deref() == Some("relay.test.example")));
+
+            owner_client.close().await;
+            mother_client.close().await;
+            proxy_task.abort();
+            proxy_task2.abort();
+            backend_task.abort();
+            backend_task2.abort();
+        }
+
+        #[tokio::test]
+        async fn live_relay_tls_rejects_wrong_san_untrusted_ca_expired_cert_302_redirect_and_slowloris() {
+            let rng = SeededDeterministicRng::new(992);
+            let clock = VirtualClock::new(1_700_300_000);
+            let vault = SeparatedKeyVault::generate_new(&rng, "123456", "t-neg-v").unwrap();
+            let now = clock.now_unix();
+
+            let ca_a = test_der_pki::EphemeralCa::generate("PCA Relay CA Alpha", 0x71);
+            let ca_b = test_der_pki::EphemeralCa::generate("PCA Relay CA Beta", 0x72);
+            let valid_leaf = ca_a.issue_server_leaf(
+                "relay.test.example",
+                2,
+                0x73,
+                "200101000000Z",
+                "491231235959Z",
+            );
+            let expired_leaf = ca_a.issue_server_leaf(
+                "relay.test.example",
+                3,
+                0x74,
+                "200101000000Z",
+                "210101000000Z",
+            );
+
+            let mut roots_a = rustls::RootCertStore::empty();
+            roots_a
+                .add(CertificateDer::from(ca_a.cert_der.clone()))
+                .unwrap();
+            let mut roots_b = rustls::RootCertStore::empty();
+            roots_b
+                .add(CertificateDer::from(ca_b.cert_der.clone()))
+                .unwrap();
+            let roots_webpki = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+
+            // TLS acceptor that records if any client ever completes TLS handshake
+            let tls_ok_count = Arc::new(AtomicUsize::new(0));
+            let dummy_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dummy_addr = dummy_backend.local_addr().unwrap();
+            let (valid_tls_addr, valid_task) = spawn_tls_proxy(
+                make_server_acceptor(&valid_leaf),
+                dummy_addr,
+                Arc::new(Mutex::new(Vec::new())),
+                tls_ok_count.clone(),
+            )
+            .await;
+
+            let signer_called = Arc::new(AtomicUsize::new(0));
+            let sc1 = signer_called.clone();
+            // 1. Wrong SAN hostname -> rejected fail-closed during TLS handshake (0 AUTH frames!)
+            let err_san = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
+                valid_tls_addr,
+                "wss://spoof.test.example/ws",
+                roots_a.clone(),
+                move |c, d, ch| {
+                    sc1.fetch_add(1, Ordering::SeqCst);
+                    vault.sign_nip42_auth_with_trace(c, d, ch, now, "t-san")
+                },
+                Duration::from_secs(3),
+                "t-neg-san",
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(err_san.code, ErrorCode::RelayUnreachable);
+            assert_eq!(
+                err_san.safe_detail.as_deref(),
+                Some("relay tls or websocket handshake failed")
+            );
+            assert_eq!(signer_called.load(Ordering::SeqCst), 0);
+
+            // 2. Untrusted CA (wrong CA-B AND production Mozilla webpki-roots) -> rejected fail-closed!
+            let vault2 = SeparatedKeyVault::generate_new(&rng, "123456", "t-neg-v2").unwrap();
+            for bad_roots in [roots_b, roots_webpki] {
+                let err_ca = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
+                    valid_tls_addr,
+                    "wss://relay.test.example/ws",
+                    bad_roots,
+                    |c, d, ch| vault2.sign_nip42_auth_with_trace(c, d, ch, now, "t-ca"),
+                    Duration::from_secs(3),
+                    "t-neg-ca",
+                )
+                .await
+                .err()
+                .unwrap();
+                assert_eq!(err_ca.code, ErrorCode::RelayUnreachable);
+                assert_eq!(
+                    err_ca.safe_detail.as_deref(),
+                    Some("relay tls or websocket handshake failed")
+                );
+            }
+            assert_eq!(tls_ok_count.load(Ordering::SeqCst), 0);
+
+            // 3. Expired certificate (notAfter 2021) -> rejected fail-closed!
+            let (expired_tls_addr, expired_task) = spawn_tls_proxy(
+                make_server_acceptor(&expired_leaf),
+                dummy_addr,
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .await;
+            let err_exp = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
+                expired_tls_addr,
+                "wss://relay.test.example/ws",
+                roots_a.clone(),
+                |c, d, ch| vault2.sign_nip42_auth_with_trace(c, d, ch, now, "t-exp"),
+                Duration::from_secs(3),
+                "t-neg-exp",
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(err_exp.code, ErrorCode::RelayUnreachable);
+            assert_eq!(
+                err_exp.safe_detail.as_deref(),
+                Some("relay tls or websocket handshake failed")
+            );
+
+            // 4. SEC-P5S3-SPEC-02: Non-101 HTTP 302 Found redirect over TLS fails closed (0 redirects, 0 raw error echo!)
+            let redir_accepts = Arc::new(AtomicUsize::new(0));
+            let redir_cnt = redir_accepts.clone();
+            let redir_acceptor = make_server_acceptor(&valid_leaf);
+            let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redir_addr = redir_listener.local_addr().unwrap();
+            let redir_task = tokio::spawn(async move {
+                while let Ok((tcp, _)) = redir_listener.accept().await {
+                    redir_cnt.fetch_add(1, Ordering::SeqCst);
+                    let acc = redir_acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut tls) = acc.accept(tcp).await {
+                            let mut buf = [0u8; 1024];
+                            let _ = tls.read(&mut buf).await;
+                            let _ = tls
+                                .write_all(
+                                    b"HTTP/1.1 302 Found\r\nLocation: wss://127.0.0.1/internal-secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = tls.shutdown().await;
+                        }
+                    });
+                }
+            });
+            let err_302 = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
+                redir_addr,
+                "wss://relay.test.example/ws",
+                roots_a.clone(),
+                |c, d, ch| vault2.sign_nip42_auth_with_trace(c, d, ch, now, "t-302"),
+                Duration::from_secs(3),
+                "t-neg-302",
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(err_302.code, ErrorCode::RelayUnreachable);
+            assert_eq!(
+                err_302.safe_detail.as_deref(),
+                Some("relay tls or websocket handshake failed")
+            );
+            assert!(!err_302
+                .safe_detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("internal-secret"));
+            assert_eq!(redir_accepts.load(Ordering::SeqCst), 1);
+
+            // 5a. SEC-P5S3-SPEC-02: Slowloris TCP listener (accepts socket, sends 0 bytes) hits bounded deadline!
+            let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let slow_addr = slow_listener.local_addr().unwrap();
+            let slow_task = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((tcp, _)) = slow_listener.accept().await {
+                    held.push(tcp);
+                }
+            });
+            let started = tokio::time::Instant::now();
+            let err_slow = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
+                slow_addr,
+                "wss://relay.test.example/ws",
+                roots_a.clone(),
+                |c, d, ch| vault2.sign_nip42_auth_with_trace(c, d, ch, now, "t-slow"),
+                Duration::from_millis(120),
+                "t-neg-slow",
+            )
+            .await
+            .err()
+            .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(err_slow.code, ErrorCode::RelayUnreachable);
+            assert_eq!(
+                err_slow.safe_detail.as_deref(),
+                Some("relay connection or authentication timed out")
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "slowloris connect must abort within single bounded deadline, took {elapsed:?}"
+            );
+
+            // 5b. QA-P5S3A-02: Post-TLS + HTTP 101 WebSocket upgrade stall BEFORE NIP-42 AUTH challenge
+            //     must ALSO abort within the single end-to-end deadline (no 4x io_timeout amplification).
+            let post_upgrade_acceptor = make_server_acceptor(&valid_leaf);
+            let post_upgrade_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let post_upgrade_addr = post_upgrade_listener.local_addr().unwrap();
+            let post_upgrade_upgraded = Arc::new(AtomicUsize::new(0));
+            let post_upgrade_cnt = post_upgrade_upgraded.clone();
+            let post_upgrade_task = tokio::spawn(async move {
+                let mut held_ws = Vec::new();
+                while let Ok((tcp, _)) = post_upgrade_listener.accept().await {
+                    let acc = post_upgrade_acceptor.clone();
+                    if let Ok(tls) = acc.accept(tcp).await {
+                        if let Ok(ws) = tokio_tungstenite::accept_async(tls).await {
+                            post_upgrade_cnt.fetch_add(1, Ordering::SeqCst);
+                            // Deliberately stall without sending NIP-42 ["AUTH", challenge] frame.
+                            held_ws.push(ws);
+                        }
+                    }
+                }
+            });
+            let started_post = tokio::time::Instant::now();
+            let err_post_stall = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
+                post_upgrade_addr,
+                "wss://relay.test.example/ws",
+                roots_a,
+                |c, d, ch| vault2.sign_nip42_auth_with_trace(c, d, ch, now, "t-post-stall"),
+                Duration::from_millis(150),
+                "t-neg-post-stall",
+            )
+            .await
+            .err()
+            .unwrap();
+            let elapsed_post = started_post.elapsed();
+            assert_eq!(post_upgrade_upgraded.load(Ordering::SeqCst), 1);
+            assert_eq!(err_post_stall.code, ErrorCode::RelayUnreachable);
+            assert_eq!(
+                err_post_stall.safe_detail.as_deref(),
+                Some("relay connection or authentication timed out")
+            );
+            assert!(
+                elapsed_post < Duration::from_secs(2),
+                "post-upgrade AUTH stall must abort within single bounded deadline, took {elapsed_post:?}"
+            );
+
+            valid_task.abort();
+            expired_task.abort();
+            redir_task.abort();
+            slow_task.abort();
+            post_upgrade_task.abort();
+            drop(dummy_backend);
+        }
     }
 }

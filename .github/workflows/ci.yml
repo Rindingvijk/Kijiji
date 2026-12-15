@@ -122,6 +122,9 @@ jobs:
           command: check advisories licenses bans sources
           arguments: --locked
 
+      - name: Verify opt-in live-tls & live-relay-tls offline (Clippy, zero banned crates, loopback TLS 1.3 tests)
+        run: just check-live-tls-offline
+
       - name: Run Rust test suite 3x consecutively (Pillar R3.5 zero-flake gate)
         run: |
           for run in 1 2 3; do

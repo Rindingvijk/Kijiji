@@ -1,7 +1,8 @@
 //! Tier-1 SSRF-Pinned HTTPS LNURL-Pay Transport & Parsers (`crates/adapter-wallet-spark/src/lnurl_http.rs`).
 //!
-//! Enforces `SEC-P4S5-CODE-06` (c) & `SEC-P4S6-SPEC-09` using strictly already-locked workspace
-//! crates (`tokio`, `httparse`, `bytes`, zero `reqwest`, zero new crates in `Cargo.lock`):
+//! Enforces `SEC-P4S5-CODE-06` (c) & `SEC-P4S6-SPEC-09` with `default = []` compiling zero TLS
+//! crates (`tokio`, `httparse`, `bytes`, zero `reqwest`) while opt-in `live-tls` wires pure-Rust
+//! `rustls` (`ring`), `tokio-rustls`, and `webpki-roots` (`ARCH-P5S3-001` Part A):
 //! - Strict `https://`-only, port 443, public FQDN pre-validation (`http://` -> `WalletPlaintextHttpLnurlBlocked`).
 //! - Single-pass DNS resolution + multi-IP fail-closed global-unicast validation via canonical
 //!   `core_protocol_engine::ssrf::validate_resolved_dial_ips_with_code`.
@@ -51,6 +52,13 @@ const MAX_CALLBACK_BOLT11_LEN: usize = 2_048;
 
 /// Maximum length of a single HTTP/1.1 chunk-size header line.
 const MAX_CHUNK_HEADER_LINE_BYTES: usize = 64;
+
+/// Indicates whether opt-in live `https://` TLS transport (`live-tls`) is compiled in.
+/// Always `false` under default offline R3 CI builds (`ARCH-P5S3-001` Part A).
+#[must_use]
+pub const fn is_live_tls_enabled() -> bool {
+    cfg!(feature = "live-tls")
+}
 
 /// Injectable DNS resolver seam so `PinnedLnurlHttpsClient` validates all A/AAAA records
 /// BEFORE dialing a single pinned `SocketAddr`.
@@ -111,6 +119,108 @@ impl PinnedTlsConnector for DisabledLiveTlsConnector {
     }
 }
 
+/// Opt-in pure-Rust TLS 1.3/1.2 pinned connector (`ARCH-P5S3-001` Part A, `SEC-P5S3-SPEC-01`):
+/// - Explicit `ring` CryptoProvider (zero process-global `CryptoProvider::install_default()` race).
+/// - Protocol versions strictly pinned to `[TLSv1.3, TLSv1.2]`.
+/// - Embedded Mozilla root CAs (`webpki-roots`), no client auth, strict `http/1.1` ALPN.
+/// - Connects directly to pre-validated `pinned_addr` (ZERO DNS re-resolution!) with strict
+///   DNS-only SNI/X.509 verification (rejects raw IP literals fail-closed BEFORE TCP dial!).
+/// - Maps all TCP/TLS errors to static strings (ZERO raw peer IP, hostname, or X.509 details echoed!).
+#[cfg(feature = "live-tls")]
+#[derive(Clone)]
+pub struct RustlsPinnedTlsConnector {
+    connector: tokio_rustls::TlsConnector,
+}
+
+#[cfg(feature = "live-tls")]
+impl std::fmt::Debug for RustlsPinnedTlsConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RustlsPinnedTlsConnector")
+            .field("provider", &"ring")
+            .field("versions", &["TLSv1.3", "TLSv1.2"])
+            .field("alpn", &"http/1.1")
+            .finish()
+    }
+}
+
+#[cfg(feature = "live-tls")]
+impl RustlsPinnedTlsConnector {
+    /// Creates a production pinned TLS connector backed by embedded Mozilla CAs (`webpki-roots`).
+    pub fn new() -> Result<Self, DomainError> {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        Self::from_root_store(roots)
+    }
+
+    /// Strictly `#[cfg(test)]`-only custom `RootCertStore` constructor (`SEC-P5S3-SPEC-01`)
+    /// enabling deterministic offline loopback TLS 1.3 tests without exposing custom trust-anchor
+    /// injection in non-test production binaries.
+    #[cfg(test)]
+    fn with_root_store(roots: rustls::RootCertStore) -> Result<Self, DomainError> {
+        Self::from_root_store(roots)
+    }
+
+    fn from_root_store(roots: rustls::RootCertStore) -> Result<Self, DomainError> {
+        // ARCH-P5S3-001 §0.2: explicit `ring` provider (zero `aws-lc-rs`/`aws-lc-sys`/`openssl-sys`).
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::WalletSspUnreachable,
+                    MODULE_BOUNDARY,
+                    "rustls-config",
+                )
+                .with_detail("failed configuring TLS 1.3/1.2 rustls provider")
+            })?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        // Force HTTP/1.1 ALPN so servers never negotiate h2 over our RFC 9112 HTTP/1.1 parser.
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Self {
+            connector: tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg)),
+        })
+    }
+}
+
+#[cfg(feature = "live-tls")]
+impl PinnedTlsConnector for RustlsPinnedTlsConnector {
+    type Stream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+
+    fn connect_pinned<'a>(
+        &'a self,
+        pinned_addr: SocketAddr,
+        verified_fqdn: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Self::Stream, String>> + Send + 'a>> {
+        let connector = self.connector.clone();
+        let fqdn = verified_fqdn.to_string();
+        Box::pin(async move {
+            // 1. Strict DNS-only ServerName binding — reject raw IP literals fail-closed BEFORE TCP dial!
+            if fqdn.parse::<IpAddr>().is_ok() {
+                return Err("invalid tls sni hostname".to_string());
+            }
+            let dns_name = rustls_pki_types::DnsName::try_from(fqdn)
+                .map_err(|_| "invalid tls sni hostname".to_string())?;
+            let server_name = rustls_pki_types::ServerName::DnsName(dns_name);
+
+            // 2. Dial ONLY the pre-validated SocketAddr — ZERO DNS re-resolution!
+            let tcp = tokio::net::TcpStream::connect(pinned_addr)
+                .await
+                .map_err(|_| "pinned tcp connect failed".to_string())?;
+            let _ = tcp.set_nodelay(true);
+
+            // 3. Complete TLS 1.3/1.2 handshake with SNI + X.509 hostname verification bound to `verified_fqdn`.
+            //    NEVER echo raw peer IP, hostname, or X.509 certificate metadata!
+            connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|_| "tls handshake or certificate verification failed".to_string())
+        })
+    }
+}
+
 /// Tier-1 SSRF-pinned HTTPS JSON GET client implementing [`LnurlHttpClientPort`].
 pub struct PinnedLnurlHttpsClient<R: DnsResolver, T: PinnedTlsConnector> {
     resolver: R,
@@ -123,6 +233,14 @@ impl PinnedLnurlHttpsClient<TokioDnsResolver, DisabledLiveTlsConnector> {
     #[must_use]
     pub fn new_fail_closed_default() -> Self {
         Self::new(TokioDnsResolver, DisabledLiveTlsConnector)
+    }
+}
+
+#[cfg(feature = "live-tls")]
+impl PinnedLnurlHttpsClient<TokioDnsResolver, RustlsPinnedTlsConnector> {
+    /// Creates the opt-in pure-Rust live TLS 1.3/1.2 SSRF-pinned HTTPS client (`live-tls` feature).
+    pub fn new_live_tls() -> Result<Self, DomainError> {
+        Ok(Self::new(TokioDnsResolver, RustlsPinnedTlsConnector::new()?))
     }
 }
 
@@ -1546,5 +1664,579 @@ mod tests {
             !exited_before_return,
             "sync bridge must return via shutdown_background() without waiting for hung blocking DNS task"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Ephemeral In-RAM Pure-Rust DER Ed25519 X.509v3 Test PKI (Zero PEM Headers! — SEC-P5S3-SPEC-05)
+    // -------------------------------------------------------------------------
+
+    mod test_der_pki {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        const ED25519_ALG_ID: &[u8] = &[0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70];
+        const OID_CN: &[u8] = &[0x06, 0x03, 0x55, 0x04, 0x03];
+        const OID_KEY_USAGE: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x0F];
+        const OID_SAN: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x11];
+        const OID_BASIC_CONSTRAINTS: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x13];
+        const OID_EXT_KEY_USAGE: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x25];
+        const OID_SERVER_AUTH: &[u8] = &[0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+
+        fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(body.len() + 4);
+            out.push(tag);
+            let len = body.len();
+            if len < 0x80 {
+                out.push(len as u8);
+            } else if len < 0x100 {
+                out.push(0x81);
+                out.push(len as u8);
+            } else {
+                out.push(0x82);
+                out.push((len >> 8) as u8);
+                out.push((len & 0xff) as u8);
+            }
+            out.extend_from_slice(body);
+            out
+        }
+
+        fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
+            let mut body = Vec::new();
+            for p in parts {
+                body.extend_from_slice(p);
+            }
+            der_tlv(0x30, &body)
+        }
+
+        fn der_set(parts: &[&[u8]]) -> Vec<u8> {
+            let mut body = Vec::new();
+            for p in parts {
+                body.extend_from_slice(p);
+            }
+            der_tlv(0x31, &body)
+        }
+
+        fn der_bit_string(bytes: &[u8], unused_bits: u8) -> Vec<u8> {
+            let mut body = Vec::with_capacity(bytes.len() + 1);
+            body.push(unused_bits);
+            body.extend_from_slice(bytes);
+            der_tlv(0x03, &body)
+        }
+
+        fn der_cn_name(cn: &str) -> Vec<u8> {
+            let atv = der_seq(&[OID_CN, &der_tlv(0x0C, cn.as_bytes())]);
+            let rdn = der_set(&[&atv]);
+            der_seq(&[&rdn])
+        }
+
+        fn der_extension(oid: &[u8], critical: bool, value_der: &[u8]) -> Vec<u8> {
+            let oct = der_tlv(0x04, value_der);
+            if critical {
+                der_seq(&[oid, &[0x01, 0x01, 0xFF], &oct])
+            } else {
+                der_seq(&[oid, &oct])
+            }
+        }
+
+        fn ed25519_pkcs8_v1_der(seed: [u8; 32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(48);
+            out.extend_from_slice(&[
+                0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x04, 0x22,
+                0x04, 0x20,
+            ]);
+            out.extend_from_slice(&seed);
+            out
+        }
+
+        pub struct EphemeralCa {
+            pub cert_der: Vec<u8>,
+            cn: String,
+            keypair: Ed25519KeyPair,
+        }
+
+        pub struct EphemeralLeaf {
+            pub cert_der: Vec<u8>,
+            pub pkcs8_der: Vec<u8>,
+        }
+
+        impl EphemeralCa {
+            pub fn generate(cn: &str, seed_byte: u8) -> Self {
+                let pkcs8 = ed25519_pkcs8_v1_der([seed_byte; 32]);
+                let keypair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pkcs8).unwrap();
+                let name = der_cn_name(cn);
+                let spki = der_seq(&[ED25519_ALG_ID, &der_bit_string(keypair.public_key().as_ref(), 0)]);
+                let validity = der_seq(&[
+                    &der_tlv(0x17, b"200101000000Z"),
+                    &der_tlv(0x17, b"491231235959Z"),
+                ]);
+                let bc = der_extension(OID_BASIC_CONSTRAINTS, true, &der_seq(&[&[0x01, 0x01, 0xFF]]));
+                let ku = der_extension(OID_KEY_USAGE, true, &der_bit_string(&[0x04], 2));
+                let exts = der_tlv(0xA3, &der_seq(&[&bc, &ku]));
+                let tbs = der_seq(&[
+                    &[0xA0, 0x03, 0x02, 0x01, 0x02],
+                    &[0x02, 0x01, 0x01],
+                    ED25519_ALG_ID,
+                    &name,
+                    &validity,
+                    &name,
+                    &spki,
+                    &exts,
+                ]);
+                let sig = keypair.sign(&tbs);
+                let cert_der = der_seq(&[&tbs, ED25519_ALG_ID, &der_bit_string(sig.as_ref(), 0)]);
+                Self {
+                    cert_der,
+                    cn: cn.to_string(),
+                    keypair,
+                }
+            }
+
+            pub fn issue_server_leaf(
+                &self,
+                dns_san: &str,
+                serial: u8,
+                seed_byte: u8,
+                not_before_utc: &str,
+                not_after_utc: &str,
+            ) -> EphemeralLeaf {
+                let pkcs8_der = ed25519_pkcs8_v1_der([seed_byte; 32]);
+                let leaf_kp = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pkcs8_der).unwrap();
+                let issuer = der_cn_name(&self.cn);
+                let subject = der_cn_name(dns_san);
+                let spki = der_seq(&[ED25519_ALG_ID, &der_bit_string(leaf_kp.public_key().as_ref(), 0)]);
+                let validity = der_seq(&[
+                    &der_tlv(0x17, not_before_utc.as_bytes()),
+                    &der_tlv(0x17, not_after_utc.as_bytes()),
+                ]);
+                let bc = der_extension(OID_BASIC_CONSTRAINTS, true, &der_seq(&[]));
+                let ku = der_extension(OID_KEY_USAGE, true, &der_bit_string(&[0x80], 7));
+                let eku = der_extension(OID_EXT_KEY_USAGE, false, &der_seq(&[OID_SERVER_AUTH]));
+                let san_entry = der_tlv(0x82, dns_san.as_bytes());
+                let san = der_extension(OID_SAN, false, &der_seq(&[&san_entry]));
+                let exts = der_tlv(0xA3, &der_seq(&[&bc, &ku, &eku, &san]));
+                let tbs = der_seq(&[
+                    &[0xA0, 0x03, 0x02, 0x01, 0x02],
+                    &[0x02, 0x01, serial],
+                    ED25519_ALG_ID,
+                    &issuer,
+                    &validity,
+                    &subject,
+                    &spki,
+                    &exts,
+                ]);
+                let sig = self.keypair.sign(&tbs);
+                let cert_der = der_seq(&[&tbs, ED25519_ALG_ID, &der_bit_string(sig.as_ref(), 0)]);
+                EphemeralLeaf {
+                    cert_der,
+                    pkcs8_der,
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ephemeral_der_pki_synthesizes_valid_der_with_zero_pem_headers() {
+        let ca = test_der_pki::EphemeralCa::generate("PCA Test CA", 0x11);
+        let leaf = ca.issue_server_leaf(
+            "lnurl.test.example",
+            2,
+            0x22,
+            "200101000000Z",
+            "491231235959Z",
+        );
+        assert_eq!(ca.cert_der[0], 0x30);
+        assert_eq!(leaf.cert_der[0], 0x30);
+        assert_eq!(leaf.pkcs8_der.len(), 48);
+        assert!(!leaf.pkcs8_der.windows(5).any(|w| w == b"BEGIN"));
+    }
+
+    #[cfg(not(feature = "live-tls"))]
+    #[tokio::test]
+    async fn default_build_reports_live_tls_disabled_and_fails_closed() {
+        assert!(!is_live_tls_enabled());
+
+        // Direct DisabledLiveTlsConnector check: fails closed with zero network/DNS call.
+        let direct_err = DisabledLiveTlsConnector
+            .connect_pinned("93.184.216.34:443".parse().unwrap(), "lnurl.test.example")
+            .await
+            .unwrap_err();
+        assert_eq!(direct_err, "live-tls feature not enabled");
+
+        // End-to-end client with static public IP + DisabledLiveTlsConnector fails closed with WalletSspUnreachable.
+        let offline_https = PinnedLnurlHttpsClient::new(
+            StaticDnsResolver {
+                ips: vec!["93.184.216.34".parse().unwrap()],
+            },
+            DisabledLiveTlsConnector,
+        );
+        let https_err = offline_https
+            .get_https_json_async(
+                "https://lnurl.test.example/.well-known/lnurlp/grace",
+                "t-def-https",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(https_err.code, ErrorCode::WalletSspUnreachable);
+        assert_eq!(
+            https_err.safe_detail.as_deref(),
+            Some("pinned TLS connection unavailable or failed")
+        );
+
+        let client = PinnedLnurlHttpsClient::new_fail_closed_default();
+        let err = client
+            .get_https_json("http://lnurl.test.example/.well-known/lnurlp/grace", "t-def")
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::WalletPlaintextHttpLnurlBlocked);
+    }
+
+    #[cfg(feature = "live-tls")]
+    mod live_tls_tests {
+        use super::*;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        struct LoopbackRemapTlsConnector {
+            local_tls_addr: SocketAddr,
+            expected_pinned_addr: SocketAddr,
+            inner: RustlsPinnedTlsConnector,
+            dial_count: Arc<AtomicUsize>,
+        }
+
+        impl PinnedTlsConnector for LoopbackRemapTlsConnector {
+            type Stream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+
+            fn connect_pinned<'a>(
+                &'a self,
+                pinned_addr: SocketAddr,
+                verified_fqdn: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Self::Stream, String>> + Send + 'a>> {
+                let local_tls_addr = self.local_tls_addr;
+                let expected_pinned = self.expected_pinned_addr;
+                let inner = self.inner.clone();
+                let counter = self.dial_count.clone();
+                let fqdn = verified_fqdn.to_string();
+                Box::pin(async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(pinned_addr, expected_pinned, "SSRF-pinned SocketAddr mismatch");
+                    inner.connect_pinned(local_tls_addr, &fqdn).await
+                })
+            }
+        }
+
+        fn make_tls_acceptor(leaf: &test_der_pki::EphemeralLeaf) -> tokio_rustls::TlsAcceptor {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(leaf.cert_der.clone())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.pkcs8_der.clone())),
+                )
+                .unwrap();
+            server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg))
+        }
+
+        fn spawn_tls_http_server<F, Fut>(
+            acceptor: tokio_rustls::TlsAcceptor,
+            observed_sni: Arc<Mutex<Vec<Option<String>>>>,
+            handler: F,
+        ) -> SocketAddr
+        where
+            F: Fn(http::Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
+            Fut: Future<Output = http::Response<Full<Bytes>>> + Send + 'static,
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handler = Arc::new(handler);
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let _ = tx.send(addr);
+                    while let Ok((tcp, _)) = listener.accept().await {
+                        let acc = acceptor.clone();
+                        let h = handler.clone();
+                        let sni_log = observed_sni.clone();
+                        tokio::spawn(async move {
+                            if let Ok(tls_stream) = acc.accept(tcp).await {
+                                let sni = tls_stream.get_ref().1.server_name().map(str::to_string);
+                                sni_log.lock().unwrap().push(sni);
+                                let io = TokioIo::new(tls_stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(
+                                        io,
+                                        service_fn(move |req| {
+                                            let h = h.clone();
+                                            async move { Ok::<_, Infallible>(h(req).await) }
+                                        }),
+                                    )
+                                    .await;
+                            }
+                        });
+                    }
+                });
+            });
+            rx.recv().unwrap()
+        }
+
+        #[tokio::test]
+        async fn live_tls_handshake_tls13_alpn_sni_and_end_to_end_lnurl_flow_succeeds() {
+            assert!(is_live_tls_enabled());
+            // Production constructor initializes cleanly with Mozilla webpki-roots.
+            let _prod = PinnedLnurlHttpsClient::new_live_tls().unwrap();
+
+            let ca = test_der_pki::EphemeralCa::generate("PCA LNURL Offline CA", 0x31);
+            let leaf = ca.issue_server_leaf(
+                "lnurl.test.example",
+                2,
+                0x32,
+                "200101000000Z",
+                "491231235959Z",
+            );
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(ca.cert_der.clone())).unwrap();
+            let connector = RustlsPinnedTlsConnector::with_root_store(roots).unwrap();
+
+            let observed_sni: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+            let pubkey_hex = "a".repeat(64);
+            let meta_json = format!(
+                r#"{{"tag":"payRequest","callback":"https://lnurl.test.example/cb","minSendable":1000,"maxSendable":5000000,"allowsNostr":true,"nostrPubkey":"{pubkey_hex}","commentAllowed":64}}"#
+            );
+            let tls_addr = spawn_tls_http_server(
+                make_tls_acceptor(&leaf),
+                observed_sni.clone(),
+                move |req| {
+                    let meta_json = meta_json.clone();
+                    async move {
+                        match req.uri().path() {
+                            "/.well-known/lnurlp/grace" => http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(meta_json)))
+                                .unwrap(),
+                            "/cb" => http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"pr":"lnbc10u1p0testinvoiceexample"}"#,
+                                )))
+                                .unwrap(),
+                            "/redir" => http::Response::builder()
+                                .status(302)
+                                .header("location", "https://127.0.0.1/secret")
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(b"{}")))
+                                .unwrap(),
+                            _ => http::Response::builder()
+                                .status(404)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        }
+                    }
+                },
+            );
+
+            // 1. Direct RustlsPinnedTlsConnector proof: TLS 1.3 + http/1.1 ALPN + exact SNI
+            let tls_stream = connector
+                .connect_pinned(tls_addr, "lnurl.test.example")
+                .await
+                .unwrap();
+            assert_eq!(
+                tls_stream.get_ref().1.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            assert_eq!(
+                tls_stream.get_ref().1.alpn_protocol(),
+                Some(b"http/1.1".as_slice())
+            );
+            drop(tls_stream);
+
+            // 2. Full SSRF-pinned PinnedLnurlHttpsClient -> real TLS 1.3 -> HTTP/1.1 LNURL-pay + callback
+            let public_ip: IpAddr = "93.184.216.34".parse().unwrap();
+            let dial_count = Arc::new(AtomicUsize::new(0));
+            let client = PinnedLnurlHttpsClient::new(
+                StaticDnsResolver {
+                    ips: vec![public_ip],
+                },
+                LoopbackRemapTlsConnector {
+                    local_tls_addr: tls_addr,
+                    expected_pinned_addr: SocketAddr::new(public_ip, 443),
+                    inner: connector.clone(),
+                    dial_count: dial_count.clone(),
+                },
+            );
+
+            let meta = fetch_lnurl_pay_metadata(
+                &client,
+                "https://lnurl.test.example/.well-known/lnurlp/grace",
+                "t-tls-meta",
+            )
+            .unwrap();
+            assert_eq!(meta.callback, "https://lnurl.test.example/cb");
+            assert!(meta.allows_nostr);
+            assert_eq!(meta.nostr_pubkey, pubkey_hex);
+
+            let pr = fetch_lnurl_callback_invoice(
+                &client,
+                "https://lnurl.test.example/cb?amount=10000",
+                "t-tls-cb",
+            )
+            .unwrap();
+            assert_eq!(pr.as_str(), "lnbc10u1p0testinvoiceexample");
+            assert_eq!(dial_count.load(Ordering::SeqCst), 2);
+
+            // Server observed exact SNI on all handshakes
+            let snis = observed_sni.lock().unwrap().clone();
+            assert!(snis.len() >= 2);
+            assert!(snis.iter().all(|s| s.as_deref() == Some("lnurl.test.example")));
+
+            // 3. Redirects over TLS still fail closed (max_redirects = 0)
+            let redir_err = client
+                .get_https_json_async("https://lnurl.test.example/redir", "t-tls-302")
+                .await
+                .unwrap_err();
+            assert_eq!(redir_err.code, ErrorCode::WalletLnurlSsrfBlocked);
+
+            // 4. Private IP DNS answer blocked BEFORE TLS dial!
+            let ssrf_dials = Arc::new(AtomicUsize::new(0));
+            let ssrf_client = PinnedLnurlHttpsClient::new(
+                StaticDnsResolver {
+                    ips: vec!["169.254.169.254".parse().unwrap()],
+                },
+                LoopbackRemapTlsConnector {
+                    local_tls_addr: tls_addr,
+                    expected_pinned_addr: SocketAddr::new(public_ip, 443),
+                    inner: connector,
+                    dial_count: ssrf_dials.clone(),
+                },
+            );
+            assert_eq!(
+                ssrf_client
+                    .get_https_json_async(
+                        "https://lnurl.test.example/.well-known/lnurlp/grace",
+                        "t-tls-ssrf"
+                    )
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::WalletLnurlSsrfBlocked
+            );
+            assert_eq!(ssrf_dials.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn live_tls_rejects_wrong_sni_untrusted_ca_expired_cert_and_ip_literals_fail_closed() {
+            let ca_a = test_der_pki::EphemeralCa::generate("PCA Test CA Alpha", 0x41);
+            let ca_b = test_der_pki::EphemeralCa::generate("PCA Test CA Beta", 0x42);
+            let valid_leaf = ca_a.issue_server_leaf(
+                "lnurl.test.example",
+                2,
+                0x43,
+                "200101000000Z",
+                "491231235959Z",
+            );
+            let expired_leaf = ca_a.issue_server_leaf(
+                "lnurl.test.example",
+                3,
+                0x44,
+                "200101000000Z",
+                "210101000000Z",
+            );
+
+            let mut roots_a = rustls::RootCertStore::empty();
+            roots_a
+                .add(CertificateDer::from(ca_a.cert_der.clone()))
+                .unwrap();
+            let mut roots_b = rustls::RootCertStore::empty();
+            roots_b
+                .add(CertificateDer::from(ca_b.cert_der.clone()))
+                .unwrap();
+
+            let conn_trust_a = RustlsPinnedTlsConnector::with_root_store(roots_a).unwrap();
+            let conn_trust_b = RustlsPinnedTlsConnector::with_root_store(roots_b).unwrap();
+            let conn_prod_webpki = RustlsPinnedTlsConnector::new().unwrap();
+
+            let valid_addr = spawn_tls_http_server(
+                make_tls_acceptor(&valid_leaf),
+                Arc::new(Mutex::new(Vec::new())),
+                |_req| async {
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap()
+                },
+            );
+
+            // 1. Wrong SNI hostname against cert signed for lnurl.test.example -> rejected fail-closed!
+            let err_sni = conn_trust_a
+                .connect_pinned(valid_addr, "other.test.example")
+                .await
+                .unwrap_err();
+            assert_eq!(err_sni, "tls handshake or certificate verification failed");
+            assert!(!err_sni.contains("lnurl.test.example"));
+            assert!(!err_sni.contains("127.0.0.1"));
+
+            // 2. Untrusted CA (default Mozilla webpki-roots AND wrong test CA-B) -> rejected fail-closed!
+            let err_webpki = conn_prod_webpki
+                .connect_pinned(valid_addr, "lnurl.test.example")
+                .await
+                .unwrap_err();
+            assert_eq!(err_webpki, "tls handshake or certificate verification failed");
+
+            let err_ca_b = conn_trust_b
+                .connect_pinned(valid_addr, "lnurl.test.example")
+                .await
+                .unwrap_err();
+            assert_eq!(err_ca_b, "tls handshake or certificate verification failed");
+
+            // 3. Expired certificate (notAfter in 2021) signed by trusted CA-A -> rejected fail-closed!
+            let expired_addr = spawn_tls_http_server(
+                make_tls_acceptor(&expired_leaf),
+                Arc::new(Mutex::new(Vec::new())),
+                |_req| async {
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap()
+                },
+            );
+            let err_exp = conn_trust_a
+                .connect_pinned(expired_addr, "lnurl.test.example")
+                .await
+                .unwrap_err();
+            assert_eq!(err_exp, "tls handshake or certificate verification failed");
+
+            // 4. Raw IP literals rejected BEFORE TCP dial (0 accepts observed)!
+            let accept_count = Arc::new(AtomicUsize::new(0));
+            let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let probe_addr = probe_listener.local_addr().unwrap();
+            let accept_counter_bg = accept_count.clone();
+            let probe_task = tokio::spawn(async move {
+                while probe_listener.accept().await.is_ok() {
+                    accept_counter_bg.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            for bad_host in ["127.0.0.1", "::1", "[::1]", "93.184.216.34"] {
+                let err_ip = conn_trust_a
+                    .connect_pinned(probe_addr, bad_host)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err_ip, "invalid tls sni hostname");
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(
+                accept_count.load(Ordering::SeqCst),
+                0,
+                "IP literal SNI must be rejected BEFORE any TCP dial"
+            );
+
+            probe_task.abort();
+        }
     }
 }

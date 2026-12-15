@@ -39,6 +39,9 @@ use zeroize::Zeroize;
 
 pub use core_ports::{ActivityDirection, WalletActivityRecord};
 pub use core_protocol_engine::commerce::is_dust_exit_warning;
+pub use lnurl_http::is_live_tls_enabled;
+#[cfg(feature = "live-tls")]
+pub use lnurl_http::RustlsPinnedTlsConnector;
 
 const MODULE_BOUNDARY: &str = "adapter-wallet-spark";
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
