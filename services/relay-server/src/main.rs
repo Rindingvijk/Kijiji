@@ -1,21 +1,31 @@
 //! Thin production entrypoint for `services/relay-server` (`ADR-0004` Option B, `CR-P4S1-09`, `SEC-P4S1-12`).
 //!
-//! Fails closed on missing/ephemeral `PCA_DATABASE_URL`, malformed `PCA_BIND_ADDR`, or any
-//! weakened 7-point fail-closed `startup_preflight` invariant. Uses real OS CSPRNG (`getrandom`).
+//! Supports native `--healthcheck` loopback HTTP/1.1 `/readyz` probe for `FROM scratch` containers,
+//! fails closed pre-DB/pre-bind on missing/ephemeral `PCA_DATABASE_URL`, malformed `PCA_BIND_ADDR`,
+//! invalid `PCA_LNURL_*` / `FF_*` / `PCA_METRICS_BIND_ADDR`, or any weakened 7-point `startup_preflight`
+//! invariant, and optionally binds an isolated loopback/private `/metrics` listener (`0` new crates).
 
 use core_ports::{ClockPort, EntropyPort};
 use core_protocol_engine::nip42::RelayBootConfig;
+use core_redaction::RedactionGate;
 use core_types::{DirectoryCard7Fields, ErrorCode};
 use relay_server::{
-    startup_preflight::{parse_lnurl_env_config, RelayServerConfig},
-    ws_transport::{build_router, init_sqlite_pool, RelayAppState},
+    startup_preflight::{
+        parse_feature_flags_env_config, parse_lnurl_env_config, parse_metrics_bind_addr,
+        parse_trusted_proxy_ip, RelayServerConfig,
+    },
+    ws_transport::{build_metrics_router, build_router, init_sqlite_pool, RelayAppState},
 };
 use std::env;
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_BIND_PORT: u16 = 8080;
+const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(2);
+const HEALTHCHECK_MAX_RESPONSE_BYTES: usize = 4_096;
 
 struct SystemClock;
 impl ClockPort for SystemClock {
@@ -47,15 +57,171 @@ fn emit_boot_error(code: ErrorCode, detail: &'static str) {
     let _ = writeln!(std::io::stderr(), "{payload}");
 }
 
+/// Fail-closed env lookup: distinguishes unset (`None`) from non-UTF-8 (`Some("\u{FFFD}")`)
+/// so malformed OS environment bytes never silently fall back to defaults.
+fn get_env_fail_closed(key: &str) -> Option<String> {
+    match env::var(key) {
+        Ok(val) => Some(val),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => Some("\u{FFFD}".to_string()),
+    }
+}
+
+/// Resolves the concrete TCP target for `--healthcheck` from optional `PCA_BIND_ADDR` (`CR-P5S1-02`):
+/// - Unset -> `127.0.0.1:8080`
+/// - Rejects malformed addresses or `port == 0`
+/// - Maps wildcard binds (`0.0.0.0:p` -> `127.0.0.1:p`, `[::]:p` -> `[::1]:p`)
+/// - Preserves concrete IPv4/IPv6 bind addresses (`[::1]:8443`, `172.28.0.10:8080`, etc.).
+fn resolve_healthcheck_target(raw_bind: Option<&str>) -> Option<SocketAddr> {
+    let Some(raw) = raw_bind else {
+        return Some(SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_BIND_PORT)));
+    };
+    let addr = raw.parse::<SocketAddr>().ok()?;
+    if addr.port() == 0 {
+        return None;
+    }
+    match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, v4.port())))
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            Some(SocketAddr::from((Ipv6Addr::LOCALHOST, v6.port())))
+        }
+        concrete => Some(concrete),
+    }
+}
+
+/// Returns `true` when `metrics` would collide with `primary` at bind time (`CR-P5S1-08`).
+fn bind_addrs_overlap(primary: SocketAddr, metrics: SocketAddr) -> bool {
+    primary.port() == metrics.port()
+        && (primary.ip().is_unspecified() || metrics.ip() == primary.ip())
+}
+
+/// Validates RFC 9112 HTTP/1.1 or HTTP/1.0 `200` status line (accepting empty reason-phrase
+/// `HTTP/1.1 200\r\n` as well as `HTTP/1.1 200 OK\r\n`, while rejecting `HTTP/1.1 2000` or
+/// truncated status lines lacking a newline terminator).
+fn is_http_200_status_line(raw: &[u8]) -> bool {
+    if !raw.contains(&b'\n') {
+        return false;
+    }
+    let Some(rest) = raw
+        .strip_prefix(b"HTTP/1.1 200")
+        .or_else(|| raw.strip_prefix(b"HTTP/1.0 200"))
+    else {
+        return false;
+    };
+    matches!(rest.first(), Some(b' ' | b'\r' | b'\n'))
+}
+
+/// Spawns a shared graceful-shutdown signal watcher handling `SIGINT`/`Ctrl-C` and Unix `SIGTERM`
+/// (Linux PID 1 container stop) without introducing external crates (`OPS-P5S1-07`).
+fn spawn_shutdown_signal() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+
+        #[cfg(unix)]
+        let terminate = async {
+            if let Ok(mut sigterm) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                let _ = sigterm.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            () = ctrl_c => {}
+            () = terminate => {}
+        }
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+async fn wait_for_shutdown(mut rx: tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.wait_for(|&signaled| signaled).await;
+}
+
+/// Pure-Tokio lightweight HTTP/1.1 `GET /readyz` probe (`<= 4 KiB` status line, `2s` timeout).
+/// Enables native OCI `HEALTHCHECK` in `FROM scratch` images without shipping `curl`/`wget`.
+async fn probe_local_readyz(target: SocketAddr) -> bool {
+    let probe_fut = async {
+        let stream = tokio::net::TcpStream::connect(target).await.ok()?;
+        let req = format!("GET /readyz HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
+        let req_bytes = req.as_bytes();
+        let mut written = 0usize;
+        while written < req_bytes.len() {
+            stream.writable().await.ok()?;
+            match stream.try_write(&req_bytes[written..]) {
+                Ok(0) => return None,
+                Ok(n) => written += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => return None,
+            }
+        }
+
+        let mut buf = [0u8; HEALTHCHECK_MAX_RESPONSE_BYTES];
+        let mut total = 0usize;
+        while total < buf.len() {
+            stream.readable().await.ok()?;
+            match stream.try_read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if buf[..total].contains(&b'\n') {
+                        break;
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => return None,
+            }
+        }
+
+        Some(is_http_200_status_line(&buf[..total]))
+    };
+
+    matches!(
+        tokio::time::timeout(HEALTHCHECK_TIMEOUT, probe_fut).await,
+        Ok(Some(true))
+    )
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let raw_bind = env::var("PCA_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
-    let Ok(bind_addr) = raw_bind.parse::<SocketAddr>() else {
-        emit_boot_error(
-            ErrorCode::RelayFailClosedMisconfigured,
-            "invalid PCA_BIND_ADDR socket address",
-        );
-        return ExitCode::FAILURE;
+    if env::args().skip(1).any(|a| a == "--healthcheck") {
+        let raw_bind = get_env_fail_closed("PCA_BIND_ADDR");
+        let Some(target) = resolve_healthcheck_target(raw_bind.as_deref()) else {
+            return ExitCode::FAILURE;
+        };
+        return if probe_local_readyz(target).await {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    let bind_addr = match get_env_fail_closed("PCA_BIND_ADDR") {
+        None => SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_BIND_PORT)),
+        Some(raw) => match raw.parse::<SocketAddr>() {
+            Ok(addr) => addr,
+            Err(_) => {
+                emit_boot_error(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "invalid PCA_BIND_ADDR socket address",
+                );
+                return ExitCode::FAILURE;
+            }
+        },
     };
 
     // SEC-P4S1-12 & CR-P4S1-09: Refuse to boot with unset or ephemeral `:memory:` DB in production!
@@ -80,12 +246,55 @@ async fn main() -> ExitCode {
 
     // SEC-P4S5-CODE-06 (d) & SEC-P4S6-SPEC-06: Fail closed on any partial/malformed PCA_LNURL_*
     // BEFORE DB init or TcpListener::bind; NEVER echo raw environment values to stderr!
-    let parsed_lnurl = match parse_lnurl_env_config(|k| env::var(k).ok(), "boot") {
+    let parsed_lnurl = match parse_lnurl_env_config(get_env_fail_closed, "boot") {
         Ok(parsed) => parsed,
         Err(e) => {
             emit_boot_error(
                 e.code,
                 "invalid PCA_LNURL_* environment configuration (fail-closed pre-bind exit)",
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Phase 5 Slice 5.1: Fail closed pre-DB & pre-bind on invalid FF_* kill-switch flags (zero raw echo!)
+    let feature_flags = match parse_feature_flags_env_config(get_env_fail_closed, "boot") {
+        Ok(flags) => flags,
+        Err(e) => {
+            emit_boot_error(
+                e.code,
+                "invalid FF_* feature flag environment configuration (fail-closed pre-bind exit)",
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Phase 5 Slice 5.1: Fail closed pre-DB & pre-bind on invalid/non-loopback PCA_METRICS_BIND_ADDR (zero raw echo!)
+    let metrics_bind_addr = match parse_metrics_bind_addr(get_env_fail_closed, "boot") {
+        Ok(addr) => addr,
+        Err(e) => {
+            emit_boot_error(
+                e.code,
+                "invalid PCA_METRICS_BIND_ADDR configuration (fail-closed pre-bind exit)",
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    if metrics_bind_addr.is_some_and(|m_addr| bind_addrs_overlap(bind_addr, m_addr)) {
+        emit_boot_error(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "PCA_METRICS_BIND_ADDR must not overlap with PCA_BIND_ADDR",
+        );
+        return ExitCode::FAILURE;
+    }
+
+    // Phase 5 Slice 5.1 (`SEC-P5S1-02`, `OPS-P5S1-04`): Fail closed pre-DB & pre-bind on invalid PCA_TRUSTED_PROXY_IP (zero raw echo!)
+    let trusted_proxy_ip = match parse_trusted_proxy_ip(get_env_fail_closed, "boot") {
+        Ok(ip) => ip,
+        Err(e) => {
+            emit_boot_error(
+                e.code,
+                "invalid PCA_TRUSTED_PROXY_IP configuration (fail-closed pre-bind exit)",
             );
             return ExitCode::FAILURE;
         }
@@ -130,9 +339,12 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let state = match RelayAppState::try_new(
-        pool,
+    let state = match RelayAppState::try_new_with_ops(
+        pool.clone(),
         cfg,
+        feature_flags,
+        trusted_proxy_ip,
+        Arc::new(RedactionGate::new()),
         Arc::new(SystemClock),
         Arc::new(OsCsprngEntropy),
         "boot",
@@ -141,25 +353,229 @@ async fn main() -> ExitCode {
     {
         Ok(s) => s,
         Err(e) => {
+            pool.close().await;
             emit_boot_error(e.code, "startup preflight failed closed");
             return ExitCode::FAILURE;
         }
     };
 
-    let app = build_router(state);
     let Ok(listener) = tokio::net::TcpListener::bind(bind_addr).await else {
+        pool.close().await;
         emit_boot_error(ErrorCode::RelayUnreachable, "failed binding TCP listener");
         return ExitCode::FAILURE;
     };
-    if axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
-    .is_err()
-    {
+
+    let shutdown_rx = spawn_shutdown_signal();
+    let serve_result = if let Some(m_addr) = metrics_bind_addr {
+        let Ok(metrics_listener) = tokio::net::TcpListener::bind(m_addr).await else {
+            pool.close().await;
+            emit_boot_error(
+                ErrorCode::RelayUnreachable,
+                "failed binding loopback/private metrics TCP listener",
+            );
+            return ExitCode::FAILURE;
+        };
+        let app = build_router(state.clone());
+        let metrics_app = build_metrics_router(state);
+        let primary_fut = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()));
+        let metrics_fut = axum::serve(metrics_listener, metrics_app)
+            .with_graceful_shutdown(wait_for_shutdown(shutdown_rx));
+        tokio::try_join!(primary_fut, metrics_fut).map(|((), ())| ())
+    } else {
+        let app = build_router(state);
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx))
+        .await
+    };
+
+    pool.close().await;
+    if serve_result.is_err() {
         emit_boot_error(ErrorCode::RelayUnreachable, "Axum server exited with error");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    async fn serve_single_raw_response_on(
+        bind_addr: &str,
+        raw_response: &'static [u8],
+    ) -> (SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+        let listener = tokio::net::TcpListener::bind(bind_addr).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.readable().await;
+                let n = stream.try_read(&mut req_buf).unwrap_or(0);
+                let _ = req_tx.send(String::from_utf8_lossy(&req_buf[..n]).into_owned());
+                let mut written = 0usize;
+                while written < raw_response.len() {
+                    if stream.writable().await.is_err() {
+                        break;
+                    }
+                    match stream.try_write(&raw_response[written..]) {
+                        Ok(0) => break,
+                        Ok(n) => written += n,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        (addr, req_rx)
+    }
+
+    async fn serve_single_raw_response(raw_response: &'static [u8]) -> SocketAddr {
+        serve_single_raw_response_on("127.0.0.1:0", raw_response)
+            .await
+            .0
+    }
+
+    #[test]
+    fn healthcheck_target_resolution_maps_wildcards_preserves_concrete_and_rejects_port_zero() {
+        assert_eq!(
+            resolve_healthcheck_target(None),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)))
+        );
+        assert_eq!(
+            resolve_healthcheck_target(Some("0.0.0.0:9000")),
+            Some("127.0.0.1:9000".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_healthcheck_target(Some("[::]:9000")),
+            Some("[::1]:9000".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_healthcheck_target(Some("127.0.0.1:8081")),
+            Some("127.0.0.1:8081".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_healthcheck_target(Some("[::1]:8443")),
+            Some("[::1]:8443".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_healthcheck_target(Some("172.28.0.10:8080")),
+            Some("172.28.0.10:8080".parse().unwrap())
+        );
+        // Ephemeral port 0 & malformed / non-UTF-8 inputs MUST fail closed
+        for rejected in [
+            "0.0.0.0:0",
+            "127.0.0.1:0",
+            "[::]:0",
+            "[::1]:0",
+            "172.28.0.10:0",
+            "not-a-socket",
+            "",
+            "\u{FFFD}",
+        ] {
+            assert_eq!(
+                resolve_healthcheck_target(Some(rejected)),
+                None,
+                "expected {rejected:?} to fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn bind_overlap_check_blocks_wildcard_and_identical_same_port_collisions() {
+        assert!(bind_addrs_overlap(
+            "0.0.0.0:8080".parse().unwrap(),
+            "127.0.0.1:8080".parse().unwrap()
+        ));
+        assert!(bind_addrs_overlap(
+            "[::]:8080".parse().unwrap(),
+            "[::1]:8080".parse().unwrap()
+        ));
+        assert!(bind_addrs_overlap(
+            "[::]:8080".parse().unwrap(),
+            "127.0.0.1:8080".parse().unwrap()
+        ));
+        assert!(bind_addrs_overlap(
+            "127.0.0.1:8080".parse().unwrap(),
+            "127.0.0.1:8080".parse().unwrap()
+        ));
+        assert!(!bind_addrs_overlap(
+            "0.0.0.0:8080".parse().unwrap(),
+            "127.0.0.1:9090".parse().unwrap()
+        ));
+        assert!(!bind_addrs_overlap(
+            "172.29.0.10:8080".parse().unwrap(),
+            "127.0.0.1:8080".parse().unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn native_healthcheck_probe_supports_ipv4_ipv6_rfc9112_empty_reason_and_rejects_bad() {
+        let addr_200 = serve_single_raw_response(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ready\"}",
+        )
+        .await;
+        assert!(probe_local_readyz(addr_200).await);
+
+        let addr_10_200 = serve_single_raw_response(b"HTTP/1.0 200 OK\r\n\r\n").await;
+        assert!(probe_local_readyz(addr_10_200).await);
+
+        // RFC 9112 allows an empty reason-phrase (`HTTP/1.1 200\r\n`)
+        let addr_empty_reason = serve_single_raw_response(b"HTTP/1.1 200\r\n\r\n").await;
+        assert!(probe_local_readyz(addr_empty_reason).await);
+
+        let addr_10_empty_reason = serve_single_raw_response(b"HTTP/1.0 200\r\n\r\n").await;
+        assert!(probe_local_readyz(addr_10_empty_reason).await);
+
+        let addr_503 = serve_single_raw_response(
+            b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"status\":\"not_ready\"}",
+        )
+        .await;
+        assert!(!probe_local_readyz(addr_503).await);
+
+        let addr_bad = serve_single_raw_response(b"HTTP/1.1 2000 Weird\r\n\r\n").await;
+        assert!(!probe_local_readyz(addr_bad).await);
+
+        let addr_truncated = serve_single_raw_response(b"HTTP/1.1 200").await;
+        assert!(!probe_local_readyz(addr_truncated).await);
+
+        // IPv6 `[::1]` loopback healthcheck verifies RFC 9110 bracketed `Host: [::1]:<port>`
+        let (addr_v6, req_rx) =
+            serve_single_raw_response_on("[::1]:0", b"HTTP/1.1 200\r\n\r\n").await;
+        assert!(probe_local_readyz(addr_v6).await);
+        let captured_req = req_rx.await.unwrap();
+        let expected_host_hdr = format!("Host: [::1]:{}\r\n", addr_v6.port());
+        assert!(
+            captured_req.contains(&expected_host_hdr),
+            "expected RFC 9110 bracketed Host header {expected_host_hdr:?}, got {captured_req:?}"
+        );
+
+        // Closed/unreachable port fails closed
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        assert!(!probe_local_readyz(closed_addr).await);
+    }
+
+    #[tokio::test]
+    async fn shared_watch_graceful_shutdown_wakes_primary_and_metrics_listeners() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let primary = tokio::spawn(wait_for_shutdown(rx.clone()));
+        let metrics = tokio::spawn(wait_for_shutdown(rx));
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            primary.await.unwrap();
+            metrics.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 }

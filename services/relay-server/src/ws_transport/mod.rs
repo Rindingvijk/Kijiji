@@ -14,7 +14,10 @@
 use crate::{
     live_revocation::LiveSubscriptionRegistry,
     sovereign_export::parse_nip40_expiration,
-    startup_preflight::{extract_strict_origin_host, run_startup_preflight, RelayServerConfig},
+    startup_preflight::{
+        extract_strict_origin_host, run_startup_preflight, validate_trusted_proxy_ip,
+        RelayFeatureFlagsConfig, RelayServerConfig,
+    },
     tombstone_ledger::{is_tombstoned, record_tombstone_in_tx, TombstoneArtifactType},
 };
 use adapter_blossom_security::assert_image_metadata_clean;
@@ -30,7 +33,7 @@ use axum::{
     Extension, Json, Router,
 };
 use core_custody::{is_canonical_lower_hex, verify_nostr_event_signature};
-use core_ports::{ClockPort, EntropyPort};
+use core_ports::{ClockPort, EntropyPort, TelemetryAndRedactionPort};
 use core_protocol_engine::{
     channel_acl::{
         can_read_channel, can_read_event_for_pubkey, check_event_channel_writes,
@@ -49,14 +52,14 @@ use core_protocol_engine::{
         is_class_b2_hard_ttl_expired, sha256_hex, validate_media_bytes_and_mime,
         validate_static_pdf_no_active_objects, verify_delete_capability_token,
     },
-    nip42::verify_nip42_auth_event,
+    nip42::{validate_relay_boot_preflight, verify_nip42_auth_event},
     nip57::{
         is_zappable_addressable_kind, is_zappable_kind, parse_addressable_coord,
         validate_mainnet_bolt11_amount_sats, verify_local_zap_receipt_envelope, KIND_ZAP_RECEIPT,
     },
     scope_firewall::validate_outbound_scope,
 };
-use core_redaction::{contains_gps_pattern, scrub_text_value, RedactionClass};
+use core_redaction::{contains_gps_pattern, scrub_text_value, RedactionClass, RedactionGate};
 use core_types::{
     CircularEconomyNip11V1, CommunityLnurlMode, CommunityRole, DomainError, ErrorCode, MediaClass,
     NostrEventEnvelope, NostrProfileMetadata, RelayScope, DEFAULT_FALLBACK_LNURL_DOMAIN,
@@ -73,10 +76,11 @@ use sqlx::{
     QueryBuilder, Row, Sqlite, SqlitePool,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -264,6 +268,243 @@ struct BlossomReplayCache {
     seen: HashSet<String>,
 }
 
+/// Lock-free atomic runtime feature-flag & emergency kill-switch store (`PHASE_5_EXECUTION_PLAN.md` §2.3).
+/// Exposes all 9 canonical `FF_*` flags so internal circuit breakers or tests can latch kill switches
+/// instantaneously without restarting the relay.
+pub struct RuntimeFeatureFlags {
+    blossom_uploads_enabled: AtomicBool,
+    int06_strict_quarantine: AtomicBool,
+    pos_display_enabled: AtomicBool,
+    merchant_discount_publish: AtomicBool,
+    push_bridge_enabled: AtomicBool,
+    classroom_federated_sync: AtomicBool,
+    managed_tenant_provisioning: AtomicBool,
+    public_nostr_scope_enabled: AtomicBool,
+    fiat_rate_secondary_only: AtomicBool,
+}
+
+impl RuntimeFeatureFlags {
+    #[must_use]
+    pub fn from_config(cfg: &RelayFeatureFlagsConfig) -> Self {
+        Self {
+            blossom_uploads_enabled: AtomicBool::new(cfg.blossom_uploads_enabled),
+            int06_strict_quarantine: AtomicBool::new(cfg.int06_strict_quarantine),
+            pos_display_enabled: AtomicBool::new(cfg.pos_display_enabled),
+            merchant_discount_publish: AtomicBool::new(cfg.merchant_discount_publish),
+            push_bridge_enabled: AtomicBool::new(cfg.push_bridge_enabled),
+            classroom_federated_sync: AtomicBool::new(cfg.classroom_federated_sync),
+            managed_tenant_provisioning: AtomicBool::new(cfg.managed_tenant_provisioning),
+            public_nostr_scope_enabled: AtomicBool::new(cfg.public_nostr_scope_enabled),
+            fiat_rate_secondary_only: AtomicBool::new(cfg.fiat_rate_secondary_only),
+        }
+    }
+
+    #[must_use]
+    pub fn blossom_uploads_enabled(&self) -> bool {
+        self.blossom_uploads_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_blossom_uploads_enabled(&self, enabled: bool) {
+        self.blossom_uploads_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn int06_strict_quarantine(&self) -> bool {
+        self.int06_strict_quarantine.load(Ordering::SeqCst)
+    }
+
+    pub fn set_int06_strict_quarantine(&self, enabled: bool) {
+        self.int06_strict_quarantine.store(enabled, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn pos_display_enabled(&self) -> bool {
+        self.pos_display_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_pos_display_enabled(&self, enabled: bool) {
+        self.pos_display_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn merchant_discount_publish(&self) -> bool {
+        self.merchant_discount_publish.load(Ordering::SeqCst)
+    }
+
+    pub fn set_merchant_discount_publish(&self, enabled: bool) {
+        self.merchant_discount_publish
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn push_bridge_enabled(&self) -> bool {
+        self.push_bridge_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_push_bridge_enabled(&self, enabled: bool) {
+        self.push_bridge_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn classroom_federated_sync(&self) -> bool {
+        self.classroom_federated_sync.load(Ordering::SeqCst)
+    }
+
+    pub fn set_classroom_federated_sync(&self, enabled: bool) {
+        self.classroom_federated_sync
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn managed_tenant_provisioning(&self) -> bool {
+        self.managed_tenant_provisioning.load(Ordering::SeqCst)
+    }
+
+    pub fn set_managed_tenant_provisioning(&self, enabled: bool) {
+        self.managed_tenant_provisioning
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn public_nostr_scope_enabled(&self) -> bool {
+        self.public_nostr_scope_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_public_nostr_scope_enabled(&self, enabled: bool) {
+        self.public_nostr_scope_enabled
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn fiat_rate_secondary_only(&self) -> bool {
+        self.fiat_rate_secondary_only.load(Ordering::SeqCst)
+    }
+
+    pub fn set_fiat_rate_secondary_only(&self, enabled: bool) {
+        self.fiat_rate_secondary_only
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    /// Returns all 9 canonical `(env_name, enabled)` flag tuples in deterministic order.
+    #[must_use]
+    pub fn entries(&self) -> [(&'static str, bool); 9] {
+        [
+            ("FF_BLOSSOM_UPLOADS_ENABLED", self.blossom_uploads_enabled()),
+            ("FF_INT06_STRICT_QUARANTINE", self.int06_strict_quarantine()),
+            ("FF_POS_DISPLAY_ENABLED", self.pos_display_enabled()),
+            (
+                "FF_MERCHANT_DISCOUNT_PUBLISH",
+                self.merchant_discount_publish(),
+            ),
+            ("FF_PUSH_BRIDGE_ENABLED", self.push_bridge_enabled()),
+            (
+                "FF_CLASSROOM_FEDERATED_SYNC",
+                self.classroom_federated_sync(),
+            ),
+            (
+                "FF_MANAGED_TENANT_PROVISIONING",
+                self.managed_tenant_provisioning(),
+            ),
+            (
+                "FF_PUBLIC_NOSTR_SCOPE_ENABLED",
+                self.public_nostr_scope_enabled(),
+            ),
+            (
+                "FF_FIAT_RATE_SECONDARY_ONLY",
+                self.fiat_rate_secondary_only(),
+            ),
+        ]
+    }
+
+    /// Returns the number of canonical flags currently set to `true`.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.entries().into_iter().filter(|&(_, on)| on).count()
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> RelayFeatureFlagsConfig {
+        RelayFeatureFlagsConfig {
+            blossom_uploads_enabled: self.blossom_uploads_enabled(),
+            int06_strict_quarantine: self.int06_strict_quarantine(),
+            pos_display_enabled: self.pos_display_enabled(),
+            merchant_discount_publish: self.merchant_discount_publish(),
+            push_bridge_enabled: self.push_bridge_enabled(),
+            classroom_federated_sync: self.classroom_federated_sync(),
+            managed_tenant_provisioning: self.managed_tenant_provisioning(),
+            public_nostr_scope_enabled: self.public_nostr_scope_enabled(),
+            fiat_rate_secondary_only: self.fiat_rate_secondary_only(),
+        }
+    }
+}
+
+/// Strictly zero-PII, fixed-label in-process Prometheus metrics store (`PHASE_5_EXECUTION_PLAN.md` §2.3).
+/// Uses compile-time `&'static str` module boundaries and `ErrorCode::as_str()` keys ONLY —
+/// making dynamic user/pubkey/IP/URL label injection structurally impossible.
+#[derive(Default)]
+pub struct RelayMetrics {
+    ws_active_connections: AtomicI64,
+    pos_display_active_sessions: AtomicI64,
+    errors_total: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
+}
+
+impl RelayMetrics {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_error(&self, module_boundary: &'static str, code: ErrorCode) {
+        let mut guard = self
+            .errors_total
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry((module_boundary, code.as_str())).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    #[must_use]
+    pub fn error_count(&self, module_boundary: &'static str, code: ErrorCode) -> u64 {
+        self.errors_total
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&(module_boundary, code.as_str())).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn inc_ws_active_connections(&self) {
+        self.ws_active_connections.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn dec_ws_active_connections(&self) {
+        self.ws_active_connections.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn ws_active_connections(&self) -> i64 {
+        self.ws_active_connections.load(Ordering::SeqCst).max(0)
+    }
+
+    pub fn set_pos_display_active_sessions(&self, count: i64) {
+        self.pos_display_active_sessions
+            .store(count.max(0), Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn pos_display_active_sessions(&self) -> i64 {
+        self.pos_display_active_sessions
+            .load(Ordering::SeqCst)
+            .max(0)
+    }
+
+    fn errors_snapshot(&self) -> Vec<((&'static str, &'static str), u64)> {
+        self.errors_total
+            .lock()
+            .map(|g| g.iter().map(|(&k, &v)| (k, v)).collect())
+            .unwrap_or_default()
+    }
+}
+
 /// Shared server state for the Community Relay + Embedded Blossom router.
 pub struct RelayAppState {
     pub pool: SqlitePool,
@@ -274,6 +515,14 @@ pub struct RelayAppState {
     pub clock: Arc<dyn ClockPort>,
     pub entropy: Arc<dyn EntropyPort>,
     pub subscriptions: LiveSubscriptionRegistry,
+    /// Live Pillar R3.3 RedactionGate circuit breaker driving `/readyz` & `pca_telemetry_redaction_halt`.
+    pub redaction_gate: Arc<RedactionGate>,
+    /// Atomic runtime `FF_*` feature flags & emergency kill switches.
+    pub feature_flags: RuntimeFeatureFlags,
+    /// Optional single pinned private/loopback reverse-proxy IP trusted for rightmost `X-Forwarded-For` (`SEC-P5S1-02`).
+    pub trusted_proxy_ip: Option<IpAddr>,
+    /// Strictly zero-PII Prometheus metrics store (exposed ONLY on loopback/private `build_metrics_router`).
+    pub metrics: RelayMetrics,
     next_conn_id: AtomicU64,
     unauth_socket_count: AtomicUsize,
     active_sockets_per_pubkey: Mutex<BTreeMap<String, usize>>,
@@ -293,12 +542,11 @@ pub struct RelayAppState {
     /// ClockPort-driven rolling 24h counter of accepted `verified_merchant_discount` `#discounts`
     /// promo broadcasts per pubkey (`SEC-FT2-02`), defeating same-`d`-tag replacement spam bypasses.
     merchant_promo_broadcasts_24h: Mutex<HashMap<String, Vec<i64>>>,
-    strict_quarantine: Mutex<bool>,
 }
 
 impl RelayAppState {
     /// Runs the 7-point fail-closed boot preflight, bootstraps `owner_pubkey_hex64` if DB is fresh
-    /// (`CR-P4S1-09`), and populates the unified live ACL registry.
+    /// (`CR-P4S1-09`), and populates the unified live ACL registry using default runtime `FF_*` flags.
     pub async fn try_new(
         pool: SqlitePool,
         config: RelayServerConfig,
@@ -306,6 +554,80 @@ impl RelayAppState {
         entropy: Arc<dyn EntropyPort>,
         trace_id: &str,
     ) -> Result<Arc<Self>, DomainError> {
+        Self::try_new_with_flags_and_redaction(
+            pool,
+            config,
+            RelayFeatureFlagsConfig::default(),
+            Arc::new(RedactionGate::new()),
+            clock,
+            entropy,
+            trace_id,
+        )
+        .await
+    }
+
+    /// Runs fail-closed boot preflight with explicit parsed [`RelayFeatureFlagsConfig`] and a fresh [`RedactionGate`].
+    pub async fn try_new_with_flags(
+        pool: SqlitePool,
+        config: RelayServerConfig,
+        feature_flags: RelayFeatureFlagsConfig,
+        clock: Arc<dyn ClockPort>,
+        entropy: Arc<dyn EntropyPort>,
+        trace_id: &str,
+    ) -> Result<Arc<Self>, DomainError> {
+        Self::try_new_with_flags_and_redaction(
+            pool,
+            config,
+            feature_flags,
+            Arc::new(RedactionGate::new()),
+            clock,
+            entropy,
+            trace_id,
+        )
+        .await
+    }
+
+    /// Full constructor allowing injected [`RelayFeatureFlagsConfig`] and shared [`RedactionGate`]
+    /// (defaults to loopback-only `X-Forwarded-For` trust: `trusted_proxy_ip = None`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_new_with_flags_and_redaction(
+        pool: SqlitePool,
+        config: RelayServerConfig,
+        feature_flags: RelayFeatureFlagsConfig,
+        redaction_gate: Arc<RedactionGate>,
+        clock: Arc<dyn ClockPort>,
+        entropy: Arc<dyn EntropyPort>,
+        trace_id: &str,
+    ) -> Result<Arc<Self>, DomainError> {
+        Self::try_new_with_ops(
+            pool,
+            config,
+            feature_flags,
+            None,
+            redaction_gate,
+            clock,
+            entropy,
+            trace_id,
+        )
+        .await
+    }
+
+    /// Operational constructor allowing injected [`RelayFeatureFlagsConfig`], optional pinned
+    /// `trusted_proxy_ip` (`SEC-P5S1-02`, validated fail-closed), and shared [`RedactionGate`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_new_with_ops(
+        pool: SqlitePool,
+        config: RelayServerConfig,
+        feature_flags: RelayFeatureFlagsConfig,
+        trusted_proxy_ip: Option<IpAddr>,
+        redaction_gate: Arc<RedactionGate>,
+        clock: Arc<dyn ClockPort>,
+        entropy: Arc<dyn EntropyPort>,
+        trace_id: &str,
+    ) -> Result<Arc<Self>, DomainError> {
+        if let Some(ip) = trusted_proxy_ip {
+            validate_trusted_proxy_ip(ip, trace_id)?;
+        }
         let nip11 = run_startup_preflight(&config, trace_id)?;
         let blossom_host = extract_strict_origin_host(&config.blossom_url, "https://", trace_id)?;
         let wss_host =
@@ -320,6 +642,10 @@ impl RelayAppState {
             clock,
             entropy,
             subscriptions: LiveSubscriptionRegistry::new(),
+            redaction_gate,
+            feature_flags: RuntimeFeatureFlags::from_config(&feature_flags),
+            trusted_proxy_ip,
+            metrics: RelayMetrics::new(),
             next_conn_id: AtomicU64::new(1),
             unauth_socket_count: AtomicUsize::new(0),
             active_sockets_per_pubkey: Mutex::new(BTreeMap::new()),
@@ -331,7 +657,6 @@ impl RelayAppState {
             pos_display_ip_limiter: Mutex::new(PosDisplayIpRateLimiter::default()),
             homework_quota_tracker: Mutex::new(HashMap::new()),
             merchant_promo_broadcasts_24h: Mutex::new(HashMap::new()),
-            strict_quarantine: Mutex::new(false),
         });
 
         // Bootstrap configured OWNER_PUBKEY when starting on an empty community_members table (`CR-P4S1-09`)
@@ -357,11 +682,99 @@ impl RelayAppState {
     }
 
     pub fn set_strict_quarantine(&self, enabled: bool) {
-        let mut g = self
-            .strict_quarantine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *g = enabled;
+        self.feature_flags.set_int06_strict_quarantine(enabled);
+    }
+
+    #[must_use]
+    pub fn is_redaction_halt_tripped(&self) -> bool {
+        self.redaction_gate.is_redaction_halt_tripped()
+    }
+
+    /// Renders zero-PII Prometheus exposition format (`0.0.4`) with strictly static labels.
+    #[must_use]
+    pub fn render_prometheus_metrics(&self) -> String {
+        let halt_val = i32::from(self.redaction_gate.is_redaction_halt_tripped());
+        let ws_active = self.metrics.ws_active_connections();
+        let ws_unauth = self.unauth_socket_count.load(Ordering::SeqCst);
+        let ws_subs = self.subscriptions.active_subscription_count();
+        let now = self.clock.now_unix();
+        let pos_sessions = if let Ok(mut store) = self.pos_display_sessions.lock() {
+            store.prune_expired(now);
+            let cnt = store.sessions.len() as i64;
+            self.metrics.set_pos_display_active_sessions(cnt);
+            cnt
+        } else {
+            self.metrics.pos_display_active_sessions()
+        };
+
+        let mut out = String::with_capacity(1024);
+        let _ = writeln!(
+            out,
+            "# HELP pca_telemetry_redaction_halt Pillar R3.3 TELEMETRY_REDACTION_HALT circuit breaker (1=halted, 0=healthy)."
+        );
+        let _ = writeln!(out, "# TYPE pca_telemetry_redaction_halt gauge");
+        let _ = writeln!(out, "pca_telemetry_redaction_halt {halt_val}");
+
+        let _ = writeln!(
+            out,
+            "# HELP pca_errors_total Total rejected or failed requests grouped strictly by static module_boundary and ErrorCode."
+        );
+        let _ = writeln!(out, "# TYPE pca_errors_total counter");
+        for ((boundary, code), count) in self.metrics.errors_snapshot() {
+            let _ = writeln!(
+                out,
+                "pca_errors_total{{module_boundary=\"{boundary}\",error_code=\"{code}\"}} {count}"
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP pca_ws_active_connections Currently open WebSocket connections."
+        );
+        let _ = writeln!(out, "# TYPE pca_ws_active_connections gauge");
+        let _ = writeln!(out, "pca_ws_active_connections {ws_active}");
+
+        let _ = writeln!(
+            out,
+            "# HELP pca_ws_unauth_connections Currently open WebSocket connections awaiting NIP-42 AUTH."
+        );
+        let _ = writeln!(out, "# TYPE pca_ws_unauth_connections gauge");
+        let _ = writeln!(out, "pca_ws_unauth_connections {ws_unauth}");
+
+        let _ = writeln!(
+            out,
+            "# HELP pca_ws_active_subscriptions Currently active authenticated WebSocket subscriptions."
+        );
+        let _ = writeln!(out, "# TYPE pca_ws_active_subscriptions gauge");
+        let _ = writeln!(out, "pca_ws_active_subscriptions {ws_subs}");
+
+        let _ = writeln!(
+            out,
+            "# HELP pca_pos_display_active_sessions Currently active volatile RAM 2nd-screen POS display sessions."
+        );
+        let _ = writeln!(out, "# TYPE pca_pos_display_active_sessions gauge");
+        let _ = writeln!(out, "pca_pos_display_active_sessions {pos_sessions}");
+
+        let _ = writeln!(
+            out,
+            "# HELP pca_feature_flag_enabled Runtime kill-switch and feature flag state (1=enabled, 0=disabled)."
+        );
+        let _ = writeln!(out, "# TYPE pca_feature_flag_enabled gauge");
+        for (flag_name, enabled) in self.feature_flags.entries() {
+            let val = i32::from(enabled);
+            let _ = writeln!(
+                out,
+                "pca_feature_flag_enabled{{flag=\"{flag_name}\"}} {val}"
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP pca_build_info Static relay build and storage backend metadata (zero PII or secrets)."
+        );
+        let _ = writeln!(out, "# TYPE pca_build_info gauge");
+        let _ = writeln!(out, "pca_build_info{{db_backend=\"sqlite\"}} 1");
+        out
     }
 
     /// Returns the number of tracked IP keys inside the bounded RAM public discovery rate limiter.
@@ -400,9 +813,9 @@ impl RelayAppState {
         })
     }
 
-    /// Fails CLOSED (`true` = quarantined) if the mutex is ever poisoned (`CR-P4S1-02`).
+    /// Returns live atomic `FF_INT06_STRICT_QUARANTINE` flag state (`CR-P4S1-02`, `PHASE_5_EXECUTION_PLAN.md` §2.3).
     fn is_strict_quarantine(&self) -> bool {
-        self.strict_quarantine.lock().map(|g| *g).unwrap_or(true)
+        self.feature_flags.int06_strict_quarantine()
     }
 
     /// Per-pubkey sliding 60s event rate limiter strictly driven by `ClockPort`.
@@ -1419,6 +1832,8 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
         .route("/ws", get(ws_upgrade_handler))
         .route("/health/live", get(health_live))
         .route("/health/ready", get(health_ready))
+        .route("/healthz", get(health_live))
+        .route("/readyz", get(health_ready))
         .route("/.well-known/nostr.json", get(well_known_nostr_json_handler))
         .route(
             "/.well-known/lnurlp/{handle}",
@@ -1439,6 +1854,15 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
             "/blossom/{sha256}",
             get(blossom_get_handler).delete(blossom_delete_handler),
         )
+        .with_state(state)
+}
+
+/// Dedicated loopback/private-interface-only Axum router serving strictly `GET /metrics`
+/// in zero-PII Prometheus exposition format (`PHASE_5_EXECUTION_PLAN.md` §2.3).
+/// NEVER mounted on the primary public router (`build_router`).
+pub fn build_metrics_router(state: Arc<RelayAppState>) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics_handler))
         .with_state(state)
 }
 
@@ -1504,6 +1928,9 @@ impl Drop for UnauthSlotGuard {
 
 fn accept_ws_upgrade(ws: WebSocketUpgrade, state: Arc<RelayAppState>) -> Response {
     let Some(unauth_guard) = UnauthSlotGuard::try_acquire(state.clone()) else {
+        state
+            .metrics
+            .record_error("relay-server::ws_transport", ErrorCode::RelayRateLimited);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({ "error": ErrorCode::RelayRateLimited.as_str() })),
@@ -1519,20 +1946,71 @@ async fn health_live() -> impl IntoResponse {
 }
 
 async fn health_ready(State(state): State<Arc<RelayAppState>>) -> impl IntoResponse {
-    match sqlx::query("SELECT 1").fetch_one(&state.pool).await {
-        Ok(_) => (
+    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&state.pool)
+        .await
+        .is_ok();
+    let boot_ok = validate_relay_boot_preflight(&state.config.boot, "readyz").is_ok();
+    let redaction_halt = state.redaction_gate.is_redaction_halt_tripped();
+    let blossom_ok = if db_ok {
+        sqlx::query_scalar::<_, i64>("SELECT 1 FROM blossom_blobs LIMIT 1")
+            .fetch_optional(&state.pool)
+            .await
+            .is_ok()
+    } else {
+        false
+    };
+    let flags_active_count = state.feature_flags.active_count();
+
+    if db_ok && boot_ok && !redaction_halt && blossom_ok {
+        (
             StatusCode::OK,
             Json(serde_json::json!({
                 "status": "ready",
-                "community": state.config.community_slug,
-                "active_subscriptions": state.subscriptions.active_subscription_count(),
+                "redaction_halt": false,
+                "flags_active_count": flags_active_count,
+                "db_backend": "sqlite",
             })),
-        ),
-        Err(_) => (
+        )
+    } else {
+        let code = if redaction_halt {
+            ErrorCode::TelemetryRedactionBreach
+        } else if !boot_ok {
+            ErrorCode::RelayFailClosedMisconfigured
+        } else {
+            ErrorCode::RelayUnreachable
+        };
+        state.metrics.record_error("relay-server::health", code);
+        (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "status": "unavailable" })),
-        ),
+            Json(serde_json::json!({
+                "status": "not_ready",
+                "redaction_halt": redaction_halt,
+                "flags_active_count": flags_active_count,
+                "db_backend": "sqlite",
+            })),
+        )
     }
+}
+
+async fn metrics_handler(State(state): State<Arc<RelayAppState>>) -> Response {
+    let body = state.render_prometheus_metrics();
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 /// Authenticated WebSocket peer classification (`SEC-P4S5-01`: strict config-only Mode A publisher isolation).
@@ -1552,6 +2030,17 @@ struct WsConnectionGuard {
 }
 
 impl WsConnectionGuard {
+    fn new(state: Arc<RelayAppState>, conn_id: u64, unauth_guard: UnauthSlotGuard) -> Self {
+        state.metrics.inc_ws_active_connections();
+        Self {
+            state,
+            conn_id,
+            unauth_guard,
+            authed_pubkey: None,
+            peer_kind: None,
+        }
+    }
+
     fn promote_to_authed(&mut self, pubkey: String, peer_kind: WsPeerKind) {
         self.unauth_guard.release_now();
         self.authed_pubkey = Some(pubkey);
@@ -1570,6 +2059,7 @@ impl Drop for WsConnectionGuard {
             );
             self.state.release_pubkey_socket(pk);
         }
+        self.state.metrics.dec_ws_active_connections();
     }
 }
 
@@ -1833,13 +2323,7 @@ async fn handle_ws_connection(
     unauth_guard: UnauthSlotGuard,
 ) {
     let conn_id = state.next_conn_id.fetch_add(1, Ordering::SeqCst);
-    let mut conn_guard = WsConnectionGuard {
-        state: state.clone(),
-        conn_id,
-        unauth_guard,
-        authed_pubkey: None,
-        peer_kind: None,
-    };
+    let mut conn_guard = WsConnectionGuard::new(state.clone(), conn_id, unauth_guard);
 
     let challenge = hex::encode(state.entropy.random_32_bytes());
     let mut challenge_used = false;
@@ -1865,6 +2349,10 @@ async fn handle_ws_connection(
         let next_msg = if conn_guard.authed_pubkey.is_none() {
             // SEC-P4S2-05: Explicit wall-deadline check BEFORE polling receiver defeats continuous tiny-frame DoS!
             if tokio::time::Instant::now() >= pre_auth_deadline {
+                state.metrics.record_error(
+                    "relay-server::ws_transport",
+                    ErrorCode::RelayAuthChallengeFailed,
+                );
                 let _ = tx.try_send(
                     serde_json::json!([
                         "NOTICE",
@@ -1880,6 +2368,10 @@ async fn handle_ws_connection(
             match tokio::time::timeout_at(pre_auth_deadline, ws_receiver.next()).await {
                 Ok(frame) => frame,
                 Err(_) => {
+                    state.metrics.record_error(
+                        "relay-server::ws_transport",
+                        ErrorCode::RelayAuthChallengeFailed,
+                    );
                     let _ = tx.try_send(
                         serde_json::json!([
                             "NOTICE",
@@ -1902,6 +2394,9 @@ async fn handle_ws_connection(
         if conn_guard.authed_pubkey.is_none() {
             pre_auth_frames = pre_auth_frames.saturating_add(1);
             if pre_auth_frames > MAX_PRE_AUTH_FRAMES {
+                state
+                    .metrics
+                    .record_error("relay-server::ws_transport", ErrorCode::RelayRateLimited);
                 let _ = tx.try_send(
                     serde_json::json!([
                         "NOTICE",
@@ -1950,6 +2445,9 @@ async fn handle_ws_connection(
                 .and_then(|()| verify_nostr_event_signature(&auth_ev, "ws-nip42-sig"));
 
                 if let Err(err) = auth_check {
+                    state
+                        .metrics
+                        .record_error("relay-server::ws_transport", err.code);
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -1975,6 +2473,10 @@ async fn handle_ws_connection(
                 } else if state.subscriptions.get_member_acl(&auth_ev.pubkey).is_some() {
                     WsPeerKind::AdmittedMember
                 } else {
+                    state.metrics.record_error(
+                        "relay-server::ws_transport",
+                        ErrorCode::RelayMembershipDenied,
+                    );
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -1991,6 +2493,9 @@ async fn handle_ws_connection(
                 if conn_guard.authed_pubkey.is_none()
                     && !state.try_acquire_pubkey_socket(&auth_ev.pubkey)
                 {
+                    state
+                        .metrics
+                        .record_error("relay-server::ws_transport", ErrorCode::RelayRateLimited);
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -2012,6 +2517,10 @@ async fn handle_ws_connection(
                     continue;
                 };
                 let Some(ref pubkey) = conn_guard.authed_pubkey else {
+                    state.metrics.record_error(
+                        "relay-server::ws_transport",
+                        ErrorCode::RelayAuthChallengeFailed,
+                    );
                     let _ = tx.try_send(
                         serde_json::json!([
                             "CLOSED",
@@ -2028,6 +2537,10 @@ async fn handle_ws_connection(
 
                 // SEC-P4S5-01: Mode A Zap Publisher is write-only for kind:9735; hard-reject 100% of REQ frames!
                 if conn_guard.peer_kind == Some(WsPeerKind::ModeAZapPublisher) {
+                    state.metrics.record_error(
+                        "relay-server::ws_transport",
+                        ErrorCode::RelayChannelAclDenied,
+                    );
                     let _ = tx.try_send(
                         serde_json::json!([
                             "CLOSED",
@@ -2042,6 +2555,9 @@ async fn handle_ws_connection(
                 let filter = match parse_req_filters(&parsed[2..]) {
                     Ok(f) => f,
                     Err(code) => {
+                        state
+                            .metrics
+                            .record_error("relay-server::ws_transport", code);
                         let _ = tx.try_send(
                             serde_json::json!([
                                 "CLOSED",
@@ -2067,6 +2583,9 @@ async fn handle_ws_connection(
                 ) {
                     Ok(ok) => ok,
                     Err(err) => {
+                        state
+                            .metrics
+                            .record_error("relay-server::ws_transport", err.code);
                         let _ = tx.try_send(
                             serde_json::json!([
                                 "CLOSED",
@@ -2130,6 +2649,9 @@ async fn handle_ws_connection(
                 let db_rows = qb.build().fetch_all(&state.pool).await;
 
                 let Ok(rows) = db_rows else {
+                    state
+                        .metrics
+                        .record_error("relay-server::ws_transport", ErrorCode::RelayUnreachable);
                     state.subscriptions.unregister_subscription(
                         &state.config.community_slug,
                         pubkey,
@@ -2237,6 +2759,10 @@ async fn handle_ws_connection(
                     continue;
                 };
                 let Some(ref authed_pk) = conn_guard.authed_pubkey else {
+                    state.metrics.record_error(
+                        "relay-server::ws_transport",
+                        ErrorCode::RelayAuthChallengeFailed,
+                    );
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -2254,6 +2780,9 @@ async fn handle_ws_connection(
 
                 let now = state.clock.now_unix();
                 if !state.try_consume_event_quota(authed_pk, now) {
+                    state
+                        .metrics
+                        .record_error("relay-server::ws_transport", ErrorCode::RelayRateLimited);
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -2269,6 +2798,10 @@ async fn handle_ws_connection(
                 // SEC-P4S5-01: Dedicated Mode A Zap Publisher may submit ONLY kind:9735
                 let peer_kind = conn_guard.peer_kind.unwrap_or(WsPeerKind::AdmittedMember);
                 if peer_kind == WsPeerKind::ModeAZapPublisher && ev.kind != KIND_ZAP_RECEIPT {
+                    state.metrics.record_error(
+                        "relay-server::ws_transport",
+                        ErrorCode::RelayKindUnsupported,
+                    );
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -2288,6 +2821,10 @@ async fn handle_ws_connection(
                 }
 
                 let Some((roles, policy)) = state.subscriptions.get_member_acl(authed_pk) else {
+                    state.metrics.record_error(
+                        "relay-server::ws_transport",
+                        ErrorCode::RelayMembershipDenied,
+                    );
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -2302,6 +2839,10 @@ async fn handle_ws_connection(
 
                 // Reject ephemeral auth kinds from event persistence
                 if matches!(ev.kind, 22242 | 27235) {
+                    state.metrics.record_error(
+                        "relay-server::ws_transport",
+                        ErrorCode::RelayKindUnsupported,
+                    );
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -2321,6 +2862,10 @@ async fn handle_ws_connection(
                     let target_admitted = p_tags.len() == 1
                         && state.subscriptions.get_member_acl(p_tags[0]).is_some();
                     if ev.pubkey == *authed_pk || !target_admitted {
+                        state.metrics.record_error(
+                            "relay-server::ws_transport",
+                            ErrorCode::RelayChannelAclDenied,
+                        );
                         let _ = tx.try_send(
                             serde_json::json!([
                                 "OK",
@@ -2333,6 +2878,10 @@ async fn handle_ws_connection(
                         continue;
                     }
                 } else if ev.pubkey != *authed_pk {
+                    state.metrics.record_error(
+                        "relay-server::ws_transport",
+                        ErrorCode::RelayAuthChallengeFailed,
+                    );
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -2366,6 +2915,9 @@ async fn handle_ws_connection(
                 let expiration_unix = match policy_result {
                     Ok(exp) => exp,
                     Err(err) => {
+                        state
+                            .metrics
+                            .record_error("relay-server::ws_transport", err.code);
                         let _ = tx.try_send(
                             serde_json::json!([
                                 "OK",
@@ -2381,6 +2933,10 @@ async fn handle_ws_connection(
 
                 // Reject already-expired NIP-40 events on ingest (`CR-P4S1-04`)
                 if expiration_unix.is_some_and(|exp| exp <= now) {
+                    state.metrics.record_error(
+                        "relay-server::ws_transport",
+                        ErrorCode::MarketplaceExpiryOutOfBounds,
+                    );
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -2402,12 +2958,39 @@ async fn handle_ws_connection(
                 // `merchant_promo_broadcasts_24h` replaceability spam guard!
                 let mut is_verified_merchant_promo = false;
                 if matches!(ev.kind, 30402 | 30403) {
+                    let is_verified_merchant_discount =
+                        ev.first_tag_value("listing_type") == Some("verified_merchant_discount");
+                    // Runtime kill-switch: FF_MERCHANT_DISCOUNT_PUBLISH (`PHASE_5_EXECUTION_PLAN.md` §2.3)
+                    if is_verified_merchant_discount
+                        && !state.feature_flags.merchant_discount_publish()
+                    {
+                        state.metrics.record_error(
+                            "relay-server::ws_transport",
+                            ErrorCode::RelayChannelAclDenied,
+                        );
+                        let _ = tx.try_send(
+                            serde_json::json!([
+                                "OK",
+                                ev.id,
+                                false,
+                                format!(
+                                    "restricted: {} (FF_MERCHANT_DISCOUNT_PUBLISH disabled)",
+                                    ErrorCode::RelayChannelAclDenied.as_str()
+                                )
+                            ])
+                            .to_string(),
+                        );
+                        continue;
+                    }
                     let (owner_pin, expected_shop_pk, delegation_active) = match state
                         .resolve_merchant_pin_for_signer(authed_pk, &roles)
                         .await
                     {
                         Ok(res) => res,
                         Err(err) => {
+                            state
+                                .metrics
+                                .record_error("relay-server::ws_transport", err.code);
                             let _ = tx.try_send(
                                 serde_json::json!([
                                     "OK",
@@ -2423,8 +3006,6 @@ async fn handle_ws_connection(
                     // SEC-P4S1-FU1 & SEC-P4S2-09: Enforce strict `shop`-tag ownership binding across ALL merchant roles!
                     // - `VerifiedMerchant` (including dual-role): `shop` tags must be empty OR single `[authed_pk]`.
                     // - Delegated `ShopManager` (only): `shop` tags must be single `[expected_shop_pk]`.
-                    let is_verified_merchant_discount =
-                        ev.first_tag_value("listing_type") == Some("verified_merchant_discount");
                     if is_verified_merchant_discount {
                         let shop_tags = ev.tag_values("shop");
                         let shop_valid = if roles.contains(&CommunityRole::VerifiedMerchant) {
@@ -2438,6 +3019,10 @@ async fn handle_ws_connection(
                             true
                         };
                         if !shop_valid {
+                            state.metrics.record_error(
+                                "relay-server::ws_transport",
+                                ErrorCode::MerchantDelegationRevoked,
+                            );
                             let _ = tx.try_send(
                                 serde_json::json!([
                                     "OK",
@@ -2543,6 +3128,9 @@ async fn handle_ws_connection(
                         now,
                         "ws-event-nip99",
                     ) {
+                        state
+                            .metrics
+                            .record_error("relay-server::ws_transport", err.code);
                         let _ = tx.try_send(
                             serde_json::json!([
                                 "OK",
@@ -2560,6 +3148,10 @@ async fn handle_ws_connection(
                     .await
                     .unwrap_or(true)
                 {
+                    state.metrics.record_error(
+                        "relay-server::ws_transport",
+                        ErrorCode::ExportBundleIntegrityFailed,
+                    );
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -2629,6 +3221,9 @@ async fn handle_ws_connection(
                 .await;
 
                 if inserted.is_err() {
+                    state
+                        .metrics
+                        .record_error("relay-server::ws_transport", ErrorCode::RelayUnreachable);
                     let _ = tx.try_send(
                         serde_json::json!([
                             "OK",
@@ -2687,6 +3282,29 @@ pub struct BlossomUploadResponse {
 
 fn auth_err(status: StatusCode, code: ErrorCode) -> (StatusCode, Json<Value>) {
     (status, Json(serde_json::json!({ "error": code.as_str() })))
+}
+
+fn recorded_auth_err(
+    state: &RelayAppState,
+    boundary: &'static str,
+    status: StatusCode,
+    code: ErrorCode,
+) -> (StatusCode, Json<Value>) {
+    state.metrics.record_error(boundary, code);
+    auth_err(status, code)
+}
+
+fn record_nip98_auth_err(state: &RelayAppState, boundary: &'static str, status: StatusCode) {
+    state.metrics.record_error(
+        boundary,
+        if status == StatusCode::FORBIDDEN {
+            ErrorCode::RelayMembershipDenied
+        } else if status == StatusCode::TOO_MANY_REQUESTS {
+            ErrorCode::RelayRateLimited
+        } else {
+            ErrorCode::RelayAuthChallengeFailed
+        },
+    );
 }
 
 /// Enforces dedicated isolated media `Host` header when `enforce_blossom_host_header` is active
@@ -2891,7 +3509,21 @@ async fn blossom_upload_handler(
     body: Bytes,
 ) -> Response {
     if let Err(err) = verify_blossom_host_header(&headers, &state) {
+        state.metrics.record_error(
+            "relay-server::blossom",
+            ErrorCode::RelayFailClosedMisconfigured,
+        );
         return err.into_response();
+    }
+    // Runtime kill-switch: FF_BLOSSOM_UPLOADS_ENABLED (`PHASE_5_EXECUTION_PLAN.md` §2.3)
+    if !state.feature_flags.blossom_uploads_enabled() {
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::BlossomQuotaExceeded,
+        )
+        .into_response();
     }
     let sha256 = sha256_hex(&body);
     let (caller_pk, roles) = match authenticate_blossom_member(
@@ -2904,7 +3536,19 @@ async fn blossom_upload_handler(
     .await
     {
         Ok(ok) => ok,
-        Err(err) => return err.into_response(),
+        Err(err) => {
+            state.metrics.record_error(
+                "relay-server::blossom",
+                if err.0 == StatusCode::FORBIDDEN {
+                    ErrorCode::RelayMembershipDenied
+                } else if err.0 == StatusCode::TOO_MANY_REQUESTS {
+                    ErrorCode::RelayRateLimited
+                } else {
+                    ErrorCode::RelayAuthChallengeFailed
+                },
+            );
+            return err.into_response();
+        }
     };
 
     let class_str = headers
@@ -2916,7 +3560,13 @@ async fn blossom_upload_handler(
         "B-1" => MediaClass::ClassB1,
         "B-2" => MediaClass::ClassB2,
         _ => {
-            return auth_err(StatusCode::BAD_REQUEST, ErrorCode::BlossomMimeRejected).into_response()
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BlossomMimeRejected,
+            )
+            .into_response()
         }
     };
 
@@ -2929,7 +3579,13 @@ async fn blossom_upload_handler(
 
     // SEC-P4S1-07: Restrict unauthenticated-readable Class A uploads strictly to Educators/Board/Owners!
     if media_class == MediaClass::ClassA && !is_educator_or_steward {
-        return auth_err(StatusCode::FORBIDDEN, ErrorCode::RelayChannelAclDenied).into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::FORBIDDEN,
+            ErrorCode::RelayChannelAclDenied,
+        )
+        .into_response();
     }
 
     let mime = headers
@@ -2960,8 +3616,13 @@ async fn blossom_upload_handler(
         0
     };
     if size_u64 == 0 || size_u64 > max_allowed_size {
-        return auth_err(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::BlossomQuotaExceeded)
-            .into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::BlossomQuotaExceeded,
+        )
+        .into_response();
     }
 
     // Strict magic-byte + MIME + Class B-2 ciphertext check (ZERO in-process PDF object parsing!)
@@ -2973,14 +3634,26 @@ async fn blossom_upload_handler(
         is_educator_or_steward,
         "blossom-put",
     ) {
-        return auth_err(StatusCode::BAD_REQUEST, err.code).into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::BAD_REQUEST,
+            err.code,
+        )
+        .into_response();
     }
 
     // SEC-P4S1-FU3 & NEG-05: Structural EXIF/GPS/IPTC/XMP/comment verification on image uploads
     // (clients MUST strip via `adapter-blossom-security` before content-addressed hashing & upload!).
     if media_class != MediaClass::ClassB2 && mime.starts_with("image/") {
         if let Err(err) = assert_image_metadata_clean(&body, &mime, "blossom-put-exif") {
-            return auth_err(StatusCode::BAD_REQUEST, err.code).into_response();
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::BAD_REQUEST,
+                err.code,
+            )
+            .into_response();
         }
     }
 
@@ -2995,12 +3668,22 @@ async fn blossom_upload_handler(
             .map(str::to_ascii_lowercase)
             .filter(|h| is_canonical_lower_hex(h, 64))
         else {
-            return auth_err(StatusCode::BAD_REQUEST, ErrorCode::BlossomDeleteTokenInvalid)
-                .into_response();
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BlossomDeleteTokenInvalid,
+            )
+            .into_response();
         };
         if !state.try_consume_homework_quota(&caller_pk, size_u64, now) {
-            return auth_err(StatusCode::TOO_MANY_REQUESTS, ErrorCode::BlossomQuotaExceeded)
-                .into_response();
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::BlossomQuotaExceeded,
+            )
+            .into_response();
         }
         (None, Some(tok_hash))
     } else {
@@ -3010,7 +3693,15 @@ async fn blossom_upload_handler(
     // Fail-closed denylist & Tombstone Ledger check (`CR-P4S1-02`)
     let denied = match is_blob_denylisted_fail_closed(&state.pool, &sha256).await {
         Ok(d) => d,
-        Err(status) => return auth_err(status, ErrorCode::RelayUnreachable).into_response(),
+        Err(status) => {
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                status,
+                ErrorCode::RelayUnreachable,
+            )
+            .into_response()
+        }
     };
     let tombstoned = match is_tombstoned(
         &state.pool,
@@ -3022,17 +3713,32 @@ async fn blossom_upload_handler(
     {
         Ok(t) => t,
         Err(_) => {
-            return auth_err(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::RelayUnreachable)
-                .into_response()
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            )
+            .into_response()
         }
     };
     if denied || tombstoned {
-        return auth_err(StatusCode::FORBIDDEN, ErrorCode::BlossomHashDenylisted).into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::FORBIDDEN,
+            ErrorCode::BlossomHashDenylisted,
+        )
+        .into_response();
     }
 
-    // SEC-P4S1-06: Fail closed on raw untrusted `application/pdf` — ALWAYS force `QUARANTINED`
-    // until jailed `--network=none` `services/pdf-sanitizer-worker` flattening marks it verified!
-    let scan_status = if mime == "application/pdf" || state.is_strict_quarantine() {
+    // SEC-P4S1-06 & FF_INT06_STRICT_QUARANTINE (`PHASE_5_EXECUTION_PLAN.md` §2.3):
+    // - Raw untrusted `application/pdf` ALWAYS persists `QUARANTINED` until jailed worker flattening.
+    // - When `FF_INT06_STRICT_QUARANTINE == true`, Class A & Class B-1 persist `QUARANTINED` and
+    //   refuse `200` on `GET` until scanned `CLEAN`; Class B-2 remains opaque client-side E2EE!
+    let scan_status = if mime == "application/pdf"
+        || (state.is_strict_quarantine() && media_class != MediaClass::ClassB2)
+    {
         "QUARANTINED"
     } else {
         "CLEAN"
@@ -3089,10 +3795,20 @@ async fn blossom_get_handler(
     headers: HeaderMap,
 ) -> Response {
     if let Err(err) = verify_blossom_host_header(&headers, &state) {
+        state.metrics.record_error(
+            "relay-server::blossom",
+            ErrorCode::RelayFailClosedMisconfigured,
+        );
         return err.into_response();
     }
     if !is_canonical_lower_hex(&raw_sha256, 64) {
-        return auth_err(StatusCode::BAD_REQUEST, ErrorCode::BlossomHashMismatch).into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BlossomHashMismatch,
+        )
+        .into_response();
     }
     let sha256 = raw_sha256;
     let has_auth_header = headers.contains_key("x-nostr-auth");
@@ -3104,6 +3820,16 @@ async fn blossom_get_handler(
         if let Err(err) =
             authenticate_blossom_member(&headers, &state, "GET", &expected_path, None).await
         {
+            state.metrics.record_error(
+                "relay-server::blossom",
+                if err.0 == StatusCode::FORBIDDEN {
+                    ErrorCode::RelayMembershipDenied
+                } else if err.0 == StatusCode::TOO_MANY_REQUESTS {
+                    ErrorCode::RelayRateLimited
+                } else {
+                    ErrorCode::RelayAuthChallengeFailed
+                },
+            );
             return err.into_response();
         }
         true
@@ -3113,13 +3839,33 @@ async fn blossom_get_handler(
 
     let denied = match is_blob_denylisted_fail_closed(&state.pool, &sha256).await {
         Ok(d) => d,
-        Err(status) => return auth_err(status, ErrorCode::RelayUnreachable).into_response(),
+        Err(status) => {
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                status,
+                ErrorCode::RelayUnreachable,
+            )
+            .into_response()
+        }
     };
     if denied {
         return if is_authenticated {
-            auth_err(StatusCode::GONE, ErrorCode::BlossomHashDenylisted).into_response()
+            recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::GONE,
+                ErrorCode::BlossomHashDenylisted,
+            )
+            .into_response()
         } else {
-            auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed).into_response()
+            recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::UNAUTHORIZED,
+                ErrorCode::RelayAuthChallengeFailed,
+            )
+            .into_response()
         };
     }
 
@@ -3135,28 +3881,55 @@ async fn blossom_get_handler(
             return if is_authenticated {
                 StatusCode::NOT_FOUND.into_response()
             } else {
-                auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed)
-                    .into_response()
+                recorded_auth_err(
+                    &state,
+                    "relay-server::blossom",
+                    StatusCode::UNAUTHORIZED,
+                    ErrorCode::RelayAuthChallengeFailed,
+                )
+                .into_response()
             }
         }
         Err(_) => {
-            return auth_err(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::RelayUnreachable)
-                .into_response()
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            )
+            .into_response()
         }
     };
 
     let storage_class: String = row.get("storage_class");
     if storage_class != "A" && !is_authenticated {
-        return auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed)
-            .into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::RelayAuthChallengeFailed,
+        )
+        .into_response();
     }
 
     let scan_status: String = row.get("scan_status");
     if scan_status != "CLEAN" {
         return if is_authenticated {
-            auth_err(StatusCode::FORBIDDEN, ErrorCode::ModerationScanQuarantined).into_response()
+            recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::FORBIDDEN,
+                ErrorCode::ModerationScanQuarantined,
+            )
+            .into_response()
         } else {
-            auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed).into_response()
+            recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::UNAUTHORIZED,
+                ErrorCode::RelayAuthChallengeFailed,
+            )
+            .into_response()
         };
     }
 
@@ -3204,10 +3977,20 @@ async fn blossom_delete_handler(
     headers: HeaderMap,
 ) -> Response {
     if let Err(err) = verify_blossom_host_header(&headers, &state) {
+        state.metrics.record_error(
+            "relay-server::blossom",
+            ErrorCode::RelayFailClosedMisconfigured,
+        );
         return err.into_response();
     }
     if !is_canonical_lower_hex(&raw_sha256, 64) {
-        return auth_err(StatusCode::BAD_REQUEST, ErrorCode::BlossomHashMismatch).into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BlossomHashMismatch,
+        )
+        .into_response();
     }
     let sha256 = raw_sha256;
     let expected_path = format!("/blossom/{sha256}");
@@ -3218,7 +4001,10 @@ async fn blossom_delete_handler(
     let (caller_pk, roles) =
         match authenticate_blossom_member(&headers, &state, "DELETE", &expected_path, None).await {
             Ok(ok) => ok,
-            Err(err) => return err.into_response(),
+            Err(err) => {
+                record_nip98_auth_err(&state, "relay-server::blossom", err.0);
+                return err.into_response();
+            }
         };
 
     let row = match sqlx::query(
@@ -3231,8 +4017,13 @@ async fn blossom_delete_handler(
         Ok(Some(r)) => r,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => {
-            return auth_err(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::RelayUnreachable)
-                .into_response()
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            )
+            .into_response()
         }
     };
 
@@ -3247,19 +4038,40 @@ async fn blossom_delete_handler(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let Ok(token_bytes) = hex::decode(raw_token_hex) else {
-            return auth_err(StatusCode::FORBIDDEN, ErrorCode::BlossomDeleteTokenInvalid)
-                .into_response();
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::FORBIDDEN,
+                ErrorCode::BlossomDeleteTokenInvalid,
+            )
+            .into_response();
         };
         let Ok(token_arr): Result<[u8; 32], _> = token_bytes.try_into() else {
-            return auth_err(StatusCode::FORBIDDEN, ErrorCode::BlossomDeleteTokenInvalid)
-                .into_response();
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::FORBIDDEN,
+                ErrorCode::BlossomDeleteTokenInvalid,
+            )
+            .into_response();
         };
         let Some(ref expected_hash) = stored_hash else {
-            return auth_err(StatusCode::FORBIDDEN, ErrorCode::BlossomDeleteTokenInvalid)
-                .into_response();
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::FORBIDDEN,
+                ErrorCode::BlossomDeleteTokenInvalid,
+            )
+            .into_response();
         };
         if let Err(err) = verify_delete_capability_token(&token_arr, expected_hash, "blossom-del") {
-            return auth_err(StatusCode::FORBIDDEN, err.code).into_response();
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::FORBIDDEN,
+                err.code,
+            )
+            .into_response();
         }
     } else {
         // Class A / B-1: requires uploader or Steward auth
@@ -3267,15 +4079,25 @@ async fn blossom_delete_handler(
         let is_owner_or_steward =
             uploader.as_deref() == Some(caller_pk.as_str()) || roles.iter().any(|r| r.is_steward());
         if !is_owner_or_steward {
-            return auth_err(StatusCode::FORBIDDEN, ErrorCode::RelayChannelAclDenied)
-                .into_response();
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::FORBIDDEN,
+                ErrorCode::RelayChannelAclDenied,
+            )
+            .into_response();
         }
     }
 
     // CR-P4S1-01: Atomic SQLite transaction for blob delete + immutable Tombstone Ledger (`0` swallowed errors!)
     let Ok(mut tx) = state.pool.begin().await else {
-        return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
-            .into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::RelayUnreachable,
+        )
+        .into_response();
     };
     if sqlx::query("DELETE FROM blossom_blobs WHERE sha256 = ?1")
         .bind(&sha256)
@@ -3283,8 +4105,13 @@ async fn blossom_delete_handler(
         .await
         .is_err()
     {
-        return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
-            .into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::RelayUnreachable,
+        )
+        .into_response();
     }
     if record_tombstone_in_tx(
         &mut tx,
@@ -3297,12 +4124,22 @@ async fn blossom_delete_handler(
     .await
     .is_err()
     {
-        return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
-            .into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::RelayUnreachable,
+        )
+        .into_response();
     }
     if tx.commit().await.is_err() {
-        return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
-            .into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::blossom",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::RelayUnreachable,
+        )
+        .into_response();
     }
 
     (StatusCode::OK, Json(serde_json::json!({ "deleted": sha256 }))).into_response()
@@ -3314,7 +4151,11 @@ async fn blossom_delete_handler(
 // (`SEC-P4S5-01`..`SEC-P4S5-10`)
 // =========================================================================
 
-fn send_zap_invalid(tx: &mpsc::Sender<String>, event_id: &str) {
+fn send_zap_invalid(state: &RelayAppState, tx: &mpsc::Sender<String>, event_id: &str) {
+    state.metrics.record_error(
+        "relay-server::ws_transport",
+        ErrorCode::WalletZapReceiptInvalid,
+    );
     let _ = tx.try_send(
         serde_json::json!([
             "OK",
@@ -3338,26 +4179,26 @@ async fn handle_zap_receipt_9735(
 ) {
     // 1. Verify outer kind:9735 BIP-340 Schnorr signature
     if verify_nostr_event_signature(ev, "ws-9735-sig").is_err() {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     }
 
     // 2. Resolve recipient_pk and authoritative pinned LNURL signer pubkey strictly from server state
     let p_tags = ev.tag_values("p");
     if p_tags.len() != 1 || !is_canonical_lower_hex(p_tags[0], 64) {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     }
     let recipient_pk = p_tags[0];
 
     let Some((recipient_roles, recipient_policy)) = state.subscriptions.get_member_acl(recipient_pk)
     else {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     };
 
     let Some(ref lp) = state.config.lnurl_profile else {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     };
     let pinned_signer = lp.authoritative_lnurl_nostr_pubkey.as_str();
@@ -3367,7 +4208,7 @@ async fn handle_zap_receipt_9735(
     let e_tags = ev.tag_values("e");
     let a_tags = ev.tag_values("a");
     if e_tags.len() > 1 || a_tags.len() > 1 {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     }
 
@@ -3377,14 +4218,14 @@ async fn handle_zap_receipt_9735(
 
     if let Some(&e_id) = e_tags.first() {
         if !is_canonical_lower_hex(e_id, 64) {
-            send_zap_invalid(tx, &ev.id);
+            send_zap_invalid(state, tx, &ev.id);
             return;
         }
         if is_tombstoned(&state.pool, TombstoneArtifactType::Event, e_id, "ws-9735-e-tomb")
             .await
             .unwrap_or(true)
         {
-            send_zap_invalid(tx, &ev.id);
+            send_zap_invalid(state, tx, &ev.id);
             return;
         }
         let row = sqlx::query(
@@ -3396,16 +4237,16 @@ async fn handle_zap_receipt_9735(
         .fetch_optional(&state.pool)
         .await;
         let Ok(Some(row)) = row else {
-            send_zap_invalid(tx, &ev.id);
+            send_zap_invalid(state, tx, &ev.id);
             return;
         };
         let t_kind_i64: i64 = row.get("kind");
         let Ok(t_kind) = u16::try_from(t_kind_i64) else {
-            send_zap_invalid(tx, &ev.id);
+            send_zap_invalid(state, tx, &ev.id);
             return;
         };
         if !is_zappable_kind(t_kind) {
-            send_zap_invalid(tx, &ev.id);
+            send_zap_invalid(state, tx, &ev.id);
             return;
         }
         let t_pubkey: String = row.get("pubkey");
@@ -3424,11 +4265,11 @@ async fn handle_zap_receipt_9735(
 
     if let Some(&coord) = a_tags.first() {
         let Some((a_kind, a_pk, a_d)) = parse_addressable_coord(coord) else {
-            send_zap_invalid(tx, &ev.id);
+            send_zap_invalid(state, tx, &ev.id);
             return;
         };
         if !is_zappable_addressable_kind(a_kind) {
-            send_zap_invalid(tx, &ev.id);
+            send_zap_invalid(state, tx, &ev.id);
             return;
         }
         let rows = sqlx::query(
@@ -3443,7 +4284,7 @@ async fn handle_zap_receipt_9735(
         .fetch_all(&state.pool)
         .await;
         let Ok(rows) = rows else {
-            send_zap_invalid(tx, &ev.id);
+            send_zap_invalid(state, tx, &ev.id);
             return;
         };
         let mut matched_a: Option<(String, Option<String>)> = None;
@@ -3467,7 +4308,7 @@ async fn handle_zap_receipt_9735(
             }
         }
         let Some((a_ev_id, a_scope)) = matched_a else {
-            send_zap_invalid(tx, &ev.id);
+            send_zap_invalid(state, tx, &ev.id);
             return;
         };
         if let Some((e_kind, ref e_pk, ref e_d, ref e_scope)) = target_meta_from_e {
@@ -3476,7 +4317,7 @@ async fn handle_zap_receipt_9735(
                 || e_d.as_deref() != Some(a_d)
                 || e_scope != &a_scope
             {
-                send_zap_invalid(tx, &ev.id);
+                send_zap_invalid(state, tx, &ev.id);
                 return;
             }
         } else {
@@ -3498,13 +4339,13 @@ async fn handle_zap_receipt_9735(
         is_external_lnurl,
         "ws-9735",
     ) else {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     };
 
     // 5. Verify embedded kind:9734 BIP-340 Schnorr signature
     if verify_nostr_event_signature(&inner_req, "ws-9734-sig").is_err() {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     }
 
@@ -3512,7 +4353,7 @@ async fn handle_zap_receipt_9735(
     let Some((sender_roles, sender_policy)) =
         state.subscriptions.get_member_acl(&verified.sender_pubkey)
     else {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     };
 
@@ -3523,7 +4364,7 @@ async fn handle_zap_receipt_9735(
         }
     };
     if !submitter_authorized {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     }
 
@@ -3531,17 +4372,17 @@ async fn handle_zap_receipt_9735(
         if !can_read_channel(sc, &sender_roles, &sender_policy)
             || !can_read_channel(sc, &recipient_roles, &recipient_policy)
         {
-            send_zap_invalid(tx, &ev.id);
+            send_zap_invalid(state, tx, &ev.id);
             return;
         }
         if peer_kind == WsPeerKind::AdmittedMember {
             let Some((sub_roles, sub_policy)) = state.subscriptions.get_member_acl(authed_pk)
             else {
-                send_zap_invalid(tx, &ev.id);
+                send_zap_invalid(state, tx, &ev.id);
                 return;
             };
             if !can_read_channel(sc, &sub_roles, &sub_policy) {
-                send_zap_invalid(tx, &ev.id);
+                send_zap_invalid(state, tx, &ev.id);
                 return;
             }
         }
@@ -3551,22 +4392,22 @@ async fn handle_zap_receipt_9735(
         .await
         .unwrap_or(true)
     {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     }
 
     let Ok(tags_json) = serde_json::to_string(&ev.tags) else {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     };
     let Ok(amount_msat_i64) = i64::try_from(verified.amount_msat) else {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     };
 
     // 7. Single-tx payment_hash dedup + nostr_events persistence with inherited channel_scope!
     let Ok(mut tx_db) = state.pool.begin().await else {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     };
 
@@ -3587,7 +4428,7 @@ async fn handle_zap_receipt_9735(
         Ok(Some(_)) | Err(_) => {
             // Different event ID reusing an existing payment_hash -> anti-inflation REJECT!
             let _ = tx_db.rollback().await;
-            send_zap_invalid(tx, &ev.id);
+            send_zap_invalid(state, tx, &ev.id);
             return;
         }
         Ok(None) => {}
@@ -3609,7 +4450,7 @@ async fn handle_zap_receipt_9735(
     .is_err()
     {
         let _ = tx_db.rollback().await;
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     }
 
@@ -3631,12 +4472,12 @@ async fn handle_zap_receipt_9735(
     .is_err()
     {
         let _ = tx_db.rollback().await;
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     }
 
     if tx_db.commit().await.is_err() {
-        send_zap_invalid(tx, &ev.id);
+        send_zap_invalid(state, tx, &ev.id);
         return;
     }
 
@@ -3650,7 +4491,10 @@ async fn handle_zap_receipt_9735(
     );
 }
 
-fn send_ws_unreachable(tx: &mpsc::Sender<String>, event_id: &str) {
+fn send_ws_unreachable(state: &RelayAppState, tx: &mpsc::Sender<String>, event_id: &str) {
+    state
+        .metrics
+        .record_error("relay-server::ws_transport", ErrorCode::RelayUnreachable);
     let _ = tx.try_send(
         serde_json::json!([
             "OK",
@@ -3662,8 +4506,14 @@ fn send_ws_unreachable(tx: &mpsc::Sender<String>, event_id: &str) {
     );
 }
 
-fn relay_unreachable_response() -> Response {
-    auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable).into_response()
+fn relay_unreachable_response(state: &RelayAppState) -> Response {
+    recorded_auth_err(
+        state,
+        "relay-server::handles",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        ErrorCode::RelayUnreachable,
+    )
+    .into_response()
 }
 
 /// Canonical NIP-01 Replaceable `kind: 0` Profile Metadata handler (`SEC-P4S5-05`, `SEC-P4S5-09`):
@@ -3679,6 +4529,10 @@ async fn handle_replaceable_kind0(
     tx: &mpsc::Sender<String>,
 ) {
     let Ok(meta) = serde_json::from_str::<NostrProfileMetadata>(&ev.content) else {
+        state.metrics.record_error(
+            "relay-server::ws_transport",
+            ErrorCode::ProfileMetadataInvalid,
+        );
         let _ = tx.try_send(
             serde_json::json!([
                 "OK",
@@ -3697,6 +4551,9 @@ async fn handle_replaceable_kind0(
         Some(&state.config.blossom_url),
         "ws-kind0",
     ) {
+        state
+            .metrics
+            .record_error("relay-server::ws_transport", err.code);
         let _ = tx.try_send(
             serde_json::json!([
                 "OK",
@@ -3715,12 +4572,12 @@ async fn handle_replaceable_kind0(
         .map(|raw| raw.trim().to_ascii_lowercase());
 
     let Ok(tags_json) = serde_json::to_string(&ev.tags) else {
-        send_ws_unreachable(tx, &ev.id);
+        send_ws_unreachable(state, tx, &ev.id);
         return;
     };
 
     let Ok(mut tx_db) = state.pool.begin().await else {
-        send_ws_unreachable(tx, &ev.id);
+        send_ws_unreachable(state, tx, &ev.id);
         return;
     };
 
@@ -3744,12 +4601,16 @@ async fn handle_replaceable_kind0(
                 Ok(opt) => opt,
                 Err(_) => {
                     let _ = tx_db.rollback().await;
-                    send_ws_unreachable(tx, &ev.id);
+                    send_ws_unreachable(state, tx, &ev.id);
                     return;
                 }
             };
             if reserved_match.is_some() {
                 let _ = tx_db.rollback().await;
+                state.metrics.record_error(
+                    "relay-server::ws_transport",
+                    ErrorCode::WalletBackupRequired,
+                );
                 let _ = tx.try_send(
                     serde_json::json!([
                         "OK",
@@ -3795,7 +4656,7 @@ async fn handle_replaceable_kind0(
         Ok(None) => {}
         Err(_) => {
             let _ = tx_db.rollback().await;
-            send_ws_unreachable(tx, &ev.id);
+            send_ws_unreachable(state, tx, &ev.id);
             return;
         }
     }
@@ -3807,7 +4668,7 @@ async fn handle_replaceable_kind0(
         .is_err()
     {
         let _ = tx_db.rollback().await;
-        send_ws_unreachable(tx, &ev.id);
+        send_ws_unreachable(state, tx, &ev.id);
         return;
     }
 
@@ -3827,7 +4688,7 @@ async fn handle_replaceable_kind0(
     .is_err()
     {
         let _ = tx_db.rollback().await;
-        send_ws_unreachable(tx, &ev.id);
+        send_ws_unreachable(state, tx, &ev.id);
         return;
     }
 
@@ -3846,7 +4707,7 @@ async fn handle_replaceable_kind0(
                     Ok(opt) => opt.flatten(),
                     Err(_) => {
                         let _ = tx_db.rollback().await;
-                        send_ws_unreachable(tx, &ev.id);
+                        send_ws_unreachable(state, tx, &ev.id);
                         return;
                     }
                 };
@@ -3864,7 +4725,7 @@ async fn handle_replaceable_kind0(
                     .is_err()
                 {
                     let _ = tx_db.rollback().await;
-                    send_ws_unreachable(tx, &ev.id);
+                    send_ws_unreachable(state, tx, &ev.id);
                     return;
                 }
             }
@@ -3872,7 +4733,7 @@ async fn handle_replaceable_kind0(
     }
 
     if tx_db.commit().await.is_err() {
-        send_ws_unreachable(tx, &ev.id);
+        send_ws_unreachable(state, tx, &ev.id);
         return;
     }
 
@@ -3902,6 +4763,9 @@ async fn handle_parameterized_replaceable_30402(
         Some(&state.config.blossom_url),
         "ws-kind30402",
     ) {
+        state
+            .metrics
+            .record_error("relay-server::ws_transport", err.code);
         let _ = tx.try_send(
             serde_json::json!([
                 "OK",
@@ -3920,6 +4784,10 @@ async fn handle_parameterized_replaceable_30402(
         .filter(|t| t.first().map(String::as_str) == Some("d"))
         .collect();
     if d_tags.len() > 1 {
+        state.metrics.record_error(
+            "relay-server::ws_transport",
+            ErrorCode::MarketplaceListingTypeInvalid,
+        );
         let _ = tx.try_send(
             serde_json::json!([
                 "OK",
@@ -3934,7 +4802,7 @@ async fn handle_parameterized_replaceable_30402(
     let d_val_opt: Option<&str> = d_tags.first().and_then(|t| t.get(1).map(String::as_str));
 
     let Ok(tags_json) = serde_json::to_string(&ev.tags) else {
-        send_ws_unreachable(tx, &ev.id);
+        send_ws_unreachable(state, tx, &ev.id);
         return;
     };
     let scope = extract_event_channel_scopes(ev)
@@ -3942,7 +4810,7 @@ async fn handle_parameterized_replaceable_30402(
         .map(|s| (*s).to_string());
 
     let Ok(mut tx_db) = state.pool.begin().await else {
-        send_ws_unreachable(tx, &ev.id);
+        send_ws_unreachable(state, tx, &ev.id);
         return;
     };
 
@@ -3957,7 +4825,7 @@ async fn handle_parameterized_replaceable_30402(
             Ok(rows) => rows,
             Err(_) => {
                 let _ = tx_db.rollback().await;
-                send_ws_unreachable(tx, &ev.id);
+                send_ws_unreachable(state, tx, &ev.id);
                 return;
             }
         };
@@ -4014,7 +4882,7 @@ async fn handle_parameterized_replaceable_30402(
                 .is_err()
                 {
                     let _ = tx_db.rollback().await;
-                    send_ws_unreachable(tx, &ev.id);
+                    send_ws_unreachable(state, tx, &ev.id);
                     return;
                 }
             }
@@ -4039,7 +4907,7 @@ async fn handle_parameterized_replaceable_30402(
             Ok(insert_res) => insert_res.rows_affected(),
             Err(_) => {
                 let _ = tx_db.rollback().await;
-                send_ws_unreachable(tx, &ev.id);
+                send_ws_unreachable(state, tx, &ev.id);
                 return;
             }
         }
@@ -4063,14 +4931,14 @@ async fn handle_parameterized_replaceable_30402(
             Ok(insert_res) => insert_res.rows_affected(),
             Err(_) => {
                 let _ = tx_db.rollback().await;
-                send_ws_unreachable(tx, &ev.id);
+                send_ws_unreachable(state, tx, &ev.id);
                 return;
             }
         }
     };
 
     if tx_db.commit().await.is_err() {
-        send_ws_unreachable(tx, &ev.id);
+        send_ws_unreachable(state, tx, &ev.id);
         return;
     }
 
@@ -4089,15 +4957,20 @@ async fn handle_parameterized_replaceable_30402(
 }
 
 /// Extracts the per-client IP key strictly trusting the **rightmost** `X-Forwarded-For` hop ONLY
-/// when the direct TCP peer socket (`ConnectInfo<SocketAddr>`) is an explicit loopback reverse proxy
-/// (`127.0.0.1` / `::1`) (`SEC-P4S5-07`, `SEC-P4S5-CODE-01`). Untrusted `X-Forwarded-For` headers
-/// from non-loopback peers or spoofed left-side hops are ignored!
+/// when the direct TCP peer socket (`ConnectInfo<SocketAddr>`) is either a loopback reverse proxy
+/// (`127.0.0.1` / `::1`) OR matches the explicit opt-in single pinned `trusted_proxy_ip`
+/// (`SEC-P4S5-07`, `SEC-P4S5-CODE-01`, `SEC-P5S1-02`, `OPS-P5S1-04`). Untrusted `X-Forwarded-For`
+/// headers from any other peer or spoofed left-side hops are ignored!
 fn extract_public_discovery_ip_key(
     headers: &HeaderMap,
     connect_info: Option<ConnectInfo<SocketAddr>>,
+    trusted_proxy_ip: Option<IpAddr>,
 ) -> String {
     match connect_info {
-        Some(ConnectInfo(addr)) if addr.ip().is_loopback() => {
+        Some(ConnectInfo(addr))
+            if addr.ip().is_loopback()
+                || trusted_proxy_ip.is_some_and(|trusted| trusted == addr.ip()) =>
+        {
             if let Some(xff) = headers
                 .get_all("x-forwarded-for")
                 .iter()
@@ -4126,21 +4999,31 @@ struct NostrJsonQuery {
 /// - Opt-in via `expose_public_nip05` (defaults to `false`)
 /// - Resolves ONLY `status == 'active'` non-banned members on exact `?name=<handle>`
 /// - Uniform `200 OK {"names":{}}` for missing/unknown/reserved/banned/malformed queries
-/// - Guarded by bounded volatile RAM IP rate limiter with loopback-only `X-Forwarded-For`.
+/// - Guarded by bounded volatile RAM IP rate limiter with loopback/pinned-proxy `X-Forwarded-For`.
 async fn well_known_nostr_json_handler(
     State(state): State<Arc<RelayAppState>>,
     Query(query): Query<NostrJsonQuery>,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
-    let ip_key = extract_public_discovery_ip_key(&headers, connect_info.map(|Extension(ci)| ci));
+    let ip_key = extract_public_discovery_ip_key(
+        &headers,
+        connect_info.map(|Extension(ci)| ci),
+        state.trusted_proxy_ip,
+    );
     let now = state.clock.now_unix();
     let allowed = state
         .public_discovery_ip_limiter
         .lock()
         .is_ok_and(|mut lim| lim.try_consume(&ip_key, now));
     if !allowed {
-        return auth_err(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RelayRateLimited).into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::discovery",
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RelayRateLimited,
+        )
+        .into_response();
     }
 
     let cors_headers = [(
@@ -4211,14 +5094,24 @@ async fn well_known_lnurlp_handler(
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
-    let ip_key = extract_public_discovery_ip_key(&headers, connect_info.map(|Extension(ci)| ci));
+    let ip_key = extract_public_discovery_ip_key(
+        &headers,
+        connect_info.map(|Extension(ci)| ci),
+        state.trusted_proxy_ip,
+    );
     let now = state.clock.now_unix();
     let allowed = state
         .public_discovery_ip_limiter
         .lock()
         .is_ok_and(|mut lim| lim.try_consume(&ip_key, now));
     if !allowed {
-        return auth_err(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RelayRateLimited).into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::discovery",
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RelayRateLimited,
+        )
+        .into_response();
     }
 
     let Some(ref lp) = state.config.lnurl_profile else {
@@ -4299,7 +5192,13 @@ async fn handle_put_handler(
 ) -> Response {
     let slot = raw_slot.trim().to_ascii_lowercase();
     if !matches!(slot.as_str(), "personal" | "shop") {
-        return auth_err(StatusCode::BAD_REQUEST, ErrorCode::HandleFormatInvalid).into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::handles",
+            StatusCode::BAD_REQUEST,
+            ErrorCode::HandleFormatInvalid,
+        )
+        .into_response();
     }
 
     let body_sha = sha256_hex(&body);
@@ -4315,33 +5214,58 @@ async fn handle_put_handler(
     .await
     {
         Ok(ok) => ok,
-        Err(err) => return err.into_response(),
+        Err(err) => {
+            record_nip98_auth_err(&state, "relay-server::handles", err.0);
+            return err.into_response();
+        }
     };
 
     // Decision A1 / SEC-P4S5-05: Shop handle strictly Owner (`VerifiedMerchant`) only!
     if slot == "shop" && !roles.contains(&CommunityRole::VerifiedMerchant) {
         if roles.contains(&CommunityRole::ShopManager) {
-            return auth_err(
+            return recorded_auth_err(
+                &state,
+                "relay-server::handles",
                 StatusCode::FORBIDDEN,
                 ErrorCode::MerchantManagerPayoutEditForbidden,
             )
             .into_response();
         }
         if roles.contains(&CommunityRole::CashierPos) {
-            return auth_err(
+            return recorded_auth_err(
+                &state,
+                "relay-server::handles",
                 StatusCode::FORBIDDEN,
                 ErrorCode::MerchantPosPayoutEditForbidden,
             )
             .into_response();
         }
-        return auth_err(StatusCode::FORBIDDEN, ErrorCode::RelayChannelAclDenied).into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::handles",
+            StatusCode::FORBIDDEN,
+            ErrorCode::RelayChannelAclDenied,
+        )
+        .into_response();
     }
 
     let Ok(req) = serde_json::from_slice::<HandlePutRequest>(&body) else {
-        return auth_err(StatusCode::BAD_REQUEST, ErrorCode::HandleFormatInvalid).into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::handles",
+            StatusCode::BAD_REQUEST,
+            ErrorCode::HandleFormatInvalid,
+        )
+        .into_response();
     };
     if !matches!(req.status.as_str(), "reserved_pending_backup" | "active") {
-        return auth_err(StatusCode::BAD_REQUEST, ErrorCode::HandleFormatInvalid).into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::handles",
+            StatusCode::BAD_REQUEST,
+            ErrorCode::HandleFormatInvalid,
+        )
+        .into_response();
     }
 
     let norm_handle = match normalize_and_validate_handle_for_community(
@@ -4356,7 +5280,8 @@ async fn handle_put_handler(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            return auth_err(status, err.code).into_response();
+            return recorded_auth_err(&state, "relay-server::handles", status, err.code)
+                .into_response();
         }
     };
 
@@ -4380,8 +5305,7 @@ async fn handle_put_handler(
     };
 
     let Ok(mut tx) = state.pool.begin().await else {
-        return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
-            .into_response();
+        return relay_unreachable_response(&state);
     };
 
     // 1. Atomically evict expired `reserved_pending_backup` rows first (`SEC-P4S5-04`)
@@ -4397,8 +5321,7 @@ async fn handle_put_handler(
     .is_err()
     {
         let _ = tx.rollback().await;
-        return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
-            .into_response();
+        return relay_unreachable_response(&state);
     }
 
     // 2. Check 30-day `released_handle_cooldowns` against handle_skeleton AND confusable_skeleton (`SEC-P4S5-04`, `SEC-P4S5-08`, `CR-P4S5-01`)
@@ -4417,14 +5340,19 @@ async fn handle_put_handler(
         Ok(opt) => opt,
         Err(_) => {
             let _ = tx.rollback().await;
-            return relay_unreachable_response();
+            return relay_unreachable_response(&state);
         }
     };
     if let Some(prior_pk) = cooldown_hit {
         if prior_pk != caller_pk && !caller_is_owner_or_board {
             let _ = tx.rollback().await;
-            return auth_err(StatusCode::CONFLICT, ErrorCode::HandleReservedOrImpersonation)
-                .into_response();
+            return recorded_auth_err(
+                &state,
+                "relay-server::handles",
+                StatusCode::CONFLICT,
+                ErrorCode::HandleReservedOrImpersonation,
+            )
+            .into_response();
         }
     }
 
@@ -4441,14 +5369,20 @@ async fn handle_put_handler(
         Ok(opt) => opt.map(|r| (r.get("pubkey_hex64"), r.get("profile_slot"))),
         Err(_) => {
             let _ = tx.rollback().await;
-            return relay_unreachable_response();
+            return relay_unreachable_response(&state);
         }
     };
 
     if let Some((owner_pk, owner_slot)) = collision_owner {
         if owner_pk != caller_pk || owner_slot != slot {
             let _ = tx.rollback().await;
-            return auth_err(StatusCode::CONFLICT, ErrorCode::HandleAlreadyTaken).into_response();
+            return recorded_auth_err(
+                &state,
+                "relay-server::handles",
+                StatusCode::CONFLICT,
+                ErrorCode::HandleAlreadyTaken,
+            )
+            .into_response();
         }
     }
 
@@ -4466,7 +5400,7 @@ async fn handle_put_handler(
         Ok(rows) => rows,
         Err(_) => {
             let _ = tx.rollback().await;
-            return relay_unreachable_response();
+            return relay_unreachable_response(&state);
         }
     };
     for row in confusable_rows {
@@ -4480,7 +5414,7 @@ async fn handle_put_handler(
             Ok(parsed) => parsed,
             Err(_) => {
                 let _ = tx.rollback().await;
-                return relay_unreachable_response();
+                return relay_unreachable_response(&state);
             }
         };
         let other_is_privileged = other_roles
@@ -4488,8 +5422,13 @@ async fn handle_put_handler(
             .any(|r| r.is_steward() || *r == CommunityRole::VerifiedMerchant);
         if other_is_privileged {
             let _ = tx.rollback().await;
-            return auth_err(StatusCode::CONFLICT, ErrorCode::HandleReservedOrImpersonation)
-                .into_response();
+            return recorded_auth_err(
+                &state,
+                "relay-server::handles",
+                StatusCode::CONFLICT,
+                ErrorCode::HandleReservedOrImpersonation,
+            )
+            .into_response();
         }
     }
 
@@ -4508,7 +5447,7 @@ async fn handle_put_handler(
         Ok(opt) => opt,
         Err(_) => {
             let _ = tx.rollback().await;
-            return relay_unreachable_response();
+            return relay_unreachable_response(&state);
         }
     };
 
@@ -4531,15 +5470,25 @@ async fn handle_put_handler(
             // SEC-P4S5-CODE-04: Reject `active -> reserved_pending_backup` downgrade (prevents 30d cooldown bypass!)
             if old_status == "active" && req.status == "reserved_pending_backup" {
                 let _ = tx.rollback().await;
-                return auth_err(StatusCode::CONFLICT, ErrorCode::HandleFormatInvalid)
-                    .into_response();
+                return recorded_auth_err(
+                    &state,
+                    "relay-server::handles",
+                    StatusCode::CONFLICT,
+                    ErrorCode::HandleFormatInvalid,
+                )
+                .into_response();
             }
 
             if old_norm != norm_handle {
                 if caller_is_probation_only {
                     let _ = tx.rollback().await;
-                    return auth_err(StatusCode::FORBIDDEN, ErrorCode::RelayRateLimited)
-                        .into_response();
+                    return recorded_auth_err(
+                        &state,
+                        "relay-server::handles",
+                        StatusCode::FORBIDDEN,
+                        ErrorCode::RelayRateLimited,
+                    )
+                    .into_response();
                 }
                 let rolling_window = (30 * SECONDS_PER_DAY) as i64;
                 let within_window = old_last_renamed.is_some_and(|ts| {
@@ -4549,8 +5498,13 @@ async fn handle_put_handler(
                 let effective_count = if within_window { old_count } else { 0 };
                 if effective_count >= i64::from(MAX_HANDLE_RENAMES_PER_30D) {
                     let _ = tx.rollback().await;
-                    return auth_err(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RelayRateLimited)
-                        .into_response();
+                    return recorded_auth_err(
+                        &state,
+                        "relay-server::handles",
+                        StatusCode::TOO_MANY_REQUESTS,
+                        ErrorCode::RelayRateLimited,
+                    )
+                    .into_response();
                 }
                 if caller_is_privileged {
                     let cooldown_until =
@@ -4569,11 +5523,7 @@ async fn handle_put_handler(
                     .is_err()
                     {
                         let _ = tx.rollback().await;
-                        return auth_err(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            ErrorCode::RelayUnreachable,
-                        )
-                        .into_response();
+                        return relay_unreachable_response(&state);
                     }
                 }
                 if sqlx::query(
@@ -4586,11 +5536,7 @@ async fn handle_put_handler(
                 .is_err()
                 {
                     let _ = tx.rollback().await;
-                    return auth_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        ErrorCode::RelayUnreachable,
-                    )
-                    .into_response();
+                    return relay_unreachable_response(&state);
                 }
                 (effective_count + 1, Some(now), old_created)
             } else {
@@ -4604,11 +5550,7 @@ async fn handle_put_handler(
                 .is_err()
                 {
                     let _ = tx.rollback().await;
-                    return auth_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        ErrorCode::RelayUnreachable,
-                    )
-                    .into_response();
+                    return relay_unreachable_response(&state);
                 }
                 (old_count, old_last_renamed, old_created)
             }
@@ -4641,7 +5583,13 @@ async fn handle_put_handler(
     .is_err()
     {
         let _ = tx.rollback().await;
-        return auth_err(StatusCode::CONFLICT, ErrorCode::HandleAlreadyTaken).into_response();
+        return recorded_auth_err(
+            &state,
+            "relay-server::handles",
+            StatusCode::CONFLICT,
+            ErrorCode::HandleAlreadyTaken,
+        )
+        .into_response();
     }
 
     // 6. Atomic Shop `pinned_payout_target` + `payout_target_updated_at_unix` update ONLY when changed (`CR-P4S5-05`)
@@ -4657,7 +5605,7 @@ async fn handle_put_handler(
             Ok(opt) => opt.flatten(),
             Err(_) => {
                 let _ = tx.rollback().await;
-                return relay_unreachable_response();
+                return relay_unreachable_response(&state);
             }
         };
         if current_pin.as_deref() != Some(canonical_target.as_str())
@@ -4674,13 +5622,12 @@ async fn handle_put_handler(
             .is_err()
         {
             let _ = tx.rollback().await;
-            return relay_unreachable_response();
+            return relay_unreachable_response(&state);
         }
     }
 
     if tx.commit().await.is_err() {
-        return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
-            .into_response();
+        return relay_unreachable_response(&state);
     }
 
     let active_lud16 = if req.status == "active" {
@@ -4856,6 +5803,15 @@ async fn pos_display_create_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if !state.feature_flags.pos_display_enabled() {
+        state
+            .metrics
+            .record_error("relay-server::pos_display", ErrorCode::RelayUnreachable);
+        return pos_display_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        );
+    }
     let body_sha = sha256_hex(&body);
     let (caller_pk, _roles) = match authenticate_nip98_for_origin(
         &headers,
@@ -4868,12 +5824,25 @@ async fn pos_display_create_handler(
     .await
     {
         Ok(ok) => ok,
-        Err(err) => return attach_pos_display_headers(err.into_response()),
+        Err(err) => {
+            state.metrics.record_error(
+                "relay-server::pos_display",
+                if err.0 == StatusCode::FORBIDDEN {
+                    ErrorCode::RelayMembershipDenied
+                } else if err.0 == StatusCode::TOO_MANY_REQUESTS {
+                    ErrorCode::RelayRateLimited
+                } else {
+                    ErrorCode::RelayAuthChallengeFailed
+                },
+            );
+            return attach_pos_display_headers(err.into_response());
+        }
     };
 
     let shop_pubkey = match state.resolve_active_pos_shop_pubkey(&caller_pk).await {
         Ok(pk) => pk,
         Err(code) => {
+            state.metrics.record_error("relay-server::pos_display", code);
             let status = if code == ErrorCode::RelayUnreachable {
                 StatusCode::SERVICE_UNAVAILABLE
             } else {
@@ -5006,6 +5975,9 @@ async fn pos_display_create_handler(
             fiat_major: req.fiat_major,
         },
     );
+    state
+        .metrics
+        .set_pos_display_active_sessions(store.sessions.len() as i64);
 
     pos_display_json_response(
         StatusCode::CREATED,
@@ -5024,13 +5996,29 @@ async fn pos_display_get_handler(
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
-    let ip_key = extract_public_discovery_ip_key(&headers, connect_info.map(|Extension(ci)| ci));
+    if !state.feature_flags.pos_display_enabled() {
+        state
+            .metrics
+            .record_error("relay-server::pos_display", ErrorCode::RelayUnreachable);
+        return pos_display_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        );
+    }
+    let ip_key = extract_public_discovery_ip_key(
+        &headers,
+        connect_info.map(|Extension(ci)| ci),
+        state.trusted_proxy_ip,
+    );
     let now = state.clock.now_unix();
     let allowed = state
         .pos_display_ip_limiter
         .lock()
         .is_ok_and(|mut lim| lim.try_consume(&ip_key, now));
     if !allowed {
+        state
+            .metrics
+            .record_error("relay-server::pos_display", ErrorCode::RelayRateLimited);
         return pos_display_error_response(
             StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::RelayRateLimited,
@@ -5088,7 +6076,13 @@ async fn pos_display_get_handler(
     {
         if let Ok(mut store) = state.pos_display_sessions.lock() {
             store.sessions.remove(&token);
+            state
+                .metrics
+                .set_pos_display_active_sessions(store.sessions.len() as i64);
         }
+        state
+            .metrics
+            .record_error("relay-server::pos_display", ErrorCode::WalletInvoiceExpired);
         return pos_display_uniform_not_found();
     }
 
@@ -5113,6 +6107,15 @@ async fn pos_display_settle_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if !state.feature_flags.pos_display_enabled() {
+        state
+            .metrics
+            .record_error("relay-server::pos_display", ErrorCode::RelayUnreachable);
+        return pos_display_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        );
+    }
     let body_sha = sha256_hex(&body);
     let expected_path = format!("/api/v1/pos-display/sessions/{token}/settle");
     let (caller_pk, _roles) = match authenticate_nip98_for_origin(
@@ -5195,6 +6198,15 @@ async fn pos_display_delete_handler(
     Path(token): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    if !state.feature_flags.pos_display_enabled() {
+        state
+            .metrics
+            .record_error("relay-server::pos_display", ErrorCode::RelayUnreachable);
+        return pos_display_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        );
+    }
     let expected_path = format!("/api/v1/pos-display/sessions/{token}");
     let (caller_pk, _roles) = match authenticate_nip98_for_origin(
         &headers,
@@ -5249,6 +6261,9 @@ async fn pos_display_delete_handler(
         return pos_display_uniform_not_found();
     }
     store.sessions.remove(&token);
+    state
+        .metrics
+        .set_pos_display_active_sessions(store.sessions.len() as i64);
 
     (StatusCode::NO_CONTENT, pos_display_security_headers()).into_response()
 }

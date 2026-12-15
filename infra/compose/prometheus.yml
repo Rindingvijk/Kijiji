@@ -1,0 +1,22 @@
+# Project_Communty_App — Sovereign Prometheus Configuration (Managed Relay-in-a-Box)
+# Scrapes zero-PII internal `/metrics` strictly over isolated `ops_net` (`internal: true`).
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts/slo_rules.yml
+
+scrape_configs:
+  - job_name: relay-server
+    metrics_path: /metrics
+    scrape_timeout: 10s
+    static_configs:
+      - targets:
+          - relay-server:9090
+
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - 127.0.0.1:9090

@@ -205,3 +205,16 @@ test("Blocks workflows case-variants, real secrets even in tests/fixtures, rule 
   const malformed = handleRawStdin("{bad-json", {});
   assert.equal(malformed.decision, "deny");
 });
+
+test("SessionStart emits Phase 5 Active banner with HITL/Go-Live guard summary", () => {
+  const start = evaluateHookPayload({ hookEventName: "SessionStart", workspacePaths: [ROOT] }, {});
+  assert.ok(Array.isArray(start.injectSteps) && start.injectSteps.length === 1);
+  const msg = start.injectSteps[0]?.systemMessage?.systemMessage;
+  assert.equal(typeof msg, "string");
+  assert.match(
+    msg,
+    /^Phase 5 Active \(Phases 0–4 & ADR-0001\.\.ADR-0005 Signed Off; Tier-1 HITL & Prod Go-Live Human-gated\)\./
+  );
+  assert.match(msg, /Blast-Radius Default-Deny guard enabled/);
+  assert.doesNotMatch(msg, /\bPhase 4 Active\b/);
+});

@@ -4,7 +4,7 @@ This file mirrors and reinforces `AGENTS.md` for Gemini CLI and Antigravity dire
 
 ## Core Directives
 
-1. **Follow `AGENTS.md` First:** All invariants in `AGENTS.md`—Phase 4 Accepted-ADR implementation scope, Tier-1 protected paths (`docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md`), `author != verifier` separation, least-privilege roles, and structured handoffs—apply unconditionally.
+1. **Follow `AGENTS.md` First:** All invariants in `AGENTS.md`—Phase 5 Accepted-ADR & operational-readiness scope, Tier-1 protected paths (`docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md`), `author != verifier` separation, least-privilege roles, and structured handoffs—apply unconditionally.
 2. **Use Modern Antigravity Primitives:**
    - Repeatable procedures live in `.agents/skills/<name>/SKILL.md` (invoked as `/<name>`), **not** deprecated `.agents/workflows/*.md`.
    - Role personas live in `.agents/agents/<name>.md` with explicit `tools` declarations.

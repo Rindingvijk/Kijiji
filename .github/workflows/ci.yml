@@ -46,6 +46,9 @@ jobs:
       - name: Run production FFI export-table parser self-tests (QA-FT2-06)
         run: node --test scripts/check_prod_ffi_exports.test.mjs
 
+      - name: Run Web CSP & Caddy edge security verifier self-tests (QA-P5S1-01)
+        run: node --test scripts/verify_web_sri_and_csp.test.mjs
+
       - name: Run portable governance, rule-cap, secret, DAG-03 & SHA-pin checks
         env:
           CI_EVENT_NAME: ${{ github.event_name }}

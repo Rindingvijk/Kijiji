@@ -1,0 +1,252 @@
+# Project_Communty_App — Stage-2 Pillar R3.3 PII/Secret Redaction OTLP Collector (`ADR-0005` §4 #6)
+# Runs strictly inside internal `ops_net` (zero host ports). Independently scrubs ALL 16 Pillar R3.3
+# deny-list classes (mirroring `crates/core-redaction`) across `attributes`, `resource.attributes`,
+# string `body`, and map `body` before forwarding structured telemetry to VictoriaLogs (`30d` retention).
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 5s
+    limit_mib: 192
+    spike_limit_mib: 48
+
+  # Stage-2 Defense-in-Depth R3.3 Redaction Processor (all 16 deny-list classes, case-insensitive)
+  transform/r3_redaction:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          # -----------------------------------------------------------------
+          # 0. Drop ALL 16 R3.3 sensitive keys case-insensitively across
+          #    log attributes, resource attributes, and structured map bodies
+          #    (including dotted OTel semantic conventions such as
+          #    `http.request.header.authorization` or `user.email`).
+          # -----------------------------------------------------------------
+          - 'delete_matching_keys(attributes, "(?i)^(?:.*\\.)?(mnemonic|seed_phrase|wallet_seed|bip39|spark_key|spark_share|spark_recovery_bundle|recovery_bundle|nsec|ncryptsec|privkey|private_key|secret_key|passphrase|spend_pin|nip42_challenge|nip42_sig|nip98_auth|auth_challenge|kind_22242|kind_27235|authorization|x-nostr-auth|x_nostr_auth|x-delete-token|x_delete_token|cookie|set-cookie|set_cookie|api_key|api-key|bolt11|invoice|preimage|payment_memo|pay_memo|zap_comment|zap_note|zap_request|kind_9734|kind_9735|lnurl|lnurl_callback|lnurl_secret|invite_code|claim_code|pairing_code|pos_pairing|pos_display_token|pos_session_token|pos_display_url|delegation_token|transfer_code|address_transfer|fcm_token|apns_token|up_endpoint|unifiedpush_endpoint|push_token|device_token|lat|lon|lng|latitude|longitude|gps_lat|gps_lon|geohash|geo_coords|exif|iptc|xmp_meta|gps_ifd|dm_body|dm_ciphertext|nip17|nip59_payload|homework_body|nip78|learner_progress|reporter_pubkey|report_note|blind_hmac_secret|hmac_bucket_key|nip56_reporter|email|phone|legal_name|full_name|home_address|baby_dob|birthdate|national_id|lud16|nip05|lightning_address|profile_about|picture_url|banner_url|client_ip|remote_ip|remote_addr|source_ip|x-forwarded-for|x_forwarded_for|x-real-ip|x_real_ip|ipv4|ipv6|ip_address|ip|client\\.address|network\\.peer\\.address|nwc_uri|nwc_secret|walletconnect|nip47)$")'
+          - 'delete_matching_keys(resource.attributes, "(?i)^(?:.*\\.)?(mnemonic|seed_phrase|wallet_seed|bip39|spark_key|spark_share|spark_recovery_bundle|recovery_bundle|nsec|ncryptsec|privkey|private_key|secret_key|passphrase|spend_pin|nip42_challenge|nip42_sig|nip98_auth|auth_challenge|kind_22242|kind_27235|authorization|x-nostr-auth|x_nostr_auth|x-delete-token|x_delete_token|cookie|set-cookie|set_cookie|api_key|api-key|bolt11|invoice|preimage|payment_memo|pay_memo|zap_comment|zap_note|zap_request|kind_9734|kind_9735|lnurl|lnurl_callback|lnurl_secret|invite_code|claim_code|pairing_code|pos_pairing|pos_display_token|pos_session_token|pos_display_url|delegation_token|transfer_code|address_transfer|fcm_token|apns_token|up_endpoint|unifiedpush_endpoint|push_token|device_token|lat|lon|lng|latitude|longitude|gps_lat|gps_lon|geohash|geo_coords|exif|iptc|xmp_meta|gps_ifd|dm_body|dm_ciphertext|nip17|nip59_payload|homework_body|nip78|learner_progress|reporter_pubkey|report_note|blind_hmac_secret|hmac_bucket_key|nip56_reporter|email|phone|legal_name|full_name|home_address|baby_dob|birthdate|national_id|lud16|nip05|lightning_address|profile_about|picture_url|banner_url|client_ip|remote_ip|remote_addr|source_ip|x-forwarded-for|x_forwarded_for|x-real-ip|x_real_ip|ipv4|ipv6|ip_address|ip|client\\.address|network\\.peer\\.address|nwc_uri|nwc_secret|walletconnect|nip47)$")'
+          - 'delete_matching_keys(body, "(?i)^(?:.*\\.)?(mnemonic|seed_phrase|wallet_seed|bip39|spark_key|spark_share|spark_recovery_bundle|recovery_bundle|nsec|ncryptsec|privkey|private_key|secret_key|passphrase|spend_pin|nip42_challenge|nip42_sig|nip98_auth|auth_challenge|kind_22242|kind_27235|authorization|x-nostr-auth|x_nostr_auth|x-delete-token|x_delete_token|cookie|set-cookie|set_cookie|api_key|api-key|bolt11|invoice|preimage|payment_memo|pay_memo|zap_comment|zap_note|zap_request|kind_9734|kind_9735|lnurl|lnurl_callback|lnurl_secret|invite_code|claim_code|pairing_code|pos_pairing|pos_display_token|pos_session_token|pos_display_url|delegation_token|transfer_code|address_transfer|fcm_token|apns_token|up_endpoint|unifiedpush_endpoint|push_token|device_token|lat|lon|lng|latitude|longitude|gps_lat|gps_lon|geohash|geo_coords|exif|iptc|xmp_meta|gps_ifd|dm_body|dm_ciphertext|nip17|nip59_payload|homework_body|nip78|learner_progress|reporter_pubkey|report_note|blind_hmac_secret|hmac_bucket_key|nip56_reporter|email|phone|legal_name|full_name|home_address|baby_dob|birthdate|national_id|lud16|nip05|lightning_address|profile_about|picture_url|banner_url|client_ip|remote_ip|remote_addr|source_ip|x-forwarded-for|x_forwarded_for|x-real-ip|x_real_ip|ipv4|ipv6|ip_address|ip|client\\.address|network\\.peer\\.address|nwc_uri|nwc_secret|walletconnect|nip47)$") where IsMap(body)'
+
+          # -----------------------------------------------------------------
+          # 1. Class 1: BIP-39 mnemonics & raw wallet seeds
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)(?:mnemonic|seed_phrase|wallet_seed)\\s*[:=]\\s*[^\\r\\n\"'']+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(?:mnemonic|seed_phrase|wallet_seed)\\s*[:=]\\s*[^\\r\\n\"'']+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)(?:mnemonic|seed_phrase|wallet_seed)\\s*[:=]\\s*[^\\r\\n\"'']+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)(?:mnemonic|seed_phrase|wallet_seed)\\s*[:=]\\s*[^\\r\\n\"'']+", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 2. Class 2: Spark key shares & recovery bundles
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)\\bspark1[02-9ac-hj-np-z]{6,}", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)\\bspark1[02-9ac-hj-np-z]{6,}", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)\\bspark1[02-9ac-hj-np-z]{6,}", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)\\bspark1[02-9ac-hj-np-z]{6,}", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)spark_(?:share|recovery_bundle)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)spark_(?:share|recovery_bundle)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)spark_(?:share|recovery_bundle)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)spark_(?:share|recovery_bundle)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 3. Class 3: Nostr private keys (`nsec1`, `ncryptsec1`), PINs, passphrases
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)\\bnsec1[0-9a-z]{20,}", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)\\bnsec1[0-9a-z]{20,}", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)\\bnsec1[0-9a-z]{20,}", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)\\bnsec1[0-9a-z]{20,}", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)\\bncryptsec1[0-9a-z]{20,}", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)\\bncryptsec1[0-9a-z]{20,}", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)\\bncryptsec1[0-9a-z]{20,}", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)\\bncryptsec1[0-9a-z]{20,}", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)(?:passphrase|spend_pin|privkey|private_key|secret_key)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(?:passphrase|spend_pin|privkey|private_key|secret_key)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)(?:passphrase|spend_pin|privkey|private_key|secret_key)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)(?:passphrase|spend_pin|privkey|private_key|secret_key)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 4. Class 4: HTTP Authorization (Bearer/Basic/Nostr/Digest/Token),
+          #    X-Nostr-Auth & X-Delete-Token headers
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)Authorization\\s*[:=]\\s*(?:(?:Bearer|Basic|Nostr|Digest|Token)\\s+)?[^\\s,;\"'']+", "Authorization: <REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)Authorization\\s*[:=]\\s*(?:(?:Bearer|Basic|Nostr|Digest|Token)\\s+)?[^\\s,;\"'']+", "Authorization: <REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)Authorization\\s*[:=]\\s*(?:(?:Bearer|Basic|Nostr|Digest|Token)\\s+)?[^\\s,;\"'']+", "Authorization: <REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)Authorization\\s*[:=]\\s*(?:(?:Bearer|Basic|Nostr|Digest|Token)\\s+)?[^\\s,;\"'']+", "Authorization: <REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer <REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer <REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer <REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer <REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)X-Nostr-Auth\\s*[:=]\\s*[^\\s,;\"'']+", "X-Nostr-Auth: <REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)X-Nostr-Auth\\s*[:=]\\s*[^\\s,;\"'']+", "X-Nostr-Auth: <REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)X-Nostr-Auth\\s*[:=]\\s*[^\\s,;\"'']+", "X-Nostr-Auth: <REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)X-Nostr-Auth\\s*[:=]\\s*[^\\s,;\"'']+", "X-Nostr-Auth: <REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)X-Delete-Token\\s*[:=]\\s*[^\\s,;\"'']+", "X-Delete-Token: <REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)X-Delete-Token\\s*[:=]\\s*[^\\s,;\"'']+", "X-Delete-Token: <REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)X-Delete-Token\\s*[:=]\\s*[^\\s,;\"'']+", "X-Delete-Token: <REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)X-Delete-Token\\s*[:=]\\s*[^\\s,;\"'']+", "X-Delete-Token: <REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 5. Classes 4, 5, 11, 12, 13: Sensitive Nostr JSON event envelopes
+          #    (NIP-42 22242, NIP-98 27235, NIP-57 9734/9735, NIP-17/59 1059/14/13,
+          #    NIP-78 30078, NIP-56 1984)
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "\\{[^{}]*\"kind\"\\s*:\\s*(?:22242|27235|9734|9735|1059|14|13|30078|1984)\\b[^{}]*\\}", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "\\{[^{}]*\"kind\"\\s*:\\s*(?:22242|27235|9734|9735|1059|14|13|30078|1984)\\b[^{}]*\\}", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "\\{[^{}]*\"kind\"\\s*:\\s*(?:22242|27235|9734|9735|1059|14|13|30078|1984)\\b[^{}]*\\}", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "\\{[^{}]*\"kind\"\\s*:\\s*(?:22242|27235|9734|9735|1059|14|13|30078|1984)\\b[^{}]*\\}", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "\"kind\"\\s*:\\s*(?:22242|27235|9734|9735|1059|14|13|30078|1984)\\b", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "\"kind\"\\s*:\\s*(?:22242|27235|9734|9735|1059|14|13|30078|1984)\\b", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "\"kind\"\\s*:\\s*(?:22242|27235|9734|9735|1059|14|13|30078|1984)\\b", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "\"kind\"\\s*:\\s*(?:22242|27235|9734|9735|1059|14|13|30078|1984)\\b", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 6. Class 5: Amount-bearing AND amountless BOLT11 invoices & preimages
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)\\bln(?:bc|tb|bcrt)(?:[0-9]+[munp])?1[0-9a-z]{20,}", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)\\bln(?:bc|tb|bcrt)(?:[0-9]+[munp])?1[0-9a-z]{20,}", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)\\bln(?:bc|tb|bcrt)(?:[0-9]+[munp])?1[0-9a-z]{20,}", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)\\bln(?:bc|tb|bcrt)(?:[0-9]+[munp])?1[0-9a-z]{20,}", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)preimage\\s*[:=]\\s*[0-9a-f]{16,}", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)preimage\\s*[:=]\\s*[0-9a-f]{16,}", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)preimage\\s*[:=]\\s*[0-9a-f]{16,}", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)preimage\\s*[:=]\\s*[0-9a-f]{16,}", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 7. Class 6: LNURL bech32 strings & `.well-known/lnurlp/` endpoints
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)\\blnurl1[0-9a-z]{16,}", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)\\blnurl1[0-9a-z]{16,}", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)\\blnurl1[0-9a-z]{16,}", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)\\blnurl1[0-9a-z]{16,}", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)/\\.well-known/lnurlp/[^\\s\"''<>]+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)/\\.well-known/lnurlp/[^\\s\"''<>]+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)/\\.well-known/lnurlp/[^\\s\"''<>]+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)/\\.well-known/lnurlp/[^\\s\"''<>]+", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 8. Class 7: Capability tokens (`pos_`/`pair_`/`del_`/`inv_`/`xfer_`),
+          #    invite / POS pairing codes & `nostr+community://` invite URIs
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)\\b(?:pos|pair|del|inv|xfer)_[0-9a-f]{16,}", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)\\b(?:pos|pair|del|inv|xfer)_[0-9a-f]{16,}", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)\\b(?:pos|pair|del|inv|xfer)_[0-9a-f]{16,}", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)\\b(?:pos|pair|del|inv|xfer)_[0-9a-f]{16,}", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)(?:invite_code|pos_pair|pairing_code|delegation_token)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(?:invite_code|pos_pair|pairing_code|delegation_token)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)(?:invite_code|pos_pair|pairing_code|delegation_token)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)(?:invite_code|pos_pair|pairing_code|delegation_token)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)nostr\\+community://[^\\s\"''<>]+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)nostr\\+community://[^\\s\"''<>]+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)nostr\\+community://[^\\s\"''<>]+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)nostr\\+community://[^\\s\"''<>]+", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 9. Class 8: Push device registration tokens (FCM/APNs/UnifiedPush)
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)(?:fcm_token|apns_token|up_endpoint|unifiedpush_endpoint|push_token|device_token)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(?:fcm_token|apns_token|up_endpoint|unifiedpush_endpoint|push_token|device_token)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)(?:fcm_token|apns_token|up_endpoint|unifiedpush_endpoint|push_token|device_token)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)(?:fcm_token|apns_token|up_endpoint|unifiedpush_endpoint|push_token|device_token)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 10. Class 9: Zero-GPS URIs, map links & raw lat/lon/geohash
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)\\bgeo:-?\\d{1,2}\\.\\d+,-?\\d{1,3}\\.\\d+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)\\bgeo:-?\\d{1,2}\\.\\d+,-?\\d{1,3}\\.\\d+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)\\bgeo:-?\\d{1,2}\\.\\d+,-?\\d{1,3}\\.\\d+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)\\bgeo:-?\\d{1,2}\\.\\d+,-?\\d{1,3}\\.\\d+", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)https?://(?:www\\.)?(?:maps\\.google\\.com|google\\.com/maps|goo\\.gl/maps|openstreetmap\\.org/#map=)[^\\s\"''<>]+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)https?://(?:www\\.)?(?:maps\\.google\\.com|google\\.com/maps|goo\\.gl/maps|openstreetmap\\.org/#map=)[^\\s\"''<>]+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)https?://(?:www\\.)?(?:maps\\.google\\.com|google\\.com/maps|goo\\.gl/maps|openstreetmap\\.org/#map=)[^\\s\"''<>]+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)https?://(?:www\\.)?(?:maps\\.google\\.com|google\\.com/maps|goo\\.gl/maps|openstreetmap\\.org/#map=)[^\\s\"''<>]+", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)(?:latitude|longitude|geohash)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(?:latitude|longitude|geohash)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)(?:latitude|longitude|geohash)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)(?:latitude|longitude|geohash)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 11. Class 10: Photo EXIF / IPTC / XMP metadata markers
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)(?:gpslatitude|gpslongitude|<x:xmpmeta[^>]*>|iptc:[^\\s,;\"'']+)", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(?:gpslatitude|gpslongitude|<x:xmpmeta[^>]*>|iptc:[^\\s,;\"'']+)", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)(?:gpslatitude|gpslongitude|<x:xmpmeta[^>]*>|iptc:[^\\s,;\"'']+)", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)(?:gpslatitude|gpslongitude|<x:xmpmeta[^>]*>|iptc:[^\\s,;\"'']+)", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 12. Class 13: NIP-56 reporter pubkeys & blind HMAC bucket secrets
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)(?:reporter_pubkey|blind_hmac_secret|hmac_bucket_key)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(?:reporter_pubkey|blind_hmac_secret|hmac_bucket_key)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)(?:reporter_pubkey|blind_hmac_secret|hmac_bucket_key)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)(?:reporter_pubkey|blind_hmac_secret|hmac_bucket_key)\\s*[:=]\\s*[^\\s,;\"'']+", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 13. Class 16: NIP-47 NWC URIs & shared secrets
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)nostr\\+walletconnect://[^\\s\"''<>]+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)nostr\\+walletconnect://[^\\s\"''<>]+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)nostr\\+walletconnect://[^\\s\"''<>]+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)nostr\\+walletconnect://[^\\s\"''<>]+", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)nwc_secret\\s*[:=]\\s*[^\\s,;\"''&]+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)nwc_secret\\s*[:=]\\s*[^\\s,;\"''&]+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)nwc_secret\\s*[:=]\\s*[^\\s,;\"''&]+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)nwc_secret\\s*[:=]\\s*[^\\s,;\"''&]+", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 14. Class 14: Member personal PII (emails, phones, NIP-05 lookups,
+          #     LUD-16, legal names, home addresses, baby DOBs)
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)/\\.well-known/nostr\\.json\\?name=[^\\s\"''<>]+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)/\\.well-known/nostr\\.json\\?name=[^\\s\"''<>]+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)/\\.well-known/nostr\\.json\\?name=[^\\s\"''<>]+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)/\\.well-known/nostr\\.json\\?name=[^\\s\"''<>]+", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "(?i)(?:lud16|nip05|legal_name|home_address|baby_dob)\\s*[:=]\\s*[^\\r\\n,;\"'']+", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(?:lud16|nip05|legal_name|home_address|baby_dob)\\s*[:=]\\s*[^\\r\\n,;\"'']+", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)(?:lud16|nip05|legal_name|home_address|baby_dob)\\s*[:=]\\s*[^\\r\\n,;\"'']+", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)(?:lud16|nip05|legal_name|home_address|baby_dob)\\s*[:=]\\s*[^\\r\\n,;\"'']+", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "\\+[1-9][0-9\\s\\-]{7,15}", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "\\+[1-9][0-9\\s\\-]{7,15}", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "\\+[1-9][0-9\\s\\-]{7,15}", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "\\+[1-9][0-9\\s\\-]{7,15}", "<REDACTED_R3_3>")'
+
+          # -----------------------------------------------------------------
+          # 15. Class 15: IPv6 (full, compressed `::`, IPv4-mapped) & IPv4
+          #     (IPv6 runs before IPv4 so `::ffff:x.x.x.x` is fully scrubbed
+          #     while ISO-8601 `HH:MM:SS` timestamps remain intact)
+          # -----------------------------------------------------------------
+          - 'replace_pattern(body, "(?i)(?:\\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\\b|\\b(?:[0-9a-f]{1,4}:){6}(?:\\d{1,3}\\.){3}\\d{1,3}\\b|\\b(?:[0-9a-f]{1,4}:){1,7}:(?:(?:[0-9a-f]{1,4}:){0,5}(?:[0-9a-f]{1,4}|(?:\\d{1,3}\\.){3}\\d{1,3})|[0-9a-f]{1,4})?|::(?:[0-9a-f]{1,4}:){0,5}(?:[0-9a-f]{1,4}|(?:\\d{1,3}\\.){3}\\d{1,3}))", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(?:\\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\\b|\\b(?:[0-9a-f]{1,4}:){6}(?:\\d{1,3}\\.){3}\\d{1,3}\\b|\\b(?:[0-9a-f]{1,4}:){1,7}:(?:(?:[0-9a-f]{1,4}:){0,5}(?:[0-9a-f]{1,4}|(?:\\d{1,3}\\.){3}\\d{1,3})|[0-9a-f]{1,4})?|::(?:[0-9a-f]{1,4}:){0,5}(?:[0-9a-f]{1,4}|(?:\\d{1,3}\\.){3}\\d{1,3}))", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "(?i)(?:\\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\\b|\\b(?:[0-9a-f]{1,4}:){6}(?:\\d{1,3}\\.){3}\\d{1,3}\\b|\\b(?:[0-9a-f]{1,4}:){1,7}:(?:(?:[0-9a-f]{1,4}:){0,5}(?:[0-9a-f]{1,4}|(?:\\d{1,3}\\.){3}\\d{1,3})|[0-9a-f]{1,4})?|::(?:[0-9a-f]{1,4}:){0,5}(?:[0-9a-f]{1,4}|(?:\\d{1,3}\\.){3}\\d{1,3}))", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "(?i)(?:\\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\\b|\\b(?:[0-9a-f]{1,4}:){6}(?:\\d{1,3}\\.){3}\\d{1,3}\\b|\\b(?:[0-9a-f]{1,4}:){1,7}:(?:(?:[0-9a-f]{1,4}:){0,5}(?:[0-9a-f]{1,4}|(?:\\d{1,3}\\.){3}\\d{1,3})|[0-9a-f]{1,4})?|::(?:[0-9a-f]{1,4}:){0,5}(?:[0-9a-f]{1,4}|(?:\\d{1,3}\\.){3}\\d{1,3}))", "<REDACTED_R3_3>")'
+          - 'replace_pattern(body, "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", "<REDACTED_R3_3>") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", "<REDACTED_R3_3>") where IsMap(body)'
+          - 'replace_all_patterns(attributes, "value", "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", "<REDACTED_R3_3>")'
+          - 'replace_all_patterns(resource.attributes, "value", "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", "<REDACTED_R3_3>")'
+
+  batch:
+    send_batch_size: 512
+    timeout: 5s
+
+exporters:
+  otlphttp/victorialogs:
+    logs_endpoint: http://victorialogs:9428/insert/opentelemetry/v1/logs
+    compression: gzip
+
+service:
+  telemetry:
+    logs:
+      level: warn
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/r3_redaction, batch]
+      exporters: [otlphttp/victorialogs]

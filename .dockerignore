@@ -1,0 +1,27 @@
+# Default-deny Docker build context (OPS-P5S1-02)
+# Excludes target/, .git/, apps/, docs/, .agents/, and local secrets by default.
+*
+
+# Explicitly allow ONLY Rust workspace inputs required by infra/relay/Dockerfile
+# and infra/pdf-sandbox/Dockerfile
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!services/
+!services/**
+!migrations/
+!migrations/**
+!tests/
+!tests/**
+
+# Re-exclude nested build outputs, environment secrets, local SQLite DBs & private keys
+**/target
+**/target/**
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/*.pem
+**/*.key

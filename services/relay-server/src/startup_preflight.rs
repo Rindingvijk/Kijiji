@@ -17,6 +17,7 @@ use core_types::{
     MERCHANT_DISCOUNT_MAX_EXPIRY_SECONDS, MERCHANT_MAX_ACTIVE_DISCOUNTS, NIP42_MAX_SKEW_SECONDS,
     REQUIRED_SUPPORTED_NIPS,
 };
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Default minimum LNURL-pay sendable amount (`1_000` msat = 1 sat, `SEC-P4S6-SPEC-06`).
 pub const DEFAULT_LNURL_MIN_SENDABLE_MSATS: u64 = 1_000;
@@ -52,6 +53,326 @@ pub struct ParsedLnurlEnv {
     pub profile: Option<CommunityLnurlProfileV1>,
     pub min_sendable_msats: u64,
     pub max_sendable_msats: u64,
+}
+
+/// Complete fail-closed runtime kill-switch & feature-flag configuration (`PHASE_5_EXECUTION_PLAN.md` §2.3).
+/// Covers all 9 canonical `FF_*` flags; unset variables default safely while any invalid/empty
+/// string fails closed at boot with `ErrorCode::RelayFailClosedMisconfigured` and zero raw echo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayFeatureFlagsConfig {
+    pub blossom_uploads_enabled: bool,
+    pub int06_strict_quarantine: bool,
+    pub pos_display_enabled: bool,
+    pub merchant_discount_publish: bool,
+    pub push_bridge_enabled: bool,
+    pub classroom_federated_sync: bool,
+    pub managed_tenant_provisioning: bool,
+    pub public_nostr_scope_enabled: bool,
+    pub fiat_rate_secondary_only: bool,
+}
+
+impl Default for RelayFeatureFlagsConfig {
+    fn default() -> Self {
+        Self {
+            blossom_uploads_enabled: true,
+            int06_strict_quarantine: false,
+            pos_display_enabled: true,
+            merchant_discount_publish: true,
+            push_bridge_enabled: true,
+            classroom_federated_sync: true,
+            managed_tenant_provisioning: false,
+            public_nostr_scope_enabled: true,
+            fiat_rate_secondary_only: false,
+        }
+    }
+}
+
+/// Pure, fail-closed parser for all 9 canonical `FF_*` runtime kill-switch environment variables.
+/// - Unset (`None`) variables inherit [`RelayFeatureFlagsConfig::default`].
+/// - Set (`Some`) variables MUST be strictly `"true"` or `"false"` (case-insensitive trimmed);
+///   empty or non-boolean values fail closed (`RelayFailClosedMisconfigured`) with ZERO raw echo.
+pub fn parse_feature_flags_env_config<F: Fn(&str) -> Option<String>>(
+    get_env: F,
+    trace_id: &str,
+) -> Result<RelayFeatureFlagsConfig, DomainError> {
+    let defaults = RelayFeatureFlagsConfig::default();
+    let parse_flag =
+        |var: &'static str, default_val: bool, detail: &'static str| -> Result<bool, DomainError> {
+            match get_env(var) {
+                None => Ok(default_val),
+                Some(raw) => parse_strict_bool(&raw, detail, trace_id),
+            }
+        };
+
+    Ok(RelayFeatureFlagsConfig {
+        blossom_uploads_enabled: parse_flag(
+            "FF_BLOSSOM_UPLOADS_ENABLED",
+            defaults.blossom_uploads_enabled,
+            "FF_BLOSSOM_UPLOADS_ENABLED must be strictly 'true' or 'false'",
+        )?,
+        int06_strict_quarantine: parse_flag(
+            "FF_INT06_STRICT_QUARANTINE",
+            defaults.int06_strict_quarantine,
+            "FF_INT06_STRICT_QUARANTINE must be strictly 'true' or 'false'",
+        )?,
+        pos_display_enabled: parse_flag(
+            "FF_POS_DISPLAY_ENABLED",
+            defaults.pos_display_enabled,
+            "FF_POS_DISPLAY_ENABLED must be strictly 'true' or 'false'",
+        )?,
+        merchant_discount_publish: parse_flag(
+            "FF_MERCHANT_DISCOUNT_PUBLISH",
+            defaults.merchant_discount_publish,
+            "FF_MERCHANT_DISCOUNT_PUBLISH must be strictly 'true' or 'false'",
+        )?,
+        push_bridge_enabled: parse_flag(
+            "FF_PUSH_BRIDGE_ENABLED",
+            defaults.push_bridge_enabled,
+            "FF_PUSH_BRIDGE_ENABLED must be strictly 'true' or 'false'",
+        )?,
+        classroom_federated_sync: parse_flag(
+            "FF_CLASSROOM_FEDERATED_SYNC",
+            defaults.classroom_federated_sync,
+            "FF_CLASSROOM_FEDERATED_SYNC must be strictly 'true' or 'false'",
+        )?,
+        managed_tenant_provisioning: parse_flag(
+            "FF_MANAGED_TENANT_PROVISIONING",
+            defaults.managed_tenant_provisioning,
+            "FF_MANAGED_TENANT_PROVISIONING must be strictly 'true' or 'false'",
+        )?,
+        public_nostr_scope_enabled: parse_flag(
+            "FF_PUBLIC_NOSTR_SCOPE_ENABLED",
+            defaults.public_nostr_scope_enabled,
+            "FF_PUBLIC_NOSTR_SCOPE_ENABLED must be strictly 'true' or 'false'",
+        )?,
+        fiat_rate_secondary_only: parse_flag(
+            "FF_FIAT_RATE_SECONDARY_ONLY",
+            defaults.fiat_rate_secondary_only,
+            "FF_FIAT_RATE_SECONDARY_ONLY must be strictly 'true' or 'false'",
+        )?,
+    })
+}
+
+fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+}
+
+fn is_ula_ipv6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InternalIpClass {
+    Loopback,
+    PrivateRfc1918,
+    PrivateUla,
+    Wildcard,
+    Ipv4MappedV6,
+    Disallowed,
+}
+
+fn classify_internal_ip(ip: IpAddr) -> InternalIpClass {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() || v4.octets()[0] == 0 {
+                InternalIpClass::Wildcard
+            } else if v4.is_loopback() {
+                InternalIpClass::Loopback
+            } else if is_rfc1918_ipv4(v4) {
+                InternalIpClass::PrivateRfc1918
+            } else {
+                InternalIpClass::Disallowed
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() {
+                InternalIpClass::Wildcard
+            } else if v6.is_loopback() {
+                InternalIpClass::Loopback
+            } else if v6.to_ipv4_mapped().is_some() {
+                // Explicitly block IPv4-mapped IPv6 (`::ffff:0:0/96`, e.g. `::ffff:8.8.8.8`, `::ffff:10.0.0.1`) always
+                InternalIpClass::Ipv4MappedV6
+            } else if is_ula_ipv6(v6) {
+                InternalIpClass::PrivateUla
+            } else {
+                InternalIpClass::Disallowed
+            }
+        }
+    }
+}
+
+/// Validates a single pinned reverse-proxy peer IP (`SEC-P5S1-02`, `OPS-P5S1-04`).
+/// Accepts ONLY loopback (`127.0.0.0/8`, `::1`), RFC1918 (`10/8`, `172.16/12`, `192.168/16`),
+/// or IPv6 ULA (`fc00::/7`); fails closed with zero raw echo on wildcard, public, link-local,
+/// CG-NAT, multicast, or IPv4-mapped IPv6 (`::ffff:0:0/96`) addresses.
+pub fn validate_trusted_proxy_ip(ip: IpAddr, trace_id: &str) -> Result<IpAddr, DomainError> {
+    match classify_internal_ip(ip) {
+        InternalIpClass::Loopback
+        | InternalIpClass::PrivateRfc1918
+        | InternalIpClass::PrivateUla => Ok(ip),
+        InternalIpClass::Wildcard => Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail("PCA_TRUSTED_PROXY_IP forbids wildcard/unspecified IP addresses")),
+        InternalIpClass::Ipv4MappedV6 => Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail("PCA_TRUSTED_PROXY_IP forbids IPv4-mapped IPv6 addresses")),
+        InternalIpClass::Disallowed => Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail(
+            "PCA_TRUSTED_PROXY_IP permits only a single loopback, RFC1918, or IPv6 ULA proxy IP",
+        )),
+    }
+}
+
+/// Pure, fail-closed parser for optional `PCA_TRUSTED_PROXY_IP` (`SEC-P5S1-02`, `OPS-P5S1-04`):
+/// - Unset (`None`) -> `Ok(None)` (default loopback-only `X-Forwarded-For` trust).
+/// - Empty, whitespace, CIDR (`172.29.0.0/24`), `host:port`, or non-IP -> `Err(RelayFailClosedMisconfigured)` (zero raw echo).
+/// - Single loopback (`127.0.0.0/8`, `::1`), RFC1918, or IPv6 ULA (`fc00::/7`) -> `Ok(Some(ip))`.
+/// - Wildcard (`0.0.0.0`, `0.0.0.0/8`, `::`), public routable, link-local, CG-NAT, multicast,
+///   and IPv4-mapped IPv6 (`::ffff:0:0/96`) -> REJECTED ALWAYS with zero raw echo.
+pub fn parse_trusted_proxy_ip<F: Fn(&str) -> Option<String>>(
+    get_env: F,
+    trace_id: &str,
+) -> Result<Option<IpAddr>, DomainError> {
+    let Some(raw_ip) = get_env("PCA_TRUSTED_PROXY_IP") else {
+        return Ok(None);
+    };
+
+    if raw_ip.is_empty()
+        || !raw_ip.is_ascii()
+        || raw_ip != raw_ip.trim()
+        || raw_ip.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail("PCA_TRUSTED_PROXY_IP must be a single valid IP address without whitespace"));
+    }
+
+    let ip = raw_ip.parse::<IpAddr>().map_err(|_| {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail(
+            "PCA_TRUSTED_PROXY_IP must be a single valid IPv4 or IPv6 address (no CIDR or port)",
+        )
+    })?;
+
+    validate_trusted_proxy_ip(ip, trace_id).map(Some)
+}
+
+/// Pure, fail-closed parser & bind-interface guard for optional `PCA_METRICS_BIND_ADDR` (`PHASE_5_EXECUTION_PLAN.md` §2.3):
+/// - Unset `PCA_METRICS_BIND_ADDR` -> `Ok(None)` (BYOR zero-tax default).
+/// - Empty or malformed `PCA_METRICS_BIND_ADDR` -> `Err(RelayFailClosedMisconfigured)` (zero raw echo).
+/// - Wildcard/unspecified (`0.0.0.0`, `0.0.0.0/8`, `::`) -> REJECTED ALWAYS, even if `PCA_METRICS_ALLOW_PRIVATE_BIND=true`.
+/// - Loopback (`127.0.0.0/8`, `::1`) -> ALLOWED ALWAYS.
+/// - RFC1918 (`10/8`, `172.16/12`, `192.168/16`) or IPv6 ULA (`fc00::/7`) -> ALLOWED ONLY when
+///   `PCA_METRICS_ALLOW_PRIVATE_BIND` is strictly `"true"`; rejected fail-closed otherwise.
+/// - Any other IP (public routable, link-local, CG-NAT, multicast, IPv4-mapped IPv6 `::ffff:0:0/96`) -> REJECTED ALWAYS.
+pub fn parse_metrics_bind_addr<F: Fn(&str) -> Option<String>>(
+    get_env: F,
+    trace_id: &str,
+) -> Result<Option<SocketAddr>, DomainError> {
+    let allow_private = match get_env("PCA_METRICS_ALLOW_PRIVATE_BIND") {
+        None => false,
+        Some(raw) => parse_strict_bool(
+            &raw,
+            "PCA_METRICS_ALLOW_PRIVATE_BIND must be strictly 'true' or 'false'",
+            trace_id,
+        )?,
+    };
+
+    let Some(raw_addr) = get_env("PCA_METRICS_BIND_ADDR") else {
+        return Ok(None);
+    };
+
+    if raw_addr.is_empty()
+        || !raw_addr.is_ascii()
+        || raw_addr != raw_addr.trim()
+        || raw_addr.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail("PCA_METRICS_BIND_ADDR must be a valid IP:port socket address without whitespace"));
+    }
+
+    let addr = raw_addr.parse::<SocketAddr>().map_err(|_| {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail("PCA_METRICS_BIND_ADDR must be a valid IP:port socket address")
+    })?;
+
+    match classify_internal_ip(addr.ip()) {
+        InternalIpClass::Wildcard => Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail("PCA_METRICS_BIND_ADDR forbids wildcard/unspecified bind addresses")),
+        InternalIpClass::Loopback => Ok(Some(addr)),
+        InternalIpClass::Ipv4MappedV6 => Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail("PCA_METRICS_BIND_ADDR forbids IPv4-mapped IPv6 bind addresses")),
+        InternalIpClass::PrivateRfc1918 => {
+            if allow_private {
+                Ok(Some(addr))
+            } else {
+                Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::startup_preflight",
+                    trace_id,
+                )
+                .with_detail(
+                    "PCA_METRICS_BIND_ADDR requires PCA_METRICS_ALLOW_PRIVATE_BIND=true for RFC1918 private addresses",
+                ))
+            }
+        }
+        InternalIpClass::PrivateUla => {
+            if allow_private {
+                Ok(Some(addr))
+            } else {
+                Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::startup_preflight",
+                    trace_id,
+                )
+                .with_detail(
+                    "PCA_METRICS_BIND_ADDR requires PCA_METRICS_ALLOW_PRIVATE_BIND=true for IPv6 ULA private addresses",
+                ))
+            }
+        }
+        InternalIpClass::Disallowed => Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail(
+            "PCA_METRICS_BIND_ADDR permits only loopback or (with opt-in) RFC1918/ULA private interfaces",
+        )),
+    }
 }
 
 /// Validates whole-satoshi LNURL-pay sendable bounds (`1_000 <= min <= max <= 100_000_000_000`
@@ -917,5 +1238,298 @@ mod tests {
                 .code,
             ErrorCode::RelayFailClosedMisconfigured
         );
+    }
+
+    #[test]
+    fn feature_flags_env_parser_handles_defaults_valid_toggles_and_fails_closed_without_echo() {
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        let parsed_default =
+            parse_feature_flags_env_config(|k| empty.get(k).cloned(), "t-ff-def").unwrap();
+        assert_eq!(parsed_default, RelayFeatureFlagsConfig::default());
+        assert!(parsed_default.blossom_uploads_enabled);
+        assert!(!parsed_default.int06_strict_quarantine);
+        assert!(parsed_default.pos_display_enabled);
+        assert!(parsed_default.merchant_discount_publish);
+        assert!(parsed_default.push_bridge_enabled);
+        assert!(parsed_default.classroom_federated_sync);
+        assert!(!parsed_default.managed_tenant_provisioning);
+        assert!(parsed_default.public_nostr_scope_enabled);
+        assert!(!parsed_default.fiat_rate_secondary_only);
+
+        // Toggle all 9 flags to their opposite values
+        let toggled_env = env_from_pairs(&[
+            ("FF_BLOSSOM_UPLOADS_ENABLED", "false"),
+            ("FF_INT06_STRICT_QUARANTINE", "true"),
+            ("FF_POS_DISPLAY_ENABLED", "FALSE"),
+            ("FF_MERCHANT_DISCOUNT_PUBLISH", " false "),
+            ("FF_PUSH_BRIDGE_ENABLED", "false"),
+            ("FF_CLASSROOM_FEDERATED_SYNC", "false"),
+            ("FF_MANAGED_TENANT_PROVISIONING", "TRUE"),
+            ("FF_PUBLIC_NOSTR_SCOPE_ENABLED", "false"),
+            ("FF_FIAT_RATE_SECONDARY_ONLY", " true "),
+        ]);
+        let parsed_toggled =
+            parse_feature_flags_env_config(|k| toggled_env.get(k).cloned(), "t-ff-tog").unwrap();
+        assert!(!parsed_toggled.blossom_uploads_enabled);
+        assert!(parsed_toggled.int06_strict_quarantine);
+        assert!(!parsed_toggled.pos_display_enabled);
+        assert!(!parsed_toggled.merchant_discount_publish);
+        assert!(!parsed_toggled.push_bridge_enabled);
+        assert!(!parsed_toggled.classroom_federated_sync);
+        assert!(parsed_toggled.managed_tenant_provisioning);
+        assert!(!parsed_toggled.public_nostr_scope_enabled);
+        assert!(parsed_toggled.fiat_rate_secondary_only);
+
+        // Invalid or empty values fail closed with zero secret canary echo across ALL 9 vars
+        let secret_canary = "FF_SECRET_CANARY_DO_NOT_ECHO_424242";
+        for var in [
+            "FF_BLOSSOM_UPLOADS_ENABLED",
+            "FF_INT06_STRICT_QUARANTINE",
+            "FF_POS_DISPLAY_ENABLED",
+            "FF_MERCHANT_DISCOUNT_PUBLISH",
+            "FF_PUSH_BRIDGE_ENABLED",
+            "FF_CLASSROOM_FEDERATED_SYNC",
+            "FF_MANAGED_TENANT_PROVISIONING",
+            "FF_PUBLIC_NOSTR_SCOPE_ENABLED",
+            "FF_FIAT_RATE_SECONDARY_ONLY",
+        ] {
+            for bad_val in ["", "   ", "1", "0", "yes", "no", secret_canary] {
+                let env = env_from_pairs(&[(var, bad_val)]);
+                let err = parse_feature_flags_env_config(|k| env.get(k).cloned(), "t-ff-bad")
+                    .unwrap_err();
+                assert_eq!(
+                    err.code,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "var={var} bad_val={bad_val:?}"
+                );
+                assert!(
+                    !err.safe_detail
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains(secret_canary),
+                    "safe_detail MUST NEVER echo raw env value for {var}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn metrics_bind_addr_enforces_loopback_private_opt_in_and_rejects_wildcards_public_and_v4mapped()
+    {
+        let secret_canary = "METRICS_SECRET_CANARY_999888";
+
+        // 1. Unset -> Ok(None) (BYOR zero-tax default)
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        assert_eq!(
+            parse_metrics_bind_addr(|k| empty.get(k).cloned(), "t-m-none").unwrap(),
+            None
+        );
+
+        // 2. Loopback IPv4 & IPv6 allowed WITHOUT private-bind opt-in
+        for addr in ["127.0.0.1:9090", "127.10.20.30:9101", "[::1]:9090"] {
+            let env = env_from_pairs(&[("PCA_METRICS_BIND_ADDR", addr)]);
+            let parsed = parse_metrics_bind_addr(|k| env.get(k).cloned(), "t-m-lo").unwrap();
+            assert_eq!(parsed, Some(addr.parse::<SocketAddr>().unwrap()));
+        }
+
+        // 3. Wildcard/unspecified rejected ALWAYS (even WITH PCA_METRICS_ALLOW_PRIVATE_BIND=true!)
+        for wildcard in ["0.0.0.0:9090", "0.1.2.3:9090", "[::]:9090"] {
+            for allow_priv in [None, Some("false"), Some("true")] {
+                let mut pairs = vec![("PCA_METRICS_BIND_ADDR", wildcard)];
+                if let Some(ap) = allow_priv {
+                    pairs.push(("PCA_METRICS_ALLOW_PRIVATE_BIND", ap));
+                }
+                let env = env_from_pairs(&pairs);
+                let err =
+                    parse_metrics_bind_addr(|k| env.get(k).cloned(), "t-m-wild").unwrap_err();
+                assert_eq!(
+                    err.code,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "wildcard={wildcard} allow_priv={allow_priv:?}"
+                );
+            }
+        }
+
+        // 4. RFC1918 & IPv6 ULA denied by default, allowed strictly when PCA_METRICS_ALLOW_PRIVATE_BIND=true
+        for private_addr in [
+            "10.0.0.5:9090",
+            "172.16.0.1:9090",
+            "172.31.255.254:9090",
+            "192.168.1.42:9090",
+            "[fc00::1]:9090",
+            "[fd12:3456:789a::1]:9090",
+        ] {
+            let env_default = env_from_pairs(&[("PCA_METRICS_BIND_ADDR", private_addr)]);
+            assert_eq!(
+                parse_metrics_bind_addr(|k| env_default.get(k).cloned(), "t-m-priv-def")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayFailClosedMisconfigured,
+                "private {private_addr} must fail without opt-in"
+            );
+
+            let env_false = env_from_pairs(&[
+                ("PCA_METRICS_BIND_ADDR", private_addr),
+                ("PCA_METRICS_ALLOW_PRIVATE_BIND", "false"),
+            ]);
+            assert_eq!(
+                parse_metrics_bind_addr(|k| env_false.get(k).cloned(), "t-m-priv-false")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayFailClosedMisconfigured
+            );
+
+            let env_true = env_from_pairs(&[
+                ("PCA_METRICS_BIND_ADDR", private_addr),
+                ("PCA_METRICS_ALLOW_PRIVATE_BIND", "true"),
+            ]);
+            assert_eq!(
+                parse_metrics_bind_addr(|k| env_true.get(k).cloned(), "t-m-priv-true").unwrap(),
+                Some(private_addr.parse::<SocketAddr>().unwrap())
+            );
+        }
+
+        // 5. Public routable, link-local, CG-NAT, multicast, and IPv4-mapped IPv6 ALWAYS rejected
+        for always_denied in [
+            "8.8.8.8:9090",
+            "1.1.1.1:9090",
+            "172.32.0.1:9090",
+            "100.64.0.1:9090",
+            "169.254.169.254:9090",
+            "224.0.0.1:9090",
+            "255.255.255.255:9090",
+            "[2606:2800:220:1:248:1893:25c8:1946]:9090",
+            "[fe80::1]:9090",
+            "[ff02::1]:9090",
+            "[::ffff:8.8.8.8]:9090",
+            "[::ffff:10.0.0.1]:9090",
+            "[::ffff:127.0.0.1]:9090",
+            "[::ffff:0.0.0.0]:9090",
+        ] {
+            let env = env_from_pairs(&[
+                ("PCA_METRICS_BIND_ADDR", always_denied),
+                ("PCA_METRICS_ALLOW_PRIVATE_BIND", "true"),
+            ]);
+            assert_eq!(
+                parse_metrics_bind_addr(|k| env.get(k).cloned(), "t-m-deny")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayFailClosedMisconfigured,
+                "address {always_denied} must ALWAYS be rejected"
+            );
+        }
+
+        // 6. Empty, malformed, non-strict boolean, and secret canary never echoed in safe_detail
+        for bad_pairs in [
+            vec![("PCA_METRICS_BIND_ADDR", "")],
+            vec![("PCA_METRICS_BIND_ADDR", " 127.0.0.1:9090 ")],
+            vec![("PCA_METRICS_BIND_ADDR", secret_canary)],
+            vec![
+                ("PCA_METRICS_BIND_ADDR", "10.0.0.5:9090"),
+                ("PCA_METRICS_ALLOW_PRIVATE_BIND", "1"),
+            ],
+            vec![
+                ("PCA_METRICS_BIND_ADDR", "10.0.0.5:9090"),
+                ("PCA_METRICS_ALLOW_PRIVATE_BIND", secret_canary),
+            ],
+            vec![("PCA_METRICS_ALLOW_PRIVATE_BIND", secret_canary)],
+        ] {
+            let env = env_from_pairs(&bad_pairs);
+            let err = parse_metrics_bind_addr(|k| env.get(k).cloned(), "t-m-bad").unwrap_err();
+            assert_eq!(err.code, ErrorCode::RelayFailClosedMisconfigured);
+            assert!(
+                !err.safe_detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(secret_canary),
+                "safe_detail MUST NEVER echo raw env value"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_proxy_ip_enforces_single_loopback_rfc1918_or_ula_and_rejects_wildcards_cidr_port_public_and_v4mapped()
+    {
+        let secret_canary = "TRUSTED_PROXY_SECRET_CANARY_777666";
+
+        // 1. Unset -> Ok(None) (default loopback-only XFF trust)
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        assert_eq!(
+            parse_trusted_proxy_ip(|k| empty.get(k).cloned(), "t-tp-none").unwrap(),
+            None
+        );
+
+        // 2. Single loopback (IPv4/IPv6), RFC1918, or IPv6 ULA accepted
+        for allowed_ip in [
+            "127.0.0.1",
+            "127.10.20.30",
+            "::1",
+            "10.0.0.2",
+            "172.16.0.1",
+            "172.29.0.2",
+            "172.31.255.254",
+            "192.168.1.42",
+            "fc00::1",
+            "fd12:3456:789a::2",
+        ] {
+            let env = env_from_pairs(&[("PCA_TRUSTED_PROXY_IP", allowed_ip)]);
+            let parsed = parse_trusted_proxy_ip(|k| env.get(k).cloned(), "t-tp-ok").unwrap();
+            assert_eq!(
+                parsed,
+                Some(allowed_ip.parse::<IpAddr>().unwrap()),
+                "expected {allowed_ip} to be accepted"
+            );
+        }
+
+        // 3. Reject wildcard, CIDR, host:port, bracketed IPv6, public, link-local, CG-NAT, multicast,
+        //    IPv4-mapped IPv6, empty/whitespace, non-UTF8 marker, and raw canary (zero raw echo!)
+        for rejected in [
+            "",
+            "   ",
+            " 172.29.0.2 ",
+            "\u{FFFD}",
+            secret_canary,
+            "0.0.0.0",
+            "0.1.2.3",
+            "::",
+            "172.29.0.0/24",
+            "10.0.0.0/8",
+            "fd00::/8",
+            "172.29.0.2:8080",
+            "127.0.0.1:80",
+            "[::1]:8080",
+            "[fd00::1]",
+            "caddy.internal",
+            "8.8.8.8",
+            "1.1.1.1",
+            "172.32.0.1",
+            "2001:4860::8888",
+            "169.254.169.254",
+            "fe80::1",
+            "100.64.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "ff02::1",
+            "::ffff:10.0.0.1",
+            "::ffff:172.29.0.2",
+            "::ffff:8.8.8.8",
+            "::ffff:127.0.0.1",
+            "::ffff:0.0.0.0",
+        ] {
+            let env = env_from_pairs(&[("PCA_TRUSTED_PROXY_IP", rejected)]);
+            let err = parse_trusted_proxy_ip(|k| env.get(k).cloned(), "t-tp-deny").unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::RelayFailClosedMisconfigured,
+                "PCA_TRUSTED_PROXY_IP={rejected:?} must fail closed"
+            );
+            assert!(
+                !err.safe_detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(secret_canary),
+                "safe_detail MUST NEVER echo raw env value"
+            );
+        }
     }
 }

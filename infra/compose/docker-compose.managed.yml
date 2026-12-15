@@ -1,0 +1,337 @@
+# Project_Communty_App — Path B: Managed Relay-in-a-Box (`ADR-0004`, `ADR-0005`)
+# Multi-tenant community relay + PostgreSQL 16 + Hardened Caddy Edge + Jailed PDF Worker
+# + Sovereign FOSS Observability (OTel Collector R3.3 Stage-2 Redaction -> VictoriaLogs + Prometheus SLO Alerts).
+#
+# Quick Start:
+#   cp infra/compose/.env.managed.example infra/compose/.env   # Replace all <REDACTED_SECRET> placeholders
+#   docker compose -f infra/compose/docker-compose.managed.yml --env-file infra/compose/.env up -d --build
+#
+# Production Managed nodes MUST enable ClamAV scanning (`--profile scan`, requires >= 1.5 GB additional RAM):
+#   docker compose -f infra/compose/docker-compose.managed.yml --env-file infra/compose/.env --profile scan up -d
+#
+# Staging / Production Immutable Digest Pinning (R3.6 <60s rollback):
+#   Resolve real multi-arch digests with `docker buildx imagetools inspect <image>:<tag>`
+#   and set `PCA_*_IMAGE=<image>@sha256:<DIGEST>` in `.env`.
+
+services:
+  relay-server:
+    build:
+      context: ../..
+      dockerfile: infra/relay/Dockerfile
+    image: ${PCA_RELAY_IMAGE:-pca-relay-server:local}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1024m
+    cpus: 2.0
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    volumes:
+      - relay_data:/var/lib/pca
+    environment:
+      PCA_BIND_ADDR: "0.0.0.0:8080"
+      # Static RFC1918 IP of pinned Caddy edge proxy on `edge_net` (trust rightmost XFF hop ONLY from Caddy)
+      PCA_TRUSTED_PROXY_IP: "172.30.0.2"
+      # Internal RFC1918 ops_net-only Prometheus listener (never published to host 0.0.0.0)
+      PCA_METRICS_BIND_ADDR: "${PCA_METRICS_BIND_ADDR:-172.28.0.10:9090}"
+      PCA_METRICS_ALLOW_PRIVATE_BIND: "${PCA_METRICS_ALLOW_PRIVATE_BIND:-true}"
+      # Slice 5.1 default uses SQLite WAL; Slice 5.2 switches Managed nodes to `postgres://...`
+      PCA_DATABASE_URL: "${PCA_DATABASE_URL:-sqlite:///var/lib/pca/relay.db}"
+      PCA_COMMUNITY_SLUG: "${PCA_COMMUNITY_SLUG:?set PCA_COMMUNITY_SLUG in .env}"
+      PCA_COMMUNITY_NAME: "${PCA_COMMUNITY_NAME:-Community}"
+      PCA_WELCOME_SUMMARY: "${PCA_WELCOME_SUMMARY:-Closed Bitcoin circular economy community.}"
+      PCA_LOCAL_CURRENCY: "${PCA_LOCAL_CURRENCY:-KES}"
+      # 7-Point Fail-Closed Boot Preflight Invariants (ADR-0004 §4.1, NEG-02)
+      REQUIRE_RELAY_MEMBERSHIP: "${REQUIRE_RELAY_MEMBERSHIP:-true}"
+      NIP42_ENFORCE_READ: "${NIP42_ENFORCE_READ:-true}"
+      NIP42_ENFORCE_WRITE: "${NIP42_ENFORCE_WRITE:-true}"
+      REJECT_LEGACY_NIP04: "${REJECT_LEGACY_NIP04:-true}"
+      PCA_RATE_LIMITER_ENABLED: "${PCA_RATE_LIMITER_ENABLED:-true}"
+      PCA_CANONICAL_WSS_URL: "${PCA_CANONICAL_WSS_URL:?set PCA_CANONICAL_WSS_URL in .env}"
+      PCA_BLOSSOM_URL: "${PCA_BLOSSOM_URL:?set PCA_BLOSSOM_URL in .env}"
+      OWNER_PUBKEY: "${OWNER_PUBKEY:?set OWNER_PUBKEY in .env}"
+      # Runtime Emergency Kill Switches (PHASE_2_INTEGRATION_OPS_AND_SLAS.md, Slice 5.1)
+      # Note: PCA_LNURL_* intentionally omitted by default; enable via `-f infra/compose/docker-compose.lnurl.override.yml`.
+      FF_BLOSSOM_UPLOADS_ENABLED: "${FF_BLOSSOM_UPLOADS_ENABLED:-true}"
+      FF_INT06_STRICT_QUARANTINE: "${FF_INT06_STRICT_QUARANTINE:-false}"
+      FF_POS_DISPLAY_ENABLED: "${FF_POS_DISPLAY_ENABLED:-true}"
+      FF_MERCHANT_DISCOUNT_PUBLISH: "${FF_MERCHANT_DISCOUNT_PUBLISH:-true}"
+      FF_PUSH_BRIDGE_ENABLED: "${FF_PUSH_BRIDGE_ENABLED:-true}"
+      FF_CLASSROOM_FEDERATED_SYNC: "${FF_CLASSROOM_FEDERATED_SYNC:-true}"
+      FF_MANAGED_TENANT_PROVISIONING: "${FF_MANAGED_TENANT_PROVISIONING:-true}"
+      FF_PUBLIC_NOSTR_SCOPE_ENABLED: "${FF_PUBLIC_NOSTR_SCOPE_ENABLED:-true}"
+      FF_FIAT_RATE_SECONDARY_ONLY: "${FF_FIAT_RATE_SECONDARY_ONLY:-false}"
+    healthcheck:
+      test: ["CMD", "/relay-server", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      edge_net: {}
+      db_net: {}
+      scan_net: {}
+      ops_net:
+        ipv4_address: 172.28.0.10
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  postgres:
+    image: ${PCA_POSTGRES_IMAGE:-postgres:16.8-alpine}
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+      - /run/postgresql:size=16m,noexec,nosuid
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-pca_relay}"
+      POSTGRES_USER: "${POSTGRES_USER:-pca_relay}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pca_relay} -d ${POSTGRES_DB:-pca_relay}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - db_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  caddy:
+    image: ${PCA_CADDY_IMAGE:-caddy:2.9.1-alpine}
+    restart: unless-stopped
+    depends_on:
+      relay-server:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    ports:
+      - "${PCA_HTTP_PORT:-80}:${PCA_CADDY_HTTP_TARGET:-80}"
+      - "${PCA_HTTPS_PORT:-443}:${PCA_CADDY_HTTPS_TARGET:-443}"
+    environment:
+      PCA_RELAY_HOST: "${PCA_RELAY_HOST:-relay.community.example}"
+      PCA_MEDIA_HOST: "${PCA_MEDIA_HOST:-media.community.example}"
+    volumes:
+      - "${PCA_CADDYFILE:-../caddy/Caddyfile}:/etc/caddy/Caddyfile:ro"
+      - "${PCA_WEB_BUNDLE_DIR:-../../apps/client_flutter/build/web}:/srv/web:ro"
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      edge_net:
+        ipv4_address: 172.30.0.2
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # On-demand jailed stdin->stdout CLI worker (never `restart: always`):
+  #   docker compose -f infra/compose/docker-compose.managed.yml --env-file infra/compose/.env --profile pdf-worker run --rm -T pdf-sanitizer-worker < lesson.pdf > clean.pdf
+  pdf-sanitizer-worker:
+    build:
+      context: ../..
+      dockerfile: infra/pdf-sandbox/Dockerfile
+    image: ${PCA_PDF_WORKER_IMAGE:-pca-pdf-sanitizer-worker:local}
+    profiles:
+      - pdf-worker
+    restart: "no"
+    user: "65534:65534"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=../seccomp/pdf-worker.json
+    mem_limit: 256m
+    cpus: 0.5
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Mandatory on Production Managed hosts via `--profile scan` (requires >= 1.5 GB RAM for ClamAV DB;
+  # profile-gated so memory-constrained local Docker Desktop tests stay lightweight).
+  # Bundled-signature image boots cleanly offline on `scan_net` (`internal: true`) with freshclam disabled.
+  clamav:
+    image: ${PCA_CLAMAV_IMAGE:-clamav/clamav:1.4.2}
+    profiles:
+      - scan
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1536m
+    cpus: 1.0
+    environment:
+      CLAMAV_NO_FRESHCLAMD: "true"
+    volumes:
+      - clamav_db:/var/lib/clamav
+    networks:
+      - scan_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # Stage-2 R3.3 PII/Secret Redaction OTLP Gateway -> VictoriaLogs (internal ops_net only)
+  otel-collector:
+    image: ${PCA_OTEL_IMAGE:-otel/opentelemetry-collector-contrib:0.120.0}
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    restart: unless-stopped
+    depends_on:
+      - victorialogs
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+    networks:
+      - ops_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # Sovereign Apache-2.0 Log Sink (30d retention, OTLP-swappable to Loki, internal ops_net only)
+  victorialogs:
+    image: ${PCA_VICTORIALOGS_IMAGE:-victoriametrics/victoria-logs:v1.18.0-victorialogs}
+    command:
+      - "-storageDataPath=/victoria-logs-data"
+      - "-retentionPeriod=30d"
+      - "-httpListenAddr=:9428"
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    volumes:
+      - victorialogs_data:/victoria-logs-data
+    networks:
+      - ops_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # Prometheus scraping internal `relay-server:9090/metrics` on `ops_net` against `alerts/slo_rules.yml`.
+  # Operator UI bound strictly to host loopback `127.0.0.1:9091` (never 0.0.0.0!).
+  prometheus:
+    image: ${PCA_PROMETHEUS_IMAGE:-prom/prometheus:v3.2.1}
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+      - "--web.listen-address=0.0.0.0:9090"
+    restart: unless-stopped
+    depends_on:
+      relay-server:
+        condition: service_healthy
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    ports:
+      - "127.0.0.1:9091:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts/slo_rules.yml:/etc/prometheus/alerts/slo_rules.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - ops_net
+      - ops_ui_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+networks:
+  edge_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  db_net:
+    driver: bridge
+    internal: true
+  scan_net:
+    driver: bridge
+    internal: true
+  ops_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  ops_ui_net:
+    driver: bridge
+
+volumes:
+  relay_data:
+  postgres_data:
+  caddy_data:
+  caddy_config:
+  clamav_db:
+  victorialogs_data:
+  prometheus_data:

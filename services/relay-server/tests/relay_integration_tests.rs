@@ -13,15 +13,20 @@
 
 use axum::{
     body::Body,
+    extract::ConnectInfo,
     http::{header, Method, Request, StatusCode},
 };
 use core_custody::SeparatedKeyVault;
-use core_ports::{ClockPort, EntropyPort, SignerAndKeyCustodyPort};
+use core_ports::{
+    ClockPort, EntropyPort, SignerAndKeyCustodyPort, StructuredTelemetryRecord,
+    TelemetryAndRedactionPort, TelemetryLevel,
+};
 use core_protocol_engine::{
     directory_and_gps::validate_nip11_compliance,
     moderation_and_blossom::{compute_delete_token_hash, sha256_hex, AuditLogEntry},
     nip42::RelayBootConfig,
 };
+use core_redaction::{scrub_text_value, RedactionGate};
 use core_types::{
     CircularEconomyNip11V1, CommunityRole, DirectoryCard7Fields, ErrorCode,
     HOMEWORK_CLASS_B2_HARD_TTL_SECONDS,
@@ -30,11 +35,15 @@ use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use relay_server::{
     sovereign_export::{export_community_bundle, import_community_bundle_into_fresh_db},
-    startup_preflight::{run_startup_preflight, RelayServerConfig},
+    startup_preflight::{run_startup_preflight, RelayFeatureFlagsConfig, RelayServerConfig},
     tombstone_ledger::{is_tombstoned, record_tombstone, TombstoneArtifactType},
-    ws_transport::{build_router, init_sqlite_pool, BlossomUploadResponse, RelayAppState},
+    ws_transport::{
+        build_metrics_router, build_router, init_sqlite_pool, BlossomUploadResponse, RelayAppState,
+    },
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use test_doubles::{SeededDeterministicRng, VirtualClock};
 use tokio::net::TcpListener;
@@ -1928,4 +1937,1033 @@ async fn slice2_followups_shop_tag_host_header_exif_guard_replay_acl_and_pdf_pro
     assert_eq!(state.unauth_socket_count(), 0);
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn phase5_slice51_healthz_readyz_loopback_metrics_redaction_halt_and_live_kill_switches() {
+    let rng = Arc::new(SeededDeterministicRng::new(5151));
+    let clock = Arc::new(VirtualClock::new(1_700_500_000));
+    let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-p5-own").unwrap();
+    let merchant = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-p5-m").unwrap();
+    let learner = SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-p5-l").unwrap();
+
+    let cfg = sample_config(owner.nostr_pubkey_hex64());
+    let relay_origin = "https://kibera.communities.example";
+    let canonical_wss = cfg.boot.canonical_wss_url.clone();
+    let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+    let state = RelayAppState::try_new(pool.clone(), cfg, clock.clone(), rng.clone(), "t-p5-boot")
+        .await
+        .unwrap();
+
+    state
+        .upsert_member(
+            owner.nostr_pubkey_hex64(),
+            &[CommunityRole::Owner, CommunityRole::Educator],
+            &[],
+            false,
+            "t-p5-o",
+        )
+        .await
+        .unwrap();
+    state
+        .upsert_member_full(
+            merchant.nostr_pubkey_hex64(),
+            &[CommunityRole::VerifiedMerchant],
+            &[],
+            Some("https://pay.kibera.example/lnurlp/shop"),
+            None,
+            false,
+            "t-p5-m-up",
+        )
+        .await
+        .unwrap();
+    state
+        .upsert_member(
+            learner.nostr_pubkey_hex64(),
+            &[CommunityRole::Neighbor],
+            &[],
+            false,
+            "t-p5-l-up",
+        )
+        .await
+        .unwrap();
+
+    let app = build_router(state.clone());
+    let metrics_app = build_metrics_router(state.clone());
+
+    // 1. /healthz + /readyz healthy JSON (zero PII/slug/secrets) & /metrics 404 on main router!
+    let healthz_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(healthz_resp.status(), StatusCode::OK);
+    let healthz_json: Value =
+        serde_json::from_slice(&healthz_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(healthz_json["status"], "live");
+
+    let readyz_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(readyz_resp.status(), StatusCode::OK);
+    let readyz_bytes = readyz_resp.into_body().collect().await.unwrap().to_bytes();
+    let readyz_text = std::str::from_utf8(&readyz_bytes).unwrap();
+    let readyz_json: Value = serde_json::from_str(readyz_text).unwrap();
+    assert_eq!(readyz_json["status"], "ready");
+    assert_eq!(readyz_json["redaction_halt"], false);
+    assert_eq!(readyz_json["flags_active_count"], 6);
+    assert_eq!(readyz_json["db_backend"], "sqlite");
+    assert!(!readyz_text.contains("kibera"));
+    assert!(!readyz_text.contains(owner.nostr_pubkey_hex64()));
+
+    // Primary public router MUST NEVER serve /metrics!
+    let main_metrics_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(main_metrics_resp.status(), StatusCode::NOT_FOUND);
+
+    // Dedicated loopback metrics router serves Prometheus 0.0.4 with 0 PII
+    let fetch_metrics = || {
+        let m_app = metrics_app.clone();
+        async move {
+            let resp = m_app
+                .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "text/plain; version=0.0.4; charset=utf-8"
+            );
+            assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+    };
+
+    let m0 = fetch_metrics().await;
+    assert!(m0.contains("pca_telemetry_redaction_halt 0\n"));
+    assert!(m0.contains("pca_ws_active_connections 0\n"));
+    assert!(m0.contains("pca_ws_unauth_connections 0\n"));
+    assert!(m0.contains("pca_ws_active_subscriptions 0\n"));
+    assert!(m0.contains("pca_pos_display_active_sessions 0\n"));
+    assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_BLOSSOM_UPLOADS_ENABLED\"} 1\n"));
+    assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_INT06_STRICT_QUARANTINE\"} 0\n"));
+    assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_POS_DISPLAY_ENABLED\"} 1\n"));
+    assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_MERCHANT_DISCOUNT_PUBLISH\"} 1\n"));
+    assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_PUSH_BRIDGE_ENABLED\"} 1\n"));
+    assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_CLASSROOM_FEDERATED_SYNC\"} 1\n"));
+    assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_MANAGED_TENANT_PROVISIONING\"} 0\n"));
+    assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_PUBLIC_NOSTR_SCOPE_ENABLED\"} 1\n"));
+    assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_FIAT_RATE_SECONDARY_ONLY\"} 0\n"));
+    assert!(m0.contains("pca_build_info{db_backend=\"sqlite\"} 1\n"));
+
+    // 2. Kill-Switch #1: FF_BLOSSOM_UPLOADS_ENABLED blocks PUT /blossom/upload (503) while GET remains 200!
+    let existing_jpg = build_valid_test_jpeg(0x11, false);
+    let existing_sha = sha256_hex(&existing_jpg);
+    let put_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/blossom/upload")
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header("x-blossom-class", "B-1")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(
+                        &learner,
+                        "PUT",
+                        "/blossom/upload",
+                        Some(&existing_sha),
+                        "n-p5-up1",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::from(existing_jpg))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_ok.status(), StatusCode::CREATED);
+
+    state.feature_flags.set_blossom_uploads_enabled(false);
+    let blocked_jpg = build_valid_test_jpeg(0x22, false);
+    let blocked_sha = sha256_hex(&blocked_jpg);
+    let put_503 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/blossom/upload")
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header("x-blossom-class", "B-1")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(
+                        &learner,
+                        "PUT",
+                        "/blossom/upload",
+                        Some(&blocked_sha),
+                        "n-p5-up2",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::from(blocked_jpg))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let put_503_json: Value =
+        serde_json::from_slice(&put_503.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(put_503_json["error"], ErrorCode::BlossomQuotaExceeded.as_str());
+
+    // Reads MUST remain 200 OK while uploads are frozen!
+    let get_existing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/blossom/{existing_sha}"))
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(
+                        &learner,
+                        "GET",
+                        &format!("/blossom/{existing_sha}"),
+                        None,
+                        "n-p5-get1",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_existing.status(), StatusCode::OK);
+    state.feature_flags.set_blossom_uploads_enabled(true);
+
+    // 3. Kill-Switch #2: FF_INT06_STRICT_QUARANTINE quarantines Class A & B-1 (GET != 200), keeps Class B-2 opaque E2EE!
+    state.feature_flags.set_int06_strict_quarantine(true);
+
+    let qa_jpg = build_valid_test_jpeg(0x33, false);
+    let qa_sha = sha256_hex(&qa_jpg);
+    let put_qa = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/blossom/upload")
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header("x-blossom-class", "A")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(
+                        &owner,
+                        "PUT",
+                        "/blossom/upload",
+                        Some(&qa_sha),
+                        "n-p5-qa",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::from(qa_jpg))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_qa.status(), StatusCode::CREATED);
+    let qa_meta: BlossomUploadResponse =
+        serde_json::from_slice(&put_qa.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(qa_meta.scan_status, "QUARANTINED");
+    // Unauth GET on quarantined Class A returns 401 (zero oracle), authed GET returns 403!
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/blossom/{qa_sha}"))
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/blossom/{qa_sha}"))
+                    .header(
+                        "x-nostr-auth",
+                        sign_blossom_auth(
+                            &owner,
+                            "GET",
+                            &format!("/blossom/{qa_sha}"),
+                            None,
+                            "n-p5-qa-g",
+                            clock.now_unix(),
+                        ),
+                    )
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let qb1_jpg = build_valid_test_jpeg(0x44, false);
+    let qb1_sha = sha256_hex(&qb1_jpg);
+    let put_qb1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/blossom/upload")
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header("x-blossom-class", "B-1")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(
+                        &learner,
+                        "PUT",
+                        "/blossom/upload",
+                        Some(&qb1_sha),
+                        "n-p5-qb1",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::from(qb1_jpg))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_qb1.status(), StatusCode::CREATED);
+    let qb1_meta: BlossomUploadResponse =
+        serde_json::from_slice(&put_qb1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(qb1_meta.scan_status, "QUARANTINED");
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/blossom/{qb1_sha}"))
+                    .header(
+                        "x-nostr-auth",
+                        sign_blossom_auth(
+                            &learner,
+                            "GET",
+                            &format!("/blossom/{qb1_sha}"),
+                            None,
+                            "n-p5-qb1-g",
+                            clock.now_unix(),
+                        ),
+                    )
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Class B-2 stays opaque E2EE (`CLEAN`, `uploader_pubkey: None`, authed GET 200)!
+    let b2_cipher = b"opaque-aead-homework-under-strict-quarantine".to_vec();
+    let b2_sha = sha256_hex(&b2_cipher);
+    let b2_tok_hash = compute_delete_token_hash(&rng.random_32_bytes());
+    let put_b2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/blossom/upload")
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header("x-blossom-class", "B-2")
+                .header("x-delete-token-hash", &b2_tok_hash)
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth(
+                        &learner,
+                        "PUT",
+                        "/blossom/upload",
+                        Some(&b2_sha),
+                        "n-p5-b2",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::from(b2_cipher))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_b2.status(), StatusCode::CREATED);
+    let b2_meta: BlossomUploadResponse =
+        serde_json::from_slice(&put_b2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(b2_meta.scan_status, "CLEAN");
+    assert!(b2_meta.uploader_pubkey.is_none());
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/blossom/{b2_sha}"))
+                    .header(
+                        "x-nostr-auth",
+                        sign_blossom_auth(
+                            &learner,
+                            "GET",
+                            &format!("/blossom/{b2_sha}"),
+                            None,
+                            "n-p5-b2-g",
+                            clock.now_unix(),
+                        ),
+                    )
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    state.feature_flags.set_int06_strict_quarantine(false);
+
+    // 4. Kill-Switch #3: FF_POS_DISPLAY_ENABLED gates all /api/v1/pos-display/** endpoints with 503 + tracks gauge!
+    let pos_create_body = serde_json::json!({
+        "amount_sats": 1000,
+        "invoice": "spark1qpzry9x8gf2tvdw0s3jn54khce6mua7l",
+        "ttl_seconds": 120,
+        "shop_name": "Kibera Bakery"
+    })
+    .to_string();
+    let pos_create_sha = sha256_hex(pos_create_body.as_bytes());
+    let pos_create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/pos-display/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth_with_origin(
+                        &merchant,
+                        relay_origin,
+                        "POST",
+                        "/api/v1/pos-display/sessions",
+                        Some(&pos_create_sha),
+                        "n-p5-pos-c1",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::from(pos_create_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pos_create_resp.status(), StatusCode::CREATED);
+    let pos_created: Value =
+        serde_json::from_slice(&pos_create_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let pos_token = pos_created["token"].as_str().unwrap().to_string();
+    assert!(fetch_metrics()
+        .await
+        .contains("pca_pos_display_active_sessions 1\n"));
+
+    state.feature_flags.set_pos_display_enabled(false);
+    // All 4 POS display routes return 503 cleanly when FF_POS_DISPLAY_ENABLED == false
+    for req in [
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/pos-display/sessions")
+            .body(Body::from(pos_create_body.clone()))
+            .unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/v1/pos-display/sessions/{pos_token}"))
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/pos-display/sessions/{pos_token}/settle"))
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/v1/pos-display/sessions/{pos_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    ] {
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+    state.feature_flags.set_pos_display_enabled(true);
+
+    // Delete POS session -> gauge returns to 0
+    let del_path = format!("/api/v1/pos-display/sessions/{pos_token}");
+    let del_pos_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(&del_path)
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth_with_origin(
+                        &merchant,
+                        relay_origin,
+                        "DELETE",
+                        &del_path,
+                        None,
+                        "n-p5-pos-del",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_pos_resp.status(), StatusCode::NO_CONTENT);
+    assert!(fetch_metrics()
+        .await
+        .contains("pca_pos_display_active_sessions 0\n"));
+
+    // 5. Live WS gauges + Kill-Switch #4: FF_MERCHANT_DISCOUNT_PUBLISH blocks verified_merchant_discount ONLY!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_app = build_router(state.clone());
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, ws_app).await;
+    });
+    let ws_url = format!("ws://{addr}/ws");
+
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+    let challenge_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    let challenge = serde_json::from_str::<Value>(&challenge_frame).unwrap()[1]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Unauthenticated connection visible on gauges
+    let m_unauth = fetch_metrics().await;
+    assert!(m_unauth.contains("pca_ws_active_connections 1\n"));
+    assert!(m_unauth.contains("pca_ws_unauth_connections 1\n"));
+
+    // Authenticate merchant
+    let auth_ev = merchant
+        .sign_nip42_auth(&canonical_wss, &canonical_wss, &challenge, clock.now_unix())
+        .unwrap();
+    ws.send(WsMessage::Text(
+        serde_json::json!(["AUTH", auth_ev]).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let auth_ok: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(auth_ok[2], true);
+
+    // Subscribe -> active_subscriptions == 1, unauth == 0
+    ws.send(WsMessage::Text(
+        serde_json::json!(["REQ", "sub-m", { "#h": ["general"] }])
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _eose = ws.next().await.unwrap().unwrap();
+    let m_authed = fetch_metrics().await;
+    assert!(m_authed.contains("pca_ws_active_connections 1\n"));
+    assert!(m_authed.contains("pca_ws_unauth_connections 0\n"));
+    assert!(m_authed.contains("pca_ws_active_subscriptions 1\n"));
+
+    // Disable FF_MERCHANT_DISCOUNT_PUBLISH: discount blocked with "restricted: ...", normal post & merchant_product succeed!
+    state.feature_flags.set_merchant_discount_publish(false);
+    let discount_ev = merchant
+        .sign_nostr_event(
+            clock.now_unix(),
+            30402,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "chapati-deal".to_string()],
+                vec!["h".to_string(), "discounts".to_string()],
+                vec![
+                    "listing_type".to_string(),
+                    "verified_merchant_discount".to_string(),
+                ],
+                vec![
+                    "payout_target".to_string(),
+                    "https://pay.kibera.example/lnurlp/shop".to_string(),
+                ],
+                vec![
+                    "expiration".to_string(),
+                    (clock.now_unix() + 3_600).to_string(),
+                ],
+                vec!["title".to_string(), "Fresh Chapati Deal".to_string()],
+                vec!["price".to_string(), "500".to_string(), "SATS".to_string()],
+            ],
+            "10% off chapati".to_string(),
+            "t-p5-disc",
+        )
+        .unwrap();
+    ws.send(WsMessage::Text(
+        serde_json::json!(["EVENT", discount_ev]).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let disc_blocked: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(disc_blocked[0], "OK");
+    assert_eq!(disc_blocked[1], discount_ev.id);
+    assert_eq!(disc_blocked[2], false);
+    assert!(
+        disc_blocked[3].as_str().unwrap().starts_with("restricted: "),
+        "expected restricted OK message, got {}",
+        disc_blocked[3]
+    );
+
+    // Normal kind:1 post still succeeds while FF_MERCHANT_DISCOUNT_PUBLISH == false
+    let normal_post = merchant
+        .sign_nostr_event(
+            clock.now_unix() + 1,
+            1,
+            vec![
+                vec!["-".to_string()],
+                vec!["h".to_string(), "general".to_string()],
+            ],
+            "Shop open today!".to_string(),
+            "t-p5-post",
+        )
+        .unwrap();
+    ws.send(WsMessage::Text(
+        serde_json::json!(["EVENT", normal_post]).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    // Drain until we get OK for normal_post (subscription sub-m may also receive EVENT broadcast)
+    let mut saw_normal_ok = false;
+    while !saw_normal_ok {
+        let f: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if f[0] == "OK" && f[1] == normal_post.id {
+            assert_eq!(f[2], true);
+            saw_normal_ok = true;
+        }
+    }
+
+    // Non-discount `member_p2p` market listing still succeeds while FF_MERCHANT_DISCOUNT_PUBLISH == false
+    let product_ev = merchant
+        .sign_nostr_event(
+            clock.now_unix() + 2,
+            30402,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "bread-loaf".to_string()],
+                vec!["h".to_string(), "general".to_string()],
+                vec!["listing_type".to_string(), "member_p2p".to_string()],
+                vec!["title".to_string(), "Fresh Loaf".to_string()],
+                vec!["summary".to_string(), "Freshly baked sourdough loaf".to_string()],
+                vec!["price".to_string(), "800".to_string(), "SAT".to_string()],
+                vec!["sats".to_string(), "800".to_string()],
+                vec!["t".to_string(), "Food & Groceries".to_string()],
+            ],
+            "Freshly baked bread".to_string(),
+            "t-p5-prod",
+        )
+        .unwrap();
+    ws.send(WsMessage::Text(
+        serde_json::json!(["EVENT", product_ev]).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let mut saw_prod_ok = false;
+    while !saw_prod_ok {
+        let f: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if f[0] == "OK" && f[1] == product_ev.id {
+            assert_eq!(f[2], true, "member_p2p listing failed: {f}");
+            saw_prod_ok = true;
+        }
+    }
+
+    // POS display still works while FF_MERCHANT_DISCOUNT_PUBLISH == false!
+    let pos_while_disc_off = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/pos-display/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    "x-nostr-auth",
+                    sign_blossom_auth_with_origin(
+                        &merchant,
+                        relay_origin,
+                        "POST",
+                        "/api/v1/pos-display/sessions",
+                        Some(&pos_create_sha),
+                        "n-p5-pos-c2",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::from(pos_create_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pos_while_disc_off.status(), StatusCode::CREATED);
+    let pos2_tok = serde_json::from_slice::<Value>(
+        &pos_while_disc_off.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let del2_path = format!("/api/v1/pos-display/sessions/{pos2_tok}");
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(&del2_path)
+                    .header(
+                        "x-nostr-auth",
+                        sign_blossom_auth_with_origin(
+                            &merchant,
+                            relay_origin,
+                            "DELETE",
+                            &del2_path,
+                            None,
+                            "n-p5-pos-d2",
+                            clock.now_unix(),
+                        ),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // Re-enable FF_MERCHANT_DISCOUNT_PUBLISH -> discount publish succeeds!
+    state.feature_flags.set_merchant_discount_publish(true);
+    ws.send(WsMessage::Text(
+        serde_json::json!(["EVENT", discount_ev]).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let mut saw_disc_ok = false;
+    while !saw_disc_ok {
+        let f: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if f[0] == "OK" && f[1] == discount_ev.id {
+            assert_eq!(f[2], true, "re-enabled discount publish failed: {f}");
+            saw_disc_ok = true;
+        }
+    }
+
+    // CLOSE subscription & disconnect -> gauges cleanly return to 0!
+    ws.send(WsMessage::Text(
+        serde_json::json!(["CLOSE", "sub-m"]).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let _ = ws.close(None).await;
+    drop(ws);
+    for _ in 0..200 {
+        if state.metrics.ws_active_connections() == 0
+            && state.subscriptions.active_subscription_count() == 0
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let m_after_ws = fetch_metrics().await;
+    assert!(m_after_ws.contains("pca_ws_active_connections 0\n"));
+    assert!(m_after_ws.contains("pca_ws_unauth_connections 0\n"));
+    assert!(m_after_ws.contains("pca_ws_active_subscriptions 0\n"));
+    server_handle.abort();
+
+    // 6. Trip Pillar R3.3 RedactionGate with a synthetic decoy -> /readyz becomes 503 AND /metrics flips 0 -> 1!
+    let mut bad_ctx = BTreeMap::new();
+    bad_ctx.insert(
+        "synthetic_probe".to_string(),
+        "leaked nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq999999".to_string(),
+    );
+    let breach_err = state
+        .redaction_gate
+        .emit(StructuredTelemetryRecord {
+            timestamp_unix: clock.now_unix(),
+            level: TelemetryLevel::Error,
+            module_boundary: "relay-server::test".to_string(),
+            trace_id: "t-p5-breach".to_string(),
+            error_code: None,
+            build_commit_sha: "test".to_string(),
+            component: "relay-server".to_string(),
+            sanitized_context: bad_ctx,
+        })
+        .unwrap_err();
+    assert_eq!(breach_err.code, ErrorCode::TelemetryRedactionBreach);
+    assert!(state.is_redaction_halt_tripped());
+
+    let readyz_503 = app
+        .clone()
+        .oneshot(Request::builder().uri("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(readyz_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let readyz_503_json: Value =
+        serde_json::from_slice(&readyz_503.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(readyz_503_json["status"], "not_ready");
+    assert_eq!(readyz_503_json["redaction_halt"], true);
+    assert_eq!(readyz_503_json["db_backend"], "sqlite");
+
+    // Verify /metrics flipped pca_telemetry_redaction_halt 0 -> 1, has static error counters, and ZERO PII!
+    let m_halted = fetch_metrics().await;
+    assert!(m_halted.contains("pca_telemetry_redaction_halt 1\n"));
+    assert!(m_halted.contains(
+        "pca_errors_total{module_boundary=\"relay-server::blossom\",error_code=\"BLOSSOM_QUOTA_EXCEEDED\"} 1\n"
+    ));
+    assert!(m_halted.contains(
+        "pca_errors_total{module_boundary=\"relay-server::pos_display\",error_code=\"RELAY_UNREACHABLE\"} 4\n"
+    ));
+    assert!(m_halted.contains(
+        "pca_errors_total{module_boundary=\"relay-server::ws_transport\",error_code=\"RELAY_CHANNEL_ACL_DENIED\"} 1\n"
+    ));
+    assert!(m_halted.contains(
+        "pca_errors_total{module_boundary=\"relay-server::health\",error_code=\"TELEMETRY_REDACTION_BREACH\"} 1\n"
+    ));
+    assert!(!m_halted.contains(owner.nostr_pubkey_hex64()));
+    assert!(!m_halted.contains(merchant.nostr_pubkey_hex64()));
+    assert!(!m_halted.contains(learner.nostr_pubkey_hex64()));
+    assert!(!m_halted.contains("nsec1"));
+    assert!(!m_halted.contains("127.0.0.1"));
+    assert!(!m_halted.contains("kibera"));
+    assert!(
+        !scrub_text_value(&m_halted).had_leak(),
+        "Prometheus /metrics output MUST pass R3.3 zero-PII scrubber cleanly"
+    );
+}
+
+#[tokio::test]
+async fn phase5_slice51_ops_constructor_trusted_proxy_xff_isolation_and_error_metrics_fidelity() {
+    let rng = Arc::new(SeededDeterministicRng::new(5152));
+    let clock = Arc::new(VirtualClock::new(1_700_600_000));
+    let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-p5-ops-own").unwrap();
+    let cfg = sample_config(owner.nostr_pubkey_hex64());
+
+    // 1. try_new_with_ops rejects wildcard, public, and IPv4-mapped IPv6 trusted_proxy_ip fail-closed
+    for bad_proxy in [
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        IpAddr::V6("::ffff:10.0.0.1".parse::<Ipv6Addr>().unwrap()),
+    ] {
+        let pool_bad = init_sqlite_pool("sqlite::memory:").await.unwrap();
+        let err = RelayAppState::try_new_with_ops(
+            pool_bad,
+            cfg.clone(),
+            RelayFeatureFlagsConfig::default(),
+            Some(bad_proxy),
+            Arc::new(RedactionGate::new()),
+            clock.clone(),
+            rng.clone(),
+            "t-p5-ops-bad",
+        )
+        .await
+        .err()
+        .expect("disallowed trusted_proxy_ip must fail closed");
+        assert_eq!(err.code, ErrorCode::RelayFailClosedMisconfigured);
+    }
+
+    // 2. Boot via try_new_with_ops with non-default RelayFeatureFlagsConfig AND pinned Caddy proxy 172.29.0.2
+    let non_default_flags = RelayFeatureFlagsConfig {
+        blossom_uploads_enabled: false,
+        int06_strict_quarantine: true,
+        pos_display_enabled: false,
+        merchant_discount_publish: false,
+        push_bridge_enabled: false,
+        classroom_federated_sync: false,
+        managed_tenant_provisioning: true,
+        public_nostr_scope_enabled: false,
+        fiat_rate_secondary_only: true,
+    };
+    let pinned_proxy_ip = IpAddr::V4(Ipv4Addr::new(172, 29, 0, 2));
+    let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+    let state = RelayAppState::try_new_with_ops(
+        pool,
+        cfg,
+        non_default_flags.clone(),
+        Some(pinned_proxy_ip),
+        Arc::new(RedactionGate::new()),
+        clock.clone(),
+        rng.clone(),
+        "t-p5-ops-ok",
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.feature_flags.snapshot(), non_default_flags);
+    assert_eq!(state.trusted_proxy_ip, Some(pinned_proxy_ip));
+
+    let app = build_router(state.clone());
+    let metrics_app = build_metrics_router(state.clone());
+
+    // Verify non-default boot flags are immediately active on endpoints AND /metrics
+    let pos_disabled = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/pos-display/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pos_disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let m_boot_bytes = metrics_app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let m_boot = String::from_utf8(m_boot_bytes.to_vec()).unwrap();
+    assert!(m_boot.contains("pca_feature_flag_enabled{flag=\"FF_BLOSSOM_UPLOADS_ENABLED\"} 0\n"));
+    assert!(m_boot.contains("pca_feature_flag_enabled{flag=\"FF_INT06_STRICT_QUARANTINE\"} 1\n"));
+    assert!(m_boot.contains("pca_feature_flag_enabled{flag=\"FF_POS_DISPLAY_ENABLED\"} 0\n"));
+    assert!(
+        m_boot.contains("pca_feature_flag_enabled{flag=\"FF_MERCHANT_DISCOUNT_PUBLISH\"} 0\n")
+    );
+    assert!(
+        m_boot.contains("pca_feature_flag_enabled{flag=\"FF_MANAGED_TENANT_PROVISIONING\"} 1\n")
+    );
+    assert!(m_boot.contains("pca_feature_flag_enabled{flag=\"FF_FIAT_RATE_SECONDARY_ONLY\"} 1\n"));
+
+    // 3. SEC-P5S1-02 & OPS-P5S1-04: Pinned proxy 172.29.0.2 separates per-client XFF buckets (rightmost hop!)
+    let pinned_peer = SocketAddr::new(pinned_proxy_ip, 51002);
+    for i in 0..60 {
+        let mut req = Request::builder()
+            .uri("/.well-known/nostr.json?name=alice")
+            .header("x-forwarded-for", format!("203.0.113.{}, 198.51.100.10", i % 250))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(pinned_peer));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "client A request #{i} failed");
+    }
+    // 61st request for client A (198.51.100.10) hits 429 even with new spoofed left hop
+    let mut client_a_61 = Request::builder()
+        .uri("/.well-known/nostr.json?name=alice")
+        .header("x-forwarded-for", "203.0.113.249, 198.51.100.10")
+        .body(Body::empty())
+        .unwrap();
+    client_a_61.extensions_mut().insert(ConnectInfo(pinned_peer));
+    assert_eq!(
+        app.clone().oneshot(client_a_61).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Distinct client B (198.51.100.20) through the SAME pinned proxy 172.29.0.2 gets its OWN bucket (200 OK!)
+    let mut client_b_1 = Request::builder()
+        .uri("/.well-known/nostr.json?name=alice")
+        .header("x-forwarded-for", "198.51.100.20")
+        .body(Body::empty())
+        .unwrap();
+    client_b_1.extensions_mut().insert(ConnectInfo(pinned_peer));
+    assert_eq!(
+        app.clone().oneshot(client_b_1).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // 4. Unpinned RFC1918 peer 172.29.0.99 MUST ignore spoofed XFF and collapse onto 172.29.0.99 (`SEC-P4S5-CODE-01`!)
+    let unpinned_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 29, 0, 99)), 51099);
+    for i in 0..60 {
+        let mut req = Request::builder()
+            .uri("/.well-known/nostr.json?name=alice")
+            .header("x-forwarded-for", format!("198.51.100.{}", 100 + i))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(unpinned_peer));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "unpinned request #{i} failed");
+    }
+    let mut unpinned_61 = Request::builder()
+        .uri("/.well-known/nostr.json?name=alice")
+        .header("x-forwarded-for", "198.51.100.250")
+        .body(Body::empty())
+        .unwrap();
+    unpinned_61.extensions_mut().insert(ConnectInfo(unpinned_peer));
+    assert_eq!(
+        app.clone().oneshot(unpinned_61).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // 5. CR-P5S1-08 metrics fidelity: blossom_delete_handler & handle_put_handler record static error counters
+    let del_bad_sha = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/blossom/not-a-valid-sha")
+                .header(header::HOST, "media.kibera.communities.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_bad_sha.status(), StatusCode::BAD_REQUEST);
+
+    let handle_bad_slot = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/handles/invalid-slot")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(handle_bad_slot.status(), StatusCode::BAD_REQUEST);
+
+    let m_final_bytes = metrics_app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let m_final = String::from_utf8(m_final_bytes.to_vec()).unwrap();
+    assert!(m_final.contains(
+        "pca_errors_total{module_boundary=\"relay-server::discovery\",error_code=\"RELAY_RATE_LIMITED\"} 2\n"
+    ));
+    assert!(m_final.contains(
+        "pca_errors_total{module_boundary=\"relay-server::blossom\",error_code=\"BLOSSOM_HASH_MISMATCH\"} 1\n"
+    ));
+    assert!(m_final.contains(
+        "pca_errors_total{module_boundary=\"relay-server::handles\",error_code=\"HANDLE_FORMAT_INVALID\"} 1\n"
+    ));
+    assert!(
+        !scrub_text_value(&m_final).had_leak(),
+        "Prometheus /metrics output MUST remain 100% zero-PII"
+    );
 }

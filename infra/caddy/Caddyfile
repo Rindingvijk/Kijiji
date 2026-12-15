@@ -1,0 +1,130 @@
+# Project_Communty_App — Production / Staging Hardened Caddy Edge (`ADR-0004`, `ADR-0005`, `OPS-P4S6-04` #1)
+# Automated ACME TLS 1.2/1.3, strict relay/media origin separation, HTTP CSP (`frame-ancestors 'none'`),
+# and hard external `404` blocks on internal health/readiness probes and Prometheus `/metrics`.
+
+{
+	admin off
+}
+
+# ---------------------------------------------------------------------------
+# 1. Primary Community Relay + Read-Only Offline Web Companion (`{$PCA_RELAY_HOST}`)
+# ---------------------------------------------------------------------------
+{$PCA_RELAY_HOST:relay.community.example} {
+	tls {
+		protocols tls1.2 tls1.3
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+		Referrer-Policy "no-referrer"
+		X-Content-Type-Options "nosniff"
+		Permissions-Policy "geolocation=(), microphone=(), camera=(), interest-cohort=()"
+		-Server
+	}
+
+	# Hard-block external access to internal probes, metrics & Blossom routes
+	# (Blossom MUST be served strictly from the isolated media origin `{$PCA_MEDIA_HOST}`.)
+	@blocked_internal {
+		path /health /health/* /healthz /healthz/* /readyz /readyz/* /metrics /metrics/* /blossom /blossom/*
+	}
+	handle @blocked_internal {
+		respond 404
+	}
+
+	# Read-only SRI-verified Web Companion bundle (`/app` -> `/app/` -> `/srv/web`)
+	@web_app_bare path /app
+	handle @web_app_bare {
+		redir /app/ 308
+	}
+
+	handle_path /app/* {
+		root * /srv/web
+		try_files {path} /index.html
+		file_server
+	}
+
+	# Nostr NIP-11 (`GET /`), WebSocket (`/` and `/ws`), NIP-05, Mode A LNURL-Pay & Relay REST APIs
+	@relay_routes {
+		path / /ws /.well-known/nostr.json /.well-known/lnurlp/* /api/v1/*
+	}
+	handle @relay_routes {
+		reverse_proxy relay-server:8080
+	}
+
+	# Fail-closed default 404 for any unmapped path
+	handle {
+		respond 404
+	}
+}
+
+# ---------------------------------------------------------------------------
+# 2. Isolated Blossom Media Origin (`{$PCA_MEDIA_HOST}`, e.g. `media.<host>`)
+# ---------------------------------------------------------------------------
+{$PCA_MEDIA_HOST:media.community.example} {
+	tls {
+		protocols tls1.2 tls1.3
+	}
+
+	request_body {
+		max_size 16MB
+	}
+
+	# Sandbox all untrusted UGC/PDF bytes; preserve upstream `Cache-Control` (`private, no-store`
+	# on Class B-1/B-2) and `Content-Disposition` (`attachment` on flattened Educator Classroom PDFs).
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Content-Security-Policy "default-src 'none'; sandbox"
+		Referrer-Policy "no-referrer"
+		X-Content-Type-Options "nosniff"
+		Permissions-Policy "geolocation=(), microphone=(), camera=(), interest-cohort=()"
+		-Server
+	}
+
+	# Hard-block non-Blossom relay, API, Web Companion, probe, and metrics paths
+	@blocked_media_routes {
+		path / /ws /ws/* /api /api/* /health /health/* /healthz /healthz/* /readyz /readyz/* /metrics /metrics/* /app /app/* /.well-known/*
+	}
+	handle @blocked_media_routes {
+		respond 404
+	}
+
+	# Native `/blossom/upload` & `/blossom/<sha256>` routes
+	@blossom_routes {
+		path /blossom/upload /blossom/*
+	}
+	handle @blossom_routes {
+		reverse_proxy relay-server:8080
+	}
+
+	# BUD-01 content-addressed hex SHA-256 paths (`GET`/`DELETE` `/<64-lower-hex>` -> `/blossom/<sha256>`)
+	@bud01_sha256 path_regexp bud01 ^/([0-9a-f]{64})$
+	handle @bud01_sha256 {
+		rewrite * /blossom/{re.bud01.1}
+		reverse_proxy relay-server:8080
+	}
+
+	# Fail-closed default 404 for any other path
+	handle {
+		respond 404
+	}
+}
+
+# ---------------------------------------------------------------------------
+# 3. Optional Self-Hosted UnifiedPush Bridge (`--profile push`)
+# Uncomment and set `PCA_NTFY_HOST` in `.env` when enabling `--profile push`.
+# ---------------------------------------------------------------------------
+# {$PCA_NTFY_HOST:push.community.example} {
+# 	tls {
+# 		protocols tls1.2 tls1.3
+# 	}
+# 	header {
+# 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+# 		Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+# 		Referrer-Policy "no-referrer"
+# 		X-Content-Type-Options "nosniff"
+# 		Permissions-Policy "geolocation=(), microphone=(), camera=(), interest-cohort=()"
+# 		-Server
+# 	}
+# 	reverse_proxy ntfy:2586
+# }

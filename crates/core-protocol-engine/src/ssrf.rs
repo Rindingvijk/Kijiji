@@ -16,8 +16,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const MODULE_BOUNDARY: &str = "core-protocol-engine::ssrf";
 
-/// Maximum permitted LNURL HTTPS URL byte length (`SEC-P4S6-SPEC-09`).
-pub const MAX_LNURL_URL_LEN: usize = 2_048;
+/// Maximum permitted LNURL HTTPS URL byte length (`SEC-P4S6-SPEC-09`, `CR-P4S6-06`).
+/// Raised to `4_096` bytes so RFC 3986 percent-encoded multilingual/Urdu/Swahili `kind:9734`
+/// zap callback URLs do not false-reject while staying strictly below `8 KiB` HTTP request-line limits.
+pub const MAX_LNURL_URL_LEN: usize = 4_096;
 
 /// Mandatory default HTTPS TLS port for outbound LNURL & UnifiedPush requests.
 pub const REQUIRED_HTTPS_PORT: u16 = 443;
@@ -85,8 +87,8 @@ pub fn is_valid_public_fqdn(domain: &str) -> bool {
     last_label.len() >= 2 && last_label.bytes().all(|b| b.is_ascii_lowercase())
 }
 
-/// Strictly pre-validates an outbound LNURL HTTPS URL (`SEC-P4S6-SPEC-09`):
-/// - Rejects empty, `> 2048` bytes, leading/trailing whitespace, ASCII control chars, Unicode BiDi
+/// Strictly pre-validates an outbound LNURL HTTPS URL (`SEC-P4S6-SPEC-09`, `CR-P4S6-06`):
+/// - Rejects empty, `> 4096` bytes, leading/trailing whitespace, ASCII control chars, Unicode BiDi
 ///   overrides, backslashes `\`, fragments `#`, and authority userinfo `@`.
 /// - Rejects `http://` (case-insensitive) with `ErrorCode::WalletPlaintextHttpLnurlBlocked`.
 /// - Rejects non-`https://`, non-443 port, IP literals, Punycode, or private/non-public FQDNs with
@@ -553,5 +555,38 @@ mod tests {
                 "expected WalletLnurlSsrfBlocked for {blocked:?}"
             );
         }
+    }
+
+    #[test]
+    fn lnurl_https_url_validator_enforces_4096_byte_ceiling_cr_p4s6_06() {
+        assert_eq!(MAX_LNURL_URL_LEN, 4_096);
+        let prefix = "https://pay.example.org/lnurlp/grace/callback?amount=21000&nostr=";
+
+        // Percent-encoded multilingual (Urdu/Swahili) kind:9734 zap callback URL > 2_048 bytes passes
+        let encoded_chunk = "%D8%B4%DA%A9%D8%B1%DB%8C%DB%81";
+        let mut multilingual_url = String::from(prefix);
+        while multilingual_url.len() + encoded_chunk.len() <= 2_500 {
+            multilingual_url.push_str(encoded_chunk);
+        }
+        assert!(multilingual_url.len() > 2_048);
+        assert!(multilingual_url.len() <= MAX_LNURL_URL_LEN);
+        let ok_multi = validate_lnurl_https_url(&multilingual_url, "t-len-multi").unwrap();
+        assert_eq!(ok_multi.canonical_url(), multilingual_url);
+
+        // Exact boundary: 4_096 bytes MUST pass
+        let exact_4096 = format!("{prefix}{}", "a".repeat(MAX_LNURL_URL_LEN - prefix.len()));
+        assert_eq!(exact_4096.len(), 4_096);
+        let ok_4096 = validate_lnurl_https_url(&exact_4096, "t-len-4096").unwrap();
+        assert_eq!(ok_4096.canonical_url().len(), 4_096);
+
+        // Exact overflow: 4_097 bytes MUST fail closed with WalletLnurlSsrfBlocked
+        let over_4097 = format!("{exact_4096}a");
+        assert_eq!(over_4097.len(), 4_097);
+        assert_eq!(
+            validate_lnurl_https_url(&over_4097, "t-len-4097")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletLnurlSsrfBlocked
+        );
     }
 }

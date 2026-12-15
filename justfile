@@ -32,9 +32,10 @@ check-prod-ffi-exports:
 test-hooks:
     node --test .agents/hooks/guard.test.mjs
 
-# Run portable governance, hook tests, export-table self-tests, secret, DAG-03 & CI SHA-pin checks
+# Run portable governance, hook tests, export-table & CSP/Caddy self-tests, secret, DAG-03 & CI SHA-pin checks
 check-governance: test-hooks
     node --test scripts/check_prod_ffi_exports.test.mjs
+    node --test scripts/verify_web_sri_and_csp.test.mjs
     node scripts/check_governance_ci.mjs
 
 # Build offline Web Companion (--no-web-resources-cdn) without external CDN dependencies

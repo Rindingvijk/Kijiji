@@ -1,0 +1,87 @@
+# Project_Communty_App — Committed SLO & Security Alert Rules
+# Maps 1:1 to `docs/ops/PHASE_2_INTEGRATION_OPS_AND_SLAS.md` §5.3 & `docs/ops/PHASE_5_EXECUTION_PLAN.md` §2.3.
+
+groups:
+  - name: pca_p0_security_and_availability
+    interval: 15s
+    rules:
+      - alert: TelemetryRedactionHaltActive
+        expr: pca_telemetry_redaction_halt == 1
+        for: 0m
+        labels:
+          severity: P0
+          pillar: R3.3
+          component: telemetry-redaction
+        annotations:
+          summary: "P0 TELEMETRY_REDACTION_BREACH halt-on-leak breaker tripped"
+          description: >-
+            Stage-1 RedactionGate tripped pca_telemetry_redaction_halt == 1.
+            Automated R3 triage ingestion MUST remain paused until security-auditor
+            and Human Operator audit the breach and execute documented reset.
+
+      - alert: RelayDown
+        expr: up{job="relay-server"} == 0
+        for: 1m
+        labels:
+          severity: P0
+          component: relay-server
+        annotations:
+          summary: "P0 Community Relay metrics target unreachable"
+          description: >-
+            relay-server scrape target has been down for >= 1m on internal ops_net.
+            Verify /readyz, container healthcheck, and trigger <60s rollback if
+            regression followed a release promotion.
+
+  - name: pca_p1_slo_and_kill_switches
+    interval: 30s
+    rules:
+      - alert: RelayErrorRateHigh
+        expr: sum(rate(pca_errors_total[5m])) * 60 > 50
+        for: 5m
+        labels:
+          severity: P1
+          component: relay-server
+        annotations:
+          summary: "P1 Relay error rate exceeded 50 errors/min for 5m"
+          description: >-
+            Aggregate pca_errors_total rate exceeded 50/min over 5m. Inspect static
+            module_boundary and error_code labels for NIP-42 clock-skew storms, CGNAT DoS,
+            or upstream storage degradation.
+
+      - alert: WsConnectionSaturation
+        expr: pca_ws_active_connections > 450
+        for: 2m
+        labels:
+          severity: P1
+          component: relay-server
+        annotations:
+          summary: "P1 Active WebSocket connections nearing BYOR/node ceiling (> 450)"
+          description: >-
+            pca_ws_active_connections exceeded 450 for >= 2m (500-socket BYOR target
+            envelope). Verify CGNAT rate-limiter health and unauth socket load.
+
+      - alert: BlossomUploadsKillSwitchActive
+        expr: pca_feature_flag_enabled{flag="FF_BLOSSOM_UPLOADS_ENABLED"} == 0
+        for: 1m
+        labels:
+          severity: P1
+          component: blossom
+        annotations:
+          summary: "P1 Blossom uploads kill switch engaged (FF_BLOSSOM_UPLOADS_ENABLED=false)"
+          description: >-
+            Blossom media uploads are frozen in read-only mode (disk >= 95% or manual
+            operator freeze). Existing media reads, text messaging, Wallet & Classroom
+            remain active; run Orphan GC or expand storage before re-enabling.
+
+      - alert: StrictQuarantineEngaged
+        expr: pca_feature_flag_enabled{flag="FF_INT06_STRICT_QUARANTINE"} == 1
+        for: 1m
+        labels:
+          severity: P1
+          component: moderation-scan
+        annotations:
+          summary: "P1 Fail-safe INT-06 strict quarantine active (FF_INT06_STRICT_QUARANTINE=true)"
+          description: >-
+            All new Class A & Class B-1 Blossom uploads are being held in QUARANTINED
+            state (scanner outage or operator incident posture). Restore ClamAV / INT-06
+            scanner health and rescan queued blobs before disabling quarantine.

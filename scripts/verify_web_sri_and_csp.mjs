@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 /**
- * Project_Communty_App — Offline Web Companion SHA-384 SRI, Strict CSP & CDN Sovereignty Verifier
- * Enforces docs/ops/PHASE_4_CI_AND_R3_DRYRUN_SPEC.md §1.4 C & SEC-P4S6-SPEC-07.
+ * Project_Communty_App — Offline Web Companion SHA-384 SRI, Strict CSP, Caddy Edge & CDN Sovereignty Verifier
+ * Enforces docs/ops/PHASE_4_CI_AND_R3_DRYRUN_SPEC.md §1.4 C, SEC-P4S6-SPEC-07,
+ * SEC-P4S6-CODE-04 (strict CSP across ALL directives), and OPS-P4S6-04 #1 (Caddy HTTP headers).
  *
  * Operates strictly on build output (default: apps/client_flutter/build/web),
  * NEVER mutating Git-tracked apps/client_flutter/web/index.html.
  *
  * Usage:
- *   node scripts/verify_web_sri_and_csp.mjs [--dir apps/client_flutter/build/web] [--verify-only]
+ *   node scripts/verify_web_sri_and_csp.mjs [--dir apps/client_flutter/build/web] [--verify-only] [--skip-caddy]
  */
 
 import crypto from "node:crypto";
@@ -31,6 +32,22 @@ const FLUTTER_SDK_DEAD_CANVASKIT_RE =
 // (blocked at runtime by strict CSP default-src 'self'; connect-src 'self' wss:)
 const FLUTTER_SDK_FONT_FALLBACK_RE =
   /\bfontFallbackBaseUrl\b[\s\S]{0,40}?return\s+[A-Za-z_$][\w$]*==null\?"https:\/\/fonts\.gstatic\.com\/s\/":[A-Za-z_$][\w$]*/;
+
+const REQUIRED_WEB_CSP_DIRECTIVES = new Map([
+  ["default-src", ["'self'"]],
+  ["script-src", ["'self'", "'wasm-unsafe-eval'"]],
+  ["connect-src", ["'self'", "wss:"]],
+  ["object-src", ["'none'"]],
+  ["base-uri", ["'none'"]],
+  ["frame-ancestors", ["'none'"]],
+]);
+
+const FORBIDDEN_UNSAFE_CSP_TOKENS = new Set([
+  "'unsafe-eval'",
+  "'unsafe-inline'",
+  "'unsafe-hashes'",
+  "'strict-dynamic'",
+]);
 
 function computeSha384Sri(bytes) {
   return `sha384-${crypto.createHash("sha384").update(bytes).digest("base64")}`;
@@ -71,14 +88,24 @@ function isLocalRelativeAssetPath(src) {
   return true;
 }
 
-function parseCspDirectives(cspContent) {
+export function parseCspDirectives(cspContent) {
   const directives = new Map();
   const errors = [];
+  if (typeof cspContent !== "string") {
+    return { directives, errors: ["CSP value must be a non-empty string"] };
+  }
+  if (cspContent.includes(",")) {
+    errors.push('Forbidden comma "," in CSP value (CSP3 multi-policy injection forbidden)');
+  }
   for (const rawPart of cspContent.split(";")) {
     const part = rawPart.trim();
     if (!part) continue;
     const tokens = part.split(/\s+/).filter(Boolean);
     const name = tokens[0].toLowerCase();
+    if (!/^[a-z0-9-]+$/.test(name)) {
+      errors.push(`Invalid CSP directive name "${tokens[0]}" (must match /^[a-z0-9-]+$/)`);
+      continue;
+    }
     const values = tokens.slice(1);
     if (directives.has(name)) {
       errors.push(`Duplicate CSP directive "${name}"`);
@@ -88,8 +115,145 @@ function parseCspDirectives(cspContent) {
   return { directives, errors };
 }
 
-function verifyStrictCsp(cleanHtml) {
+function allowedTokensForDirective(directiveName) {
+  const required = REQUIRED_WEB_CSP_DIRECTIVES.get(directiveName);
+  if (required) {
+    return new Set(required);
+  }
+  if (directiveName === "img-src") {
+    return new Set(["'self'", "'none'", "data:"]);
+  }
+  return new Set(["'self'", "'none'"]);
+}
+
+/**
+ * Validates a Web Companion Content-Security-Policy string (`SEC-P4S6-CODE-04`).
+ * Enforces required exact directive sets AND rejects `*`, `http:`, `https:`, `ws:`, `blob:`,
+ * `data:` (outside `img-src`), unsafe keywords, and ANY external URL/origin across ALL directives
+ * including optional directives (`font-src`, `style-src`, `img-src`, `media-src`, `worker-src`,
+ * `manifest-src`, `child-src`, `frame-src`, `form-action`, etc.).
+ */
+export function verifyStrictCspValue(cspContent, { contextLabel = "CSP" } = {}) {
   const errors = [];
+  if (typeof cspContent !== "string" || cspContent.trim() === "") {
+    return { ok: false, errors: [`${contextLabel}: missing or empty Content-Security-Policy value`] };
+  }
+
+  const { directives, errors: parseErrors } = parseCspDirectives(cspContent);
+  errors.push(...parseErrors.map((e) => `${contextLabel}: ${e}`));
+
+  for (const [name, vals] of directives.entries()) {
+    if (vals.length === 0) {
+      errors.push(`${contextLabel}: CSP directive "${name}" must not be empty`);
+      continue;
+    }
+
+    const allowed = allowedTokensForDirective(name);
+    const lowerVals = vals.map((t) => t.toLowerCase());
+    if (lowerVals.includes("'none'") && lowerVals.length > 1) {
+      errors.push(
+        `${contextLabel}: CSP directive "${name}" cannot combine 'none' with other tokens ([${vals.join(" ")}])`,
+      );
+    }
+
+    for (const tok of vals) {
+      const lower = tok.toLowerCase();
+
+      if (FORBIDDEN_UNSAFE_CSP_TOKENS.has(lower)) {
+        errors.push(`${contextLabel}: forbidden CSP token ${tok} in directive "${name}"`);
+        continue;
+      }
+
+      if (lower === "*" || lower.includes("*")) {
+        errors.push(`${contextLabel}: forbidden wildcard token "${tok}" in directive "${name}"`);
+        continue;
+      }
+
+      if (lower === "http:" || lower.startsWith("http://")) {
+        errors.push(`${contextLabel}: forbidden http scheme/origin "${tok}" in directive "${name}"`);
+        continue;
+      }
+
+      if (lower === "https:" || lower.startsWith("https://")) {
+        errors.push(`${contextLabel}: forbidden https scheme/origin "${tok}" in directive "${name}"`);
+        continue;
+      }
+
+      if (lower === "ws:" || lower.startsWith("ws://")) {
+        errors.push(`${contextLabel}: forbidden insecure ws scheme/origin "${tok}" in directive "${name}"`);
+        continue;
+      }
+
+      if (lower.startsWith("wss://")) {
+        errors.push(`${contextLabel}: forbidden external wss origin "${tok}" in directive "${name}"`);
+        continue;
+      }
+
+      if (lower === "wss:") {
+        if (name !== "connect-src") {
+          errors.push(
+            `${contextLabel}: forbidden "wss:" scheme in directive "${name}" (permitted strictly in connect-src)`,
+          );
+        }
+        continue;
+      }
+
+      if (lower === "blob:" || lower.startsWith("blob:")) {
+        errors.push(`${contextLabel}: forbidden "blob:" scheme in directive "${name}"`);
+        continue;
+      }
+
+      if (lower === "data:" || lower.startsWith("data:")) {
+        if (name !== "img-src" || lower !== "data:") {
+          errors.push(
+            `${contextLabel}: forbidden "data:" scheme in directive "${name}" (permitted strictly as img-src data:)`,
+          );
+        }
+        continue;
+      }
+
+      if (lower.startsWith("//")) {
+        errors.push(
+          `${contextLabel}: forbidden protocol-relative external origin "${tok}" in directive "${name}"`,
+        );
+        continue;
+      }
+
+      if (/^[a-z][a-z0-9+.-]*:/i.test(lower)) {
+        errors.push(`${contextLabel}: forbidden external scheme/URL "${tok}" in directive "${name}"`);
+        continue;
+      }
+
+      if (!allowed.has(lower)) {
+        errors.push(
+          `${contextLabel}: forbidden or unauthorized token "${tok}" in directive "${name}" (allowed: [${[...allowed].join(" ")}])`,
+        );
+      }
+    }
+  }
+
+  for (const [directiveName, expectedTokens] of REQUIRED_WEB_CSP_DIRECTIVES.entries()) {
+    const actual = directives.get(directiveName);
+    if (!actual) {
+      errors.push(`${contextLabel}: missing required CSP directive "${directiveName}"`);
+      continue;
+    }
+    const actualNorm = actual.map((t) => t.toLowerCase()).sort();
+    const expectedNorm = [...expectedTokens].map((t) => t.toLowerCase()).sort();
+    if (
+      actualNorm.length !== expectedNorm.length ||
+      actualNorm.some((v, idx) => v !== expectedNorm[idx])
+    ) {
+      errors.push(
+        `${contextLabel}: CSP directive "${directiveName}" must be strictly [${expectedTokens.join(" ")}], found [${actual.join(" ")}]`,
+      );
+    }
+  }
+
+  return { ok: errors.length === 0, errors };
+}
+
+export function verifyStrictCsp(cleanHtml) {
   const metaRe = /<meta\b([^>]*)>/gi;
   let cspContent = null;
   let cspMetaCount = 0;
@@ -110,48 +274,766 @@ function verifyStrictCsp(cleanHtml) {
     };
   }
 
-  const { directives, errors: parseErrors } = parseCspDirectives(cspContent);
-  errors.push(...parseErrors);
+  return verifyStrictCspValue(cspContent, { contextLabel: "Web meta CSP" });
+}
 
-  // Check zero 'unsafe-eval' (JS) and zero 'unsafe-inline' across ALL directives
-  for (const [name, vals] of directives.entries()) {
-    for (const tok of vals) {
-      const lower = tok.toLowerCase();
-      if (lower === "'unsafe-eval'") {
-        errors.push(`Forbidden CSP token 'unsafe-eval' in directive "${name}"`);
+function stripCaddyComments(content) {
+  const outLines = [];
+  for (const line of content.split(/\r?\n/)) {
+    let inDouble = false;
+    let cutIdx = line.length;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"' && line[i - 1] !== "\\") {
+        inDouble = !inDouble;
+      } else if (ch === "#" && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
+        cutIdx = i;
+        break;
       }
-      if (lower === "'unsafe-inline'") {
-        errors.push(`Forbidden CSP token 'unsafe-inline' in directive "${name}"`);
+    }
+    outLines.push(line.slice(0, cutIdx));
+  }
+  return outLines.join("\n");
+}
+
+function parseCaddySiteBlocks(caddyContent) {
+  const stripped = stripCaddyComments(caddyContent);
+  const blocks = [];
+  let depth = 0;
+  let inDouble = false;
+  let currentAddress = "";
+  let blockBodyStart = -1;
+  let headerStart = 0;
+
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
+    if (ch === '"' && stripped[i - 1] !== "\\") {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inDouble) continue;
+
+    // Skip inline Caddy placeholders such as `{$PCA_RELAY_HOST:default}`, `{path}`, `{re.bud01.1}`
+    if (ch === "{" && i + 1 < stripped.length && !/\s/.test(stripped[i + 1])) {
+      const closeIdx = stripped.indexOf("}", i + 1);
+      if (closeIdx !== -1 && !/[\r\n]/.test(stripped.slice(i + 1, closeIdx))) {
+        i = closeIdx;
+        continue;
+      }
+    }
+
+    if (ch === "{") {
+      if (depth === 0) {
+        currentAddress = stripped.slice(headerStart, i).trim();
+        blockBodyStart = i + 1;
+      }
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth < 0) {
+        return { blocks: [], errors: ["Malformed Caddyfile: unexpected closing brace '}'"] };
+      }
+      if (depth === 0) {
+        const body = stripped.slice(blockBodyStart, i);
+        if (currentAddress !== "") {
+          blocks.push({ address: currentAddress, body });
+        }
+        headerStart = i + 1;
       }
     }
   }
 
-  const assertExactSet = (directiveName, expectedTokens) => {
-    const actual = directives.get(directiveName);
-    if (!actual) {
-      errors.push(`Missing required CSP directive "${directiveName}"`);
-      return;
+  if (depth !== 0 || inDouble) {
+    return { blocks: [], errors: ["Malformed Caddyfile: unclosed brace or quote"] };
+  }
+
+  return { blocks, errors: [] };
+}
+
+function tokenizeCaddyLine(line) {
+  const tokens = [];
+  let i = 0;
+  const len = line.length;
+  while (i < len) {
+    while (i < len && /\s/.test(line[i])) i += 1;
+    if (i >= len) break;
+    if (line[i] === '"') {
+      i += 1;
+      let buf = "";
+      while (i < len && line[i] !== '"') {
+        if (line[i] === "\\" && i + 1 < len) {
+          buf += line[i + 1];
+          i += 2;
+        } else {
+          buf += line[i];
+          i += 1;
+        }
+      }
+      if (i < len && line[i] === '"') i += 1;
+      tokens.push(buf);
+    } else {
+      let start = i;
+      while (i < len && !/\s/.test(line[i])) i += 1;
+      tokens.push(line.slice(start, i));
     }
-    const actualNorm = actual.map((t) => t.toLowerCase()).sort();
-    const expectedNorm = [...expectedTokens].map((t) => t.toLowerCase()).sort();
+  }
+  return tokens;
+}
+
+function normalizeCaddyStructuralLines(text) {
+  let out = "";
+  let inDouble = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"' && text[i - 1] !== "\\") {
+      inDouble = !inDouble;
+      out += ch;
+      continue;
+    }
+    if (inDouble) {
+      out += ch;
+      continue;
+    }
+    // Preserve inline Caddy placeholders (`{path}`, `{re.bud01.1}`, `{$VAR:default}`) and regex quantifiers (`{64}`)
+    if (ch === "{" && i + 1 < text.length && !/\s/.test(text[i + 1])) {
+      const closeIdx = text.indexOf("}", i + 1);
+      if (closeIdx !== -1 && !/[\r\n]/.test(text.slice(i + 1, closeIdx))) {
+        out += text.slice(i, closeIdx + 1);
+        i = closeIdx;
+        continue;
+      }
+    }
+    if (ch === "{") {
+      out += "{\n";
+    } else if (ch === "}") {
+      out += "\n}\n";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function isCaddyInlineMatcherToken(token) {
+  return token === "*" || token.startsWith("/") || token.startsWith("@");
+}
+
+function recordCaddyHeaderOp(opTokens, { isGlobal, scope, headers, removedHeaders, allHeaderSettings, allRemovedHeaders }) {
+  if (opTokens.length === 0) return;
+  const rawField = opTokens[0];
+  if (rawField.startsWith("-")) {
+    const name = rawField.slice(1).toLowerCase();
+    if (!name) return;
+    if (isGlobal) removedHeaders.add(name);
+    allRemovedHeaders.push({ name, scope, isGlobal });
+  } else if (opTokens.length >= 2) {
+    const name = rawField.replace(/^[+?>]+/, "").toLowerCase();
+    if (!name) return;
+    const value = opTokens.slice(1).join(" ");
+    if (isGlobal) headers.set(name, value);
+    allHeaderSettings.push({ name, value, scope, isGlobal });
+  }
+}
+
+function extractCaddyHeaders(siteBody) {
+  const headers = new Map();
+  const removedHeaders = new Set();
+  const allHeaderSettings = [];
+  const allRemovedHeaders = [];
+  const lines = normalizeCaddyStructuralLines(siteBody).split(/\r?\n/);
+
+  let braceDepth = 0;
+  let activeHeaderBlock = null;
+  let activeReverseProxyDepth = null;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (activeHeaderBlock !== null) {
+      if (trimmed === "}") {
+        braceDepth = Math.max(0, braceDepth - 1);
+        if (braceDepth < activeHeaderBlock.openDepth) {
+          activeHeaderBlock = null;
+        }
+        continue;
+      }
+      const tokens = tokenizeCaddyLine(trimmed);
+      recordCaddyHeaderOp(tokens, {
+        isGlobal: activeHeaderBlock.isGlobal,
+        scope: activeHeaderBlock.scope,
+        headers,
+        removedHeaders,
+        allHeaderSettings,
+        allRemovedHeaders,
+      });
+      continue;
+    }
+
+    if (trimmed === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      if (activeReverseProxyDepth !== null && braceDepth < activeReverseProxyDepth) {
+        activeReverseProxyDepth = null;
+      }
+      continue;
+    }
+
+    const tokens = tokenizeCaddyLine(trimmed);
+    if (tokens.length === 0) continue;
+
+    if (tokens[0] === "header") {
+      if (tokens[tokens.length - 1] === "{") {
+        const args = tokens.slice(1, -1);
+        const matcher = args.length > 0 ? args.join(" ") : null;
+        const isGlobal = braceDepth === 0 && (matcher === null || matcher === "*");
+        const scope = isGlobal
+          ? "global"
+          : matcher
+            ? `scoped(${matcher})`
+            : `nested(depth=${braceDepth})`;
+        braceDepth += 1;
+        activeHeaderBlock = { isGlobal, scope, openDepth: braceDepth };
+        continue;
+      }
+
+      const args = tokens.slice(1);
+      if (args.length >= 2 && isCaddyInlineMatcherToken(args[0])) {
+        const matcher = args[0];
+        const isGlobal = braceDepth === 0 && matcher === "*";
+        const scope = isGlobal ? "global" : `scoped(${matcher})`;
+        recordCaddyHeaderOp(args.slice(1), {
+          isGlobal,
+          scope,
+          headers,
+          removedHeaders,
+          allHeaderSettings,
+          allRemovedHeaders,
+        });
+      } else {
+        const isGlobal = braceDepth === 0;
+        const scope = isGlobal ? "global" : `nested(depth=${braceDepth})`;
+        recordCaddyHeaderOp(args, {
+          isGlobal,
+          scope,
+          headers,
+          removedHeaders,
+          allHeaderSettings,
+          allRemovedHeaders,
+        });
+      }
+      continue;
+    }
+
+    if (tokens[0] === "reverse_proxy" && tokens[tokens.length - 1] === "{") {
+      braceDepth += 1;
+      activeReverseProxyDepth = braceDepth;
+      continue;
+    }
+
+    if (activeReverseProxyDepth !== null && tokens[0] === "header_down" && tokens.length >= 2) {
+      recordCaddyHeaderOp(tokens.slice(1), {
+        isGlobal: false,
+        scope: "reverse_proxy(header_down)",
+        headers,
+        removedHeaders,
+        allHeaderSettings,
+        allRemovedHeaders,
+      });
+      continue;
+    }
+
+    if (tokens[tokens.length - 1] === "{") {
+      braceDepth += 1;
+    }
+  }
+
+  return { headers, removedHeaders, allHeaderSettings, allRemovedHeaders };
+}
+
+function extractCaddyNamedMatchers(siteBody) {
+  const matcherPaths = new Map();
+  const matcherRegexps = new Map();
+  const lines = normalizeCaddyStructuralLines(siteBody).split(/\r?\n/);
+  let activeMatcher = null;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    const singlePathMatcher = trimmed.match(/^(@[A-Za-z0-9_.-]+)\s+path\s+(.+)$/);
+    if (singlePathMatcher) {
+      matcherPaths.set(singlePathMatcher[1], tokenizeCaddyLine(singlePathMatcher[2]));
+      continue;
+    }
+
+    const singleRegexpMatcher = trimmed.match(/^(@[A-Za-z0-9_.-]+)\s+path_regexp\s+(.+)$/);
+    if (singleRegexpMatcher) {
+      const toks = tokenizeCaddyLine(singleRegexpMatcher[2]);
+      const pat = toks.length >= 2 ? toks[1] : toks[0];
+      if (pat) matcherRegexps.set(singleRegexpMatcher[1], [pat]);
+      continue;
+    }
+
+    const blockMatcher = trimmed.match(/^(@[A-Za-z0-9_.-]+)\s*\{$/);
+    if (blockMatcher) {
+      activeMatcher = blockMatcher[1];
+      if (!matcherPaths.has(activeMatcher)) matcherPaths.set(activeMatcher, []);
+      if (!matcherRegexps.has(activeMatcher)) matcherRegexps.set(activeMatcher, []);
+      continue;
+    }
+
+    if (activeMatcher) {
+      if (trimmed === "}") {
+        activeMatcher = null;
+        continue;
+      }
+      const pathLine = trimmed.match(/^path\s+(.+)$/);
+      if (pathLine) {
+        matcherPaths.get(activeMatcher).push(...tokenizeCaddyLine(pathLine[1]));
+        continue;
+      }
+      const regexpLine = trimmed.match(/^path_regexp\s+(.+)$/);
+      if (regexpLine) {
+        const toks = tokenizeCaddyLine(regexpLine[1]);
+        const pat = toks.length >= 2 ? toks[1] : toks[0];
+        if (pat) matcherRegexps.get(activeMatcher).push(pat);
+      }
+    }
+  }
+
+  return { matcherPaths, matcherRegexps };
+}
+
+function extractCaddy404BlockedPatterns(siteBody) {
+  const { matcherPaths } = extractCaddyNamedMatchers(siteBody);
+  const blockedPatterns = [];
+  const lines = normalizeCaddyStructuralLines(siteBody).split(/\r?\n/);
+
+  let activeHandleMatcher = null;
+  let handleDepth = 0;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    // Track `handle @matcher { ... respond 404 ... }`
+    const handleMatch = trimmed.match(/^handle\s+(@[A-Za-z0-9_.-]+)\s*\{$/);
+    if (handleMatch) {
+      activeHandleMatcher = handleMatch[1];
+      handleDepth = 1;
+      continue;
+    }
+    if (activeHandleMatcher) {
+      if (trimmed.endsWith("{")) handleDepth += 1;
+      if (/\brespond\s+(?:"[^"]*"\s+)?404\b/.test(trimmed)) {
+        const patterns = matcherPaths.get(activeHandleMatcher) || [];
+        blockedPatterns.push(...patterns);
+      }
+      if (trimmed === "}") {
+        handleDepth -= 1;
+        if (handleDepth <= 0) {
+          activeHandleMatcher = null;
+          handleDepth = 0;
+        }
+      }
+      continue;
+    }
+
+    // Direct inline `respond /path 404`
+    const inlineRespond = trimmed.match(/^respond\s+(\/\S+)\s+404\b/);
+    if (inlineRespond) {
+      blockedPatterns.push(inlineRespond[1]);
+    }
+  }
+
+  return blockedPatterns;
+}
+
+const PROTECTED_INTERNAL_PROBE_PATHS = [
+  "/health",
+  "/health/live",
+  "/health/ready",
+  "/healthz",
+  "/readyz",
+  "/metrics",
+];
+
+function caddyPathPatternMatches(pattern, probePath) {
+  if (pattern === "*" || pattern === probePath) return true;
+  if (pattern.endsWith("*")) {
+    const prefix = pattern.slice(0, -1);
+    return probePath.startsWith(prefix);
+  }
+  return false;
+}
+
+function caddyHandlePathOverlapsProtected(pattern, protectedPath) {
+  if (caddyPathPatternMatches(pattern, protectedPath)) return true;
+  const cleanPattern = pattern.endsWith("*") ? pattern.slice(0, -1) : pattern;
+  if (cleanPattern === protectedPath || cleanPattern.startsWith(`${protectedPath}/`)) {
+    return true;
+  }
+  return false;
+}
+
+function verifyNoProtectedHandlePathOverlap(siteBody, hostLabel) {
+  const errors = [];
+  const { matcherPaths, matcherRegexps } = extractCaddyNamedMatchers(siteBody);
+  const lines = normalizeCaddyStructuralLines(siteBody).split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const tokens = tokenizeCaddyLine(trimmed);
+    if (tokens[0] !== "handle_path") continue;
+
+    const matcherArgs = tokens[tokens.length - 1] === "{" ? tokens.slice(1, -1) : tokens.slice(1);
+    if (matcherArgs.length === 0) {
+      errors.push(`${hostLabel}: unbounded handle_path overlaps protected internal routes (/health, /healthz, /readyz, /metrics)`);
+      continue;
+    }
+
+    for (const matcher of matcherArgs) {
+      const patterns = matcher.startsWith("@") ? (matcherPaths.get(matcher) || []) : [matcher];
+      const regexps = matcher.startsWith("@") ? (matcherRegexps.get(matcher) || []) : [];
+
+      for (const pat of patterns) {
+        for (const protectedPath of PROTECTED_INTERNAL_PROBE_PATHS) {
+          if (caddyHandlePathOverlapsProtected(pat, protectedPath)) {
+            errors.push(
+              `${hostLabel}: handle_path matcher "${matcher}" (pattern "${pat}") overlaps protected internal path "${protectedPath}"`,
+            );
+            break;
+          }
+        }
+      }
+
+      for (const rxSrc of regexps) {
+        try {
+          const rx = new RegExp(rxSrc);
+          for (const protectedPath of PROTECTED_INTERNAL_PROBE_PATHS) {
+            if (rx.test(protectedPath)) {
+              errors.push(
+                `${hostLabel}: handle_path regexp matcher "${matcher}" (/${rxSrc}/) overlaps protected internal path "${protectedPath}"`,
+              );
+              break;
+            }
+          }
+        } catch {
+          errors.push(
+            `${hostLabel}: handle_path regexp matcher "${matcher}" has unparseable pattern "${rxSrc}"`,
+          );
+        }
+      }
+    }
+  }
+
+  return errors;
+}
+
+function isPathBlocked404(blockedPatterns, probePath) {
+  return blockedPatterns.some((pat) => caddyPathPatternMatches(pat, probePath));
+}
+
+function verifyIsolatedMediaCsp(cspValue, label) {
+  const errors = [];
+  if (!cspValue) {
+    return [`${label}: isolated media host missing required Content-Security-Policy`];
+  }
+  const { directives, errors: parseErrors } = parseCspDirectives(cspValue);
+  errors.push(...parseErrors.map((e) => `${label}: media CSP ${e}`));
+
+  const defaultSrc = directives.get("default-src");
+  if (!defaultSrc || defaultSrc.length !== 1 || defaultSrc[0].toLowerCase() !== "'none'") {
+    errors.push(
+      `${label}: isolated media CSP must enforce default-src 'none' (found "${cspValue}")`,
+    );
+  }
+  if (!directives.has("sandbox") || (directives.get("sandbox") || []).length !== 0) {
+    errors.push(
+      `${label}: isolated media CSP must enforce valueless "sandbox" directive (found "${cspValue}")`,
+    );
+  }
+  for (const key of directives.keys()) {
+    if (key !== "default-src" && key !== "sandbox") {
+      errors.push(`${label}: unexpected extra directive "${key}" in isolated media CSP`);
+    }
+  }
+  return errors;
+}
+
+function verifyTlsAndHsts(siteBody, headers, hostLabel) {
+  const errors = [];
+  const tlsMatch = siteBody.match(/\btls\s*\{([\s\S]*?)\}/);
+  if (!tlsMatch) {
+    errors.push(`${hostLabel}: missing explicit tls { protocols tls1.2 tls1.3 } block`);
+  } else {
+    const protoLine = tlsMatch[1].match(/\bprotocols\s+([^\r\n]+)/);
+    if (!protoLine) {
+      errors.push(`${hostLabel}: tls block missing explicit protocols directive`);
+    } else {
+      const protos = protoLine[1].trim().toLowerCase().split(/\s+/);
+      if (
+        protos.length !== 2 ||
+        protos[0] !== "tls1.2" ||
+        protos[1] !== "tls1.3"
+      ) {
+        errors.push(
+          `${hostLabel}: tls protocols must be strictly "tls1.2 tls1.3" (found "${protoLine[1].trim()}")`,
+        );
+      }
+    }
+  }
+
+  const hsts = headers.get("strict-transport-security") || "";
+  const maxAgeMatch = hsts.match(/max-age=(\d+)/i);
+  if (!maxAgeMatch || Number.parseInt(maxAgeMatch[1], 10) < 31536000 || !/includeSubDomains/i.test(hsts)) {
+    errors.push(
+      `${hostLabel}: Strict-Transport-Security must enforce max-age>=31536000; includeSubDomains (found "${hsts}")`,
+    );
+  }
+  return errors;
+}
+
+/**
+ * Validates `infra/caddy/Caddyfile` and `infra/caddy/Caddyfile.local` security invariants (`OPS-P4S6-04` #1):
+ * - Primary relay + Web Companion strict HTTP CSP (`frame-ancestors 'none'`, zero wildcards/unsafe-eval/unsafe-inline)
+ * - `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`
+ * - TLS 1.2/1.3 & HSTS on Production/Staging Caddyfile
+ * - External `404` blocks on `/health*`, `/healthz`, `/readyz`, `/metrics`, and `/blossom/*` on relay host
+ * - Isolated Blossom media origin (`Content-Security-Policy: default-src 'none'; sandbox`, `nosniff`, `no-referrer`,
+ *   preserving upstream `Cache-Control` & `Content-Disposition`, external `404` on relay/API/probe/metrics routes).
+ */
+export function verifyCaddySecurityHeaders(
+  caddyContent,
+  { requireTlsAndHsts = true, label = "Caddyfile" } = {},
+) {
+  const { blocks, errors } = parseCaddySiteBlocks(caddyContent);
+  if (errors.length > 0) {
+    return { ok: false, errors: errors.map((e) => `${label}: ${e}`) };
+  }
+
+  const primaryBlocks = blocks.filter(
+    (b) =>
+      (/PCA_RELAY_HOST/i.test(b.address) || /(?:^|\s):8080(?:\s|$)/.test(b.address)) &&
+      !/PCA_MEDIA_HOST/i.test(b.address),
+  );
+  const mediaBlocks = blocks.filter(
+    (b) => /PCA_MEDIA_HOST/i.test(b.address) || /(?:^|\s):8081(?:\s|$)/.test(b.address),
+  );
+
+  if (primaryBlocks.length !== 1) {
+    errors.push(
+      `${label}: expected strictly 1 primary relay+web site block, found ${primaryBlocks.length}`,
+    );
+  }
+  if (mediaBlocks.length !== 1) {
+    errors.push(
+      `${label}: expected strictly 1 isolated Blossom media site block, found ${mediaBlocks.length}`,
+    );
+  }
+
+  if (primaryBlocks.length === 1) {
+    const primary = primaryBlocks[0];
+    const pLabel = `${label} [primary ${primary.address}]`;
+    const { headers, allHeaderSettings, allRemovedHeaders } = extractCaddyHeaders(primary.body);
+
+    const csp = headers.get("content-security-policy") || "";
+    const cspCheck = verifyStrictCspValue(csp, { contextLabel: `${pLabel} HTTP CSP` });
+    errors.push(...cspCheck.errors);
+
+    // Validate EVERY Content-Security-Policy, Referrer-Policy & X-Content-Type-Options across global AND scoped blocks
+    for (const entry of allHeaderSettings) {
+      if (entry.name === "content-security-policy" && !entry.isGlobal) {
+        const scopedCheck = verifyStrictCspValue(entry.value, {
+          contextLabel: `${pLabel} [${entry.scope}] HTTP CSP`,
+        });
+        errors.push(...scopedCheck.errors);
+      } else if (entry.name === "referrer-policy" && !entry.isGlobal && entry.value.toLowerCase() !== "no-referrer") {
+        errors.push(`${pLabel} [${entry.scope}]: scoped Referrer-Policy must remain strictly "no-referrer"`);
+      } else if (entry.name === "x-content-type-options" && !entry.isGlobal && entry.value.toLowerCase() !== "nosniff") {
+        errors.push(`${pLabel} [${entry.scope}]: scoped X-Content-Type-Options must remain strictly "nosniff"`);
+      }
+    }
+
+    const protectedHeaderRemovals = new Set([
+      "content-security-policy",
+      "referrer-policy",
+      "x-content-type-options",
+      "permissions-policy",
+      ...(requireTlsAndHsts ? ["strict-transport-security"] : []),
+    ]);
+    for (const rem of allRemovedHeaders) {
+      if (protectedHeaderRemovals.has(rem.name)) {
+        errors.push(`${pLabel} [${rem.scope}]: forbidden removal of required security header "${rem.name}"`);
+      }
+    }
+
+    if ((headers.get("referrer-policy") || "").toLowerCase() !== "no-referrer") {
+      errors.push(`${pLabel}: Referrer-Policy must be strictly "no-referrer"`);
+    }
+    if ((headers.get("x-content-type-options") || "").toLowerCase() !== "nosniff") {
+      errors.push(`${pLabel}: X-Content-Type-Options must be strictly "nosniff"`);
+    }
+    const permPolicy = (headers.get("permissions-policy") || "").toLowerCase();
+    for (const feature of ["geolocation=()", "microphone=()", "camera=()"]) {
+      if (!permPolicy.includes(feature)) {
+        errors.push(`${pLabel}: Permissions-Policy must disable ${feature}`);
+      }
+    }
+
+    if (requireTlsAndHsts) {
+      errors.push(...verifyTlsAndHsts(primary.body, headers, pLabel));
+    }
+
+    errors.push(...verifyNoProtectedHandlePathOverlap(primary.body, pLabel));
+
+    const blocked404 = extractCaddy404BlockedPatterns(primary.body);
+    for (const probePath of [
+      "/health/live",
+      "/health/ready",
+      "/healthz",
+      "/readyz",
+      "/metrics",
+      "/blossom/upload",
+      "/blossom/0000000000000000000000000000000000000000000000000000000000000000",
+    ]) {
+      if (!isPathBlocked404(blocked404, probePath)) {
+        errors.push(`${pLabel}: missing external 404 block for "${probePath}"`);
+      }
+    }
+
+    if (!/handle_path\s+\/app\/\*/.test(primary.body) || !/root\s+\*\s+\/srv\/web/.test(primary.body)) {
+      errors.push(`${pLabel}: missing Web Companion static /app/* -> /srv/web handler`);
+    }
+    if (!/reverse_proxy\s+relay-server:8080/.test(primary.body)) {
+      errors.push(`${pLabel}: missing reverse_proxy relay-server:8080 upstream`);
+    }
+  }
+
+  if (mediaBlocks.length === 1) {
+    const media = mediaBlocks[0];
+    const mLabel = `${label} [media ${media.address}]`;
+    const { headers, removedHeaders, allHeaderSettings, allRemovedHeaders } = extractCaddyHeaders(media.body);
+
+    errors.push(...verifyIsolatedMediaCsp(headers.get("content-security-policy"), mLabel));
+
+    // Validate EVERY Content-Security-Policy & forbid ANY Cache-Control / Content-Disposition override across global AND scoped blocks
+    for (const entry of allHeaderSettings) {
+      if (entry.name === "content-security-policy" && !entry.isGlobal) {
+        errors.push(...verifyIsolatedMediaCsp(entry.value, `${mLabel} [${entry.scope}]`));
+      } else if (entry.name === "referrer-policy" && !entry.isGlobal && entry.value.toLowerCase() !== "no-referrer") {
+        errors.push(`${mLabel} [${entry.scope}]: scoped Referrer-Policy must remain strictly "no-referrer"`);
+      } else if (entry.name === "x-content-type-options" && !entry.isGlobal && entry.value.toLowerCase() !== "nosniff") {
+        errors.push(`${mLabel} [${entry.scope}]: scoped X-Content-Type-Options must remain strictly "nosniff"`);
+      } else if (entry.name === "cache-control") {
+        errors.push(
+          `${mLabel} [${entry.scope}]: must preserve upstream Cache-Control (do not override or strip private, no-store)`,
+        );
+      } else if (entry.name === "content-disposition") {
+        errors.push(
+          `${mLabel} [${entry.scope}]: must preserve upstream Content-Disposition (do not override or strip attachment)`,
+        );
+      }
+    }
+
+    const protectedMediaRemovals = new Set([
+      "content-security-policy",
+      "referrer-policy",
+      "x-content-type-options",
+      ...(requireTlsAndHsts ? ["strict-transport-security"] : []),
+    ]);
+    for (const rem of allRemovedHeaders) {
+      if (rem.name === "cache-control") {
+        errors.push(
+          `${mLabel} [${rem.scope}]: must preserve upstream Cache-Control (do not override or strip private, no-store)`,
+        );
+      } else if (rem.name === "content-disposition") {
+        errors.push(
+          `${mLabel} [${rem.scope}]: must preserve upstream Content-Disposition (do not override or strip attachment)`,
+        );
+      } else if (protectedMediaRemovals.has(rem.name)) {
+        errors.push(`${mLabel} [${rem.scope}]: forbidden removal of required security header "${rem.name}"`);
+      }
+    }
+
+    if ((headers.get("referrer-policy") || "").toLowerCase() !== "no-referrer") {
+      errors.push(`${mLabel}: Referrer-Policy must be strictly "no-referrer"`);
+    }
+    if ((headers.get("x-content-type-options") || "").toLowerCase() !== "nosniff") {
+      errors.push(`${mLabel}: X-Content-Type-Options must be strictly "nosniff"`);
+    }
     if (
-      actualNorm.length !== expectedNorm.length ||
-      actualNorm.some((v, idx) => v !== expectedNorm[idx])
+      (headers.has("cache-control") || removedHeaders.has("cache-control")) &&
+      !errors.some((e) => e.includes("Cache-Control"))
     ) {
       errors.push(
-        `CSP directive "${directiveName}" must be strictly [${expectedTokens.join(" ")}], found [${actual.join(" ")}]`,
+        `${mLabel}: must preserve upstream Cache-Control (do not override or strip private, no-store)`,
       );
     }
-  };
+    if (
+      (headers.has("content-disposition") || removedHeaders.has("content-disposition")) &&
+      !errors.some((e) => e.includes("Content-Disposition"))
+    ) {
+      errors.push(
+        `${mLabel}: must preserve upstream Content-Disposition (do not override or strip attachment)`,
+      );
+    }
 
-  assertExactSet("default-src", ["'self'"]);
-  assertExactSet("script-src", ["'self'", "'wasm-unsafe-eval'"]);
-  assertExactSet("connect-src", ["'self'", "wss:"]);
-  assertExactSet("object-src", ["'none'"]);
-  assertExactSet("base-uri", ["'none'"]);
-  assertExactSet("frame-ancestors", ["'none'"]);
+    if (requireTlsAndHsts) {
+      errors.push(...verifyTlsAndHsts(media.body, headers, mLabel));
+    }
+
+    errors.push(...verifyNoProtectedHandlePathOverlap(media.body, mLabel));
+
+    const blocked404 = extractCaddy404BlockedPatterns(media.body);
+    for (const probePath of [
+      "/ws",
+      "/api/v1/handles/alice",
+      "/health/live",
+      "/health/ready",
+      "/healthz",
+      "/readyz",
+      "/metrics",
+      "/app/index.html",
+    ]) {
+      if (!isPathBlocked404(blocked404, probePath)) {
+        errors.push(`${mLabel}: missing external 404 block for non-Blossom route "${probePath}"`);
+      }
+    }
+
+    if (!/reverse_proxy\s+relay-server:8080/.test(media.body)) {
+      errors.push(`${mLabel}: missing reverse_proxy relay-server:8080 upstream`);
+    }
+  }
 
   return { ok: errors.length === 0, errors };
+}
+
+export function verifyRepoCaddyfiles(repoRoot) {
+  const targets = [
+    { rel: "infra/caddy/Caddyfile", requireTlsAndHsts: true },
+    { rel: "infra/caddy/Caddyfile.local", requireTlsAndHsts: false },
+  ];
+  const errors = [];
+  const checked = [];
+
+  for (const target of targets) {
+    const fullPath = path.join(repoRoot, target.rel);
+    if (!fs.existsSync(fullPath)) {
+      errors.push(`Missing required hardened Caddy edge config: ${target.rel}`);
+      continue;
+    }
+    const content = fs.readFileSync(fullPath, "utf8");
+    const res = verifyCaddySecurityHeaders(content, {
+      requireTlsAndHsts: target.requireTlsAndHsts,
+      label: target.rel,
+    });
+    checked.push(target.rel);
+    errors.push(...res.errors);
+  }
+
+  return { ok: errors.length === 0, checked, errors };
 }
 
 function verifyStrictReferrer(cleanHtml) {
@@ -396,7 +1278,7 @@ export function stampAndVerifyWebBuild(buildDir, { verifyOnly = false, repoRoot 
   const sriRes = verifyAllScriptTagsSri(cleanHtml, resolvedBuildDir);
   errors.push(...sriRes.errors);
 
-  // Check 3: Strict CSP (including connect-src 'self' wss:, zero unsafe-eval/unsafe-inline)
+  // Check 3: Strict CSP (SEC-P4S6-CODE-04 across ALL directives, zero wildcards/external origins/unsafe-eval)
   const cspRes = verifyStrictCsp(cleanHtml);
   errors.push(...cspRes.errors);
 
@@ -422,6 +1304,7 @@ export function stampAndVerifyWebBuild(buildDir, { verifyOnly = false, repoRoot 
 function parseCliArgs(argv) {
   let dir = path.join("apps", "client_flutter", "build", "web");
   let verifyOnly = false;
+  let skipCaddy = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--dir") {
@@ -429,11 +1312,13 @@ function parseCliArgs(argv) {
       dir = argv[++i];
     } else if (arg === "--verify-only") {
       verifyOnly = true;
+    } else if (arg === "--skip-caddy") {
+      skipCaddy = true;
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
   }
-  return { dir, verifyOnly };
+  return { dir, verifyOnly, skipCaddy };
 }
 
 const isMain =
@@ -444,11 +1329,13 @@ const isMain =
 if (isMain) {
   try {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-    const { dir, verifyOnly } = parseCliArgs(process.argv.slice(2));
+    const { dir, verifyOnly, skipCaddy } = parseCliArgs(process.argv.slice(2));
     const res = stampAndVerifyWebBuild(dir, { verifyOnly, repoRoot });
+    const caddyRes = skipCaddy ? { ok: true, checked: [], errors: [] } : verifyRepoCaddyfiles(repoRoot);
 
-    if (!res.ok) {
-      for (const err of res.errors) {
+    const allErrors = [...res.errors, ...caddyRes.errors];
+    if (allErrors.length > 0) {
+      for (const err of allErrors) {
         console.error(`FATAL: ${err}`);
       }
       process.exit(1);
@@ -462,13 +1349,18 @@ if (isMain) {
       console.log(`  - ${s.src}: ${s.integrity} (crossorigin="anonymous")`);
     }
     console.log(
-      "PASS [Web CSP & Referrer]: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; referrer=no-referrer",
+      "PASS [Web CSP & Referrer (SEC-P4S6-CODE-04)]: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; 0 wildcards/external origins across all directives; referrer=no-referrer",
     );
     console.log(
       `PASS [Offline Sovereignty]: useLocalCanvasKit=true + local canvaskit.wasm + 0 unauthorized external CDN URLs across ${res.scannedFiles} build/web/**/*.{js,html} files`,
     );
     for (const note of res.sdkDeadBranchNotes) {
       console.log(`  INFO [Flutter SDK guarded fallback]: ${note}`);
+    }
+    if (!skipCaddy) {
+      console.log(
+        `PASS [Caddy Edge Headers & Isolation (OPS-P4S6-04 #1)]: verified ${caddyRes.checked.join(", ")} (HTTP CSP frame-ancestors 'none', Referrer-Policy no-referrer, nosniff, isolated media sandbox, external 404 probe/metrics blocks)`,
+      );
     }
     process.exit(0);
   } catch (err) {
