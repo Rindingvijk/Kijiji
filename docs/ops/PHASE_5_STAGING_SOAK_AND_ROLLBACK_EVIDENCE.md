@@ -1,6 +1,6 @@
 # Phase 5 Staging Soak, Stage 6 Live Container Benchmarks & `< 60 s` Rollback Evidence (`Project_Communty_App`)
 
-- **Document Status:** `Phase 5 Slice 5.4a + 5.4b Live Local Docker Desktop & Stage 6 Evidence — Unanimous 4/4 Independent Gate PASS (Remote Staging VPS Soak, CI, Reproducible APK & Human Go-Live Pending)`
+- **Document Status:** `Phase 5 Slice 5.4a + 5.4b Live Local Docker Desktop & Stage 6 Evidence — Unanimous 4/4 Independent Gate PASS (Slice 5.4c Live CI & Slice 5.4d Unsigned Reproducible APK Completed Separately; Remote Staging VPS Soak, RC Hardware Signing & Human Go-Live Pending)`
 - **Owner Role:** `deploy-ops` *(Exclusive Write Path: `docs/ops/**`; `author != verifier` enforced — independent verifier sign-off required before gate closure)*
 - **Date (UTC):** `2026-12-15`
 - **Verified Code Baseline:** Commit `c06464c` + Slice 5.4a/5.4b live verification fixes (Human Operator HITL A1)
@@ -130,14 +130,14 @@ Executed against real `pca-relay-server:slice54` constrained strictly to **`--cp
 
 ## 7. Transparent Remaining Pre-Go-Live Items & Verifier Sign-Off Ledger
 
-Per `00-core-governance.md` #6 (zero unverified claims), the items below are **explicitly open** and tracked for **Slice 5.4c**, **Slice 5.4d**, and **Remote Staging BYOR VPS Soak** prior to any Production Go-Live decision:
+Per `00-core-governance.md` #6 (zero unverified claims), the table below tracks pre-go-live items across **Slice 5.4c**, **Slice 5.4d**, and **Remote Staging BYOR VPS Soak** prior to any Production Go-Live decision:
 
-| Gate ID | Remaining Pre-Go-Live Item | Target Track | Status |
+| Gate ID | Pre-Go-Live Milestone / Remaining Item | Target Track | Status |
 |---|---|---|---|
-| **`GC5-03` (Public TLS Half) & `GC5-07`** | Public ACME HTTPS TLS `>= 1.2/1.3` + HSTS curl verification and continuous **`24–72 h`** 7-synthetic-canary soak on the real Staging BYOR Linux VPS (`relay.<domain>` + isolated `media.<domain>`) | Remote Staging BYOR VPS | `PENDING` |
-| **`GC5-02`** | Live remote GitHub Actions CI run across Jobs **1, 2, 2b, and 3** on `master` | Slice 5.4c | `PENDING` |
-| **`GC5-09`** | Clean-room `--network=none` dual-container FOSS Android APK build proving `SHA-256(A) == SHA-256(B)`, `0` GMS/FCM blobs, and offline hardware signing ceremony (`APK v2+v3`, `SHA256SUMS.txt`, `.asc`, `.minisig`, Nostr release event) | Slice 5.4d | `PENDING` |
-| **`GC5-10`** | Final `GC5-01`–`GC5-10` Release Readiness Report (`READY_FOR_HUMAN_APPROVAL`) and explicit **Human Operator Production Go-Live Sign-Off** | Slice 5.4 Exit | `PENDING` |
+| **`GC5-03` (Public TLS Half), `GC5-05` (Live Regtest E2E) & `GC5-07`** | Public ACME HTTPS TLS `>= 1.2/1.3` + HSTS curl verification, live Regtest E2E with runtime `PCA_BREEZ_API_KEY`, and continuous **`24–72 h`** 7-synthetic-canary soak + off-host backup/Tombstone restore drill on the real Staging BYOR Linux VPS (`relay.<domain>` + isolated `media.<domain>`) | Remote Staging BYOR VPS | `PENDING` |
+| **`GC5-02`** | Live remote GitHub Actions CI run across Jobs **1, 2, 2b, and 3** on [`https://github.com/Rindingvijk/Kijiji`](https://github.com/Rindingvijk/Kijiji) (`origin/master`, commit `a971b98`, Run [`49678467308`](https://github.com/Rindingvijk/Kijiji/actions/runs/49678467308): `4/4` `success` — Job 1 `10 s`, Job 2 `4m 50s` incl. live Linux `cargo-deny --all-features --locked` & ELF64 `17/0`, Job 2b `3m 12s`, Job 3 `4m 58s`; `0` secrets, `permissions: contents: read`, `19/19` SHA-40 pins; pre-push 22-commit history `0`-secret audit) + `master` branch protection (`strict=true`, all 4 job contexts `app_id: 15368`, `allow_force_pushes: false`, `allow_deletions: false`, `enforce_admins: false`; unanimous `4/4 PASS`: [`sec`](../reviews/sec-phase5-slice54c-gate.md) · [`cr`](../reviews/cr-phase5-slice54c-gate.md) · [`qa`](../reviews/qa-phase5-slice54c-gate.md) · [`ops`](../reviews/ops-phase5-slice54c-gate.md)) | Slice 5.4c | **`PASS` (4/4 — 2026-12-16)** |
+| **`GC5-09`** | Slice 5.4d (`1e81276`, unanimous `4/4 PASS`): Clean-room `--network=none` dual-container FOSS Android APK build proved `SHA-256(A) == SHA-256(B)`, `0` GMS/FCM, `17/0` ELF exports, `0` CI signing keys ([`REPRODUCIBLE_RELEASE_AND_SIGNING_RUNBOOK.md`](REPRODUCIBLE_RELEASE_AND_SIGNING_RUNBOOK.md) §5). Offline hardware signing ceremony (`Q5`: `APK v2+v3`, `SHA256SUMS.txt`, `.asc`, `.minisig`, Nostr `kind:30063` release event) remains pending Release Candidate cut. | Slice 5.4d | **`UNSIGNED REPRO PASS (4/4) / RC SIGNING PENDING Q5`** |
+| **`GC5-10`** | Final `GC5-01`–`GC5-10` Release Readiness Report ([`PHASE_5_RELEASE_READINESS_REPORT.md`](PHASE_5_RELEASE_READINESS_REPORT.md) — strictly `HOLD` pending Remote Staging BYOR VPS soak & RC hardware signing `Q5`) and explicit **Human Operator Production Go-Live Sign-Off** | Slice 5.4 Exit | `PENDING` |
 
 ### Independent Verifier Sign-Off (`author != verifier`)
 - **`deploy-ops` Evidence Author (Slices 5.4a–5.4b Local Staging & Stage 6):** `RECORDED — 2026-12-15` *(does not self-approve)*
