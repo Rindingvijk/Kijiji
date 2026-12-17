@@ -85,8 +85,14 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "spend_pin",
             "passphrase",
             "secret_key",
+            "master_storage_key",
+            "master_storage_key_hex",
+            "storage_wrap_key",
         ],
-    ) {
+    ) || k == "msk"
+        || k.ends_with("_msk")
+        || k.starts_with("msk_")
+    {
         return Some(RedactionClass::NostrSecretOrPin);
     }
     if matches_any(
@@ -246,13 +252,17 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         push_unique(&mut matched, RedactionClass::Nip47NwcSecret);
     }
 
-    // Class 3: Nostr secret bech32 prefixes, Spend PIN / passphrase / raw 64-hex private key patterns
+    // Class 3: Nostr secret bech32 prefixes, Spend PIN / passphrase / MSK / raw 64-hex private key patterns
     if lower.contains("nsec1")
         || lower.contains("ncryptsec1")
         || lower.contains("passphrase=")
         || lower.contains("spend_pin=")
         || lower.contains("privkey=")
         || lower.contains("private_key=")
+        || contains_key_value_marker(&lower, "master_storage_key")
+        || contains_key_value_marker(&lower, "master_storage_key_hex")
+        || contains_key_value_marker(&lower, "storage_wrap_key")
+        || contains_key_value_marker(&lower, "msk")
         || contains_secret_hex64(&lower)
     {
         push_unique(&mut matched, RedactionClass::NostrSecretOrPin);
@@ -414,9 +424,47 @@ fn contains_json_kind(lower: &str, kind_digits: &str) -> bool {
     false
 }
 
+/// Linear-time, zero-ReDoS detector for `key=value`, `key:value`, and JSON `"key":"value"` markers.
+fn contains_key_value_marker(lower: &str, key: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let key_len = key.len();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(key) {
+        let pos = start + rel;
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let mut after = pos + key_len;
+        if before_ok {
+            if bytes.get(after).is_some_and(|&b| b == b'"' || b == b'\'') {
+                after += 1;
+            }
+            while bytes.get(after).is_some_and(|&b| b == b' ' || b == b'\t') {
+                after += 1;
+            }
+            if bytes.get(after).is_some_and(|&b| b == b'=' || b == b':') {
+                return true;
+            }
+        }
+        start = pos + key_len;
+    }
+    false
+}
+
 fn contains_secret_hex64(lower: &str) -> bool {
-    // Detects raw 64-hex private key material when preceded by secret/key/sk markers
-    let markers = ["priv", "secret", "sk=", "sk:", "nsec_hex", "seed="];
+    // Detects raw 64-hex private key / Master Storage Key material when preceded by secret/key/sk/msk markers
+    let markers = [
+        "priv",
+        "secret",
+        "sk=",
+        "sk:",
+        "nsec_hex",
+        "seed=",
+        "master_storage_key",
+        "master_storage_key_hex",
+        "storage_wrap_key",
+        "msk=",
+        "msk:",
+        "\"msk\"",
+    ];
     if !markers.iter().any(|m| lower.contains(m)) {
         return false;
     }
@@ -945,6 +993,79 @@ mod tests {
             "deposit_0123456789abcdef0123456789abcdef",
             "pos_counter_ready",
             "position_1234567890abcdef",
+        ] {
+            let outcome = scrub_text_value(benign);
+            assert!(
+                !outcome.had_leak(),
+                "false positive on {benign:?}: {:?}",
+                outcome.matched_classes
+            );
+            assert_eq!(outcome.scrubbed, benign);
+        }
+    }
+
+    #[test]
+    fn slice_m21_redacts_master_storage_key_storage_wrap_key_and_msk() {
+        for key in [
+            "master_storage_key",
+            "master_storage_key_hex",
+            "MASTER_STORAGE_KEY_HEX",
+            "storage_wrap_key",
+            "android_storage_wrap_key_v1",
+            "msk",
+            "client_msk",
+            "msk_bytes",
+        ] {
+            assert_eq!(
+                classify_forbidden_key(key),
+                Some(RedactionClass::NostrSecretOrPin),
+                "expected Class 3 for key {key}"
+            );
+            let gate = RedactionGate::new();
+            let err = gate.emit(sample_record(key, "opaque")).unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+            assert!(gate.assert_zero_deny_list_leaks().is_ok());
+        }
+
+        let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for leaked in [
+            format!("msk={hex64}"),
+            format!("MSK={}", hex64.to_ascii_uppercase()),
+            format!("msk:{hex64}"),
+            format!(r#"{{"master_storage_key_hex":"{hex64}"}}"#),
+            format!(r#"{{"master_storage_key": "{hex64}"}}"#),
+            format!("master_storage_key={hex64}"),
+            format!("storage_wrap_key={hex64}"),
+            "storage_wrap_key:alias-material".to_string(),
+            format!("client_msk={hex64}"),
+            format!("bootstrap error msk={hex64} during open"),
+        ] {
+            let outcome = scrub_text_value(&leaked);
+            assert!(outcome.had_leak(), "expected leak detection for {leaked}");
+            assert_eq!(outcome.scrubbed, REDACTED_TOKEN);
+            assert!(
+                outcome
+                    .matched_classes
+                    .contains(&RedactionClass::NostrSecretOrPin),
+                "expected NostrSecretOrPin for {leaked}, got {:?}",
+                outcome.matched_classes
+            );
+
+            let gate = RedactionGate::new();
+            let err = gate.emit(sample_record("detail", &leaked)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+            assert!(gate.assert_zero_deny_list_leaks().is_ok());
+        }
+
+        // Benign storage telemetry avoids false positives
+        for benign in [
+            "storage_configured=true",
+            "has_personal_vault=true",
+            "umask=0077",
+            "mask=ff",
+            hex64, // bare 64-hex public key / event id without secret/msk marker
         ] {
             let outcome = scrub_text_value(benign);
             assert!(

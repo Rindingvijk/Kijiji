@@ -77,10 +77,11 @@ Create Tier-1 `apps/client_flutter/android/app/src/main/kotlin/org/kijiji/commun
 ## 3. Durable `XChaCha20-Poly1305` `SqlitePersistenceStore` & HKDF Subkeys (`SEC-M21-04`, `SEC-M21-05`, `QA-M21-01`)
 
 ### 3.1 Pure-Rust HKDF-SHA256 & Strict Namespace Boundary (`crates/core-custody`)
-Implement RFC 5869 HKDF-SHA256 over workspace `hmac 0.12` + `sha2 0.10` (`0` new crates, returning `Zeroizing<[u8; 32]>`) with `salt = b"kijiji:client-storage:v1"`:
-- **`"vault_personal"`** -> `personal_vault_key` (`info = b"personal-vault"`)
-- **`"vault_shop"`** -> `shop_vault_key` (`info = b"shop-vault"`)
-- **`"app_state"`** & **`"merchant_payout_pins"`** -> `app_state_key` (`info = b"app-state"`)
+Implement RFC 5869 HKDF-SHA256 over workspace `hmac 0.12` + `sha2 0.10` (`0` new crates, returning non-`Clone` `ZeroizeOnDrop` `StorageSubkeys`) with `STORAGE_HKDF_SALT = b"kijiji:client-storage:v1"`, deriving **4 strictly domain-separated 32-byte subkeys** (one dedicated subkey per allowlisted namespace):
+- **`"vault_personal"`** -> `personal_vault_key` (`info = b"kijiji:storage:v1:vault_personal"`)
+- **`"vault_shop"`** -> `shop_vault_key` (`info = b"kijiji:storage:v1:vault_shop"`)
+- **`"app_state"`** -> `app_state_key` (`info = b"kijiji:storage:v1:app_state"`)
+- **`"merchant_payout_pins"`** -> `merchant_payout_pins_key` (`info = b"kijiji:storage:v1:merchant_payout_pins"`)
 - **Strict Allowlist & Vault Isolation (`SEC-M21-04`):** Reject any unknown/mis-cased namespace fail-closed (`KeystoreUnavailable`). Expose dedicated **`seal_vault(slot, Zeroizing<Vec<u8>>)` / `unseal_vault(slot) -> Result<Option<Zeroizing<Vec<u8>>>, DomainError>`** strictly on `SqlitePersistenceStore` (plaintext seeds/`nsec` NEVER cross unzeroized `LocalPersistencePort` or `VolatilePersistenceStore`!). `LocalPersistencePort::delete` and `wipe_namespace` **refuse** `"vault_personal"`, `"vault_shop"`, and `"merchant_payout_pins"` (`KeystoreUnavailable`).
 
 ### 3.2 Per-Row `XChaCha20-Poly1305`, Deterministic DI, Per-Connection PRAGMAs & Path Hygiene
@@ -88,7 +89,7 @@ Implement RFC 5869 HKDF-SHA256 over workspace `hmac 0.12` + `sha2 0.10` (`0` new
   `AAD = b"kijiji:kv:v1" || 1u8 || (ns.len() as u32).to_be_bytes() || ns || (key.len() as u32).to_be_bytes() || key`.
 - **Per-Connection PRAGMAs & Schema (`migrations/client_sqlite/0001_init.sql`, embedded `include_str!`):**
   - Apply `journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`, `secure_delete=ON`, `temp_store=MEMORY` on **every** connection open via `SqliteConnectOptions::pragma(...)` (inside a dedicated single-threaded Tokio runtime, `max_connections(1)`).
-  - Table `encrypted_kv (namespace TEXT NOT NULL CHECK(length(namespace) BETWEEN 1 AND 64), item_key TEXT NOT NULL CHECK(length(item_key) BETWEEN 1 AND 128), envelope_version INTEGER NOT NULL CHECK(envelope_version = 1), nonce BLOB NOT NULL CHECK(length(nonce) = 24), ciphertext BLOB NOT NULL CHECK(length(ciphertext) >= 16), updated_at_unix INTEGER NOT NULL, PRIMARY KEY (namespace, item_key))` + `idx_encrypted_kv_ns (namespace)`.
+  - Table `encrypted_kv (namespace TEXT NOT NULL CHECK(length(namespace) BETWEEN 1 AND 64), key TEXT NOT NULL CHECK(length(key) BETWEEN 1 AND 128), envelope_version INTEGER NOT NULL CHECK(envelope_version = 1), nonce BLOB NOT NULL CHECK(length(nonce) = 24), ciphertext BLOB NOT NULL CHECK(length(ciphertext) >= 16), updated_at_unix INTEGER NOT NULL, PRIMARY KEY (namespace, key))` + `idx_encrypted_kv_ns (namespace)`.
   - Enforce POSIX **`0600`** permissions on `.db`, `-wal`, and `-shm` on Unix/Android.
 - **Strict Path Hygiene (`SEC-M21-05`, `QA-M21-01`):** Validate `storage_root_dir` itself (must exist, be a directory, NOT a symlink, NOT under forbidden prefixes `/tmp`, `/var/tmp`, `/sdcard`, `/storage/emulated`, `/data/local/tmp`), require `db_path` to be a flat `.db` filename directly inside canonicalized `storage_root_dir` (Windows NTFS case-normalized prefix matching; zero `..`, `:memory:`, `file:`, or NUL/control chars), and verify `symlink_metadata` rejects symlinks on parent dir + `.db`, `-wal`, `-shm` if present. All M2.1 automated tests allocate isolated sandboxes strictly under gitignored **`<workspace>/target/m21-test-sandboxes/<unique-id>`** cleaned via RAII `Drop` / Flutter `addTearDown` (`NEG-M21-05` explicitly feeds `/tmp/...` & `/var/tmp/...` as negative inputs).
 
@@ -101,7 +102,7 @@ flowchart LR
     Main["main.dart (buildRootAppForUri)"]
     Cond["runtime_bootstrap.dart (Conditional Import)"]
     Web["Web / flutter test -> FakeAppRuntimeFacade (0 dart:ffi, 0 dart:io)"]
-    T1Chan["Tier-1 lib/core/security/{keystore_vault_channel,screen_security_channel}.dart"]
+    T1Chan["Tier-1 lib/core/security/native_security_channels.dart"]
     Android["Android KeystoreVaultBridge (@Synchronized AES/GCM StrongBox+TEE)"]
     FFI["RustFfiRuntimeFacade.openProduction(libapp_runtime.so)"]
     Cmd["dispatchUtf8Bytes -> pca_runtime_dispatch_json(configure_native_storage)"]
@@ -117,8 +118,8 @@ flowchart LR
 
 1. **Conditional-Import Runtime Bootstrap (`runtime_bootstrap*.dart`):** `kIsWeb` uses `runtime_bootstrap_stub.dart` (`FakeAppRuntimeFacade(isWebSurface: true)`, `0` `dart:ffi`/`dart:io`). Native Android uses `runtime_bootstrap_native.dart` -> Tier-1 `KeystoreVaultChannel` -> `DynamicLibrary.open('libapp_runtime.so')` -> `RustFfiRuntimeFacade.openProduction(...)` -> `dispatchUtf8Bytes(configure_native_storage)` -> zeroize Dart buffers in `finally`. Fails closed to a blocking error screen on Android if `libapp_runtime.so` or Keystore fails (NEVER silently falling back to `FakeAppRuntimeFacade`). Preserves `buildRootAppForUri(..., {AppRuntimeFacade? facadeOverride})` so all `88/88` existing Flutter tests pass unchanged.
 2. **Default-ON `ScreenSecurityController` (`SEC-M21-06`):** Tier-1 `ScreenSecurityChannel` (`org.kijiji.community/screen_security`) wrapped by Tier-2 `ScreenSecurityController(defaultSecure: true)`. `acquireSensitiveLock()` asserts `setFlagSecure(true)` on `SovereignBackupSheet`, Spend PIN, and `NIP-49` reveal; **`releaseSensitiveLock()` NEVER sends `setFlagSecure(false)` below app-wide default protection** (`MainActivity.onCreate` `FLAG_SECURE` remains unconditionally active).
-3. **Deterministic Android `.so` Bundling (`.ci/reproducible-apk/build_reproducible_apk.sh`, `QA-M21-05`):** Alongside existing NDK cross-compile (`arm64-v8a`, `armeabi-v7a`, zero `test-ffi-harness`, `17 prod / 0 test` ELF audit), lock deterministic C flags for bundled `libsqlite3-sys`:
-   `CFLAGS_aarch64_linux_android` & `CFLAGS_armv7_linux_androideabi` = **`-ffile-prefix-map=/src=/pca-src -ffile-prefix-map=/opt/android-sdk=/pca-ndk -g0 -fvisibility=hidden -DSQLITE_DQS=0 -DSQLITE_SECURE_DELETE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1`** + **`export ZERO_AR_DATE=1`**. **Ops Note:** Rebuild the `.ci/reproducible-apk/Dockerfile` builder image before executing Stage-6 `just verify-reproducible-apk` (`GC5-09`, `<= 35 MB`/ABI).
+3. **Deterministic Android `.so` Bundling (`.ci/reproducible-apk/build_reproducible_apk.sh`, `QA-M21-05`, `OPS-M21-01`):** Alongside existing NDK cross-compile (`arm64-v8a`, `armeabi-v7a`, zero `test-ffi-harness`, `17 prod / 0 test` ELF audit), lock deterministic C flags for bundled `libsqlite3-sys`:
+   `CFLAGS_aarch64_linux_android` & `CFLAGS_armv7_linux_androideabi` = **`-ffile-prefix-map=/src=/pca-src -ffile-prefix-map=/opt/android-sdk=/pca-ndk -g0 -fvisibility=hidden -DSQLITE_DQS=0 -DSQLITE_SECURE_DELETE=1`** + **`export ZERO_AR_DATE=1`** *(deliberately omitting `-DSQLITE_OMIT_LOAD_EXTENSION=1` because `sqlx-sqlite-0.8.6` links `sqlite3_load_extension`, while SQLite disables dynamic extension loading by default at runtime)*. **Ops Note:** Rebuild the `.ci/reproducible-apk/Dockerfile` builder image before executing Stage-6 `just verify-reproducible-apk` (`GC5-09`, `<= 35 MB`/ABI).
 
 ---
 
@@ -128,7 +129,7 @@ flowchart LR
 
 | Tier | Exact Target Files (Slice M2.1) | Approval Gate |
 |---|---|---|
-| **Tier 1 (`HITL_REQUIRED`)** | • `crates/core-custody/src/lib.rs` (RFC 5869 HKDF-SHA256 + `SeparatedKeyVault::from_persisted_record` cryptographic validation)<br>• `crates/core-redaction/src/lib.rs` & `infra/compose/otel-collector.yaml` (`master_storage_key`, `master_storage_key_hex`, `storage_wrap_key`, `msk=`)<br>• `crates/app-runtime/{Cargo.toml,src/lib.rs,src/security/mod.rs,src/security/sqlite_persistence.rs}` & `Cargo.lock` *(workspace edges only; `0` new external crates)*<br>• `migrations/client_sqlite/0001_init.sql`<br>• `apps/client_flutter/android/app/src/main/kotlin/org/kijiji/community/{MainActivity.kt,security/KeystoreVaultBridge.kt}`<br>• `apps/client_flutter/lib/core/security/{keystore_vault_channel.dart,screen_security_channel.dart}`<br>• `apps/client_flutter/lib/main.dart`, `apps/client_flutter/test/**`<br>• `.ci/reproducible-apk/build_reproducible_apk.sh`, `tests/neg_suites/tests/m21_native_storage_and_custody.rs` | Explicit **Human HITL** + `security-auditor` + `qa-strategist` + `code-reviewer` + **Human** merge |
+| **Tier 1 (`HITL_REQUIRED`)** | • `crates/core-custody/src/lib.rs` (RFC 5869 HKDF-SHA256 4-subkey `StorageSubkeys` + `SeparatedKeyVault::from_persisted_record` cryptographic validation)<br>• `crates/core-redaction/src/lib.rs` & `infra/compose/otel-collector.yaml` (`master_storage_key`, `master_storage_key_hex`, `storage_wrap_key`, `msk=`)<br>• `crates/app-runtime/{Cargo.toml,src/lib.rs,src/security/mod.rs,src/security/sqlite_persistence.rs,tests/runtime_parity_tests.rs}` (`mod m21_native_storage_suite` hosting `NEG-M21-01`..`NEG-M21-06`) & `Cargo.lock` *(workspace edges only; `0` new external crates)*<br>• `migrations/client_sqlite/0001_init.sql`<br>• `apps/client_flutter/android/app/src/main/kotlin/org/kijiji/community/{MainActivity.kt,security/KeystoreVaultBridge.kt}`<br>• `apps/client_flutter/lib/core/security/native_security_channels.dart` *(consolidated Keystore + ScreenSecurity Tier-1 channels)*<br>• `apps/client_flutter/lib/main.dart`, `apps/client_flutter/test/**`<br>• `.ci/reproducible-apk/build_reproducible_apk.sh` | Explicit **Human HITL** + `security-auditor` + `qa-strategist` + `code-reviewer` + **Human** merge |
 | **Tier 2** | • `apps/client_flutter/lib/application/{rust_ffi_runtime_facade.dart,runtime_bootstrap.dart,runtime_bootstrap_stub.dart,runtime_bootstrap_native.dart,screen_security_controller.dart}` | CI green + `qa-strategist` + `code-reviewer` + `security-auditor` + **Human** merge |
 | **Tier 3** | • `apps/client_flutter/lib/presentation/screens/sovereign_backup_sheet.dart` (+ Spend PIN / NIP-49 reveal hooks via Tier-2 `ScreenSecurityController` — zero `dart:ffi` / `lib/core/security/**`) | CI green + 3× zero-flake + `qa-strategist` + `code-reviewer` |
 

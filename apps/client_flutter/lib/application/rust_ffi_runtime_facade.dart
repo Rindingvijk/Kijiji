@@ -18,6 +18,9 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../core/security/security_guards.dart';
 import 'app_runtime_facade.dart';
+import 'runtime_bootstrap.dart' show NativeStorageInitResult;
+
+export 'runtime_bootstrap.dart' show NativeStorageInitResult;
 
 typedef _AllocNative = Pointer<Uint8> Function(Size len);
 typedef _AllocDart = Pointer<Uint8> Function(int len);
@@ -502,6 +505,46 @@ class RustAppRuntimeLibrary {
     );
   }
 
+  /// Dispatches a mutable UTF-8 JSON command buffer directly through `pca_runtime_dispatch_json`
+  /// with ZERO intermediate Dart `String` allocation (`SEC-M21-03`, `0` new C-ABI exports).
+  ///
+  /// Unconditionally zeroizes BOTH the native FFI buffer (before `pca_runtime_free_bytes`)
+  /// AND [cmdUtf8] in `finally` on both `Ok` and `Err`.
+  Map<String, dynamic> dispatchUtf8Bytes(
+    Pointer<Void> handle,
+    Uint8List cmdUtf8,
+    String traceId,
+  ) {
+    try {
+      for (int i = 0; i < cmdUtf8.length; i++) {
+        if (cmdUtf8[i] == 0) {
+          throw ArgumentError('FFI UTF-8 command bytes must not contain NUL');
+        }
+      }
+      final int len = cmdUtf8.length + 1;
+      final Pointer<Uint8> cPtr = _alloc(len);
+      if (cPtr == nullptr) {
+        throw StateError('pca_runtime_alloc_bytes returned nullptr');
+      }
+      try {
+        final Uint8List nativeBuf = cPtr.asTypedList(len);
+        nativeBuf.setRange(0, cmdUtf8.length, cmdUtf8);
+        nativeBuf[cmdUtf8.length] = 0;
+        return _withCString(
+          traceId,
+          (Pointer<Uint8> tPtr) =>
+              _readAndFreeJson(_dispatch(handle, cPtr, tPtr)),
+        );
+      } finally {
+        final Uint8List nativeBuf = cPtr.asTypedList(len);
+        nativeBuf.fillRange(0, len, 0);
+        _freeBytes(cPtr, len);
+      }
+    } finally {
+      cmdUtf8.fillRange(0, cmdUtf8.length, 0);
+    }
+  }
+
   Map<String, dynamic> queryWalletSnapshot(Pointer<Void> handle, String trace) {
     return _withCString(
       trace,
@@ -621,6 +664,22 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       library: lib,
       handle: lib.newVirtual(isWeb: isWebSurface, initialUnix: initialUnix),
       isWebSurface: isWebSurface,
+      isMerchantOrStaff: isMerchantOrStaff,
+    );
+  }
+
+  /// Opens a deterministic virtual-clock Rust runtime handle (`test-ffi-harness`).
+  @visibleForTesting
+  factory RustFfiRuntimeFacade.openTestHarness({
+    DynamicLibrary? dynamicLibrary,
+    bool isWebSurface = false,
+    int initialEpochSeconds = 1700000000,
+    bool isMerchantOrStaff = false,
+  }) {
+    return RustFfiRuntimeFacade.openVirtualForTest(
+      dynamicLibrary: dynamicLibrary,
+      isWebSurface: isWebSurface,
+      initialUnix: initialEpochSeconds,
       isMerchantOrStaff: isMerchantOrStaff,
     );
   }
@@ -811,6 +870,87 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (ok != 1) {
       throw StateError('pca_runtime_advance_virtual_clock failed');
     }
+  }
+
+  static const List<int> _hexAsciiLower = <int>[
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, // '0'..'7'
+    0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, // '8'..'9', 'a'..'f'
+  ];
+
+  /// Configures durable encrypted SQLite storage inside Rust `AppRuntime` over
+  /// existing `pca_runtime_dispatch_json` (`SEC-M21-03`, `0` new C-ABI exports).
+  ///
+  /// Serializes `masterStorageKeyBytes` directly as 64 lowercase ASCII hex bytes
+  /// inside a mutable [Uint8List] (ZERO `jsonEncode` on the MSK, ZERO Dart `String`
+  /// containing the MSK hex) and unconditionally zeroizes BOTH
+  /// [masterStorageKeyBytes] and the assembled UTF-8 payload buffer in `finally`
+  /// on both `Ok` and `Err`.
+  NativeStorageInitResult configureNativeStorage({
+    required String storageRootDir,
+    required String dbPath,
+    required Uint8List masterStorageKeyBytes,
+    String traceId = 'm21-storage-init',
+  }) {
+    List<int>? prefixBytes;
+    Uint8List? cmdUtf8;
+    try {
+      _ensureOpen();
+      _guardNoNul(storageRootDir, 'storageRootDir');
+      _guardNoNul(dbPath, 'dbPath');
+      _guardNoNul(traceId, 'traceId');
+      if (masterStorageKeyBytes.length != 32) {
+        throw ArgumentError.value(
+          masterStorageKeyBytes.length,
+          'masterStorageKeyBytes.length',
+          'Master storage key must be exactly 32 bytes',
+        );
+      }
+
+      final String prefixJson =
+          '{"command":"configure_native_storage",'
+          '"storage_root_dir":${jsonEncode(storageRootDir)},'
+          '"db_path":${jsonEncode(dbPath)},'
+          '"master_storage_key_hex":"';
+      prefixBytes = utf8.encode(prefixJson);
+      cmdUtf8 = Uint8List(prefixBytes.length + 64 + 2);
+      cmdUtf8.setRange(0, prefixBytes.length, prefixBytes);
+      int pos = prefixBytes.length;
+      for (int i = 0; i < 32; i++) {
+        final int b = masterStorageKeyBytes[i];
+        cmdUtf8[pos++] = _hexAsciiLower[(b >> 4) & 0x0F];
+        cmdUtf8[pos++] = _hexAsciiLower[b & 0x0F];
+      }
+      cmdUtf8[pos++] = 0x22; // '"'
+      cmdUtf8[pos++] = 0x7D; // '}'
+
+      final Map<String, dynamic> resp = _lib.dispatchUtf8Bytes(
+        _handle,
+        cmdUtf8,
+        traceId,
+      );
+      final NativeStorageInitResult result =
+          NativeStorageInitResult.fromRustResponse(
+        resp,
+        fallbackTraceId: traceId,
+      );
+      if (result.success) {
+        _hydrateFromRustAfterStorageInit();
+      }
+      return result;
+    } finally {
+      masterStorageKeyBytes.fillRange(0, masterStorageKeyBytes.length, 0);
+      if (cmdUtf8 != null) {
+        cmdUtf8.fillRange(0, cmdUtf8.length, 0);
+      }
+      if (prefixBytes != null) {
+        prefixBytes.fillRange(0, prefixBytes.length, 0);
+      }
+    }
+  }
+
+  void _hydrateFromRustAfterStorageInit() {
+    _refreshProfileStateFromRust();
+    _queryRawWalletSnapshot();
   }
 
   /// Provisions a separated native key vault inside Rust `core-custody`.
@@ -2594,12 +2734,24 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final Map<String, dynamic>? personalMap =
         _tryDecodeJsonMap(resp['personal_profile']);
     if (personalMap != null) {
+      final String? hydratedPersonalPk =
+          _nonEmptyString(personalMap['pubkey']) ??
+          _nonEmptyString(personalMap['pubkey_hex64']);
+      if (hydratedPersonalPk != null) {
+        _provisionedPubkey = hydratedPersonalPk;
+      }
       _cachedPersonalProfile =
           _parseProfileMap(personalMap, isShopFallback: false);
     }
     final Map<String, dynamic>? shopMap =
         _tryDecodeJsonMap(resp['shop_profile']);
     if (shopMap != null) {
+      final String? hydratedShopPk =
+          _nonEmptyString(shopMap['pubkey']) ??
+          _nonEmptyString(shopMap['pubkey_hex64']);
+      if (hydratedShopPk != null) {
+        _provisionedShopPubkey = hydratedShopPk;
+      }
       _cachedShopProfile = _parseProfileMap(shopMap, isShopFallback: true);
     }
     final Map<String, dynamic>? activeCommMap =

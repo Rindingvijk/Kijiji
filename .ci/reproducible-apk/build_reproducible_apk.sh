@@ -79,6 +79,10 @@ export CC_aarch64_linux_android="${NDK_LLVM_BIN}/aarch64-linux-android24-clang"
 export AR_aarch64_linux_android="${NDK_LLVM_BIN}/llvm-ar"
 export CC_armv7_linux_androideabi="${NDK_LLVM_BIN}/armv7a-linux-androideabi24-clang"
 export AR_armv7_linux_androideabi="${NDK_LLVM_BIN}/llvm-ar"
+# Note: -DSQLITE_OMIT_LOAD_EXTENSION=1 is intentionally omitted because sqlx-sqlite-0.8.6 links sqlite3_load_extension; SQLite disables dynamic extension loading by default at runtime.
+export ZERO_AR_DATE=1
+export CFLAGS_aarch64_linux_android="-ffile-prefix-map=${WORK_DIR}=/pca-src -ffile-prefix-map=/opt/pca-cache/cargo-home=/pca-cargo -ffile-prefix-map=/opt/android-sdk=/pca-ndk -g0 -fvisibility=hidden -DSQLITE_DQS=0 -DSQLITE_SECURE_DELETE=1"
+export CFLAGS_armv7_linux_androideabi="${CFLAGS_aarch64_linux_android}"
 export RUSTFLAGS="--remap-path-prefix=${WORK_DIR}=/pca-src --remap-path-prefix=/opt/pca-cache/cargo-home=/pca-cargo --remap-path-prefix=/opt/android-sdk=/pca-ndk --remap-path-prefix=/usr/local/rustup=/pca-rustup --remap-path-prefix=/usr/local/cargo=/pca-cargo-sys -C symbol-mangling-version=v0 -C link-arg=-Wl,--build-id=none"
 
 echo "--- [1/4] Cross-compiling Rust app-runtime (arm64-v8a & armeabi-v7a, offline/frozen/locked) ---"

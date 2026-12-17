@@ -18,10 +18,13 @@ use adapter_wallet_spark::SparkSettlementMode;
 use adapter_wallet_spark::{
     validate_bitcoin_payment_target, BoundLightningAddressRecord, SparkWalletAdapter,
 };
-use core_custody::{verify_nostr_event_signature, NIP49_MIN_EXPORT_LOG_N};
+use core_custody::{
+    is_canonical_lower_hex, verify_nostr_event_signature, PersistedVaultRecord, SeparatedKeyVault,
+    NIP49_MIN_EXPORT_LOG_N,
+};
 use core_ports::{
     AdmissionPort, ClockPort, EntropyPort, LnurlHttpClientPort, LocalPersistencePort,
-    MerchantDelegationPort, PaymentReceipt, WalletPaymentPort,
+    MerchantDelegationPort, PaymentReceipt, SignerAndKeyCustodyPort, WalletPaymentPort,
 };
 use core_protocol_engine::{
     classroom::reject_raw_html_or_script,
@@ -60,13 +63,16 @@ use queries::{
     HomeSnapshotDto, MarketListingDto, PrivateDmRecordDto, ProfileSlotSnapshotDto,
     ProfileStateSnapshotDto, WalletSnapshotDto,
 };
-use security::{RuntimeSecurityBoundary, RuntimeWebAuthMode};
+use security::{
+    RuntimeSecurityBoundary, RuntimeWebAuthMode, SqlitePersistenceStore, NS_APP_STATE,
+    NS_VAULT_PERSONAL, NS_VAULT_SHOP,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const DEFAULT_COMMUNITY_ID: &str = "kijiji-local";
@@ -97,6 +103,8 @@ const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 const MAX_PENDING_PAYOUT_CONFIRMATIONS: usize = 64;
 const PENDING_PAYOUT_CONFIRMATION_TTL_SECONDS: i64 = 120;
 const MAX_RECENT_ZAP_ATTEMPTS: usize = 256;
+const APP_STATE_KEY_COMMUNITIES: &str = "communities_v1";
+const APP_STATE_KEY_PROFILES: &str = "profiles_v1";
 
 /// Default RAM-only volatile `LocalPersistencePort` (strictly used on Web `DAG-04` and default constructors).
 #[derive(Default)]
@@ -304,11 +312,76 @@ impl fmt::Debug for RedactedPin {
     }
 }
 
+/// Zeroizing, NON-`Clone` 64-char lowercase hex wrapper for transient 32-byte Master Storage Key (`SEC-M21-03`).
+#[derive(PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct RedactedMskHex(Zeroizing<String>);
+
+impl RedactedMskHex {
+    #[must_use]
+    pub fn new(hex: impl Into<String>) -> Self {
+        Self(Zeroizing::new(hex.into()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<String> for RedactedMskHex {
+    fn from(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+}
+
+impl From<&str> for RedactedMskHex {
+    fn from(value: &str) -> Self {
+        Self(Zeroizing::new(value.to_string()))
+    }
+}
+
+impl fmt::Debug for RedactedMskHex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<REDACTED_MSK>")
+    }
+}
+
+impl Serialize for RedactedMskHex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for RedactedMskHex {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self(Zeroizing::new(raw)))
+    }
+}
+
+/// Non-secret status payload serialized inside `RuntimeCommandResponse::Ok { message }`
+/// for `RuntimeCommand::ConfigureNativeStorage` (`ARCH-M2S1-001` §1.2 #4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigureNativeStorageStatusDto {
+    pub storage_configured: bool,
+    pub has_personal_vault: bool,
+    pub has_shop_vault: bool,
+    pub personal_backup_state: Option<WalletBackupState>,
+    pub shop_backup_state: Option<WalletBackupState>,
+    pub personal_nostr_backup_confirmed: bool,
+}
+
 /// Canonical JSON command envelope for FFI / host-parity dispatch across Flutter and Rust.
-/// Zero caller-supplied clock parameters (`SEC-P4S1-03`).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+/// Zero caller-supplied clock parameters (`SEC-P4S1-03`); strictly non-`Clone` (`SEC-M21-03`).
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuntimeCommand {
+    /// One-shot native encrypted SQLite storage bootstrap & vault hydration (`ARCH-M2S1-001` §1.1).
+    ConfigureNativeStorage {
+        storage_root_dir: String,
+        db_path: String,
+        master_storage_key_hex: RedactedMskHex,
+    },
     RequestReceiveInvoice {
         amount_sats: u64,
     },
@@ -482,6 +555,12 @@ pub enum RuntimeCommand {
 impl fmt::Debug for RuntimeCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ConfigureNativeStorage { .. } => f
+                .debug_struct("ConfigureNativeStorage")
+                .field("storage_root_dir", &"<REDACTED_PATH>")
+                .field("db_path", &"<REDACTED_PATH>")
+                .field("master_storage_key_hex", &"<REDACTED_MSK>")
+                .finish(),
             Self::RequestReceiveInvoice { amount_sats } => f
                 .debug_struct("RequestReceiveInvoice")
                 .field("amount_sats", amount_sats)
@@ -772,6 +851,19 @@ struct VolatileProfileStore {
     by_slot: BTreeMap<ProfileSlot, (NostrProfileMetadata, Option<NostrEventEnvelope>)>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedCommunitiesState {
+    active_community_id: String,
+    joined: Vec<CommunityStateDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedProfilesState {
+    by_slot: BTreeMap<ProfileSlot, (NostrProfileMetadata, Option<NostrEventEnvelope>)>,
+}
+
 /// Single runtime entrypoint instantiated by Flutter (Mobile/Desktop/Web) and headless parity tests.
 pub struct AppRuntime {
     security: RuntimeSecurityBoundary,
@@ -779,7 +871,10 @@ pub struct AppRuntime {
     shop_wallet: SparkWalletAdapter,
     admission: AdmissionAdapter,
     merchant_delegation: MerchantDelegationAdapter,
-    persistence: Arc<dyn LocalPersistencePort>,
+    persistence: RwLock<Arc<dyn LocalPersistencePort>>,
+    vault_store: RwLock<Option<Arc<SqlitePersistenceStore>>>,
+    storage_configured: AtomicBool,
+    storage_op_lock: Mutex<()>,
     lnurl_client: Arc<dyn LnurlHttpClientPort>,
     pending_payout_confirmations: Mutex<BTreeMap<(Option<String>, String), i64>>,
     recent_zap_attempts: Mutex<Vec<RecentZapAttempt>>,
@@ -874,7 +969,10 @@ impl AppRuntime {
             shop_wallet: SparkWalletAdapter::new(0),
             admission,
             merchant_delegation: MerchantDelegationAdapter::new(entropy.clone()),
-            persistence: effective_persistence,
+            persistence: RwLock::new(effective_persistence),
+            vault_store: RwLock::new(None),
+            storage_configured: AtomicBool::new(false),
+            storage_op_lock: Mutex::new(()),
             lnurl_client,
             pending_payout_confirmations: Mutex::new(BTreeMap::new()),
             recent_zap_attempts: Mutex::new(Vec::new()),
@@ -887,6 +985,320 @@ impl AppRuntime {
             entropy,
             rate_fetched_at_unix,
         }
+    }
+
+    fn persistence_port(&self) -> Arc<dyn LocalPersistencePort> {
+        let guard = self
+            .persistence
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(&*guard)
+    }
+
+    fn vault_store_opt(&self) -> Option<Arc<SqlitePersistenceStore>> {
+        let guard = self
+            .vault_store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(Arc::clone)
+    }
+
+    /// Returns `true` if `ConfigureNativeStorage` has installed an encrypted local SQLite store.
+    #[must_use]
+    pub fn is_native_storage_configured(&self) -> bool {
+        self.storage_configured.load(Ordering::SeqCst)
+    }
+
+    /// Executes `PRAGMA wal_checkpoint(FULL)` on the configured encrypted SQLite store (no-op if volatile).
+    pub fn wal_checkpoint_full_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if let Some(store) = self.vault_store_opt() {
+            store.wal_checkpoint_full(trace_id)?;
+        }
+        Ok(())
+    }
+
+    fn persist_vault_slot_if_configured(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        let Some(store) = self.vault_store_opt() else {
+            return Ok(());
+        };
+        let Some(record) = self.security.export_persisted_vault_record(slot, trace_id)? else {
+            return Ok(());
+        };
+        let encoded = Zeroizing::new(serde_json::to_vec(&record).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode persisted vault record")
+        })?);
+        let namespace = match slot {
+            ProfileSlot::Personal => NS_VAULT_PERSONAL,
+            ProfileSlot::Shop => NS_VAULT_SHOP,
+        };
+        store.seal_vault(namespace, &encoded, trace_id)
+    }
+
+    fn persist_communities_state_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let persisted = {
+            let guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            PersistedCommunitiesState {
+                active_community_id: guard.active_community_id.clone(),
+                joined: guard.joined.clone(),
+            }
+        };
+        let bytes = serde_json::to_vec(&persisted).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode persisted communities state")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_COMMUNITIES, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    fn persist_profiles_state_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let persisted = {
+            let guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            PersistedProfilesState {
+                by_slot: guard.by_slot.clone(),
+            }
+        };
+        let bytes = serde_json::to_vec(&persisted).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode persisted profiles state")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_PROFILES, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    fn configure_native_storage_inner(
+        &self,
+        storage_root_dir: &str,
+        db_path: &str,
+        master_storage_key_hex: &RedactedMskHex,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        if self.security.is_web_surface() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Web Companion forbids native persistent storage"));
+        }
+
+        let _op_guard = self.storage_op_lock.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })?;
+
+        if self.storage_configured.load(Ordering::SeqCst) {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("native storage already configured for this runtime handle"));
+        }
+        if self.security.has_loaded_vault() || self.security.has_loaded_shop_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("cannot configure native storage after a vault is already provisioned"));
+        }
+
+        let msk_hex = master_storage_key_hex.as_str();
+        if !is_canonical_lower_hex(msk_hex, 64) {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Master Storage Key must be canonical 64-char lowercase hex"));
+        }
+        let decoded = Zeroizing::new(hex::decode(msk_hex).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("invalid Master Storage Key hex")
+        })?);
+        if decoded.len() != 32 {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Master Storage Key must decode to exactly 32 bytes"));
+        }
+        let mut msk = Zeroizing::new([0u8; 32]);
+        msk.copy_from_slice(&decoded);
+        drop(decoded);
+
+        let store = Arc::new(SqlitePersistenceStore::open(
+            storage_root_dir,
+            db_path,
+            msk,
+            self.security.clock(),
+            Arc::clone(&self.entropy),
+            trace_id,
+        )?);
+
+        // Hydrate Personal & Shop vaults BEFORE installing store (fail closed on wrong MSK or corrupt record!)
+        let personal_vault = match store.unseal_vault(NS_VAULT_PERSONAL, trace_id)? {
+            Some(plaintext) => {
+                let record: PersistedVaultRecord = serde_json::from_slice(plaintext.as_slice())
+                    .map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted Personal vault record")
+                    })?;
+                Some(SeparatedKeyVault::from_persisted_record(record, trace_id)?)
+            }
+            None => None,
+        };
+        let shop_vault = match store.unseal_vault(NS_VAULT_SHOP, trace_id)? {
+            Some(plaintext) => {
+                let record: PersistedVaultRecord = serde_json::from_slice(plaintext.as_slice())
+                    .map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted Shop vault record")
+                    })?;
+                Some(SeparatedKeyVault::from_persisted_record(record, trace_id)?)
+            }
+            None => None,
+        };
+
+        if let (Some(ref pv), Some(ref sv)) = (&personal_vault, &shop_vault) {
+            if pv.nostr_pubkey_hex64() == sv.nostr_pubkey_hex64() {
+                return Err(DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("hydrated Shop vault pubkey must differ from Personal vault pubkey"));
+            }
+        }
+
+        // Hydrate non-custody durable app_state (communities & profiles) and verify merchant_payout_pins AEAD
+        let hydrated_communities = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_COMMUNITIES)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedCommunitiesState =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted communities state")
+                    })?;
+                if parsed.joined.is_empty()
+                    || !parsed
+                        .joined
+                        .iter()
+                        .any(|c| c.community_id == parsed.active_community_id)
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("invalid persisted communities state invariants"));
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        let hydrated_profiles = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_PROFILES)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedProfilesState =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted profiles state")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        // Authenticate every persisted merchant_payout_pins AEAD envelope on boot (wrong MSK fails closed!)
+        let pin_keys = store
+            .list_keys(NS_MERCHANT_PAYOUT_PINS)
+            .map_err(|err| stamp_trace(err, trace_id))?;
+        for pin_key in &pin_keys {
+            let _ = store
+                .get(NS_MERCHANT_PAYOUT_PINS, pin_key)
+                .map_err(|err| stamp_trace(err, trace_id))?;
+        }
+
+        let status = ConfigureNativeStorageStatusDto {
+            storage_configured: true,
+            has_personal_vault: personal_vault.is_some(),
+            has_shop_vault: shop_vault.is_some(),
+            personal_backup_state: personal_vault
+                .as_ref()
+                .map(SignerAndKeyCustodyPort::wallet_backup_state),
+            shop_backup_state: shop_vault
+                .as_ref()
+                .map(SignerAndKeyCustodyPort::wallet_backup_state),
+            personal_nostr_backup_confirmed: personal_vault
+                .as_ref()
+                .is_some_and(SeparatedKeyVault::nostr_backup_confirmed),
+        };
+
+        self.security
+            .hydrate_persisted_vaults(personal_vault, shop_vault, trace_id)?;
+
+        if let Some(comm_state) = hydrated_communities {
+            let mut c_guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            c_guard.active_community_id = comm_state.active_community_id;
+            c_guard.joined = comm_state.joined;
+            let joined_clone = c_guard.joined.clone();
+            for comm in joined_clone {
+                c_guard
+                    .catalog_by_relay
+                    .insert(comm.relay_url.clone(), comm);
+            }
+        }
+
+        if let Some(prof_state) = hydrated_profiles {
+            let mut p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            p_guard.by_slot = prof_state.by_slot;
+        }
+
+        {
+            let mut p_write = self.persistence.write().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            *p_write = Arc::clone(&store) as Arc<dyn LocalPersistencePort>;
+        }
+        {
+            let mut v_write = self.vault_store.write().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            *v_write = Some(store);
+        }
+        self.storage_configured.store(true, Ordering::SeqCst);
+
+        serde_json::to_string(&status).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode ConfigureNativeStorageStatusDto JSON")
+        })
     }
 
     /// Zeroizes and wipes ALL volatile vaults, wallets, admission caches, delegations, feeds,
@@ -1126,8 +1538,36 @@ impl AppRuntime {
         initial_spend_pin: &str,
         trace_id: &str,
     ) -> Result<String, DomainError> {
-        self.security
-            .provision_native_vault(entropy, initial_spend_pin, trace_id)
+        let _op_guard = self.storage_op_lock.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })?;
+        if self.security.has_loaded_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Personal vault is already provisioned; refusing overwrite"));
+        }
+        if let Some(store) = self.vault_store_opt() {
+            if store.has_vault(NS_VAULT_PERSONAL, trace_id)? {
+                return Err(DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("Personal vault already exists on disk; refusing overwrite"));
+            }
+        }
+        let pubkey = self
+            .security
+            .provision_native_vault(entropy, initial_spend_pin, trace_id)?;
+        if let Err(err) = self.persist_vault_slot_if_configured(ProfileSlot::Personal, trace_id) {
+            self.security
+                .rollback_unpersisted_vault(ProfileSlot::Personal);
+            return Err(err);
+        }
+        Ok(pubkey)
     }
 
     /// Provisions a dedicated Shop Treasury vault strictly independent of the Personal vault (`SEC-P4S5-05`).
@@ -1137,8 +1577,35 @@ impl AppRuntime {
         initial_spend_pin: &str,
         trace_id: &str,
     ) -> Result<String, DomainError> {
-        self.security
-            .provision_shop_vault(entropy, initial_spend_pin, trace_id)
+        let _op_guard = self.storage_op_lock.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })?;
+        if self.security.has_loaded_shop_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Shop vault is already provisioned; refusing overwrite"));
+        }
+        if let Some(store) = self.vault_store_opt() {
+            if store.has_vault(NS_VAULT_SHOP, trace_id)? {
+                return Err(DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("Shop vault already exists on disk; refusing overwrite"));
+            }
+        }
+        let pubkey = self
+            .security
+            .provision_shop_vault(entropy, initial_spend_pin, trace_id)?;
+        if let Err(err) = self.persist_vault_slot_if_configured(ProfileSlot::Shop, trace_id) {
+            self.security.rollback_unpersisted_vault(ProfileSlot::Shop);
+            return Err(err);
+        }
+        Ok(pubkey)
     }
 
     /// Completes the dedicated Shop vault's 3-word Decision A2 backup quiz and automatically promotes
@@ -1152,17 +1619,32 @@ impl AppRuntime {
         let state = self
             .security
             .verify_shop_backup_quiz(word_indices, user_words, trace_id)?;
+        self.persist_vault_slot_if_configured(ProfileSlot::Shop, trace_id)?;
         if state == WalletBackupState::Active {
             let now = self.security.now_unix();
             let promoted = self.shop_wallet.promote_reserved_handles_on_backup_active(now);
-            self.sync_promoted_handles_to_profiles(&promoted);
+            if !promoted.is_empty() {
+                self.sync_promoted_handles_to_profiles(&promoted);
+                self.persist_profiles_state_if_configured(trace_id)?;
+            }
         }
         Ok(state)
     }
 
-    /// Unlocks the dedicated Shop vault's independent Spend PIN session (`SEC-P4S5-05`).
+    /// Unlocks the dedicated Shop vault's independent Spend PIN session (`SEC-P4S5-05`),
+    /// durably persisting updated failed-attempt counters & cooldowns strictly BEFORE returning (`SEC-M21-02`).
     pub fn unlock_shop_spend_pin(&self, pin: &str, trace_id: &str) -> Result<String, DomainError> {
-        self.security.unlock_shop_spend_pin(pin, trace_id)
+        let outcome = self.security.unlock_shop_spend_pin(pin, trace_id);
+        if self.security.has_loaded_shop_vault() {
+            if let Err(persist_err) =
+                self.persist_vault_slot_if_configured(ProfileSlot::Shop, trace_id)
+            {
+                if outcome.is_ok() {
+                    return Err(persist_err);
+                }
+            }
+        }
+        outcome
     }
 
     /// Issues a CSPRNG `inv_<32hex>` invite code for `relay_url` via `AdmissionAdapter`,
@@ -1198,10 +1680,14 @@ impl AppRuntime {
         let state = self
             .security
             .verify_wallet_backup_quiz(word_indices, user_words, trace_id)?;
+        self.persist_vault_slot_if_configured(ProfileSlot::Personal, trace_id)?;
         if state == WalletBackupState::Active {
             let now = self.security.now_unix();
             let promoted = self.wallet.promote_reserved_handles_on_backup_active(now);
-            self.sync_promoted_handles_to_profiles(&promoted);
+            if !promoted.is_empty() {
+                self.sync_promoted_handles_to_profiles(&promoted);
+                self.persist_profiles_state_if_configured(trace_id)?;
+            }
         }
         Ok(state)
     }
@@ -1462,27 +1948,32 @@ impl AppRuntime {
                 ));
             }
         }
-        let mut c_guard = self.communities.lock().map_err(|_| {
-            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-        })?;
-        let active_id = c_guard.active_community_id.clone();
-        let mut updated_opt: Option<CommunityStateDto> = None;
-        for comm in &mut c_guard.joined {
-            if comm.community_id == active_id {
-                comm.address_rail_mode = mode;
-                comm.lnurl_domain = domain_lower.clone();
-                comm.authoritative_lnurl_nostr_pubkey = authoritative_lnurl_nostr_pubkey.clone();
-                updated_opt = Some(comm.clone());
-                break;
+        let updated = {
+            let mut c_guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let active_id = c_guard.active_community_id.clone();
+            let mut updated_opt: Option<CommunityStateDto> = None;
+            for comm in &mut c_guard.joined {
+                if comm.community_id == active_id {
+                    comm.address_rail_mode = mode;
+                    comm.lnurl_domain = domain_lower.clone();
+                    comm.authoritative_lnurl_nostr_pubkey =
+                        authoritative_lnurl_nostr_pubkey.clone();
+                    updated_opt = Some(comm.clone());
+                    break;
+                }
             }
-        }
-        let updated = updated_opt.ok_or_else(|| {
-            DomainError::new(ErrorCode::RelayMembershipDenied, "app-runtime", trace_id)
-                .with_detail("active community not found")
-        })?;
-        c_guard
-            .catalog_by_relay
-            .insert(updated.relay_url.clone(), updated.clone());
+            let updated = updated_opt.ok_or_else(|| {
+                DomainError::new(ErrorCode::RelayMembershipDenied, "app-runtime", trace_id)
+                    .with_detail("active community not found")
+            })?;
+            c_guard
+                .catalog_by_relay
+                .insert(updated.relay_url.clone(), updated.clone());
+            updated
+        };
+        self.persist_communities_state_if_configured(trace_id)?;
         Ok(updated)
     }
 
@@ -1519,6 +2010,22 @@ impl AppRuntime {
     /// Executes a typed FFI command and returns a structured result with canonical `ErrorCode`.
     pub fn execute_command(&self, cmd: RuntimeCommand, trace_id: &str) -> RuntimeCommandResponse {
         let outcome = match cmd {
+            RuntimeCommand::ConfigureNativeStorage {
+                mut storage_root_dir,
+                mut db_path,
+                master_storage_key_hex,
+            } => {
+                let outcome = self.configure_native_storage_inner(
+                    &storage_root_dir,
+                    &db_path,
+                    &master_storage_key_hex,
+                    trace_id,
+                );
+                storage_root_dir.zeroize();
+                db_path.zeroize();
+                drop(master_storage_key_hex);
+                outcome
+            }
             RuntimeCommand::RequestReceiveInvoice { amount_sats } => self
                 .security
                 .guard_wallet_receive(amount_sats, trace_id)
@@ -1612,10 +2119,22 @@ impl AppRuntime {
                     encode_receipt(&receipt, trace_id)
                 }),
             RuntimeCommand::UnlockSpendPin { pin } => {
-                self.security.unlock_spend_pin(pin.as_str(), trace_id)
+                let res = self.security.unlock_spend_pin(pin.as_str(), trace_id);
+                // SEC-M21-02 / QA-M21-02: durably persist incremented failed_pin_attempts & pin_locked_until
+                // strictly BEFORE returning Err(PinLockedCooldown) (and persist reset on Ok)!
+                if self.security.has_loaded_vault() {
+                    if let Err(persist_err) =
+                        self.persist_vault_slot_if_configured(ProfileSlot::Personal, trace_id)
+                    {
+                        if res.is_ok() {
+                            return RuntimeCommandResponse::Err { error: persist_err };
+                        }
+                    }
+                }
+                res
             }
             RuntimeCommand::UnlockShopSpendPin { pin } => {
-                self.security.unlock_shop_spend_pin(pin.as_str(), trace_id)
+                self.unlock_shop_spend_pin(pin.as_str(), trace_id)
             }
             RuntimeCommand::GenerateBackupQuizIndices => self
                 .security
@@ -1633,7 +2152,11 @@ impl AppRuntime {
                     self.entropy.as_ref(),
                     NIP49_MIN_EXPORT_LOG_N,
                     trace_id,
-                ),
+                )
+                .and_then(|card| {
+                    self.persist_vault_slot_if_configured(ProfileSlot::Personal, trace_id)?;
+                    Ok(card)
+                }),
             RuntimeCommand::PublishTownsquarePost {
                 scope,
                 channel_h,
@@ -2504,6 +3027,7 @@ impl AppRuntime {
                 .by_slot
                 .insert(slot, (meta, Some(envelope.clone())));
         }
+        self.persist_profiles_state_if_configured(trace_id)?;
 
         serde_json::to_string(&envelope).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -2525,47 +3049,51 @@ impl AppRuntime {
             .redeem_invite(&canonical_wss, &claimant_pk, invite_code, now)
             .map_err(|e| stamp_trace(e, trace_id))?;
 
-        let mut c_guard = self.communities.lock().map_err(|_| {
-            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-        })?;
+        let dto = {
+            let mut c_guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
 
-        let mut dto = c_guard
-            .catalog_by_relay
-            .get(&canonical_wss)
-            .cloned()
-            .unwrap_or_else(|| {
-                let host = canonical_wss
-                    .strip_prefix("wss://")
-                    .unwrap_or("community.example")
-                    .split('/')
-                    .next()
-                    .unwrap_or("community.example");
-                let slug = host.replace('.', "-");
-                CommunityStateDto {
-                    community_id: slug,
-                    name: host.to_string(),
-                    relay_url: canonical_wss.clone(),
-                    blossom_url: format!("https://media.{host}"),
-                    lnurl_domain: DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(),
-                    address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
-                    authoritative_lnurl_nostr_pubkey: None,
-                    fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
-                    city_weather_code: CityWeatherCode::Sunny,
-                    role: admission_res.role,
-                }
-            });
-        dto.role = admission_res.role;
+            let mut dto = c_guard
+                .catalog_by_relay
+                .get(&canonical_wss)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let host = canonical_wss
+                        .strip_prefix("wss://")
+                        .unwrap_or("community.example")
+                        .split('/')
+                        .next()
+                        .unwrap_or("community.example");
+                    let slug = host.replace('.', "-");
+                    CommunityStateDto {
+                        community_id: slug,
+                        name: host.to_string(),
+                        relay_url: canonical_wss.clone(),
+                        blossom_url: format!("https://media.{host}"),
+                        lnurl_domain: DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(),
+                        address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
+                        authoritative_lnurl_nostr_pubkey: None,
+                        fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
+                        city_weather_code: CityWeatherCode::Sunny,
+                        role: admission_res.role,
+                    }
+                });
+            dto.role = admission_res.role;
 
-        if let Some(existing) = c_guard
-            .joined
-            .iter_mut()
-            .find(|c| c.community_id == dto.community_id)
-        {
-            *existing = dto.clone();
-        } else {
-            c_guard.joined.push(dto.clone());
-        }
-        c_guard.active_community_id = dto.community_id.clone();
+            if let Some(existing) = c_guard
+                .joined
+                .iter_mut()
+                .find(|c| c.community_id == dto.community_id)
+            {
+                *existing = dto.clone();
+            } else {
+                c_guard.joined.push(dto.clone());
+            }
+            c_guard.active_community_id = dto.community_id.clone();
+            dto
+        };
+        self.persist_communities_state_if_configured(trace_id)?;
 
         serde_json::to_string(&dto).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -2577,23 +3105,27 @@ impl AppRuntime {
         community_id: &str,
         trace_id: &str,
     ) -> Result<String, DomainError> {
-        let mut c_guard = self.communities.lock().map_err(|_| {
-            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-        })?;
-        let Some(found) = c_guard
-            .joined
-            .iter()
-            .find(|c| c.community_id == community_id.trim())
-            .cloned()
-        else {
-            return Err(DomainError::new(
-                ErrorCode::RelayMembershipDenied,
-                "app-runtime",
-                trace_id,
-            )
-            .with_detail("community_id is not in joined communities"));
+        let found = {
+            let mut c_guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let Some(found) = c_guard
+                .joined
+                .iter()
+                .find(|c| c.community_id == community_id.trim())
+                .cloned()
+            else {
+                return Err(DomainError::new(
+                    ErrorCode::RelayMembershipDenied,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("community_id is not in joined communities"));
+            };
+            c_guard.active_community_id = found.community_id.clone();
+            found
         };
-        c_guard.active_community_id = found.community_id.clone();
+        self.persist_communities_state_if_configured(trace_id)?;
         serde_json::to_string(&found).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
         })
@@ -3355,7 +3887,7 @@ impl AppRuntime {
 
         match (merchant_pubkey, classified) {
             (Some(pk), PayoutTargetClass::ReusableMerchantTarget { target_sha256 }) => {
-                let stored_state = match self.persistence.get(NS_MERCHANT_PAYOUT_PINS, pk)? {
+                let stored_state = match self.persistence_port().get(NS_MERCHANT_PAYOUT_PINS, pk)? {
                     None => StoredPayoutPinState::Missing,
                     Some(bytes) => match decode_and_verify_payout_pin_record(&bytes, pk) {
                         Ok(rec) => StoredPayoutPinState::Valid(rec),
@@ -3455,7 +3987,7 @@ impl AppRuntime {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                 .with_detail("failed to encode merchant payout pin record")
         })?;
-        self.persistence
+        self.persistence_port()
             .put(NS_MERCHANT_PAYOUT_PINS, &record.merchant_pubkey_hex64, encoded)
             .map_err(|err| stamp_trace(err, trace_id))
     }

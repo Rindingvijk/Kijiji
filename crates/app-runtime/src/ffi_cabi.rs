@@ -2092,4 +2092,134 @@ mod tests {
 
         unsafe { pca_runtime_drop(handle) };
     }
+
+    #[test]
+    fn ffi_m21_configure_native_storage_round_trip_and_web_reject_via_dispatch_json() {
+        struct FfiSandboxDir(std::path::PathBuf);
+        impl Drop for FfiSandboxDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let sandbox_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("m21-test-sandboxes")
+            .join(format!("ffi-cabi-m21-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sandbox_root);
+        std::fs::create_dir_all(&sandbox_root).unwrap();
+        let sandbox = FfiSandboxDir(sandbox_root);
+        let db_path = sandbox.0.join("cabi_client.db");
+        let msk_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let trace = CString::new("t-ffi-m21").unwrap();
+
+        let cfg_payload = serde_json::json!({
+            "command": "configure_native_storage",
+            "storage_root_dir": sandbox.0.to_string_lossy(),
+            "db_path": db_path.to_string_lossy(),
+            "master_storage_key_hex": msk_hex,
+        })
+        .to_string();
+        let cfg_cstr = CString::new(cfg_payload).unwrap();
+
+        // 1. Web handle strictly rejects configure_native_storage with 0 files created
+        let web_h = pca_runtime_new(1);
+        let web_resp = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                web_h,
+                cfg_cstr.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(web_resp["status"], "err");
+        assert_eq!(web_resp["error"]["code"], "KEYSTORE_UNAVAILABLE");
+        assert!(!db_path.exists());
+        unsafe { pca_runtime_drop(web_h) };
+
+        // 2. Native handle: configure -> provision -> quiz -> drop -> reopen -> verify exact 6 keys + LOCKED hydration
+        let h1 = pca_runtime_new(0);
+        let cfg1 = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                h1,
+                cfg_cstr.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(cfg1["status"], "ok");
+        let status1: serde_json::Value =
+            serde_json::from_str(cfg1["message"].as_str().unwrap()).unwrap();
+        assert_eq!(status1.as_object().unwrap().len(), 6);
+        assert_eq!(status1["storage_configured"], true);
+        assert_eq!(status1["has_personal_vault"], false);
+        assert_eq!(status1["has_shop_vault"], false);
+        assert!(status1["personal_backup_state"].is_null());
+        assert!(status1["shop_backup_state"].is_null());
+        assert_eq!(status1["personal_nostr_backup_confirmed"], false);
+
+        // Repeat configure_native_storage on same handle fails closed (one-shot guard)
+        let cfg1_dup = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                h1,
+                cfg_cstr.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(cfg1_dup["status"], "err");
+        assert_eq!(cfg1_dup["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        let pin = CString::new("246810").unwrap();
+        let prov = unsafe {
+            read_and_free(pca_runtime_provision_native(
+                h1,
+                pin.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(prov["status"], "ok");
+        let personal_pk = prov["message"].as_str().unwrap().to_string();
+
+        // Re-provisioning over existing vault fails closed (`SEC-M21-02`)
+        let prov_dup = unsafe {
+            read_and_free(pca_runtime_provision_native(
+                h1,
+                pin.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(prov_dup["status"], "err");
+        assert_eq!(prov_dup["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        // Drop first handle cleanly (closing SQLite pool)
+        unsafe { pca_runtime_drop(h1) };
+
+        // Reopen with fresh handle and same DB + MSK -> Personal vault hydrated LOCKED
+        let h2 = pca_runtime_new(0);
+        let cfg2 = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                h2,
+                cfg_cstr.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(cfg2["status"], "ok");
+        let status2: serde_json::Value =
+            serde_json::from_str(cfg2["message"].as_str().unwrap()).unwrap();
+        assert_eq!(status2.as_object().unwrap().len(), 6);
+        assert_eq!(status2["storage_configured"], true);
+        assert_eq!(status2["has_personal_vault"], true);
+        assert_eq!(status2["has_shop_vault"], false);
+        assert_eq!(status2["personal_backup_state"], "LOCKED_UNBACKED");
+        assert!(status2["shop_backup_state"].is_null());
+        assert_eq!(status2["personal_nostr_backup_confirmed"], false);
+
+        let prof2 =
+            unsafe { read_and_free(pca_runtime_query_profile_state_json(h2, trace.as_ptr())) };
+        assert_eq!(prof2["personal_profile"]["pubkey_hex64"], personal_pk);
+
+        unsafe { pca_runtime_drop(h2) };
+    }
 }

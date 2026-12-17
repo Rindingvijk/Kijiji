@@ -1,8 +1,9 @@
-# Bitcoin Babies · Kimbo, Ruiru — Official Design System (`DESIGN.md` v2)
+# Kijiji — Official Design System (`DESIGN.md` v2.1)
 
-> **Status:** Master-Shell Design Standard (v2 — Strict Cross-Tab Uniformity)  
-> **Community:** Bitcoin Babies · Kimbo, Ruiru (Multi-community capable via Nostr Relays)  
-> **Core Principle:** Every screen shares **one exact App Shell** (Adaptive Espresso Header + Borderless Card Grammar + 7-Tab Outlined Cappuccino Dock). Zero per-screen style drift, zero black card outlines, zero emoji action bars, zero AI-slop.
+> **Status:** Living Master-Shell Design Standard (v2.1 — Neutral Kijiji Platform + Milestone 2 Surfaces)  
+> **Platform Identity:** **Kijiji** (`org.kijiji.community` — Neutral, multi-community circular-economy platform via Nostr Relays; *Bitcoin Babies · Kimbo, Ruiru* is Community #1)  
+> **Logo Asset:** `moodboard/Logo/kijiji_combined_v2.jpeg` (Stitch asset `kijiji_combined_v2.jpeg`)  
+> **Core Principle:** Every screen shares **one exact App Shell** (Adaptive Espresso Header + Borderless Card Grammar + 7-Tab Outlined Cappuccino Dock). Zero per-screen style drift, zero black card outlines, zero emoji action bars, zero AI-slop. *(Note: Typography and custom icon refinements are actively explored in Stitch before syncing back to `apps/client_flutter`.)*
 
 ---
 
@@ -12,27 +13,27 @@
 Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top header** curving seamlessly into the overlapping **Warm Paper (`#F7F1E8`)** body sheet (`rounded-t-[28px]`, `-mt-6`).
 - **Fixed Top Row (100% identical pixel position on every tab):**
   - **Left:** Live community weather icon always colored **Bitcoin Orange (`#F7931A`)** (`rainy` / `sunny` / `thunderstorm`, 100% Zero-GPS via Community Relay per `SEC-P1-002`) + **Title**:
-    - On **Home:** `Bitcoin Babies · Kimbo, Ruiru`
+    - On **Home:** Active Community Name (e.g., `Bitcoin Babies · Kimbo, Ruiru`)
     - On **all other 6 tabs:** Tab title (`Market`, `Classroom`, `Townsquare`, `Workshop`, `Wallet`, `Settings`)
-  - **Right:** Outlined white notification bell (`notifications`, `22px`) inside a `36×36px` touch target.
+  - **Right:** Outlined `#F7F1E8` notification bell (`notifications`, `22px`) inside a `>= 48×48px` touch target.
 - **Adaptive Header Content (Height adapts to what the tab needs):**
-  - **Home (Tall):** Sats/KES balance + eye toggle + `↑ Send` / `↓ Receive` pill buttons.
+  - **Home (Tall):** Sats / local currency balance + eye toggle + `↑ Send` / `↓ Receive` pill buttons.
   - **Market (Medium):** Pill search bar + `Products` / `Merchants` segmented toggle.
-  - **Classroom (Medium):** `Kimbo, Ruiru · Nostr Lessons` + horizontal `#F7931A` completion progress bar.
-  - **Townsquare (Medium):** `Kimbo, Ruiru` ↔ `International` dual-scope switcher + DM pill button + horizontal feed filter chips (`All`, `Discounts`, `Photos`, `Events`).
+  - **Classroom (Medium):** Active community Nostr Lessons subtitle + horizontal `#F7931A` completion progress bar.
+  - **Townsquare (Medium):** Active Community ↔ `International` dual-scope switcher + DM pill button + horizontal feed filter chips (`All`, `Discounts`, `Photos`, `Events`).
   - **Workshop (Medium):** Community AI Helper prompt bar + quick-prompt pills.
-  - **Wallet (Tall):** `Spark · Self-Custody` badge + Sats/KES balance + `↑ Send` / `↓ Receive` / `QR` scan buttons.
-  - **Settings (Compact-Medium):** Member Nostr Profile strip (`avatar`, name, `npub1…`, `Kimbo, Ruiru` pill).
+  - **Wallet (Tall):** `Self-Custody` badge (never expose raw `Spark` / `L1` / `nsec` jargon in primary UI copy) + Sats / local currency balance + `↑ Send` / `↓ Receive` / `QR` scan buttons.
+  - **Settings (Compact-Medium):** Member Nostr Profile strip (`avatar`, name, truncated handle, active community pill).
 
 ### B. Unified 7-Tab Floating Cappuccino Dock (`#E2D2BE`)
-- **Container:** Detached rounded pill capsule (`h-16`, `rounded-full`, `bg-[#E2D2BE]`), **ZERO black outline**, soft warm shadow (`0 8px 24px rgba(30,21,18,0.14)`), inset `12px` left/right and `18px` bottom (`366px` wide inside `390px` viewport).
+- **Container:** Detached rounded pill capsule (`h-16`, `rounded-full`, `bg-[#E2D2BE]`), **ZERO black outline**, soft warm shadow (`0 8px 24px rgba(30,21,18,0.14)`), inset `12px` left/right and `18px` bottom (`366px` wide inside `390px` viewport; scales cleanly down to `320×640` with `0px` horizontal overflow).
 - **Fixed 7-Tab Order & Outlined Icons (`Material Symbols Outlined`, `FILL 0`, `wght 450` — uniform open-line weight):**
   1. **Home** — `home`
   2. **Market** — `storefront`
   3. **Classroom** — `school`
-  4. **Townsquare** — `campaign` *(open outlined megaphone — matches line openness of all sibling icons)*
+  4. **Townsquare** — `campaign` *(open outlined megaphone)*
   5. **Workshop** — `carpenter` / custom open 24px handsaw SVG *(open outlined hand saw with clear teeth & D-handle)*
-  6. **Wallet** — `account_balance_wallet` *(sovereign non-custodial Spark wallet for **all** members)*
+  6. **Wallet** — `account_balance_wallet` *(sovereign non-custodial wallet for **all** members)*
   7. **Settings** — `settings`
 - **Strict Icon Color Invariant:**
   - **Inactive tabs:** `#261A16` outlined (`21px`).
@@ -43,57 +44,50 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
 
 ---
 
-## 2. Borderless Surface & Card Grammar (Option A)
+## 2. Borderless Surface, Ink & WCAG 2.1 AA/AAA Token Grammar
 
-**ZERO hard black borders on any card, tile, or dock.** Hierarchy comes cleanly from surface contrast, consistent **`22px` corner radius**, generous spacing, and subtle warm elevation (`0 2px 10px rgba(30,21,18,0.05)`):
+**ZERO hard black borders on any card, tile, or dock.** Hierarchy comes cleanly from surface contrast, consistent **`22px` card radius** (`28px` top sheet radius), generous spacing, `>= 48×48px` touch targets, and subtle warm elevation (`0 2px 10px rgba(30,21,18,0.05)`).
 
-| Surface Token | Hex | Usage |
+| Token | Hex | Usage & Contrast Rules |
 | :--- | :--- | :--- |
-| `surfaceEspresso` | `#1E1512` | Adaptive top header stage, primary ink typography, active dark pills |
+| `surfaceEspresso` | `#1E1512` | Adaptive top header stage, primary ink (`inkPrimary`), active dark pills |
 | `surfaceEspressoElevated` | `#33251F` | Secondary buttons & inputs inside Espresso headers |
-| `surfacePaper` | `#F7F1E8` | Main app canvas (Warm Daylight Paper) |
-| `surfaceCardWhite` | `#FFFFFF` | All standard rounded cards (Rate, Market products, Classroom tracks, Townsquare posts, Settings group card, Workshop tools) |
-| `surfaceSunGold` | `#F9C53D` | Accent tiles (`My Shop · POS`, `Sovereign Backup Kit`, `BTCMap · Kimbo`) and small discount pills |
+| `surfacePaper` | `#F7F1E8` | Main app canvas (Warm Daylight Paper) & `inkOnEspresso` |
+| `surfaceCardWhite` | `#FFFFFF` | All standard rounded cards & QR quiet zone (`>= 16px` padding, `#1E1512` modules) |
+| `surfaceSunGold` | `#F9C53D` | Accent tiles (`My Shop · POS`, `Backup`, `Visitor` banner, `Paid` celebration, `Builder` stamps) + **Landing Page Hero/Highlight canvas** |
 | `surfaceEditorialTint` | `#FDFBF7` | Subtle matte backgrounds behind editorial thumbnails & long-form excerpts |
-| `surfaceCappuccino` | `#E2D2BE` | Floating 7-tab navigation capsule & inactive soft pills |
-| `accentBitcoin` | `#F7931A` | Primary CTA, live weather icon, active dock medallion, Zap active highlight, progress fill |
-| `statusPositive` | `#0F9F8F` | Positive deltas (`+2.4%`) & incoming sats on `#EEFBF9` soft tint |
+| `surfaceCappuccino` | `#E2D2BE` | Floating 7-tab navigation capsule & secondary/provenance pills (`View only`) |
+| `accentBitcoin` | `#F7931A` | Primary CTA, live weather icon, active dock medallion, Zap highlight, progress fill |
+| `statusPositive` | `#0F9F8F` | Positive deltas & icons on `#EEFBF9` (`statusPositiveTint`) — pair with `#1E1512` text |
+| `statusPaidCelebration` | `#15803D` | Settled POS payment confirmation accents on `#DCFCE7` / `#F9C53D` |
+| `statusCaution` | `#B45309` | `14 d` cooldown & offline banners on `#FFF6E5` (`statusCautionTint`) |
+| `statusDanger` | `#C62828` | Error banners & `<= 15 s` critical QR countdown on `#FDECEC` (`statusDangerTint`) |
+| `inkSecondary` / `inkMuted` | `#5D4B43` / `#7D6B62` | Supporting labels & timestamps on light surfaces |
+
+> **WCAG Hard Rule:** **NEVER** place `#FFFFFF` text or icons on `surfaceSunGold` (`#F9C53D`, 1.6:1 FAIL) or `accentBitcoin` (`#F7931A`, 2.3:1 FAIL). Always use `inkPrimary` (`#1E1512`, 11.2:1 / 7.8:1 AAA).
 
 ---
 
-## 3. Townsquare Multi-Kind Feed Standard
+## 3. Milestone 2 & Core App Surfaces (All 7 Tabs + Sovereign Flows)
 
-Townsquare uses the **exact same `rounded-[22px]` borderless `#FFFFFF` cards** as the rest of the app (never edge-to-edge divider lines, never giant boxy yellow ad blocks):
-- **Every card has:** Circular profile photo (`38×38px`), author name, timestamp, and a small pill tag indicating the **Nostr event kind** when special:
-  - **Normal Post (`kind 1`):** Clean `#FFFFFF` card with profile photo, readable copy, and optional `rounded-2xl` inset photo.
-  - **Merchant Discount (`kind 30402`/discount tag):** Clean `#FFFFFF` card with a subtle `4px` `#F9C53D` sun-gold accent strip on the left + compact `#F9C53D` `15% OFF · SATS` pill + single-line dark `Pay & Claim` pill (harmonious, never loud).
-  - **Community Event (`kind 31922/31923`):** Clean `#FFFFFF` card featuring a compact `#1E1512` date tile (`SAT 14`), time/location (`10:00 · Kimbo Center`), and `Going` pill.
-  - **Long-Form Article (`kind 30023`):** Clean `#FFFFFF` card with `#FDFBF7` inset preview block (`ARTICLE · 4 MIN READ`), thumbnail illustration, and headline.
-- **Strictly Outlined Vector Action Bar (ZERO emojis!):**
-  - Under every post: `chat_bubble` (reply), `repeat` (repost), `bolt` (Zap — `#F7931A` accent with tabular sats count), and `bookmark` (save) — all `Material Symbols Outlined (FILL 0)`.
+1. **Neutral Kijiji Onboarding:** Zero pilot community strings. Displays **Kijiji** wordmark/logo + welcome village sticker, 1-step `Create My Account` (`#F7931A` pill, `#1E1512` ink), equal-weight `Scan In-Person QR` & `Enter Invite Code`, 7-field non-PII Community Preview card, and Decision A2 `12-Word Backup` (`#F9C53D` card with `FLAG_SECURE`, `1..12` `tabular-nums` grid).
+2. **`90 s` Physical QR Invite & `NIP-58` Community Builder Stamps:** High-contrast `#1E1512`-on-`#FFFFFF` ephemeral QR with live `90 s` countdown bar (turns `#C62828` at `<= 15 s`), `14 d` newcomer cooldown notice (`#FFF6E5`), and non-monetary `#F9C53D` Builder Stamp medallions.
+3. **Merchant-Payment Proof-of-Presence (`Visitor` vs. `Move`):** Post-payment `28px` sheet offering **`Explore as Visitor (7 days)`** (`#F7931A`) vs. **`Move to This Community`** (`#E2D2BE` + warning). Active Visitors see a persistent `#F9C53D` banner (`Visiting <Community> · <N>d left`) with 1-tap `Return Home`.
+4. **Townsquare Multi-Kind Feed:** Same `rounded-[22px]` borderless `#FFFFFF` cards for Normal Posts (`kind 1`), Merchant Discounts (`kind 30402` + `4px` `#F9C53D` left strip), Community Events (`kind 31922/31923` + `#1E1512` date tile), and Long-Form Articles (`kind 30023`). Outlined vector action bar (`chat_bubble`, `repeat`, `bolt`, `bookmark` — zero emojis).
+5. **Federated Classroom & Countertop POS Display:** Classroom supports `View only` (`#E2D2BE`) vs. `Fork` (`#F9C53D`) provenance pills, attached PDF/audio pills, and private E2EE quizzes. Countertop POS (`?pos_display=`) renders merchant branding + large `#1E1512`-on-`#FFFFFF` QR + `#F9C53D` *"Thank you · Paid"* celebration.
 
 ---
 
-## 4. Illustration & Die-Cut Sticker System
+## 4. Illustration, Die-Cut Sticker & Web Marketing System
 
 - **Die-Cut Vinyl Stickers (`moodboard/style/` → `apps/client_flutter/assets/stickers/`):**
-  - **Style:** Confident bold `#1E1512` black-ink linework, pure white & sun-gold (`#F9C53D`) fills, wrapped in a crisp white die-cut sticker outline (`#FFFFFF`) exported with **transparent outer background** (`PNG`/`WebP`) and subtle warm elevation shadow (`drop-shadow(0 12px 20px rgba(30,21,18,0.12))`) floating directly on `#F7F1E8` Warm Paper.
-  - **Primary Use:** Centered hero visuals on **empty states** (Notifications, First Wallet Balance, Empty Townsquare/DMs, Empty Search/Discounts, Relay Sync, Onboarding/Join Community, Sovereign Backup) and compact spot art on Sun-Gold action tiles (`My Shop · POS` market stall).
-  - **Canonical Empty-State Mapping:**
-    - *Notifications Empty* → `Gemini_Generated_Image11` (Phone + paper plane & envelopes)
-    - *Direct Messages Empty* → `Gemini_Generated_Image4` (Mailbox, speech bubbles & chai cups)
-    - *Nostr Relays / Offline Sync* → `Gemini_Generated_Image15` (Nostr ostrich + relay antenna + mesh & key)
-    - *Wallet Empty / First Sats* → `Gemini_Generated_Image5` (Wallet + coins + piggy bank)
-    - *Onboarding / Join Community* → `Gemini_Generated_Image` (Welcome village) & `Gemini_Generated_Image13` (Golden key opening door)
-    - *Profile Setup* → `Gemini_Generated_Image14` (ID badge + pencil)
-    - *Townsquare Empty* → `Gemini_Generated_Image1` (Townsquare gazebo + fountain)
-    - *Events / Agenda Empty* → `Gemini_Generated_Image8` (Calendar + megaphone + guitar)
-    - *Market Discounts Empty* → `Gemini_Generated_Image16` (`%` discount tag + scissors + basket)
-    - *Classroom Empty* → `Gemini_Generated_Image3` (Chalkboard + lightbulb + desk)
-    - *Workshop Empty* → `Gemini_Generated_Image2` (Woodworking workshop shed with saw)
-    - *Contacts Directory Empty* → `Gemini_Generated_Image10` (Contacts clipboards + magnifying glass)
-    - *Settings / Preferences* → `Gemini_Generated_Image12` (Gears + bell + toggles)
-    - *Future Community Spaces* → `Image6` (Garden), `Image7` (Kitchen Café), `Image9` (Tool Library)
-- **Editorial Thumbnails (Classroom Tracks & Long-Form Articles ONLY):**
-  - Expressive dark-espresso ink over organic `#FCD24F` + `#F7931A` color splashes on `#FDFBF7` cream (e.g., mother-and-baby guide art). Never used for empty states.
-- **Typography:** `Public Sans` with mandatory `tabular-nums` on all sats, KES, prices, and timestamps; all pill CTA labels strictly `whitespace-nowrap`.
+  - **Style:** Confident bold `#1E1512` black-ink linework, pure `#FFFFFF` & `#F9C53D` sun-gold fills, wrapped in a crisp `#FFFFFF` die-cut sticker outline with transparent outer background and soft warm shadow (`drop-shadow(0 12px 20px rgba(30,21,18,0.12))`).
+  - **App Empty-State Mapping:**
+    - *Notifications Empty* → `Gemini_Generated_Image11` | *DMs Empty* → `Gemini_Generated_Image4`
+    - *Nostr Relays / Offline Sync* → `Gemini_Generated_Image15` | *Wallet Empty* → `Gemini_Generated_Image5`
+    - *Onboarding / Join* → `Gemini_Generated_Image` & `Image13` | *Profile Setup* → `Image14`
+    - *Townsquare Empty* → `Image1` | *Events Empty* → `Image8` | *Discounts Empty* → `Image16`
+    - *Classroom Empty* → `Image3` | *Workshop Empty* → `Image2` | *Contacts Empty* → `Image10`
+    - *Settings* → `Image12` | *Future Spaces* → `Image6` (Garden), `Image7` (Kitchen Café), `Image9` (Tool Library)
+- **Web / Landing Page Visual Direction:** Energetic, scroll-driven modern layout anchored by **vibrant `#F9C53D` Sun Gold** hero/feature bands, `#1E1512` Espresso contrast sections, `#F7F1E8` Warm Paper breathing room, `#F7931A` Bitcoin Orange CTAs (`#1E1512` ink), and floating die-cut stickers alongside live app mockups.
+- **Typography:** `Public Sans` baseline with mandatory `tabular-nums` on all sats, fiat amounts, timers, and numbered recovery words; all pill CTA labels `whitespace-nowrap` on wide phones (`<= 2` lines on `320×640`).

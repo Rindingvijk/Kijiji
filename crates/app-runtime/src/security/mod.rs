@@ -5,7 +5,14 @@
 //! Spend PIN gate (`SEC-P4S1-03`), PIN-gated seed/key reveal (`SEC-P4S1-08`), pre-sign Scope
 //! Firewall validation (`CR-P4S1-10`), anti-swap validation, AI egress firewall, and R3.3 redaction.
 
-use core_custody::{SeparatedKeyVault, WalletMnemonicWords};
+pub mod sqlite_persistence;
+
+pub use sqlite_persistence::{
+    validate_client_db_path, SqlitePersistenceStore, NS_APP_STATE, NS_VAULT_PERSONAL,
+    NS_VAULT_SHOP,
+};
+
+use core_custody::{PersistedVaultRecord, SeparatedKeyVault, WalletMnemonicWords};
 use core_ports::{AiAssistantRequest, ClockPort, EntropyPort, SignerAndKeyCustodyPort};
 use core_protocol_engine::{
     commerce::{
@@ -64,6 +71,168 @@ impl RuntimeSecurityBoundary {
     }
 
     #[must_use]
+    pub fn clock(&self) -> Arc<dyn ClockPort> {
+        Arc::clone(&self.clock)
+    }
+
+    #[must_use]
+    pub fn nostr_backup_confirmed(&self, slot: ProfileSlot) -> bool {
+        if self.is_web_surface {
+            return false;
+        }
+        match slot {
+            ProfileSlot::Personal => self
+                .vault
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(SeparatedKeyVault::nostr_backup_confirmed))
+                .unwrap_or(false),
+            ProfileSlot::Shop => self
+                .shop_vault
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(SeparatedKeyVault::nostr_backup_confirmed))
+                .unwrap_or(false),
+        }
+    }
+
+    #[must_use]
+    pub fn failed_pin_attempts(&self, slot: ProfileSlot) -> u32 {
+        if self.is_web_surface {
+            return 0;
+        }
+        match slot {
+            ProfileSlot::Personal => self
+                .vault
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(SeparatedKeyVault::failed_pin_attempts))
+                .unwrap_or(0),
+            ProfileSlot::Shop => self
+                .shop_vault
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(SeparatedKeyVault::failed_pin_attempts))
+                .unwrap_or(0),
+        }
+    }
+
+    #[must_use]
+    pub fn pin_locked_until(&self, slot: ProfileSlot) -> Option<i64> {
+        if self.is_web_surface {
+            return None;
+        }
+        match slot {
+            ProfileSlot::Personal => self
+                .vault
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(SeparatedKeyVault::pin_locked_until)),
+            ProfileSlot::Shop => self
+                .shop_vault
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(SeparatedKeyVault::pin_locked_until)),
+        }
+    }
+
+    /// Exports a zeroizing [`PersistedVaultRecord`] snapshot for encrypted local SQLite sealing.
+    pub fn export_persisted_vault_record(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Result<Option<PersistedVaultRecord>, DomainError> {
+        if self.is_web_surface {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Web Companion has zero local key custody"));
+        }
+        let mu = match slot {
+            ProfileSlot::Personal => &self.vault,
+            ProfileSlot::Shop => &self.shop_vault,
+        };
+        let guard = mu.lock().map_err(|_| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+        })?;
+        match guard.as_ref() {
+            Some(v) => v.to_persisted_record_with_trace(trace_id).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Hydrates validated persisted Personal and/or Shop vaults strictly while both RAM slots
+    /// are empty (`ARCH-M2S1-001` §1.2), enforcing `shop_pubkey != personal_pubkey`.
+    pub fn hydrate_persisted_vaults(
+        &self,
+        personal: Option<SeparatedKeyVault>,
+        shop: Option<SeparatedKeyVault>,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        if self.is_web_surface {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Web Companion forbids hydrating persisted vaults"));
+        }
+        if let (Some(ref pv), Some(ref sv)) = (&personal, &shop) {
+            if pv.nostr_pubkey_hex64() == sv.nostr_pubkey_hex64() {
+                return Err(DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    "app-runtime::security",
+                    trace_id,
+                )
+                .with_detail("hydrated Shop vault pubkey must differ from Personal vault pubkey"));
+            }
+        }
+        let mut p_slot = self.vault.lock().map_err(|_| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+        })?;
+        let mut s_slot = self.shop_vault.lock().map_err(|_| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+        })?;
+        if p_slot.is_some() || s_slot.is_some() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("cannot hydrate vaults after a vault is already loaded in session RAM"));
+        }
+        *p_slot = personal;
+        *s_slot = shop;
+        Ok(())
+    }
+
+    /// Rolls back a freshly provisioned RAM vault if atomic disk sealing fails (`SEC-M21-02`).
+    pub fn rollback_unpersisted_vault(&self, slot: ProfileSlot) {
+        let mu = match slot {
+            ProfileSlot::Personal => &self.vault,
+            ProfileSlot::Shop => &self.shop_vault,
+        };
+        let mut guard = mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+
+    #[must_use]
     pub fn web_auth_mode(&self) -> RuntimeWebAuthMode {
         self.web_auth_mode
             .lock()
@@ -72,7 +241,8 @@ impl RuntimeSecurityBoundary {
     }
 
     /// Generates and loads a brand-new separated identity vault into native session RAM.
-    /// Strictly refused on Web (`OQ-008` / `DAG-04`: zero browser seed custody).
+    /// Strictly refused on Web (`OQ-008` / `DAG-04`: zero browser seed custody) and strictly
+    /// refuses overwriting an already-loaded Personal vault (`SEC-M21-02`).
     pub fn provision_native_vault(
         &self,
         entropy: &dyn EntropyPort,
@@ -87,6 +257,23 @@ impl RuntimeSecurityBoundary {
             )
             .with_detail("Web Companion cannot generate or store wallet seeds (zero IndexedDB custody)"));
         }
+        {
+            let slot = self.vault.lock().map_err(|_| {
+                DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    "app-runtime::security",
+                    trace_id,
+                )
+            })?;
+            if slot.is_some() {
+                return Err(DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    "app-runtime::security",
+                    trace_id,
+                )
+                .with_detail("Personal vault is already provisioned; refusing overwrite"));
+            }
+        }
         let vault = SeparatedKeyVault::generate_new(entropy, initial_spend_pin, trace_id)?;
         let pubkey = vault.nostr_pubkey_hex64().to_string();
         let mut slot = self.vault.lock().map_err(|_| {
@@ -96,12 +283,21 @@ impl RuntimeSecurityBoundary {
                 trace_id,
             )
         })?;
+        if slot.is_some() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Personal vault is already provisioned; refusing overwrite"));
+        }
         *slot = Some(vault);
         Ok(pubkey)
     }
 
     /// Generates and loads an independent Shop Treasury identity vault into native session RAM
-    /// (`D5`, Decision A1, `SEC-P4S5-05`), enforcing `shop_pubkey != personal_pubkey` and zero Web custody.
+    /// (`D5`, Decision A1, `SEC-P4S5-05`), enforcing `shop_pubkey != personal_pubkey`, zero Web
+    /// custody, and strict overwrite refusal (`SEC-M21-02`).
     pub fn provision_shop_vault(
         &self,
         entropy: &dyn EntropyPort,
@@ -115,6 +311,23 @@ impl RuntimeSecurityBoundary {
                 trace_id,
             )
             .with_detail("Web Companion cannot generate or store Shop wallet seeds"));
+        }
+        {
+            let slot = self.shop_vault.lock().map_err(|_| {
+                DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    "app-runtime::security",
+                    trace_id,
+                )
+            })?;
+            if slot.is_some() {
+                return Err(DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    "app-runtime::security",
+                    trace_id,
+                )
+                .with_detail("Shop vault is already provisioned; refusing overwrite"));
+            }
         }
         let personal_pk = self
             .vault
@@ -138,6 +351,14 @@ impl RuntimeSecurityBoundary {
                 trace_id,
             )
         })?;
+        if slot.is_some() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Shop vault is already provisioned; refusing overwrite"));
+        }
         *slot = Some(vault);
         Ok(shop_pk)
     }

@@ -7,6 +7,7 @@
 
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -14,6 +15,40 @@ import 'package:material_ui/material_ui.dart' as mui;
 import 'package:project_communty_app/application/app_runtime_facade.dart';
 import 'package:project_communty_app/application/rust_ffi_runtime_facade.dart';
 import 'package:project_communty_app/presentation/app_shell.dart';
+
+int _m21SandboxCounter = 0;
+
+String _allocateM21TestSandboxDir(String label) {
+  final Directory workspaceTarget = Directory('../../target').existsSync()
+      ? Directory('../../target')
+      : Directory('target');
+  workspaceTarget.createSync(recursive: true);
+  final String canonicalTarget = workspaceTarget.resolveSymbolicLinksSync();
+  final String uniqueId =
+      '${label}_${DateTime.now().microsecondsSinceEpoch}_${pid}_${_m21SandboxCounter++}';
+  final Directory sandbox = Directory(
+    '$canonicalTarget${Platform.pathSeparator}'
+    'm21-test-sandboxes${Platform.pathSeparator}$uniqueId',
+  );
+  sandbox.createSync(recursive: true);
+  final String canonicalSandbox = sandbox.resolveSymbolicLinksSync();
+  addTearDown(() {
+    if (sandbox.existsSync()) {
+      try {
+        sandbox.deleteSync(recursive: true);
+      } on FileSystemException {
+        // Best-effort cleanup if host OS retains transient handle briefly.
+      }
+    }
+  });
+  return canonicalSandbox;
+}
+
+Uint8List _deterministicTestMsk({int xorMask = 0xA5}) {
+  return Uint8List.fromList(
+    List<int>.generate(32, (int i) => (xorMask ^ (i * 7 + 3)) & 0xFF),
+  );
+}
 
 void main() {
   late RustAppRuntimeLibrary bridge;
@@ -2225,6 +2260,243 @@ void main() {
       expect(zapOfflineSsp.errorCode, equals('WALLET_SSP_UNREACHABLE'));
     } finally {
       facade.dispose();
+    }
+  });
+
+  test(
+      'NEG-M21-07 (a): Production pca_runtime_new(0) encrypted SQLite persistence round-trip, zero-string MSK zeroization on Ok/Err, LOCKED reopen hydration, personalNostrBackupConfirmed & overwrite protection',
+      () {
+    final String sandboxRoot = _allocateM21TestSandboxDir('neg_m21_07_prod');
+    final String dbPath =
+        '$sandboxRoot${Platform.pathSeparator}kijiji_prod.db';
+    final DynamicLibrary dylib =
+        RustAppRuntimeLibrary.openWorkspaceDebugLibrary();
+
+    late final String persistedPersonalPubkey;
+
+    // Session 1: configureNativeStorage -> zeroization on Ok & Err -> provision -> 3-word quiz -> NIP-49 export -> drop
+    final RustFfiRuntimeFacade session1 = RustFfiRuntimeFacade.openProduction(
+      dynamicLibrary: dylib,
+    );
+    try {
+      final Uint8List mskOk = _deterministicTestMsk();
+      final NativeStorageInitResult init1 = session1.configureNativeStorage(
+        storageRootDir: sandboxRoot,
+        dbPath: dbPath,
+        masterStorageKeyBytes: mskOk,
+        traceId: 'm21-prod-init-1',
+      );
+      expect(mskOk.every((int b) => b == 0), isTrue);
+      expect(init1.success, isTrue);
+      expect(init1.storageConfigured, isTrue);
+      expect(init1.hasPersonalVault, isFalse);
+      expect(init1.hasShopVault, isFalse);
+      expect(init1.personalNostrBackupConfirmed, isFalse);
+
+      // Re-init on the same handle MUST fail closed (one-shot lock) AND still zeroize MSK!
+      final Uint8List mskReinitErr = _deterministicTestMsk(xorMask: 0x5A);
+      final NativeStorageInitResult reinitErr = session1.configureNativeStorage(
+        storageRootDir: sandboxRoot,
+        dbPath: dbPath,
+        masterStorageKeyBytes: mskReinitErr,
+        traceId: 'm21-prod-reinit-err',
+      );
+      expect(mskReinitErr.every((int b) => b == 0), isTrue);
+      expect(reinitErr.success, isFalse);
+      expect(reinitErr.errorCode, equals('KEYSTORE_UNAVAILABLE'));
+
+      // Provision Personal account, complete 3-word backup quiz, unlock PIN, export NIP-49 card, and save profile
+      final Map<String, dynamic> prov = session1.provisionNativeAccount(
+        '246810',
+        traceId: 'm21-prod-prov',
+      );
+      expect(prov['status'], equals('ok'));
+      persistedPersonalPubkey = prov['message'] as String;
+      expect(persistedPersonalPubkey.length, equals(64));
+
+      final BackupWordsResult wordsRes = session1.fetchBackupWords();
+      expect(wordsRes.success, isTrue);
+      expect(wordsRes.words.length, equals(12));
+      final WalletOperationResult quizRes = session1.submitBackupQuiz(
+        <int>[0, 5, 11],
+        <String>[wordsRes.words[0], wordsRes.words[5], wordsRes.words[11]],
+      );
+      expect(quizRes.success, isTrue);
+      expect(
+        session1.loadHomeSnapshot().walletBackupState,
+        equals(WalletBackupState.active),
+      );
+
+      expect(session1.unlockSpendPin('246810').success, isTrue);
+      final WalletOperationResult nip49 =
+          session1.exportNostrBackupCard('KijijiBackupPass2026!');
+      expect(nip49.success, isTrue);
+      expect(nip49.invoiceOrReceipt, startsWith('ncryptsec1'));
+
+      final ProfileOperationResult profileRes = session1.updateOwnProfile(
+        isShop: false,
+        displayName: 'Grace Persisted',
+        about: 'Encrypted SQLite M2.1 round-trip profile.',
+      );
+      expect(profileRes.success, isTrue);
+    } finally {
+      session1.dispose();
+    }
+
+    // Session 2: reopen fresh pca_runtime_new(0) on same DB + same MSK -> LOCKED hydration + persisted backup flags + overwrite protection
+    final RustFfiRuntimeFacade session2 = RustFfiRuntimeFacade.openProduction(
+      dynamicLibrary: dylib,
+    );
+    try {
+      final Uint8List mskReopen = _deterministicTestMsk();
+      final NativeStorageInitResult init2 = session2.configureNativeStorage(
+        storageRootDir: sandboxRoot,
+        dbPath: dbPath,
+        masterStorageKeyBytes: mskReopen,
+        traceId: 'm21-prod-init-2',
+      );
+      expect(mskReopen.every((int b) => b == 0), isTrue);
+      expect(init2.success, isTrue);
+      expect(init2.storageConfigured, isTrue);
+      expect(init2.hasPersonalVault, isTrue);
+      expect(init2.personalBackupState, equals(WalletBackupState.active));
+      expect(init2.personalNostrBackupConfirmed, isTrue);
+
+      // Hydrated wallet & profile reflect persisted state
+      expect(
+        session2.loadHomeSnapshot().walletBackupState,
+        equals(WalletBackupState.active),
+      );
+      final UserProfileModel hydratedProfile =
+          session2.loadOwnProfile(isShop: false);
+      expect(hydratedProfile.pubkey, equals(persistedPersonalPubkey));
+      expect(hydratedProfile.displayName, equals('Grace Persisted'));
+
+      // Vault hydrates strictly LOCKED (PIN session MUST NOT survive restart!)
+      expect(
+        session2.tryRequestSendPayment('mama.grace@rindingvijk.com', 500),
+        equals('PIN_LOCKED_COOLDOWN'),
+      );
+      final Map<String, dynamic> wordsLocked = session2.getBackupWords();
+      expect(wordsLocked['status'], equals('err'));
+      expect(
+        (wordsLocked['error'] as Map<String, dynamic>)['code'],
+        equals('PIN_LOCKED_COOLDOWN'),
+      );
+
+      // Duplicate provisionNativeAccount MUST fail closed (zero fund-loss overwrite guard!)
+      final Map<String, dynamic> dupProv = session2.provisionNativeAccount(
+        '999999',
+        traceId: 'm21-prod-dup-prov',
+      );
+      expect(dupProv['status'], equals('err'));
+      expect(
+        (dupProv['error'] as Map<String, dynamic>)['code'],
+        equals('KEYSTORE_UNAVAILABLE'),
+      );
+
+      // Valid Spend PIN unlocks hydrated vault cleanly
+      expect(session2.unlockSpendPin('246810').success, isTrue);
+      expect(
+        session2.tryRequestSendPayment('mama.grace@rindingvijk.com', 500),
+        isNull,
+      );
+      expect(session2.fetchBackupWords().success, isTrue);
+    } finally {
+      session2.dispose();
+    }
+
+    // Session 3: wrong MSK MUST fail closed AND zeroize the rejected MSK bytes
+    final RustFfiRuntimeFacade session3 = RustFfiRuntimeFacade.openProduction(
+      dynamicLibrary: dylib,
+    );
+    try {
+      final Uint8List wrongMsk = _deterministicTestMsk(xorMask: 0x3C);
+      final NativeStorageInitResult wrongInit = session3.configureNativeStorage(
+        storageRootDir: sandboxRoot,
+        dbPath: dbPath,
+        masterStorageKeyBytes: wrongMsk,
+        traceId: 'm21-prod-wrong-msk',
+      );
+      expect(wrongMsk.every((int b) => b == 0), isTrue);
+      expect(wrongInit.success, isFalse);
+      expect(wrongInit.errorCode, equals('KEYSTORE_UNAVAILABLE'));
+    } finally {
+      session3.dispose();
+    }
+  });
+
+  test(
+      'NEG-M21-07 (b): Virtual-clock openTestHarness(1700000000) persists failed_pin_attempts & 60s cooldown deterministically across restart with ZERO sleeps',
+      () {
+    final String sandboxRoot = _allocateM21TestSandboxDir('neg_m21_07_vclock');
+    final String dbPath =
+        '$sandboxRoot${Platform.pathSeparator}kijiji_vclock.db';
+
+    // Session 1: provision at t=1700000000 -> fail PIN #1 (30s backoff) -> advance +31s -> fail PIN #2 (60s backoff until 1700000091) -> drop
+    final RustFfiRuntimeFacade session1 = RustFfiRuntimeFacade.openTestHarness(
+      initialEpochSeconds: 1700000000,
+    );
+    try {
+      final Uint8List msk1 = _deterministicTestMsk(xorMask: 0x6B);
+      final NativeStorageInitResult init1 = session1.configureNativeStorage(
+        storageRootDir: sandboxRoot,
+        dbPath: dbPath,
+        masterStorageKeyBytes: msk1,
+        traceId: 'm21-vc-init-1',
+      );
+      expect(msk1.every((int b) => b == 0), isTrue);
+      expect(init1.success, isTrue);
+
+      expect(session1.provisionNativeAccount('246810')['status'], equals('ok'));
+
+      final WalletOperationResult fail1 = session1.unlockSpendPin('000000');
+      expect(fail1.success, isFalse);
+      expect(fail1.errorCode, equals('PIN_LOCKED_COOLDOWN'));
+
+      session1.advanceVirtualClockForTest(31); // t = 1700000031 (> 1700000030)
+      final WalletOperationResult fail2 = session1.unlockSpendPin('111111');
+      expect(fail2.success, isFalse);
+      expect(fail2.errorCode, equals('PIN_LOCKED_COOLDOWN'));
+    } finally {
+      session1.dispose();
+    }
+
+    // Session 2: reopen fresh virtual-clock handle at t=1700000031 -> 60s cooldown persists until 1700000091!
+    final RustFfiRuntimeFacade session2 = RustFfiRuntimeFacade.openTestHarness(
+      initialEpochSeconds: 1700000031,
+    );
+    try {
+      final Uint8List msk2 = _deterministicTestMsk(xorMask: 0x6B);
+      final NativeStorageInitResult init2 = session2.configureNativeStorage(
+        storageRootDir: sandboxRoot,
+        dbPath: dbPath,
+        masterStorageKeyBytes: msk2,
+        traceId: 'm21-vc-init-2',
+      );
+      expect(msk2.every((int b) => b == 0), isTrue);
+      expect(init2.success, isTrue);
+      expect(init2.hasPersonalVault, isTrue);
+
+      // Correct PIN rejected immediately at t=1700000031 (in cooldown)
+      final WalletOperationResult blockedStart =
+          session2.unlockSpendPin('246810');
+      expect(blockedStart.success, isFalse);
+      expect(blockedStart.errorCode, equals('PIN_LOCKED_COOLDOWN'));
+
+      // Advance +59s -> t=1700000090 (< 1700000091): proves 2nd-tier 60s failed_pin_attempts persisted!
+      session2.advanceVirtualClockForTest(59);
+      final WalletOperationResult stillBlocked =
+          session2.unlockSpendPin('246810');
+      expect(stillBlocked.success, isFalse);
+      expect(stillBlocked.errorCode, equals('PIN_LOCKED_COOLDOWN'));
+
+      // Advance +1s -> t=1700000091: cooldown expired; correct PIN now succeeds cleanly!
+      session2.advanceVirtualClockForTest(1);
+      final WalletOperationResult unlocked = session2.unlockSpendPin('246810');
+      expect(unlocked.success, isTrue);
+    } finally {
+      session2.dispose();
     }
   });
 }

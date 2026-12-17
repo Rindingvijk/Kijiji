@@ -7,6 +7,7 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../application/screen_security_controller.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
 
@@ -15,6 +16,7 @@ Future<void> showSovereignBackupSheet({
   required AppRuntimeFacade facade,
   required bool initiallyUnlocked,
   required VoidCallback onWalletUnlocked,
+  ScreenSecurityController? screenSecurity,
 }) {
   return showRoundedCommunitySheet<void>(
     context: context,
@@ -23,6 +25,7 @@ Future<void> showSovereignBackupSheet({
         facade: facade,
         initiallyUnlocked: initiallyUnlocked,
         onWalletUnlocked: onWalletUnlocked,
+        screenSecurity: screenSecurity,
       );
     },
   );
@@ -34,11 +37,13 @@ class SovereignBackupSheet extends StatefulWidget {
     required this.facade,
     required this.initiallyUnlocked,
     required this.onWalletUnlocked,
+    this.screenSecurity,
   });
 
   final AppRuntimeFacade facade;
   final bool initiallyUnlocked;
   final VoidCallback onWalletUnlocked;
+  final ScreenSecurityController? screenSecurity;
 
   @override
   State<SovereignBackupSheet> createState() => _SovereignBackupSheetState();
@@ -64,17 +69,38 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
   ];
   final TextEditingController _pinController = TextEditingController();
   final TextEditingController _passphraseController = TextEditingController();
+  ScreenSecurityController? _activeScreenSecurity;
 
   @override
   void initState() {
     super.initState();
+    _activeScreenSecurity =
+        widget.screenSecurity ??
+        ScreenSecurityScope.readOf(context) ??
+        ScreenSecurityController.shared;
+    _activeScreenSecurity!.acquireSensitiveLock().ignore();
     if (!_isUnlocked) {
       _wordsResult = widget.facade.fetchBackupWords();
     }
   }
 
   @override
+  void didUpdateWidget(covariant SovereignBackupSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.screenSecurity, widget.screenSecurity)) {
+      _activeScreenSecurity?.releaseSensitiveLock().ignore();
+      _activeScreenSecurity =
+          widget.screenSecurity ??
+          ScreenSecurityScope.readOf(context) ??
+          ScreenSecurityController.shared;
+      _activeScreenSecurity!.acquireSensitiveLock().ignore();
+    }
+  }
+
+  @override
   void dispose() {
+    _activeScreenSecurity?.releaseSensitiveLock().ignore();
+    _activeScreenSecurity = null;
     _wordsResult = null;
     _nip49Card = null;
     for (final TextEditingController ctrl in _quizControllers) {

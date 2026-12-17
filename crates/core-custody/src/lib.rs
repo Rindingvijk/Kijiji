@@ -31,13 +31,29 @@ use core_types::{
     DomainError, ErrorCode, NostrEventEnvelope, WalletBackupState, SPEND_PIN_AUTOLOCK_SECONDS,
     SPEND_PIN_BACKOFF_SECONDS, SPEND_PIN_MAX_FAILED_ATTEMPTS, WALLET_BACKUP_QUIZ_WORDS,
 };
+use hmac::{Hmac, Mac};
 use k256::schnorr::SigningKey;
 use scrypt::{scrypt, Params as ScryptParams};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use subtle::ConstantTimeEq;
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Canonical HKDF-SHA256 salt for encrypted client SQLite subkey derivation (`ARCH-M2S1-001` §3.1).
+pub const STORAGE_HKDF_SALT: &[u8] = b"kijiji:client-storage:v1";
+
+/// Domain-separated HKDF-SHA256 `info` labels for the 4 allowlisted client SQLite namespaces.
+pub const STORAGE_HKDF_INFO_VAULT_PERSONAL: &[u8] = b"kijiji:storage:v1:vault_personal";
+pub const STORAGE_HKDF_INFO_VAULT_SHOP: &[u8] = b"kijiji:storage:v1:vault_shop";
+pub const STORAGE_HKDF_INFO_APP_STATE: &[u8] = b"kijiji:storage:v1:app_state";
+pub const STORAGE_HKDF_INFO_MERCHANT_PAYOUT_PINS: &[u8] = b"kijiji:storage:v1:merchant_payout_pins";
+
+/// Canonical schema version for serialized [`PersistedVaultRecord`] payloads.
+pub const PERSISTED_VAULT_RECORD_VERSION: u8 = 1;
 
 /// Canonical NIP-49 version byte (`0x02`).
 const NIP49_VERSION: u8 = 0x02;
@@ -100,6 +116,157 @@ impl WalletMnemonicWords {
     }
 }
 
+/// Domain-separated 32-byte client storage subkeys derived via RFC 5869 HKDF-SHA256
+/// from the hardware-wrapped Master Storage Key (`ARCH-M2S1-001` §3.1).
+/// Strictly non-`Clone`, zeroizes unconditionally on drop, and redacts `Debug`.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct StorageSubkeys {
+    pub personal_vault_key: [u8; 32],
+    pub shop_vault_key: [u8; 32],
+    pub app_state_key: [u8; 32],
+    pub merchant_payout_pins_key: [u8; 32],
+}
+
+impl std::fmt::Debug for StorageSubkeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StorageSubkeys(<REDACTED_SUBKEYS>)")
+    }
+}
+
+/// Pure-Rust RFC 5869 §2.2 `HKDF-Extract(salt, IKM)` over `HMAC-SHA256`.
+#[must_use]
+pub fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 32]> {
+    let zero_salt = [0u8; 32];
+    let effective_salt = if salt.is_empty() {
+        &zero_salt[..]
+    } else {
+        salt
+    };
+    let mut mac = match <HmacSha256 as hmac::Mac>::new_from_slice(effective_salt) {
+        Ok(m) => m,
+        Err(_) => unreachable!("HMAC-SHA256 accepts any key length"),
+    };
+    mac.update(ikm);
+    let digest = mac.finalize().into_bytes();
+    let mut prk = Zeroizing::new([0u8; 32]);
+    prk.copy_from_slice(digest.as_slice());
+    prk
+}
+
+/// Pure-Rust RFC 5869 §2.3 `HKDF-Expand(PRK, info, L)` over `HMAC-SHA256`.
+pub fn hkdf_sha256_expand(
+    prk: &[u8; 32],
+    info: &[u8],
+    out: &mut [u8],
+    trace_id: &str,
+) -> Result<(), DomainError> {
+    const HASH_LEN: usize = 32;
+    const MAX_OUT_LEN: usize = 255 * HASH_LEN;
+    if out.len() > MAX_OUT_LEN {
+        return Err(
+            DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                .with_detail("HKDF-SHA256 output length exceeds RFC 5869 255*HashLen ceiling"),
+        );
+    }
+    if out.is_empty() {
+        return Ok(());
+    }
+    let mut prev = Zeroizing::new([0u8; HASH_LEN]);
+    let mut has_prev = false;
+    let mut counter: u8 = 1;
+    for chunk in out.chunks_mut(HASH_LEN) {
+        let mut mac = match <HmacSha256 as hmac::Mac>::new_from_slice(prk) {
+            Ok(m) => m,
+            Err(_) => unreachable!("HMAC-SHA256 accepts any key length"),
+        };
+        if has_prev {
+            mac.update(prev.as_slice());
+        }
+        mac.update(info);
+        mac.update(&[counter]);
+        let block = mac.finalize().into_bytes();
+        prev.copy_from_slice(block.as_slice());
+        chunk.copy_from_slice(&prev[..chunk.len()]);
+        has_prev = true;
+        counter = counter.wrapping_add(1);
+    }
+    Ok(())
+}
+
+/// Pure-Rust RFC 5869 `HKDF-SHA256(salt, IKM, info, L)`.
+pub fn hkdf_sha256(
+    salt: &[u8],
+    ikm: &[u8],
+    info: &[u8],
+    out: &mut [u8],
+    trace_id: &str,
+) -> Result<(), DomainError> {
+    let prk = hkdf_sha256_extract(salt, ikm);
+    hkdf_sha256_expand(&prk, info, out, trace_id)
+}
+
+fn hkdf_expand_single_block_32(prk: &[u8; 32], info: &[u8]) -> [u8; 32] {
+    let mut mac = match <HmacSha256 as hmac::Mac>::new_from_slice(prk) {
+        Ok(m) => m,
+        Err(_) => unreachable!("HMAC-SHA256 accepts any key length"),
+    };
+    mac.update(info);
+    mac.update(&[1u8]);
+    let block = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(block.as_slice());
+    out
+}
+
+/// Derives strictly domain-separated 32-byte client storage AEAD subkeys from a 32-byte
+/// Master Storage Key (`msk`) using RFC 5869 HKDF-SHA256 (`ARCH-M2S1-001` §3.1).
+#[must_use]
+pub fn derive_storage_subkeys(msk: &[u8; 32]) -> StorageSubkeys {
+    let prk = hkdf_sha256_extract(STORAGE_HKDF_SALT, msk);
+    StorageSubkeys {
+        personal_vault_key: hkdf_expand_single_block_32(&prk, STORAGE_HKDF_INFO_VAULT_PERSONAL),
+        shop_vault_key: hkdf_expand_single_block_32(&prk, STORAGE_HKDF_INFO_VAULT_SHOP),
+        app_state_key: hkdf_expand_single_block_32(&prk, STORAGE_HKDF_INFO_APP_STATE),
+        merchant_payout_pins_key: hkdf_expand_single_block_32(
+            &prk,
+            STORAGE_HKDF_INFO_MERCHANT_PAYOUT_PINS,
+        ),
+    }
+}
+
+/// Zeroizing, fail-closed persistence envelope for sealing a [`SeparatedKeyVault`] inside
+/// encrypted local SQLite (`ARCH-M2S1-001` §1.2). Deliberately omits `pin_session` so hydrated
+/// vaults ALWAYS boot strictly LOCKED.
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedVaultRecord {
+    pub schema_version: u8,
+    pub wallet_mnemonic_words: Vec<String>,
+    pub nostr_secret_bytes: [u8; 32],
+    pub nostr_pubkey_hex64: String,
+    pub pin_salt: [u8; 16],
+    pub pin_hash: [u8; 32],
+    #[zeroize(skip)]
+    pub backup_state: WalletBackupState,
+    pub nostr_backup_confirmed: bool,
+    pub failed_pin_attempts: u32,
+    pub pin_locked_until: Option<i64>,
+}
+
+impl std::fmt::Debug for PersistedVaultRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedVaultRecord")
+            .field("schema_version", &self.schema_version)
+            .field("nostr_pubkey_hex64", &self.nostr_pubkey_hex64)
+            .field("backup_state", &self.backup_state)
+            .field("nostr_backup_confirmed", &self.nostr_backup_confirmed)
+            .field("failed_pin_attempts", &self.failed_pin_attempts)
+            .field("pin_locked_until", &self.pin_locked_until)
+            .field("secrets", &"<REDACTED_VAULT>")
+            .finish()
+    }
+}
+
 /// Separated local identity bundle (Bitcoin Wallet BIP-39 Seed != Nostr Signing Key).
 pub struct SeparatedKeyVault {
     wallet_mnemonic: WalletMnemonicWords,
@@ -108,6 +275,13 @@ pub struct SeparatedKeyVault {
     pin_salt: [u8; 16],
     pin_hash: [u8; 32],
     state: Mutex<VaultMutableState>,
+}
+
+impl Drop for SeparatedKeyVault {
+    fn drop(&mut self) {
+        self.pin_salt.zeroize();
+        self.pin_hash.zeroize();
+    }
 }
 
 impl std::fmt::Debug for SeparatedKeyVault {
@@ -198,6 +372,138 @@ impl SeparatedKeyVault {
     #[must_use]
     pub fn nostr_pubkey_hex64(&self) -> &str {
         &self.nostr_pubkey_hex64
+    }
+
+    /// Returns whether Part 2 (`NIP-49`) Nostr identity backup card export has been confirmed.
+    #[must_use]
+    pub fn nostr_backup_confirmed(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|g| g.nostr_backup_confirmed)
+    }
+
+    /// Returns persisted failed Spend PIN attempt counter (`SEC-M21-02`).
+    #[must_use]
+    pub fn failed_pin_attempts(&self) -> u32 {
+        self.state.lock().map(|g| g.failed_pin_attempts).unwrap_or(0)
+    }
+
+    /// Returns persisted Spend PIN cooldown lock expiry timestamp (`SEC-M21-02`).
+    #[must_use]
+    pub fn pin_locked_until(&self) -> Option<i64> {
+        self.state.lock().ok().and_then(|g| g.pin_locked_until)
+    }
+
+    /// Exports a zeroizing [`PersistedVaultRecord`] snapshot for encrypted local SQLite sealing.
+    /// Deliberately excludes transient `pin_session`.
+    pub fn to_persisted_record(&self) -> Result<PersistedVaultRecord, DomainError> {
+        self.to_persisted_record_with_trace("custody-persist")
+    }
+
+    /// Trace-propagating variant of [`Self::to_persisted_record`].
+    pub fn to_persisted_record_with_trace(
+        &self,
+        trace_id: &str,
+    ) -> Result<PersistedVaultRecord, DomainError> {
+        let guard = self.state.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+        })?;
+        Ok(PersistedVaultRecord {
+            schema_version: PERSISTED_VAULT_RECORD_VERSION,
+            wallet_mnemonic_words: self.wallet_mnemonic.words().to_vec(),
+            nostr_secret_bytes: *self.nostr_secret.as_bytes(),
+            nostr_pubkey_hex64: self.nostr_pubkey_hex64.clone(),
+            pin_salt: self.pin_salt,
+            pin_hash: self.pin_hash,
+            backup_state: guard.backup_state,
+            nostr_backup_confirmed: guard.nostr_backup_confirmed,
+            failed_pin_attempts: guard.failed_pin_attempts,
+            pin_locked_until: guard.pin_locked_until,
+        })
+    }
+
+    /// Re-hydrates a [`SeparatedKeyVault`] from a decrypted [`PersistedVaultRecord`] enforcing full
+    /// fail-closed cryptographic validation (`ARCH-M2S1-001` §1.2):
+    /// - `schema_version == 1`
+    /// - Valid 12-word English BIP-39 mnemonic checksum
+    /// - Valid non-zero secp256k1 `nostr_secret_bytes` deriving exact lowercase `nostr_pubkey_hex64`
+    /// - Non-zero Scrypt `pin_salt` and `pin_hash`
+    /// - Positive `pin_locked_until` when `Some`
+    /// - Forces `pin_session = None` (ALWAYS LOCKED on hydration) while preserving `backup_state`,
+    ///   `nostr_backup_confirmed`, `failed_pin_attempts`, and `pin_locked_until`.
+    pub fn from_persisted_record(
+        record: PersistedVaultRecord,
+        trace_id: &str,
+    ) -> Result<Self, DomainError> {
+        if record.schema_version != PERSISTED_VAULT_RECORD_VERSION {
+            return Err(
+                DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                    .with_detail("unsupported persisted vault record schema_version"),
+            );
+        }
+
+        let word_refs: Vec<&str> = record
+            .wallet_mnemonic_words
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let validated_mnemonic = Self::validate_bip39_restore_phrase(&word_refs, trace_id)?;
+
+        if bool::from(record.nostr_secret_bytes.ct_eq(&[0u8; 32])) {
+            return Err(
+                DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                    .with_detail("persisted nostr_secret_bytes cannot be all zeros"),
+            );
+        }
+        let signing_key = SigningKey::from_bytes(&record.nostr_secret_bytes).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                .with_detail("invalid persisted secp256k1 nostr_secret_bytes")
+        })?;
+        let derived_pk = hex::encode(signing_key.verifying_key().to_bytes());
+        if !is_canonical_lower_hex(&record.nostr_pubkey_hex64, 64)
+            || !bool::from(derived_pk.as_bytes().ct_eq(record.nostr_pubkey_hex64.as_bytes()))
+        {
+            return Err(
+                DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                    .with_detail("persisted nostr_pubkey_hex64 does not match derived nostr_secret"),
+            );
+        }
+
+        if bool::from(record.pin_salt.ct_eq(&[0u8; 16]))
+            || bool::from(record.pin_hash.ct_eq(&[0u8; 32]))
+        {
+            return Err(
+                DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                    .with_detail("persisted Scrypt pin_salt and pin_hash must be non-zero"),
+            );
+        }
+
+        if let Some(locked_until) = record.pin_locked_until {
+            if locked_until <= 0 {
+                return Err(DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    "core-custody",
+                    trace_id,
+                )
+                .with_detail("persisted pin_locked_until must be positive"));
+            }
+        }
+
+        Ok(Self {
+            wallet_mnemonic: validated_mnemonic,
+            nostr_secret: SecretKeyBytes(record.nostr_secret_bytes),
+            nostr_pubkey_hex64: derived_pk,
+            pin_salt: record.pin_salt,
+            pin_hash: record.pin_hash,
+            state: Mutex::new(VaultMutableState {
+                backup_state: record.backup_state,
+                nostr_backup_confirmed: record.nostr_backup_confirmed,
+                failed_pin_attempts: record.failed_pin_attempts,
+                pin_locked_until: record.pin_locked_until,
+                // ALWAYS LOCKED on hydration (`ARCH-M2S1-001` §1.2)
+                pin_session: None,
+            }),
+        })
     }
 
     /// Generates 3 distinct 0-based word indices in `0..12` from injected `EntropyPort` (`SEC-P4S1-13`).
@@ -849,4 +1155,259 @@ fn derive_scrypt_key(
         DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
     })?;
     Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use test_doubles::SeededDeterministicRng;
+
+    #[test]
+    fn rfc5869_hkdf_sha256_test_vectors_and_subkey_domain_separation() {
+        // RFC 5869 Appendix A.1 (Test Case 1 — Basic SHA-256)
+        let ikm = [0x0bu8; 22];
+        let salt = hex::decode("000102030405060708090a0b0c").unwrap();
+        let info = hex::decode("f0f1f2f3f4f5f6f7f8f9").unwrap();
+        let prk = hkdf_sha256_extract(&salt, &ikm);
+        assert_eq!(
+            hex::encode(*prk),
+            "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+        );
+        let mut okm = [0u8; 42];
+        hkdf_sha256(&salt, &ikm, &info, &mut okm, "t-hkdf-tc1").unwrap();
+        assert_eq!(
+            hex::encode(okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+
+        // RFC 5869 Appendix A.3 (Test Case 3 — Zero-length salt & info)
+        let prk3 = hkdf_sha256_extract(&[], &ikm);
+        assert_eq!(
+            hex::encode(*prk3),
+            "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04"
+        );
+        let mut okm3 = [0u8; 42];
+        hkdf_sha256(&[], &ikm, &[], &mut okm3, "t-hkdf-tc3").unwrap();
+        assert_eq!(
+            hex::encode(okm3),
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+        );
+
+        // Exceeding 255 * 32 = 8160 bytes fails closed
+        let mut oversized = vec![0u8; 255 * 32 + 1];
+        assert_eq!(
+            hkdf_sha256_expand(&prk, &info, &mut oversized, "t-hkdf-ovr")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+
+        // StorageSubkeys: 4 strictly distinct, non-zero, deterministic, redacted subkeys
+        let msk_a = [0x42u8; 32];
+        let mut msk_b = [0x42u8; 32];
+        msk_b[31] ^= 0x01;
+        let sub_a1 = derive_storage_subkeys(&msk_a);
+        let sub_a2 = derive_storage_subkeys(&msk_a);
+        let sub_b = derive_storage_subkeys(&msk_b);
+
+        assert_eq!(format!("{sub_a1:?}"), "StorageSubkeys(<REDACTED_SUBKEYS>)");
+        assert_eq!(sub_a1.personal_vault_key, sub_a2.personal_vault_key);
+        assert_eq!(sub_a1.shop_vault_key, sub_a2.shop_vault_key);
+        assert_eq!(sub_a1.app_state_key, sub_a2.app_state_key);
+        assert_eq!(
+            sub_a1.merchant_payout_pins_key,
+            sub_a2.merchant_payout_pins_key
+        );
+
+        let all_keys = [
+            sub_a1.personal_vault_key,
+            sub_a1.shop_vault_key,
+            sub_a1.app_state_key,
+            sub_a1.merchant_payout_pins_key,
+        ];
+        for i in 0..all_keys.len() {
+            assert_ne!(all_keys[i], [0u8; 32]);
+            for j in (i + 1)..all_keys.len() {
+                assert_ne!(all_keys[i], all_keys[j], "subkeys {i} and {j} must differ");
+            }
+        }
+        assert_ne!(sub_a1.personal_vault_key, sub_b.personal_vault_key);
+        assert_ne!(sub_a1.shop_vault_key, sub_b.shop_vault_key);
+        assert_ne!(sub_a1.app_state_key, sub_b.app_state_key);
+        assert_ne!(
+            sub_a1.merchant_payout_pins_key,
+            sub_b.merchant_payout_pins_key
+        );
+    }
+
+    #[test]
+    fn persisted_vault_record_round_trip_forces_locked_and_rejects_corruption() {
+        let rng = SeededDeterministicRng::new(2101);
+        let now = 1_700_000_000i64;
+        let vault = SeparatedKeyVault::generate_new(&rng, "246810", "t-pvr-gen").unwrap();
+        let words = vault
+            .wallet_words_for_initial_onboarding("t-pvr-words")
+            .unwrap()
+            .words()
+            .to_vec();
+        assert_eq!(
+            vault
+                .verify_wallet_backup_quiz([0, 5, 11], [&words[0], &words[5], &words[11]])
+                .unwrap(),
+            WalletBackupState::Active
+        );
+        // Unlock PIN, export NIP-49 backup card, then simulate 2 failed PIN attempts to test backoff persistence
+        vault.verify_spend_pin("246810", now).unwrap();
+        assert!(vault.is_spend_pin_session_active(now));
+        let card = vault
+            .export_encrypted_nostr_card(
+                "strong-passphrase-m21",
+                &rng,
+                NIP49_MIN_EXPORT_LOG_N,
+                now,
+                "t-pvr-nip49",
+            )
+            .unwrap();
+        assert!(card.starts_with("ncryptsec1"));
+        assert!(vault.nostr_backup_confirmed());
+
+        // Round-trip while unlocked MUST hydrate strictly LOCKED (`pin_session = None`)
+        let rec_unlocked = vault.to_persisted_record().unwrap();
+        let dbg_rec = format!("{rec_unlocked:?}");
+        assert_eq!(
+            dbg_rec,
+            format!(
+                "PersistedVaultRecord {{ schema_version: 1, nostr_pubkey_hex64: {:?}, backup_state: Active, nostr_backup_confirmed: true, failed_pin_attempts: 0, pin_locked_until: None, secrets: \"<REDACTED_VAULT>\" }}",
+                vault.nostr_pubkey_hex64()
+            )
+        );
+        assert!(!dbg_rec.contains(&words.join(" ")));
+        assert!(!dbg_rec.contains("wallet_mnemonic_words"));
+        assert!(!dbg_rec.contains("nostr_secret_bytes"));
+        assert!(!dbg_rec.contains("pin_hash"));
+        assert!(!dbg_rec.contains("pin_salt"));
+        assert!(!dbg_rec.contains(&hex::encode(rec_unlocked.nostr_secret_bytes)));
+        assert!(!dbg_rec.contains(&hex::encode(rec_unlocked.pin_hash)));
+        assert!(!dbg_rec.contains(&hex::encode(rec_unlocked.pin_salt)));
+        let json_bytes = serde_json::to_vec(&rec_unlocked).unwrap();
+        let parsed_rec: PersistedVaultRecord = serde_json::from_slice(&json_bytes).unwrap();
+        let hydrated = SeparatedKeyVault::from_persisted_record(parsed_rec, "t-pvr-hyd").unwrap();
+        assert_eq!(hydrated.nostr_pubkey_hex64(), vault.nostr_pubkey_hex64());
+        assert_eq!(hydrated.wallet_backup_state(), WalletBackupState::Active);
+        assert!(hydrated.nostr_backup_confirmed());
+        assert!(
+            !hydrated.is_spend_pin_session_active(now),
+            "hydrated vault MUST ALWAYS start LOCKED"
+        );
+        assert_eq!(
+            hydrated
+                .wallet_words_for_backup_display_guarded(now, "t-pvr-locked")
+                .unwrap_err()
+                .code,
+            ErrorCode::PinLockedCooldown
+        );
+
+        // Failed PIN backoff persists across round-trip
+        assert_eq!(
+            hydrated.verify_spend_pin("000000", now).unwrap_err().code,
+            ErrorCode::PinLockedCooldown
+        );
+        assert_eq!(hydrated.failed_pin_attempts(), 1);
+        assert_eq!(hydrated.pin_locked_until(), Some(now + 30));
+
+        let rec_backoff = hydrated.to_persisted_record().unwrap();
+        let hydrated_backoff =
+            SeparatedKeyVault::from_persisted_record(rec_backoff, "t-pvr-hyd2").unwrap();
+        assert_eq!(hydrated_backoff.failed_pin_attempts(), 1);
+        assert_eq!(hydrated_backoff.pin_locked_until(), Some(now + 30));
+        assert_eq!(
+            hydrated_backoff
+                .verify_spend_pin("246810", now + 29)
+                .unwrap_err()
+                .code,
+            ErrorCode::PinLockedCooldown
+        );
+        assert!(hydrated_backoff.verify_spend_pin("246810", now + 30).is_ok());
+
+        // 1. Corrupt BIP-39 mnemonic checksum rejected
+        let mut bad_mnemonic = vault.to_persisted_record().unwrap();
+        bad_mnemonic.wallet_mnemonic_words[11] = if bad_mnemonic.wallet_mnemonic_words[11] == "abandon" {
+            "ability".to_string()
+        } else {
+            "abandon".to_string()
+        };
+        assert_eq!(
+            SeparatedKeyVault::from_persisted_record(bad_mnemonic, "t-bad-bip39")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+
+        // 2. Mismatched nostr_pubkey_hex64 rejected
+        let mut bad_pk = vault.to_persisted_record().unwrap();
+        bad_pk.nostr_pubkey_hex64 = "a".repeat(64);
+        assert_eq!(
+            SeparatedKeyVault::from_persisted_record(bad_pk, "t-bad-pk")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+
+        // 3. Uppercase nostr_pubkey_hex64 rejected
+        let mut upper_pk = vault.to_persisted_record().unwrap();
+        upper_pk.nostr_pubkey_hex64 = upper_pk.nostr_pubkey_hex64.to_ascii_uppercase();
+        assert_eq!(
+            SeparatedKeyVault::from_persisted_record(upper_pk, "t-upper-pk")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+
+        // 4. All-zero pin_hash & all-zero pin_salt rejected
+        let mut zero_hash = vault.to_persisted_record().unwrap();
+        zero_hash.pin_hash = [0u8; 32];
+        assert_eq!(
+            SeparatedKeyVault::from_persisted_record(zero_hash, "t-zero-hash")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+        let mut zero_salt = vault.to_persisted_record().unwrap();
+        zero_salt.pin_salt = [0u8; 16];
+        assert_eq!(
+            SeparatedKeyVault::from_persisted_record(zero_salt, "t-zero-salt")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+
+        // 5. All-zero nostr_secret_bytes rejected
+        let mut zero_sk = vault.to_persisted_record().unwrap();
+        zero_sk.nostr_secret_bytes = [0u8; 32];
+        assert_eq!(
+            SeparatedKeyVault::from_persisted_record(zero_sk, "t-zero-sk")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+
+        // 6. Wrong schema_version & non-positive pin_locked_until rejected
+        let mut bad_ver = vault.to_persisted_record().unwrap();
+        bad_ver.schema_version = 2;
+        assert_eq!(
+            SeparatedKeyVault::from_persisted_record(bad_ver, "t-bad-ver")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+        let mut bad_lock = vault.to_persisted_record().unwrap();
+        bad_lock.pin_locked_until = Some(0);
+        assert_eq!(
+            SeparatedKeyVault::from_persisted_record(bad_lock, "t-bad-lock")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+    }
 }

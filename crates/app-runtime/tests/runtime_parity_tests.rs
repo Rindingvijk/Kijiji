@@ -855,7 +855,12 @@ fn slice4_backup_quiz_indices_nip49_townsquare_signing_merchant_pos_and_redactio
     assert!(export_dbg.contains("<REDACTED_PASSPHRASE>"));
     assert!(!export_dbg.contains("kibera-super-secret-pass"));
     assert!(matches!(
-        rt.execute_command(export_cmd.clone(), "t-s4-exp-locked"),
+        rt.execute_command(
+            RuntimeCommand::ExportNostrBackupCard {
+                passphrase: RedactedPin::from("kibera-super-secret-pass"),
+            },
+            "t-s4-exp-locked",
+        ),
         RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
     ));
 
@@ -1207,8 +1212,16 @@ fn slice4_sec_p4s4_02_caller_vault_ownership_blocks_spoofing_and_cross_actor_cla
         RuntimeCommandResponse::Err { error } => panic!("unexpected issue error: {error}"),
     };
 
-    // 2. Switch loaded vault to an independent non-owner member (`other_pk != shop_pk`) and activate it
+    // 2. Switch loaded vault to an independent non-owner member (`other_pk != shop_pk`) and activate it.
+    //    `SEC-M21-02` overwrite guard blocks re-provisioning over an already-loaded vault until explicitly cleared.
     let other_rng = SeededDeterministicRng::new(9191);
+    assert_eq!(
+        rt.provision_native_account(&other_rng, "135790", "t-sec02-overwrite-guard")
+            .unwrap_err()
+            .code,
+        ErrorCode::KeystoreUnavailable
+    );
+    rt.security().lock_and_wipe_session();
     let other_pk = rt
         .provision_native_account(&other_rng, "135790", "t-sec02-other-prov")
         .unwrap();
@@ -2806,4 +2819,1273 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
     restarted_persistence
         .assert_zero_secret_bytes("t-as-pii-final")
         .unwrap();
+}
+
+// =========================================================================
+// Slice M2.1 Offline Deterministic Security & Persistence Suite (NEG-M21-01..06)
+// =========================================================================
+
+mod m21_native_storage_suite {
+    use app_runtime::{
+        security::{
+            sqlite_persistence::{
+                validate_client_db_path, NS_APP_STATE, NS_MERCHANT_PAYOUT_PINS, NS_VAULT_PERSONAL,
+                NS_VAULT_SHOP, VAULT_SLOT_KEY,
+            },
+            SqlitePersistenceStore,
+        },
+        AppRuntime, ConfigureNativeStorageStatusDto, RedactedMskHex, RedactedPin, RuntimeCommand,
+        RuntimeCommandResponse, DEFAULT_KILIFI_INVITE_CODE,
+    };
+    use core_custody::PersistedVaultRecord;
+    use core_ports::{
+        ClockPort, LocalPersistencePort, StructuredTelemetryRecord, TelemetryAndRedactionPort,
+        TelemetryLevel,
+    };
+    use core_redaction::{
+        classify_forbidden_key, scrub_text_value, RedactionClass, RedactionGate, REDACTED_TOKEN,
+    };
+    use core_types::{ErrorCode, ProfileSlot, WalletBackupState};
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use test_doubles::{SeededDeterministicRng, VirtualClock};
+    use zeroize::Zeroizing;
+
+    const TEST_MSK_HEX: &str =
+        "102132435465768798a9bacbdcedfe0f112233445566778899aabbccddeeff00";
+    const WRONG_MSK_HEX: &str =
+        "ffeeddccbbaa99887766554433221100f0eddcba9887766554433221100ffeed";
+
+    static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct M21Sandbox {
+        dir: PathBuf,
+    }
+
+    impl M21Sandbox {
+        fn new(label: &str) -> Self {
+            let seq = SANDBOX_SEQ.fetch_add(1, Ordering::SeqCst);
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("target")
+                .join("m21-test-sandboxes")
+                .join(format!("{label}-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { dir }
+        }
+
+        fn root_str(&self) -> String {
+            self.dir.to_string_lossy().to_string()
+        }
+
+        fn db_path(&self, name: &str) -> PathBuf {
+            self.dir.join(name)
+        }
+    }
+
+    impl Drop for M21Sandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn read_bytes_if_exists(path: &Path) -> Vec<u8> {
+        std::fs::read(path).unwrap_or_default()
+    }
+
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() || needle.len() > haystack.len() {
+            return false;
+        }
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn decode_msk_bytes(hex_str: &str) -> Zeroizing<[u8; 32]> {
+        let raw = hex::decode(hex_str).unwrap();
+        let mut arr = Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(&raw);
+        arr
+    }
+
+    fn run_raw_sqlite<F, T>(db_path: &Path, f: F) -> T
+    where
+        F: FnOnce(sqlx::SqlitePool) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>,
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let opts = SqliteConnectOptions::new()
+                .filename(db_path)
+                .create_if_missing(false);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+            let out = f(pool.clone()).await;
+            pool.close().await;
+            out
+        })
+    }
+
+    fn configure_runtime(
+        rt: &AppRuntime,
+        sandbox: &M21Sandbox,
+        db_name: &str,
+        msk_hex: &str,
+        trace_id: &str,
+    ) -> RuntimeCommandResponse {
+        let cmd = RuntimeCommand::ConfigureNativeStorage {
+            storage_root_dir: sandbox.root_str(),
+            db_path: sandbox.db_path(db_name).to_string_lossy().to_string(),
+            master_storage_key_hex: RedactedMskHex::from(msk_hex),
+        };
+        let dbg = format!("{cmd:?}");
+        assert!(dbg.contains("<REDACTED_PATH>"));
+        assert!(dbg.contains("<REDACTED_MSK>"));
+        assert!(!dbg.contains(msk_hex));
+        assert!(!dbg.contains(db_name));
+        rt.execute_command(cmd, trace_id)
+    }
+
+    #[test]
+    fn neg_m21_01_crash_restart_persistence_overwrite_guard_and_lock_wipe_parity() {
+        let sandbox = M21Sandbox::new("neg-m21-01");
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(21001));
+        let merchant_pk = "b".repeat(64);
+
+        let (personal_pk, shop_pk, expected_lock_until) = {
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+            let cfg_msg = match configure_runtime(&rt, &sandbox, "m21_01.db", TEST_MSK_HEX, "t-m21-01-cfg1") {
+                RuntimeCommandResponse::Ok { message } => message,
+                other => panic!("expected Ok on initial ConfigureNativeStorage, got {other:?}"),
+            };
+            let st: ConfigureNativeStorageStatusDto = serde_json::from_str(&cfg_msg).unwrap();
+            assert!(st.storage_configured);
+            assert!(!st.has_personal_vault);
+            assert!(!st.has_shop_vault);
+            assert_eq!(st.personal_backup_state, None);
+            assert_eq!(st.shop_backup_state, None);
+            assert!(!st.personal_nostr_backup_confirmed);
+
+            // Provision Personal + Shop; overwrite attempts fail closed (`SEC-M21-02`)
+            let p_pk = rt
+                .provision_native_account(rng.as_ref(), "246810", "t-m21-01-p-prov")
+                .unwrap();
+            assert_eq!(
+                rt.provision_native_account(rng.as_ref(), "111111", "t-m21-01-p-ovr")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::KeystoreUnavailable
+            );
+            let s_pk = rt
+                .provision_shop_account(rng.as_ref(), "975310", "t-m21-01-s-prov")
+                .unwrap();
+            assert_ne!(p_pk, s_pk);
+            assert_eq!(
+                rt.provision_shop_account(rng.as_ref(), "222222", "t-m21-01-s-ovr")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::KeystoreUnavailable
+            );
+
+            // Complete Decision A2 3-word quiz for both Personal & Shop
+            let p_words = rt
+                .security()
+                .wallet_words_for_backup("t-m21-01-pw")
+                .unwrap()
+                .words()
+                .to_vec();
+            assert_eq!(
+                rt.complete_backup_quiz(
+                    [0, 5, 11],
+                    [&p_words[0], &p_words[5], &p_words[11]],
+                    "t-m21-01-pquiz",
+                )
+                .unwrap(),
+                WalletBackupState::Active
+            );
+            let s_words = rt
+                .security()
+                .shop_wallet_words_for_backup("t-m21-01-sw")
+                .unwrap()
+                .words()
+                .to_vec();
+            assert_eq!(
+                rt.complete_shop_backup_quiz(
+                    [1, 4, 9],
+                    [&s_words[1], &s_words[4], &s_words[9]],
+                    "t-m21-01-squiz",
+                )
+                .unwrap(),
+                WalletBackupState::Active
+            );
+
+            // Unlock Personal PIN -> ExportNostrBackupCard -> PublishProfileMetadata -> Join & switch community
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::UnlockSpendPin {
+                        pin: RedactedPin::from("246810"),
+                    },
+                    "t-m21-01-unlock",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let card = match rt.execute_command(
+                RuntimeCommand::ExportNostrBackupCard {
+                    passphrase: RedactedPin::from("kibera-m21-backup-pass"),
+                },
+                "t-m21-01-nip49",
+            ) {
+                RuntimeCommandResponse::Ok { message } => message,
+                other => panic!("expected NIP-49 card, got {other:?}"),
+            };
+            assert!(card.starts_with("ncryptsec1"));
+            assert!(rt.security().nostr_backup_confirmed(ProfileSlot::Personal));
+
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::PublishProfileMetadata {
+                        slot: ProfileSlot::Personal,
+                        display_name: "Grace M21".to_string(),
+                        about: "Persisted local member".to_string(),
+                        picture_url: None,
+                        banner_url: None,
+                        website: None,
+                        neighborhood_label: Some("Kimbo".to_string()),
+                        linked_shop_pubkey: None,
+                        linked_owner_pubkey: None,
+                    },
+                    "t-m21-01-prof",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::JoinCommunityWithInvite {
+                        relay_url: "wss://kilifi.circular.example".to_string(),
+                        invite_code: DEFAULT_KILIFI_INVITE_CODE.to_string(),
+                    },
+                    "t-m21-01-join",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            // Fund & pay merchant_pk to durably persist merchant_payout_pins
+            rt.credit_settled_receive("m21-seed-1", "Seed", 50_000, "t-m21-01-in")
+                .unwrap();
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ExecuteSendPayment {
+                        idempotency_key: "m21-pin-pay-1".to_string(),
+                        target: "mama@kijiji.app".to_string(),
+                        amount_sats: 1_500,
+                        label: "Groceries".to_string(),
+                        merchant_pubkey: Some(merchant_pk.clone()),
+                        confirmed_target_sha256: None,
+                        relay_payout_target_updated_at_unix: None,
+                    },
+                    "t-m21-01-pay",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            // Record 2 failed Spend PIN attempts (must persist BEFORE returning Err(PinLockedCooldown)!)
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::UnlockSpendPin {
+                        pin: RedactedPin::from("000000"),
+                    },
+                    "t-m21-01-fail1",
+                ),
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+            ));
+            clock.advance_seconds(30);
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::UnlockSpendPin {
+                        pin: RedactedPin::from("999999"),
+                    },
+                    "t-m21-01-fail2",
+                ),
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+            ));
+            assert_eq!(rt.security().failed_pin_attempts(ProfileSlot::Personal), 2);
+            let locked_until = rt
+                .security()
+                .pin_locked_until(ProfileSlot::Personal)
+                .unwrap();
+            assert_eq!(locked_until, clock.now_unix() + 60);
+
+            (p_pk, s_pk, locked_until)
+        }; // <-- `rt` dropped here (simulates process termination / crash-restart!)
+
+        // Reopen with brand-new AppRuntime handle, same DB + same MSK
+        let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+        let cfg2_msg = match configure_runtime(&rt2, &sandbox, "m21_01.db", TEST_MSK_HEX, "t-m21-01-cfg2") {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok on restart ConfigureNativeStorage, got {other:?}"),
+        };
+        let st2: ConfigureNativeStorageStatusDto = serde_json::from_str(&cfg2_msg).unwrap();
+        assert!(st2.storage_configured);
+        assert!(st2.has_personal_vault);
+        assert!(st2.has_shop_vault);
+        assert_eq!(st2.personal_backup_state, Some(WalletBackupState::Active));
+        assert_eq!(st2.shop_backup_state, Some(WalletBackupState::Active));
+        assert!(st2.personal_nostr_backup_confirmed);
+
+        // Both vaults MUST hydrate strictly LOCKED (`PinLockedCooldown`) with persisted backoff
+        assert_eq!(
+            rt2.security().loaded_vault_pubkey("t-m21-01-pk").unwrap(),
+            personal_pk
+        );
+        assert_eq!(
+            rt2.security().loaded_shop_vault_pubkey().as_deref(),
+            Some(shop_pk.as_str())
+        );
+        assert_eq!(rt2.security().failed_pin_attempts(ProfileSlot::Personal), 2);
+        assert_eq!(
+            rt2.security().pin_locked_until(ProfileSlot::Personal),
+            Some(expected_lock_until)
+        );
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::RequestSendPayment { amount_sats: 1_000 },
+                "t-m21-01-locked-send",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+        ));
+        assert_eq!(
+            rt2.security()
+                .shop_wallet_words_for_backup("t-m21-01-shop-locked")
+                .unwrap_err()
+                .code,
+            ErrorCode::PinLockedCooldown
+        );
+
+        // Persisted profile & joined/active community survived restart
+        let prof_snap = rt2.query_profile_state();
+        assert_eq!(prof_snap.personal_profile.display_name, "Grace M21");
+        assert_eq!(prof_snap.active_community.community_id, "kilifi-coast");
+        assert_eq!(prof_snap.communities.len(), 2);
+
+        // Cooldown blocks valid PIN 1s before expiry, then unlocks cleanly at exact expiry
+        clock.advance_seconds(59);
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::UnlockSpendPin {
+                    pin: RedactedPin::from("246810"),
+                },
+                "t-m21-01-still-locked",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+        ));
+        clock.advance_seconds(1);
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::UnlockSpendPin {
+                    pin: RedactedPin::from("246810"),
+                },
+                "t-m21-01-unlock2",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert_eq!(rt2.security().failed_pin_attempts(ProfileSlot::Personal), 0);
+
+        // Persisted merchant_payout_pins blocks silent target swap after restart!
+        rt2.credit_settled_receive("m21-seed-2", "Seed2", 50_000, "t-m21-01-in2")
+            .unwrap();
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::ExecuteSendPayment {
+                    idempotency_key: "m21-swap-after-restart".to_string(),
+                    target: "attacker@evil.example".to_string(),
+                    amount_sats: 1_500,
+                    label: "Swapped".to_string(),
+                    merchant_pubkey: Some(merchant_pk),
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: None,
+                },
+                "t-m21-01-swap",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletPayoutTargetRecentlyChanged
+        ));
+
+        // Overwrite guard STILL blocks re-provisioning after LockAndWipeSession (vault remains on disk!)
+        assert!(matches!(
+            rt2.execute_command(RuntimeCommand::LockAndWipeSession, "t-m21-01-wipe"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(!rt2.security().has_loaded_vault());
+        assert!(!rt2.security().has_loaded_shop_vault());
+        assert_eq!(
+            rt2.provision_native_account(rng.as_ref(), "333333", "t-m21-01-post-wipe-ovr")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+        assert_eq!(
+            rt2.provision_shop_account(rng.as_ref(), "444444", "t-m21-01-post-wipe-s-ovr")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+        drop(rt2);
+
+        // Fresh handle reopens intact encrypted SQLite rows after LockAndWipeSession!
+        let rt3 = AppRuntime::new_with_entropy(false, clock, rng);
+        let cfg3_msg = match configure_runtime(&rt3, &sandbox, "m21_01.db", TEST_MSK_HEX, "t-m21-01-cfg3") {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok reopening after LockAndWipeSession, got {other:?}"),
+        };
+        let st3: ConfigureNativeStorageStatusDto = serde_json::from_str(&cfg3_msg).unwrap();
+        assert!(st3.has_personal_vault);
+        assert!(st3.has_shop_vault);
+        assert_eq!(
+            rt3.security().loaded_vault_pubkey("t-m21-01-pk3").unwrap(),
+            personal_pk
+        );
+    }
+
+    #[test]
+    fn neg_m21_02_zero_plaintext_on_disk_pre_and_post_checkpoint_and_redaction() {
+        let sandbox = M21Sandbox::new("neg-m21-02");
+        let clock = Arc::new(VirtualClock::new(1_700_010_000));
+        let rng = Arc::new(SeededDeterministicRng::new(21002));
+        let db_file = sandbox.db_path("m21_02.db");
+        let wal_file = PathBuf::from(format!("{}-wal", db_file.to_string_lossy()));
+        let shm_file = PathBuf::from(format!("{}-shm", db_file.to_string_lossy()));
+
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone());
+        assert!(matches!(
+            configure_runtime(&rt, &sandbox, "m21_02.db", TEST_MSK_HEX, "t-m21-02-cfg"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        let _p_pk = rt
+            .provision_native_account(rng.as_ref(), "246810", "t-m21-02-p")
+            .unwrap();
+        let _s_pk = rt
+            .provision_shop_account(rng.as_ref(), "975310", "t-m21-02-s")
+            .unwrap();
+        let p_words = rt
+            .security()
+            .wallet_words_for_backup("t-m21-02-pw")
+            .unwrap()
+            .words()
+            .to_vec();
+        let p_rec = rt
+            .security()
+            .export_persisted_vault_record(ProfileSlot::Personal, "t-m21-02-rec")
+            .unwrap()
+            .unwrap();
+        let p_sk_raw = p_rec.nostr_secret_bytes;
+        let p_sk_hex = hex::encode(p_sk_raw);
+        let msk_raw = decode_msk_bytes(TEST_MSK_HEX);
+
+        rt.complete_backup_quiz(
+            [0, 5, 11],
+            [&p_words[0], &p_words[5], &p_words[11]],
+            "t-m21-02-quiz",
+        )
+        .unwrap();
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::UnlockSpendPin {
+                    pin: RedactedPin::from("246810"),
+                },
+                "t-m21-02-pin",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let card = match rt.execute_command(
+            RuntimeCommand::ExportNostrBackupCard {
+                passphrase: RedactedPin::from("super-secret-nip49-pass"),
+            },
+            "t-m21-02-nip49",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected NIP-49 export Ok, got {other:?}"),
+        };
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::PublishProfileMetadata {
+                    slot: ProfileSlot::Personal,
+                    display_name: "MamaGraceSecretName".to_string(),
+                    about: "UnencryptedBioCanaryToken999".to_string(),
+                    picture_url: None,
+                    banner_url: None,
+                    website: None,
+                    neighborhood_label: None,
+                    linked_shop_pubkey: None,
+                    linked_owner_pubkey: None,
+                },
+                "t-m21-02-prof",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        rt.credit_settled_receive("m21-02-in", "Seed", 10_000, "t-m21-02-in")
+            .unwrap();
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ExecuteSendPayment {
+                    idempotency_key: "m21-02-pay".to_string(),
+                    target: "mamagrace_secret@kijiji.app".to_string(),
+                    amount_sats: 1_000,
+                    label: "Canary".to_string(),
+                    merchant_pubkey: Some("c".repeat(64)),
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: None,
+                },
+                "t-m21-02-pay",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        let mnemonic_full = p_words.join(" ");
+        let bigrams: Vec<String> = p_words
+            .windows(2)
+            .map(|pair| format!("{} {}", pair[0], pair[1]))
+            .collect();
+
+        let assert_zero_plaintext = |stage: &str| {
+            for (label, path) in [
+                (".db", db_file.as_path()),
+                (".db-wal", wal_file.as_path()),
+                (".db-shm", shm_file.as_path()),
+            ] {
+                let raw = read_bytes_if_exists(path);
+                if raw.is_empty() {
+                    continue;
+                }
+                assert!(
+                    !contains_subslice(&raw, mnemonic_full.as_bytes()),
+                    "{stage}: full BIP-39 mnemonic leaked in {label}"
+                );
+                for bg in &bigrams {
+                    assert!(
+                        !contains_subslice(&raw, bg.as_bytes()),
+                        "{stage}: BIP-39 bigram leaked in {label}"
+                    );
+                }
+                for forbidden in [
+                    b"nsec1".as_slice(),
+                    b"ncryptsec1".as_slice(),
+                    card.as_bytes(),
+                    p_sk_raw.as_slice(),
+                    p_sk_hex.as_bytes(),
+                    msk_raw.as_slice(),
+                    TEST_MSK_HEX.as_bytes(),
+                    b"246810".as_slice(),
+                    b"975310".as_slice(),
+                    b"MamaGraceSecretName".as_slice(),
+                    b"UnencryptedBioCanaryToken999".as_slice(),
+                    b"mamagrace_secret@kijiji.app".as_slice(),
+                ] {
+                    assert!(
+                        !contains_subslice(&raw, forbidden),
+                        "{stage}: plaintext secret/PII leaked in {label}"
+                    );
+                }
+            }
+        };
+
+        // Pre-checkpoint scan across .db, .db-wal, .db-shm
+        assert_zero_plaintext("pre-checkpoint");
+
+        // Force full WAL checkpoint and scan again
+        rt.wal_checkpoint_full_if_configured("t-m21-02-ckpt")
+            .unwrap();
+        assert_zero_plaintext("post-checkpoint");
+
+        drop(rt);
+        assert_zero_plaintext("post-close");
+
+        // Verify Stage-1 core-redaction scrubs MSK keys & free-text markers
+        assert_eq!(
+            classify_forbidden_key("master_storage_key"),
+            Some(RedactionClass::NostrSecretOrPin)
+        );
+        assert_eq!(
+            classify_forbidden_key("master_storage_key_hex"),
+            Some(RedactionClass::NostrSecretOrPin)
+        );
+        assert_eq!(
+            classify_forbidden_key("storage_wrap_key"),
+            Some(RedactionClass::NostrSecretOrPin)
+        );
+        for leaked in [
+            format!("msk={TEST_MSK_HEX}"),
+            format!(r#"{{"master_storage_key_hex":"{TEST_MSK_HEX}"}}"#),
+            format!("storage_wrap_key={TEST_MSK_HEX}"),
+        ] {
+            let outcome = scrub_text_value(&leaked);
+            assert!(outcome.had_leak());
+            assert_eq!(outcome.scrubbed, REDACTED_TOKEN);
+
+            let gate = RedactionGate::new();
+            let mut ctx = BTreeMap::new();
+            ctx.insert("detail".to_string(), leaked);
+            let err = gate
+                .emit(StructuredTelemetryRecord {
+                    timestamp_unix: 1_700_010_000,
+                    level: TelemetryLevel::Error,
+                    module_boundary: "app-runtime".to_string(),
+                    trace_id: "t-m21-02-red".to_string(),
+                    error_code: None,
+                    build_commit_sha: "abc1234".to_string(),
+                    component: "storage".to_string(),
+                    sanitized_context: ctx,
+                })
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+        }
+    }
+
+    #[test]
+    fn neg_m21_03_aead_tamper_wrong_msk_aad_swap_version_truncation_and_delete_guard() {
+        let sandbox = M21Sandbox::new("neg-m21-03");
+        let clock = Arc::new(VirtualClock::new(1_700_020_000));
+        let rng = Arc::new(SeededDeterministicRng::new(21003));
+        let db_file = sandbox.db_path("m21_03.db");
+
+        // 1. Seed store with Personal vault, Shop vault, 2 app_state keys, and 1 merchant_payout_pin
+        {
+            let store = SqlitePersistenceStore::open(
+                &sandbox.root_str(),
+                &db_file.to_string_lossy(),
+                decode_msk_bytes(TEST_MSK_HEX),
+                clock.clone(),
+                rng.clone(),
+                "t-m21-03-open1",
+            )
+            .unwrap();
+            store
+                .seal_vault(
+                    NS_VAULT_PERSONAL,
+                    &Zeroizing::new(b"personal-secret-blob".to_vec()),
+                    "t-m21-03-vp",
+                )
+                .unwrap();
+            store
+                .seal_vault(
+                    NS_VAULT_SHOP,
+                    &Zeroizing::new(b"shop-secret-blob".to_vec()),
+                    "t-m21-03-vs",
+                )
+                .unwrap();
+            store.put(NS_APP_STATE, "k1", b"val-one".to_vec()).unwrap();
+            store.put(NS_APP_STATE, "k2", b"val-two".to_vec()).unwrap();
+            store
+                .put(NS_MERCHANT_PAYOUT_PINS, &"a".repeat(64), b"pin-v1".to_vec())
+                .unwrap();
+
+            // Unknown / mis-cased namespace rejected fail-closed
+            for bad_ns in ["VAULT_PERSONAL", "App_State", "unknown_ns", ""] {
+                assert_eq!(
+                    store.put(bad_ns, "k", b"v".to_vec()).unwrap_err().code,
+                    ErrorCode::KeystoreUnavailable
+                );
+                assert_eq!(
+                    store.get(bad_ns, "k").unwrap_err().code,
+                    ErrorCode::KeystoreUnavailable
+                );
+            }
+
+            // delete / wipe_namespace strictly refused on vaults and merchant_payout_pins
+            for protected_ns in [NS_VAULT_PERSONAL, NS_VAULT_SHOP, NS_MERCHANT_PAYOUT_PINS] {
+                assert_eq!(
+                    store.delete(protected_ns, VAULT_SLOT_KEY).unwrap_err().code,
+                    ErrorCode::KeystoreUnavailable
+                );
+                assert_eq!(
+                    store.wipe_namespace(protected_ns).unwrap_err().code,
+                    ErrorCode::KeystoreUnavailable
+                );
+            }
+        }
+
+        // 2. Wrong MSK fails closed on EVERY namespace without altering DB
+        {
+            let wrong = SqlitePersistenceStore::open(
+                &sandbox.root_str(),
+                &db_file.to_string_lossy(),
+                decode_msk_bytes(WRONG_MSK_HEX),
+                clock.clone(),
+                rng.clone(),
+                "t-m21-03-wrong-msk",
+            )
+            .unwrap();
+            assert_eq!(
+                wrong
+                    .unseal_vault(NS_VAULT_PERSONAL, "t-m21-03-w1")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::KeystoreUnavailable
+            );
+            assert_eq!(
+                wrong.get(NS_APP_STATE, "k1").unwrap_err().code,
+                ErrorCode::KeystoreUnavailable
+            );
+            assert_eq!(
+                wrong
+                    .get(NS_MERCHANT_PAYOUT_PINS, &"a".repeat(64))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::KeystoreUnavailable
+            );
+        }
+
+        // 3. Tamper (a): flip 1 bit in vault_personal ciphertext -> AEAD fails closed
+        let orig_vp: (Vec<u8>, Vec<u8>) = run_raw_sqlite(&db_file, |pool| {
+            Box::pin(async move {
+                let row: (Vec<u8>, Vec<u8>) = sqlx::query_as(
+                    "SELECT nonce, ciphertext FROM encrypted_kv WHERE namespace = ?1 AND key = ?2",
+                )
+                .bind(NS_VAULT_PERSONAL)
+                .bind(VAULT_SLOT_KEY)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let mut flipped = row.1.clone();
+                flipped[0] ^= 0x01;
+                sqlx::query(
+                    "UPDATE encrypted_kv SET ciphertext = ?1 WHERE namespace = ?2 AND key = ?3",
+                )
+                .bind(&flipped)
+                .bind(NS_VAULT_PERSONAL)
+                .bind(VAULT_SLOT_KEY)
+                .execute(&pool)
+                .await
+                .unwrap();
+                row
+            })
+        });
+        {
+            let store = SqlitePersistenceStore::open(
+                &sandbox.root_str(),
+                &db_file.to_string_lossy(),
+                decode_msk_bytes(TEST_MSK_HEX),
+                clock.clone(),
+                rng.clone(),
+                "t-m21-03-flip",
+            )
+            .unwrap();
+            assert_eq!(
+                store
+                    .unseal_vault(NS_VAULT_PERSONAL, "t-m21-03-flip-read")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::KeystoreUnavailable
+            );
+        }
+
+        // 4. Tamper (b): restore vault_personal, copy vault_personal row into vault_shop (cross-namespace swap!)
+        //    and swap k1 <-> k2 ciphertexts in app_state (cross-key AAD swap!)
+        run_raw_sqlite(&db_file, |pool| {
+            let (vp_nonce, vp_ct) = orig_vp.clone();
+            Box::pin(async move {
+                sqlx::query(
+                    "UPDATE encrypted_kv SET nonce = ?1, ciphertext = ?2 WHERE namespace = ?3 AND key = ?4",
+                )
+                .bind(&vp_nonce)
+                .bind(&vp_ct)
+                .bind(NS_VAULT_PERSONAL)
+                .bind(VAULT_SLOT_KEY)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                // Copy vault_personal ciphertext+nonce into vault_shop
+                sqlx::query(
+                    "UPDATE encrypted_kv SET nonce = ?1, ciphertext = ?2 WHERE namespace = ?3 AND key = ?4",
+                )
+                .bind(&vp_nonce)
+                .bind(&vp_ct)
+                .bind(NS_VAULT_SHOP)
+                .bind(VAULT_SLOT_KEY)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                // Swap k1 and k2 inside app_state
+                let k2: (Vec<u8>, Vec<u8>) = sqlx::query_as(
+                    "SELECT nonce, ciphertext FROM encrypted_kv WHERE namespace = ?1 AND key = 'k2'",
+                )
+                .bind(NS_APP_STATE)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "UPDATE encrypted_kv SET nonce = ?1, ciphertext = ?2 WHERE namespace = ?3 AND key = 'k1'",
+                )
+                .bind(&k2.0)
+                .bind(&k2.1)
+                .bind(NS_APP_STATE)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                // DB-level CHECK constraints block envelope_version != 1 and ciphertext < 16 bytes
+                assert!(sqlx::query(
+                    "UPDATE encrypted_kv SET envelope_version = 2 WHERE namespace = ?1 AND key = 'k2'",
+                )
+                .bind(NS_APP_STATE)
+                .execute(&pool)
+                .await
+                .is_err());
+                assert!(sqlx::query(
+                    "UPDATE encrypted_kv SET ciphertext = X'010203' WHERE namespace = ?1 AND key = 'k2'",
+                )
+                .bind(NS_APP_STATE)
+                .execute(&pool)
+                .await
+                .is_err());
+            })
+        });
+        {
+            let store = SqlitePersistenceStore::open(
+                &sandbox.root_str(),
+                &db_file.to_string_lossy(),
+                decode_msk_bytes(TEST_MSK_HEX),
+                clock.clone(),
+                rng.clone(),
+                "t-m21-03-swap",
+            )
+            .unwrap();
+            assert_eq!(
+                store
+                    .unseal_vault(NS_VAULT_SHOP, "t-m21-03-ns-swap")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::KeystoreUnavailable
+            );
+            assert_eq!(
+                store.get(NS_APP_STATE, "k1").unwrap_err().code,
+                ErrorCode::KeystoreUnavailable
+            );
+            // Untampered k2 and vault_personal still decrypt cleanly!
+            assert_eq!(
+                store.get(NS_APP_STATE, "k2").unwrap().as_deref(),
+                Some(b"val-two".as_slice())
+            );
+            assert_eq!(
+                store
+                    .unseal_vault(NS_VAULT_PERSONAL, "t-m21-03-vp-ok")
+                    .unwrap()
+                    .unwrap()
+                    .as_slice(),
+                b"personal-secret-blob"
+            );
+        }
+
+        // 5. Rust-layer defense-in-depth on a crafted DB without SQLite CHECK constraints:
+        //    envelope_version != 1 and ciphertext < 16 bytes STILL fail closed!
+        let crafted_db = sandbox.db_path("crafted_no_check.db");
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let opts = SqliteConnectOptions::new()
+                    .filename(&crafted_db)
+                    .create_if_missing(true);
+                let pool = SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(opts)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "CREATE TABLE encrypted_kv (namespace TEXT, key TEXT, envelope_version INTEGER, nonce BLOB, ciphertext BLOB, updated_at_unix INTEGER, PRIMARY KEY (namespace, key))",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO encrypted_kv VALUES (?1, 'bad_ver', 2, ?2, ?3, 1700020000)",
+                )
+                .bind(NS_APP_STATE)
+                .bind(vec![1u8; 24])
+                .bind(vec![2u8; 32])
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO encrypted_kv VALUES (?1, 'short_ct', 1, ?2, ?3, 1700020000)",
+                )
+                .bind(NS_APP_STATE)
+                .bind(vec![1u8; 24])
+                .bind(vec![2u8; 15])
+                .execute(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+            });
+        }
+        let crafted_store = SqlitePersistenceStore::open(
+            &sandbox.root_str(),
+            &crafted_db.to_string_lossy(),
+            decode_msk_bytes(TEST_MSK_HEX),
+            clock,
+            rng,
+            "t-m21-03-crafted",
+        )
+        .unwrap();
+        assert_eq!(
+            crafted_store.get(NS_APP_STATE, "bad_ver").unwrap_err().code,
+            ErrorCode::KeystoreUnavailable
+        );
+        assert_eq!(
+            crafted_store
+                .get(NS_APP_STATE, "short_ct")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+    }
+
+    #[test]
+    fn neg_m21_04_one_shot_configure_post_provision_web_and_corrupt_vault_rejection() {
+        let sandbox = M21Sandbox::new("neg-m21-04");
+        let clock = Arc::new(VirtualClock::new(1_700_030_000));
+        let rng = Arc::new(SeededDeterministicRng::new(21004));
+
+        // 1. Web surface rejects ConfigureNativeStorage with zero disk files
+        let web_rt = AppRuntime::new_with_entropy(true, clock.clone(), rng.clone());
+        let web_db = sandbox.db_path("web_must_not_exist.db");
+        assert!(matches!(
+            configure_runtime(&web_rt, &sandbox, "web_must_not_exist.db", TEST_MSK_HEX, "t-m21-04-web"),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+        ));
+        assert!(!web_db.exists());
+
+        // 2. Native one-shot lock rejects second ConfigureNativeStorage call
+        let rt1 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+        assert!(matches!(
+            configure_runtime(&rt1, &sandbox, "oneshot.db", TEST_MSK_HEX, "t-m21-04-ok"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            configure_runtime(&rt1, &sandbox, "oneshot.db", TEST_MSK_HEX, "t-m21-04-dup"),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+        ));
+        drop(rt1);
+
+        // 3. Post-provision ConfigureNativeStorage fails closed with zero disk files
+        let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+        rt2.provision_native_account(rng.as_ref(), "246810", "t-m21-04-prov")
+            .unwrap();
+        let post_prov_db = sandbox.db_path("post_prov.db");
+        assert!(matches!(
+            configure_runtime(&rt2, &sandbox, "post_prov.db", TEST_MSK_HEX, "t-m21-04-post"),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+        ));
+        assert!(!post_prov_db.exists());
+        drop(rt2);
+
+        // 4. Invalid MSKs (all zeros, uppercase, short, non-hex) rejected with ZERO MSK echo!
+        let rt3 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+        for bad_msk in [
+            "0".repeat(64),
+            TEST_MSK_HEX.to_ascii_uppercase(),
+            "abcd".to_string(),
+            "z".repeat(64),
+        ] {
+            let err = match configure_runtime(&rt3, &sandbox, "bad_msk.db", &bad_msk, "t-m21-04-msk") {
+                RuntimeCommandResponse::Err { error } => error,
+                other => panic!("expected Err on bad MSK, got {other:?}"),
+            };
+            assert_eq!(err.code, ErrorCode::KeystoreUnavailable);
+            if let Some(detail) = err.safe_detail {
+                assert!(!detail.contains(&bad_msk));
+            }
+        }
+        drop(rt3);
+
+        // 5. Wrong MSK against populated DB & corrupt vault (shop_pubkey == personal_pubkey) fail closed
+        let corrupt_db = sandbox.db_path("corrupt_vault.db");
+        {
+            let rt_good = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+            assert!(matches!(
+                configure_runtime(&rt_good, &sandbox, "corrupt_vault.db", TEST_MSK_HEX, "t-m21-04-c0"),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            rt_good
+                .provision_native_account(rng.as_ref(), "246810", "t-m21-04-cp")
+                .unwrap();
+        }
+        // Reopen populated DB with wrong MSK -> fails closed
+        let rt_wrong = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+        assert!(matches!(
+            configure_runtime(&rt_wrong, &sandbox, "corrupt_vault.db", WRONG_MSK_HEX, "t-m21-04-wmsk"),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+        ));
+        drop(rt_wrong);
+
+        // Seal identical personal vault record into vault_shop (`shop_pubkey == personal_pubkey`) -> rejected!
+        {
+            let store = SqlitePersistenceStore::open(
+                &sandbox.root_str(),
+                &corrupt_db.to_string_lossy(),
+                decode_msk_bytes(TEST_MSK_HEX),
+                clock.clone(),
+                rng.clone(),
+                "t-m21-04-dup-pk",
+            )
+            .unwrap();
+            let p_bytes = store
+                .unseal_vault(NS_VAULT_PERSONAL, "t-m21-04-read-p")
+                .unwrap()
+                .unwrap();
+            // Verify it's valid PersistedVaultRecord, then seal same identity into vault_shop
+            let _rec: PersistedVaultRecord = serde_json::from_slice(p_bytes.as_slice()).unwrap();
+            store
+                .seal_vault(NS_VAULT_SHOP, &p_bytes, "t-m21-04-seal-dup")
+                .unwrap();
+        }
+        let rt_dup = AppRuntime::new_with_entropy(false, clock, rng);
+        assert!(matches!(
+            configure_runtime(&rt_dup, &sandbox, "corrupt_vault.db", TEST_MSK_HEX, "t-m21-04-reopen-dup"),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+        ));
+    }
+
+    #[test]
+    fn neg_m21_05_path_hygiene_rejects_forbidden_roots_traversal_memory_symlinks_with_zero_echo() {
+        let sandbox = M21Sandbox::new("neg-m21-05");
+        let other_sandbox = M21Sandbox::new("neg-m21-05-other");
+        let nested_dir = sandbox.dir.join("nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+
+        let clock = Arc::new(VirtualClock::new(1_700_040_000));
+        let rng = Arc::new(SeededDeterministicRng::new(21005));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng);
+
+        let root = sandbox.root_str();
+        let bad_cases: Vec<(String, String)> = vec![
+            ("/tmp".to_string(), "/tmp/client.db".to_string()),
+            ("/var/tmp".to_string(), "/var/tmp/client.db".to_string()),
+            ("/sdcard".to_string(), "/sdcard/client.db".to_string()),
+            (
+                "/storage/emulated/0".to_string(),
+                "/storage/emulated/0/client.db".to_string(),
+            ),
+            (
+                "/data/local/tmp".to_string(),
+                "/data/local/tmp/client.db".to_string(),
+            ),
+            (root.clone(), ":memory:".to_string()),
+            (root.clone(), "file:client.db?mode=memory".to_string()),
+            (root.clone(), format!("{root}/../escape.db")),
+            (
+                root.clone(),
+                nested_dir.join("sub.db").to_string_lossy().to_string(),
+            ),
+            (
+                root.clone(),
+                other_sandbox
+                    .db_path("outside.db")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            (
+                root.clone(),
+                sandbox.db_path("wrong.sqlite").to_string_lossy().to_string(),
+            ),
+            (root.clone(), "bare_relative.db".to_string()),
+        ];
+
+        for (bad_root, bad_db) in bad_cases {
+            let err = match rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: bad_root.clone(),
+                    db_path: bad_db.clone(),
+                    master_storage_key_hex: RedactedMskHex::from(TEST_MSK_HEX),
+                },
+                "t-m21-05-path",
+            ) {
+                RuntimeCommandResponse::Err { error } => error,
+                other => panic!("expected Err for ({bad_root}, {bad_db}), got {other:?}"),
+            };
+            assert_eq!(err.code, ErrorCode::KeystoreUnavailable);
+            if let Some(ref detail) = err.safe_detail {
+                assert!(
+                    !detail.contains(&bad_db),
+                    "DomainError.safe_detail echoed db_path: {detail}"
+                );
+                assert!(
+                    !detail.contains(&bad_root),
+                    "DomainError.safe_detail echoed storage_root_dir: {detail}"
+                );
+                assert!(
+                    !detail.contains(TEST_MSK_HEX),
+                    "DomainError.safe_detail echoed MSK: {detail}"
+                );
+            }
+        }
+
+        // Unix symlink rejection on storage_root_dir, .db, -wal, and -shm
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let link_root = other_sandbox.dir.join("root_link");
+            symlink(&sandbox.dir, &link_root).unwrap();
+            assert_eq!(
+                validate_client_db_path(
+                    &link_root.to_string_lossy(),
+                    &link_root.join("c.db").to_string_lossy(),
+                    "t-m21-05-sym-root",
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::KeystoreUnavailable
+            );
+
+            let decoy_target = other_sandbox.dir.join("decoy.db");
+            let sym_db = sandbox.dir.join("sym.db");
+            symlink(&decoy_target, &sym_db).unwrap();
+            assert_eq!(
+                validate_client_db_path(&root, &sym_db.to_string_lossy(), "t-m21-05-sym-db")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::KeystoreUnavailable
+            );
+
+            let wal_base = sandbox.dir.join("waltest.db");
+            let sym_wal = sandbox.dir.join("waltest.db-wal");
+            symlink(&decoy_target, &sym_wal).unwrap();
+            assert_eq!(
+                validate_client_db_path(&root, &wal_base.to_string_lossy(), "t-m21-05-sym-wal")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::KeystoreUnavailable
+            );
+
+            let shm_base = sandbox.dir.join("shmtest.db");
+            let sym_shm = sandbox.dir.join("shmtest.db-shm");
+            symlink(&decoy_target, &sym_shm).unwrap();
+            assert_eq!(
+                validate_client_db_path(&root, &shm_base.to_string_lossy(), "t-m21-05-sym-shm")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::KeystoreUnavailable
+            );
+        }
+
+        // Valid flat path passes validate_client_db_path cleanly
+        let ok_db = sandbox.db_path("valid_flat.db");
+        assert!(validate_client_db_path(&root, &ok_db.to_string_lossy(), "t-m21-05-ok").is_ok());
+    }
+
+    #[test]
+    fn neg_m21_06_local_persistence_port_strictly_blocks_vault_namespaces() {
+        let sandbox = M21Sandbox::new("neg-m21-06");
+        let clock = Arc::new(VirtualClock::new(1_700_050_000));
+        let rng = Arc::new(SeededDeterministicRng::new(21006));
+        let db_file = sandbox.db_path("m21_06.db");
+
+        let store = Arc::new(
+            SqlitePersistenceStore::open(
+                &sandbox.root_str(),
+                &db_file.to_string_lossy(),
+                decode_msk_bytes(TEST_MSK_HEX),
+                clock,
+                rng,
+                "t-m21-06-open",
+            )
+            .unwrap(),
+        );
+
+        // Seal real vault payload via dedicated zeroizing vault API
+        store
+            .seal_vault(
+                NS_VAULT_PERSONAL,
+                &Zeroizing::new(b"vault-personal-secret".to_vec()),
+                "t-m21-06-seal",
+            )
+            .unwrap();
+        assert!(store
+            .has_vault(NS_VAULT_PERSONAL, "t-m21-06-has")
+            .unwrap());
+
+        // Bidirectional guard: seal_vault / unseal_vault / has_vault refuse non-vault namespaces
+        for non_vault in [NS_APP_STATE, NS_MERCHANT_PAYOUT_PINS, "other"] {
+            assert_eq!(
+                store
+                    .seal_vault(non_vault, &Zeroizing::new(b"x".to_vec()), "t-m21-06-nv1")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::KeystoreUnavailable
+            );
+            assert_eq!(
+                store.unseal_vault(non_vault, "t-m21-06-nv2").unwrap_err().code,
+                ErrorCode::KeystoreUnavailable
+            );
+            assert_eq!(
+                store.has_vault(non_vault, "t-m21-06-nv3").unwrap_err().code,
+                ErrorCode::KeystoreUnavailable
+            );
+        }
+
+        // LocalPersistencePort MUST strictly block all reads/writes/lists/deletes/wipes on vault namespaces!
+        let port: Arc<dyn LocalPersistencePort> = store.clone();
+        for vault_ns in [NS_VAULT_PERSONAL, NS_VAULT_SHOP] {
+            assert_eq!(
+                port.put(vault_ns, VAULT_SLOT_KEY, b"tamper".to_vec())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::KeystoreUnavailable
+            );
+            assert_eq!(
+                port.get(vault_ns, VAULT_SLOT_KEY).unwrap_err().code,
+                ErrorCode::KeystoreUnavailable
+            );
+            assert_eq!(
+                port.list_keys(vault_ns).unwrap_err().code,
+                ErrorCode::KeystoreUnavailable
+            );
+            assert_eq!(
+                port.delete(vault_ns, VAULT_SLOT_KEY).unwrap_err().code,
+                ErrorCode::KeystoreUnavailable
+            );
+            assert_eq!(
+                port.wipe_namespace(vault_ns).unwrap_err().code,
+                ErrorCode::KeystoreUnavailable
+            );
+        }
+
+        // Non-vault app_state & merchant_payout_pins work via LocalPersistencePort; delete allowed ONLY on app_state
+        port.put(NS_APP_STATE, "theme", b"dark".to_vec()).unwrap();
+        assert_eq!(
+            port.get(NS_APP_STATE, "theme").unwrap().as_deref(),
+            Some(b"dark".as_slice())
+        );
+        port.delete(NS_APP_STATE, "theme").unwrap();
+        assert_eq!(port.get(NS_APP_STATE, "theme").unwrap(), None);
+
+        // Vault payload remains intact & readable exclusively via zeroizing unseal_vault
+        assert_eq!(
+            store
+                .unseal_vault(NS_VAULT_PERSONAL, "t-m21-06-unseal")
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"vault-personal-secret"
+        );
+    }
 }

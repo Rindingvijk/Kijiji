@@ -197,6 +197,7 @@ dependencies = [
  "adapter-admission",
  "adapter-merchant-delegation",
  "adapter-wallet-spark",
+ "chacha20poly1305",
  "core-custody",
  "core-ports",
  "core-protocol-engine",
@@ -208,7 +209,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "test-doubles",
+ "tokio",
  "zeroize",
 ]
 
@@ -762,8 +765,10 @@ dependencies = [
  "core-protocol-engine",
  "core-types",
  "hex",
+ "hmac",
  "k256",
  "scrypt",
+ "serde",
  "serde_json",
  "sha2",
  "subtle",
