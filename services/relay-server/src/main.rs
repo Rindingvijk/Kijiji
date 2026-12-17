@@ -10,6 +10,7 @@ use core_protocol_engine::nip42::RelayBootConfig;
 use core_redaction::RedactionGate;
 use core_types::{DirectoryCard7Fields, ErrorCode};
 use relay_server::{
+    admission::{parse_issue_invite_cli, run_issue_invite},
     db::{init_relay_db_pool, validate_database_url_policy},
     startup_preflight::{
         parse_feature_flags_env_config, parse_lnurl_env_config, parse_metrics_bind_addr,
@@ -23,6 +24,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 const DEFAULT_BIND_PORT: u16 = 8080;
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -199,7 +201,69 @@ async fn probe_local_readyz(target: SocketAddr) -> bool {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if env::args().skip(1).any(|a| a == "--healthcheck") {
+    let cli_args: Vec<String> = env::args().skip(1).collect();
+
+    // Slice M2.2b (`ARCH-M2S2B-001` §2.4): `--issue-invite` CLI subcommand (also rejects `--healthcheck` + `--issue-invite`!)
+    match parse_issue_invite_cli(&cli_args, get_env_fail_closed) {
+        Ok(Some(cli_cfg)) => {
+            let pool = match init_relay_db_pool(cli_cfg.database_url(), "cli-issue-invite").await {
+                Ok(p) => p,
+                Err(e) => {
+                    emit_boot_error(e.code, "failed initializing relay database pool for --issue-invite");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let issued = match run_issue_invite(
+                &pool,
+                &cli_cfg,
+                &SystemClock,
+                &OsCsprngEntropy,
+                "cli-issue-invite",
+            )
+            .await
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    pool.close().await;
+                    emit_boot_error(e.code, "failed issuing admission invite via --issue-invite");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let serialized = match serde_json::to_string(&issued) {
+                Ok(s) => Zeroizing::new(s),
+                Err(_) => {
+                    drop(issued);
+                    drop(cli_cfg);
+                    pool.close().await;
+                    emit_boot_error(
+                        ErrorCode::RelayUnreachable,
+                        "failed serializing --issue-invite output JSON",
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            let write_ok = writeln!(std::io::stdout(), "{}", serialized.as_str()).is_ok();
+            drop(serialized);
+            drop(issued);
+            drop(cli_cfg);
+            pool.close().await;
+            return if write_ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        Ok(None) => {}
+        Err(e) => {
+            emit_boot_error(
+                e.code,
+                "invalid --issue-invite CLI flags or environment configuration",
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if cli_args.iter().any(|a| a == "--healthcheck") {
         let raw_bind = get_env_fail_closed("PCA_BIND_ADDR");
         let Some(target) = resolve_healthcheck_target(raw_bind.as_deref()) else {
             return ExitCode::FAILURE;

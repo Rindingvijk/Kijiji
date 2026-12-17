@@ -24,7 +24,7 @@ use axum::{
 use core_custody::SeparatedKeyVault;
 use core_ports::ClockPort;
 use core_protocol_engine::{
-    moderation_and_blossom::{compute_delete_token_hash, sha256_hex, AuditLogEntry},
+    moderation_and_blossom::{compute_delete_token_hash, sha256_hex, verify_audit_chain, AuditLogEntry},
     nip42::RelayBootConfig,
     nip57::encode_deterministic_bolt11_for_nip57,
 };
@@ -1791,6 +1791,223 @@ async fn run_full_parity_suite(
     assert_eq!(res_ev, 0, "[{expected_backend}] Tombstoned event resurrected!");
     assert_eq!(res_bl, 0, "[{expected_backend}] Tombstoned blob resurrected!");
 
+    // -----------------------------------------------------------------
+    // G. Slice M2.2b Dual-Storage Admission Invite Parity (`QA-M22B-04`):
+    //    Issue -> Redeem -> Revoke -> Duplicate DELETE 404 -> Audit Chain & Export Parity
+    // -----------------------------------------------------------------
+    let admitted_new =
+        SeparatedKeyVault::generate_new(rng.as_ref(), "666666", "t-adm-new").unwrap();
+    let issue_body_1 = serde_json::json!({
+        "target_role": "program_member",
+        "max_uses": 1,
+        "ttl_seconds": 3600
+    })
+    .to_string();
+    let issue_resp_1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admission/invites")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    "x-nostr-auth",
+                    sign_origin_nip98(
+                        &steward,
+                        "https://kimbo.parity.example",
+                        "POST",
+                        "/api/v1/admission/invites",
+                        Some(&sha256_hex(issue_body_1.as_bytes())),
+                        "adm-issue-1",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::from(issue_body_1))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(issue_resp_1.status(), StatusCode::CREATED);
+    assert_eq!(
+        issue_resp_1
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let issue_json_1: Value = serde_json::from_slice(
+        &issue_resp_1.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let minted_code_1 = issue_json_1["invite_code"].as_str().unwrap().to_string();
+    assert!(minted_code_1.starts_with("inv_"));
+
+    let redeem_body = serde_json::json!({ "invite_code": minted_code_1 }).to_string();
+    let redeem_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admission/redeem")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    "x-nostr-auth",
+                    sign_origin_nip98(
+                        &admitted_new,
+                        "https://kimbo.parity.example",
+                        "POST",
+                        "/api/v1/admission/redeem",
+                        Some(&sha256_hex(redeem_body.as_bytes())),
+                        "adm-redeem-1",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::from(redeem_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redeem_resp.status(), StatusCode::OK);
+    let redeem_json: Value = serde_json::from_slice(
+        &redeem_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(redeem_json["admitted"], true);
+    assert_eq!(redeem_json["role"], "program_member");
+
+    // Issue second invite and revoke it; duplicate DELETE MUST return 404
+    let issue_body_2 = serde_json::json!({
+        "target_role": "neighbor",
+        "max_uses": 2,
+        "ttl_seconds": 3600
+    })
+    .to_string();
+    let issue_resp_2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admission/invites")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    "x-nostr-auth",
+                    sign_origin_nip98(
+                        &steward,
+                        "https://kimbo.parity.example",
+                        "POST",
+                        "/api/v1/admission/invites",
+                        Some(&sha256_hex(issue_body_2.as_bytes())),
+                        "adm-issue-2",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::from(issue_body_2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(issue_resp_2.status(), StatusCode::CREATED);
+    let issue_json_2: Value = serde_json::from_slice(
+        &issue_resp_2.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let minted_code_2 = issue_json_2["invite_code"].as_str().unwrap().to_string();
+    let minted_sha_2 = issue_json_2["code_sha256"].as_str().unwrap().to_string();
+
+    let revoke_path = format!("/api/v1/admission/invites/{minted_sha_2}");
+    let revoke_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(&revoke_path)
+                .header(
+                    "x-nostr-auth",
+                    sign_origin_nip98(
+                        &steward,
+                        "https://kimbo.parity.example",
+                        "DELETE",
+                        &revoke_path,
+                        None,
+                        "adm-revoke-1",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+
+    let revoke_dup_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(&revoke_path)
+                .header(
+                    "x-nostr-auth",
+                    sign_origin_nip98(
+                        &steward,
+                        "https://kimbo.parity.example",
+                        "DELETE",
+                        &revoke_path,
+                        None,
+                        "adm-revoke-2",
+                        clock.now_unix(),
+                    ),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_dup_resp.status(), StatusCode::NOT_FOUND);
+
+    // Export post-admission bundle: admitted member & verified audit chain present, ZERO plaintext invite codes!
+    let post_adm_bundle = export_community_bundle(
+        &primary_pool,
+        &cfg.community_slug,
+        &cfg.boot.canonical_wss_url,
+        &owner,
+        clock.now_unix() + 20,
+        "t-adm-exp",
+    )
+    .await
+    .unwrap();
+    verify_audit_chain(&post_adm_bundle.payload.audit_log_chain, "t-adm-chain")
+        .expect("post-admission moderation_audit_log chain must verify");
+    assert!(
+        post_adm_bundle
+            .payload
+            .governance_state
+            .iter()
+            .any(|m| m.pubkey_hex64 == admitted_new.nostr_pubkey_hex64()
+                && m.roles.contains(&CommunityRole::ProgramMember)),
+        "[{expected_backend}] admitted member must appear in sovereign export"
+    );
+    assert!(post_adm_bundle
+        .payload
+        .audit_log_chain
+        .iter()
+        .any(|e| e.action == "INVITE_ISSUED"));
+    assert!(post_adm_bundle
+        .payload
+        .audit_log_chain
+        .iter()
+        .any(|e| e.action == "INVITE_REDEEMED"));
+    assert!(post_adm_bundle
+        .payload
+        .audit_log_chain
+        .iter()
+        .any(|e| e.action == "INVITE_REVOKED"));
+    let exported_json = serde_json::to_string(&post_adm_bundle).unwrap();
+    assert!(
+        !exported_json.contains(&minted_code_1) && !exported_json.contains(&minted_code_2),
+        "[{expected_backend}] plaintext invite codes MUST NEVER appear in sovereign export"
+    );
+
     server_handle.abort();
 }
 
@@ -1991,6 +2208,8 @@ async fn sqlite_wal_migration_0001_0002_n_minus_1_down_up_rollback_drill() {
     let root = repo_root();
     let up_0001 = std::fs::read_to_string(root.join("migrations/relay_sqlite/0001_initial_schema.sql")).unwrap();
     let up_0002 = std::fs::read_to_string(root.join("migrations/relay_sqlite/0002_handles_profiles_and_zaps.sql")).unwrap();
+    let up_0003 = std::fs::read_to_string(root.join("migrations/relay_sqlite/0003_admission_invites.sql")).unwrap();
+    let down_0003 = std::fs::read_to_string(root.join("migrations/relay_sqlite/0003_admission_invites.down.sql")).unwrap();
     let down_0002 = std::fs::read_to_string(root.join("migrations/relay_sqlite/0002_handles_profiles_and_zaps.down.sql")).unwrap();
     let down_0001 = std::fs::read_to_string(root.join("migrations/relay_sqlite/0001_initial_schema.down.sql")).unwrap();
 
@@ -2073,6 +2292,40 @@ async fn sqlite_wal_migration_0001_0002_n_minus_1_down_up_rollback_drill() {
     .await
     .unwrap();
 
+    // 2b. Apply 0003 (admission invites), seed invite + claim, prove N-1 compatibility, then execute 0003.down!
+    exec_sqlite_script(&pool, &up_0003).await;
+    let invite_sha = "3".repeat(64);
+    sqlx::query(
+        "INSERT INTO admission_invites \
+         (code_sha256, target_role, issued_by_pubkey, issued_at_unix, expires_at_unix, max_uses, uses, revoked) \
+         VALUES (?1, 'neighbor', ?2, 1700000000, 1700003600, 1, 1, 0)",
+    )
+    .bind(&invite_sha)
+    .bind(&pk1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO admission_invite_claims (code_sha256, claimant_pubkey, claimed_at_unix) \
+         VALUES (?1, ?2, 1700000010)",
+    )
+    .bind(&invite_sha)
+    .bind(&pk2)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    exec_sqlite_script(&pool, &down_0003).await;
+    let post_0003_down_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(!post_0003_down_tables.contains(&"admission_invites".to_string()));
+    assert!(!post_0003_down_tables.contains(&"admission_invite_claims".to_string()));
+    assert!(post_0003_down_tables.contains(&"community_handles".to_string()));
+
     // 3. Execute 0002.down -> 0002 tables/indexes & column gone, 0001 rows intact!
     exec_sqlite_script(&pool, &down_0002).await;
     let remaining_tables: Vec<String> = sqlx::query_scalar(
@@ -2106,8 +2359,10 @@ async fn sqlite_wal_migration_0001_0002_n_minus_1_down_up_rollback_drill() {
         .unwrap();
     assert_eq!(survived_members, 2);
 
-    // 4. Re-apply 0002 -> then roll all the way down (0002.down + 0001.down) -> 0 tables & 0 custom indexes!
+    // 4. Re-apply 0002 + 0003 -> then roll all the way down (0003.down + 0002.down + 0001.down) -> 0 tables & 0 custom indexes!
     exec_sqlite_script(&pool, &up_0002).await;
+    exec_sqlite_script(&pool, &up_0003).await;
+    exec_sqlite_script(&pool, &down_0003).await;
     exec_sqlite_script(&pool, &down_0002).await;
     exec_sqlite_script(&pool, &down_0001).await;
 
@@ -2126,9 +2381,10 @@ async fn sqlite_wal_migration_0001_0002_n_minus_1_down_up_rollback_drill() {
     assert_eq!(zero_tables, 0);
     assert_eq!(zero_indexes, 0);
 
-    // 5. Re-apply 0001 + 0002 -> verify live Class B-2 CHECK constraint survived down -> up with 0 drift!
+    // 5. Re-apply 0001 + 0002 + 0003 -> verify live Class B-2 & admission_invites CHECK constraints survived down -> up with 0 drift!
     exec_sqlite_script(&pool, &up_0001).await;
     exec_sqlite_script(&pool, &up_0002).await;
+    exec_sqlite_script(&pool, &up_0003).await;
     let check_reject = sqlx::query(
         "INSERT INTO blossom_blobs \
          (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
@@ -2143,6 +2399,19 @@ async fn sqlite_wal_migration_0001_0002_n_minus_1_down_up_rollback_drill() {
     assert!(
         check_reject.is_err(),
         "Class B-2 CHECK constraint MUST survive SQLite down -> up drill"
+    );
+    let bad_invite_role = sqlx::query(
+        "INSERT INTO admission_invites \
+         (code_sha256, target_role, issued_by_pubkey, issued_at_unix, expires_at_unix, max_uses, uses, revoked) \
+         VALUES (?1, 'owner', ?2, 1700000000, 1700003600, 1, 0, 0)",
+    )
+    .bind("4".repeat(64))
+    .bind(&pk1)
+    .execute(&pool)
+    .await;
+    assert!(
+        bad_invite_role.is_err(),
+        "admission_invites forbidden target_role CHECK MUST survive SQLite down -> up drill"
     );
 
     pool.close().await;
@@ -2218,6 +2487,8 @@ async fn postgres_live_migration_0001_0002_n_minus_1_down_up_rollback_drill() {
     let root = repo_root();
     let up_0001 = std::fs::read_to_string(root.join("migrations/relay_postgres/0001_initial_schema.sql")).unwrap();
     let up_0002 = std::fs::read_to_string(root.join("migrations/relay_postgres/0002_handles_profiles_and_zaps.sql")).unwrap();
+    let up_0003 = std::fs::read_to_string(root.join("migrations/relay_postgres/0003_admission_invites.sql")).unwrap();
+    let down_0003 = std::fs::read_to_string(root.join("migrations/relay_postgres/0003_admission_invites.down.sql")).unwrap();
     let down_0002 = std::fs::read_to_string(root.join("migrations/relay_postgres/0002_handles_profiles_and_zaps.down.sql")).unwrap();
     let down_0001 = std::fs::read_to_string(root.join("migrations/relay_postgres/0001_initial_schema.down.sql")).unwrap();
 
@@ -2279,6 +2550,43 @@ async fn postgres_live_migration_0001_0002_n_minus_1_down_up_rollback_drill() {
     .await
     .unwrap();
 
+    // 2b. Apply 0003, seed invite + claim, execute 0003.down -> 0003 tables/index gone while 0001+0002 intact!
+    sqlx::raw_sql(&up_0003).execute(&pool).await.unwrap();
+    let invite_sha = "3".repeat(64);
+    sqlx::query(
+        "INSERT INTO admission_invites \
+         (code_sha256, target_role, issued_by_pubkey, issued_at_unix, expires_at_unix, max_uses, uses, revoked) \
+         VALUES ($1, 'neighbor', $2, 1700000000, 1700003600, 1, 1, 0)",
+    )
+    .bind(&invite_sha)
+    .bind(&pk1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO admission_invite_claims (code_sha256, claimant_pubkey, claimed_at_unix) \
+         VALUES ($1, $2, 1700000010)",
+    )
+    .bind(&invite_sha)
+    .bind(&pk2)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::raw_sql(&down_0003).execute(&pool).await.unwrap();
+    let post_0003_down_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name FROM information_schema.tables \
+         WHERE table_schema = $1 AND table_type = 'BASE TABLE' \
+         ORDER BY table_name ASC",
+    )
+    .bind(&iso.schema_name)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(!post_0003_down_tables.contains(&"admission_invites".to_string()));
+    assert!(!post_0003_down_tables.contains(&"admission_invite_claims".to_string()));
+    assert!(post_0003_down_tables.contains(&"community_handles".to_string()));
+
     // 3. Execute 0002.down -> 0002 tables/indexes & column gone, 0001 rows intact!
     sqlx::raw_sql(&down_0002).execute(&pool).await.unwrap();
     let remaining_tables: Vec<String> = sqlx::query_scalar(
@@ -2316,8 +2624,10 @@ async fn postgres_live_migration_0001_0002_n_minus_1_down_up_rollback_drill() {
         .unwrap();
     assert_eq!(survived_members, 2);
 
-    // 4. Re-apply 0002 -> then roll all the way down (0002.down + 0001.down) -> 0 tables & 0 indexes!
+    // 4. Re-apply 0002 + 0003 -> then roll all the way down (0003.down + 0002.down + 0001.down) -> 0 tables & 0 indexes!
     sqlx::raw_sql(&up_0002).execute(&pool).await.unwrap();
+    sqlx::raw_sql(&up_0003).execute(&pool).await.unwrap();
+    sqlx::raw_sql(&down_0003).execute(&pool).await.unwrap();
     sqlx::raw_sql(&down_0002).execute(&pool).await.unwrap();
     sqlx::raw_sql(&down_0001).execute(&pool).await.unwrap();
 
@@ -2337,9 +2647,10 @@ async fn postgres_live_migration_0001_0002_n_minus_1_down_up_rollback_drill() {
     assert_eq!(zero_tables, 0);
     assert_eq!(zero_indexes, 0);
 
-    // 5. Re-apply 0001 + 0002 -> prove live Class B-2 CHECK constraint survived down -> up with 0 drift!
+    // 5. Re-apply 0001 + 0002 + 0003 -> prove live Class B-2 & admission_invites CHECK constraints survived down -> up with 0 drift!
     sqlx::raw_sql(&up_0001).execute(&pool).await.unwrap();
     sqlx::raw_sql(&up_0002).execute(&pool).await.unwrap();
+    sqlx::raw_sql(&up_0003).execute(&pool).await.unwrap();
     let check_reject = sqlx::query(
         "INSERT INTO blossom_blobs \
          (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
@@ -2354,6 +2665,19 @@ async fn postgres_live_migration_0001_0002_n_minus_1_down_up_rollback_drill() {
     assert!(
         check_reject.is_err(),
         "Class B-2 CHECK constraint MUST survive live PostgreSQL down -> up drill"
+    );
+    let bad_invite_role = sqlx::query(
+        "INSERT INTO admission_invites \
+         (code_sha256, target_role, issued_by_pubkey, issued_at_unix, expires_at_unix, max_uses, uses, revoked) \
+         VALUES ($1, 'owner', $2, 1700000000, 1700003600, 1, 0, 0)",
+    )
+    .bind("4".repeat(64))
+    .bind(&pk1)
+    .execute(&pool)
+    .await;
+    assert!(
+        bad_invite_role.is_err(),
+        "admission_invites forbidden target_role CHECK MUST survive live PostgreSQL down -> up drill"
     );
 
     pool.close().await;

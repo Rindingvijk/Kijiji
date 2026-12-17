@@ -26,11 +26,15 @@ const SQLITE_INITIAL_SCHEMA_SQL: &str =
     include_str!("../../../migrations/relay_sqlite/0001_initial_schema.sql");
 const SQLITE_SLICE5_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_sqlite/0002_handles_profiles_and_zaps.sql");
+const SQLITE_SLICE22B_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/relay_sqlite/0003_admission_invites.sql");
 
 const PG_INITIAL_SCHEMA_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0001_initial_schema.sql");
 const PG_SLICE5_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0002_handles_profiles_and_zaps.sql");
+const PG_SLICE22B_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/relay_postgres/0003_admission_invites.sql");
 
 const POSTGRES_MAX_CONNECTIONS: u32 = 16;
 const POSTGRES_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -253,6 +257,16 @@ impl RelayDbPool {
         self.as_pool_ref().begin().await
     }
 
+    /// Opens a serialized write transaction safe across concurrent multi-process writers
+    /// (`ARCH-M2S2B-001` §1.1, `SEC-M22B-SPEC-01`):
+    /// - SQLite: `BEGIN IMMEDIATE` so `SQLITE_BUSY_TIMEOUT` (`5 s`) arbitrates lock contention
+    ///   without read-to-write `SQLITE_BUSY` deadlocks between live `relay-server` & CLI `--issue-invite`.
+    /// - PostgreSQL: `BEGIN` + `LOCK TABLE moderation_audit_log IN SHARE ROW EXCLUSIVE MODE`
+    ///   serializing hash-chained `moderation_audit_log` appends across concurrent connections.
+    pub async fn begin_write_tx(&self) -> Result<RelayDbTx<'_>, sqlx::Error> {
+        self.as_pool_ref().begin_write_tx().await
+    }
+
     pub async fn execute(
         &self,
         sql: &'static str,
@@ -337,6 +351,19 @@ impl<'a> RelayDbPoolRef<'a> {
         match self {
             Self::Sqlite(p) => Ok(RelayDbTx::Sqlite(p.begin().await?)),
             Self::Postgres(p) => Ok(RelayDbTx::Postgres(p.begin().await?)),
+        }
+    }
+
+    pub async fn begin_write_tx(self) -> Result<RelayDbTx<'a>, sqlx::Error> {
+        match self {
+            Self::Sqlite(p) => Ok(RelayDbTx::Sqlite(p.begin_with("BEGIN IMMEDIATE").await?)),
+            Self::Postgres(p) => {
+                let mut tx = p.begin().await?;
+                sqlx::query("LOCK TABLE moderation_audit_log IN SHARE ROW EXCLUSIVE MODE")
+                    .execute(&mut *tx)
+                    .await?;
+                Ok(RelayDbTx::Postgres(tx))
+            }
         }
     }
 
@@ -1451,10 +1478,25 @@ pub async fn init_sqlite_pool(database_url: &str) -> Result<SqlitePool, DomainEr
             }
         }
     }
+
+    for raw_stmt in SQLITE_SLICE22B_MIGRATION_SQL.split(';') {
+        let stmt = strip_leading_sql_comments(raw_stmt);
+        if stmt.is_empty() || stmt.to_ascii_uppercase().starts_with("PRAGMA ") {
+            continue;
+        }
+        sqlx::query(stmt).execute(&pool).await.map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "relay-server::sqlite",
+                "init-schema-0003",
+            )
+            .with_detail("failed applying relay_sqlite migration 0003")
+        })?;
+    }
     Ok(pool)
 }
 
-/// Idempotently applies PostgreSQL `0001` and `0002` forward migrations using `sqlx::raw_sql`
+/// Idempotently applies PostgreSQL `0001`, `0002`, and `0003` forward migrations using `sqlx::raw_sql`
 /// (PostgreSQL simple-query protocol). Never echoes SQL errors or DSN details.
 pub async fn apply_postgres_migrations(pool: &PgPool, trace_id: &str) -> Result<(), DomainError> {
     sqlx::raw_sql(PG_INITIAL_SCHEMA_SQL)
@@ -1479,6 +1521,18 @@ pub async fn apply_postgres_migrations(pool: &PgPool, trace_id: &str) -> Result<
                 trace_id,
             )
             .with_detail("failed applying relay_postgres migration 0002")
+        })?;
+
+    sqlx::raw_sql(PG_SLICE22B_MIGRATION_SQL)
+        .execute(pool)
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "relay-server::postgres",
+                trace_id,
+            )
+            .with_detail("failed applying relay_postgres migration 0003")
         })?;
 
     Ok(())

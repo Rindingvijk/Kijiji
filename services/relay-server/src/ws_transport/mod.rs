@@ -13,6 +13,15 @@
 
 pub use crate::db::init_sqlite_pool;
 use crate::{
+    admission::{
+        hash_validated_invite_code, issue_invite_in_tx, parse_grantable_role_str,
+        redeem_invite_in_tx, revoke_invite_in_tx, steward_can_issue_role,
+        AdmissionClaimRateLimiter, IssuedInviteOutput, RedeemInviteError, RevokeInviteError,
+        ADMISSION_MAX_AUTH_HEADER_BYTES, ADMISSION_MAX_BODY_BYTES,
+        DEFAULT_ADMISSION_INVITE_MAX_USES, DEFAULT_ADMISSION_INVITE_TTL_SECONDS,
+        MAX_ADMISSION_AUTH_REPLAY_ENTRIES, MAX_ADMISSION_INVITE_TTL_SECONDS,
+        MAX_ADMISSION_INVITE_USES, MIN_ADMISSION_INVITE_TTL_SECONDS,
+    },
     db::{BindParam, RelayDbPool, RelayRow},
     live_revocation::LiveSubscriptionRegistry,
     sovereign_export::parse_nip40_expiration,
@@ -31,7 +40,7 @@ use axum::{
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Extension, Json, Router,
 };
 use core_custody::{is_canonical_lower_hex, verify_nostr_event_signature};
@@ -83,6 +92,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 /// Hard WS frame size ceiling (`64 KiB`, `SEC-P4S1-09`).
 const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
@@ -503,6 +513,7 @@ pub struct RelayAppState {
     pub pool: RelayDbPool,
     pub config: RelayServerConfig,
     pub blossom_host: String,
+    pub relay_host: String,
     pub relay_https_origin: String,
     pub nip11: CircularEconomyNip11V1,
     pub clock: Arc<dyn ClockPort>,
@@ -516,14 +527,22 @@ pub struct RelayAppState {
     pub trusted_proxy_ip: Option<IpAddr>,
     /// Strictly zero-PII Prometheus metrics store (exposed ONLY on loopback/private `build_metrics_router`).
     pub metrics: RelayMetrics,
+    /// In-process write serialization lock held across DB commit + `subscriptions.apply_member_acl_update`
+    /// on admission redeem, invite issue/revoke, `upsert_member_full`, and `revoke_member_access_live` (`SEC-M22B-SPEC-03`).
+    audit_log_write_lock: tokio::sync::Mutex<()>,
     next_conn_id: AtomicU64,
     unauth_socket_count: AtomicUsize,
     active_sockets_per_pubkey: Mutex<BTreeMap<String, usize>>,
     event_window_per_pubkey: Mutex<BTreeMap<String, Vec<i64>>>,
     /// Per-pubkey Blossom/API HTTP 60s rate limiter (`SEC-P4S2-08`).
     blossom_rate_window_per_pubkey: Mutex<HashMap<String, Vec<i64>>>,
-    /// Single-use `kind:27235` `event.id` replay guard (`SEC-P4S1-01`, `SEC-P4S2-08`).
+    /// Single-use `kind:27235` `event.id` replay guard for member endpoints (`SEC-P4S1-01`, `SEC-P4S2-08`).
     blossom_auth_replay: Mutex<BlossomReplayCache>,
+    /// Isolated single-use `kind:27235` replay cache strictly for non-member `POST /api/v1/admission/redeem`
+    /// (`MAX_ADMISSION_AUTH_REPLAY_ENTRIES = 4_096`, `120 s` TTL, fail-closed on saturation — `ARCH-M2S2B-001` §2.1).
+    admission_auth_replay: Mutex<BlossomReplayCache>,
+    /// Dual bounded (`4_096` actors × `4_096` IPs, `5` failures / `900 s`) admission claim rate limiter (`SEC-M22B-SPEC-03`).
+    admission_claim_limiter: Mutex<AdmissionClaimRateLimiter>,
     /// Bounded RAM-only IP rate limiter for `/.well-known/nostr.json` & Mode A `/.well-known/lnurlp/{handle}` (`SEC-P4S5-07`).
     public_discovery_ip_limiter: Mutex<PublicIpRateLimiter>,
     /// Bounded RAM-only volatile 2nd-screen POS read-only display session store (`SEC-P4S6-SPEC-05`).
@@ -631,6 +650,7 @@ impl RelayAppState {
             pool,
             config,
             blossom_host,
+            relay_host: wss_host,
             relay_https_origin,
             nip11,
             clock,
@@ -640,12 +660,15 @@ impl RelayAppState {
             feature_flags: RuntimeFeatureFlags::from_config(&feature_flags),
             trusted_proxy_ip,
             metrics: RelayMetrics::new(),
+            audit_log_write_lock: tokio::sync::Mutex::new(()),
             next_conn_id: AtomicU64::new(1),
             unauth_socket_count: AtomicUsize::new(0),
             active_sockets_per_pubkey: Mutex::new(BTreeMap::new()),
             event_window_per_pubkey: Mutex::new(BTreeMap::new()),
             blossom_rate_window_per_pubkey: Mutex::new(HashMap::new()),
             blossom_auth_replay: Mutex::new(BlossomReplayCache::default()),
+            admission_auth_replay: Mutex::new(BlossomReplayCache::default()),
+            admission_claim_limiter: Mutex::new(AdmissionClaimRateLimiter::new()),
             public_discovery_ip_limiter: Mutex::new(PublicIpRateLimiter::default()),
             pos_display_sessions: Mutex::new(PosDisplaySessionStore::default()),
             pos_display_ip_limiter: Mutex::new(PosDisplayIpRateLimiter::default()),
@@ -916,6 +939,115 @@ impl RelayAppState {
             .unwrap_or(0)
     }
 
+    /// Isolated non-member `kind:27235` replay cache strictly for `POST /api/v1/admission/redeem` (`ARCH-M2S2B-001` §2.1).
+    /// Prunes ONLY expired (`> 120 s`) entries from the front and fails CLOSED at `4_096` entries.
+    fn try_record_admission_auth_id(&self, event_id: &str, now_unix: i64) -> bool {
+        let Ok(mut cache) = self.admission_auth_replay.lock() else {
+            return false;
+        };
+        while let Some((seen_at, _)) = cache.order.front() {
+            if now_unix.saturating_sub(*seen_at) > BLOSSOM_AUTH_REPLAY_TTL_SECONDS {
+                if let Some((_, expired_id)) = cache.order.pop_front() {
+                    cache.seen.remove(&expired_id);
+                }
+            } else {
+                break;
+            }
+        }
+        if cache.seen.contains(event_id) {
+            return false;
+        }
+        if cache.seen.len() >= MAX_ADMISSION_AUTH_REPLAY_ENTRIES {
+            return false;
+        }
+        let id_owned = event_id.to_string();
+        cache.seen.insert(id_owned.clone());
+        cache.order.push_back((now_unix, id_owned));
+        true
+    }
+
+    /// Exposes current isolated non-member `admission_auth_replay` size for deterministic `NEG-M22B-03` tests.
+    #[must_use]
+    pub fn admission_auth_replay_len(&self) -> usize {
+        self.admission_auth_replay
+            .lock()
+            .map(|g| g.seen.len())
+            .unwrap_or(0)
+    }
+
+    /// Exposes `(actor_entries, ip_entries)` inside `admission_claim_limiter` for deterministic `NEG-M22B-03` tests.
+    #[must_use]
+    pub fn admission_claim_limiter_counts(&self) -> (usize, usize) {
+        self.admission_claim_limiter
+            .lock()
+            .map(|g| (g.actor_entry_count(), g.ip_entry_count()))
+            .unwrap_or((0, 0))
+    }
+
+    /// Programmatic Steward invite issuance helper enforcing live Steward RBAC, `audit_log_write_lock`,
+    /// serialized `begin_write_tx()`, `MAX_ACTIVE_ADMISSION_INVITES = 1_000`, and `moderation_audit_log` chain append.
+    pub async fn issue_admission_invite_for_steward(
+        &self,
+        issuer_pubkey: &str,
+        target_role: CommunityRole,
+        max_uses: u32,
+        ttl_seconds: u64,
+        trace_id: &str,
+    ) -> Result<IssuedInviteOutput, DomainError> {
+        let Some((roles, _)) = self.subscriptions.get_member_acl(issuer_pubkey) else {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "relay-server::admission",
+                trace_id,
+            ));
+        };
+        if !steward_can_issue_role(&roles, target_role) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "relay-server::admission",
+                trace_id,
+            ));
+        }
+
+        let now = self.clock.now_unix();
+        let _write_guard = self.audit_log_write_lock.lock().await;
+        let mut tx = self.pool.begin_write_tx().await.map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "relay-server::admission",
+                trace_id,
+            )
+        })?;
+        let issued = match issue_invite_in_tx(
+            &mut tx,
+            issuer_pubkey,
+            &self.relay_host,
+            target_role,
+            max_uses,
+            ttl_seconds,
+            "STEWARD_INVITE_ISSUED",
+            now,
+            self.entropy.as_ref(),
+            trace_id,
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        tx.commit().await.map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "relay-server::admission",
+                trace_id,
+            )
+        })?;
+        Ok(issued)
+    }
+
     /// Exposes current unauthenticated WS slot counter for RAII drop verification (`SEC-P4S1-FU2`).
     #[must_use]
     pub fn unauth_socket_count(&self) -> usize {
@@ -1002,6 +1134,7 @@ impl RelayAppState {
                 trace_id,
             )
         })?;
+        let _write_guard = self.audit_log_write_lock.lock().await;
         self.pool
             .execute(
                 "INSERT INTO community_members \
@@ -1050,6 +1183,7 @@ impl RelayAppState {
             next_acl,
             None,
         );
+        drop(_write_guard);
         Ok(())
     }
 
@@ -1090,6 +1224,7 @@ impl RelayAppState {
                 trace_id,
             )
         })?;
+        let _write_guard = self.audit_log_write_lock.lock().await;
         self.pool
             .execute(
                 "INSERT INTO community_members \
@@ -1134,6 +1269,7 @@ impl RelayAppState {
             next_acl,
             revoked_scope,
         );
+        drop(_write_guard);
         Ok(closed)
     }
 
@@ -1847,6 +1983,11 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
         .layer(DefaultBodyLimit::max(POS_DISPLAY_MAX_BODY_BYTES));
     let pos_display_settle_route =
         post(pos_display_settle_handler).layer(DefaultBodyLimit::max(POS_DISPLAY_MAX_BODY_BYTES));
+    let admission_redeem_route =
+        post(admission_redeem_handler).layer(DefaultBodyLimit::max(ADMISSION_MAX_BODY_BYTES));
+    let admission_invites_route = post(admission_create_invite_handler)
+        .layer(DefaultBodyLimit::max(ADMISSION_MAX_BODY_BYTES));
+    let admission_revoke_route = delete(admission_revoke_invite_handler);
     Router::new()
         .route("/", get(root_nip11_or_ws))
         .route("/ws", get(ws_upgrade_handler))
@@ -1858,6 +1999,12 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
         .route(
             "/.well-known/lnurlp/{handle}",
             get(well_known_lnurlp_handler),
+        )
+        .route("/api/v1/admission/redeem", admission_redeem_route)
+        .route("/api/v1/admission/invites", admission_invites_route)
+        .route(
+            "/api/v1/admission/invites/{code_sha256}",
+            admission_revoke_route,
         )
         .route("/api/v1/handles/{slot}", handle_put_route)
         .route("/api/v1/pos-display/sessions", pos_display_create_route)
@@ -3477,35 +3624,44 @@ fn verify_blossom_host_header(
     Ok(())
 }
 
-/// Strictly authenticates `X-Nostr-Auth` (`kind:27235` `NIP-98` / `BUD-11`) bound to:
-/// 1. Exact canonical `expected_origin + expected_path` (zero cross-origin replay / query smuggling)
-/// 2. Exact single `method` & single `u` tag (zero duplicate-tag smuggling)
-/// 3. Optional body SHA-256 binding (`payload` or `x` tag on `PUT`)
-/// 4. `±60s` clock skew + real BIP-340 Schnorr signature + membership ACL BEFORE bounded 120s replay cache (`SEC-P4S1-FU2`)!
-async fn authenticate_nip98_for_origin(
+/// Shared NIP-98 (`kind:27235`) / BUD-11 envelope & BIP-340 Schnorr signature verifier
+/// (`ARCH-M2S2B-001` §2.1, `SEC-M22B-SPEC-04`):
+/// 1. Pre-parse `raw_hdr.len() <= 4_096` cap before `serde_json::from_str`
+/// 2. `kind == 27235` AND `content.is_empty()`
+/// 3. `±60 s` clock skew via injected `clock_now_unix`
+/// 4. Exact single `method` & single canonical `u` (`<expected_origin><expected_path>`)
+/// 5. Exact optional body SHA-256 binding (`payload` or `x` tag returning caller `payload_mismatch_code`)
+/// 6. Real BIP-340 Schnorr signature verification
+fn verify_nip98_envelope_and_sig(
     headers: &HeaderMap,
-    state: &RelayAppState,
+    clock_now_unix: i64,
     expected_origin: &str,
     expected_method: &str,
     expected_path: &str,
     expected_body_sha256: Option<&str>,
-) -> Result<(String, Vec<CommunityRole>), (StatusCode, Json<Value>)> {
+    payload_mismatch_code: ErrorCode,
+) -> Result<NostrEventEnvelope, (StatusCode, Json<Value>)> {
     let raw_hdr = headers
         .get("x-nostr-auth")
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed))?;
+    if raw_hdr.len() > ADMISSION_MAX_AUTH_HEADER_BYTES {
+        return Err(auth_err(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::RelayAuthChallengeFailed,
+        ));
+    }
     let auth_ev: NostrEventEnvelope = serde_json::from_str(raw_hdr)
         .map_err(|_| auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed))?;
 
-    if auth_ev.kind != 27235 {
+    if auth_ev.kind != 27235 || !auth_ev.content.is_empty() {
         return Err(auth_err(
             StatusCode::UNAUTHORIZED,
             ErrorCode::RelayAuthChallengeFailed,
         ));
     }
 
-    let now = state.clock.now_unix();
-    if auth_ev.created_at.abs_diff(now) > 60 {
+    if auth_ev.created_at.abs_diff(clock_now_unix) > 60 {
         return Err(auth_err(
             StatusCode::UNAUTHORIZED,
             ErrorCode::RelayAuthChallengeFailed,
@@ -3534,7 +3690,7 @@ async fn authenticate_nip98_for_origin(
         ));
     }
 
-    // Bind PUT upload body SHA-256 via `payload` (NIP-98) or `x` (BUD-11) tag (`SEC-P4S1-01`)
+    // Bind body SHA-256 via `payload` (NIP-98) or `x` (BUD-11) tag (`SEC-P4S1-01`)
     if let Some(expected_sha) = expected_body_sha256 {
         let payload_tags = auth_ev.tag_values("payload");
         let x_tags = auth_ev.tag_values("x");
@@ -3542,23 +3698,40 @@ async fn authenticate_nip98_for_origin(
             ([p], []) => *p,
             ([], [x]) => *x,
             ([p], [x]) if p == x => *p,
-            _ => {
-                return Err(auth_err(
-                    StatusCode::UNAUTHORIZED,
-                    ErrorCode::BlossomHashMismatch,
-                ))
-            }
+            _ => return Err(auth_err(StatusCode::UNAUTHORIZED, payload_mismatch_code)),
         };
         if bound_sha != expected_sha {
-            return Err(auth_err(
-                StatusCode::UNAUTHORIZED,
-                ErrorCode::BlossomHashMismatch,
-            ));
+            return Err(auth_err(StatusCode::UNAUTHORIZED, payload_mismatch_code));
         }
     }
 
     verify_nostr_event_signature(&auth_ev, "nip98-auth-sig")
         .map_err(|_| auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed))?;
+
+    Ok(auth_ev)
+}
+
+/// Strictly authenticates `X-Nostr-Auth` (`kind:27235` `NIP-98` / `BUD-11`) for admitted members,
+/// checking membership ACL BEFORE inserting into `blossom_auth_replay` (`SEC-P4S1-FU2`).
+async fn authenticate_nip98_for_origin_with_payload_code(
+    headers: &HeaderMap,
+    state: &RelayAppState,
+    expected_origin: &str,
+    expected_method: &str,
+    expected_path: &str,
+    expected_body_sha256: Option<&str>,
+    payload_mismatch_code: ErrorCode,
+) -> Result<(String, Vec<CommunityRole>), (StatusCode, Json<Value>)> {
+    let now = state.clock.now_unix();
+    let auth_ev = verify_nip98_envelope_and_sig(
+        headers,
+        now,
+        expected_origin,
+        expected_method,
+        expected_path,
+        expected_body_sha256,
+        payload_mismatch_code,
+    )?;
 
     // SEC-P4S1-FU2: Verify closed membership ACL BEFORE inserting into `blossom_auth_replay`
     // so non-members can NEVER pollute or churn the bounded replay cache!
@@ -3586,6 +3759,26 @@ async fn authenticate_nip98_for_origin(
     }
 
     Ok((auth_ev.pubkey, roles))
+}
+
+async fn authenticate_nip98_for_origin(
+    headers: &HeaderMap,
+    state: &RelayAppState,
+    expected_origin: &str,
+    expected_method: &str,
+    expected_path: &str,
+    expected_body_sha256: Option<&str>,
+) -> Result<(String, Vec<CommunityRole>), (StatusCode, Json<Value>)> {
+    authenticate_nip98_for_origin_with_payload_code(
+        headers,
+        state,
+        expected_origin,
+        expected_method,
+        expected_path,
+        expected_body_sha256,
+        ErrorCode::BlossomHashMismatch,
+    )
+    .await
 }
 
 async fn authenticate_blossom_member(
@@ -6529,6 +6722,516 @@ async fn pos_display_delete_handler(
     (StatusCode::NO_CONTENT, pos_display_security_headers()).into_response()
 }
 
+// =========================================================================
+// Live Relay Admission Redemption & Steward Invite Management (`ARCH-M2S2B-001`)
+// =========================================================================
+
+fn attach_admission_security_headers(mut resp: Response) -> Response {
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+fn admission_err_response(
+    state: &RelayAppState,
+    status: StatusCode,
+    code: ErrorCode,
+) -> Response {
+    attach_admission_security_headers(
+        recorded_auth_err(state, "relay-server::admission", status, code).into_response(),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionRedeemRequest {
+    invite_code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionCreateInviteRequest {
+    #[serde(default)]
+    target_role: Option<String>,
+    #[serde(default)]
+    max_uses: Option<u32>,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
+}
+
+/// Non-member live admission redemption (`POST /api/v1/admission/redeem`, `ARCH-M2S2B-001` §2.2):
+/// - Bounded `4 KiB` body & `4 KiB` pre-parse `X-Nostr-Auth` header (`SEC-M22B-SPEC-04`).
+/// - Dual bounded (`4_096` actors × `4_096` IPs, `5` failures / `900 s`) sliding-window rate limiter.
+/// - Isolated `admission_auth_replay` cache (`4_096` cap, `120 s` TTL) separate from `blossom_auth_replay`.
+/// - Single serialized `begin_write_tx()` under `audit_log_write_lock` held across commit + live ACL sync (`SEC-M22B-SPEC-03`).
+/// - Uniform `403 ADMISSION_INVITE_INVALID` anti-enumeration across all invalid/expired/revoked/banned/demoted cases.
+async fn admission_redeem_handler(
+    State(state): State<Arc<RelayAppState>>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Bytes,
+) -> Response {
+    let ip_key = extract_public_discovery_ip_key(
+        &headers,
+        connect_info.map(|Extension(ci)| ci),
+        state.trusted_proxy_ip,
+    );
+    let now = state.clock.now_unix();
+
+    // 1. Pre-check IP rate limit BEFORE auth or DB access (`SEC-M22B-SPEC-03`)
+    let ip_allowed = state
+        .admission_claim_limiter
+        .lock()
+        .is_ok_and(|mut lim| lim.check_ip_allowed(&ip_key, now));
+    if !ip_allowed {
+        return admission_err_response(
+            &state,
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::AdmissionRateLimited,
+        );
+    }
+
+    // 2. Verify NIP-98 (`kind:27235`, empty content, ±60s, method/u/body SHA-256, BIP-340 sig)
+    let body_sha = sha256_hex(&body);
+    let auth_ev = match verify_nip98_envelope_and_sig(
+        &headers,
+        now,
+        &state.relay_https_origin,
+        "POST",
+        "/api/v1/admission/redeem",
+        Some(&body_sha),
+        ErrorCode::RelayAuthChallengeFailed,
+    ) {
+        Ok(ev) => ev,
+        Err(err) => {
+            if let Ok(mut lim) = state.admission_claim_limiter.lock() {
+                lim.record_ip_failure(&ip_key, now);
+            }
+            state
+                .metrics
+                .record_error("relay-server::admission", ErrorCode::RelayAuthChallengeFailed);
+            return attach_admission_security_headers(err.into_response());
+        }
+    };
+
+    // 3. Pre-check actor rate limit immediately after verifying claimant pubkey
+    let actor_allowed = state
+        .admission_claim_limiter
+        .lock()
+        .is_ok_and(|mut lim| lim.check_actor_allowed(&auth_ev.pubkey, now));
+    if !actor_allowed {
+        return admission_err_response(
+            &state,
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::AdmissionRateLimited,
+        );
+    }
+
+    // 4. Isolated non-member replay cache (`SEC-M22B-SPEC-03`: record dual failure on replay/saturation!)
+    if !state.try_record_admission_auth_id(&auth_ev.id, now) {
+        if let Ok(mut lim) = state.admission_claim_limiter.lock() {
+            lim.record_dual_failure(&auth_ev.pubkey, &ip_key, now);
+        }
+        return admission_err_response(
+            &state,
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::RelayAuthChallengeFailed,
+        );
+    }
+
+    // 5. Reject non-human LNURL signer / Mode A zap publisher pubkeys (`SEC-P4S6-SPEC-06`)
+    if state.is_configured_lnurl_service_pubkey(&auth_ev.pubkey) {
+        if let Ok(mut lim) = state.admission_claim_limiter.lock() {
+            lim.record_dual_failure(&auth_ev.pubkey, &ip_key, now);
+        }
+        return admission_err_response(
+            &state,
+            StatusCode::FORBIDDEN,
+            ErrorCode::AdmissionInviteInvalid,
+        );
+    }
+
+    // 6. Strict JSON parse + zeroize + SHA-256 hash (`SEC-M22B-SPEC-03`: dual fail on malformed JSON!)
+    let code_sha256 = match serde_json::from_slice::<AdmissionRedeemRequest>(&body) {
+        Ok(req) => {
+            let raw_code = Zeroizing::new(req.invite_code);
+            match hash_validated_invite_code(raw_code) {
+                Some(digest) => digest,
+                None => {
+                    if let Ok(mut lim) = state.admission_claim_limiter.lock() {
+                        lim.record_dual_failure(&auth_ev.pubkey, &ip_key, now);
+                    }
+                    return admission_err_response(
+                        &state,
+                        StatusCode::FORBIDDEN,
+                        ErrorCode::AdmissionInviteInvalid,
+                    );
+                }
+            }
+        }
+        Err(_) => {
+            if let Ok(mut lim) = state.admission_claim_limiter.lock() {
+                lim.record_dual_failure(&auth_ev.pubkey, &ip_key, now);
+            }
+            return admission_err_response(
+                &state,
+                StatusCode::FORBIDDEN,
+                ErrorCode::AdmissionInviteInvalid,
+            );
+        }
+    };
+
+    // 7. Single atomic write transaction under `audit_log_write_lock` held across commit + live ACL update
+    let _write_guard = state.audit_log_write_lock.lock().await;
+    let mut tx = match state.pool.begin_write_tx().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            drop(_write_guard);
+            return admission_err_response(
+                &state,
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            );
+        }
+    };
+
+    let update = match redeem_invite_in_tx(
+        &mut tx,
+        &auth_ev.pubkey,
+        &code_sha256,
+        now,
+        "admission-redeem",
+    )
+    .await
+    {
+        Ok(upd) => upd,
+        Err(RedeemInviteError::Invalid) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            if let Ok(mut lim) = state.admission_claim_limiter.lock() {
+                lim.record_dual_failure(&auth_ev.pubkey, &ip_key, now);
+            }
+            return admission_err_response(
+                &state,
+                StatusCode::FORBIDDEN,
+                ErrorCode::AdmissionInviteInvalid,
+            );
+        }
+        Err(RedeemInviteError::DbUnavailable) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return admission_err_response(
+                &state,
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            );
+        }
+    };
+
+    if tx.commit().await.is_err() {
+        drop(_write_guard);
+        return admission_err_response(
+            &state,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        );
+    }
+
+    // Still holding `_write_guard` so concurrent bans can NEVER be overwritten in RAM!
+    let _ = state.subscriptions.apply_member_acl_update(
+        &state.config.community_slug,
+        &auth_ev.pubkey,
+        Some((
+            update.merged_roles,
+            ChannelAclPolicy {
+                allow_shop_manager_in_merchants: state.config.allow_shop_manager_in_merchants,
+                enrolled_cohort_channels: update.enrolled_cohorts,
+            },
+        )),
+        None,
+    );
+    drop(_write_guard);
+
+    attach_admission_security_headers(
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "admitted": true,
+                "role": update.target_role,
+            })),
+        )
+            .into_response(),
+    )
+}
+
+/// Steward HTTP invite issuance (`POST /api/v1/admission/invites`, `ARCH-M2S2B-001` §2.3).
+async fn admission_create_invite_handler(
+    State(state): State<Arc<RelayAppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body_sha = sha256_hex(&body);
+    let (caller_pk, roles) = match authenticate_nip98_for_origin_with_payload_code(
+        &headers,
+        &state,
+        &state.relay_https_origin,
+        "POST",
+        "/api/v1/admission/invites",
+        Some(&body_sha),
+        ErrorCode::RelayAuthChallengeFailed,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            record_nip98_auth_err(&state, "relay-server::admission", err.0);
+            return attach_admission_security_headers(err.into_response());
+        }
+    };
+
+    if !roles.iter().any(|r| r.is_steward()) {
+        return admission_err_response(
+            &state,
+            StatusCode::FORBIDDEN,
+            ErrorCode::RelayChannelAclDenied,
+        );
+    }
+
+    let req: AdmissionCreateInviteRequest = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return admission_err_response(
+                &state,
+                StatusCode::BAD_REQUEST,
+                ErrorCode::AdmissionInviteMalformed,
+            );
+        }
+    };
+
+    let target_role = match req.target_role.as_deref() {
+        None => CommunityRole::Neighbor,
+        Some(raw) => match parse_grantable_role_str(raw) {
+            Some(role) => role,
+            None => {
+                return admission_err_response(
+                    &state,
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::AdmissionInviteMalformed,
+                );
+            }
+        },
+    };
+    let max_uses = req.max_uses.unwrap_or(DEFAULT_ADMISSION_INVITE_MAX_USES);
+    let ttl_seconds = req
+        .ttl_seconds
+        .unwrap_or(DEFAULT_ADMISSION_INVITE_TTL_SECONDS);
+    if !(1..=MAX_ADMISSION_INVITE_USES).contains(&max_uses)
+        || !(MIN_ADMISSION_INVITE_TTL_SECONDS..=MAX_ADMISSION_INVITE_TTL_SECONDS)
+            .contains(&ttl_seconds)
+    {
+        return admission_err_response(
+            &state,
+            StatusCode::BAD_REQUEST,
+            ErrorCode::AdmissionInviteMalformed,
+        );
+    }
+
+    if !steward_can_issue_role(&roles, target_role) {
+        return admission_err_response(
+            &state,
+            StatusCode::FORBIDDEN,
+            ErrorCode::RelayChannelAclDenied,
+        );
+    }
+
+    let now = state.clock.now_unix();
+    let _write_guard = state.audit_log_write_lock.lock().await;
+    let mut tx = match state.pool.begin_write_tx().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            drop(_write_guard);
+            return admission_err_response(
+                &state,
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            );
+        }
+    };
+
+    let issued = match issue_invite_in_tx(
+        &mut tx,
+        &caller_pk,
+        &state.relay_host,
+        target_role,
+        max_uses,
+        ttl_seconds,
+        "STEWARD_INVITE_ISSUED",
+        now,
+        state.entropy.as_ref(),
+        "admission-issue",
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            let status = match err.code {
+                ErrorCode::AdmissionInviteMalformed => StatusCode::BAD_REQUEST,
+                ErrorCode::RelayRateLimited => StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::RelayMembershipDenied | ErrorCode::RelayChannelAclDenied => {
+                    StatusCode::FORBIDDEN
+                }
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            return admission_err_response(&state, status, err.code);
+        }
+    };
+
+    if tx.commit().await.is_err() {
+        drop(_write_guard);
+        return admission_err_response(
+            &state,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        );
+    }
+    drop(_write_guard);
+
+    let payload = serde_json::json!({
+        "invite_code": issued.invite_code.as_str(),
+        "code_sha256": issued.code_sha256.as_str(),
+        "target_role": issued.target_role,
+        "max_uses": issued.max_uses,
+        "expires_at_unix": issued.expires_at_unix,
+        "invite_uri": issued.invite_uri.as_str(),
+    });
+    drop(issued);
+
+    attach_admission_security_headers((StatusCode::CREATED, Json(payload)).into_response())
+}
+
+/// Steward HTTP invite revocation (`DELETE /api/v1/admission/invites/{code_sha256}`, `ARCH-M2S2B-001` §2.3).
+async fn admission_revoke_invite_handler(
+    State(state): State<Arc<RelayAppState>>,
+    Path(code_sha256): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let expected_path = format!("/api/v1/admission/invites/{code_sha256}");
+    let (caller_pk, roles) = match authenticate_nip98_for_origin_with_payload_code(
+        &headers,
+        &state,
+        &state.relay_https_origin,
+        "DELETE",
+        &expected_path,
+        None,
+        ErrorCode::RelayAuthChallengeFailed,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            record_nip98_auth_err(&state, "relay-server::admission", err.0);
+            return attach_admission_security_headers(err.into_response());
+        }
+    };
+
+    if !roles.iter().any(|r| r.is_steward()) {
+        return admission_err_response(
+            &state,
+            StatusCode::FORBIDDEN,
+            ErrorCode::RelayChannelAclDenied,
+        );
+    }
+
+    if !is_canonical_hex64(&code_sha256) {
+        return admission_err_response(
+            &state,
+            StatusCode::BAD_REQUEST,
+            ErrorCode::AdmissionInviteMalformed,
+        );
+    }
+
+    let now = state.clock.now_unix();
+    let _write_guard = state.audit_log_write_lock.lock().await;
+    let mut tx = match state.pool.begin_write_tx().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            drop(_write_guard);
+            return admission_err_response(
+                &state,
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            );
+        }
+    };
+
+    match revoke_invite_in_tx(
+        &mut tx,
+        &caller_pk,
+        &roles,
+        &code_sha256,
+        now,
+        "admission-revoke",
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(RevokeInviteError::NotFoundOrAlreadyRevoked) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return admission_err_response(
+                &state,
+                StatusCode::NOT_FOUND,
+                ErrorCode::AdmissionInviteInvalid,
+            );
+        }
+        Err(RevokeInviteError::Forbidden) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return admission_err_response(
+                &state,
+                StatusCode::FORBIDDEN,
+                ErrorCode::RelayChannelAclDenied,
+            );
+        }
+        Err(RevokeInviteError::DbUnavailable) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return admission_err_response(
+                &state,
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            );
+        }
+    }
+
+    if tx.commit().await.is_err() {
+        drop(_write_guard);
+        return admission_err_response(
+            &state,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        );
+    }
+    drop(_write_guard);
+
+    attach_admission_security_headers(
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "revoked": true,
+                "code_sha256": code_sha256,
+            })),
+        )
+            .into_response(),
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -6736,7 +7439,7 @@ mod tests {
     }
 
     #[test]
-    fn cr_p4s5_09_sqlite_and_postgres_0001_0002_migrations_have_verbatim_9_table_9_index_parity() {
+    fn cr_p4s5_09_sqlite_and_postgres_0001_0003_migrations_have_verbatim_11_table_10_index_parity() {
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -6749,6 +7452,10 @@ mod tests {
             repo_root.join("migrations/relay_sqlite/0002_handles_profiles_and_zaps.sql"),
         )
         .unwrap();
+        let sqlite_0003 = std::fs::read_to_string(
+            repo_root.join("migrations/relay_sqlite/0003_admission_invites.sql"),
+        )
+        .unwrap();
         let pg_0001 = std::fs::read_to_string(
             repo_root.join("migrations/relay_postgres/0001_initial_schema.sql"),
         )
@@ -6757,9 +7464,13 @@ mod tests {
             repo_root.join("migrations/relay_postgres/0002_handles_profiles_and_zaps.sql"),
         )
         .unwrap();
+        let pg_0003 = std::fs::read_to_string(
+            repo_root.join("migrations/relay_postgres/0003_admission_invites.sql"),
+        )
+        .unwrap();
 
-        let sqlite_combined = format!("{sqlite_0001}\n{sqlite_0002}");
-        let pg_combined = format!("{pg_0001}\n{pg_0002}");
+        let sqlite_combined = format!("{sqlite_0001}\n{sqlite_0002}\n{sqlite_0003}");
+        let pg_combined = format!("{pg_0001}\n{pg_0002}\n{pg_0003}");
 
         let sqlite_schema = parse_migration_ddl(&sqlite_combined);
         let pg_schema = parse_migration_ddl(&pg_combined);
@@ -6774,6 +7485,8 @@ mod tests {
             "community_handles",
             "released_handle_cooldowns",
             "zap_receipt_payments",
+            "admission_invites",
+            "admission_invite_claims",
         ]
         .into_iter()
         .map(String::from)
@@ -6788,6 +7501,7 @@ mod tests {
             "idx_community_handles_pubkey",
             "idx_released_cooldowns_confusable",
             "idx_zap_receipt_payments_target",
+            "idx_admission_invites_expires",
         ]
         .into_iter()
         .map(String::from)
@@ -6800,7 +7514,7 @@ mod tests {
         assert_eq!(sqlite_schema.indexes, expected_indexes);
         assert_eq!(pg_schema.indexes, expected_indexes);
 
-        // Column names & NOT NULL parity across all 9 tables (including 0002 ALTER TABLE column!)
+        // Column names & NOT NULL parity across all 11 tables (including 0002 ALTER TABLE & 0003 admission!)
         for table in &expected_tables {
             assert_eq!(
                 sqlite_schema.tables.get(table),
@@ -6820,6 +7534,22 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c == "PRIMARY KEY (artifact_type, artifact_id)")
+        );
+        assert!(
+            pg_schema
+                .table_constraints
+                .get("admission_invite_claims")
+                .unwrap()
+                .iter()
+                .any(|c| c == "PRIMARY KEY (code_sha256, claimant_pubkey)")
+        );
+        assert!(
+            pg_schema
+                .table_constraints
+                .get("admission_invite_claims")
+                .unwrap()
+                .iter()
+                .any(|c| c == "FOREIGN KEY (code_sha256) REFERENCES admission_invites(code_sha256)")
         );
 
         // Zero SQLite-only syntax in PostgreSQL migrations (strip string literals so `'blob'` in CHECK doesn't match `BLOB` type!)
@@ -6858,6 +7588,12 @@ mod tests {
             "CHECK (profile_slot IN ('personal', 'shop'))",
             "CHECK (status IN ('reserved_pending_backup', 'active'))",
             "CHECK (amount_msat > 0)",
+            "CHECK (length(code_sha256) = 64)",
+            "CHECK (target_role IN ( 'probation_member', 'neighbor', 'program_member', 'verified_merchant', 'educator' ))",
+            "CHECK (expires_at_unix > issued_at_unix)",
+            "CHECK (max_uses >= 1 AND max_uses <= 100)",
+            "CHECK (uses >= 0 AND uses <= max_uses)",
+            "CHECK (revoked IN (0, 1))",
             "payload BYTEA NOT NULL",
         ] {
             assert!(

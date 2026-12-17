@@ -23,6 +23,7 @@ serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
 subtle.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 core-custody = { path = "../../crates/core-custody", features = ["test-fast-kdf"] }

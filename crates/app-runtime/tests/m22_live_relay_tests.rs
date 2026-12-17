@@ -8,7 +8,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
-use adapter_admission::AdmissionAdapter;
 use adapter_blossom_security::strip_image_metadata_strict;
 use adapter_relay_sync::{
     http_client::{
@@ -35,15 +34,9 @@ use app_runtime::{
     RuntimeCommand, RuntimeCommandResponse, SyncActiveCommunityResponseDto, SyncConnectivity,
     SyncStatusDto, UploadBlossomImageResponseDto,
 };
-use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-    routing::{get, post},
-    Json, Router,
-};
-use core_custody::{verify_nostr_event_signature, SeparatedKeyVault};
-use core_ports::{AdmissionPort, ClockPort};
+use axum::{http::StatusCode, routing::get, Router};
+use core_custody::SeparatedKeyVault;
+use core_ports::ClockPort;
 use core_protocol_engine::nip42::RelayBootConfig;
 use core_redaction::{classify_forbidden_key, scrub_text_value, RedactionClass, REDACTED_TOKEN};
 use core_types::{
@@ -1145,57 +1138,8 @@ async fn neg_m22_02_nip11_validation_collision_blossom_pin_and_7field_injection(
 }
 
 // =========================================================================
-// NEG-M22-03: Admission Redeem, NIP-42 Skew/Mismatch, CLOSED Purge, Inbound DoS & Epoch Cancel
+// NEG-M22-03 & NEG-M22B-06: Real Relay Admission Redeem, NIP-42 Skew, CLOSED Purge, Inbound DoS & Epoch Cancel
 // =========================================================================
-
-struct MockAdmissionEndpointState {
-    admission: AdmissionAdapter,
-    relay_state: Arc<RelayAppState>,
-    canonical_wss: String,
-    clock: Arc<VirtualClock>,
-}
-
-async fn mock_admission_redeem_handler(
-    State(st): State<Arc<MockAdmissionEndpointState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    let Some(auth_raw) = headers.get("x-nostr-auth").and_then(|v| v.to_str().ok()) else {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":"ADMISSION_INVITE_INVALID"})));
-    };
-    let Ok(auth_ev) = serde_json::from_str::<NostrEventEnvelope>(auth_raw) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"ADMISSION_INVITE_INVALID"})));
-    };
-    if auth_ev.kind != 27235 || verify_nostr_event_signature(&auth_ev, "t-adm-sig").is_err() {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":"ADMISSION_INVITE_INVALID"})));
-    }
-    let code = body
-        .get("invite_code")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    match st.admission.redeem_invite(
-        &st.canonical_wss,
-        &auth_ev.pubkey,
-        code,
-        st.clock.now_unix(),
-    ) {
-        Ok(res) => {
-            let _ = st
-                .relay_state
-                .upsert_member(&auth_ev.pubkey, &[res.role], &[], false, "t-adm-up")
-                .await;
-            (StatusCode::OK, Json(serde_json::json!({ "role": res.role })))
-        }
-        Err(err) if err.code == ErrorCode::AdmissionRateLimited => (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({"error": "ADMISSION_RATE_LIMITED"})),
-        ),
-        Err(_) => (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "ADMISSION_INVITE_INVALID"})),
-        ),
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn neg_m22_03_admission_redeem_closed_purge_inbound_dos_and_epoch_cancel() {
@@ -1217,37 +1161,28 @@ async fn neg_m22_03_admission_redeem_closed_purge_inbound_dos_and_epoch_cancel()
         .await
         .unwrap();
 
-    let admission = AdmissionAdapter::new(rng.clone());
-    admission
-        .register_community_metadata(canonical_wss, vec![], vec!["general".to_string()], "t-meta")
-        .unwrap();
-    let single_use_code = admission
-        .issue_invite_code(
-            canonical_wss,
+    // Issue real single-use Neighbor invite through `services/relay-server` (ZERO mock routes!)
+    let issued_invite = relay_state
+        .issue_admission_invite_for_steward(
             owner.nostr_pubkey_hex64(),
             CommunityRole::Neighbor,
             1,
-            None,
-            clock.now_unix(),
+            3_600,
             "t-issue",
         )
+        .await
         .unwrap();
+    let single_use_code = issued_invite.invite_code.clone();
 
-    let adm_state = Arc::new(MockAdmissionEndpointState {
-        admission,
-        relay_state: relay_state.clone(),
-        canonical_wss: canonical_wss.to_string(),
-        clock: clock.clone(),
-    });
-    let app = build_router(relay_state.clone()).merge(
-        Router::new()
-            .route("/api/v1/admission/redeem", post(mock_admission_redeem_handler))
-            .with_state(adm_state),
-    );
+    let app = build_router(relay_state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
 
     let transport = Arc::new(LoopbackLiveTransport::new());
@@ -1272,7 +1207,7 @@ async fn neg_m22_03_admission_redeem_closed_purge_inbound_dos_and_epoch_cancel()
         .provision_native_account(rng.as_ref(), "123456", "t-mem1")
         .unwrap();
 
-    // 1. Valid single-use invite redeems & joins live!
+    // 1. Valid single-use invite redeems against REAL `POST /api/v1/admission/redeem` & immediately syncs over NIP-42 WS!
     let join_ok: JoinCommunityLiveResponseDto = match rt1.execute_command(
         RuntimeCommand::JoinCommunityLive {
             relay_url: canonical_wss.to_string(),
@@ -1285,14 +1220,47 @@ async fn neg_m22_03_admission_redeem_closed_purge_inbound_dos_and_epoch_cancel()
         other => panic!("expected live invite join Ok, got {other:?}"),
     };
     assert!(join_ok.admitted_live);
+    assert_eq!(join_ok.role, CommunityRole::Neighbor);
+
+    // 1b. Newly admitted member publishes a Townsquare note & syncs live via NIP-42 AUTH + EVENT/REQ!
+    let live_post: NostrEventEnvelope = match rt1.execute_command(
+        RuntimeCommand::PublishTownsquarePost {
+            scope: RelayScope::LocalCommunity,
+            channel_h: "general".to_string(),
+            content: "Hello community after real admission redeem!".to_string(),
+            discount_percent: None,
+            origin_scope: None,
+        },
+        "t-live-post-after-adm",
+    ) {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected post sign Ok after admission, got {other:?}"),
+    };
+    let live_sync: SyncActiveCommunityResponseDto = match rt1.execute_command(
+        RuntimeCommand::SyncActiveCommunity {
+            include_public_international: false,
+            flush_outbox_first: true,
+        },
+        "t-live-sync-after-adm",
+    ) {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected live flush+sync Ok after admission, got {other:?}"),
+    };
+    assert_eq!(live_sync.flushed_outbox_count, 1);
+    assert!(rt1
+        .query_townsquare_feed(RelayScope::LocalCommunity)
+        .iter()
+        .any(|e| e.id == live_post.id));
 
     // 2. Second member replaying same single-use invite -> uniform ADMISSION_INVITE_INVALID, 6th fail -> ADMISSION_RATE_LIMITED!
+    //    Advance VirtualClock by 1s per retry (`QA-M22B-02`) so every retry carries a fresh `kind:27235` event ID!
     let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
         .with_network_transport(transport.clone());
     let _member2_pk = rt2
         .provision_native_account(rng.as_ref(), "123456", "t-mem2")
         .unwrap();
     for attempt in 1..=5 {
+        clock.advance_seconds(1);
         match rt2.execute_command(
             RuntimeCommand::JoinCommunityLive {
                 relay_url: canonical_wss.to_string(),
@@ -1307,6 +1275,7 @@ async fn neg_m22_03_admission_redeem_closed_purge_inbound_dos_and_epoch_cancel()
             other => panic!("attempt {attempt}: expected ADMISSION_INVITE_INVALID, got {other:?}"),
         }
     }
+    clock.advance_seconds(1);
     match rt2.execute_command(
         RuntimeCommand::JoinCommunityLive {
             relay_url: canonical_wss.to_string(),
