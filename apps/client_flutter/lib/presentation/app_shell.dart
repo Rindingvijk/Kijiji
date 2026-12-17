@@ -68,6 +68,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   WalletOperationResult? _lastWalletOperation;
   SyncStatusDto? _syncStatus;
   bool _isSyncing = false;
+  bool _syncPendingAgain = false;
   final Set<String> _savedPostIds = <String>{};
   final Set<String> _rsvpEventIds = <String>{};
   final TextEditingController _marketSearchController = TextEditingController();
@@ -91,9 +92,37 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       final SyncStatusDto status = await widget.facade.querySyncStatus();
       if (!mounted) return;
       setState(() => _syncStatus = status);
+      final bool hasLiveRelay = status.activeRelayUrl.trim().isNotEmpty &&
+          !AppRuntimeFacade.isPlaceholderRelayUrl(status.activeRelayUrl);
+      if (widget.facade.isLiveNetworkEnabled &&
+          widget.initialConnectivity != ConnectivityState.offline &&
+          hasLiveRelay) {
+        _handleSyncRefresh().ignore();
+      }
     } on Object {
       // Ignore if facade is locked, uninitialized, or disposed in a test double.
     }
+  }
+
+  void _triggerPostPublishSync() {
+    if (!mounted ||
+        !widget.facade.isLiveNetworkEnabled ||
+        widget.initialConnectivity == ConnectivityState.offline) {
+      return;
+    }
+    final String activeRelay =
+        (_syncStatus?.activeRelayUrl ?? '').trim().isNotEmpty
+            ? _syncStatus!.activeRelayUrl
+            : widget.facade.loadActiveCommunity().relayUrl;
+    if (activeRelay.trim().isEmpty ||
+        AppRuntimeFacade.isPlaceholderRelayUrl(activeRelay)) {
+      return;
+    }
+    if (_isSyncing) {
+      _syncPendingAgain = true;
+      return;
+    }
+    _handleSyncRefresh().ignore();
   }
 
   SyncStatusDto? _effectiveSyncStatus() {
@@ -112,7 +141,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   }
 
   Future<void> _handleSyncRefresh() async {
-    if (_isSyncing) return;
+    if (_isSyncing) {
+      _syncPendingAgain = true;
+      return;
+    }
     setState(() => _isSyncing = true);
     try {
       final SyncActiveCommunityResultDto res =
@@ -151,6 +183,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     } on Object {
       if (!mounted) return;
       setState(() => _isSyncing = false);
+    } finally {
+      if (mounted && !_isSyncing && _syncPendingAgain) {
+        _syncPendingAgain = false;
+        _handleSyncRefresh().ignore();
+      }
     }
   }
 
@@ -567,7 +604,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         ),
         const SizedBox(height: 4),
         Text(
-          '${snapshot.completedLessons} of ${snapshot.totalLessons} lessons completed · ${snapshot.classroomProgressPercent}%',
+          (widget.facade.isLiveCommunityMode && snapshot.totalLessons == 0)
+              ? 'No lessons published yet'
+              : '${snapshot.completedLessons} of ${snapshot.totalLessons} lessons completed · ${snapshot.classroomProgressPercent}%',
           key: const Key('classroom_progress_label'),
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
@@ -1373,6 +1412,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             onOpenClassroom: () {
               final List<ClassroomTrackItem> tracks =
                   widget.facade.loadClassroomTracks();
+              if (tracks.isEmpty) {
+                setState(() => _activeTab = AppTab.classroom);
+                return;
+              }
               final ClassroomTrackItem target = tracks.firstWhere(
                 (ClassroomTrackItem t) => t.id == 'lesson_4',
                 orElse: () => tracks.first,
@@ -1384,6 +1427,58 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           ),
         );
       case AppTab.market:
+        final List<MarketProductItem> marketListings =
+            widget.facade.loadMarketListings();
+        final List<MarketMerchantItem> marketMerchants =
+            widget.facade.loadMarketMerchants();
+        if (widget.facade.isLiveCommunityMode &&
+            _marketSection == MarketSection.products &&
+            marketListings.isEmpty) {
+          return RefreshIndicator(
+            key: const Key('kijiji_pull_to_refresh'),
+            color: KijijiTokens.accentBitcoin,
+            onRefresh: _handleSyncRefresh,
+            child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(16, 24, 16, 116),
+              children: <Widget>[
+                EmptyStateStickerView(
+                  key: const Key('market_products_live_empty_state'),
+                  assetPath: 'assets/stickers/discounts_empty.png',
+                  title: 'No market listings yet',
+                  subtitle:
+                      'Local products and neighbor offers will appear here once published. Tap + to add the first listing.',
+                  ctaLabel: 'Refresh',
+                  onCtaPressed: () => _handleSyncRefresh().ignore(),
+                ),
+              ],
+            ),
+          );
+        }
+        if (widget.facade.isLiveCommunityMode &&
+            _marketSection == MarketSection.merchants &&
+            marketMerchants.isEmpty) {
+          return RefreshIndicator(
+            key: const Key('kijiji_pull_to_refresh'),
+            color: KijijiTokens.accentBitcoin,
+            onRefresh: _handleSyncRefresh,
+            child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(16, 24, 16, 116),
+              children: <Widget>[
+                EmptyStateStickerView(
+                  key: const Key('market_merchants_live_empty_state'),
+                  assetPath: 'assets/stickers/discounts_empty.png',
+                  title: 'No verified merchants yet',
+                  subtitle:
+                      'Verified community shops accepting instant Bitcoin will appear here once added.',
+                  ctaLabel: 'Refresh',
+                  onCtaPressed: () => _handleSyncRefresh().ignore(),
+                ),
+              ],
+            ),
+          );
+        }
         return RefreshIndicator(
           key: const Key('kijiji_pull_to_refresh'),
           color: KijijiTokens.accentBitcoin,
@@ -1392,8 +1487,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             section: _marketSection,
             searchQuery: _marketQuery,
             snapshot: snapshot,
-            products: widget.facade.loadMarketListings(),
-            merchants: widget.facade.loadMarketMerchants(),
+            products: marketListings,
+            merchants: marketMerchants,
+            isLiveCommunityMode: widget.facade.isLiveCommunityMode,
             onPayProduct: (MarketProductItem item) {
               final UserProfileModel? merchantProfile =
                   item.merchantPubkey != null
@@ -1431,8 +1527,32 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           ),
         );
       case AppTab.classroom:
+        final List<ClassroomTrackItem> classroomTracks =
+            widget.facade.loadClassroomTracks();
+        if (classroomTracks.isEmpty && widget.facade.isLiveCommunityMode) {
+          return RefreshIndicator(
+            key: const Key('kijiji_pull_to_refresh'),
+            color: KijijiTokens.accentBitcoin,
+            onRefresh: _handleSyncRefresh,
+            child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(16, 24, 16, 116),
+              children: <Widget>[
+                EmptyStateStickerView(
+                  key: const Key('classroom_live_empty_state'),
+                  assetPath: 'assets/stickers/townsquare_empty.png',
+                  title: 'No lessons published yet',
+                  subtitle:
+                      'Community lessons will appear here as soon as your educators publish them.',
+                  ctaLabel: 'Refresh',
+                  onCtaPressed: () => _handleSyncRefresh().ignore(),
+                ),
+              ],
+            ),
+          );
+        }
         return ClassroomTabBody(
-          tracks: widget.facade.loadClassroomTracks(),
+          tracks: classroomTracks,
           onOpenTrack: (ClassroomTrackItem lesson) =>
               _openClassroomLessonSheet(context, lesson),
         );
@@ -1620,7 +1740,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       context: context,
       facade: widget.facade,
       initialShopTab: initialShopTab,
-      onStateChanged: () => setState(() {}),
+      onStateChanged: () {
+        if (!mounted) return;
+        setState(() {});
+        _triggerPostPublishSync();
+      },
     ).ignore();
   }
 
@@ -1888,7 +2012,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     openCommunityRelaysPage(
       context: context,
       facade: widget.facade,
-      onCommunityChanged: () => setState(() {}),
+      onCommunityChanged: () {
+        if (!mounted) return;
+        setState(() {});
+        _loadInitialSyncStatus().ignore();
+      },
       initialInviteCode: initialInviteCode,
       initialRelayUrl: initialRelayUrl,
       suggestedCommunityName: suggestedCommunityName,
@@ -1903,7 +2031,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       context: context,
       facade: widget.facade,
       initialPeerPubkey: initialPeerPubkey,
-      onMessageSent: () => setState(() {}),
+      onMessageSent: () {
+        if (!mounted) return;
+        setState(() {});
+        _triggerPostPublishSync();
+      },
       onOpenBackupKit: () =>
           _openSovereignBackupSheet(context, widget.facade.loadHomeSnapshot()),
       onPayPaymentRequest: ({
@@ -2086,6 +2218,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             _townsquareScope = targetScope;
             _townsquareFilter = TownsquareFilter.all;
           });
+          _triggerPostPublishSync();
         }
         return res;
       },
@@ -2126,6 +2259,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             _marketQuery = '';
             _marketSearchController.clear();
           });
+          _triggerPostPublishSync();
         }
         return res;
       },

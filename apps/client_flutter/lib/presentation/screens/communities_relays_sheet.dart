@@ -8,6 +8,9 @@
 ///
 /// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi`, `lib/core/security/`, or `rust_ffi_runtime_facade.dart`.
 
+import 'dart:convert' show utf8;
+import 'dart:typed_data' show Uint8List;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
@@ -92,8 +95,17 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
   );
   final TextEditingController _publicRelayController = TextEditingController();
 
-  bool _showCustomServerAddress = false;
+  bool get _useLiveMode =>
+      widget.facade.isLiveNetworkEnabled || widget.facade.isLiveCommunityMode;
+
+  late bool _showCustomServerAddress = _useLiveMode ||
+      (widget.initialRelayUrl != null &&
+          widget.initialRelayUrl!.trim().isNotEmpty);
   CommunitySummaryModel? _closedPreview;
+  Nip11CommunityPreviewDto? _livePreview;
+  Uint8List? _pendingLiveInviteUtf8;
+  bool _isPreviewingLive = false;
+  bool _isJoiningLive = false;
   String? _communityBanner;
   String? _communityTraceId;
   bool _communityIsError = false;
@@ -103,13 +115,222 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
   bool _relayIsError = false;
   bool _syncingNow = false;
 
+  bool get _isCommunityBusy => _isPreviewingLive || _isJoiningLive;
+
   @override
   void dispose() {
+    _wipePendingLiveInvite();
     _inviteCodeController.clear();
     _inviteCodeController.dispose();
+    _communityRelayController.clear();
     _communityRelayController.dispose();
     _publicRelayController.dispose();
     super.dispose();
+  }
+
+  void _wipePendingLiveInvite() {
+    AppRuntimeFacade.zeroizeByteBuffer(_pendingLiveInviteUtf8);
+    _pendingLiveInviteUtf8 = null;
+  }
+
+  static ParsedCommunityInviteUri? _parseLiveRelayOrUriInput(String rawInput) {
+    final String clean = rawInput.trim();
+    if (clean.isEmpty) return null;
+    if (clean.contains('://')) {
+      return parseCommunityInviteUri(clean);
+    }
+    if (clean.contains(' ') || clean.contains('\t')) {
+      return null;
+    }
+    return parseCommunityInviteUri('wss://$clean');
+  }
+
+  String _friendlyLiveCommunityError(RuntimeCommandException err) {
+    switch (err.errorCode) {
+      case 'RELAY_UNREACHABLE':
+        return "Couldn't reach this community. Check your internet connection and the address.";
+      case 'ADMISSION_RATE_LIMITED':
+        return 'Too many attempts. Please wait a few minutes.';
+      case 'ADMISSION_INVITE_INVALID':
+        return "That invite couldn't be used. Ask for a fresh one and try again.";
+      default:
+        return err.message.trim().isNotEmpty
+            ? '${err.message} (${err.errorCode})'
+            : "Couldn't verify this community right now. Check the address and try again.";
+    }
+  }
+
+  ParsedCommunityInviteUri? _extractLiveAddressAndInvite() {
+    final String rawRelay = _communityRelayController.text.trim();
+    final String rawInvite = _inviteCodeController.text.trim();
+
+    if (rawRelay.toLowerCase().startsWith('nostr+community://')) {
+      return parseCommunityInviteUri(rawRelay);
+    }
+    if (rawRelay.isEmpty &&
+        rawInvite.toLowerCase().startsWith('nostr+community://')) {
+      return parseCommunityInviteUri(rawInvite);
+    }
+    return _parseLiveRelayOrUriInput(rawRelay);
+  }
+
+  Future<void> _previewInviteLive() async {
+    if (_isCommunityBusy) return;
+    final ParsedCommunityInviteUri? parsed = _extractLiveAddressAndInvite();
+    if (parsed == null) {
+      setState(() {
+        _livePreview = null;
+        _closedPreview = null;
+        _communityBanner =
+            'Enter a valid community address (for example relay.yourcommunity.org) or paste a nostr+community:// link.';
+        _communityTraceId = null;
+        _communityIsError = true;
+      });
+      return;
+    }
+
+    // Auto-split nostr+community:// URI and strip ?invite=... from visible address box.
+    _communityRelayController.text = parsed.canonicalWssUrl;
+    if (parsed.inviteCodeUtf8 != null && parsed.inviteCodeUtf8!.isNotEmpty) {
+      _wipePendingLiveInvite();
+      _pendingLiveInviteUtf8 = parsed.inviteCodeUtf8;
+      if (_inviteCodeController.text
+          .trim()
+          .toLowerCase()
+          .startsWith('nostr+community://')) {
+        _inviteCodeController.clear();
+      }
+    }
+
+    setState(() {
+      _isPreviewingLive = true;
+      _communityBanner = null;
+      _communityTraceId = null;
+      _communityIsError = false;
+    });
+
+    try {
+      final Nip11CommunityPreviewDto preview =
+          await widget.facade.fetchCommunityNip11Preview(parsed.canonicalWssUrl);
+      if (!mounted) return;
+      setState(() {
+        _isPreviewingLive = false;
+        _livePreview = preview;
+        _closedPreview = null;
+        _communityBanner = null;
+        _communityTraceId = null;
+        _communityIsError = false;
+      });
+    } on RuntimeCommandException catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _isPreviewingLive = false;
+        _livePreview = null;
+        _communityBanner = _friendlyLiveCommunityError(err);
+        _communityTraceId = err.traceId;
+        _communityIsError = true;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _isPreviewingLive = false;
+        _livePreview = null;
+        _communityBanner =
+            "Couldn't reach this community. Check your internet connection and the address.";
+        _communityTraceId = null;
+        _communityIsError = true;
+      });
+    }
+  }
+
+  Future<void> _joinCommunityLive() async {
+    if (_isCommunityBusy) return;
+    final ParsedCommunityInviteUri? parsed = _extractLiveAddressAndInvite();
+    final String? targetWssUrl =
+        parsed?.canonicalWssUrl ?? _livePreview?.canonicalWssUrl;
+    if (targetWssUrl == null || targetWssUrl.isEmpty) {
+      setState(() {
+        _communityBanner =
+            'Enter a valid community address (for example relay.yourcommunity.org) or paste a nostr+community:// link.';
+        _communityTraceId = null;
+        _communityIsError = true;
+      });
+      return;
+    }
+
+    _communityRelayController.text = targetWssUrl;
+
+    Uint8List? inviteBytes;
+    final String typedInvite = _inviteCodeController.text.trim();
+    if (typedInvite.isNotEmpty &&
+        !typedInvite.toLowerCase().startsWith('nostr+community://')) {
+      inviteBytes = Uint8List.fromList(utf8.encode(typedInvite));
+      _inviteCodeController.clear();
+      _wipePendingLiveInvite();
+      parsed?.wipeInviteBytes();
+    } else if (parsed?.inviteCodeUtf8 != null &&
+        parsed!.inviteCodeUtf8!.isNotEmpty) {
+      inviteBytes = parsed.inviteCodeUtf8;
+      if (typedInvite.toLowerCase().startsWith('nostr+community://')) {
+        _inviteCodeController.clear();
+      }
+      _wipePendingLiveInvite();
+    } else if (_pendingLiveInviteUtf8 != null &&
+        _pendingLiveInviteUtf8!.isNotEmpty) {
+      inviteBytes = _pendingLiveInviteUtf8;
+      _pendingLiveInviteUtf8 = null;
+    }
+
+    setState(() {
+      _isJoiningLive = true;
+      _communityBanner = null;
+      _communityTraceId = null;
+      _communityIsError = false;
+    });
+
+    try {
+      Nip11CommunityPreviewDto? preview = _livePreview;
+      if (preview == null ||
+          preview.canonicalWssUrl.toLowerCase() != targetWssUrl.toLowerCase()) {
+        preview = await widget.facade.fetchCommunityNip11Preview(targetWssUrl);
+        if (!mounted) return;
+        setState(() => _livePreview = preview);
+      }
+      final JoinCommunityLiveResultDto joined =
+          await widget.facade.joinCommunityLive(
+        relayUrl: preview.canonicalWssUrl,
+        inviteCodeUtf8: inviteBytes,
+        expectedBlossomUrl: preview.blossomUrl,
+      );
+      if (!mounted) return;
+      setState(() {
+        _isJoiningLive = false;
+        _communityBanner = 'Joined ${joined.communityName}.';
+        _communityTraceId = null;
+        _communityIsError = false;
+      });
+      widget.onCommunityChanged();
+      _syncNow().ignore();
+    } on RuntimeCommandException catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _isJoiningLive = false;
+        _communityBanner = _friendlyLiveCommunityError(err);
+        _communityTraceId = err.traceId;
+        _communityIsError = true;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _isJoiningLive = false;
+        _communityBanner =
+            "Couldn't reach this community. Check your internet connection and the address.";
+        _communityTraceId = null;
+        _communityIsError = true;
+      });
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(inviteBytes);
+    }
   }
 
   Future<void> _syncNow() async {
@@ -150,6 +371,10 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
   }
 
   void _previewInvite() {
+    if (_useLiveMode) {
+      _previewInviteLive().ignore();
+      return;
+    }
     final String code = _inviteCodeController.text.trim();
     final CommunitySummaryModel preview =
         widget.facade.previewClosedCommunityByInvite(
@@ -165,6 +390,10 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
   }
 
   void _switchCommunityWithInvite() {
+    if (_useLiveMode) {
+      _joinCommunityLive().ignore();
+      return;
+    }
     final String code = _inviteCodeController.text.trim();
     String relayUrl = _communityRelayController.text.trim();
     if (!_showCustomServerAddress && widget.initialRelayUrl == null) {
@@ -327,6 +556,11 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
   }
 
   Widget _buildMyCommunityCard(CommunitySummaryModel active) {
+    final bool hasJoinedLive = !_useLiveMode ||
+        (active.isJoined &&
+            active.relayUrl.trim().isNotEmpty &&
+            !AppRuntimeFacade.isPlaceholderRelayUrl(active.relayUrl));
+
     return BorderlessCard(
       key: const Key('my_community_active_card'),
       padding: const EdgeInsets.all(16),
@@ -358,7 +592,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      active.name,
+                      hasJoinedLive ? active.name : 'No community joined yet',
                       key: const Key('active_community_title'),
                       style: const TextStyle(
                         fontSize: 17,
@@ -371,48 +605,63 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: <Widget>[
-              Container(
-                key: Key('active_community_badge_${active.id}'),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                decoration: BoxDecoration(
-                  color: KijijiTokens.surfaceEspresso,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: const Text(
-                  'Active',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w800,
-                    color: KijijiTokens.accentBitcoin,
+          if (hasJoinedLive) ...<Widget>[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: <Widget>[
+                Container(
+                  key: Key('active_community_badge_${active.id}'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.surfaceEspresso,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: const Text(
+                    'Active',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.accentBitcoin,
+                    ),
                   ),
                 ),
-              ),
-              _infoPill('~${active.approxMemberCount} neighbors'),
-              _infoPill('${active.verifiedMerchantCount} local shops'),
-              _infoPill(active.localCurrency),
-            ],
-          ),
-          const SizedBox(height: 12),
-          const Text(
-            'Your lessons, local market, community feed, and weather all follow your active community.',
-            style: TextStyle(
-              fontSize: 13,
-              height: 1.4,
-              color: KijijiTokens.inkSecondary,
+                if (!_useLiveMode || active.approxMemberCount > 0)
+                  _infoPill('~${active.approxMemberCount} neighbors'),
+                if (!_useLiveMode || active.verifiedMerchantCount > 0)
+                  _infoPill('${active.verifiedMerchantCount} local shops'),
+                _infoPill(active.localCurrency),
+              ],
             ),
-          ),
+            const SizedBox(height: 12),
+            const Text(
+              'Your lessons, local market, community feed, and weather all follow your active community.',
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.4,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+          ] else ...<Widget>[
+            const SizedBox(height: 12),
+            const Text(
+              'Enter your community address and invite code below to join your local community.',
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.4,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+          ],
         ],
       ),
     );
   }
 
   Widget _buildSwitchCommunityCard() {
+    final bool liveMode = _useLiveMode;
     return BorderlessCard(
       key: const Key('switch_community_card'),
       padding: const EdgeInsets.all(16),
@@ -426,13 +675,13 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                 width: 42,
                 height: 42,
                 fit: BoxFit.contain,
-                semanticLabel: 'Switch Community',
+                semanticLabel: liveMode ? 'Join Community' : 'Switch Community',
               ),
               const SizedBox(width: 10),
-              const Expanded(
+              Expanded(
                 child: Text(
-                  'Switch Community',
-                  style: TextStyle(
+                  liveMode ? 'Join or Switch Community' : 'Switch Community',
+                  style: const TextStyle(
                     fontSize: 15.5,
                     fontWeight: FontWeight.w800,
                     color: KijijiTokens.inkPrimary,
@@ -442,9 +691,11 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             ],
           ),
           const SizedBox(height: 8),
-          const Text(
-            'Visiting or moving? Ask a local member or merchant for an invite code. Your messages, posts, and wallet history always stay safely saved on your device — you simply pause participating in your previous community until you switch back.',
-            style: TextStyle(
+          Text(
+            liveMode
+                ? 'Enter your community address (or paste a nostr+community:// invite link) and invite code to preview and join.'
+                : 'Visiting or moving? Ask a local member or merchant for an invite code. Your messages, posts, and wallet history always stay safely saved on your device — you simply pause participating in your previous community until you switch back.',
+            style: const TextStyle(
               fontSize: 12.5,
               height: 1.42,
               color: KijijiTokens.inkSecondary,
@@ -470,68 +721,64 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             ),
           ],
           const SizedBox(height: 12),
-          TextField(
-            key: const Key('community_invite_code_input'),
-            controller: _inviteCodeController,
-            autocorrect: false,
-            enableSuggestions: false,
-            scrollPadding: _keyboardSafeScrollPadding,
-            decoration: InputDecoration(
-              labelText: 'Invite Code',
-              hintText: widget.facade.supportsDemoBackupUnlock
-                  ? 'Demo code: KIJIJI-KILIFI-2026'
-                  : 'Ask a local member or merchant',
-              isDense: true,
-              filled: true,
-              fillColor: KijijiTokens.surfacePaper,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(14),
-                borderSide: BorderSide.none,
+          if (liveMode) ...<Widget>[
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: TextField(
+                key: const Key('community_relay_url_input'),
+                controller: _communityRelayController,
+                autocorrect: false,
+                enableSuggestions: false,
+                keyboardType: TextInputType.url,
+                scrollPadding: _keyboardSafeScrollPadding,
+                decoration: InputDecoration(
+                  labelText: 'Community Address or Invite Link',
+                  hintText: 'relay.yourcommunity.org',
+                  isDense: true,
+                  filled: true,
+                  fillColor: KijijiTokens.surfacePaper,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: 6),
-          InkWell(
-            key: const Key('community_relay_url_toggle'),
-            onTap: () => setState(
-              () => _showCustomServerAddress = !_showCustomServerAddress,
-            ),
-            borderRadius: BorderRadius.circular(10),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Row(
-                children: <Widget>[
-                  const Expanded(
-                    child: Text(
-                      'Custom server address (optional)',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: KijijiTokens.inkSecondary,
-                      ),
-                    ),
+            const SizedBox(height: 10),
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: TextField(
+                key: const Key('community_invite_code_input'),
+                controller: _inviteCodeController,
+                autocorrect: false,
+                enableSuggestions: false,
+                scrollPadding: _keyboardSafeScrollPadding,
+                decoration: InputDecoration(
+                  labelText: 'Invite Code',
+                  hintText: 'KIJIJI-XXXX-XXXX',
+                  isDense: true,
+                  filled: true,
+                  fillColor: KijijiTokens.surfacePaper,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide.none,
                   ),
-                  Icon(
-                    _showCustomServerAddress
-                        ? Icons.expand_less
-                        : Icons.expand_more,
-                    size: 18,
-                    color: KijijiTokens.inkSecondary,
-                  ),
-                ],
+                ),
               ),
             ),
-          ),
-          if (_showCustomServerAddress) ...<Widget>[
+            const SizedBox(height: 10),
+          ] else ...<Widget>[
             TextField(
-              key: const Key('community_relay_url_input'),
-              controller: _communityRelayController,
+              key: const Key('community_invite_code_input'),
+              controller: _inviteCodeController,
               autocorrect: false,
               enableSuggestions: false,
               scrollPadding: _keyboardSafeScrollPadding,
               decoration: InputDecoration(
-                labelText: 'Community Server Address',
-                hintText: 'wss://community.example',
+                labelText: 'Invite Code',
+                hintText: widget.facade.supportsDemoBackupUnlock
+                    ? 'Demo code: KIJIJI-KILIFI-2026'
+                    : 'Ask a local member or merchant',
                 isDense: true,
                 filled: true,
                 fillColor: KijijiTokens.surfacePaper,
@@ -541,15 +788,67 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                 ),
               ),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 6),
+            InkWell(
+              key: const Key('community_relay_url_toggle'),
+              onTap: () => setState(
+                () => _showCustomServerAddress = !_showCustomServerAddress,
+              ),
+              borderRadius: BorderRadius.circular(10),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Row(
+                  children: <Widget>[
+                    const Expanded(
+                      child: Text(
+                        'Custom server address (optional)',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                    ),
+                    Icon(
+                      _showCustomServerAddress
+                          ? Icons.expand_less
+                          : Icons.expand_more,
+                      size: 18,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_showCustomServerAddress) ...<Widget>[
+              TextField(
+                key: const Key('community_relay_url_input'),
+                controller: _communityRelayController,
+                autocorrect: false,
+                enableSuggestions: false,
+                scrollPadding: _keyboardSafeScrollPadding,
+                decoration: InputDecoration(
+                  labelText: 'Community Server Address',
+                  hintText: 'relay.yourcommunity.org',
+                  isDense: true,
+                  filled: true,
+                  fillColor: KijijiTokens.surfacePaper,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
+            const SizedBox(height: 6),
           ],
-          const SizedBox(height: 6),
           Row(
             children: <Widget>[
               Expanded(
                 child: OutlinedButton(
                   key: const Key('community_preview_invite_btn'),
-                  onPressed: _previewInvite,
+                  onPressed: _isCommunityBusy ? null : _previewInvite,
                   style: OutlinedButton.styleFrom(
                     minimumSize: const Size(44, 44),
                     padding: const EdgeInsets.symmetric(
@@ -557,8 +856,8 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       vertical: 8,
                     ),
                   ),
-                  child: const Text(
-                    'Preview',
+                  child: Text(
+                    _isPreviewingLive ? 'Checking…' : 'Preview',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -569,7 +868,8 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                 flex: 2,
                 child: FilledButton(
                   key: const Key('community_join_btn'),
-                  onPressed: _switchCommunityWithInvite,
+                  onPressed:
+                      _isCommunityBusy ? null : _switchCommunityWithInvite,
                   style: FilledButton.styleFrom(
                     minimumSize: const Size(44, 44),
                     padding: const EdgeInsets.symmetric(
@@ -577,8 +877,10 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       vertical: 8,
                     ),
                   ),
-                  child: const Text(
-                    'Switch Community',
+                  child: Text(
+                    _isJoiningLive
+                        ? 'Joining…'
+                        : (liveMode ? 'Join Community' : 'Switch Community'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -586,7 +888,58 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
               ),
             ],
           ),
-          if (_closedPreview != null) ...<Widget>[
+          if (_communityBanner != null) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              key: _communityIsError
+                  ? const Key('community_error_banner')
+                  : const Key('community_success_banner'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(11),
+              decoration: BoxDecoration(
+                color: _communityIsError
+                    ? KijijiTokens.statusDangerTint
+                    : KijijiTokens.statusPositiveTint,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    _communityBanner!,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: _communityIsError
+                          ? KijijiTokens.statusDanger
+                          : KijijiTokens.statusPositive,
+                    ),
+                  ),
+                  if (_communityIsError &&
+                      _communityTraceId != null &&
+                      _communityTraceId!.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 4),
+                    Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: Text(
+                        'trace_id: ${_communityTraceId!}',
+                        key: const Key('community_error_trace_id'),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontFamily: 'monospace',
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+          if (_livePreview != null) ...<Widget>[
+            const SizedBox(height: 12),
+            _buildLivePreviewCard(_livePreview!),
+          ] else if (_closedPreview != null) ...<Widget>[
             const SizedBox(height: 12),
             Container(
               key: const Key('community_closed_preview_card'),
@@ -653,54 +1006,81 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
               ),
             ),
           ],
-          if (_communityBanner != null) ...<Widget>[
-            const SizedBox(height: 10),
-            Container(
-              key: _communityIsError
-                  ? const Key('community_error_banner')
-                  : const Key('community_success_banner'),
-              width: double.infinity,
-              padding: const EdgeInsets.all(11),
-              decoration: BoxDecoration(
-                color: _communityIsError
-                    ? KijijiTokens.statusDangerTint
-                    : KijijiTokens.statusPositiveTint,
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    _communityBanner!,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: _communityIsError
-                          ? KijijiTokens.statusDanger
-                          : KijijiTokens.statusPositive,
-                    ),
-                  ),
-                  if (_communityIsError &&
-                      _communityTraceId != null &&
-                      _communityTraceId!.isNotEmpty) ...<Widget>[
-                    const SizedBox(height: 4),
-                    Directionality(
-                      textDirection: TextDirection.ltr,
-                      child: Text(
-                        'trace_id: ${_communityTraceId!}',
-                        key: const Key('community_error_trace_id'),
-                        style: const TextStyle(
-                          fontSize: 11,
-                          fontFamily: 'monospace',
-                          color: KijijiTokens.inkSecondary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLivePreviewCard(Nip11CommunityPreviewDto preview) {
+    final DirectoryCard7Fields card = preview.directoryCard;
+    return Container(
+      key: const Key('community_closed_preview_card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfacePaper,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const Text(
+            'COMMUNITY PREVIEW',
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.7,
+              color: KijijiTokens.accentBitcoin,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            card.name,
+            style: const TextStyle(
+              fontSize: 14.5,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.inkPrimary,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            card.welcomeSummary,
+            style: const TextStyle(
+              fontSize: 12.5,
+              height: 1.35,
+              color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: <Widget>[
+              _previewChip('~${card.approxMemberCount} neighbors'),
+              _previewChip('${card.verifiedMerchantCount} local shops'),
+              _previewChip(card.localCurrency),
+              if (card.supportedLanguages.isNotEmpty)
+                _previewChip(card.supportedLanguages.join(', ').toUpperCase()),
+              if (card.hasPublicClassroomPreview ||
+                  card.publicClassroomPreviewRefs.isNotEmpty)
+                _previewChip('Public lessons'),
+              _previewChip(preview.authRequired ? 'Members Only' : 'Open'),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: Text(
+              preview.canonicalWssUrl,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontFamily: 'monospace',
+                color: KijijiTokens.inkMuted,
               ),
             ),
-          ],
+          ),
         ],
       ),
     );
@@ -808,7 +1188,9 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       Directionality(
                         textDirection: TextDirection.ltr,
                         child: Text(
-                          active.relayUrl,
+                          active.relayUrl.trim().isNotEmpty
+                              ? active.relayUrl
+                              : 'No community server connected yet',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -829,7 +1211,10 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             width: double.infinity,
             child: OutlinedButton.icon(
               key: const Key('communities_sync_now_btn'),
-              onPressed: _syncingNow ? null : () => _syncNow().ignore(),
+              onPressed: (_syncingNow ||
+                      (_useLiveMode && active.relayUrl.trim().isEmpty))
+                  ? null
+                  : () => _syncNow().ignore(),
               style: OutlinedButton.styleFrom(
                 minimumSize: const Size(double.infinity, 48),
               ),

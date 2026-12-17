@@ -42,7 +42,8 @@ async fn app_runtime_relay_sync_bridge_transmits_posts_profiles_dms_and_zaps_wit
     let owner_vault = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-own").unwrap();
     let lnurl_signer = SeparatedKeyVault::generate_new(rng.as_ref(), "999999", "t-lnurl").unwrap();
 
-    let mother_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+    let mother_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+        .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
     let mother_pk = mother_rt
         .provision_native_account(rng.as_ref(), "222222", "t-mom-prov")
         .unwrap();
@@ -60,7 +61,8 @@ async fn app_runtime_relay_sync_bridge_transmits_posts_profiles_dms_and_zaps_wit
         )
         .unwrap();
 
-    let neighbor_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+    let neighbor_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+        .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
     let neighbor_pk = neighbor_rt
         .provision_native_account(rng.as_ref(), "333333", "t-nb-prov")
         .unwrap();
@@ -402,7 +404,8 @@ async fn app_runtime_relay_sync_bridge_live_mid_stream_neg13_closed_before_event
     let canonical_wss = "wss://relay.kijiji.example";
 
     let owner_vault = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-n13-own").unwrap();
-    let mother_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+    let mother_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+        .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
     let mother_pk = mother_rt
         .provision_native_account(rng.as_ref(), "222222", "t-n13-mom")
         .unwrap();

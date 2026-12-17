@@ -164,6 +164,33 @@ abstract class AppRuntimeFacade {
   bool get isWebSurface;
   WebAuthMode get webAuthMode;
 
+  /// Whether live network transport (`wss://` / `https://`) is active on this runtime.
+  bool get isLiveNetworkEnabled => false;
+
+  /// Whether this runtime is operating in zero-mockup Live Community Mode.
+  bool get isLiveCommunityMode => false;
+
+  /// Returns `true` when [relayUrl] is empty or targets a reserved RFC 2606
+  /// placeholder domain (`.example`, `.invalid`, `.test`) rather than a live
+  /// community relay.
+  static bool isPlaceholderRelayUrl(String? relayUrl) {
+    if (relayUrl == null) return true;
+    final String clean = relayUrl.trim();
+    if (clean.isEmpty) return true;
+    final Uri? uri = Uri.tryParse(clean);
+    final String host = (uri != null && uri.host.isNotEmpty ? uri.host : clean)
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'\.+$'), '');
+    if (host.isEmpty) return true;
+    return host.endsWith('.example') ||
+        host.endsWith('.invalid') ||
+        host.endsWith('.test') ||
+        host == 'example' ||
+        host == 'invalid' ||
+        host == 'test';
+  }
+
   /// Canonical owner shop pubkey (`SEC-P4S4-02`: real loaded vault pubkey on live FFI).
   String get activeShopPubkey;
 
@@ -1014,38 +1041,125 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     this.previewOverride,
     this.joinLiveOverride,
     this.syncOverride,
-  })  : _webGuard = WebCompanionSecurityGuard(isWebSurface: isWebSurface),
+    bool isLiveCommunityMode = false,
+  })  : _isLiveCommunityMode = isLiveCommunityMode,
+        _webGuard = WebCompanionSecurityGuard(isWebSurface: isWebSurface),
         _configuredSpendPin = configuredSpendPin,
         _accountProvisioned = configuredSpendPin != null,
         _syncStatus = initialSyncStatus ??
             SyncStatusDto(
               connectivity: SyncConnectivityState.online,
-              activeRelayUrl: 'wss://relay.kijiji.example',
-              activeBlossomUrl: 'https://media.kijiji.example',
-              lastSyncUnix: nowUnix,
+              activeRelayUrl:
+                  isLiveCommunityMode ? '' : 'wss://relay.kijiji.example',
+              activeBlossomUrl:
+                  isLiveCommunityMode ? '' : 'https://media.kijiji.example',
+              lastSyncUnix: isLiveCommunityMode ? null : nowUnix,
               pendingOutboxCount: 0,
               revokedOrClosed: false,
-              isLiveNetworkEnabled: false,
+              isLiveNetworkEnabled: isLiveCommunityMode,
             ),
         _activities = List<WalletActivityItem>.of(
           initialActivities ?? const <WalletActivityItem>[],
         ),
-        _communityFeed = List<TownsquarePostItem>.of(_defaultCommunityFeed),
-        _internationalFeed =
-            List<TownsquarePostItem>.of(_defaultInternationalFeed),
-        _products = List<MarketProductItem>.of(_defaultMarketProducts),
-        _classroomTracks = List<ClassroomTrackItem>.of(_defaultClassroomTracks),
+        _communityFeed = List<TownsquarePostItem>.of(
+          isLiveCommunityMode
+              ? const <TownsquarePostItem>[]
+              : _defaultCommunityFeed,
+        ),
+        _internationalFeed = List<TownsquarePostItem>.of(
+          isLiveCommunityMode
+              ? const <TownsquarePostItem>[]
+              : _defaultInternationalFeed,
+        ),
+        _products = List<MarketProductItem>.of(
+          isLiveCommunityMode
+              ? const <MarketProductItem>[]
+              : _defaultMarketProducts,
+        ),
+        _classroomTracks = List<ClassroomTrackItem>.of(
+          isLiveCommunityMode
+              ? const <ClassroomTrackItem>[]
+              : _defaultClassroomTracks,
+        ),
         _walletContacts = List<WalletContactItem>.of(
-          initialContacts ?? _defaultWalletContacts,
+          initialContacts ??
+              (isLiveCommunityMode
+                  ? const <WalletContactItem>[]
+                  : _defaultWalletContacts),
         ),
         _extraPeerProfiles = List<UserProfileModel>.of(
           additionalPeerProfiles ?? const <UserProfileModel>[],
         ),
         _publicRelays = List<String>.of(_defaultPublicRelays),
         _priorPersonalCommunityHandle =
-            hasInitialCommunityHandles ? 'grace' : null,
+            (!isLiveCommunityMode && hasInitialCommunityHandles)
+                ? 'grace'
+                : null,
         _priorShopCommunityHandle =
-            hasInitialCommunityHandles ? 'mamagrace' : null {
+            (!isLiveCommunityMode && hasInitialCommunityHandles)
+                ? 'mamagrace'
+                : null {
+    if (_isLiveCommunityMode) {
+      final String liveRelay = _syncStatus.activeRelayUrl.trim();
+      final bool hasLiveRelay =
+          liveRelay.isNotEmpty && !AppRuntimeFacade.isPlaceholderRelayUrl(liveRelay);
+      if (hasLiveRelay) {
+        final String host = Uri.tryParse(liveRelay)?.host.toLowerCase() ?? '';
+        final String commId =
+            host.isNotEmpty ? host.replaceAll('.', '_') : 'live_community';
+        _activeCommunityId = commId;
+        _communities = <CommunitySummaryModel>[
+          CommunitySummaryModel(
+            id: commId,
+            name: communityName,
+            shortName: communityShortName,
+            relayUrl: liveRelay,
+            lnurlDomain: host,
+            addressRailMode: 'COMMUNITY_SPARK_MANAGED',
+            isMockupFallbackDomain: false,
+            approxMemberCount: 0,
+            verifiedMerchantCount: 0,
+            weatherCode: cityWeatherCode,
+            cityTemperatureCelsius: cityTemperatureCelsius,
+            localCurrency: 'KES',
+            welcomeSummary:
+                'Private Bitcoin circular economy community for local neighbors and merchants.',
+            isJoined: true,
+          ),
+        ];
+      } else {
+        _activeCommunityId = '';
+        _communities = <CommunitySummaryModel>[];
+      }
+      _posDisplayState = PosDisplayInvoiceState(
+        shopName: 'My Shop',
+        displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
+        fiatCurrency: 'KES',
+      );
+      _personalProfile = const UserProfileModel(
+        pubkey: defaultPersonalPubkey,
+        isShopProfile: false,
+        displayName: 'Community Member',
+        lud16State: Lud16States.unclaimed,
+        addressRailMode: 'COMMUNITY_SPARK_MANAGED',
+        about: '',
+        pictureAssetPath: 'assets/stickers/profile_setup.png',
+        bannerColorHex: 0xFF33251F,
+        roleBadge: 'Community Member',
+      );
+      _shopProfile = const UserProfileModel(
+        pubkey: defaultShopPubkey,
+        isShopProfile: true,
+        displayName: 'My Shop',
+        lud16State: Lud16States.unclaimed,
+        addressRailMode: 'COMMUNITY_SPARK_MANAGED',
+        about: '',
+        pictureAssetPath: 'assets/illustrations/market_stall.png',
+        bannerColorHex: 0xFFF9C53D,
+        roleBadge: 'Shop Profile',
+      );
+      return;
+    }
     _communities = <CommunitySummaryModel>[
       CommunitySummaryModel(
         id: 'kijiji-local',
@@ -1201,6 +1315,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   @override
   final bool isWebSurface;
 
+  final bool _isLiveCommunityMode;
   final WebCompanionSecurityGuard _webGuard;
   final List<WalletActivityItem> _activities;
   final List<TownsquarePostItem> _communityFeed;
@@ -2016,11 +2131,42 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   WebAuthMode get webAuthMode => _webGuard.authMode;
 
   @override
+  bool get isLiveNetworkEnabled => _syncStatus.isLiveNetworkEnabled;
+
+  @override
+  bool get isLiveCommunityMode => _isLiveCommunityMode;
+
+  @override
   String get activeShopPubkey => defaultShopPubkey;
 
   @override
   HomeSnapshot loadHomeSnapshot() {
     final CommunitySummaryModel activeComm = loadActiveCommunity();
+    if (_isLiveCommunityMode) {
+      return HomeSnapshot(
+        communityName: activeComm.name,
+        communityShortName: activeComm.shortName,
+        cityWeatherCode: activeComm.weatherCode,
+        cityTemperatureCelsius: activeComm.cityTemperatureCelsius,
+        memberDisplayName: _personalProfile.displayName,
+        memberNpubShort: _personalProfile.shortNpub,
+        walletBackupState: walletBackupState,
+        balanceSats: balanceSats,
+        fiatCurrency: activeComm.localCurrency,
+        satsPerFiatMajorX100: satsPerFiatMajorX100,
+        rateFetchedAtUnix: rateFetchedAtUnix,
+        nowUnix: nowUnix,
+        isMerchantOrStaff: isMerchantOrStaff,
+        shopName: _shopProfile.displayName,
+        shopPubkey: activeShopPubkey,
+        nextEventTitle: 'No upcoming community events yet',
+        latestNewsTitle: 'No community lessons published yet',
+        completedLessons: _classroomTracks
+            .where((ClassroomTrackItem t) => t.isCompleted)
+            .length,
+        totalLessons: _classroomTracks.length,
+      );
+    }
     return HomeSnapshot(
       communityName: communityName,
       communityShortName: communityShortName,
@@ -2046,8 +2192,9 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
-  List<DirectoryCard7Fields> loadPublicDirectory() =>
-      const <DirectoryCard7Fields>[
+  List<DirectoryCard7Fields> loadPublicDirectory() => _isLiveCommunityMode
+      ? const <DirectoryCard7Fields>[]
+      : const <DirectoryCard7Fields>[
         DirectoryCard7Fields(
           name: 'Kijiji Community',
           welcomeSummary:
@@ -3260,36 +3407,41 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
-  List<MarketMerchantItem> loadMarketMerchants() => <MarketMerchantItem>[
-        MarketMerchantItem(
-          id: 'merch_1',
-          name: shopName,
-          merchantPubkey: activeShopPubkey,
-          specialty: 'Fresh Vegetables, Fruits & Daily Groceries',
-          neighborhood:
-              _shopProfile.neighborhoodLabel ?? 'Community Center · Stall #4',
-          acceptsSpark: true,
-          verified: true,
-        ),
-        const MarketMerchantItem(
-          id: 'merch_2',
-          name: 'Local Grain Mill',
-          merchantPubkey: danielPubkey,
-          specialty: 'Stone-Ground Unga, Beans & Millet',
-          neighborhood: 'Market Square Road',
-          acceptsSpark: true,
-          verified: true,
-        ),
-        const MarketMerchantItem(
-          id: 'merch_3',
-          name: 'Community Tailors Collective',
-          merchantPubkey: tailorsPubkey,
-          specialty: 'School Uniforms, Baby Wraps & Repairs',
-          neighborhood: 'Craft Annex',
-          acceptsSpark: true,
-          verified: true,
-        ),
-      ];
+  List<MarketMerchantItem> loadMarketMerchants() {
+    if (_isLiveCommunityMode) {
+      return const <MarketMerchantItem>[];
+    }
+    return <MarketMerchantItem>[
+      MarketMerchantItem(
+        id: 'merch_1',
+        name: shopName,
+        merchantPubkey: activeShopPubkey,
+        specialty: 'Fresh Vegetables, Fruits & Daily Groceries',
+        neighborhood:
+            _shopProfile.neighborhoodLabel ?? 'Community Center · Stall #4',
+        acceptsSpark: true,
+        verified: true,
+      ),
+      const MarketMerchantItem(
+        id: 'merch_2',
+        name: 'Local Grain Mill',
+        merchantPubkey: danielPubkey,
+        specialty: 'Stone-Ground Unga, Beans & Millet',
+        neighborhood: 'Market Square Road',
+        acceptsSpark: true,
+        verified: true,
+      ),
+      const MarketMerchantItem(
+        id: 'merch_3',
+        name: 'Community Tailors Collective',
+        merchantPubkey: tailorsPubkey,
+        specialty: 'School Uniforms, Baby Wraps & Repairs',
+        neighborhood: 'Craft Annex',
+        acceptsSpark: true,
+        verified: true,
+      ),
+    ];
+  }
 
   @override
   List<ClassroomTrackItem> loadClassroomTracks() =>
@@ -3703,10 +3855,13 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   List<UserProfileModel> loadKnownProfiles() {
     final Map<String, UserProfileModel> byPubkey = <String, UserProfileModel>{
       _personalProfile.pubkey: _personalProfile,
-      _shopProfile.pubkey: _shopProfile,
+      if (!_isLiveCommunityMode || isMerchantOrStaff)
+        _shopProfile.pubkey: _shopProfile,
     };
-    for (final UserProfileModel p in _seedPeerProfiles) {
-      byPubkey[p.pubkey] = _peerProfileOverrides[p.pubkey] ?? p;
+    if (!_isLiveCommunityMode) {
+      for (final UserProfileModel p in _seedPeerProfiles) {
+        byPubkey[p.pubkey] = _peerProfileOverrides[p.pubkey] ?? p;
+      }
     }
     for (final UserProfileModel p in _extraPeerProfiles) {
       byPubkey[p.pubkey] = _peerProfileOverrides[p.pubkey] ?? p;
@@ -4155,11 +4310,35 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         _communities.where((CommunitySummaryModel c) => c.isJoined),
       );
 
+  static const CommunitySummaryModel _unjoinedLiveCommunity =
+      CommunitySummaryModel(
+    id: '',
+    name: 'Kijiji',
+    shortName: 'Kijiji',
+    relayUrl: '',
+    lnurlDomain: '',
+    addressRailMode: 'COMMUNITY_SPARK_MANAGED',
+    isMockupFallbackDomain: false,
+    approxMemberCount: 0,
+    verifiedMerchantCount: 0,
+    weatherCode: 'sunny',
+    cityTemperatureCelsius: 24,
+    localCurrency: 'KES',
+    welcomeSummary:
+        'Join a community to connect with neighbors and local merchants.',
+    isJoined: false,
+  );
+
   @override
-  CommunitySummaryModel loadActiveCommunity() => _communities.firstWhere(
-        (CommunitySummaryModel c) => c.id == _activeCommunityId,
-        orElse: () => _communities.first,
-      );
+  CommunitySummaryModel loadActiveCommunity() {
+    if (_communities.isEmpty) {
+      return _unjoinedLiveCommunity;
+    }
+    return _communities.firstWhere(
+      (CommunitySummaryModel c) => c.id == _activeCommunityId,
+      orElse: () => _communities.first,
+    );
+  }
 
   @override
   CommunitySummaryModel previewClosedCommunityByInvite(String inviteCode) {

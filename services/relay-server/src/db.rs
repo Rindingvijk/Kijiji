@@ -9,7 +9,7 @@
 //! - Statement logging hard-disabled on BOTH SQLite and PostgreSQL (`Pillar R3.3`).
 //! - Zero raw DSN, password, or `sqlx::Error` echo in any `DomainError`.
 
-use core_types::{DomainError, ErrorCode};
+use core_types::{CommunityRole, DomainError, ErrorCode};
 use sqlx::{
     postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow, PgSslMode},
     sqlite::{
@@ -335,6 +335,43 @@ impl RelayDbPool {
         self.as_pool_ref()
             .fetch_optional_scalar_opt_string(sql, params)
             .await
+    }
+
+    /// Read-only zero-PII aggregate query returning `(approx_member_count, verified_merchant_count)`
+    /// across all active (`is_banned = 0`) rows in `community_members` on BOTH SQLite and PostgreSQL.
+    ///
+    /// Queries strictly `roles_json` (never pubkeys, handles, or payout targets) and counts exact
+    /// deserialized [`CommunityRole::VerifiedMerchant`] entries so banned members are excluded from
+    /// both totals and non-merchant roles (`Owner`, `Neighbor`, etc.) never inflate merchant counts.
+    pub async fn fetch_live_directory_counts(&self) -> Result<(u64, u64), DomainError> {
+        let rows = self
+            .fetch_all(
+                "SELECT roles_json FROM community_members WHERE is_banned = 0",
+                &[],
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "relay-server::db",
+                    "nip11-live-counts",
+                )
+                .with_detail("failed querying active community_members directory counts")
+            })?;
+
+        let mut approx_member_count: u64 = 0;
+        let mut verified_merchant_count: u64 = 0;
+        for row in rows {
+            approx_member_count = approx_member_count.saturating_add(1);
+            if let Ok(roles_json) = row.try_get_string("roles_json") {
+                if let Ok(roles) = serde_json::from_str::<Vec<CommunityRole>>(&roles_json) {
+                    if roles.contains(&CommunityRole::VerifiedMerchant) {
+                        verified_merchant_count = verified_merchant_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok((approx_member_count, verified_merchant_count))
     }
 }
 
@@ -1807,5 +1844,56 @@ mod tests {
             assert_eq!(v.backend, DatabaseBackendKind::Postgres);
             assert!(v.is_loopback);
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_live_directory_counts_tracks_active_members_and_verified_merchants_excluding_banned()
+    {
+        let sqlite_pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+        let pool = RelayDbPool::Sqlite(sqlite_pool);
+
+        // Empty table -> (0, 0)
+        assert_eq!(pool.fetch_live_directory_counts().await.unwrap(), (0, 0));
+
+        let insert_member = |pk: String, roles: Vec<CommunityRole>, is_banned: i32| {
+            let pool = pool.clone();
+            async move {
+                let roles_json = serde_json::to_string(&roles).unwrap();
+                pool.execute(
+                    "INSERT INTO community_members \
+                     (pubkey_hex64, roles_json, enrolled_cohorts_json, admitted_at_unix, updated_at_unix, is_banned) \
+                     VALUES (?1, ?2, '[]', 1700000000, 1700000000, ?3)",
+                    &[
+                        BindParam::Text(&pk),
+                        BindParam::Text(&roles_json),
+                        BindParam::I32(is_banned),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        // Active Owner + active Neighbor -> (2, 0)
+        insert_member("1".repeat(64), vec![CommunityRole::Owner], 0).await;
+        insert_member("2".repeat(64), vec![CommunityRole::Neighbor], 0).await;
+        assert_eq!(pool.fetch_live_directory_counts().await.unwrap(), (2, 0));
+
+        // Active VerifiedMerchant + active dual-role [BoardAdmin, VerifiedMerchant] -> (4, 2)
+        insert_member("3".repeat(64), vec![CommunityRole::VerifiedMerchant], 0).await;
+        insert_member(
+            "4".repeat(64),
+            vec![CommunityRole::BoardAdmin, CommunityRole::VerifiedMerchant],
+            0,
+        )
+        .await;
+        assert_eq!(pool.fetch_live_directory_counts().await.unwrap(), (4, 2));
+
+        // Banned Neighbor + banned VerifiedMerchant MUST be excluded from BOTH totals!
+        insert_member("5".repeat(64), vec![CommunityRole::Neighbor], 1).await;
+        insert_member("6".repeat(64), vec![CommunityRole::VerifiedMerchant], 1).await;
+        assert_eq!(pool.fetch_live_directory_counts().await.unwrap(), (4, 2));
+
+        pool.close().await;
     }
 }

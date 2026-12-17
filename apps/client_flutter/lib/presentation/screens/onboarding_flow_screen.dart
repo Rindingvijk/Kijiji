@@ -237,7 +237,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
         _preview = null;
         _joinErrorIsOffline = offline;
         _joinError = offline
-            ? "You're offline. Connect to the internet to join your community."
+            ? "Couldn't reach this community. Check your internet connection and the address."
             : "That community couldn't be verified right now. Check the address and try again.";
       });
     } on Object {
@@ -247,7 +247,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
         _preview = null;
         _joinErrorIsOffline = true;
         _joinError =
-            "You're offline. Connect to the internet to join your community.";
+            "Couldn't reach this community. Check your internet connection and the address.";
       });
     }
   }
@@ -290,7 +290,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
       } else if (err.errorCode == 'RELAY_UNREACHABLE') {
         offline = true;
         friendly =
-            "You're offline. Connect to the internet to join your community.";
+            "Couldn't reach this community. Check your internet connection and the address.";
       } else {
         friendly =
             "That invite couldn't be used. Ask for a fresh one and try again.";
@@ -862,42 +862,9 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
             ),
           ),
         ],
-        if (_joinError != null) ...<Widget>[
+        if (_joinError != null && preview == null) ...<Widget>[
           const SizedBox(height: 12),
-          Container(
-            key: const Key('kijiji_onboard_invite_error_banner'),
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: _joinErrorIsOffline
-                  ? KijijiTokens.statusCautionTint
-                  : KijijiTokens.statusDangerTint,
-              borderRadius: BorderRadius.circular(14),
-            ),
-            child: Row(
-              children: <Widget>[
-                Icon(
-                  _joinErrorIsOffline
-                      ? Icons.wifi_off_outlined
-                      : Icons.error_outline,
-                  size: 18,
-                  color: _joinErrorIsOffline
-                      ? KijijiTokens.statusCaution
-                      : KijijiTokens.statusDanger,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    _joinError!,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                      color: KijijiTokens.inkPrimary,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
+          _buildJoinErrorBanner(),
         ],
         if (preview != null) ...<Widget>[
           const SizedBox(height: 16),
@@ -914,6 +881,43 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
           child: const Text('Continue to Backup Setup'),
         ),
       ],
+    );
+  }
+
+  Widget _buildJoinErrorBanner() {
+    return Container(
+      key: const Key('kijiji_onboard_invite_error_banner'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: _joinErrorIsOffline
+            ? KijijiTokens.statusCautionTint
+            : KijijiTokens.statusDangerTint,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(
+            _joinErrorIsOffline
+                ? Icons.wifi_off_outlined
+                : Icons.error_outline,
+            size: 18,
+            color: _joinErrorIsOffline
+                ? KijijiTokens.statusCaution
+                : KijijiTokens.statusDanger,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              _joinError!,
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.inkPrimary,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -1020,6 +1024,10 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
             ],
           ),
           const SizedBox(height: 16),
+          if (_joinError != null) ...<Widget>[
+            _buildJoinErrorBanner(),
+            const SizedBox(height: 12),
+          ],
           FilledButton(
             key: const Key('kijiji_onboard_join_confirm_btn'),
             style: FilledButton.styleFrom(

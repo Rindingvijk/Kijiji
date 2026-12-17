@@ -2247,3 +2247,213 @@ async fn neg_m22b_05_steward_rbac_active_cap_zero_plaintext_and_cli_subprocess()
     drop(state);
     pool.close().await;
 }
+
+/// Verifies `GET /` NIP-11 dynamically reflects live active member & verified merchant counts
+/// across invite redemptions and bans while emitting `application/nostr+json`, `Cache-Control: no-store`,
+/// `X-Content-Type-Options: nosniff`, and zero member pubkeys/PII.
+#[tokio::test]
+async fn nip11_root_dynamically_reflects_live_member_and_verified_merchant_counts_excluding_banned()
+{
+    let sandbox = RepoLocalSandbox::new("nip11_live_counts");
+    let pool = init_relay_db_pool(&sandbox.sqlite_url(), "t-nip11-db")
+        .await
+        .unwrap();
+    let clock = Arc::new(VirtualClock::new(1_700_950_000));
+    let rng = Arc::new(SeededDeterministicRng::new(2209));
+
+    let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-own").unwrap();
+    let lnurl = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-lnurl").unwrap();
+    let neighbor = SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-neigh").unwrap();
+    let merchant = SeparatedKeyVault::generate_new(rng.as_ref(), "444444", "t-merch").unwrap();
+
+    // Config advertises static startup placeholders (42 / 6); live NIP-11 MUST serve real DB counts!
+    let cfg = make_config(owner.nostr_pubkey_hex64(), lnurl.nostr_pubkey_hex64());
+    let state = RelayAppState::try_new(
+        pool.clone(),
+        cfg,
+        clock.clone(),
+        rng.clone(),
+        "t-nip11-boot",
+    )
+    .await
+    .unwrap();
+    let app = build_router(state.clone());
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    let fetch_nip11 = |router: Router| async move {
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/")
+                    .header(header::ACCEPT, "application/nostr+json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/nostr+json")
+        );
+        assert_admission_security_headers(&resp);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let json: Value = serde_json::from_str(&text).unwrap();
+        (text, json)
+    };
+
+    // 1. Freshly booted relay has strictly 1 active member (Owner) and 0 VerifiedMerchants!
+    let (body0, doc0) = fetch_nip11(app.clone()).await;
+    assert_eq!(
+        doc0["circular_economy_profile"]["directory_card"]["approx_member_count"],
+        1
+    );
+    assert_eq!(
+        doc0["circular_economy_profile"]["directory_card"]["verified_merchant_count"],
+        0
+    );
+    assert!(
+        !body0.contains(owner.nostr_pubkey_hex64()),
+        "NIP-11 MUST NOT expose member roster pubkeys"
+    );
+
+    // 2. Admit a Neighbor via live invite redemption -> (2, 0)
+    let inv_neigh = state
+        .issue_admission_invite_for_steward(
+            owner.nostr_pubkey_hex64(),
+            CommunityRole::Neighbor,
+            1,
+            3600,
+            "t-nip11-inv-n",
+        )
+        .await
+        .unwrap();
+    let body_n = serde_json::json!({"invite_code": inv_neigh.invite_code.as_str()}).to_string();
+    let (st_n, _) = send_admission_req(
+        &app,
+        Method::POST,
+        "/api/v1/admission/redeem",
+        Some(sign_nip98_for(
+            &neighbor,
+            RELAY_ORIGIN,
+            "POST",
+            "/api/v1/admission/redeem",
+            Some(&sha256_hex(body_n.as_bytes())),
+            "n-nip11-neigh",
+            clock.now_unix(),
+            "",
+        )),
+        body_n,
+        loopback,
+        Some("198.51.100.11"),
+    )
+    .await;
+    assert_eq!(st_n, StatusCode::OK);
+
+    let (body1, doc1) = fetch_nip11(app.clone()).await;
+    assert_eq!(
+        doc1["circular_economy_profile"]["directory_card"]["approx_member_count"],
+        2
+    );
+    assert_eq!(
+        doc1["circular_economy_profile"]["directory_card"]["verified_merchant_count"],
+        0
+    );
+    assert!(!body1.contains(neighbor.nostr_pubkey_hex64()));
+
+    // 3. Admit a VerifiedMerchant via live invite redemption -> (3, 1)
+    let inv_merch = state
+        .issue_admission_invite_for_steward(
+            owner.nostr_pubkey_hex64(),
+            CommunityRole::VerifiedMerchant,
+            1,
+            3600,
+            "t-nip11-inv-m",
+        )
+        .await
+        .unwrap();
+    let body_m = serde_json::json!({"invite_code": inv_merch.invite_code.as_str()}).to_string();
+    let (st_m, _) = send_admission_req(
+        &app,
+        Method::POST,
+        "/api/v1/admission/redeem",
+        Some(sign_nip98_for(
+            &merchant,
+            RELAY_ORIGIN,
+            "POST",
+            "/api/v1/admission/redeem",
+            Some(&sha256_hex(body_m.as_bytes())),
+            "n-nip11-merch",
+            clock.now_unix(),
+            "",
+        )),
+        body_m,
+        loopback,
+        Some("198.51.100.12"),
+    )
+    .await;
+    assert_eq!(st_m, StatusCode::OK);
+
+    let (body2, doc2) = fetch_nip11(app.clone()).await;
+    assert_eq!(
+        doc2["circular_economy_profile"]["directory_card"]["approx_member_count"],
+        3
+    );
+    assert_eq!(
+        doc2["circular_economy_profile"]["directory_card"]["verified_merchant_count"],
+        1
+    );
+    assert!(!body2.contains(merchant.nostr_pubkey_hex64()));
+
+    // 4. Ban the VerifiedMerchant -> BOTH approx_member_count and verified_merchant_count drop cleanly -> (2, 0)
+    state
+        .revoke_member_access_live(
+            merchant.nostr_pubkey_hex64(),
+            &[],
+            &[],
+            true,
+            None,
+            "t-nip11-ban-m",
+        )
+        .await
+        .unwrap();
+    let (_, doc3) = fetch_nip11(app.clone()).await;
+    assert_eq!(
+        doc3["circular_economy_profile"]["directory_card"]["approx_member_count"],
+        2
+    );
+    assert_eq!(
+        doc3["circular_economy_profile"]["directory_card"]["verified_merchant_count"],
+        0
+    );
+
+    // 5. Ban the Neighbor -> approx_member_count drops to 1 (Owner only), verified_merchant_count stays 0
+    state
+        .revoke_member_access_live(
+            neighbor.nostr_pubkey_hex64(),
+            &[],
+            &[],
+            true,
+            None,
+            "t-nip11-ban-n",
+        )
+        .await
+        .unwrap();
+    let (_, doc4) = fetch_nip11(app.clone()).await;
+    assert_eq!(
+        doc4["circular_economy_profile"]["directory_card"]["approx_member_count"],
+        1
+    );
+    assert_eq!(
+        doc4["circular_economy_profile"]["directory_card"]["verified_merchant_count"],
+        0
+    );
+
+    drop(app);
+    drop(state);
+    pool.close().await;
+}

@@ -2040,13 +2040,33 @@ async fn root_nip11_or_ws(
     if let Ok(upgrade) = ws {
         return accept_ws_upgrade(upgrade, state);
     }
-    let body = serde_json::to_string(&state.nip11).unwrap_or_else(|_| "{}".to_string());
+    let mut nip11 = state.nip11.clone();
+    if let Ok((approx_member_count, verified_merchant_count)) =
+        state.pool.fetch_live_directory_counts().await
+    {
+        nip11
+            .circular_economy_profile
+            .directory_card
+            .approx_member_count = approx_member_count;
+        nip11
+            .circular_economy_profile
+            .directory_card
+            .verified_merchant_count = verified_merchant_count;
+    }
+    let body = serde_json::to_string(&nip11).unwrap_or_else(|_| "{}".to_string());
     (
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/nostr+json"),
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/nostr+json"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
         body,
     )
         .into_response()

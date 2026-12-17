@@ -867,6 +867,34 @@ pub enum RuntimeCommandResponse {
     Err { error: DomainError },
 }
 
+/// Returns `true` if `relay_url` targets an RFC 2606 `.example` demonstration host
+/// (case-insensitive, e.g., `wss://relay.local.example`, `wss://relay.kijiji.example`,
+/// `wss://kilifi.circular.example`, `wss://relay.kimbo.example`).
+#[must_use]
+pub(crate) fn is_example_demo_relay(relay_url: &str) -> bool {
+    let trimmed = relay_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, h)| h);
+    let host = if host_port.starts_with('[') {
+        host_port
+    } else {
+        host_port.split_once(':').map_or(host_port, |(h, _)| h)
+    };
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    normalized == "example" || normalized.ends_with(".example")
+}
+
 struct CommunityRegistryState {
     active_community_id: String,
     joined: Vec<CommunityStateDto>,
@@ -874,6 +902,29 @@ struct CommunityRegistryState {
 }
 
 impl CommunityRegistryState {
+    fn empty() -> Self {
+        Self {
+            active_community_id: String::new(),
+            joined: Vec::new(),
+            catalog_by_relay: BTreeMap::new(),
+        }
+    }
+
+    fn unjoined_placeholder() -> CommunityStateDto {
+        CommunityStateDto {
+            community_id: String::new(),
+            name: "Kijiji".to_string(),
+            relay_url: String::new(),
+            blossom_url: String::new(),
+            lnurl_domain: DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(),
+            address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
+            authoritative_lnurl_nostr_pubkey: None,
+            fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
+            city_weather_code: CityWeatherCode::Rainy,
+            role: CommunityRole::Neighbor,
+        }
+    }
+
     fn seeded() -> Self {
         let default_community = CommunityStateDto {
             community_id: DEFAULT_COMMUNITY_ID.to_string(),
@@ -912,24 +963,41 @@ impl CommunityRegistryState {
         }
     }
 
+    fn prune_example_demo_communities(&mut self) -> bool {
+        let before_joined = self.joined.len();
+        let before_catalog = self.catalog_by_relay.len();
+        let before_active = self.active_community_id.clone();
+
+        self.joined.retain(|c| !is_example_demo_relay(&c.relay_url));
+        self.catalog_by_relay.retain(|relay, c| {
+            !is_example_demo_relay(relay) && !is_example_demo_relay(&c.relay_url)
+        });
+
+        let active_still_exists = !self.active_community_id.is_empty()
+            && self
+                .joined
+                .iter()
+                .any(|c| c.community_id == self.active_community_id);
+        if !active_still_exists {
+            self.active_community_id = self
+                .joined
+                .first()
+                .map(|c| c.community_id.clone())
+                .unwrap_or_default();
+        }
+
+        self.joined.len() != before_joined
+            || self.catalog_by_relay.len() != before_catalog
+            || self.active_community_id != before_active
+    }
+
     fn active(&self) -> CommunityStateDto {
         self.joined
             .iter()
             .find(|c| c.community_id == self.active_community_id)
             .cloned()
             .or_else(|| self.joined.first().cloned())
-            .unwrap_or_else(|| CommunityStateDto {
-                community_id: DEFAULT_COMMUNITY_ID.to_string(),
-                name: DEFAULT_COMMUNITY_NAME.to_string(),
-                relay_url: DEFAULT_COMMUNITY_RELAY_URL.to_string(),
-                blossom_url: DEFAULT_COMMUNITY_BLOSSOM_URL.to_string(),
-                lnurl_domain: DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(),
-                address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
-                authoritative_lnurl_nostr_pubkey: None,
-                fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
-                city_weather_code: CityWeatherCode::Rainy,
-                role: CommunityRole::Neighbor,
-            })
+            .unwrap_or_else(Self::unjoined_placeholder)
     }
 
     /// Collects deduplicated union of BOTH `relay_url` AND `blossom_url` across `joined ∪ catalog_by_relay`
@@ -1125,6 +1193,13 @@ impl AppRuntime {
             "seed-kilifi-demo-inv",
         );
 
+        let network = default_live_network_transport();
+        let initial_communities = if network.is_live_enabled() {
+            CommunityRegistryState::empty()
+        } else {
+            CommunityRegistryState::seeded()
+        };
+
         let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(1u64);
         Self {
             security: Arc::new(RuntimeSecurityBoundary::new(is_web_surface, clock)),
@@ -1140,7 +1215,7 @@ impl AppRuntime {
             session_epoch: AtomicU64::new(1),
             cancel_tx,
             async_rt: Some(build_network_tokio_runtime()),
-            network: default_live_network_transport(),
+            network,
             outbox: Mutex::new(OutboxStore::new()),
             sync_cursors: Mutex::new(PersistedSyncCursors::default()),
             public_relays: Mutex::new(PersistedPublicRelays::default()),
@@ -1151,7 +1226,7 @@ impl AppRuntime {
             zap_attempt_seq: AtomicU64::new(0),
             townsquare_feed: Mutex::new(Vec::new()),
             market_listings: Mutex::new(Vec::new()),
-            communities: Mutex::new(CommunityRegistryState::seeded()),
+            communities: Mutex::new(initial_communities),
             profiles: Mutex::new(VolatileProfileStore::default()),
             private_dms: Mutex::new(Vec::new()),
             entropy,
@@ -1159,10 +1234,24 @@ impl AppRuntime {
         }
     }
 
+    fn default_communities_state(&self) -> CommunityRegistryState {
+        if self.network.is_live_enabled() {
+            CommunityRegistryState::empty()
+        } else {
+            CommunityRegistryState::seeded()
+        }
+    }
+
     /// Replaces the hexagonal [`LiveNetworkTransport`] seam (used by offline loopback integration tests).
     #[must_use]
     pub fn with_network_transport(mut self, transport: Arc<dyn LiveNetworkTransport>) -> Self {
+        let initial_communities = if transport.is_live_enabled() {
+            CommunityRegistryState::empty()
+        } else {
+            CommunityRegistryState::seeded()
+        };
         self.network = transport;
+        self.communities = Mutex::new(initial_communities);
         self
     }
 
@@ -1581,12 +1670,14 @@ impl AppRuntime {
                         DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                             .with_detail("corrupt persisted communities state")
                     })?;
-                if parsed.joined.is_empty()
-                    || !parsed
-                        .joined
-                        .iter()
-                        .any(|c| c.community_id == parsed.active_community_id)
-                {
+                let valid_invariants = (parsed.joined.is_empty()
+                    && parsed.active_community_id.is_empty())
+                    || (!parsed.joined.is_empty()
+                        && parsed
+                            .joined
+                            .iter()
+                            .any(|c| c.community_id == parsed.active_community_id));
+                if !valid_invariants {
                     return Err(DomainError::new(
                         ErrorCode::KeystoreUnavailable,
                         "app-runtime",
@@ -1689,21 +1780,56 @@ impl AppRuntime {
                 .is_some_and(SeparatedKeyVault::nostr_backup_confirmed),
         };
 
+        let prepared_communities = if self.network.is_live_enabled() {
+            match hydrated_communities {
+                Some(comm_state) => {
+                    let mut state = CommunityRegistryState::empty();
+                    state.active_community_id = comm_state.active_community_id;
+                    state.joined = comm_state.joined;
+                    for comm in state.joined.clone() {
+                        state
+                            .catalog_by_relay
+                            .insert(comm.relay_url.clone(), comm);
+                    }
+                    if state.prune_example_demo_communities() {
+                        let cleaned = PersistedCommunitiesState {
+                            active_community_id: state.active_community_id.clone(),
+                            joined: state.joined.clone(),
+                        };
+                        let bytes = serde_json::to_vec(&cleaned).map_err(|_| {
+                            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                                .with_detail("failed to encode pruned communities state")
+                        })?;
+                        store
+                            .put(NS_APP_STATE, APP_STATE_KEY_COMMUNITIES, bytes)
+                            .map_err(|err| stamp_trace(err, trace_id))?;
+                    }
+                    Some(state)
+                }
+                None => Some(CommunityRegistryState::empty()),
+            }
+        } else {
+            hydrated_communities.map(|comm_state| {
+                let mut state = CommunityRegistryState::seeded();
+                state.active_community_id = comm_state.active_community_id;
+                state.joined = comm_state.joined;
+                for comm in state.joined.clone() {
+                    state
+                        .catalog_by_relay
+                        .insert(comm.relay_url.clone(), comm);
+                }
+                state
+            })
+        };
+
         self.security
             .hydrate_persisted_vaults(personal_vault, shop_vault, trace_id)?;
 
-        if let Some(comm_state) = hydrated_communities {
+        if let Some(comm_state) = prepared_communities {
             let mut c_guard = self.communities.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
-            c_guard.active_community_id = comm_state.active_community_id;
-            c_guard.joined = comm_state.joined;
-            let joined_clone = c_guard.joined.clone();
-            for comm in joined_clone {
-                c_guard
-                    .catalog_by_relay
-                    .insert(comm.relay_url.clone(), comm);
-            }
+            *c_guard = comm_state;
         }
 
         if let Some(prof_state) = hydrated_profiles {
@@ -1900,7 +2026,7 @@ impl AppRuntime {
             .communities
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *comm_guard = CommunityRegistryState::seeded();
+        *comm_guard = self.default_communities_state();
     }
 
     #[must_use]
@@ -1966,7 +2092,7 @@ impl AppRuntime {
             .communities
             .lock()
             .map(|g| g.active().community_id)
-            .unwrap_or_else(|_| DEFAULT_COMMUNITY_ID.to_string());
+            .unwrap_or_else(|_| self.default_communities_state().active().community_id);
         let mut out: Vec<MarketListingDto> = self
             .market_listings
             .lock()
@@ -2227,8 +2353,8 @@ impl AppRuntime {
             .lock()
             .map(|g| (g.active(), g.joined.clone()))
             .unwrap_or_else(|_| {
-                let seeded = CommunityRegistryState::seeded();
-                (seeded.active(), seeded.joined)
+                let fallback = self.default_communities_state();
+                (fallback.active(), fallback.joined)
             });
 
         let now = self.security.now_unix();
@@ -2497,7 +2623,7 @@ impl AppRuntime {
             .communities
             .lock()
             .map(|g| g.active())
-            .unwrap_or_else(|_| CommunityRegistryState::seeded().active());
+            .unwrap_or_else(|_| self.default_communities_state().active());
         let wallet = self.wallet_for_slot(slot);
         build_wallet_snapshot(
             self.security.slot_backup_state(slot),
@@ -3084,6 +3210,14 @@ impl AppRuntime {
                     })?
                     .active()
                     .relay_url;
+                if active_relay_url.is_empty() {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayMembershipDenied,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("join a community before posting to local Townsquare"));
+                }
                 let _ = self.enqueue_signed_event_to_outbox(
                     RelayScope::LocalCommunity,
                     &active_relay_url,
@@ -3583,7 +3717,7 @@ impl AppRuntime {
         validate_profile_metadata(
             &meta,
             RelayScope::LocalCommunity,
-            Some(&active_comm.blossom_url),
+            (!active_comm.blossom_url.is_empty()).then_some(active_comm.blossom_url.as_str()),
             trace_id,
         )?;
 
@@ -3610,12 +3744,14 @@ impl AppRuntime {
                 .by_slot
                 .insert(slot, (meta, Some(envelope.clone())));
         }
-        let _ = self.enqueue_signed_event_to_outbox(
-            RelayScope::LocalCommunity,
-            &active_comm.relay_url,
-            envelope.clone(),
-            trace_id,
-        )?;
+        if !active_comm.relay_url.is_empty() {
+            let _ = self.enqueue_signed_event_to_outbox(
+                RelayScope::LocalCommunity,
+                &active_comm.relay_url,
+                envelope.clone(),
+                trace_id,
+            )?;
+        }
         self.persist_profiles_state_if_configured(trace_id)?;
 
         serde_json::to_string(&envelope).map_err(|_| {
@@ -3800,6 +3936,14 @@ impl AppRuntime {
             .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
             .active()
             .relay_url;
+        if active_relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before sending private community DMs"));
+        }
         let _ = self.enqueue_signed_event_to_outbox(
             RelayScope::LocalCommunity,
             &active_relay_url,
@@ -3985,7 +4129,7 @@ impl AppRuntime {
             .communities
             .lock()
             .map(|g| g.active())
-            .unwrap_or_else(|_| CommunityRegistryState::seeded().active());
+            .unwrap_or_else(|_| self.default_communities_state().active());
         let pending_outbox_count = self
             .outbox
             .lock()
@@ -4304,6 +4448,9 @@ impl AppRuntime {
             let mut c_guard = self.communities.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
+            if !is_example_demo_relay(&comm_dto.relay_url) {
+                c_guard.prune_example_demo_communities();
+            }
             c_guard
                 .catalog_by_relay
                 .insert(comm_dto.relay_url.clone(), comm_dto.clone());
@@ -4619,6 +4766,18 @@ impl AppRuntime {
             .lock()
             .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
             .active();
+        if active_comm.relay_url.is_empty() {
+            if let Ok(mut tr) = self.sync_tracker.lock() {
+                tr.connectivity = SyncConnectivity::Offline;
+                tr.last_error_code = Some(ErrorCode::RelayMembershipDenied.as_str().to_string());
+            }
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("no active joined community relay configured"));
+        }
         let since_comm = self
             .sync_cursors
             .lock()
@@ -5951,7 +6110,8 @@ mod tests {
     fn cr_ft2_03_byo_without_prior_handle_reset_unclaimed_allows_publish_profile_metadata() {
         let clock = Arc::new(VirtualClock::new(1_700_700_000));
         let rng = Arc::new(SeededDeterministicRng::new(7203));
-        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone());
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
 
         // 1. Personal slot: provision -> backup quiz (Active) -> BYO (NO prior community handle)
         //    -> ResetToCommunityLightningAddress (Unclaimed, handle == "") -> PublishProfileMetadata!
@@ -6103,5 +6263,524 @@ mod tests {
         assert_eq!(s_meta.name, format!("member_{}", &shop_pk[..8]));
         assert!(s_meta.lud16.is_none());
         assert!(s_meta.nip05.is_none());
+    }
+
+    struct MockLiveEnabledTransport {
+        allow_live_join_for_host: Option<String>,
+    }
+
+    impl LiveNetworkTransport for MockLiveEnabledTransport {
+        fn is_live_enabled(&self) -> bool {
+            true
+        }
+
+        fn fetch_nip11<'a>(
+            &'a self,
+            relay_url: &'a str,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument>
+        {
+            if let Some(expected_host) = self.allow_live_join_for_host.clone() {
+                let url_owned = relay_url.to_string();
+                let tid = trace_id.to_string();
+                return Box::pin(async move {
+                    let (canonical_wss, host) =
+                        validate_relay_origin_for_https(&url_owned, &tid)?;
+                    if host != expected_host {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayUnreachable,
+                            "test-live-transport",
+                            &tid,
+                        ));
+                    }
+                    let blossom = format!("https://media.{host}");
+                    Ok(adapter_relay_sync::http_client::Nip11FetchedDocument {
+                        canonical_wss_url: canonical_wss,
+                        relay_host: host.clone(),
+                        canonical_blossom_url: blossom.clone(),
+                        pubkey: None,
+                        doc: core_types::CircularEconomyNip11V1 {
+                            supported_nips: vec![1, 11, 29, 40, 42, 43, 56, 57, 59, 70, 99],
+                            limitation: core_types::Nip11Limitation {
+                                auth_required: true,
+                                restricted_writes: true,
+                            },
+                            circular_economy_profile: core_types::CircularEconomyProfileV1 {
+                                version: "1.0".to_string(),
+                                relay_auth_mode: "closed_nip42".to_string(),
+                                nip42_max_skew_seconds: 60,
+                                admission_modes: vec!["invite_qr".to_string()],
+                                blossom_url: blossom,
+                                blossom_private_class: "B-1".to_string(),
+                                steward_report_delivery: "nip59_steward".to_string(),
+                                directory_card: DirectoryCard7Fields {
+                                    name: "Live Community Hub".to_string(),
+                                    welcome_summary: "Live circular economy relay.".to_string(),
+                                    approx_member_count: 12,
+                                    verified_merchant_count: 3,
+                                    supported_languages: vec!["en".to_string()],
+                                    local_currency: "KES".to_string(),
+                                    public_classroom_preview_refs: vec![],
+                                },
+                                board_policy_summary: core_types::BoardPolicySummary {
+                                    merchant_max_active_discounts: 3,
+                                    merchant_broadcast_max_per_24h: 1,
+                                    merchant_discount_max_expiry_seconds: 604_800,
+                                },
+                                lnurl_profile: None,
+                            },
+                        },
+                    })
+                });
+            }
+            DisabledLiveNetworkTransport.fetch_nip11(relay_url, cancel_rx, trace_id)
+        }
+
+        fn redeem_admission_invite<'a>(
+            &'a self,
+            relay_url: &'a str,
+            invite_code: &'a str,
+            x_nostr_auth_json: &'a str,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::AdmissionRedeemWireResult>
+        {
+            DisabledLiveNetworkTransport.redeem_admission_invite(
+                relay_url,
+                invite_code,
+                x_nostr_auth_json,
+                cancel_rx,
+                trace_id,
+            )
+        }
+
+        fn sync_community_relay<'a>(
+            &'a self,
+            canonical_relay_url: &'a str,
+            since_unix: Option<i64>,
+            sign_nip42: Nip42SignerFn,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+            if self.allow_live_join_for_host.is_some() {
+                return Box::pin(async move {
+                    Ok(network::RelaySyncBatchResult {
+                        events: vec![],
+                        revoked_or_closed: false,
+                    })
+                });
+            }
+            DisabledLiveNetworkTransport.sync_community_relay(
+                canonical_relay_url,
+                since_unix,
+                sign_nip42,
+                cancel_rx,
+                trace_id,
+            )
+        }
+
+        fn publish_community_event<'a>(
+            &'a self,
+            canonical_relay_url: &'a str,
+            event: &'a NostrEventEnvelope,
+            sign_nip42: Nip42SignerFn,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+            DisabledLiveNetworkTransport.publish_community_event(
+                canonical_relay_url,
+                event,
+                sign_nip42,
+                cancel_rx,
+                trace_id,
+            )
+        }
+
+        fn sync_public_relay<'a>(
+            &'a self,
+            public_relay_url: &'a str,
+            since_unix: Option<i64>,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+            DisabledLiveNetworkTransport.sync_public_relay(
+                public_relay_url,
+                since_unix,
+                cancel_rx,
+                trace_id,
+            )
+        }
+
+        fn publish_public_event<'a>(
+            &'a self,
+            public_relay_url: &'a str,
+            event: &'a NostrEventEnvelope,
+            known_private_origins: &'a [String],
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, (bool, String)> {
+            DisabledLiveNetworkTransport.publish_public_event(
+                public_relay_url,
+                event,
+                known_private_origins,
+                cancel_rx,
+                trace_id,
+            )
+        }
+
+        fn upload_blossom<'a>(
+            &'a self,
+            blossom_origin: &'a str,
+            storage_class: MediaClass,
+            mime: &'a str,
+            stripped_bytes: &'a [u8],
+            expected_sha256: &'a str,
+            x_nostr_auth_json: &'a str,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomUploadWireResult>
+        {
+            DisabledLiveNetworkTransport.upload_blossom(
+                blossom_origin,
+                storage_class,
+                mime,
+                stripped_bytes,
+                expected_sha256,
+                x_nostr_auth_json,
+                cancel_rx,
+                trace_id,
+            )
+        }
+
+        fn fetch_blossom<'a>(
+            &'a self,
+            blossom_origin: &'a str,
+            sha256: &'a str,
+            storage_class: MediaClass,
+            x_nostr_auth_json: Option<&'a str>,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult>
+        {
+            DisabledLiveNetworkTransport.fetch_blossom(
+                blossom_origin,
+                sha256,
+                storage_class,
+                x_nostr_auth_json,
+                cancel_rx,
+                trace_id,
+            )
+        }
+    }
+
+    struct CleanStartSandbox {
+        dir: PathBuf,
+        db_path: PathBuf,
+    }
+
+    impl CleanStartSandbox {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap();
+            let dir = root
+                .join("target")
+                .join("m2-clean-start-sandboxes")
+                .join(format!("{tag}_{}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("client.db");
+            Self { dir, db_path }
+        }
+    }
+
+    impl Drop for CleanStartSandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn is_example_demo_relay_identifies_rfc2606_example_hosts_only() {
+        assert!(is_example_demo_relay("wss://relay.local.example"));
+        assert!(is_example_demo_relay("wss://relay.kijiji.example"));
+        assert!(is_example_demo_relay("WSS://KILIFI.CIRCULAR.EXAMPLE:443/"));
+        assert!(is_example_demo_relay("https://relay.kimbo.example."));
+        assert!(is_example_demo_relay("relay.local.example"));
+        assert!(is_example_demo_relay("wss://example"));
+        assert!(!is_example_demo_relay(""));
+        assert!(!is_example_demo_relay("wss://relay.kijiji-live.org"));
+        assert!(!is_example_demo_relay("wss://example.com"));
+        assert!(!is_example_demo_relay("wss://relay.myexample.org"));
+    }
+
+    #[test]
+    fn live_mode_fresh_native_vault_starts_empty_and_offline_mode_preserves_seeded() {
+        let clock = Arc::new(VirtualClock::new(1_700_980_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9901));
+        let sandbox = CleanStartSandbox::new("fresh_live");
+        let msk = "a1".repeat(32);
+
+        // 1. Live mode fresh native vault starts with ZERO `.example` communities & zero panics on reads
+        let rt_live = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(MockLiveEnabledTransport {
+                allow_live_join_for_host: None,
+            }));
+        assert!(matches!(
+            rt_live.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                    db_path: sandbox.db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-live-fresh-cfg"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let _ = rt_live
+            .provision_native_account(rng.as_ref(), "123456", "t-live-fresh-prov")
+            .unwrap();
+
+        let prof = rt_live.query_profile_state();
+        assert!(prof.communities.is_empty(), "live mode fresh vault must have 0 seeded communities");
+        assert_eq!(prof.active_community.community_id, "");
+        assert_eq!(prof.active_community.name, "Kijiji");
+        assert_eq!(prof.active_community.relay_url, "");
+        assert_eq!(prof.active_community.blossom_url, "");
+        assert_eq!(prof.active_community.lnurl_domain, DEFAULT_FALLBACK_LNURL_DOMAIN);
+        assert_eq!(prof.active_community.fiat_currency, DEFAULT_FIAT_CURRENCY);
+        assert_eq!(prof.active_community.role, CommunityRole::Neighbor);
+
+        let wallet = rt_live.query_wallet_snapshot();
+        assert_eq!(wallet.fiat_currency, DEFAULT_FIAT_CURRENCY);
+        assert_eq!(wallet.community_name, "Kijiji");
+
+        let sync_json = match rt_live.execute_command(RuntimeCommand::QuerySyncStatus, "t-live-sync-q") {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok on QuerySyncStatus, got {other:?}"),
+        };
+        let sync_dto: SyncStatusDto = serde_json::from_str(&sync_json).unwrap();
+        assert!(sync_dto.is_live_network_enabled);
+        assert_eq!(sync_dto.active_relay_url, "");
+        assert_eq!(sync_dto.active_blossom_url, "");
+        assert!(rt_live.query_market_listings().is_empty());
+
+        // Pre-join profile metadata edit (without media URLs) MUST succeed cleanly even with empty blossom_url!
+        assert!(matches!(
+            rt_live.execute_command(
+                RuntimeCommand::PublishProfileMetadata {
+                    slot: ProfileSlot::Personal,
+                    display_name: "Pre-Join Neighbor".to_string(),
+                    about: "Onboarding before joining a community".to_string(),
+                    picture_url: None,
+                    banner_url: None,
+                    website: None,
+                    neighborhood_label: None,
+                    linked_shop_pubkey: None,
+                    linked_owner_pubkey: None,
+                },
+                "t-live-fresh-prof"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // 2. Offline mode (`is_live_enabled() == false`) preserves seeded communities 100% unchanged!
+        let rt_offline = AppRuntime::new_with_entropy(false, clock, rng)
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let off_prof = rt_offline.query_profile_state();
+        assert_eq!(off_prof.communities.len(), 1);
+        assert_eq!(off_prof.active_community.community_id, DEFAULT_COMMUNITY_ID);
+        assert_eq!(off_prof.active_community.relay_url, DEFAULT_COMMUNITY_RELAY_URL);
+    }
+
+    #[test]
+    fn live_mode_hydrating_persisted_vault_prunes_example_demos_and_activates_live_community() {
+        let clock = Arc::new(VirtualClock::new(1_700_981_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9902));
+        let sandbox = CleanStartSandbox::new("upgrade_prune");
+        let msk_hex = "b2".repeat(32);
+        let mut msk_bytes = Zeroizing::new([0u8; 32]);
+        msk_bytes.copy_from_slice(&hex::decode(&msk_hex).unwrap());
+
+        // Pre-seed encrypted SQLite DB simulating an upgrading user with
+        // `[Local Community Hub (wss://relay.local.example), Circular Economy Hub (wss://relay.kijiji-live.org)]`
+        // where `active_community_id` pointed to the legacy `.example` demo!
+        {
+            let store = SqlitePersistenceStore::open(
+                &sandbox.dir.to_string_lossy(),
+                &sandbox.db_path.to_string_lossy(),
+                msk_bytes.clone(),
+                clock.clone(),
+                rng.clone(),
+                "t-seed-legacy",
+            )
+            .unwrap();
+            let legacy_state = PersistedCommunitiesState {
+                active_community_id: "local-community-hub".to_string(),
+                joined: vec![
+                    CommunityStateDto {
+                        community_id: "local-community-hub".to_string(),
+                        name: "Local Community Hub".to_string(),
+                        relay_url: "wss://relay.local.example".to_string(),
+                        blossom_url: "https://media.local.example".to_string(),
+                        lnurl_domain: DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(),
+                        address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
+                        authoritative_lnurl_nostr_pubkey: None,
+                        fiat_currency: "KES".to_string(),
+                        city_weather_code: CityWeatherCode::Rainy,
+                        role: CommunityRole::Neighbor,
+                    },
+                    CommunityStateDto {
+                        community_id: "relay-kijiji-live-org".to_string(),
+                        name: "Circular Economy Hub".to_string(),
+                        relay_url: "wss://relay.kijiji-live.org".to_string(),
+                        blossom_url: "https://media.kijiji-live.org".to_string(),
+                        lnurl_domain: "kijiji-live.org".to_string(),
+                        address_rail_mode: CommunityLnurlMode::SelfHostedCommunityLnurl,
+                        authoritative_lnurl_nostr_pubkey: None,
+                        fiat_currency: "KES".to_string(),
+                        city_weather_code: CityWeatherCode::Sunny,
+                        role: CommunityRole::Neighbor,
+                    },
+                ],
+            };
+            store
+                .put(
+                    NS_APP_STATE,
+                    APP_STATE_KEY_COMMUNITIES,
+                    serde_json::to_vec(&legacy_state).unwrap(),
+                )
+                .unwrap();
+        }
+
+        // Boot live runtime: MUST drop `relay.local.example`, activate `Circular Economy Hub`, and persist cleaned state!
+        {
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(MockLiveEnabledTransport {
+                    allow_live_join_for_host: None,
+                }));
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                        db_path: sandbox.db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk_hex.as_str()),
+                    },
+                    "t-prune-open-1"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let prof = rt.query_profile_state();
+            assert_eq!(prof.communities.len(), 1);
+            assert_eq!(prof.communities[0].relay_url, "wss://relay.kijiji-live.org");
+            assert_eq!(prof.active_community.community_id, "relay-kijiji-live-org");
+            assert_eq!(prof.active_community.name, "Circular Economy Hub");
+        }
+
+        // Verify cleaned registry was persisted back to SQLite (even when inspected directly)!
+        {
+            let store = SqlitePersistenceStore::open(
+                &sandbox.dir.to_string_lossy(),
+                &sandbox.db_path.to_string_lossy(),
+                msk_bytes,
+                clock.clone(),
+                rng.clone(),
+                "t-verify-persisted",
+            )
+            .unwrap();
+            let raw = store.get(NS_APP_STATE, APP_STATE_KEY_COMMUNITIES).unwrap().unwrap();
+            let persisted: PersistedCommunitiesState = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(persisted.joined.len(), 1);
+            assert_eq!(persisted.joined[0].relay_url, "wss://relay.kijiji-live.org");
+            assert_eq!(persisted.active_community_id, "relay-kijiji-live-org");
+        }
+
+        // Also test join_community_live pruning any stale `.example` entries when joining a real non-`.example` relay!
+        let rt_join = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(MockLiveEnabledTransport {
+                allow_live_join_for_host: Some("relay.livehub.org".to_string()),
+            }));
+        let _ = rt_join
+            .provision_native_account(rng.as_ref(), "123456", "t-join-prov")
+            .unwrap();
+        // Inject a stale `.example` entry directly into RAM to verify join_community_live prunes it
+        {
+            let mut g = rt_join.communities.lock().unwrap();
+            *g = CommunityRegistryState::seeded();
+        }
+        assert!(matches!(
+            rt_join.execute_command(
+                RuntimeCommand::JoinCommunityLive {
+                    relay_url: "wss://relay.livehub.org".to_string(),
+                    invite_code: None,
+                    expected_blossom_url: None,
+                },
+                "t-join-live-prune"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let prof_after = rt_join.query_profile_state();
+        assert_eq!(prof_after.communities.len(), 1);
+        assert_eq!(prof_after.active_community.relay_url, "wss://relay.livehub.org");
+
+        // Also verify pruning an `.example`-only persisted vault down to `joined = []`, `active = ""`
+        // persists cleanly AND survives a second cold reopen without invariant errors!
+        let only_ex_sandbox = CleanStartSandbox::new("only_example_prune");
+        let only_ex_msk_hex = "c3".repeat(32);
+        let mut only_ex_msk = Zeroizing::new([0u8; 32]);
+        only_ex_msk.copy_from_slice(&hex::decode(&only_ex_msk_hex).unwrap());
+        {
+            let store = SqlitePersistenceStore::open(
+                &only_ex_sandbox.dir.to_string_lossy(),
+                &only_ex_sandbox.db_path.to_string_lossy(),
+                only_ex_msk,
+                Arc::new(VirtualClock::new(1_700_982_000)),
+                rng.clone(),
+                "t-seed-only-ex",
+            )
+            .unwrap();
+            let seeded = CommunityRegistryState::seeded();
+            let legacy = PersistedCommunitiesState {
+                active_community_id: seeded.active_community_id,
+                joined: seeded.joined,
+            };
+            store
+                .put(
+                    NS_APP_STATE,
+                    APP_STATE_KEY_COMMUNITIES,
+                    serde_json::to_vec(&legacy).unwrap(),
+                )
+                .unwrap();
+        }
+        for reopen_round in 0..2 {
+            let rt_re = AppRuntime::new_with_entropy(
+                false,
+                Arc::new(VirtualClock::new(1_700_982_000)),
+                rng.clone(),
+            )
+            .with_network_transport(Arc::new(MockLiveEnabledTransport {
+                allow_live_join_for_host: None,
+            }));
+            assert!(
+                matches!(
+                    rt_re.execute_command(
+                        RuntimeCommand::ConfigureNativeStorage {
+                            storage_root_dir: only_ex_sandbox.dir.to_string_lossy().to_string(),
+                            db_path: only_ex_sandbox.db_path.to_string_lossy().to_string(),
+                            master_storage_key_hex: RedactedMskHex::from(only_ex_msk_hex.as_str()),
+                        },
+                        &format!("t-only-ex-{reopen_round}")
+                    ),
+                    RuntimeCommandResponse::Ok { .. }
+                ),
+                "reopen round {reopen_round} must hydrate empty pruned registry cleanly"
+            );
+            let prof_re = rt_re.query_profile_state();
+            assert!(prof_re.communities.is_empty());
+            assert_eq!(prof_re.active_community.community_id, "");
+        }
     }
 }

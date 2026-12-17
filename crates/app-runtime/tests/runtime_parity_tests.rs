@@ -762,7 +762,8 @@ fn spark_wallet_test_harness_pending_settlement_mode_and_reconcile_parity() {
 fn slice4_backup_quiz_indices_nip49_townsquare_signing_merchant_pos_and_redaction() {
     let clock = Arc::new(VirtualClock::new(1_700_000_000));
     let rng = Arc::new(SeededDeterministicRng::new(4040));
-    let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+    let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+        .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
 
     // 1. Pre-provision: GenerateBackupQuizIndices, ExportNostrBackupCard, PublishTownsquarePost all fail closed!
     assert!(matches!(
@@ -1350,7 +1351,8 @@ fn slice5_dual_vault_handles_profiles_communities_nip17_dms_reports_and_redacted
 
     let clock = Arc::new(VirtualClock::new(1_700_600_000));
     let rng = Arc::new(SeededDeterministicRng::new(909));
-    let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+    let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+        .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
 
     let personal_pk = rt
         .provision_native_account(rng.as_ref(), "135790", "t-s5-pers")
@@ -2031,7 +2033,8 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
         rng.clone(),
         persistence.clone(),
         lnurl.clone(),
-    );
+    )
+    .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
 
     let (_personal_pk, shop_pk) = activate_personal_and_shop(&rt, &rng, "246810", "135790");
     rt.credit_settled_receive("in-s6-p", "Personal Seed", 50_000, "t-s6-p-in")
@@ -2966,7 +2969,10 @@ mod m21_native_storage_suite {
         let merchant_pk = "b".repeat(64);
 
         let (personal_pk, shop_pk, expected_lock_until) = {
-            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(
+                    app_runtime::network::DisabledLiveNetworkTransport,
+                ));
             let cfg_msg = match configure_runtime(&rt, &sandbox, "m21_01.db", TEST_MSK_HEX, "t-m21-01-cfg1") {
                 RuntimeCommandResponse::Ok { message } => message,
                 other => panic!("expected Ok on initial ConfigureNativeStorage, got {other:?}"),
@@ -3133,7 +3139,8 @@ mod m21_native_storage_suite {
         }; // <-- `rt` dropped here (simulates process termination / crash-restart!)
 
         // Reopen with brand-new AppRuntime handle, same DB + same MSK
-        let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+        let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
         let cfg2_msg = match configure_runtime(&rt2, &sandbox, "m21_01.db", TEST_MSK_HEX, "t-m21-01-cfg2") {
             RuntimeCommandResponse::Ok { message } => message,
             other => panic!("expected Ok on restart ConfigureNativeStorage, got {other:?}"),
@@ -3245,7 +3252,8 @@ mod m21_native_storage_suite {
         drop(rt2);
 
         // Fresh handle reopens intact encrypted SQLite rows after LockAndWipeSession!
-        let rt3 = AppRuntime::new_with_entropy(false, clock, rng);
+        let rt3 = AppRuntime::new_with_entropy(false, clock, rng)
+            .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
         let cfg3_msg = match configure_runtime(&rt3, &sandbox, "m21_01.db", TEST_MSK_HEX, "t-m21-01-cfg3") {
             RuntimeCommandResponse::Ok { message } => message,
             other => panic!("expected Ok reopening after LockAndWipeSession, got {other:?}"),
@@ -3268,7 +3276,8 @@ mod m21_native_storage_suite {
         let wal_file = PathBuf::from(format!("{}-wal", db_file.to_string_lossy()));
         let shm_file = PathBuf::from(format!("{}-shm", db_file.to_string_lossy()));
 
-        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone());
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
         assert!(matches!(
             configure_runtime(&rt, &sandbox, "m21_02.db", TEST_MSK_HEX, "t-m21-02-cfg"),
             RuntimeCommandResponse::Ok { .. }

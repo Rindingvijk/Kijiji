@@ -1010,6 +1010,11 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   UserProfileModel? _cachedPersonalProfile;
   UserProfileModel? _cachedShopProfile;
   CommunitySummaryModel? _cachedActiveCommunity;
+  String? _cachedActiveCommunityRole;
+  bool? _cachedLiveNetworkEnabled;
+  bool? _liveNetworkEnabledOverrideForTest;
+  final Map<String, UserProfileModel> _cachedSyncedProfiles =
+      <String, UserProfileModel>{};
   final List<CommunitySummaryModel> _cachedCommunities =
       <CommunitySummaryModel>[];
   final List<PrivateDmMessage> _cachedPrivateDms = <PrivateDmMessage>[];
@@ -1038,11 +1043,105 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @override
   WebAuthMode get webAuthMode => _webAuthMode;
 
+  static const CommunitySummaryModel _unjoinedLiveCommunity =
+      CommunitySummaryModel(
+    id: '',
+    name: 'Kijiji',
+    shortName: 'Kijiji',
+    relayUrl: '',
+    lnurlDomain: '',
+    addressRailMode: 'COMMUNITY_SPARK_MANAGED',
+    isMockupFallbackDomain: false,
+    approxMemberCount: 0,
+    verifiedMerchantCount: 0,
+    weatherCode: 'sunny',
+    cityTemperatureCelsius: 24,
+    localCurrency: 'KES',
+    welcomeSummary:
+        'Join a community to connect with neighbors and local merchants.',
+    isJoined: false,
+  );
+
+  @visibleForTesting
+  void setLiveNetworkEnabledForTest(bool? value) {
+    _liveNetworkEnabledOverrideForTest = value;
+  }
+
+  @visibleForTesting
+  void setActiveCommunityRoleForTest(String? role) {
+    _cachedActiveCommunityRole = role;
+  }
+
+  static bool _isMerchantOrStaffRole(String? role) {
+    switch ((role ?? '').trim().toLowerCase()) {
+      case 'verified_merchant':
+      case 'merchant_staff':
+      case 'merchant_owner':
+      case 'shop_manager':
+      case 'cashier_pos':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  bool _probeLiveNetworkEnabledSync() {
+    final bool? override = _liveNetworkEnabledOverrideForTest;
+    if (override != null) return override;
+    final bool? cached = _cachedLiveNetworkEnabled;
+    if (cached != null) return cached;
+    if (_disposing ||
+        _disposed ||
+        _handle == nullptr ||
+        workerHookForTest != null) {
+      return false;
+    }
+    try {
+      final String traceId = 'dart-ffi-live-probe-${_cmdCounter++}';
+      final Map<String, dynamic> resp = _lib.dispatch(
+        _handle,
+        <String, dynamic>{'command': 'query_sync_status'},
+        traceId,
+      );
+      if (resp['status'] == 'ok') {
+        final Map<String, dynamic>? decoded = _tryDecodeJsonMap(resp['message']);
+        if (decoded != null) {
+          final bool enabled = decoded['is_live_network_enabled'] == true;
+          _cachedLiveNetworkEnabled = enabled;
+          return enabled;
+        }
+      }
+    } on Object {
+      // Fail safe to false when probing before init or during teardown.
+    }
+    return false;
+  }
+
+  @override
+  bool get isLiveNetworkEnabled => _probeLiveNetworkEnabledSync();
+
+  @override
+  bool get isLiveCommunityMode {
+    if (isLiveNetworkEnabled) return true;
+    if (_cachedActiveCommunity == null &&
+        !_disposing &&
+        !_disposed &&
+        _handle != nullptr) {
+      try {
+        _refreshProfileStateFromRust();
+      } on Object {
+        // Ignore if runtime is uninitialized or disposing.
+      }
+    }
+    final String? relayUrl = _cachedActiveCommunity?.relayUrl;
+    return relayUrl != null && !AppRuntimeFacade.isPlaceholderRelayUrl(relayUrl);
+  }
+
   @override
   String get activeShopPubkey =>
       _provisionedShopPubkey ??
       _provisionedPubkey ??
-      FakeAppRuntimeFacade.defaultShopPubkey;
+      (isLiveCommunityMode ? '' : FakeAppRuntimeFacade.defaultShopPubkey);
 
   @override
   bool get supportsDemoBackupUnlock => false;
@@ -1090,6 +1189,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedPersonalProfile = null;
     _cachedShopProfile = null;
     _cachedActiveCommunity = null;
+    _cachedActiveCommunityRole = null;
+    _cachedSyncedProfiles.clear();
     _cachedCommunities.clear();
     _cachedPrivateDms.clear();
     _followedPubkeys.clear();
@@ -1321,6 +1422,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   void _hydrateFromRustAfterStorageInit() {
+    _probeLiveNetworkEnabledSync();
     _refreshProfileStateFromRust();
     _queryRawWalletSnapshot();
   }
@@ -1550,6 +1652,92 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @override
   HomeSnapshot loadHomeSnapshot() {
     final Map<String, dynamic> w = _queryRawWalletSnapshot();
+    final bool liveMode = isLiveCommunityMode;
+    if (liveMode) {
+      if (_cachedActiveCommunity == null) {
+        try {
+          _refreshProfileStateFromRust();
+        } on Object {
+          // Proceed with wallet snapshot fields if profile query is unavailable.
+        }
+      }
+      final CommunitySummaryModel? activeComm = _cachedActiveCommunity;
+      final bool hasJoinedLiveComm = activeComm != null &&
+          activeComm.isJoined &&
+          !AppRuntimeFacade.isPlaceholderRelayUrl(activeComm.relayUrl);
+      final String communityName = hasJoinedLiveComm
+          ? activeComm.name
+          : (_nonEmptyString(w['community_name']) ??
+              activeComm?.name ??
+              'Kijiji');
+      final String communityShortName = hasJoinedLiveComm
+          ? activeComm.shortName
+          : (_nonEmptyString(w['community_short_name']) ??
+              activeComm?.shortName ??
+              _deriveShortName(communityName));
+      final String personalDisplayName =
+          _nonEmptyString(_cachedPersonalProfile?.displayName) ??
+              (_provisionedPubkey != null && _provisionedPubkey!.length >= 8
+                  ? 'Member ${_provisionedPubkey!.substring(0, 8)}…'
+                  : 'Community Member');
+      final String memberNpubShort =
+          _cachedPersonalProfile != null && _cachedPersonalProfile!.pubkey.isNotEmpty
+              ? _cachedPersonalProfile!.shortNpub
+              : (_provisionedPubkey != null && _provisionedPubkey!.length >= 10
+                  ? 'npub1${_provisionedPubkey!.substring(0, 6)}…${_provisionedPubkey!.substring(_provisionedPubkey!.length - 4)}'
+                  : 'npub1…');
+      final String shopDisplayName =
+          _nonEmptyString(_cachedShopProfile?.displayName) ?? 'My Shop';
+      final int cityTempC = (w['city_temperature_celsius'] as num?)?.toInt() ??
+          activeComm?.cityTemperatureCelsius ??
+          24;
+      final String weatherCode = _nonEmptyString(w['city_weather_code']) ??
+          activeComm?.weatherCode ??
+          'sunny';
+      final bool activeIsMerchantOrStaff =
+          _isMerchantOrStaffRole(_cachedActiveCommunityRole);
+
+      String nextEventTitle = 'No upcoming community events yet';
+      try {
+        final List<TownsquarePostItem> commPosts =
+            loadTownsquareFeed(scope: TownsquareScope.community);
+        for (final TownsquarePostItem post in commPosts) {
+          if (post.kind == TownsquarePostKind.event) {
+            final String candidate =
+                (post.eventTitle ?? post.body).trim();
+            if (candidate.isNotEmpty) {
+              nextEventTitle = candidate;
+              break;
+            }
+          }
+        }
+      } on Object {
+        // Keep honest empty-state summary if feed cannot be queried yet.
+      }
+
+      return HomeSnapshot(
+        communityName: communityName,
+        communityShortName: communityShortName,
+        cityWeatherCode: weatherCode,
+        cityTemperatureCelsius: cityTempC,
+        memberDisplayName: personalDisplayName,
+        memberNpubShort: memberNpubShort,
+        walletBackupState: _parseBackupState(w['backup_state'] as String),
+        balanceSats: (w['balance_sats'] as num).toInt(),
+        fiatCurrency: w['fiat_currency'] as String,
+        satsPerFiatMajorX100: (w['sats_per_fiat_major_x100'] as num).toInt(),
+        rateFetchedAtUnix: (w['rate_fetched_at_unix'] as num).toInt(),
+        nowUnix: (w['now_unix'] as num).toInt(),
+        isMerchantOrStaff: activeIsMerchantOrStaff,
+        shopName: shopDisplayName,
+        shopPubkey: _provisionedShopPubkey ?? _provisionedPubkey ?? '',
+        nextEventTitle: nextEventTitle,
+        latestNewsTitle: 'No community lessons published yet',
+        completedLessons: 0,
+        totalLessons: 0,
+      );
+    }
+
     final HomeSnapshot contentSnap = _contentDelegate.loadHomeSnapshot();
     final String communityName = (w['community_name'] as String?) ??
         _cachedActiveCommunity?.name ??
@@ -2092,13 +2280,30 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final bool isDiscount = kind == 30402 || discountPct != null;
     final String shortKey =
         pubkey.length >= 8 ? '${pubkey.substring(0, 8)}…' : 'Member';
-    final String initials =
-        pubkey.length >= 2 ? pubkey.substring(0, 2).toUpperCase() : 'NO';
+    String resolvedAuthorName;
+    if (_cachedShopProfile != null &&
+        _cachedShopProfile!.pubkey.isNotEmpty &&
+        _cachedShopProfile!.pubkey == pubkey &&
+        _cachedShopProfile!.displayName.trim().isNotEmpty) {
+      resolvedAuthorName = _cachedShopProfile!.displayName;
+    } else if (_cachedPersonalProfile != null &&
+        _cachedPersonalProfile!.pubkey.isNotEmpty &&
+        _cachedPersonalProfile!.pubkey == pubkey &&
+        _cachedPersonalProfile!.displayName.trim().isNotEmpty) {
+      resolvedAuthorName = _cachedPersonalProfile!.displayName;
+    } else if (_cachedSyncedProfiles[pubkey] != null &&
+        _cachedSyncedProfiles[pubkey]!.displayName.trim().isNotEmpty) {
+      resolvedAuthorName = _cachedSyncedProfiles[pubkey]!.displayName;
+    } else {
+      resolvedAuthorName =
+          isDiscount ? 'Verified Shop ($shortKey)' : 'Member $shortKey';
+    }
+    final String initials = _deriveInitials(resolvedAuthorName, pubkey);
 
     return TownsquarePostItem(
       id: id,
       kind: isDiscount ? TownsquarePostKind.discount : TownsquarePostKind.note,
-      authorName: isDiscount ? 'Verified Shop ($shortKey)' : 'Member $shortKey',
+      authorName: resolvedAuthorName,
       authorInitials: initials,
       authorPubkey: pubkey.isEmpty ? null : pubkey,
       timestampLabel: 'Verified',
@@ -2178,13 +2383,32 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
+  static String _deriveInitials(String displayName, String pubkey) {
+    final List<String> parts = displayName
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((String p) => p.isNotEmpty)
+        .toList();
+    if (parts.length >= 2) {
+      return '${parts[0][0]}${parts[1][0]}'.toUpperCase();
+    }
+    if (parts.length == 1 && parts[0].length >= 2) {
+      return parts[0].substring(0, 2).toUpperCase();
+    }
+    if (pubkey.length >= 2) {
+      return pubkey.substring(0, 2).toUpperCase();
+    }
+    return 'KM';
+  }
+
   @override
   String formatL1AddressChunks(String address) =>
       formatChunkedL1Address(address);
 
   @override
-  List<DirectoryCard7Fields> loadPublicDirectory() =>
-      _contentDelegate.loadPublicDirectory();
+  List<DirectoryCard7Fields> loadPublicDirectory() => isLiveCommunityMode
+      ? const <DirectoryCard7Fields>[]
+      : _contentDelegate.loadPublicDirectory();
 
   @override
   List<TownsquarePostItem> loadTownsquareFeed({
@@ -2202,6 +2426,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           ),
         )
         .toList();
+    if (isLiveCommunityMode) {
+      return List<TownsquarePostItem>.unmodifiable(livePosts);
+    }
     final Set<String> liveIds =
         livePosts.map((TownsquarePostItem p) => p.id).toSet();
     final List<TownsquarePostItem> fallback = _contentDelegate
@@ -2306,8 +2533,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _cachedPersonalProfile!.pubkey == authorPubkey) {
       merchantName = _cachedPersonalProfile!.displayName;
     } else {
-      final UserProfileModel? known =
-          _contentDelegate.loadPublicProfile(authorPubkey);
+      final UserProfileModel? known = _cachedSyncedProfiles[authorPubkey] ??
+          (isLiveCommunityMode
+              ? null
+              : _contentDelegate.loadPublicProfile(authorPubkey));
       if (known != null) {
         merchantName = known.displayName;
       } else if (authorPubkey.length >= 8) {
@@ -2363,6 +2592,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           liveItems.add(_parseMarketListingMap(m));
         }
       }
+    }
+    if (isLiveCommunityMode) {
+      return List<MarketProductItem>.unmodifiable(liveItems);
     }
     final Set<String> liveIds = liveItems.map((MarketProductItem p) => p.id).toSet();
     final Set<String> liveListingIds = liveItems
@@ -2494,25 +2726,97 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     required int priceSats,
     required String category,
     bool hasTenPercentDeal = false,
-  }) =>
-      _contentDelegate.addMarketProduct(
-        name: name,
+  }) {
+    if (isLiveCommunityMode) {
+      final MarketListingPublishResult pub = publishMarketListing(
+        title: name,
         priceSats: priceSats,
         category: category,
-        hasTenPercentDeal: hasTenPercentDeal,
+        discountLabel: hasTenPercentDeal ? '10% OFF' : null,
       );
+      if (pub.success && pub.listing != null) {
+        return pub.listing!;
+      }
+      return MarketProductItem(
+        id: 'mkt_live_${_cmdCounter++}',
+        name: name,
+        merchantName: _cachedPersonalProfile?.displayName ?? 'Neighbor',
+        merchantPubkey: _provisionedPubkey,
+        priceSats: priceSats,
+        category: category,
+      );
+    }
+    return _contentDelegate.addMarketProduct(
+      name: name,
+      priceSats: priceSats,
+      category: category,
+      hasTenPercentDeal: hasTenPercentDeal,
+    );
+  }
 
   @override
-  List<MarketMerchantItem> loadMarketMerchants() =>
-      _contentDelegate.loadMarketMerchants();
+  List<MarketMerchantItem> loadMarketMerchants() {
+    if (!isLiveCommunityMode) {
+      return _contentDelegate.loadMarketMerchants();
+    }
+    final List<MarketMerchantItem> liveMerchants = <MarketMerchantItem>[];
+    final Set<String> seenPubkeys = <String>{};
+    if (_isMerchantOrStaffRole(_cachedActiveCommunityRole) &&
+        _cachedShopProfile != null &&
+        _cachedShopProfile!.pubkey.isNotEmpty) {
+      final UserProfileModel shop = _cachedShopProfile!;
+      seenPubkeys.add(shop.pubkey);
+      liveMerchants.add(
+        MarketMerchantItem(
+          id: 'merch_${shop.pubkey.substring(0, shop.pubkey.length >= 12 ? 12 : shop.pubkey.length)}',
+          name: shop.displayName,
+          merchantPubkey: shop.pubkey,
+          specialty: shop.about.trim().isNotEmpty
+              ? shop.about.trim()
+              : 'Verified Community Merchant',
+          neighborhood: shop.neighborhoodLabel ??
+              _cachedActiveCommunity?.shortName ??
+              'Community',
+          acceptsSpark: true,
+          verified: true,
+        ),
+      );
+    }
+    for (final UserProfileModel p in _cachedSyncedProfiles.values) {
+      final bool isMerchant = p.isShopProfile ||
+          p.roleBadge.toLowerCase().contains('merchant');
+      if (!isMerchant || p.pubkey.isEmpty || !seenPubkeys.add(p.pubkey)) {
+        continue;
+      }
+      liveMerchants.add(
+        MarketMerchantItem(
+          id: 'merch_${p.pubkey.substring(0, p.pubkey.length >= 12 ? 12 : p.pubkey.length)}',
+          name: p.displayName,
+          merchantPubkey: p.pubkey,
+          specialty: p.about.trim().isNotEmpty
+              ? p.about.trim()
+              : 'Verified Community Merchant',
+          neighborhood: p.neighborhoodLabel ??
+              _cachedActiveCommunity?.shortName ??
+              'Community',
+          acceptsSpark: true,
+          verified: true,
+        ),
+      );
+    }
+    return List<MarketMerchantItem>.unmodifiable(liveMerchants);
+  }
 
   @override
-  List<ClassroomTrackItem> loadClassroomTracks() =>
-      _contentDelegate.loadClassroomTracks();
+  List<ClassroomTrackItem> loadClassroomTracks() => isLiveCommunityMode
+      ? const <ClassroomTrackItem>[]
+      : _contentDelegate.loadClassroomTracks();
 
   @override
-  void markClassroomLessonCompleted(String lessonId) =>
-      _contentDelegate.markClassroomLessonCompleted(lessonId);
+  void markClassroomLessonCompleted(String lessonId) {
+    if (isLiveCommunityMode) return;
+    _contentDelegate.markClassroomLessonCompleted(lessonId);
+  }
 
   @override
   List<MerchantStaffMember> loadMerchantStaff() =>
@@ -2728,8 +3032,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
   @override
   PosDisplayInvoiceState loadPosDisplayState() {
-    final String shopTitle =
-        _cachedShopProfile?.displayName ?? 'Mama Grace';
+    final String shopTitle = _cachedShopProfile?.displayName ??
+        (isLiveCommunityMode ? 'My Shop' : 'Mama Grace');
     final String currency =
         _cachedActiveCommunity?.localCurrency ?? _posDisplayState.fiatCurrency;
     return _posDisplayState.copyWith(
@@ -2909,15 +3213,21 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     Map<String, dynamic> map, {
     required bool isShopFallback,
   }) {
+    final bool liveMode =
+        _liveNetworkEnabledOverrideForTest == true ||
+        _cachedLiveNetworkEnabled == true;
     final String slot = (map['slot'] ?? '').toString().toLowerCase();
     final bool isShop = (map['is_shop_profile'] as bool?) ??
         (slot.isNotEmpty ? slot == 'shop' : isShopFallback);
     final String slotKey = isShop ? 'shop' : 'personal';
     final String pubkey = _nonEmptyString(map['pubkey']) ??
+        _nonEmptyString(map['pubkey_hex64']) ??
         _nonEmptyString(map['public_key']) ??
         (isShop
-            ? (_provisionedShopPubkey ?? FakeAppRuntimeFacade.defaultShopPubkey)
-            : (_provisionedPubkey ?? FakeAppRuntimeFacade.defaultPersonalPubkey));
+            ? (_provisionedShopPubkey ??
+                (liveMode ? '' : FakeAppRuntimeFacade.defaultShopPubkey))
+            : (_provisionedPubkey ??
+                (liveMode ? '' : FakeAppRuntimeFacade.defaultPersonalPubkey)));
     final String displayName = _nonEmptyString(map['display_name']) ??
         _nonEmptyString(map['name']) ??
         (isShop ? 'My Shop' : 'Community Member');
@@ -2979,49 +3289,89 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     Map<String, dynamic> map, {
     bool isJoinedDefault = true,
   }) {
-    final String id = _nonEmptyString(map['community_id']) ??
-        _nonEmptyString(map['id']) ??
-        'kijiji-local';
+    final String? rawId =
+        _nonEmptyString(map['community_id']) ?? _nonEmptyString(map['id']);
+    final String? rawRelay = _nonEmptyString(map['relay_url']);
+    final bool liveMode =
+        _liveNetworkEnabledOverrideForTest == true ||
+        _cachedLiveNetworkEnabled == true ||
+        (rawRelay != null && !AppRuntimeFacade.isPlaceholderRelayUrl(rawRelay));
+
+    if (rawId == null && rawRelay == null) {
+      final String unjoinedName = _nonEmptyString(map['name']) ??
+          _nonEmptyString(map['community_name']) ??
+          'Kijiji';
+      return CommunitySummaryModel(
+        id: '',
+        name: unjoinedName,
+        shortName: _deriveShortName(unjoinedName),
+        relayUrl: '',
+        lnurlDomain: '',
+        addressRailMode: _nonEmptyString(map['address_rail_mode']) ??
+            'COMMUNITY_SPARK_MANAGED',
+        isMockupFallbackDomain: false,
+        approxMemberCount: 0,
+        verifiedMerchantCount: 0,
+        weatherCode: _nonEmptyString(map['weather_code']) ??
+            _nonEmptyString(map['city_weather_code']) ??
+            'sunny',
+        cityTemperatureCelsius:
+            ((map['city_temperature_celsius'] ?? map['temperature_celsius'])
+                    as num?)
+                ?.toInt() ??
+                24,
+        localCurrency: _nonEmptyString(map['local_currency']) ??
+            _nonEmptyString(map['fiat_currency']) ??
+            'KES',
+        welcomeSummary:
+            'Join a community to connect with neighbors and local merchants.',
+        isJoined: false,
+      );
+    }
+
+    final String id = rawId ?? (liveMode ? '' : 'kijiji-local');
     final String name = _nonEmptyString(map['name']) ??
         _nonEmptyString(map['community_name']) ??
-        'Kijiji Community';
+        (liveMode ? 'Kijiji' : 'Kijiji Community');
     final String shortName = _nonEmptyString(map['short_name']) ??
         _nonEmptyString(map['community_short_name']) ??
         _deriveShortName(name);
     final String relayUrl =
-        _nonEmptyString(map['relay_url']) ?? 'wss://relay.kijiji.example';
+        rawRelay ?? (liveMode ? '' : 'wss://relay.kijiji.example');
     final String lnurlDomain = _nonEmptyString(map['lnurl_domain']) ??
         _nonEmptyString(map['domain']) ??
-        'rindingvijk.com';
+        (liveMode ? '' : 'rindingvijk.com');
     final String railMode = _nonEmptyString(map['address_rail_mode']) ??
         (lnurlDomain == 'rindingvijk.com'
             ? 'MOCKUP_FALLBACK_DOMAIN'
             : 'COMMUNITY_SPARK_MANAGED');
     final bool isMockupFallback =
         (map['is_mockup_fallback_domain'] as bool?) ??
-            (lnurlDomain.toLowerCase() == 'rindingvijk.com' ||
-                railMode.toUpperCase().contains('MOCKUP'));
+            (!liveMode &&
+                (lnurlDomain.toLowerCase() == 'rindingvijk.com' ||
+                    railMode.toUpperCase().contains('MOCKUP')));
     final int approxMembers =
         ((map['approx_member_count'] ?? map['member_count']) as num?)?.toInt() ??
-            420;
+            (liveMode ? 0 : 420);
     final int verifiedMerchants =
         ((map['verified_merchant_count'] ?? map['merchant_count']) as num?)
                 ?.toInt() ??
-            34;
+            (liveMode ? 0 : 34);
     final String weatherCode = _nonEmptyString(map['weather_code']) ??
         _nonEmptyString(map['city_weather_code']) ??
-        'rainy';
+        (liveMode ? 'sunny' : 'rainy');
     final int cityTempC =
         ((map['city_temperature_celsius'] ?? map['temperature_celsius'])
                 as num?)
             ?.toInt() ??
-            (id.toLowerCase().contains('kilifi') ? 29 : 23);
+            (liveMode ? 24 : (id.toLowerCase().contains('kilifi') ? 29 : 23));
     final String localCurrency = _nonEmptyString(map['local_currency']) ??
         _nonEmptyString(map['fiat_currency']) ??
         'KES';
     final String welcomeSummary = _nonEmptyString(map['welcome_summary']) ??
         'Private Bitcoin circular economy community for local neighbors and merchants.';
-    final bool isJoined = (map['is_joined'] as bool?) ?? isJoinedDefault;
+    final bool isJoined =
+        (map['is_joined'] as bool?) ?? (relayUrl.isNotEmpty && isJoinedDefault);
 
     return CommunitySummaryModel(
       id: id,
@@ -3050,7 +3400,14 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _nonEmptyString(map['recipient_pubkey']) ??
         _nonEmptyString(map['sender_pubkey']) ??
         '';
-    final UserProfileModel? known = _contentDelegate.loadPublicProfile(peerPubkey);
+    final UserProfileModel? known = _cachedSyncedProfiles[peerPubkey] ??
+        (_cachedPersonalProfile?.pubkey == peerPubkey
+            ? _cachedPersonalProfile
+            : null) ??
+        (_cachedShopProfile?.pubkey == peerPubkey ? _cachedShopProfile : null) ??
+        (isLiveCommunityMode
+            ? null
+            : _contentDelegate.loadPublicProfile(peerPubkey));
     final String peerName = _nonEmptyString(map['peer_name']) ??
         known?.displayName ??
         (peerPubkey.length >= 8
@@ -3129,6 +3486,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final Map<String, dynamic>? activeCommMap =
         _tryDecodeJsonMap(resp['active_community']);
     if (activeCommMap != null) {
+      final String? parsedRole = _nonEmptyString(activeCommMap['role']);
+      if (parsedRole != null) {
+        _cachedActiveCommunityRole = parsedRole;
+      }
       _cachedActiveCommunity = _parseCommunityMap(activeCommMap);
     }
     final List<dynamic>? rawCommunities = resp['communities'] as List<dynamic>?;
@@ -3141,6 +3502,21 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               .whereType<Map<String, dynamic>>()
               .map(_parseCommunityMap),
         );
+    }
+    final List<dynamic>? rawSyncedProfiles =
+        (resp['synced_profiles'] ?? resp['known_profiles']) as List<dynamic>?;
+    if (rawSyncedProfiles != null) {
+      _cachedSyncedProfiles.clear();
+      for (final dynamic rawP in rawSyncedProfiles) {
+        final Map<String, dynamic>? pm = _tryDecodeJsonMap(rawP);
+        if (pm != null) {
+          final UserProfileModel parsed =
+              _parseProfileMap(pm, isShopFallback: false);
+          if (parsed.pubkey.isNotEmpty) {
+            _cachedSyncedProfiles[parsed.pubkey] = parsed;
+          }
+        }
+      }
     }
   }
 
@@ -3169,6 +3545,21 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         isShop ? _cachedShopProfile : _cachedPersonalProfile;
     if (cached != null) {
       return cached;
+    }
+    if (isLiveCommunityMode) {
+      return UserProfileModel(
+        pubkey: (isShop ? _provisionedShopPubkey : _provisionedPubkey) ?? '',
+        isShopProfile: isShop,
+        displayName: isShop ? 'My Shop' : 'Community Member',
+        lud16State: Lud16States.unclaimed,
+        addressRailMode: 'COMMUNITY_SPARK_MANAGED',
+        about: '',
+        pictureAssetPath: isShop
+            ? 'assets/illustrations/market_stall.png'
+            : 'assets/stickers/profile_setup.png',
+        bannerColorHex: isShop ? 0xFFF9C53D : 0xFF33251F,
+        roleBadge: isShop ? 'Shop Profile' : 'Community Member',
+      );
     }
     return _contentDelegate.loadOwnProfile(isShop: isShop);
   }
@@ -3217,15 +3608,29 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       }
     }
     final Map<String, UserProfileModel> byPubkey = <String, UserProfileModel>{};
-    for (final UserProfileModel p in _contentDelegate.loadKnownProfiles()) {
-      byPubkey[p.pubkey] = p.copyWith(
-        isFollowing: _followedPubkeys.contains(p.pubkey),
-      );
+    if (!isLiveCommunityMode) {
+      for (final UserProfileModel p in _contentDelegate.loadKnownProfiles()) {
+        byPubkey[p.pubkey] = p.copyWith(
+          isFollowing: _followedPubkeys.contains(p.pubkey),
+        );
+      }
+    } else {
+      for (final UserProfileModel p in _cachedSyncedProfiles.values) {
+        if (p.pubkey.isNotEmpty) {
+          byPubkey[p.pubkey] = p.copyWith(
+            isFollowing: _followedPubkeys.contains(p.pubkey),
+          );
+        }
+      }
     }
-    if (_cachedPersonalProfile != null) {
+    if (_cachedPersonalProfile != null &&
+        _cachedPersonalProfile!.pubkey.isNotEmpty) {
       byPubkey[_cachedPersonalProfile!.pubkey] = _cachedPersonalProfile!;
     }
-    if (_cachedShopProfile != null) {
+    if (_cachedShopProfile != null &&
+        _cachedShopProfile!.pubkey.isNotEmpty &&
+        (!isLiveCommunityMode ||
+            _isMerchantOrStaffRole(_cachedActiveCommunityRole))) {
       byPubkey[_cachedShopProfile!.pubkey] = _cachedShopProfile!;
     }
     return List<UserProfileModel>.unmodifiable(byPubkey.values);
@@ -3576,12 +3981,29 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @override
   List<CommunitySummaryModel> loadJoinedCommunities() {
     _refreshProfileStateFromRust();
+    if (isLiveCommunityMode) {
+      return List<CommunitySummaryModel>.unmodifiable(
+        _cachedCommunities.where(
+          (CommunitySummaryModel c) =>
+              c.isJoined && !AppRuntimeFacade.isPlaceholderRelayUrl(c.relayUrl),
+        ),
+      );
+    }
     return List<CommunitySummaryModel>.unmodifiable(_cachedCommunities);
   }
 
   @override
   CommunitySummaryModel loadActiveCommunity() {
     _refreshProfileStateFromRust();
+    if (isLiveCommunityMode) {
+      final CommunitySummaryModel? active = _cachedActiveCommunity;
+      if (active == null ||
+          !active.isJoined ||
+          AppRuntimeFacade.isPlaceholderRelayUrl(active.relayUrl)) {
+        return _unjoinedLiveCommunity;
+      }
+      return active;
+    }
     return _cachedActiveCommunity ?? _contentDelegate.loadActiveCommunity();
   }
 
@@ -3856,11 +4278,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
-  List<WalletContactItem> loadWalletContacts() =>
-      List<WalletContactItem>.unmodifiable(<WalletContactItem>[
-        ..._walletContacts,
-        ..._contentDelegate.loadWalletContacts(),
-      ]);
+  List<WalletContactItem> loadWalletContacts() => isLiveCommunityMode
+      ? List<WalletContactItem>.unmodifiable(_walletContacts)
+      : List<WalletContactItem>.unmodifiable(<WalletContactItem>[
+          ..._walletContacts,
+          ..._contentDelegate.loadWalletContacts(),
+        ]);
 
   @override
   WalletContactItem addWalletContact({
@@ -4202,6 +4625,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       final JoinCommunityLiveResultDto dto = JoinCommunityLiveResultDto.fromJson(
         _parseOkJsonPayload(resp, traceId),
       );
+      if (dto.role.trim().isNotEmpty) {
+        _cachedActiveCommunityRole = dto.role.trim();
+      }
       if (!_disposing && !_disposed) {
         try {
           _refreshProfileStateFromRust();
@@ -4235,6 +4661,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         SyncActiveCommunityResultDto.fromJson(
       _parseOkJsonPayload(resp, traceId),
     );
+    _cachedLiveNetworkEnabled = dto.status.isLiveNetworkEnabled;
     if (!_disposing && !_disposed) {
       try {
         _refreshProfileStateFromRust();
@@ -4265,7 +4692,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         <String, dynamic>{'command': 'query_sync_status'},
         traceId,
       );
-      return SyncStatusDto.fromJson(_parseOkJsonPayload(resp, traceId));
+      final SyncStatusDto status =
+          SyncStatusDto.fromJson(_parseOkJsonPayload(resp, traceId));
+      _cachedLiveNetworkEnabled = status.isLiveNetworkEnabled;
+      return status;
     }
     // Pure in-memory read (zero network/disk I/O); guarded by `_GuardedSyncLibrary`
     // (`_inFlightFfiOps` / `_disposing` UAF barrier) without spawning a worker Isolate.
@@ -4274,7 +4704,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       <String, dynamic>{'command': 'query_sync_status'},
       traceId,
     );
-    return SyncStatusDto.fromJson(_parseOkJsonPayload(resp, traceId));
+    final SyncStatusDto status =
+        SyncStatusDto.fromJson(_parseOkJsonPayload(resp, traceId));
+    _cachedLiveNetworkEnabled = status.isLiveNetworkEnabled;
+    return status;
   }
 
   @override

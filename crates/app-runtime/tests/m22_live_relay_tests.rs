@@ -1455,12 +1455,22 @@ async fn neg_m22_03_admission_redeem_closed_purge_inbound_dos_and_epoch_cancel()
     });
 
     let adv_transport = Arc::new(LoopbackLiveTransport::new());
-    adv_transport.bind_ws_host("relay.kijiji.example", adv_addr);
+    adv_transport.bind_ws_host("kilifi.circular.example", adv_addr);
     let rt_adv = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
         .with_network_transport(adv_transport);
     let _ = rt_adv
         .provision_native_account(rng.as_ref(), "123456", "t-adv-p")
         .unwrap();
+    assert!(matches!(
+        rt_adv.execute_command(
+            RuntimeCommand::JoinCommunityWithInvite {
+                relay_url: "wss://kilifi.circular.example".to_string(),
+                invite_code: app_runtime::DEFAULT_KILIFI_INVITE_CODE.to_string(),
+            },
+            "t-adv-join"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
 
     let sync_res: SyncActiveCommunityResponseDto = match rt_adv.execute_command(
         RuntimeCommand::SyncActiveCommunity {
@@ -1479,14 +1489,14 @@ async fn neg_m22_03_admission_redeem_closed_purge_inbound_dos_and_epoch_cancel()
     assert!(feed.iter().all(|e| e.kind != 4 && e.has_nip70_protected_tag() && e.created_at <= now + 600));
     let cursor = rt_adv
         .query_sync_cursors()
-        .get("wss://relay.kijiji.example")
+        .get("wss://kilifi.circular.example")
         .copied()
         .unwrap();
     assert!(cursor <= now, "watermark MUST be clamped <= now_unix");
 
     // 6. Session Epoch mid-flight lock cancellation (`SEC-M22-SPEC-04`)
     let slow_transport = Arc::new(LoopbackLiveTransport::new());
-    slow_transport.bind_ws_host("relay.kijiji.example", addr);
+    slow_transport.bind_ws_host("kilifi.circular.example", addr);
     let _gate_tx = slow_transport.install_sync_gate();
     let rt_cancel = Arc::new(
         AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
@@ -1495,6 +1505,16 @@ async fn neg_m22_03_admission_redeem_closed_purge_inbound_dos_and_epoch_cancel()
     let _ = rt_cancel
         .provision_native_account(rng.as_ref(), "123456", "t-can-p")
         .unwrap();
+    assert!(matches!(
+        rt_cancel.execute_command(
+            RuntimeCommand::JoinCommunityWithInvite {
+                relay_url: "wss://kilifi.circular.example".to_string(),
+                invite_code: app_runtime::DEFAULT_KILIFI_INVITE_CODE.to_string(),
+            },
+            "t-can-join"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
     let epoch_before = rt_cancel.session_epoch();
 
     let rt_bg = Arc::clone(&rt_cancel);
@@ -1559,6 +1579,7 @@ async fn neg_m22_04_blossom_exif_staging_pinning_tamper_and_partitioned_cache_li
     let transport = Arc::new(LoopbackLiveTransport::new());
     transport.bind_http_host("media.kijiji.example", addr);
     transport.bind_http_host("relay.kijiji.example", addr);
+    transport.bind_ws_host("relay.kijiji.example", addr);
 
     let sandbox = M22TestSandbox::new("neg04-blossom");
     let msk = "44".repeat(32);
@@ -1596,6 +1617,17 @@ async fn neg_m22_04_blossom_exif_staging_pinning_tamper_and_partitioned_cache_li
         .upsert_member(&member_pk, &[CommunityRole::Neighbor], &[], false, "t-adm")
         .await
         .unwrap();
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::JoinCommunityLive {
+                relay_url: canonical_wss.to_string(),
+                invite_code: None,
+                expected_blossom_url: Some(blossom_url.to_string()),
+            },
+            "t-join-blossom-live"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
 
     // 1. Path traversal `../` staging rejected BEFORE touching filesystem
     match rt.execute_command(
@@ -1826,9 +1858,9 @@ async fn neg_m22_04_blossom_exif_staging_pinning_tamper_and_partitioned_cache_li
 
     // 11b. > 60 s auth clock skew rejected fail-closed by live relay-server (`401` -> `RelayAuthChallengeFailed`) & staging STILL unlinked!
     {
-        let skewed_clock = Arc::new(VirtualClock::new(clock.now_unix() + 65));
+        let skewed_clock = Arc::new(VirtualClock::new(clock.now_unix()));
         let skewed_sandbox = M22TestSandbox::new("neg04-skew");
-        let rt_skew = AppRuntime::new_with_entropy(false, skewed_clock, rng.clone())
+        let rt_skew = AppRuntime::new_with_entropy(false, skewed_clock.clone(), rng.clone())
             .with_network_transport(transport.clone());
         assert!(matches!(
             rt_skew.execute_command(
@@ -1848,6 +1880,18 @@ async fn neg_m22_04_blossom_exif_staging_pinning_tamper_and_partitioned_cache_li
             .upsert_member(&skew_pk, &[CommunityRole::Neighbor], &[], false, "t-skew-adm")
             .await
             .unwrap();
+        assert!(matches!(
+            rt_skew.execute_command(
+                RuntimeCommand::JoinCommunityLive {
+                    relay_url: canonical_wss.to_string(),
+                    invite_code: None,
+                    expected_blossom_url: Some(blossom_url.to_string()),
+                },
+                "t-skew-join"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        skewed_clock.advance_seconds(65);
         let staged_skew = skewed_sandbox.write_staging_file("skewed.jpg", &minimal_clean_jpeg(0x7E));
         match rt_skew.execute_command(
             RuntimeCommand::UploadBlossomImageFile {
@@ -1894,7 +1938,7 @@ async fn neg_m22_04_blossom_exif_staging_pinning_tamper_and_partitioned_cache_li
     assert!(matches!(
         rt.execute_command(
             RuntimeCommand::SwitchActiveCommunity {
-                community_id: "kijiji-local".to_string(),
+                community_id: "relay-kijiji-example".to_string(),
             },
             "t-switch-back-b1"
         ),
@@ -1953,7 +1997,8 @@ async fn neg_m22_05_encrypted_outbox_cursors_public_relays_cap_128_and_neg01_fir
 
     // Session 1: Configure encrypted SQLite -> provision -> configure public_relays_v1 -> publish offline -> lock & drop!
     let member_pk = run_outside_tokio(|| {
-        let rt1 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+        let rt1 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
         assert!(matches!(
             rt1.execute_command(
                 RuntimeCommand::ConfigureNativeStorage {
@@ -2107,6 +2152,17 @@ async fn neg_m22_05_encrypted_outbox_cursors_public_relays_cap_128_and_neg01_fir
         ));
         assert_eq!(rt2.query_outbox_snapshot().entries.len(), 1);
         assert_eq!(rt2.query_public_relays(), vec![public_relay_url.to_string()]);
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::JoinCommunityLive {
+                    relay_url: "wss://relay.kijiji.example".to_string(),
+                    invite_code: None,
+                    expected_blossom_url: None,
+                },
+                "t-join-2"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
 
         // Flush hydrated outbox live to `relay-server`!
         let flushed: FlushOutboxResponseDto =

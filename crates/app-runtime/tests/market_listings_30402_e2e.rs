@@ -172,11 +172,13 @@ async fn e2e_30402_publish_replace_stale_cross_author_and_neg01() {
     let (state, ws_url, server) =
         start_test_relay(clock.clone(), rng.clone(), owner_vault.nostr_pubkey_hex64()).await;
 
-    let alice_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+    let alice_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+        .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
     let alice_pk = alice_rt
         .provision_native_account(rng.as_ref(), "222222", "t-alice")
         .unwrap();
-    let bob_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+    let bob_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+        .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
     let bob_pk = bob_rt
         .provision_native_account(rng.as_ref(), "333333", "t-bob")
         .unwrap();

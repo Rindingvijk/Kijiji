@@ -20,6 +20,7 @@ class MarketTabBody extends StatelessWidget {
     required this.onPayProduct,
     required this.onClearSearch,
     this.onOpenProfile,
+    this.isLiveCommunityMode = false,
   });
 
   final MarketSection section;
@@ -30,6 +31,7 @@ class MarketTabBody extends StatelessWidget {
   final ValueChanged<MarketProductItem> onPayProduct;
   final VoidCallback onClearSearch;
   final ValueChanged<String>? onOpenProfile;
+  final bool isLiveCommunityMode;
 
   static const MarketProductItem _visitingKilifiProduct = MarketProductItem(
     id: 'prod_kilifi_visit',
@@ -50,7 +52,8 @@ class MarketTabBody extends StatelessWidget {
     if (section == MarketSection.products) {
       final List<MarketProductItem> catalog = <MarketProductItem>[
         ...products,
-        if (!snapshot.communityShortName.toLowerCase().contains('kilifi'))
+        if (!isLiveCommunityMode &&
+            !snapshot.communityShortName.toLowerCase().contains('kilifi'))
           _visitingKilifiProduct,
       ];
       final List<MarketProductItem> filtered = needle.isEmpty
@@ -366,9 +369,11 @@ class MarketTabBody extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 2),
-                    const Text(
-                      '34 verified local merchants · Your location is never tracked',
-                      style: TextStyle(
+                    Text(
+                      isLiveCommunityMode
+                          ? '${merchants.length == 1 ? '1 verified local merchant' : '${merchants.length} verified local merchants'} · Your location is never tracked'
+                          : '34 verified local merchants · Your location is never tracked',
+                      style: const TextStyle(
                         fontSize: 12,
                         color: KijijiTokens.inkSecondary,
                       ),

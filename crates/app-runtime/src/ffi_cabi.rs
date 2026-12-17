@@ -997,10 +997,10 @@ mod tests {
             snap["wallet"]["now_unix"].as_i64().unwrap()
                 >= snap["wallet"]["rate_fetched_at_unix"].as_i64().unwrap()
         );
-        assert_eq!(
-            snap["wallet"]["community_name"],
-            "Kijiji Community"
-        );
+        #[cfg(feature = "live-network")]
+        assert_eq!(snap["wallet"]["community_name"], "Kijiji");
+        #[cfg(not(feature = "live-network"))]
+        assert_eq!(snap["wallet"]["community_name"], "Kijiji Community");
         assert_eq!(snap["wallet"]["city_weather_code"], "rainy");
         assert_eq!(snap["wallet"]["activities"].as_array().unwrap().len(), 0);
 
@@ -1654,11 +1654,21 @@ mod tests {
             ))
         };
         assert_eq!(prof["status"], "ok");
-        assert_eq!(prof["active_community"]["community_id"], "kijiji-local");
+        #[cfg(feature = "live-network")]
+        {
+            assert_eq!(prof["active_community"]["community_id"], "");
+            assert_eq!(prof["active_community"]["name"], "Kijiji");
+            assert_eq!(prof["active_community"]["relay_url"], "");
+            assert_eq!(prof["communities"].as_array().unwrap().len(), 0);
+        }
+        #[cfg(not(feature = "live-network"))]
+        {
+            assert_eq!(prof["active_community"]["community_id"], "kijiji-local");
+            assert_eq!(prof["communities"].as_array().unwrap().len(), 1);
+        }
         assert_eq!(prof["active_community"]["lnurl_domain"], "rindingvijk.com");
         assert_eq!(prof["personal_profile"]["address_state"], "UNCLAIMED");
         assert_eq!(prof["shop_profile"]["address_state"], "UNCLAIMED");
-        assert_eq!(prof["communities"].as_array().unwrap().len(), 1);
 
         let dms = unsafe {
             read_and_free(pca_runtime_query_private_dms_json(
@@ -2027,6 +2037,24 @@ mod tests {
         };
         assert_eq!(shop_unprov["status"], "err");
         assert_eq!(shop_unprov["error"]["code"], "KEYSTORE_UNAVAILABLE");
+
+        // Under live-network clean start, join a community first before publishing a local listing
+        #[cfg(feature = "live-network")]
+        {
+            let join_cmd = CString::new(format!(
+                r#"{{"command":"join_community_with_invite","relay_url":"wss://kilifi.circular.example","invite_code":"{}"}}"#,
+                crate::DEFAULT_KILIFI_INVITE_CODE
+            ))
+            .unwrap();
+            let join_resp = unsafe {
+                read_and_free(pca_runtime_dispatch_json(
+                    handle,
+                    join_cmd.as_ptr(),
+                    trace.as_ptr(),
+                ))
+            };
+            assert_eq!(join_resp["status"], "ok");
+        }
 
         // Publish valid member_p2p listing
         let pub_cmd = CString::new(format!(
