@@ -737,8 +737,8 @@ fn wallet_bound_lightning_handle_reservation_promotion_byo_gate_and_wipe() {
         )
         .unwrap();
     assert_eq!(res.handle, "grace_w");
-    assert_eq!(res.domain, "kijiji.app");
-    assert_eq!(res.lud16, "grace_w@kijiji.app");
+    assert_eq!(res.domain, "rindingvijk.com");
+    assert_eq!(res.lud16, "grace_w@rindingvijk.com");
     assert_eq!(res.state, LightningAddressState::ReservedPendingBackup);
     assert_eq!(
         res.reserved_until_unix,

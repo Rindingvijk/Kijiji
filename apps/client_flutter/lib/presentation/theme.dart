@@ -1,13 +1,13 @@
 /// Tier-3 Canonical Master-Shell v2 Design System (`docs/design/DESIGN.md`).
 ///
-/// Bitcoin Babies · Kimbo, Ruiru — Borderless Surface Grammar (Option A):
+/// Kijiji — Borderless Surface Grammar (Option A):
 /// ZERO hard black borders on cards, tiles, or floating dock.
 /// Preserves backward-compatible `SovereignTokens` aliases for Slice 0 references.
 
 import 'package:material_ui/material_ui.dart';
 
-class BitcoinBabiesTokens {
-  const BitcoinBabiesTokens._();
+class KijijiTokens {
+  const KijijiTokens._();
 
   // Master-Shell v2 Canonical Surface & Ink Palette
   static const Color surfaceEspresso = Color(0xFF1E1512);
@@ -77,56 +77,56 @@ class BitcoinBabiesTokens {
 class SovereignTokens {
   const SovereignTokens._();
 
-  static const Color canvasDark = BitcoinBabiesTokens.surfaceEspresso;
-  static const Color surfaceCard = BitcoinBabiesTokens.surfaceCardWhite;
-  static const Color surfaceHigh = BitcoinBabiesTokens.surfaceEspressoElevated;
-  static const Color borderWarm = BitcoinBabiesTokens.surfaceCappuccino;
+  static const Color canvasDark = KijijiTokens.surfaceEspresso;
+  static const Color surfaceCard = KijijiTokens.surfaceCardWhite;
+  static const Color surfaceHigh = KijijiTokens.surfaceEspressoElevated;
+  static const Color borderWarm = KijijiTokens.surfaceCappuccino;
 
-  static const Color bitcoinOrange = BitcoinBabiesTokens.accentBitcoin;
-  static const Color onBitcoinOrange = BitcoinBabiesTokens.surfaceEspresso;
-  static const Color trustTeal = BitcoinBabiesTokens.statusPositive;
+  static const Color bitcoinOrange = KijijiTokens.accentBitcoin;
+  static const Color onBitcoinOrange = KijijiTokens.surfaceEspresso;
+  static const Color trustTeal = KijijiTokens.statusPositive;
   static const Color onTrustTeal = Color(0xFFFFFFFF);
-  static const Color amberCaution = BitcoinBabiesTokens.statusCaution;
-  static const Color dangerRed = BitcoinBabiesTokens.statusDanger;
-  static const Color textPrimary = BitcoinBabiesTokens.inkPrimary;
-  static const Color textSecondary = BitcoinBabiesTokens.inkSecondary;
+  static const Color amberCaution = KijijiTokens.statusCaution;
+  static const Color dangerRed = KijijiTokens.statusDanger;
+  static const Color textPrimary = KijijiTokens.inkPrimary;
+  static const Color textSecondary = KijijiTokens.inkSecondary;
 
   static const Color qrQuietZoneBackground =
-      BitcoinBabiesTokens.qrQuietZoneBackground;
+      KijijiTokens.qrQuietZoneBackground;
   static const Color qrQuietZoneModules =
-      BitcoinBabiesTokens.qrQuietZoneModules;
+      KijijiTokens.qrQuietZoneModules;
 }
 
-ThemeData buildBitcoinBabiesTheme() {
+ThemeData buildKijijiTheme() {
   return ThemeData(
     useMaterial3: true,
     brightness: Brightness.light,
-    scaffoldBackgroundColor: BitcoinBabiesTokens.surfacePaper,
+    scaffoldBackgroundColor: KijijiTokens.surfacePaper,
     colorScheme: const ColorScheme.light(
-      primary: BitcoinBabiesTokens.accentBitcoin,
-      onPrimary: BitcoinBabiesTokens.surfaceEspresso,
-      secondary: BitcoinBabiesTokens.statusPositive,
+      primary: KijijiTokens.accentBitcoin,
+      onPrimary: KijijiTokens.surfaceEspresso,
+      secondary: KijijiTokens.statusPositive,
       onSecondary: Color(0xFFFFFFFF),
-      surface: BitcoinBabiesTokens.surfaceCardWhite,
-      onSurface: BitcoinBabiesTokens.inkPrimary,
-      error: BitcoinBabiesTokens.statusDanger,
+      surface: KijijiTokens.surfaceCardWhite,
+      onSurface: KijijiTokens.inkPrimary,
+      error: KijijiTokens.statusDanger,
       onError: Color(0xFFFFFFFF),
     ),
     cardTheme: CardThemeData(
-      color: BitcoinBabiesTokens.surfaceCardWhite,
+      color: KijijiTokens.surfaceCardWhite,
       elevation: 0,
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(BitcoinBabiesTokens.cardRadius),
+        borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
       ),
     ),
     dividerTheme: const DividerThemeData(
-      color: BitcoinBabiesTokens.hairlineWarm,
+      color: KijijiTokens.hairlineWarm,
       thickness: 1,
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        backgroundColor: BitcoinBabiesTokens.surfaceEspresso,
+        backgroundColor: KijijiTokens.surfaceEspresso,
         foregroundColor: const Color(0xFFFFFFFF),
         shape: const StadiumBorder(),
         minimumSize: const Size(44, 44),
@@ -139,8 +139,8 @@ ThemeData buildBitcoinBabiesTheme() {
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
-        foregroundColor: BitcoinBabiesTokens.surfaceEspresso,
-        side: const BorderSide(color: BitcoinBabiesTokens.surfaceCappuccino),
+        foregroundColor: KijijiTokens.surfaceEspresso,
+        side: const BorderSide(color: KijijiTokens.surfaceCappuccino),
         shape: const StadiumBorder(),
         minimumSize: const Size(44, 44),
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -154,4 +154,4 @@ ThemeData buildBitcoinBabiesTheme() {
 }
 
 /// Backward-compatible theme entrypoint mapped to Master-Shell v2 light-warm theme.
-ThemeData buildSovereignDarkTheme() => buildBitcoinBabiesTheme();
+ThemeData buildSovereignDarkTheme() => buildKijijiTheme();

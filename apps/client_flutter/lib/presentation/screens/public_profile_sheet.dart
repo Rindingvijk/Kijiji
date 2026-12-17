@@ -417,10 +417,10 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         .toList();
 
     final Color bannerBg = profile.isShopProfile
-        ? BitcoinBabiesTokens.surfaceSunGold
+        ? KijijiTokens.surfaceSunGold
         : (profile.bannerColorHex ==
-                BitcoinBabiesTokens.surfaceSunGold.toARGB32()
-            ? BitcoinBabiesTokens.surfaceEspresso
+                KijijiTokens.surfaceSunGold.toARGB32()
+            ? KijijiTokens.surfaceEspresso
             : Color(profile.bannerColorHex));
     final bool hasCustomBannerImage = profile.bannerBytes != null ||
         (profile.bannerAssetPath != null &&
@@ -431,7 +431,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         ((_sheetExtent - _initialExtent) / (_maxExtent - _initialExtent))
             .clamp(0.0, 1.0);
     final double dynamicTopRadius =
-        BitcoinBabiesTokens.sheetTopRadius * (1.0 - expandProgress);
+        KijijiTokens.sheetTopRadius * (1.0 - expandProgress);
     final bool isFullScreen = _sheetExtent >= _fullScreenThreshold;
     final double padTop = MediaQuery.paddingOf(context).top;
     final double viewPadTop = MediaQuery.viewPaddingOf(context).top;
@@ -581,7 +581,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                                       style: const TextStyle(
                                         fontSize: 13.5,
                                         height: 1.4,
-                                        color: BitcoinBabiesTokens.inkSecondary,
+                                        color: KijijiTokens.inkSecondary,
                                       ),
                                     ),
                                   ],
@@ -646,8 +646,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         ? 'Restore profile sheet size'
         : 'Expand profile to full screen';
     final Color handleColor = isLightCover
-        ? BitcoinBabiesTokens.surfaceEspresso.withValues(alpha: 0.38)
-        : BitcoinBabiesTokens.surfaceCardWhite.withValues(alpha: 0.88);
+        ? KijijiTokens.surfaceEspresso.withValues(alpha: 0.38)
+        : KijijiTokens.surfaceCardWhite.withValues(alpha: 0.88);
 
     return SizedBox(
       height: 44.0,
@@ -762,15 +762,15 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                   width: 36.0,
                   height: 36.0,
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceCardWhite
+                    color: KijijiTokens.surfaceCardWhite
                         .withValues(alpha: 0.90),
                     shape: BoxShape.circle,
-                    boxShadow: BitcoinBabiesTokens.cardShadow,
+                    boxShadow: KijijiTokens.cardShadow,
                   ),
                   child: Icon(
                     icon,
                     size: iconSize,
-                    color: BitcoinBabiesTokens.surfaceEspresso,
+                    color: KijijiTokens.surfaceEspresso,
                   ),
                 ),
               ),
@@ -845,9 +845,9 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                                 begin: Alignment.topCenter,
                                 end: Alignment.bottomCenter,
                                 colors: <Color>[
-                                  BitcoinBabiesTokens.surfaceEspresso
+                                  KijijiTokens.surfaceEspresso
                                       .withValues(alpha: 0.22),
-                                  BitcoinBabiesTokens.surfaceEspresso
+                                  KijijiTokens.surfaceEspresso
                                       .withValues(alpha: 0.0),
                                 ],
                               ),
@@ -861,7 +861,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
               Container(
                 height: transitionBandHeight,
                 width: double.infinity,
-                color: BitcoinBabiesTokens.surfaceCardWhite,
+                color: KijijiTokens.surfaceCardWhite,
               ),
             ],
           ),
@@ -873,13 +873,13 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
               height: avatarSize,
               padding: const EdgeInsets.all(3),
               decoration: const BoxDecoration(
-                color: BitcoinBabiesTokens.surfaceCardWhite,
+                color: KijijiTokens.surfaceCardWhite,
                 shape: BoxShape.circle,
-                boxShadow: BitcoinBabiesTokens.cardShadow,
+                boxShadow: KijijiTokens.cardShadow,
               ),
               child: ClipOval(
                 child: Container(
-                  color: BitcoinBabiesTokens.surfacePaper,
+                  color: KijijiTokens.surfacePaper,
                   child: profile.pictureBytes != null
                       ? Image.memory(
                           profile.pictureBytes!,
@@ -899,7 +899,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                                 style: const TextStyle(
                                   fontSize: 18,
                                   fontWeight: FontWeight.w800,
-                                  color: BitcoinBabiesTokens.inkPrimary,
+                                  color: KijijiTokens.inkPrimary,
                                 ),
                               ),
                             )),
@@ -978,14 +978,14 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 padding: EdgeInsets.symmetric(horizontal: compact ? 8.0 : 12.0),
                 decoration: BoxDecoration(
                   color: isFollowing
-                      ? BitcoinBabiesTokens.statusPositiveTint
-                      : BitcoinBabiesTokens.surfaceCardWhite,
+                      ? KijijiTokens.statusPositiveTint
+                      : KijijiTokens.surfaceCardWhite,
                   borderRadius: BorderRadius.circular(999),
                   border: Border.all(
                     color: isFollowing
-                        ? BitcoinBabiesTokens.statusPositive
+                        ? KijijiTokens.statusPositive
                             .withValues(alpha: 0.35)
-                        : BitcoinBabiesTokens.surfaceCappuccino,
+                        : KijijiTokens.surfaceCappuccino,
                     width: 1.0,
                   ),
                 ),
@@ -996,7 +996,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                       const Icon(
                         Icons.check,
                         size: 13,
-                        color: BitcoinBabiesTokens.statusPositive,
+                        color: KijijiTokens.statusPositive,
                       ),
                       const SizedBox(width: 4),
                     ],
@@ -1010,8 +1010,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                           fontSize: compact ? 11.5 : 12.5,
                           fontWeight: FontWeight.w700,
                           color: isFollowing
-                              ? BitcoinBabiesTokens.statusPositive
-                              : BitcoinBabiesTokens.inkPrimary,
+                              ? KijijiTokens.statusPositive
+                              : KijijiTokens.inkPrimary,
                         ),
                       ),
                     ),
@@ -1059,17 +1059,17 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                   width: circleSize,
                   height: circleSize,
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceCardWhite,
+                    color: KijijiTokens.surfaceCardWhite,
                     shape: BoxShape.circle,
                     border: Border.all(
-                      color: BitcoinBabiesTokens.surfaceCappuccino,
+                      color: KijijiTokens.surfaceCappuccino,
                       width: 1.0,
                     ),
                   ),
                   child: Icon(
                     Icons.mail_outline,
                     size: compact ? 17.0 : 18.0,
-                    color: BitcoinBabiesTokens.surfaceEspresso,
+                    color: KijijiTokens.surfaceEspresso,
                   ),
                 ),
               ),
@@ -1112,7 +1112,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 ),
                 padding: EdgeInsets.symmetric(horizontal: compact ? 9.0 : 12.0),
                 decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.accentBitcoin,
+                  color: KijijiTokens.accentBitcoin,
                   borderRadius: BorderRadius.circular(999),
                 ),
                 alignment: Alignment.center,
@@ -1124,7 +1124,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                       Icon(
                         Icons.bolt,
                         size: compact ? 14.0 : 15.0,
-                        color: BitcoinBabiesTokens.surfaceEspresso,
+                        color: KijijiTokens.surfaceEspresso,
                       ),
                       const SizedBox(width: 2),
                       Text(
@@ -1134,7 +1134,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                         style: TextStyle(
                           fontSize: compact ? 11.5 : 12.5,
                           fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.surfaceEspresso,
+                          color: KijijiTokens.surfaceEspresso,
                         ),
                       ),
                     ],
@@ -1163,12 +1163,12 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         key: const Key('public_profile_more_btn'),
         tooltip: 'More options',
         padding: EdgeInsets.zero,
-        color: BitcoinBabiesTokens.surfaceCardWhite,
+        color: KijijiTokens.surfaceCardWhite,
         elevation: 4,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
           side: const BorderSide(
-            color: BitcoinBabiesTokens.hairlineWarm,
+            color: KijijiTokens.hairlineWarm,
             width: 1.0,
           ),
         ),
@@ -1186,7 +1186,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 Icon(
                   Icons.copy_outlined,
                   size: 18,
-                  color: BitcoinBabiesTokens.inkPrimary,
+                  color: KijijiTokens.inkPrimary,
                 ),
                 SizedBox(width: 10),
                 Flexible(
@@ -1197,7 +1197,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                     style: TextStyle(
                       fontSize: 13.5,
                       fontWeight: FontWeight.w600,
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                     ),
                   ),
                 ),
@@ -1214,7 +1214,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 Icon(
                   Icons.flag_outlined,
                   size: 18,
-                  color: BitcoinBabiesTokens.statusDanger,
+                  color: KijijiTokens.statusDanger,
                 ),
                 SizedBox(width: 10),
                 Flexible(
@@ -1225,7 +1225,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                     style: TextStyle(
                       fontSize: 13.5,
                       fontWeight: FontWeight.w700,
-                      color: BitcoinBabiesTokens.statusDanger,
+                      color: KijijiTokens.statusDanger,
                     ),
                   ),
                 ),
@@ -1241,17 +1241,17 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
               width: circleSize,
               height: circleSize,
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.surfaceCardWhite,
+                color: KijijiTokens.surfaceCardWhite,
                 shape: BoxShape.circle,
                 border: Border.all(
-                  color: BitcoinBabiesTokens.surfaceCappuccino,
+                  color: KijijiTokens.surfaceCappuccino,
                   width: 1.0,
                 ),
               ),
               child: const Icon(
                 Icons.more_horiz,
                 size: 18,
-                color: BitcoinBabiesTokens.surfaceEspresso,
+                color: KijijiTokens.surfaceEspresso,
               ),
             ),
           ),
@@ -1273,7 +1273,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             fontSize: 19,
             fontWeight: FontWeight.w800,
             height: 1.2,
-            color: BitcoinBabiesTokens.inkPrimary,
+            color: KijijiTokens.inkPrimary,
           ),
         ),
         Container(
@@ -1281,8 +1281,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
           decoration: BoxDecoration(
             color: profile.isShopProfile
-                ? BitcoinBabiesTokens.surfaceSunGold
-                : BitcoinBabiesTokens.surfacePaper,
+                ? KijijiTokens.surfaceSunGold
+                : KijijiTokens.surfacePaper,
             borderRadius: BorderRadius.circular(999),
           ),
           child: Row(
@@ -1292,7 +1292,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 const Icon(
                   Icons.verified_outlined,
                   size: 13,
-                  color: BitcoinBabiesTokens.surfaceEspresso,
+                  color: KijijiTokens.surfaceEspresso,
                 ),
                 const SizedBox(width: 4),
               ],
@@ -1307,8 +1307,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                         ? FontWeight.w800
                         : FontWeight.w700,
                     color: profile.isShopProfile
-                        ? BitcoinBabiesTokens.inkPrimary
-                        : BitcoinBabiesTokens.inkSecondary,
+                        ? KijijiTokens.inkPrimary
+                        : KijijiTokens.inkSecondary,
                   ),
                 ),
               ),
@@ -1345,7 +1345,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
               const Icon(
                 Icons.location_city_outlined,
                 size: 13,
-                color: BitcoinBabiesTokens.inkMuted,
+                color: KijijiTokens.inkMuted,
               ),
               const SizedBox(width: 4),
               Flexible(
@@ -1356,7 +1356,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                   style: const TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w600,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
               ),
@@ -1369,7 +1369,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
               style: TextStyle(
                 fontSize: 12.5,
                 fontWeight: FontWeight.w700,
-                color: BitcoinBabiesTokens.inkMuted,
+                color: KijijiTokens.inkMuted,
               ),
             ),
           ),
@@ -1403,7 +1403,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                             const Icon(
                               Icons.bolt,
                               size: 13,
-                              color: BitcoinBabiesTokens.accentBitcoin,
+                              color: KijijiTokens.accentBitcoin,
                             ),
                             const SizedBox(width: 3),
                             Flexible(
@@ -1415,8 +1415,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                                   fontSize: 12.5,
                                   fontWeight: FontWeight.w700,
                                   color: _copiedLud16
-                                      ? BitcoinBabiesTokens.statusPositive
-                                      : BitcoinBabiesTokens.inkSecondary,
+                                      ? KijijiTokens.statusPositive
+                                      : KijijiTokens.inkSecondary,
                                 ),
                               ),
                             ),
@@ -1427,8 +1427,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                                   : Icons.copy_outlined,
                               size: 12,
                               color: _copiedLud16
-                                  ? BitcoinBabiesTokens.statusPositive
-                                  : BitcoinBabiesTokens.inkMuted,
+                                  ? KijijiTokens.statusPositive
+                                  : KijijiTokens.inkMuted,
                             ),
                           ],
                         ),
@@ -1451,7 +1451,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         width: double.infinity,
         padding: const EdgeInsets.all(9),
         decoration: BoxDecoration(
-          color: BitcoinBabiesTokens.statusCautionTint,
+          color: KijijiTokens.statusCautionTint,
           borderRadius: BorderRadius.circular(12),
         ),
         child: const Row(
@@ -1459,7 +1459,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             Icon(
               Icons.gpp_maybe_outlined,
               size: 16,
-              color: BitcoinBabiesTokens.statusCaution,
+              color: KijijiTokens.statusCaution,
             ),
             SizedBox(width: 6),
             Expanded(
@@ -1468,7 +1468,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 style: TextStyle(
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
-                  color: BitcoinBabiesTokens.statusCaution,
+                  color: KijijiTokens.statusCaution,
                 ),
               ),
             ),
@@ -1486,7 +1486,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         width: double.infinity,
         padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(
-          color: BitcoinBabiesTokens.statusDangerTint,
+          color: KijijiTokens.statusDangerTint,
           borderRadius: BorderRadius.circular(12),
         ),
         child: Row(
@@ -1494,7 +1494,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             const Icon(
               Icons.error_outline,
               size: 16,
-              color: BitcoinBabiesTokens.statusDanger,
+              color: KijijiTokens.statusDanger,
             ),
             const SizedBox(width: 8),
             Expanded(
@@ -1506,7 +1506,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                     style: const TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
-                      color: BitcoinBabiesTokens.statusDanger,
+                      color: KijijiTokens.statusDanger,
                     ),
                   ),
                   if (_errorTraceId != null && _errorTraceId!.isNotEmpty)
@@ -1516,7 +1516,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                         'trace_id: $_errorTraceId',
                         style: const TextStyle(
                           fontSize: 11,
-                          color: BitcoinBabiesTokens.inkSecondary,
+                          color: KijijiTokens.inkSecondary,
                         ),
                       ),
                     ),
@@ -1546,7 +1546,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         width: double.infinity,
         padding: const EdgeInsets.all(9),
         decoration: BoxDecoration(
-          color: BitcoinBabiesTokens.statusCautionTint,
+          color: KijijiTokens.statusCautionTint,
           borderRadius: BorderRadius.circular(12),
         ),
         child: const Row(
@@ -1554,7 +1554,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             Icon(
               Icons.hourglass_empty_outlined,
               size: 16,
-              color: BitcoinBabiesTokens.statusCaution,
+              color: KijijiTokens.statusCaution,
             ),
             SizedBox(width: 6),
             Expanded(
@@ -1563,7 +1563,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 style: TextStyle(
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
-                  color: BitcoinBabiesTokens.statusCaution,
+                  color: KijijiTokens.statusCaution,
                 ),
               ),
             ),
@@ -1580,8 +1580,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
 
     return Material(
       color: linkedProfile.isShopProfile
-          ? BitcoinBabiesTokens.surfaceSunGold
-          : BitcoinBabiesTokens.surfacePaper,
+          ? KijijiTokens.surfaceSunGold
+          : KijijiTokens.surfacePaper,
       borderRadius: BorderRadius.circular(14),
       child: InkWell(
         key: const Key('public_profile_linked_card'),
@@ -1601,7 +1601,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                       ? Icons.storefront_outlined
                       : Icons.person_outline,
                   size: 17,
-                  color: BitcoinBabiesTokens.surfaceEspresso,
+                  color: KijijiTokens.surfaceEspresso,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -1613,7 +1613,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                           style: const TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w700,
-                            color: BitcoinBabiesTokens.inkSecondary,
+                            color: KijijiTokens.inkSecondary,
                           ),
                         ),
                         TextSpan(
@@ -1621,7 +1621,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                           style: const TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w800,
-                            color: BitcoinBabiesTokens.inkPrimary,
+                            color: KijijiTokens.inkPrimary,
                           ),
                         ),
                       ],
@@ -1634,7 +1634,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 const Icon(
                   Icons.chevron_right,
                   size: 18,
-                  color: BitcoinBabiesTokens.surfaceEspresso,
+                  color: KijijiTokens.surfaceEspresso,
                 ),
               ],
             ),
@@ -1648,7 +1648,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     return Container(
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: BitcoinBabiesTokens.surfacePaper,
+        color: KijijiTokens.surfacePaper,
         borderRadius: BorderRadius.circular(999),
       ),
       child: Row(
@@ -1691,7 +1691,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         excludeSemantics: true,
         child: Material(
           color: selected
-              ? BitcoinBabiesTokens.surfaceEspresso
+              ? KijijiTokens.surfaceEspresso
               : Colors.transparent,
           borderRadius: BorderRadius.circular(999),
           child: InkWell(
@@ -1713,8 +1713,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                       fontSize: 11.5,
                       fontWeight: selected ? FontWeight.w800 : FontWeight.w700,
                       color: selected
-                          ? BitcoinBabiesTokens.surfaceCardWhite
-                          : BitcoinBabiesTokens.inkSecondary,
+                          ? KijijiTokens.surfaceCardWhite
+                          : KijijiTokens.inkSecondary,
                     ),
                   ),
                 ),
@@ -1734,7 +1734,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           'No community posts from this profile yet.',
           style: TextStyle(
             fontSize: 12.5,
-            color: BitcoinBabiesTokens.inkSecondary,
+            color: KijijiTokens.inkSecondary,
           ),
         ),
       );
@@ -1746,7 +1746,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           margin: const EdgeInsets.only(bottom: 8),
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.surfaceEditorialTint,
+            color: KijijiTokens.surfaceEditorialTint,
             borderRadius: BorderRadius.circular(16),
           ),
           child: Column(
@@ -1757,7 +1757,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 style: const TextStyle(
                   fontSize: 12.5,
                   height: 1.4,
-                  color: BitcoinBabiesTokens.inkPrimary,
+                  color: KijijiTokens.inkPrimary,
                 ),
               ),
               const SizedBox(height: 6),
@@ -1770,7 +1770,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                     style: const TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
-                      color: BitcoinBabiesTokens.inkMuted,
+                      color: KijijiTokens.inkMuted,
                     ),
                   ),
                   const ExcludeSemantics(
@@ -1779,7 +1779,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
-                        color: BitcoinBabiesTokens.inkMuted,
+                        color: KijijiTokens.inkMuted,
                       ),
                     ),
                   ),
@@ -1790,7 +1790,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                       style: const TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
-                        color: BitcoinBabiesTokens.inkMuted,
+                        color: KijijiTokens.inkMuted,
                       ),
                     ),
                   ),
@@ -1814,7 +1814,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           'No active market listings from this profile yet.',
           style: TextStyle(
             fontSize: 12.5,
-            color: BitcoinBabiesTokens.inkSecondary,
+            color: KijijiTokens.inkSecondary,
           ),
         ),
       );
@@ -1826,7 +1826,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           margin: const EdgeInsets.only(bottom: 8),
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.surfaceEditorialTint,
+            color: KijijiTokens.surfaceEditorialTint,
             borderRadius: BorderRadius.circular(16),
           ),
           child: Row(
@@ -1842,7 +1842,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                       style: const TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.inkPrimary,
+                        color: KijijiTokens.inkPrimary,
                       ),
                     ),
                     const SizedBox(height: 2),
@@ -1855,7 +1855,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                         style: const TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
-                          color: BitcoinBabiesTokens.inkSecondary,
+                          color: KijijiTokens.inkSecondary,
                         ),
                       ),
                     ),
@@ -1871,12 +1871,12 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                   ),
                   decoration: BoxDecoration(
                     color: item.isVerifiedMerchantDiscount
-                        ? BitcoinBabiesTokens.surfaceSunGold
-                        : BitcoinBabiesTokens.surfacePaper,
+                        ? KijijiTokens.surfaceSunGold
+                        : KijijiTokens.surfacePaper,
                     border: item.isVerifiedMerchantDiscount
                         ? null
                         : Border.all(
-                            color: BitcoinBabiesTokens.accentBitcoin,
+                            color: KijijiTokens.accentBitcoin,
                             width: 1,
                           ),
                     borderRadius: BorderRadius.circular(999),
@@ -1886,7 +1886,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                     style: const TextStyle(
                       fontSize: 10.5,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                     ),
                   ),
                 ),
@@ -1914,7 +1914,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           'No active shop deals or listings right now.',
           style: TextStyle(
             fontSize: 12.5,
-            color: BitcoinBabiesTokens.inkSecondary,
+            color: KijijiTokens.inkSecondary,
           ),
         ),
       );
@@ -1930,7 +1930,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
               fontSize: 10.5,
               fontWeight: FontWeight.w800,
               letterSpacing: 0.7,
-              color: BitcoinBabiesTokens.inkMuted,
+              color: KijijiTokens.inkMuted,
             ),
           ),
           const SizedBox(height: 6),
@@ -1940,7 +1940,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
               margin: const EdgeInsets.only(bottom: 8),
               padding: const EdgeInsets.all(11),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.surfaceSunGold,
+                color: KijijiTokens.surfaceSunGold,
                 borderRadius: BorderRadius.circular(16),
               ),
               child: Column(
@@ -1951,7 +1951,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                     style: const TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.surfaceEspresso,
+                      color: KijijiTokens.surfaceEspresso,
                     ),
                   ),
                   const SizedBox(height: 3),
@@ -1959,7 +1959,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                     deal.body,
                     style: const TextStyle(
                       fontSize: 12.5,
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                     ),
                   ),
                 ],

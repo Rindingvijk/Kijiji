@@ -112,8 +112,8 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               decoration: BoxDecoration(
                 color: isInternational
-                    ? BitcoinBabiesTokens.statusCautionTint
-                    : BitcoinBabiesTokens.surfaceSunGold,
+                    ? KijijiTokens.statusCautionTint
+                    : KijijiTokens.surfaceSunGold,
                 borderRadius: BorderRadius.circular(999),
               ),
               child: Row(
@@ -125,8 +125,8 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                         : Icons.shield_outlined,
                     size: 15,
                     color: isInternational
-                        ? BitcoinBabiesTokens.statusCaution
-                        : BitcoinBabiesTokens.surfaceEspresso,
+                        ? KijijiTokens.statusCaution
+                        : KijijiTokens.surfaceEspresso,
                   ),
                   const SizedBox(width: 6),
                   Flexible(
@@ -140,8 +140,8 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                         fontSize: 11.5,
                         fontWeight: FontWeight.w800,
                         color: isInternational
-                            ? BitcoinBabiesTokens.statusCaution
-                            : BitcoinBabiesTokens.surfaceEspresso,
+                            ? KijijiTokens.statusCaution
+                            : KijijiTokens.surfaceEspresso,
                       ),
                     ),
                   ),
@@ -157,8 +157,8 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                   key: const Key('compose_kind_note'),
                   label: const Text('Normal Note'),
                   selected: !showDiscount,
-                  selectedColor: BitcoinBabiesTokens.surfaceSunGold,
-                  backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                  selectedColor: KijijiTokens.surfaceSunGold,
+                  backgroundColor: KijijiTokens.surfacePaper,
                   side: BorderSide.none,
                   onSelected: (_) => setState(() => _isDiscount = false),
                 ),
@@ -167,8 +167,8 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                     key: const Key('compose_kind_discount'),
                     label: const Text('Merchant Discount'),
                     selected: showDiscount,
-                    selectedColor: BitcoinBabiesTokens.surfaceSunGold,
-                    backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                    selectedColor: KijijiTokens.surfaceSunGold,
+                    backgroundColor: KijijiTokens.surfacePaper,
                     side: BorderSide.none,
                     onSelected: (_) => setState(() => _isDiscount = true),
                   ),
@@ -183,8 +183,8 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                     key: Key('compose_discount_$pct'),
                     label: Text('$pct% OFF'),
                     selected: _discountPercent == pct,
-                    selectedColor: BitcoinBabiesTokens.accentBitcoin,
-                    backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                    selectedColor: KijijiTokens.accentBitcoin,
+                    backgroundColor: KijijiTokens.surfacePaper,
                     side: BorderSide.none,
                     onSelected: (_) => setState(() => _discountPercent = pct),
                   );
@@ -202,7 +202,7 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                     ? 'Describe your Bitcoin deal for local neighbors…'
                     : 'Share a community update, market tip, or hello…',
                 filled: true,
-                fillColor: BitcoinBabiesTokens.surfaceEditorialTint,
+                fillColor: KijijiTokens.surfaceEditorialTint,
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(14),
                   borderSide: BorderSide.none,
@@ -216,7 +216,7 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.statusDangerTint,
+                  color: KijijiTokens.statusDangerTint,
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: Column(
@@ -227,7 +227,7 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                       style: const TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w700,
-                        color: BitcoinBabiesTokens.statusDanger,
+                        color: KijijiTokens.statusDanger,
                       ),
                     ),
                     if (_errorTraceId != null &&
@@ -241,7 +241,7 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                           style: const TextStyle(
                             fontSize: 11,
                             fontFamily: 'monospace',
-                            color: BitcoinBabiesTokens.inkSecondary,
+                            color: KijijiTokens.inkSecondary,
                           ),
                         ),
                       ),
@@ -613,7 +613,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
       labelText: label,
       hintText: hint,
       filled: true,
-      fillColor: BitcoinBabiesTokens.surfaceEditorialTint,
+      fillColor: KijijiTokens.surfaceEditorialTint,
       isDense: true,
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
@@ -640,7 +640,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
             key: const Key('market_compose_scope_badge'),
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfacePaper,
+              color: KijijiTokens.surfacePaper,
               borderRadius: BorderRadius.circular(999),
             ),
             child: Row(
@@ -649,7 +649,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                 const Icon(
                   Icons.storefront_outlined,
                   size: 15,
-                  color: BitcoinBabiesTokens.accentBitcoin,
+                  color: KijijiTokens.accentBitcoin,
                 ),
                 const SizedBox(width: 6),
                 Flexible(
@@ -660,7 +660,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                     style: const TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                     ),
                   ),
                 ),
@@ -678,7 +678,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                 width: 72,
                 height: 72,
                 decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceEditorialTint,
+                  color: KijijiTokens.surfaceEditorialTint,
                   borderRadius: BorderRadius.circular(14),
                 ),
                 clipBehavior: Clip.antiAlias,
@@ -694,7 +694,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                     : const Icon(
                         Icons.storefront_outlined,
                         size: 26,
-                        color: BitcoinBabiesTokens.accentBitcoin,
+                        color: KijijiTokens.accentBitcoin,
                       ),
               ),
               const SizedBox(width: 12),
@@ -723,7 +723,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                         onPressed: _removePhoto,
                         style: TextButton.styleFrom(
                           minimumSize: const Size(44, 44),
-                          foregroundColor: BitcoinBabiesTokens.inkSecondary,
+                          foregroundColor: KijijiTokens.inkSecondary,
                         ),
                         child: const Text('Remove'),
                       ),
@@ -740,7 +740,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               Icon(
                 Icons.shield_outlined,
                 size: 14,
-                color: BitcoinBabiesTokens.statusPositive,
+                color: KijijiTokens.statusPositive,
               ),
               SizedBox(width: 5),
               Expanded(
@@ -748,7 +748,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                   'Location info is automatically removed from photos.',
                   style: TextStyle(
                     fontSize: 11.5,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
               ),
@@ -806,7 +806,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                 onPressed: _isSatsOnlyLocked ? null : _togglePriceUnit,
                 style: OutlinedButton.styleFrom(
                   minimumSize: const Size(44, 46),
-                  backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                  backgroundColor: KijijiTokens.surfacePaper,
                   side: BorderSide.none,
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,
@@ -835,8 +835,8 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               style: const TextStyle(
                 fontSize: 12.5,
                 fontWeight: FontWeight.w700,
-                color: BitcoinBabiesTokens.inkSecondary,
-                fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                color: KijijiTokens.inkSecondary,
+                fontFeatures: KijijiTokens.tabularFigures,
               ),
             ),
           ),
@@ -848,7 +848,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               style: TextStyle(
                 fontSize: 11.5,
                 fontWeight: FontWeight.w700,
-                color: BitcoinBabiesTokens.statusCaution,
+                color: KijijiTokens.statusCaution,
               ),
             ),
           ] else if (_isSatsOnlyLocked) ...<Widget>[
@@ -858,7 +858,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               style: TextStyle(
                 fontSize: 11.5,
                 fontWeight: FontWeight.w700,
-                color: BitcoinBabiesTokens.statusCaution,
+                color: KijijiTokens.statusCaution,
               ),
             ),
           ],
@@ -870,7 +870,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
             style: TextStyle(
               fontSize: 12.5,
               fontWeight: FontWeight.w800,
-              color: BitcoinBabiesTokens.inkSecondary,
+              color: KijijiTokens.inkSecondary,
             ),
           ),
           const SizedBox(height: 2),
@@ -878,7 +878,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
             'Tap to select, tap again to clear',
             style: TextStyle(
               fontSize: 11,
-              color: BitcoinBabiesTokens.inkMuted,
+              color: KijijiTokens.inkMuted,
             ),
           ),
           const SizedBox(height: 6),
@@ -891,15 +891,15 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                 key: Key('market_cat_${option.keySuffix}'),
                 label: Text(option.label),
                 selected: selected,
-                selectedColor: BitcoinBabiesTokens.surfaceEspresso,
+                selectedColor: KijijiTokens.surfaceEspresso,
                 labelStyle: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
                   color: selected
                       ? const Color(0xFFFFFFFF)
-                      : BitcoinBabiesTokens.inkPrimary,
+                      : KijijiTokens.inkPrimary,
                 ),
-                backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                backgroundColor: KijijiTokens.surfacePaper,
                 side: BorderSide.none,
                 onSelected: (_) => setState(() {
                   _selectedCategory = selected ? null : option.label;
@@ -927,7 +927,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               width: double.infinity,
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.statusDangerTint,
+                color: KijijiTokens.statusDangerTint,
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Column(
@@ -938,7 +938,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                     style: const TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
-                      color: BitcoinBabiesTokens.statusDanger,
+                      color: KijijiTokens.statusDanger,
                     ),
                   ),
                   if (_errorTraceId != null &&
@@ -952,7 +952,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                         style: const TextStyle(
                           fontSize: 11,
                           fontFamily: 'monospace',
-                          color: BitcoinBabiesTokens.inkSecondary,
+                          color: KijijiTokens.inkSecondary,
                         ),
                       ),
                     ),

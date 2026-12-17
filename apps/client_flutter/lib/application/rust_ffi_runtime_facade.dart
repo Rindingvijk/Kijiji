@@ -1041,7 +1041,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final HomeSnapshot contentSnap = _contentDelegate.loadHomeSnapshot();
     final String communityName = (w['community_name'] as String?) ??
         _cachedActiveCommunity?.name ??
-        'Bitcoin Babies · Kimbo, Ruiru';
+        'Kijiji Community';
     final String communityShortName = (w['community_short_name'] as String?) ??
         _cachedActiveCommunity?.shortName ??
         _deriveShortName(communityName);
@@ -1073,7 +1073,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       isMerchantOrStaff: isMerchantOrStaff,
       shopName: shopDisplayName,
       shopPubkey: activeShopPubkey,
-      nextEventTitle: '10:00 · Saturday Market · Kimbo Center',
+      nextEventTitle: '10:00 · Saturday Market · Town Square',
       latestNewsTitle: 'Weekly Sats Savings',
       completedLessons: contentSnap.completedLessons,
       totalLessons: contentSnap.totalLessons,
@@ -1217,7 +1217,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       traceId,
     );
     if (resp['status'] == 'ok') {
-      final String activeCommId = _cachedActiveCommunity?.id ?? 'kimbo_ruiru';
+      final String activeCommId = _cachedActiveCommunity?.id ?? 'kijiji-local';
       final CrossCommunitySwitchHint? switchHint =
           AppRuntimeFacade.detectCrossCommunitySwitchHint(
         activeCommunityId: activeCommId,
@@ -1340,7 +1340,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _rustPostZapDeltas[cleanId] =
             (_rustPostZapDeltas[cleanId] ?? 0) + amountSats;
       }
-      final String activeCommId = _cachedActiveCommunity?.id ?? 'kimbo_ruiru';
+      final String activeCommId = _cachedActiveCommunity?.id ?? 'kijiji-local';
       final CrossCommunitySwitchHint? switchHint =
           AppRuntimeFacade.detectCrossCommunitySwitchHint(
         activeCommunityId: activeCommId,
@@ -2275,7 +2275,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
   @override
   String buildPosDisplayShareUrl({
-    String baseOrigin = 'https://pay.kimbo.example',
+    String baseOrigin = 'https://pay.kijiji.example',
   }) =>
       AppRuntimeFacade.buildShareUrlForPosDisplay(
         baseOrigin,
@@ -2346,7 +2346,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (parts.length > 1) {
       return parts.last.trim();
     }
-    return fullName.trim().isEmpty ? 'Kimbo, Ruiru' : fullName.trim();
+    return fullName.trim().isEmpty ? 'Local Hub' : fullName.trim();
   }
 
   static String _normalizeLud16State(Object? raw) {
@@ -2469,25 +2469,25 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }) {
     final String id = _nonEmptyString(map['community_id']) ??
         _nonEmptyString(map['id']) ??
-        'kimbo_ruiru';
+        'kijiji-local';
     final String name = _nonEmptyString(map['name']) ??
         _nonEmptyString(map['community_name']) ??
-        'Bitcoin Babies · Kimbo, Ruiru';
+        'Kijiji Community';
     final String shortName = _nonEmptyString(map['short_name']) ??
         _nonEmptyString(map['community_short_name']) ??
         _deriveShortName(name);
     final String relayUrl =
-        _nonEmptyString(map['relay_url']) ?? 'wss://relay.kimbo.example';
+        _nonEmptyString(map['relay_url']) ?? 'wss://relay.kijiji.example';
     final String lnurlDomain = _nonEmptyString(map['lnurl_domain']) ??
         _nonEmptyString(map['domain']) ??
-        'kijiji.app';
+        'rindingvijk.com';
     final String railMode = _nonEmptyString(map['address_rail_mode']) ??
-        (lnurlDomain == 'kijiji.app'
+        (lnurlDomain == 'rindingvijk.com'
             ? 'MOCKUP_FALLBACK_DOMAIN'
             : 'COMMUNITY_SPARK_MANAGED');
     final bool isMockupFallback =
         (map['is_mockup_fallback_domain'] as bool?) ??
-            (lnurlDomain.toLowerCase() == 'kijiji.app' ||
+            (lnurlDomain.toLowerCase() == 'rindingvijk.com' ||
                 railMode.toUpperCase().contains('MOCKUP'));
     final int approxMembers =
         ((map['approx_member_count'] ?? map['member_count']) as num?)?.toInt() ??
@@ -3197,8 +3197,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       );
     }
     final Set<String> blockedCommunityHosts = <String>{
-      'kimbo.bitcoinbabies.org',
-      'relay.kimbo.example',
+      'relay.kijiji.example',
       'kilifi.circular.example',
     };
     for (final CommunitySummaryModel c in _cachedCommunities) {
@@ -3353,7 +3352,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       roleBadge: roleBadge.trim().isEmpty ? 'Neighbor' : roleBadge.trim(),
       lud16: lud16.trim().toLowerCase(),
       neighborhoodLabel:
-          _cachedActiveCommunity?.shortName ?? 'Kimbo, Ruiru',
+          _cachedActiveCommunity?.shortName ?? 'Local Hub',
     );
     _walletContacts.insert(0, item);
     return item;

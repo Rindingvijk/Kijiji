@@ -114,7 +114,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
     final String code = _inviteCodeController.text.trim();
     final CommunitySummaryModel preview =
         widget.facade.previewClosedCommunityByInvite(
-      code.isEmpty ? 'KIMBO-KILIFI-2026' : code,
+      code.isEmpty ? 'KIJIJI-KILIFI-2026' : code,
     );
     setState(() {
       _closedPreview = preview;
@@ -203,7 +203,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
 
     return Scaffold(
       key: const Key('community_relays_page'),
-      backgroundColor: BitcoinBabiesTokens.surfaceEspresso,
+      backgroundColor: KijijiTokens.surfaceEspresso,
       resizeToAvoidBottomInset: true,
       body: Column(
         children: <Widget>[
@@ -249,10 +249,10 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
           Expanded(
             child: ClipRRect(
               borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+                top: Radius.circular(KijijiTokens.sheetTopRadius),
               ),
               child: ColoredBox(
-                color: BitcoinBabiesTokens.surfacePaper,
+                color: KijijiTokens.surfacePaper,
                 child: SingleChildScrollView(
                   key: const Key('communities_relays_sheet'),
                   keyboardDismissBehavior:
@@ -314,7 +314,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                         fontSize: 10.5,
                         fontWeight: FontWeight.w800,
                         letterSpacing: 0.7,
-                        color: BitcoinBabiesTokens.accentBitcoin,
+                        color: KijijiTokens.accentBitcoin,
                       ),
                     ),
                     const SizedBox(height: 2),
@@ -324,7 +324,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       style: const TextStyle(
                         fontSize: 17,
                         fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.inkPrimary,
+                        color: KijijiTokens.inkPrimary,
                       ),
                     ),
                   ],
@@ -342,7 +342,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                 decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceEspresso,
+                  color: KijijiTokens.surfaceEspresso,
                   borderRadius: BorderRadius.circular(999),
                 ),
                 child: const Text(
@@ -350,7 +350,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                   style: TextStyle(
                     fontSize: 11.5,
                     fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.accentBitcoin,
+                    color: KijijiTokens.accentBitcoin,
                   ),
                 ),
               ),
@@ -365,7 +365,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             style: TextStyle(
               fontSize: 13,
               height: 1.4,
-              color: BitcoinBabiesTokens.inkSecondary,
+              color: KijijiTokens.inkSecondary,
             ),
           ),
         ],
@@ -396,7 +396,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                   style: TextStyle(
                     fontSize: 15.5,
                     fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.inkPrimary,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
               ),
@@ -408,7 +408,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             style: TextStyle(
               fontSize: 12.5,
               height: 1.42,
-              color: BitcoinBabiesTokens.inkSecondary,
+              color: KijijiTokens.inkSecondary,
             ),
           ),
           if (widget.suggestedCommunityName != null &&
@@ -417,7 +417,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.surfaceSunGold,
+                color: KijijiTokens.surfaceSunGold,
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Text(
@@ -425,7 +425,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                 style: const TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w800,
-                  color: BitcoinBabiesTokens.inkPrimary,
+                  color: KijijiTokens.inkPrimary,
                 ),
               ),
             ),
@@ -440,11 +440,11 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             decoration: InputDecoration(
               labelText: 'Invite Code',
               hintText: widget.facade.supportsDemoBackupUnlock
-                  ? 'Demo code: KIMBO-KILIFI-2026'
+                  ? 'Demo code: KIJIJI-KILIFI-2026'
                   : 'Ask a local member or merchant',
               isDense: true,
               filled: true,
-              fillColor: BitcoinBabiesTokens.surfacePaper,
+              fillColor: KijijiTokens.surfacePaper,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(14),
                 borderSide: BorderSide.none,
@@ -468,7 +468,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w700,
-                        color: BitcoinBabiesTokens.inkSecondary,
+                        color: KijijiTokens.inkSecondary,
                       ),
                     ),
                   ),
@@ -477,7 +477,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                         ? Icons.expand_less
                         : Icons.expand_more,
                     size: 18,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ],
               ),
@@ -495,7 +495,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                 hintText: 'wss://community.example',
                 isDense: true,
                 filled: true,
-                fillColor: BitcoinBabiesTokens.surfacePaper,
+                fillColor: KijijiTokens.surfacePaper,
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(14),
                   borderSide: BorderSide.none,
@@ -554,7 +554,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
               width: double.infinity,
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.surfacePaper,
+                color: KijijiTokens.surfacePaper,
                 borderRadius: BorderRadius.circular(16),
               ),
               child: Column(
@@ -566,7 +566,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       fontSize: 10,
                       fontWeight: FontWeight.w800,
                       letterSpacing: 0.7,
-                      color: BitcoinBabiesTokens.accentBitcoin,
+                      color: KijijiTokens.accentBitcoin,
                     ),
                   ),
                   const SizedBox(height: 4),
@@ -575,7 +575,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                     style: const TextStyle(
                       fontSize: 14.5,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                     ),
                   ),
                   const SizedBox(height: 4),
@@ -584,7 +584,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                     style: const TextStyle(
                       fontSize: 12.5,
                       height: 1.35,
-                      color: BitcoinBabiesTokens.inkSecondary,
+                      color: KijijiTokens.inkSecondary,
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -607,7 +607,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                     'Only basic public details are shown before you switch.',
                     style: TextStyle(
                       fontSize: 11.5,
-                      color: BitcoinBabiesTokens.inkMuted,
+                      color: KijijiTokens.inkMuted,
                     ),
                   ),
                 ],
@@ -624,8 +624,8 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
               padding: const EdgeInsets.all(11),
               decoration: BoxDecoration(
                 color: _communityIsError
-                    ? BitcoinBabiesTokens.statusDangerTint
-                    : BitcoinBabiesTokens.statusPositiveTint,
+                    ? KijijiTokens.statusDangerTint
+                    : KijijiTokens.statusPositiveTint,
                 borderRadius: BorderRadius.circular(14),
               ),
               child: Column(
@@ -637,8 +637,8 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
                       color: _communityIsError
-                          ? BitcoinBabiesTokens.statusDanger
-                          : BitcoinBabiesTokens.statusPositive,
+                          ? KijijiTokens.statusDanger
+                          : KijijiTokens.statusPositive,
                     ),
                   ),
                   if (_communityIsError &&
@@ -653,7 +653,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                         style: const TextStyle(
                           fontSize: 11,
                           fontFamily: 'monospace',
-                          color: BitcoinBabiesTokens.inkSecondary,
+                          color: KijijiTokens.inkSecondary,
                         ),
                       ),
                     ),
@@ -694,7 +694,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                   style: TextStyle(
                     fontSize: 15.5,
                     fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.inkPrimary,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
               ),
@@ -706,7 +706,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             style: TextStyle(
               fontSize: 12.5,
               height: 1.42,
-              color: BitcoinBabiesTokens.inkSecondary,
+              color: KijijiTokens.inkSecondary,
             ),
           ),
           const SizedBox(height: 12),
@@ -717,7 +717,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             width: double.infinity,
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfacePaper,
+              color: KijijiTokens.surfacePaper,
               borderRadius: BorderRadius.circular(14),
             ),
             child: Row(
@@ -725,7 +725,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                 const Icon(
                   Icons.lock_outline,
                   size: 18,
-                  color: BitcoinBabiesTokens.statusPositive,
+                  color: KijijiTokens.statusPositive,
                 ),
                 const SizedBox(width: 10),
                 Expanded(
@@ -742,7 +742,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                             style: TextStyle(
                               fontSize: 12.5,
                               fontWeight: FontWeight.w800,
-                              color: BitcoinBabiesTokens.inkPrimary,
+                              color: KijijiTokens.inkPrimary,
                             ),
                           ),
                           Container(
@@ -751,7 +751,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                               vertical: 2,
                             ),
                             decoration: BoxDecoration(
-                              color: BitcoinBabiesTokens.statusPositiveTint,
+                              color: KijijiTokens.statusPositiveTint,
                               borderRadius: BorderRadius.circular(999),
                             ),
                             child: const Text(
@@ -759,7 +759,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                               style: TextStyle(
                                 fontSize: 10.5,
                                 fontWeight: FontWeight.w800,
-                                color: BitcoinBabiesTokens.statusPositive,
+                                color: KijijiTokens.statusPositive,
                               ),
                             ),
                           ),
@@ -775,7 +775,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                           style: const TextStyle(
                             fontSize: 12,
                             fontFamily: 'monospace',
-                            color: BitcoinBabiesTokens.inkSecondary,
+                            color: KijijiTokens.inkSecondary,
                           ),
                         ),
                       ),
@@ -793,7 +793,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
               fontSize: 10.5,
               fontWeight: FontWeight.w800,
               letterSpacing: 0.6,
-              color: BitcoinBabiesTokens.inkMuted,
+              color: KijijiTokens.inkMuted,
             ),
           ),
           const SizedBox(height: 8),
@@ -805,7 +805,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                 'Add a public relay to browse International.',
                 style: TextStyle(
                   fontSize: 12.5,
-                  color: BitcoinBabiesTokens.inkSecondary,
+                  color: KijijiTokens.inkSecondary,
                 ),
               ),
             )
@@ -819,7 +819,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                     vertical: 4,
                   ),
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfacePaper,
+                    color: KijijiTokens.surfacePaper,
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Row(
@@ -827,7 +827,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       const Icon(
                         Icons.public_outlined,
                         size: 16,
-                        color: BitcoinBabiesTokens.inkSecondary,
+                        color: KijijiTokens.inkSecondary,
                       ),
                       const SizedBox(width: 8),
                       Expanded(
@@ -840,7 +840,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                             style: const TextStyle(
                               fontSize: 12,
                               fontFamily: 'monospace',
-                              color: BitcoinBabiesTokens.inkPrimary,
+                              color: KijijiTokens.inkPrimary,
                             ),
                           ),
                         ),
@@ -854,7 +854,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                           icon: const Icon(
                             Icons.delete_outline,
                             size: 18,
-                            color: BitcoinBabiesTokens.inkMuted,
+                            color: KijijiTokens.inkMuted,
                           ),
                           onPressed: () {
                             setState(() {
@@ -882,7 +882,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                     hintText: 'wss://relay.example.org',
                     isDense: true,
                     filled: true,
-                    fillColor: BitcoinBabiesTokens.surfacePaper,
+                    fillColor: KijijiTokens.surfacePaper,
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(12),
                       borderSide: BorderSide.none,
@@ -915,8 +915,8 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
                 color: _relayIsError
-                    ? BitcoinBabiesTokens.statusDangerTint
-                    : BitcoinBabiesTokens.statusPositiveTint,
+                    ? KijijiTokens.statusDangerTint
+                    : KijijiTokens.statusPositiveTint,
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Column(
@@ -928,8 +928,8 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
                       color: _relayIsError
-                          ? BitcoinBabiesTokens.statusDanger
-                          : BitcoinBabiesTokens.statusPositive,
+                          ? KijijiTokens.statusDanger
+                          : KijijiTokens.statusPositive,
                     ),
                   ),
                   if (_relayIsError &&
@@ -944,7 +944,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                         style: const TextStyle(
                           fontSize: 11,
                           fontFamily: 'monospace',
-                          color: BitcoinBabiesTokens.inkSecondary,
+                          color: KijijiTokens.inkSecondary,
                         ),
                       ),
                     ),
@@ -962,7 +962,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
-        color: BitcoinBabiesTokens.surfacePaper,
+        color: KijijiTokens.surfacePaper,
         borderRadius: BorderRadius.circular(999),
       ),
       child: Text(
@@ -970,7 +970,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
         style: const TextStyle(
           fontSize: 11.5,
           fontWeight: FontWeight.w700,
-          color: BitcoinBabiesTokens.inkSecondary,
+          color: KijijiTokens.inkSecondary,
         ),
       ),
     );
@@ -980,7 +980,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
-        color: BitcoinBabiesTokens.surfaceCardWhite,
+        color: KijijiTokens.surfaceCardWhite,
         borderRadius: BorderRadius.circular(999),
       ),
       child: Text(
@@ -988,7 +988,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
         style: const TextStyle(
           fontSize: 11,
           fontWeight: FontWeight.w700,
-          color: BitcoinBabiesTokens.inkSecondary,
+          color: KijijiTokens.inkSecondary,
         ),
       ),
     );

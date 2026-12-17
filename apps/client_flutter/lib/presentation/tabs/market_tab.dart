@@ -50,7 +50,7 @@ class MarketTabBody extends StatelessWidget {
     if (section == MarketSection.products) {
       final List<MarketProductItem> catalog = <MarketProductItem>[
         ...products,
-        if (snapshot.communityShortName.toLowerCase().contains('kimbo'))
+        if (!snapshot.communityShortName.toLowerCase().contains('kilifi'))
           _visitingKilifiProduct,
       ];
       final List<MarketProductItem> filtered = needle.isEmpty
@@ -106,7 +106,7 @@ class MarketTabBody extends StatelessWidget {
                         width: 64,
                         height: 64,
                         decoration: BoxDecoration(
-                          color: BitcoinBabiesTokens.surfaceEditorialTint,
+                          color: KijijiTokens.surfaceEditorialTint,
                           borderRadius: BorderRadius.circular(14),
                         ),
                         clipBehavior: Clip.antiAlias,
@@ -127,13 +127,13 @@ class MarketTabBody extends StatelessWidget {
                                     const Icon(
                                   Icons.storefront_outlined,
                                   size: 26,
-                                  color: BitcoinBabiesTokens.accentBitcoin,
+                                  color: KijijiTokens.accentBitcoin,
                                 ),
                               )
                             : const Icon(
                                 Icons.storefront_outlined,
                                 size: 26,
-                                color: BitcoinBabiesTokens.accentBitcoin,
+                                color: KijijiTokens.accentBitcoin,
                               ),
                       ),
                       const SizedBox(width: 12),
@@ -158,7 +158,7 @@ class MarketTabBody extends StatelessWidget {
                                         vertical: 3,
                                       ),
                                       decoration: BoxDecoration(
-                                        color: BitcoinBabiesTokens.surfacePaper,
+                                        color: KijijiTokens.surfacePaper,
                                         borderRadius:
                                             BorderRadius.circular(999),
                                       ),
@@ -171,7 +171,7 @@ class MarketTabBody extends StatelessWidget {
                                           fontSize: 10.5,
                                           fontWeight: FontWeight.w700,
                                           color:
-                                              BitcoinBabiesTokens.inkSecondary,
+                                              KijijiTokens.inkSecondary,
                                         ),
                                       ),
                                     ),
@@ -186,7 +186,7 @@ class MarketTabBody extends StatelessWidget {
                               style: const TextStyle(
                                 fontSize: 15,
                                 fontWeight: FontWeight.w800,
-                                color: BitcoinBabiesTokens.inkPrimary,
+                                color: KijijiTokens.inkPrimary,
                               ),
                             ),
                             if (hasDesc) ...<Widget>[
@@ -199,7 +199,7 @@ class MarketTabBody extends StatelessWidget {
                                 style: const TextStyle(
                                   fontSize: 12.5,
                                   height: 1.35,
-                                  color: BitcoinBabiesTokens.inkSecondary,
+                                  color: KijijiTokens.inkSecondary,
                                 ),
                               ),
                             ],
@@ -226,7 +226,7 @@ class MarketTabBody extends StatelessWidget {
                                           fontSize: 12,
                                           fontWeight: FontWeight.w700,
                                           color:
-                                              BitcoinBabiesTokens.inkSecondary,
+                                              KijijiTokens.inkSecondary,
                                         ),
                                       ),
                                     ),
@@ -236,7 +236,7 @@ class MarketTabBody extends StatelessWidget {
                                       const Icon(
                                         Icons.chevron_right,
                                         size: 14,
-                                        color: BitcoinBabiesTokens.inkMuted,
+                                        color: KijijiTokens.inkMuted,
                                       ),
                                     ],
                                   ],
@@ -267,9 +267,9 @@ class MarketTabBody extends StatelessWidget {
                                   style: const TextStyle(
                                     fontSize: 14.5,
                                     fontWeight: FontWeight.w800,
-                                    color: BitcoinBabiesTokens.inkPrimary,
+                                    color: KijijiTokens.inkPrimary,
                                     fontFeatures:
-                                        BitcoinBabiesTokens.tabularFigures,
+                                        KijijiTokens.tabularFigures,
                                   ),
                                 ),
                                 Text(
@@ -279,9 +279,9 @@ class MarketTabBody extends StatelessWidget {
                                   style: const TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w700,
-                                    color: BitcoinBabiesTokens.inkSecondary,
+                                    color: KijijiTokens.inkSecondary,
                                     fontFeatures:
-                                        BitcoinBabiesTokens.tabularFigures,
+                                        KijijiTokens.tabularFigures,
                                   ),
                                 ),
                               ] else
@@ -292,9 +292,9 @@ class MarketTabBody extends StatelessWidget {
                                   style: const TextStyle(
                                     fontSize: 14.5,
                                     fontWeight: FontWeight.w800,
-                                    color: BitcoinBabiesTokens.inkPrimary,
+                                    color: KijijiTokens.inkPrimary,
                                     fontFeatures:
-                                        BitcoinBabiesTokens.tabularFigures,
+                                        KijijiTokens.tabularFigures,
                                   ),
                                 ),
                             ],
@@ -342,7 +342,7 @@ class MarketTabBody extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 116),
       children: <Widget>[
         BorderlessCard(
-          color: BitcoinBabiesTokens.surfaceSunGold,
+          color: KijijiTokens.surfaceSunGold,
           padding: const EdgeInsets.all(14),
           child: Row(
             children: <Widget>[
@@ -353,24 +353,24 @@ class MarketTabBody extends StatelessWidget {
                 fit: BoxFit.contain,
               ),
               const SizedBox(width: 12),
-              const Expanded(
+              Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(
-                      'BTCMap · Kimbo',
-                      style: TextStyle(
+                      'BTCMap · ${snapshot.communityShortName}',
+                      style: const TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.inkPrimary,
+                        color: KijijiTokens.inkPrimary,
                       ),
                     ),
-                    SizedBox(height: 2),
-                    Text(
+                    const SizedBox(height: 2),
+                    const Text(
                       '34 verified local merchants · Your location is never tracked',
                       style: TextStyle(
                         fontSize: 12,
-                        color: BitcoinBabiesTokens.inkSecondary,
+                        color: KijijiTokens.inkSecondary,
                       ),
                     ),
                   ],
@@ -395,10 +395,10 @@ class MarketTabBody extends StatelessWidget {
                   child: Row(
                     children: <Widget>[
                       const CircleAvatar(
-                        backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                        backgroundColor: KijijiTokens.surfacePaper,
                         child: Icon(
                           Icons.verified_outlined,
-                          color: BitcoinBabiesTokens.statusPositive,
+                          color: KijijiTokens.statusPositive,
                         ),
                       ),
                       const SizedBox(width: 12),
@@ -411,7 +411,7 @@ class MarketTabBody extends StatelessWidget {
                               style: const TextStyle(
                                 fontSize: 15,
                                 fontWeight: FontWeight.w800,
-                                color: BitcoinBabiesTokens.inkPrimary,
+                                color: KijijiTokens.inkPrimary,
                               ),
                             ),
                             const SizedBox(height: 2),
@@ -421,7 +421,7 @@ class MarketTabBody extends StatelessWidget {
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
                                 fontSize: 12.5,
-                                color: BitcoinBabiesTokens.inkSecondary,
+                                color: KijijiTokens.inkSecondary,
                               ),
                             ),
                             const SizedBox(height: 4),
@@ -430,7 +430,7 @@ class MarketTabBody extends StatelessWidget {
                               style: const TextStyle(
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w700,
-                                color: BitcoinBabiesTokens.inkMuted,
+                                color: KijijiTokens.inkMuted,
                               ),
                             ),
                           ],
@@ -440,7 +440,7 @@ class MarketTabBody extends StatelessWidget {
                         const Icon(
                           Icons.chevron_right,
                           size: 18,
-                          color: BitcoinBabiesTokens.inkMuted,
+                          color: KijijiTokens.inkMuted,
                         ),
                     ],
                   ),
@@ -460,12 +460,12 @@ class MarketTabBody extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
         color: verified
-            ? BitcoinBabiesTokens.surfaceSunGold
-            : BitcoinBabiesTokens.surfacePaper,
+            ? KijijiTokens.surfaceSunGold
+            : KijijiTokens.surfacePaper,
         border: verified
             ? null
             : Border.all(
-                color: BitcoinBabiesTokens.accentBitcoin,
+                color: KijijiTokens.accentBitcoin,
                 width: 1,
               ),
         borderRadius: BorderRadius.circular(999),
@@ -477,8 +477,8 @@ class MarketTabBody extends StatelessWidget {
             verified ? Icons.verified_outlined : Icons.local_offer_outlined,
             size: 12,
             color: verified
-                ? BitcoinBabiesTokens.inkPrimary
-                : BitcoinBabiesTokens.accentBitcoin,
+                ? KijijiTokens.inkPrimary
+                : KijijiTokens.accentBitcoin,
           ),
           const SizedBox(width: 4),
           Flexible(
@@ -490,7 +490,7 @@ class MarketTabBody extends StatelessWidget {
               style: TextStyle(
                 fontSize: 10.5,
                 fontWeight: verified ? FontWeight.w800 : FontWeight.w700,
-                color: BitcoinBabiesTokens.inkPrimary,
+                color: KijijiTokens.inkPrimary,
               ),
             ),
           ),

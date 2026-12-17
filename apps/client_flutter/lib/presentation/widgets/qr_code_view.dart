@@ -16,8 +16,8 @@ class QrCodeView extends StatelessWidget {
     super.key,
     required this.data,
     this.size = 168.0,
-    this.foregroundColor = BitcoinBabiesTokens.qrQuietZoneModules,
-    this.backgroundColor = BitcoinBabiesTokens.qrQuietZoneBackground,
+    this.foregroundColor = KijijiTokens.qrQuietZoneModules,
+    this.backgroundColor = KijijiTokens.qrQuietZoneBackground,
     this.quietZoneModules = 4,
     this.semanticLabel,
   });

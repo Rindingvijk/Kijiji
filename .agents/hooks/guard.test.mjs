@@ -214,7 +214,7 @@ test("SessionStart emits Phase 5 Active banner with HITL/Go-Live guard summary",
   assert.equal(typeof msg, "string");
   assert.match(
     msg,
-    /^Phase 5 Active \(Phases 0–4 & ADR-0001\.\.ADR-0005 Signed Off; Tier-1 HITL & Prod Go-Live Human-gated\)\./
+    /^Phase 5 Active \(Phases 0–4 & ADR-0001\.\.ADR-0006 Signed Off; Tier-1 HITL & Prod Go-Live Human-gated\)\./
   );
   assert.match(msg, /Blast-Radius Default-Deny guard enabled/);
   assert.doesNotMatch(msg, /\bPhase 4 Active\b/);
@@ -244,5 +244,87 @@ test("SEC-P5S2-SPEC-06: services/relay-server/src/db.rs (+ NTFS case variant) is
     );
     assert.equal(denied.decision, "deny");
     assert.match(denied.reason, /Explicit Tier-1 immutable path:/);
+  }
+});
+
+test("ADR-0006 Tier-1/2/3 path enforcement + NTFS case-variant precedence over Tier-2 infra/compose/**", () => {
+  const autoEnv = { PCA_AUTONOMOUS_R3: "1" };
+
+  const adr0006Tier1Paths = [
+    "apps/admin_web/index.html",
+    "services/relay-server/src/auth_nip98.rs",
+    "services/relay-server/src/admin_api/mod.rs",
+    "apps/client_flutter/android/app/src/main/AndroidManifest.xml",
+    "apps/client_flutter/android/app/src/main/res/xml/network_security_config.xml",
+    "apps/client_flutter/android/app/build.gradle.kts",
+    "apps/client_flutter/ios/Runner/Info.plist",
+    "infra/compose/otel-collector.yaml",
+    "INFRA/COMPOSE/OTEL-COLLECTOR.YAML",
+    "infra/start9/manifest.yaml",
+    "infra/umbrel/umbrel-app.yml",
+    "docs-site/scripts/build.mjs",
+    "scripts/check_governance_ci.mjs",
+  ];
+
+  for (const rel of adr0006Tier1Paths) {
+    const cls = classifyPath(rel);
+    assert.equal(cls.tier, 1, `Expected Tier 1 for ${rel}, got Tier ${cls.tier} (${cls.reason})`);
+    assert.match(
+      cls.reason,
+      /^Explicit Tier-1 immutable path:/,
+      `Expected Explicit Tier-1 classification (preceding Tier-2/Default-Deny) for ${rel}, got: ${cls.reason}`
+    );
+
+    const denied = evaluateHookPayload(
+      {
+        hookEventName: "PreToolUse",
+        workspacePaths: [ROOT],
+        toolCall: {
+          name: "edit_file",
+          args: { Path: `${ROOT}/${rel}`, Replacement: "// blocked" },
+        },
+      },
+      autoEnv
+    );
+    assert.equal(denied.decision, "deny", `Expected deny under PCA_AUTONOMOUS_R3=1 for ${rel}`);
+    assert.match(denied.reason, /Explicit Tier-1 immutable path:/);
+  }
+
+  const adr0006Tier2Paths = [
+    "crates/adapter-receipt-printer/src/lib.rs",
+    "apps/client_flutter/lib/application/receipt_printer/spp.dart",
+    "infra/compose/docker-compose.byor.yml",
+  ];
+
+  for (const rel of adr0006Tier2Paths) {
+    const cls = classifyPath(rel);
+    assert.equal(cls.tier, 2, `Expected Tier 2 for ${rel}, got Tier ${cls.tier} (${cls.reason})`);
+  }
+
+  const tier3Cls = classifyPath("docs-site/content/getting-started.md");
+  assert.equal(
+    tier3Cls.tier,
+    3,
+    `Expected Tier 3 for docs-site/content/getting-started.md, got Tier ${tier3Cls.tier} (${tier3Cls.reason})`
+  );
+
+  const unmappedPaths = ["docs-site/theme/layout.html", "infra/unmapped-appliance/app.yaml"];
+  for (const rel of unmappedPaths) {
+    const cls = classifyPath(rel);
+    assert.equal(cls.tier, 1, `Expected Default-Deny Tier 1 for ${rel}, got Tier ${cls.tier}`);
+    assert.match(cls.reason, /Default-Deny catch-all/);
+
+    const denied = evaluateHookPayload(
+      {
+        hookEventName: "PreToolUse",
+        workspacePaths: [ROOT],
+        toolCall: {
+          name: "write_file",
+          args: { Path: `${ROOT}/${rel}`, Content: "// unmapped" },
+        },
+      },
+      autoEnv
+    );
+    assert.equal(denied.decision, "deny", `Expected Default-Deny block under PCA_AUTONOMOUS_R3=1 for ${rel}`);
   }
 });

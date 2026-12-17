@@ -10,9 +10,9 @@ class BorderlessCard extends StatelessWidget {
   const BorderlessCard({
     super.key,
     required this.child,
-    this.color = BitcoinBabiesTokens.surfaceCardWhite,
+    this.color = KijijiTokens.surfaceCardWhite,
     this.padding = const EdgeInsets.all(16),
-    this.borderRadius = BitcoinBabiesTokens.cardRadius,
+    this.borderRadius = KijijiTokens.cardRadius,
     this.clipBehavior = Clip.antiAlias,
   });
 
@@ -28,7 +28,7 @@ class BorderlessCard extends StatelessWidget {
     return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: radius,
-        boxShadow: BitcoinBabiesTokens.cardShadow,
+        boxShadow: KijijiTokens.cardShadow,
       ),
       child: Material(
         color: color,
@@ -100,7 +100,7 @@ class EmptyStateStickerView extends StatelessWidget {
             style: const TextStyle(
               fontSize: 19,
               fontWeight: FontWeight.w800,
-              color: BitcoinBabiesTokens.inkPrimary,
+              color: KijijiTokens.inkPrimary,
               height: 1.25,
             ),
           ),
@@ -113,7 +113,7 @@ class EmptyStateStickerView extends StatelessWidget {
               style: const TextStyle(
                 fontSize: 13.5,
                 height: 1.45,
-                color: BitcoinBabiesTokens.inkSecondary,
+                color: KijijiTokens.inkSecondary,
               ),
             ),
           ),
@@ -123,7 +123,7 @@ class EmptyStateStickerView extends StatelessWidget {
               key: ctaKey,
               onPressed: onCtaPressed,
               style: FilledButton.styleFrom(
-                backgroundColor: BitcoinBabiesTokens.surfaceEspresso,
+                backgroundColor: KijijiTokens.surfaceEspresso,
                 foregroundColor: const Color(0xFFFFFFFF),
                 shape: const StadiumBorder(),
                 minimumSize: const Size(140, 48),

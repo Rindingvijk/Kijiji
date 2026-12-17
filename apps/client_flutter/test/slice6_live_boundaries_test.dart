@@ -86,7 +86,7 @@ void main() {
       );
       final WalletOperationResult webZap = webFacade.sendNip57Zap(
         recipientPubkey: FakeAppRuntimeFacade.aminaPubkey,
-        recipientLud16: 'amina@kijiji.app',
+        recipientLud16: 'amina@rindingvijk.com',
         amountSats: 210,
         scope: 'LOCAL_COMMUNITY',
       );
@@ -99,7 +99,7 @@ void main() {
       );
       final WalletOperationResult lockedZap = lockedFacade.sendNip57Zap(
         recipientPubkey: FakeAppRuntimeFacade.aminaPubkey,
-        recipientLud16: 'amina@kijiji.app',
+        recipientLud16: 'amina@rindingvijk.com',
         amountSats: 210,
         scope: 'LOCAL_COMMUNITY',
       );
@@ -117,7 +117,7 @@ void main() {
       // Personal Spend PIN locked -> PIN_LOCKED_COOLDOWN
       final WalletOperationResult noPinZap = facade.sendNip57Zap(
         recipientPubkey: FakeAppRuntimeFacade.aminaPubkey,
-        recipientLud16: 'amina@kijiji.app',
+        recipientLud16: 'amina@rindingvijk.com',
         amountSats: 500,
         scope: 'LOCAL_COMMUNITY',
       );
@@ -128,7 +128,7 @@ void main() {
       expect(facade.unlockSpendPin('246810').success, isTrue);
       final WalletOperationResult shopLockedZap = facade.sendNip57Zap(
         recipientPubkey: FakeAppRuntimeFacade.aminaPubkey,
-        recipientLud16: 'amina@kijiji.app',
+        recipientLud16: 'amina@rindingvijk.com',
         amountSats: 500,
         scope: 'LOCAL_COMMUNITY',
         isShopSlot: true,
@@ -142,7 +142,7 @@ void main() {
       expect(facade.unlockShopSpendPin('654321').success, isTrue);
       final WalletOperationResult shopZapOk = facade.sendNip57Zap(
         recipientPubkey: FakeAppRuntimeFacade.aminaPubkey,
-        recipientLud16: 'amina@kijiji.app',
+        recipientLud16: 'amina@rindingvijk.com',
         amountSats: 1000,
         scope: 'LOCAL_COMMUNITY',
         isShopSlot: true,
@@ -159,7 +159,7 @@ void main() {
       // Dual-Scope Firewall: LocalCommunity origin -> PublicInternational scope blocked!
       final WalletOperationResult crossScopeBlocked = facade.sendNip57Zap(
         recipientPubkey: FakeAppRuntimeFacade.aminaPubkey,
-        recipientLud16: 'amina@kijiji.app',
+        recipientLud16: 'amina@rindingvijk.com',
         amountSats: 210,
         scope: 'PUBLIC_INTERNATIONAL',
         originScope: 'LOCAL_COMMUNITY',
@@ -170,7 +170,7 @@ void main() {
       // Mode B/C restricted-channel comment strip (`SEC-P4S6-SPEC-03`)
       final WalletOperationResult restrictedZap = facade.sendNip57Zap(
         recipientPubkey: FakeAppRuntimeFacade.aminaPubkey,
-        recipientLud16: 'amina@kijiji.app',
+        recipientLud16: 'amina@rindingvijk.com',
         amountSats: 250,
         scope: 'LOCAL_COMMUNITY',
         originScope: 'LOCAL_COMMUNITY',
@@ -217,7 +217,7 @@ void main() {
       // Pre-debit 120s duplicate guard (`WALLET_DUPLICATE_PAYMENT_GUARD`)
       final WalletOperationResult dupZap = facade.sendNip57Zap(
         recipientPubkey: FakeAppRuntimeFacade.aminaPubkey,
-        recipientLud16: 'amina@kijiji.app',
+        recipientLud16: 'amina@rindingvijk.com',
         amountSats: 250,
         scope: 'LOCAL_COMMUNITY',
       );
@@ -228,7 +228,7 @@ void main() {
       facade.nowUnix += 121;
       final WalletOperationResult afterWindowZap = facade.sendNip57Zap(
         recipientPubkey: FakeAppRuntimeFacade.aminaPubkey,
-        recipientLud16: 'amina@kijiji.app',
+        recipientLud16: 'amina@rindingvijk.com',
         amountSats: 250,
         scope: 'LOCAL_COMMUNITY',
       );
@@ -240,10 +240,10 @@ void main() {
         () {
       // Unified canonicalization: lud16 & https://domain[:443]/.well-known/lnurlp/local[/] hash identically!
       final ClassifiedPayoutTarget c1 = AppRuntimeFacade.classifyAndHashPayoutTargetV1(
-        'MamaGrace@KIJIJI.APP',
+        'MamaGrace@RINDINGVIJK.COM',
       );
       final ClassifiedPayoutTarget c2 = AppRuntimeFacade.classifyAndHashPayoutTargetV1(
-        'https://kijiji.app:443/.well-known/lnurlp/mamagrace/',
+        'https://rindingvijk.com:443/.well-known/lnurlp/mamagrace/',
       );
       expect(c1.targetClass, equals(PayoutTargetClass.reusableMerchantTarget));
       expect(c2.targetClass, equals(PayoutTargetClass.reusableMerchantTarget));
@@ -257,7 +257,7 @@ void main() {
 
       // 1. First sighting pins Mama Grace's target hash
       final WalletOperationResult firstPay = facade.executeSendPayment(
-        'mamagrace@kijiji.app',
+        'mamagrace@rindingvijk.com',
         1000,
         merchantPubkey: FakeAppRuntimeFacade.defaultShopPubkey,
       );
@@ -268,7 +268,7 @@ void main() {
 
       // 2. Paying via equivalent HTTPS LNURL form does NOT trigger false swap!
       final WalletOperationResult equivPay = facade.executeSendPayment(
-        'https://kijiji.app:443/.well-known/lnurlp/mamagrace/',
+        'https://rindingvijk.com:443/.well-known/lnurlp/mamagrace/',
         1000,
         merchantPubkey: FakeAppRuntimeFacade.defaultShopPubkey,
       );
@@ -303,7 +303,7 @@ void main() {
 
       // 5. Silent swap to target A -> blocked with target-A digest; old pin remains intact!
       final WalletOperationResult swapChallengeA = facade.executeSendPayment(
-        'newshop@kijiji.app',
+        'newshop@rindingvijk.com',
         1000,
         merchantPubkey: FakeAppRuntimeFacade.defaultShopPubkey,
       );
@@ -339,7 +339,7 @@ void main() {
 
       // 7. Presenting target A's exact digest confirms target A ONCE, updates pin, and consumes challenge!
       final WalletOperationResult swapConfirmOk = facade.executeSendPayment(
-        'newshop@kijiji.app',
+        'newshop@rindingvijk.com',
         1000,
         merchantPubkey: FakeAppRuntimeFacade.defaultShopPubkey,
         confirmedTargetSha256: targetADigest,
@@ -354,7 +354,7 @@ void main() {
 
       // 8. Replay protection: reusing consumed targetADigest within 72h fails closed (needs fresh confirmation!)
       final WalletOperationResult replayBlocked = facade.executeSendPayment(
-        'newshop@kijiji.app',
+        'newshop@rindingvijk.com',
         1000,
         merchantPubkey: FakeAppRuntimeFacade.defaultShopPubkey,
         confirmedTargetSha256: targetADigest,
@@ -366,7 +366,7 @@ void main() {
       final String freshChallenge = replayBlocked.pendingConfirmTargetSha256!;
       facade.nowUnix += 121;
       final WalletOperationResult expiredConfirm = facade.executeSendPayment(
-        'newshop@kijiji.app',
+        'newshop@rindingvijk.com',
         1000,
         merchantPubkey: FakeAppRuntimeFacade.defaultShopPubkey,
         confirmedTargetSha256: freshChallenge,
@@ -405,7 +405,7 @@ void main() {
       expect(
         facade
             .executeSendPayment(
-              'mamagrace@kijiji.app',
+              'mamagrace@rindingvijk.com',
               1000,
               merchantPubkey: FakeAppRuntimeFacade.defaultShopPubkey,
             )
@@ -416,13 +416,13 @@ void main() {
       // Mount BitcoinAmountSheet in `send` mode pointing at swapped address for Mama Grace
       await tester.pumpWidget(
         MaterialApp(
-          theme: buildBitcoinBabiesTheme(),
+          theme: buildKijijiTheme(),
           home: Scaffold(
             body: BitcoinAmountSheet(
               mode: BitcoinAmountSheetMode.send,
               facade: facade,
               snapshot: facade.loadHomeSnapshot(),
-              recipientTarget: 'swapped_grace@kijiji.app',
+              recipientTarget: 'swapped_grace@rindingvijk.com',
               recipientDisplayName: 'Mama Grace Fresh Produce',
               recipientPubkey: FakeAppRuntimeFacade.defaultShopPubkey,
               initialAmountSats: 1500,
@@ -450,7 +450,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('amount_sheet_recipient_input')),
-        'another_shop@kijiji.app',
+        'another_shop@rindingvijk.com',
       );
       await tester.pumpAndSettle();
       expect(
@@ -459,7 +459,7 @@ void main() {
       );
 
       // Submitting the new swapped address triggers a fresh target-bound 72h confirmation card;
-      // tapping Confirm & Pay confirms ONCE for `another_shop@kijiji.app` and completes payment!
+      // tapping Confirm & Pay confirms ONCE for `another_shop@rindingvijk.com` and completes payment!
       await tester.tap(find.byKey(const Key('amount_sheet_primary_cta')));
       await tester.pumpAndSettle();
       expect(
@@ -480,7 +480,7 @@ void main() {
         ),
         equals(
           AppRuntimeFacade.classifyAndHashPayoutTargetV1(
-            'another_shop@kijiji.app',
+            'another_shop@rindingvijk.com',
           ).targetSha256,
         ),
       );
@@ -488,7 +488,7 @@ void main() {
       // Now test Profile Zap mode through PublicProfileSheet -> BitcoinAmountSheet -> sendNip57Zap + 72h confirm!
       facade.updatePeerProfileLud16ForTest(
         FakeAppRuntimeFacade.defaultShopPubkey,
-        'swapped_shop@kijiji.app',
+        'swapped_shop@rindingvijk.com',
         payoutTargetUpdatedAtUnix: facade.nowUnix - 600,
         payoutTargetChangedRecently: true,
       );
@@ -553,13 +553,13 @@ void main() {
           AppRuntimeFacade.generateReadOnlyPosDisplayToken();
       expect(isValidPosDisplayToken(generated), isTrue);
       final String shareUrl = AppRuntimeFacade.buildShareUrlForPosDisplay(
-        'https://relay.kimbo.example',
+        'https://relay.kijiji.example',
         generated,
       );
-      expect(shareUrl, equals('https://relay.kimbo.example/?pos_display=$generated'));
+      expect(shareUrl, equals('https://relay.kijiji.example/?pos_display=$generated'));
       expect(
         () => AppRuntimeFacade.buildShareUrlForPosDisplay(
-          'https://relay.kimbo.example',
+          'https://relay.kijiji.example',
           'bad_token',
         ),
         throwsArgumentError,
@@ -581,7 +581,7 @@ void main() {
       await tester.pumpWidget(
         buildRootAppForUri(
           Uri.parse(
-            'https://pay.kimbo.example/?pos_display=$tok&sats=2500&inv=$valid2500Inv&shop=Spoof',
+            'https://pay.kijiji.example/?pos_display=$tok&sats=2500&inv=$valid2500Inv&shop=Spoof',
           ),
           isWeb: true,
           posSessionClient: client,

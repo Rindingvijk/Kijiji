@@ -5,7 +5,8 @@ plugins {
 }
 
 android {
-    namespace = "org.bitcoinbabies.community"
+    // Neutral pre-store sideload ID per ADR-0006 §4.1; store publication blocked until final Kijiji domain lock.
+    namespace = "org.kijiji.community"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -15,7 +16,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "org.bitcoinbabies.community"
+        applicationId = "org.kijiji.community"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

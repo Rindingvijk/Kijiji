@@ -12,7 +12,7 @@ class RainCloudIcon extends StatelessWidget {
   const RainCloudIcon({
     super.key,
     this.size = 20.0,
-    this.color = BitcoinBabiesTokens.accentBitcoin,
+    this.color = KijijiTokens.accentBitcoin,
     this.strokeWidth = 1.75,
   });
 

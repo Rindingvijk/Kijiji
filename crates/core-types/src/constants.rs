@@ -98,9 +98,10 @@ pub const REQUIRED_SUPPORTED_NIPS: &[u16] = &[
 /// Canonical NIP-11 circular economy profile version.
 pub const CIRCULAR_ECONOMY_PROFILE_VERSION: &str = "1.0";
 
-/// Configurable mockup/placeholder default shared fallback LNURL domain for communities
-/// without a custom domain yet (NOT a real owned production domain — override via NIP-11/config).
-pub const DEFAULT_FALLBACK_LNURL_DOMAIN: &str = "kijiji.app";
+/// Human Operator Ramon Korpel's approved interim default shared fallback LNURL domain
+/// (`ADR-0006` §4.1) for communities without a custom domain yet, pending final Kijiji
+/// brand domain lock (always overridable per community via `NIP-11` / `PCA_LNURL_DOMAIN`).
+pub const DEFAULT_FALLBACK_LNURL_DOMAIN: &str = "rindingvijk.com";
 
 /// Handle registration length bounds (`3..=32` lowercase ASCII `a-z0-9._-`).
 pub const HANDLE_MIN_LEN: usize = 3;

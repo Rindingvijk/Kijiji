@@ -164,12 +164,12 @@ void main() {
     await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
     await tester.pumpAndSettle();
 
-    // Tap + FAB -> opens TownsquareComposeSheet with Kimbo Community scope badge
+    // Tap + FAB -> opens TownsquareComposeSheet with Local Hub Community scope badge
     await tester.tap(find.byKey(const Key('primary_add_fab')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('townsquare_compose_sheet')), findsOneWidget);
     expect(find.byKey(const Key('compose_scope_badge')), findsOneWidget);
-    expect(find.text('Kimbo, Ruiru · Community Relay'), findsOneWidget);
+    expect(find.text('Local Hub · Community Relay'), findsOneWidget);
 
     await tester.enterText(
       find.byKey(const Key('compose_post_content_input')),
@@ -304,7 +304,7 @@ void main() {
     final Container qrCard = tester.widget<Container>(qrCardFinder);
     expect(
       (qrCard.decoration! as BoxDecoration).color,
-      BitcoinBabiesTokens.qrQuietZoneBackground,
+      KijijiTokens.qrQuietZoneBackground,
     );
     expect(
       tester.widget<Text>(find.byKey(const Key('pos_invoice_text'))).data,
@@ -563,11 +563,11 @@ void main() {
     // 4. TownsquareComposeSheet in International scope at 320x640: Merchant Discount absent + 0 overflow
     await tester.pumpWidget(
       MaterialApp(
-        theme: buildBitcoinBabiesTheme(),
+        theme: buildKijijiTheme(),
         home: Scaffold(
           body: TownsquareComposeSheet(
             scope: TownsquareScope.international,
-            communityShortName: 'Kimbo, Ruiru',
+            communityShortName: 'Local Hub',
             onPublish: ({required String content, int? discountPercent}) =>
                 facade.publishTownsquarePost(
               scope: TownsquareScope.international,

@@ -1362,8 +1362,8 @@ fn slice5_dual_vault_handles_profiles_communities_nip17_dms_reports_and_redacted
     };
     assert_eq!(res_json["slot"], "personal");
     assert_eq!(res_json["handle"], "grace_kimbo");
-    assert_eq!(res_json["domain"], "kijiji.app");
-    assert_eq!(res_json["lud16"], "grace_kimbo@kijiji.app");
+    assert_eq!(res_json["domain"], "rindingvijk.com");
+    assert_eq!(res_json["lud16"], "grace_kimbo@rindingvijk.com");
     assert!(res_json["active_lud16"].is_null());
     assert_eq!(res_json["state"], "RESERVED_PENDING_BACKUP");
     assert_eq!(res_json["address_rail_mode"], "shared_fallback_domain");
@@ -1372,7 +1372,7 @@ fn slice5_dual_vault_handles_profiles_communities_nip17_dms_reports_and_redacted
     assert!(pre_quiz_snap.personal_profile.lud16.is_none());
     assert_eq!(
         pre_quiz_snap.personal_profile.reserved_lud16.as_deref(),
-        Some("grace_kimbo@kijiji.app")
+        Some("grace_kimbo@rindingvijk.com")
     );
     assert_eq!(
         pre_quiz_snap.personal_profile.lud16_state,
@@ -1410,7 +1410,7 @@ fn slice5_dual_vault_handles_profiles_communities_nip17_dms_reports_and_redacted
     );
     assert_eq!(
         prof_snap.personal_profile.lud16.as_deref(),
-        Some("grace_kimbo@kijiji.app")
+        Some("grace_kimbo@rindingvijk.com")
     );
 
     // 4. Dual-Vault Spend PIN Isolation (`SEC-P4S5-05`):
@@ -1523,7 +1523,7 @@ fn slice5_dual_vault_handles_profiles_communities_nip17_dms_reports_and_redacted
     assert!(matches!(
         rt.execute_command(
             RuntimeCommand::SwitchActiveCommunity {
-                community_id: "kimbo-ruiru".to_string(),
+                community_id: "kijiji-local".to_string(),
             },
             "t-s5-sw",
         ),
@@ -1531,7 +1531,7 @@ fn slice5_dual_vault_handles_profiles_communities_nip17_dms_reports_and_redacted
     ));
     assert_eq!(
         rt.query_wallet_snapshot().community_name,
-        "Bitcoin Babies · Kimbo, Ruiru"
+        "Kijiji Community"
     );
 
     // 7. Send NIP-17 DM (NIP-04 rejected!) & Submit double-ephemeral confidential report (0 reporter pubkey!)
@@ -1825,7 +1825,7 @@ fn slice5_remediation_shop_vault_strict_fail_closed_pin_isolation_cross_slot_and
     );
     assert_eq!(
         after_shop_quiz.shop_profile.lud16.as_deref(),
-        Some("shop_handle@kijiji.app")
+        Some("shop_handle@rindingvijk.com")
     );
 
     // Unlock Personal PIN -> active Shop handle rename (`CR-P4S5-02`) AND Shop BYO MUST STILL fail with PinLockedCooldown!
@@ -2204,7 +2204,7 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
     // Smuggling catalog community relay (Kilifi) or Blossom host into PublicInternational fails closed!
     for smuggled in [
         "wss://kilifi.circular.example",
-        "wss://media.kimbo.bitcoinbabies.org",
+        "wss://media.kijiji.example",
     ] {
         assert!(matches!(
             rt.execute_command(

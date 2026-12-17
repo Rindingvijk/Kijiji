@@ -99,13 +99,13 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
         width: 36,
         height: 36,
         decoration: BoxDecoration(
-          color: BitcoinBabiesTokens.surfaceEspresso,
+          color: KijijiTokens.surfaceEspresso,
           borderRadius: BorderRadius.circular(12),
         ),
         child: const Icon(
           Icons.flag_outlined,
           size: 19,
-          color: BitcoinBabiesTokens.accentBitcoin,
+          color: KijijiTokens.accentBitcoin,
         ),
       ),
       title: 'Confidential Report',
@@ -121,7 +121,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
             width: double.infinity,
             padding: const EdgeInsets.all(11),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.statusPositiveTint,
+              color: KijijiTokens.statusPositiveTint,
               borderRadius: BorderRadius.circular(14),
             ),
             child: const Row(
@@ -129,7 +129,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                 Icon(
                   Icons.verified_user_outlined,
                   size: 18,
-                  color: BitcoinBabiesTokens.statusPositive,
+                  color: KijijiTokens.statusPositive,
                 ),
                 SizedBox(width: 8),
                 Expanded(
@@ -138,7 +138,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
-                      color: BitcoinBabiesTokens.statusPositive,
+                      color: KijijiTokens.statusPositive,
                     ),
                   ),
                 ),
@@ -152,7 +152,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
               width: double.infinity,
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.surfacePaper,
+                color: KijijiTokens.surfacePaper,
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Text(
@@ -162,7 +162,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                 style: const TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
-                  color: BitcoinBabiesTokens.inkSecondary,
+                  color: KijijiTokens.inkSecondary,
                 ),
               ),
             ),
@@ -174,7 +174,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.statusPositiveTint,
+                  color: KijijiTokens.statusPositiveTint,
                   borderRadius: BorderRadius.circular(14),
                 ),
                 child: Column(
@@ -185,7 +185,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                       style: const TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.statusPositive,
+                        color: KijijiTokens.statusPositive,
                       ),
                     ),
                     if (res.traceId != null && res.traceId!.isNotEmpty) ...<Widget>[
@@ -198,7 +198,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                           style: const TextStyle(
                             fontSize: 11,
                             fontFamily: 'monospace',
-                            color: BitcoinBabiesTokens.inkSecondary,
+                            color: KijijiTokens.inkSecondary,
                           ),
                         ),
                       ),
@@ -221,8 +221,8 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                   padding: const EdgeInsets.only(bottom: 8),
                   child: Material(
                     color: selected
-                        ? BitcoinBabiesTokens.surfaceSunGold
-                        : BitcoinBabiesTokens.surfaceEditorialTint,
+                        ? KijijiTokens.surfaceSunGold
+                        : KijijiTokens.surfaceEditorialTint,
                     borderRadius: BorderRadius.circular(14),
                     child: InkWell(
                       key: Key('report_cat_${cat.id}'),
@@ -240,7 +240,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                                   ? Icons.radio_button_checked
                                   : Icons.radio_button_off,
                               size: 18,
-                              color: BitcoinBabiesTokens.surfaceEspresso,
+                              color: KijijiTokens.surfaceEspresso,
                             ),
                             const SizedBox(width: 10),
                             Expanded(
@@ -252,14 +252,14 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                                     style: const TextStyle(
                                       fontSize: 13.5,
                                       fontWeight: FontWeight.w800,
-                                      color: BitcoinBabiesTokens.inkPrimary,
+                                      color: KijijiTokens.inkPrimary,
                                     ),
                                   ),
                                   Text(
                                     cat.subtitle,
                                     style: const TextStyle(
                                       fontSize: 11.5,
-                                      color: BitcoinBabiesTokens.inkSecondary,
+                                      color: KijijiTokens.inkSecondary,
                                     ),
                                   ),
                                 ],
@@ -279,7 +279,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                   width: double.infinity,
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.statusDangerTint,
+                    color: KijijiTokens.statusDangerTint,
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Column(
@@ -292,7 +292,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                         style: const TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
-                          color: BitcoinBabiesTokens.statusDanger,
+                          color: KijijiTokens.statusDanger,
                         ),
                       ),
                       if (res.traceId != null &&
@@ -306,7 +306,7 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                             style: const TextStyle(
                               fontSize: 11,
                               fontFamily: 'monospace',
-                              color: BitcoinBabiesTokens.inkSecondary,
+                              color: KijijiTokens.inkSecondary,
                             ),
                           ),
                         ),

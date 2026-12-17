@@ -1,4 +1,4 @@
-/// Tier-2 Application DTOs for Bitcoin Babies · Kimbo, Ruiru (Master-Shell v2).
+/// Tier-2 Application DTOs for Kijiji (Master-Shell v2).
 ///
 /// Pure Dart data models shared between `AppRuntimeFacade` and Tier-3 Presentation.
 /// Zero Flutter UI imports and zero Tier-1 crypto/FFI imports.

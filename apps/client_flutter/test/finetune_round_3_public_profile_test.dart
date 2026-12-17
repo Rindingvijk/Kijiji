@@ -72,7 +72,7 @@ void main() {
         readSheetClip().borderRadius,
         equals(
           const BorderRadius.vertical(
-            top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+            top: Radius.circular(KijijiTokens.sheetTopRadius),
           ),
         ),
       );
@@ -121,7 +121,7 @@ void main() {
         readSheetClip().borderRadius,
         equals(
           const BorderRadius.vertical(
-            top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+            top: Radius.circular(KijijiTokens.sheetTopRadius),
           ),
         ),
       );
@@ -159,7 +159,7 @@ void main() {
             disableAnimations: true,
           ),
           child: MaterialApp(
-            theme: buildBitcoinBabiesTheme(),
+            theme: buildKijijiTheme(),
             home: Scaffold(
               body: PublicProfileSheet(
                 facade: facade,
@@ -288,7 +288,7 @@ void main() {
       );
       await tester.pumpWidget(
         MaterialApp(
-          theme: buildBitcoinBabiesTheme(),
+          theme: buildKijijiTheme(),
           home: Scaffold(
             body: PublicProfileSheet(
               facade: spoofFacade,
@@ -352,7 +352,7 @@ void main() {
       );
       expect(
         (personalBadge.decoration! as BoxDecoration).color,
-        equals(BitcoinBabiesTokens.surfacePaper),
+        equals(KijijiTokens.surfacePaper),
       );
 
       // Action strip shows 'Zap' on personal profile; old hero pills absent
@@ -379,10 +379,10 @@ void main() {
       // Tap inline Lightning address -> copies to clipboard, shows 'Copied', auto-reverts after 2.5s
       await tester.tap(find.byKey(const Key('public_profile_copy_lud16_btn')));
       await tester.pump();
-      expect(copiedClipboard.last, equals('amina@kijiji.app'));
+      expect(copiedClipboard.last, equals('amina@rindingvijk.com'));
       expect(find.text('Copied'), findsOneWidget);
       await tester.pump(const Duration(milliseconds: 2600));
-      expect(find.text('amina@kijiji.app'), findsOneWidget);
+      expect(find.text('amina@rindingvijk.com'), findsOneWidget);
 
       // Follow toggle hit-test
       expect(find.text('Following'), findsOneWidget);
@@ -458,10 +458,10 @@ void main() {
           UserProfileModel(
             pubkey: flaggedShopPubkey,
             isShopProfile: true,
-            displayName: 'Kimbo Corner Roasters',
+            displayName: 'Local Corner Roasters',
             roleBadge: 'Verified Merchant',
-            neighborhoodLabel: 'Kimbo Center',
-            lud16: 'roasters@kijiji.app',
+            neighborhoodLabel: 'Town Square',
+            lud16: 'roasters@rindingvijk.com',
             about: 'Freshly roasted local coffee.',
             payoutTargetChangedRecently: true,
           ),
@@ -469,7 +469,7 @@ void main() {
       );
       await tester.pumpWidget(
         MaterialApp(
-          theme: buildBitcoinBabiesTheme(),
+          theme: buildKijijiTheme(),
           home: Scaffold(
             body: PublicProfileSheet(
               facade: shopGuardFacade,
@@ -489,7 +489,7 @@ void main() {
       );
       expect(
         (shopBadge.decoration! as BoxDecoration).color,
-        equals(BitcoinBabiesTokens.surfaceSunGold),
+        equals(KijijiTokens.surfaceSunGold),
       );
       expect(
         find.descendant(
@@ -588,7 +588,7 @@ void main() {
             textScaler: TextScaler.linear(1.4),
           ),
           child: MaterialApp(
-            theme: buildBitcoinBabiesTheme(),
+            theme: buildKijijiTheme(),
             home: Scaffold(
               body: PublicProfileSheet(
                 facade: facade,
@@ -816,7 +816,7 @@ void main() {
         isShopProfile: false,
         displayName: 'Mama Grace',
         about: 'Impersonator matching authorName & merchantName verbatim.',
-        bannerColorHex: BitcoinBabiesTokens.surfaceSunGold.toARGB32(),
+        bannerColorHex: KijijiTokens.surfaceSunGold.toARGB32(),
       );
       const UserProfileModel fullNameClone = UserProfileModel(
         pubkey: cloneFullNamePubkey,
@@ -836,7 +836,7 @@ void main() {
       // Mount shortNameClone ('Mama Grace') directly in Scaffold
       await tester.pumpWidget(
         MaterialApp(
-          theme: buildBitcoinBabiesTheme(),
+          theme: buildKijijiTheme(),
           home: Scaffold(
             body: PublicProfileSheet(
               key: const ValueKey<String>(cloneShortNamePubkey),
@@ -865,7 +865,7 @@ void main() {
       // SEC-R3-02: Non-shop profile spoofing Sun-Gold bannerColorHex falls back to Espresso!
       final Iterable<ColoredBox> sunGoldBoxes = tester
           .widgetList<ColoredBox>(find.byType(ColoredBox))
-          .where((ColoredBox b) => b.color == BitcoinBabiesTokens.surfaceSunGold);
+          .where((ColoredBox b) => b.color == KijijiTokens.surfaceSunGold);
       expect(sunGoldBoxes, isEmpty);
 
       // CR-R3-01: Dragging drag-handle far down when directly mounted (canPop == false) snaps back safely!
@@ -883,7 +883,7 @@ void main() {
       // Mount fullNameClone ('Mama Grace Fresh Produce') -> also 0 borrowed posts & 0 borrowed listings!
       await tester.pumpWidget(
         MaterialApp(
-          theme: buildBitcoinBabiesTheme(),
+          theme: buildKijijiTheme(),
           home: Scaffold(
             body: PublicProfileSheet(
               key: const ValueKey<String>(cloneFullNamePubkey),

@@ -27,7 +27,7 @@ class NotificationsScreen extends StatelessWidget {
       textDirection: language.textDirection,
       child: Scaffold(
         key: const Key('notifications_screen'),
-        backgroundColor: BitcoinBabiesTokens.surfaceEspresso,
+        backgroundColor: KijijiTokens.surfaceEspresso,
         body: Column(
           children: <Widget>[
             SafeArea(
@@ -68,7 +68,7 @@ class NotificationsScreen extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontSize: 12,
-                              color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                              color: KijijiTokens.inkOnEspressoMuted,
                             ),
                           ),
                         ],
@@ -81,17 +81,17 @@ class NotificationsScreen extends StatelessWidget {
             Expanded(
               child: ClipRRect(
                 borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+                  top: Radius.circular(KijijiTokens.sheetTopRadius),
                 ),
                 child: ColoredBox(
-                  color: BitcoinBabiesTokens.surfacePaper,
+                  color: KijijiTokens.surfacePaper,
                   child: Center(
                     child: SingleChildScrollView(
                       padding: const EdgeInsets.symmetric(vertical: 24),
                       child: EmptyStateStickerView(
                         key: const Key('notifications_empty_sticker_view'),
                         assetPath: 'assets/stickers/notifications_empty.png',
-                        title: 'All caught up in Kimbo',
+                        title: 'All caught up',
                         subtitle:
                             'Private alerts for Bitcoin payments, local deals, and community events appear here — no message text ever leaves your community.',
                         ctaLabel: 'Explore Townsquare',

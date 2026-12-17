@@ -47,7 +47,7 @@ class HomeTabBody extends StatelessWidget {
                 padding: const EdgeInsets.only(bottom: 12),
                 child: BorderlessCard(
                   key: const Key('connectivity_banner'),
-                  color: BitcoinBabiesTokens.statusCautionTint,
+                  color: KijijiTokens.statusCautionTint,
                   padding: const EdgeInsets.symmetric(
                     horizontal: 14,
                     vertical: 12,
@@ -57,7 +57,7 @@ class HomeTabBody extends StatelessWidget {
                       const Icon(
                         Icons.wifi_off_outlined,
                         size: 18,
-                        color: BitcoinBabiesTokens.statusCaution,
+                        color: KijijiTokens.statusCaution,
                       ),
                       const SizedBox(width: 10),
                       Expanded(
@@ -68,7 +68,7 @@ class HomeTabBody extends StatelessWidget {
                           style: const TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.w700,
-                            color: BitcoinBabiesTokens.statusCaution,
+                            color: KijijiTokens.statusCaution,
                           ),
                         ),
                       ),
@@ -122,7 +122,7 @@ class HomeTabBody extends StatelessWidget {
     final double stallSize = isNarrow ? 50.0 : 64.0;
     return BorderlessCard(
       key: const Key('home_my_shop_tile'),
-      color: BitcoinBabiesTokens.surfaceSunGold,
+      color: KijijiTokens.surfaceSunGold,
       padding: EdgeInsets.zero,
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 148),
@@ -158,7 +158,7 @@ class HomeTabBody extends StatelessWidget {
                           fontSize: 10.5,
                           fontWeight: FontWeight.w800,
                           letterSpacing: 0.3,
-                          color: BitcoinBabiesTokens.inkSecondary,
+                          color: KijijiTokens.inkSecondary,
                         ),
                       ),
                       const SizedBox(height: 3),
@@ -169,7 +169,7 @@ class HomeTabBody extends StatelessWidget {
                         style: TextStyle(
                           fontSize: isNarrow ? 15.5 : 17,
                           fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.inkPrimary,
+                          color: KijijiTokens.inkPrimary,
                           height: 1.15,
                         ),
                       ),
@@ -177,7 +177,7 @@ class HomeTabBody extends StatelessWidget {
                   ),
                   const SizedBox(height: 20),
                   Material(
-                    color: BitcoinBabiesTokens.surfaceEspresso,
+                    color: KijijiTokens.surfaceEspresso,
                     borderRadius: BorderRadius.circular(999),
                     child: InkWell(
                       key: const Key('home_open_till_btn'),
@@ -241,7 +241,7 @@ class HomeTabBody extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 13.5,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                     ),
                   ),
                 ),
@@ -252,7 +252,7 @@ class HomeTabBody extends StatelessWidget {
                       vertical: 3,
                     ),
                     decoration: BoxDecoration(
-                      color: BitcoinBabiesTokens.statusPositiveTint,
+                      color: KijijiTokens.statusPositiveTint,
                       borderRadius: BorderRadius.circular(999),
                     ),
                     child: const Text(
@@ -262,8 +262,8 @@ class HomeTabBody extends StatelessWidget {
                       style: TextStyle(
                         fontSize: 10.5,
                         fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.statusPositive,
-                        fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                        color: KijijiTokens.statusPositive,
+                        fontFeatures: KijijiTokens.tabularFigures,
                       ),
                     ),
                   ),
@@ -275,7 +275,7 @@ class HomeTabBody extends StatelessWidget {
                 width: double.infinity,
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.statusCautionTint,
+                  color: KijijiTokens.statusCautionTint,
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: Text(
@@ -286,7 +286,7 @@ class HomeTabBody extends StatelessWidget {
                   style: const TextStyle(
                     fontSize: 11.5,
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.statusCaution,
+                    color: KijijiTokens.statusCaution,
                     height: 1.25,
                   ),
                 ),
@@ -301,7 +301,7 @@ class HomeTabBody extends StatelessWidget {
                     vertical: 4,
                   ),
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.statusCautionTint,
+                    color: KijijiTokens.statusCautionTint,
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: const Text(
@@ -312,7 +312,7 @@ class HomeTabBody extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 10.5,
                       fontWeight: FontWeight.w700,
-                      color: BitcoinBabiesTokens.statusCaution,
+                      color: KijijiTokens.statusCaution,
                     ),
                   ),
                 ),
@@ -335,8 +335,8 @@ class HomeTabBody extends StatelessWidget {
                   style: TextStyle(
                     fontSize: isNarrow && isHalfWidth ? 12 : 13.5,
                     fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.inkPrimary,
-                    fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                    color: KijijiTokens.inkPrimary,
+                    fontFeatures: KijijiTokens.tabularFigures,
                   ),
                 ),
               ),
@@ -380,7 +380,7 @@ class HomeTabBody extends StatelessWidget {
                               vertical: 5,
                             ),
                             decoration: BoxDecoration(
-                              color: BitcoinBabiesTokens.surfaceEspresso,
+                              color: KijijiTokens.surfaceEspresso,
                               borderRadius: BorderRadius.circular(12),
                             ),
                             child: Column(
@@ -394,7 +394,7 @@ class HomeTabBody extends StatelessWidget {
                                     color: Color(0xFFFFFFFF),
                                     height: 1.1,
                                     fontFeatures:
-                                        BitcoinBabiesTokens.tabularFigures,
+                                        KijijiTokens.tabularFigures,
                                   ),
                                 ),
                                 if (day.weekday != null)
@@ -405,7 +405,7 @@ class HomeTabBody extends StatelessWidget {
                                     style: const TextStyle(
                                       fontSize: 9.5,
                                       fontWeight: FontWeight.w800,
-                                      color: BitcoinBabiesTokens.accentBitcoin,
+                                      color: KijijiTokens.accentBitcoin,
                                       height: 1.15,
                                     ),
                                   ),
@@ -419,9 +419,9 @@ class HomeTabBody extends StatelessWidget {
                               style: const TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w700,
-                                color: BitcoinBabiesTokens.inkMuted,
+                                color: KijijiTokens.inkMuted,
                                 fontFeatures:
-                                    BitcoinBabiesTokens.tabularFigures,
+                                    KijijiTokens.tabularFigures,
                               ),
                             ),
                           ),
@@ -443,7 +443,7 @@ class HomeTabBody extends StatelessWidget {
                   width: 8,
                   height: 8,
                   decoration: const BoxDecoration(
-                    color: BitcoinBabiesTokens.accentBitcoin,
+                    color: KijijiTokens.accentBitcoin,
                     shape: BoxShape.circle,
                   ),
                 ),
@@ -456,8 +456,8 @@ class HomeTabBody extends StatelessWidget {
                     style: const TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w700,
-                      color: BitcoinBabiesTokens.inkPrimary,
-                      fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                      color: KijijiTokens.inkPrimary,
+                      fontFeatures: KijijiTokens.tabularFigures,
                     ),
                   ),
                 ),
@@ -465,7 +465,7 @@ class HomeTabBody extends StatelessWidget {
                 const Icon(
                   Icons.chevron_right,
                   size: 18,
-                  color: BitcoinBabiesTokens.inkMuted,
+                  color: KijijiTokens.inkMuted,
                 ),
               ],
             ),
@@ -491,7 +491,7 @@ class HomeTabBody extends StatelessWidget {
                 width: 82,
                 height: 82,
                 child: ColoredBox(
-                  color: BitcoinBabiesTokens.surfaceEditorialTint,
+                  color: KijijiTokens.surfaceEditorialTint,
                   child: Image.asset(
                     'assets/illustrations/classroom_savings.jpg',
                     width: 82,
@@ -517,7 +517,7 @@ class HomeTabBody extends StatelessWidget {
                       fontSize: 10.5,
                       fontWeight: FontWeight.w800,
                       letterSpacing: 0.7,
-                      color: BitcoinBabiesTokens.accentBitcoin,
+                      color: KijijiTokens.accentBitcoin,
                     ),
                   ),
                   const SizedBox(height: 4),
@@ -528,7 +528,7 @@ class HomeTabBody extends StatelessWidget {
                     style: const TextStyle(
                       fontSize: 15.5,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                       height: 1.2,
                     ),
                   ),
@@ -539,7 +539,7 @@ class HomeTabBody extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 12,
-                      color: BitcoinBabiesTokens.inkSecondary,
+                      color: KijijiTokens.inkSecondary,
                     ),
                   ),
                 ],
@@ -551,7 +551,7 @@ class HomeTabBody extends StatelessWidget {
               width: 36,
               height: 36,
               decoration: const BoxDecoration(
-                color: BitcoinBabiesTokens.surfaceEspresso,
+                color: KijijiTokens.surfaceEspresso,
                 shape: BoxShape.circle,
               ),
               alignment: Alignment.center,
@@ -620,7 +620,7 @@ class _RateSparklinePainter extends CustomPainter {
     canvas.drawPath(fillPath, fillPaint);
 
     final Paint strokePaint = Paint()
-      ..color = BitcoinBabiesTokens.inkPrimary
+      ..color = KijijiTokens.inkPrimary
       ..style = PaintingStyle.stroke
       ..strokeWidth = 2.1
       ..strokeCap = StrokeCap.round
@@ -637,7 +637,7 @@ class _RateSparklinePainter extends CustomPainter {
     canvas.drawCircle(
       endPt,
       4.2,
-      Paint()..color = BitcoinBabiesTokens.accentBitcoin,
+      Paint()..color = KijijiTokens.accentBitcoin,
     );
   }
 

@@ -42,7 +42,7 @@ void main() {
         find.byKey(const Key('pubky_mobile_dock')),
       );
       final BoxDecoration dockDec = dockContainer.decoration! as BoxDecoration;
-      expect(dockDec.color, BitcoinBabiesTokens.surfaceCappuccino);
+      expect(dockDec.color, KijijiTokens.surfaceCappuccino);
       expect(dockDec.border, isNull);
 
       for (final String tab in allSevenTabs) {
@@ -95,12 +95,12 @@ void main() {
       final ColoredBox headerBox = tester.widget<ColoredBox>(
         find.byKey(const Key('espresso_master_header')),
       );
-      expect(headerBox.color, BitcoinBabiesTokens.surfaceEspresso);
+      expect(headerBox.color, KijijiTokens.surfaceEspresso);
 
       final RainCloudIcon weatherIcon = tester.widget<RainCloudIcon>(
         find.byKey(const Key('header_weather_icon')),
       );
-      expect(weatherIcon.color, BitcoinBabiesTokens.accentBitcoin);
+      expect(weatherIcon.color, KijijiTokens.accentBitcoin);
 
       expect(find.byKey(const Key('header_notifications_btn')), findsOneWidget);
     }
@@ -110,7 +110,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('notifications_screen')), findsOneWidget);
-    expect(find.text('All caught up in Kimbo'), findsOneWidget);
+    expect(find.text('All caught up'), findsOneWidget);
 
     final Image sticker = tester.widget<Image>(
       find.descendant(
@@ -149,13 +149,13 @@ void main() {
     final Container homeMedallion =
         tester.widget<Container>(homeMedallionFinder);
     final BoxDecoration homeDec = homeMedallion.decoration! as BoxDecoration;
-    expect(homeDec.color, BitcoinBabiesTokens.accentBitcoin);
+    expect(homeDec.color, KijijiTokens.accentBitcoin);
     expect(homeDec.shape, BoxShape.circle);
 
     final Icon homeActiveIcon = tester.widget<Icon>(
       find.descendant(of: homeMedallionFinder, matching: find.byType(Icon)),
     );
-    expect(homeActiveIcon.color, BitcoinBabiesTokens.surfaceEspresso);
+    expect(homeActiveIcon.color, KijijiTokens.surfaceEspresso);
     expect(homeActiveIcon.color, isNot(Colors.white));
 
     // Verify Workshop dock tab uses custom HandsawIcon + CustomPaint
@@ -184,7 +184,7 @@ void main() {
         matching: find.byType(HandsawIcon),
       ),
     );
-    expect(activeSaw.color, BitcoinBabiesTokens.surfaceEspresso);
+    expect(activeSaw.color, KijijiTokens.surfaceEspresso);
 
     // Quick prompt in Workshop header populates SEC-EXP-03 plain-text AI answer
     await tester.tap(find.byKey(const Key('workshop_prompt_How do sats work?')));

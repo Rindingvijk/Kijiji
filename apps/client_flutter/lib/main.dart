@@ -22,8 +22,9 @@ Widget buildRootAppForUri(
         (baseUri.queryParameters['pos_display'] ?? '').trim();
 
     return MaterialApp(
+      title: 'Kijiji',
       debugShowCheckedModeBanner: false,
-      theme: buildBitcoinBabiesTheme(),
+      theme: buildKijijiTheme(),
       home: CustomerPosDisplayScreen.readOnlyFromToken(
         displayToken: posDisplayToken,
         sessionClient: posSessionClient,

@@ -61,7 +61,10 @@ jobs:
       - name: Run GC5-09 zero-CI-signing-key & Dockerfile pin static audit
         run: node scripts/verify_reproducible_apk.mjs --audit-static-only
 
-      - name: Run portable governance, rule-cap, secret, DAG-03 & SHA-pin checks
+      - name: Run NEG-19 Neutral Kijiji governance auditor self-tests (ADR-0006)
+        run: node --test scripts/check_governance_ci.test.mjs
+
+      - name: Run portable governance, rule-cap, secret, DAG-03, SHA-pin & NEG-19 checks
         env:
           CI_EVENT_NAME: ${{ github.event_name }}
           CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}

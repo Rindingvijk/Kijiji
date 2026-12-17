@@ -44,7 +44,7 @@ class ClassroomTabBody extends StatelessWidget {
                     width: 82,
                     height: 82,
                     child: ColoredBox(
-                      color: BitcoinBabiesTokens.surfaceEditorialTint,
+                      color: KijijiTokens.surfaceEditorialTint,
                       child: Image.asset(
                         'assets/illustrations/classroom_savings.jpg',
                         width: 82,
@@ -69,7 +69,7 @@ class ClassroomTabBody extends StatelessWidget {
                           fontSize: 10.5,
                           fontWeight: FontWeight.w800,
                           letterSpacing: 0.6,
-                          color: BitcoinBabiesTokens.accentBitcoin,
+                          color: KijijiTokens.accentBitcoin,
                         ),
                       ),
                       SizedBox(height: 4),
@@ -80,7 +80,7 @@ class ClassroomTabBody extends StatelessWidget {
                         style: TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.inkPrimary,
+                          color: KijijiTokens.inkPrimary,
                         ),
                       ),
                       SizedBox(height: 4),
@@ -90,7 +90,7 @@ class ClassroomTabBody extends StatelessWidget {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 12,
-                          color: BitcoinBabiesTokens.inkSecondary,
+                          color: KijijiTokens.inkSecondary,
                         ),
                       ),
                     ],
@@ -101,7 +101,7 @@ class ClassroomTabBody extends StatelessWidget {
                   width: 34,
                   height: 34,
                   decoration: const BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceEspresso,
+                    color: KijijiTokens.surfaceEspresso,
                     shape: BoxShape.circle,
                   ),
                   alignment: Alignment.center,
@@ -125,7 +125,7 @@ class ClassroomTabBody extends StatelessWidget {
               child: InkWell(
                 onTap: () => onOpenTrack(lesson),
                 borderRadius:
-                    BorderRadius.circular(BitcoinBabiesTokens.cardRadius),
+                    BorderRadius.circular(KijijiTokens.cardRadius),
                 child: Padding(
                   padding: const EdgeInsets.all(15),
                   child: Row(
@@ -136,10 +136,10 @@ class ClassroomTabBody extends StatelessWidget {
                         height: 40,
                         decoration: BoxDecoration(
                           color: lesson.isCompleted
-                              ? BitcoinBabiesTokens.statusPositiveTint
+                              ? KijijiTokens.statusPositiveTint
                               : lesson.isDripLocked
-                                  ? BitcoinBabiesTokens.surfacePaper
-                                  : BitcoinBabiesTokens.statusCautionTint,
+                                  ? KijijiTokens.surfacePaper
+                                  : KijijiTokens.statusCautionTint,
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: Icon(
@@ -150,10 +150,10 @@ class ClassroomTabBody extends StatelessWidget {
                                   : Icons.play_circle_outline,
                           size: 21,
                           color: lesson.isCompleted
-                              ? BitcoinBabiesTokens.statusPositive
+                              ? KijijiTokens.statusPositive
                               : lesson.isDripLocked
-                                  ? BitcoinBabiesTokens.inkMuted
-                                  : BitcoinBabiesTokens.accentBitcoin,
+                                  ? KijijiTokens.inkMuted
+                                  : KijijiTokens.accentBitcoin,
                         ),
                       ),
                       const SizedBox(width: 12),
@@ -166,7 +166,7 @@ class ClassroomTabBody extends StatelessWidget {
                               style: const TextStyle(
                                 fontSize: 14.5,
                                 fontWeight: FontWeight.w800,
-                                color: BitcoinBabiesTokens.inkPrimary,
+                                color: KijijiTokens.inkPrimary,
                               ),
                             ),
                             const SizedBox(height: 3),
@@ -174,7 +174,7 @@ class ClassroomTabBody extends StatelessWidget {
                               lesson.summary,
                               style: const TextStyle(
                                 fontSize: 12.5,
-                                color: BitcoinBabiesTokens.inkSecondary,
+                                color: KijijiTokens.inkSecondary,
                               ),
                             ),
                             const SizedBox(height: 6),
@@ -187,9 +187,9 @@ class ClassroomTabBody extends StatelessWidget {
                                   style: const TextStyle(
                                     fontSize: 11.5,
                                     fontWeight: FontWeight.w700,
-                                    color: BitcoinBabiesTokens.inkMuted,
+                                    color: KijijiTokens.inkMuted,
                                     fontFeatures:
-                                        BitcoinBabiesTokens.tabularFigures,
+                                        KijijiTokens.tabularFigures,
                                   ),
                                 ),
                                 Text(
@@ -199,8 +199,8 @@ class ClassroomTabBody extends StatelessWidget {
                                     fontSize: 11.5,
                                     fontWeight: FontWeight.w800,
                                     color: lesson.isCompleted
-                                        ? BitcoinBabiesTokens.statusPositive
-                                        : BitcoinBabiesTokens.inkSecondary,
+                                        ? KijijiTokens.statusPositive
+                                        : KijijiTokens.inkSecondary,
                                   ),
                                 ),
                               ],
@@ -214,7 +214,7 @@ class ClassroomTabBody extends StatelessWidget {
                         child: Icon(
                           Icons.chevron_right,
                           size: 18,
-                          color: BitcoinBabiesTokens.inkMuted,
+                          color: KijijiTokens.inkMuted,
                         ),
                       ),
                     ],

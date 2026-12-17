@@ -127,7 +127,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
     }
     if (!_isValidLud16(rawLud16)) {
       setState(
-        () => _error = 'Enter a valid Lightning Address (e.g. mama@kijiji.app).',
+        () => _error = 'Enter a valid Lightning Address (e.g. mama@rindingvijk.com).',
       );
       return;
     }
@@ -173,13 +173,13 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
             width: 36,
             height: 36,
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfaceSunGold,
+              color: KijijiTokens.surfaceSunGold,
               borderRadius: BorderRadius.circular(12),
             ),
             child: const Icon(
               Icons.contacts_outlined,
               size: 19,
-              color: BitcoinBabiesTokens.surfaceEspresso,
+              color: KijijiTokens.surfaceEspresso,
             ),
           ),
           const SizedBox(width: 10),
@@ -194,7 +194,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.inkPrimary,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
                 Text(
@@ -203,7 +203,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 11.5,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
               ],
@@ -238,7 +238,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceEditorialTint,
+                  color: KijijiTokens.surfaceEditorialTint,
                   borderRadius: BorderRadius.circular(18),
                 ),
                 child: Column(
@@ -249,7 +249,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                       style: TextStyle(
                         fontSize: 13.5,
                         fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.inkPrimary,
+                        color: KijijiTokens.inkPrimary,
                       ),
                     ),
                     const SizedBox(height: 10),
@@ -261,7 +261,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                         hintText: 'e.g. Mama Njeri Bakery',
                         isDense: true,
                         filled: true,
-                        fillColor: BitcoinBabiesTokens.surfaceCardWhite,
+                        fillColor: KijijiTokens.surfaceCardWhite,
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
                           borderSide: BorderSide.none,
@@ -276,10 +276,10 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                       enableSuggestions: false,
                       decoration: InputDecoration(
                         labelText: 'Lightning Address',
-                        hintText: 'njeri@kijiji.app',
+                        hintText: 'njeri@rindingvijk.com',
                         isDense: true,
                         filled: true,
-                        fillColor: BitcoinBabiesTokens.surfaceCardWhite,
+                        fillColor: KijijiTokens.surfaceCardWhite,
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
                           borderSide: BorderSide.none,
@@ -294,8 +294,8 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                         return ChoiceChip(
                           label: Text(role, style: const TextStyle(fontSize: 11)),
                           selected: _selectedRole == role,
-                          selectedColor: BitcoinBabiesTokens.surfaceSunGold,
-                          backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                          selectedColor: KijijiTokens.surfaceSunGold,
+                          backgroundColor: KijijiTokens.surfacePaper,
                           side: BorderSide.none,
                           onSelected: (_) =>
                               setState(() => _selectedRole = role),
@@ -310,7 +310,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                         style: const TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
-                          color: BitcoinBabiesTokens.statusDanger,
+                          color: KijijiTokens.statusDanger,
                         ),
                       ),
                     ],
@@ -349,7 +349,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                   margin: const EdgeInsets.only(bottom: 8),
                   padding: const EdgeInsets.all(11),
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfacePaper,
+                    color: KijijiTokens.surfacePaper,
                     borderRadius: BorderRadius.circular(18),
                   ),
                   child: Row(
@@ -369,13 +369,13 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                               CircleAvatar(
                                 radius: 19,
                                 backgroundColor:
-                                    BitcoinBabiesTokens.surfaceCardWhite,
+                                    KijijiTokens.surfaceCardWhite,
                                 child: Text(
                                   _initialsFor(contact.displayName),
                                   style: const TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w800,
-                                    color: BitcoinBabiesTokens.inkPrimary,
+                                    color: KijijiTokens.inkPrimary,
                                   ),
                                 ),
                               ),
@@ -391,7 +391,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                                       style: const TextStyle(
                                         fontSize: 13.5,
                                         fontWeight: FontWeight.w800,
-                                        color: BitcoinBabiesTokens.inkPrimary,
+                                        color: KijijiTokens.inkPrimary,
                                       ),
                                     ),
                                     Text(
@@ -401,7 +401,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                                       style: const TextStyle(
                                         fontSize: 11,
                                         fontWeight: FontWeight.w700,
-                                        color: BitcoinBabiesTokens.inkSecondary,
+                                        color: KijijiTokens.inkSecondary,
                                       ),
                                     ),
                                     Directionality(
@@ -413,7 +413,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                                         style: const TextStyle(
                                           fontSize: 11.5,
                                           fontFamily: 'monospace',
-                                          color: BitcoinBabiesTokens.inkMuted,
+                                          color: KijijiTokens.inkMuted,
                                         ),
                                       ),
                                     ),
@@ -432,8 +432,8 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                           widget.onPayContact(contact);
                         },
                         style: FilledButton.styleFrom(
-                          backgroundColor: BitcoinBabiesTokens.accentBitcoin,
-                          foregroundColor: BitcoinBabiesTokens.surfaceEspresso,
+                          backgroundColor: KijijiTokens.accentBitcoin,
+                          foregroundColor: KijijiTokens.surfaceEspresso,
                           minimumSize: const Size(44, 36),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 12,

@@ -839,7 +839,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       builder: (BuildContext dialogContext) {
         return AlertDialog(
           key: const Key('dm_payment_request_picker'),
-          backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
+          backgroundColor: KijijiTokens.surfaceCardWhite,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(22),
           ),
@@ -854,7 +854,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 style: TextStyle(
                   fontSize: 16.5,
                   fontWeight: FontWeight.w800,
-                  color: BitcoinBabiesTokens.inkPrimary,
+                  color: KijijiTokens.inkPrimary,
                 ),
               ),
               const SizedBox(height: 6),
@@ -862,7 +862,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                 decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfacePaper,
+                  color: KijijiTokens.surfacePaper,
                   borderRadius: BorderRadius.circular(999),
                 ),
                 child: Directionality(
@@ -872,8 +872,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     style: const TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.inkPrimary,
-                      fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                      color: KijijiTokens.inkPrimary,
+                      fontFeatures: KijijiTokens.tabularFigures,
                     ),
                   ),
                 ),
@@ -891,7 +891,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                       style: TextStyle(
                         fontSize: 13,
                         height: 1.4,
-                        color: BitcoinBabiesTokens.inkSecondary,
+                        color: KijijiTokens.inkSecondary,
                       ),
                     ),
                   )
@@ -907,7 +907,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                             ? 'N'
                             : peer.displayName.trim()[0].toUpperCase();
                         return Material(
-                          color: BitcoinBabiesTokens.surfacePaper,
+                          color: KijijiTokens.surfacePaper,
                           borderRadius: BorderRadius.circular(14),
                           child: InkWell(
                             key: Key('dm_request_peer_${peer.pubkey}'),
@@ -926,13 +926,13 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                                     CircleAvatar(
                                       radius: 18,
                                       backgroundColor:
-                                          BitcoinBabiesTokens.surfaceSunGold,
+                                          KijijiTokens.surfaceSunGold,
                                       child: Text(
                                         initial,
                                         style: const TextStyle(
                                           fontSize: 13,
                                           fontWeight: FontWeight.w800,
-                                          color: BitcoinBabiesTokens
+                                          color: KijijiTokens
                                               .surfaceEspresso,
                                         ),
                                       ),
@@ -951,7 +951,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                                             style: const TextStyle(
                                               fontSize: 13.5,
                                               fontWeight: FontWeight.w800,
-                                              color: BitcoinBabiesTokens
+                                              color: KijijiTokens
                                                   .inkPrimary,
                                             ),
                                           ),
@@ -961,7 +961,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                                             overflow: TextOverflow.ellipsis,
                                             style: const TextStyle(
                                               fontSize: 11.5,
-                                              color: BitcoinBabiesTokens
+                                              color: KijijiTokens
                                                   .inkSecondary,
                                             ),
                                           ),
@@ -973,7 +973,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                                       Icons.send_outlined,
                                       size: 18,
                                       color:
-                                          BitcoinBabiesTokens.surfaceEspresso,
+                                          KijijiTokens.surfaceEspresso,
                                     ),
                                   ],
                                 ),
@@ -1055,8 +1055,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   Widget _buildModeHeaderPill() {
     final bool isShopPos = widget.mode == BitcoinAmountSheetMode.shopPos;
     final Color bg = isShopPos
-        ? BitcoinBabiesTokens.surfaceSunGold
-        : BitcoinBabiesTokens.surfacePaper;
+        ? KijijiTokens.surfaceSunGold
+        : KijijiTokens.surfacePaper;
     final IconData icon;
     final String label;
     if (widget.lockAmountToInvoice) {
@@ -1102,7 +1102,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             Icon(
               icon,
               size: 16,
-              color: BitcoinBabiesTokens.surfaceEspresso,
+              color: KijijiTokens.surfaceEspresso,
             ),
             const SizedBox(width: 6),
             Flexible(
@@ -1113,7 +1113,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 style: const TextStyle(
                   fontSize: 13.5,
                   fontWeight: FontWeight.w800,
-                  color: BitcoinBabiesTokens.inkPrimary,
+                  color: KijijiTokens.inkPrimary,
                 ),
               ),
             ),
@@ -1177,7 +1177,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                       horizontal: 8,
                       vertical: 8,
                     ),
-                    foregroundColor: BitcoinBabiesTokens.inkPrimary,
+                    foregroundColor: KijijiTokens.inkPrimary,
                   ),
                   icon: const Icon(Icons.arrow_back, size: 17),
                   label: const Text(
@@ -1204,8 +1204,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       key: const Key('amount_sheet_backup_locked_card'),
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
-        color: BitcoinBabiesTokens.surfaceSunGold,
-        borderRadius: BorderRadius.circular(BitcoinBabiesTokens.cardRadius),
+        color: KijijiTokens.surfaceSunGold,
+        borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1224,7 +1224,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             style: TextStyle(
               fontSize: 18,
               fontWeight: FontWeight.w800,
-              color: BitcoinBabiesTokens.inkPrimary,
+              color: KijijiTokens.inkPrimary,
             ),
           ),
           const SizedBox(height: 8),
@@ -1234,7 +1234,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             style: TextStyle(
               fontSize: 13.5,
               height: 1.4,
-              color: BitcoinBabiesTokens.inkSecondary,
+              color: KijijiTokens.inkSecondary,
             ),
           ),
           const SizedBox(height: 16),
@@ -1261,7 +1261,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     return Container(
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: BitcoinBabiesTokens.surfacePaper,
+        color: KijijiTokens.surfacePaper,
         borderRadius: BorderRadius.circular(999),
       ),
       child: Row(
@@ -1292,7 +1292,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     return Expanded(
       child: Material(
         color: selected
-            ? BitcoinBabiesTokens.surfaceEspresso
+            ? KijijiTokens.surfaceEspresso
             : Colors.transparent,
         borderRadius: BorderRadius.circular(999),
         child: InkWell(
@@ -1314,7 +1314,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     fontWeight: FontWeight.w800,
                     color: selected
                         ? const Color(0xFFFFFFFF)
-                        : BitcoinBabiesTokens.inkSecondary,
+                        : KijijiTokens.inkSecondary,
                   ),
                 ),
               ),
@@ -1352,9 +1352,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             key: const Key('receive_static_qr_card'),
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.qrQuietZoneBackground,
+              color: KijijiTokens.qrQuietZoneBackground,
               borderRadius: BorderRadius.circular(20),
-              boxShadow: BitcoinBabiesTokens.cardShadow,
+              boxShadow: KijijiTokens.cardShadow,
             ),
             child: hasLud16
                 ? QrCodeView(
@@ -1370,7 +1370,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                         const Icon(
                           Icons.bolt_outlined,
                           size: 32,
-                          color: BitcoinBabiesTokens.accentBitcoin,
+                          color: KijijiTokens.accentBitcoin,
                         ),
                         const SizedBox(height: 8),
                         const Text(
@@ -1379,7 +1379,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                           style: TextStyle(
                             fontSize: 12,
                             height: 1.4,
-                            color: BitcoinBabiesTokens.inkSecondary,
+                            color: KijijiTokens.inkSecondary,
                           ),
                         ),
                         if (widget.onOpenProfiles != null) ...<Widget>[
@@ -1409,14 +1409,14 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             style: TextStyle(
               fontSize: 12.5,
               fontWeight: FontWeight.w700,
-              color: BitcoinBabiesTokens.inkSecondary,
+              color: KijijiTokens.inkSecondary,
             ),
           ),
           const SizedBox(height: 10),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfacePaper,
+              color: KijijiTokens.surfacePaper,
               borderRadius: BorderRadius.circular(14),
             ),
             child: Row(
@@ -1424,7 +1424,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 const Icon(
                   Icons.bolt_outlined,
                   size: 18,
-                  color: BitcoinBabiesTokens.accentBitcoin,
+                  color: KijijiTokens.accentBitcoin,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -1439,7 +1439,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                         fontSize: 13.5,
                         fontWeight: FontWeight.w800,
                         fontFamily: 'monospace',
-                        color: BitcoinBabiesTokens.inkPrimary,
+                        color: KijijiTokens.inkPrimary,
                       ),
                     ),
                   ),
@@ -1456,7 +1456,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                 decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.statusCautionTint,
+                  color: KijijiTokens.statusCautionTint,
                   borderRadius: BorderRadius.circular(999),
                 ),
                 child: const Text(
@@ -1464,7 +1464,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   style: TextStyle(
                     fontSize: 11.5,
                     fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.statusCaution,
+                    color: KijijiTokens.statusCaution,
                   ),
                 ),
               ),
@@ -1512,8 +1512,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   });
                 },
                 style: FilledButton.styleFrom(
-                  backgroundColor: BitcoinBabiesTokens.accentBitcoin,
-                  foregroundColor: BitcoinBabiesTokens.surfaceEspresso,
+                  backgroundColor: KijijiTokens.accentBitcoin,
+                  foregroundColor: KijijiTokens.surfaceEspresso,
                   minimumSize: const Size(44, 48),
                   padding: const EdgeInsets.symmetric(horizontal: 10),
                   shape: const StadiumBorder(),
@@ -1549,7 +1549,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           style: TextStyle(
             fontSize: 16,
             fontWeight: FontWeight.w800,
-            color: BitcoinBabiesTokens.inkPrimary,
+            color: KijijiTokens.inkPrimary,
           ),
         ),
         const SizedBox(height: 12),
@@ -1557,9 +1557,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           child: Container(
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.qrQuietZoneBackground,
+              color: KijijiTokens.qrQuietZoneBackground,
               borderRadius: BorderRadius.circular(20),
-              boxShadow: BitcoinBabiesTokens.cardShadow,
+              boxShadow: KijijiTokens.cardShadow,
             ),
             child: QrCodeView(
               data: 'BITCOIN:${_defaultOnChainAddress.toUpperCase()}',
@@ -1572,7 +1572,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.surfacePaper,
+            color: KijijiTokens.surfacePaper,
             borderRadius: BorderRadius.circular(14),
           ),
           child: Directionality(
@@ -1586,7 +1586,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 fontSize: 13,
                 fontWeight: FontWeight.w700,
                 height: 1.45,
-                color: BitcoinBabiesTokens.inkPrimary,
+                color: KijijiTokens.inkPrimary,
               ),
             ),
           ),
@@ -1597,7 +1597,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           textAlign: TextAlign.center,
           style: TextStyle(
             fontSize: 12,
-            color: BitcoinBabiesTokens.inkSecondary,
+            color: KijijiTokens.inkSecondary,
           ),
         ),
         const SizedBox(height: 14),
@@ -1638,7 +1638,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             key: const Key('amount_sheet_72h_notice'),
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.statusCautionTint,
+              color: KijijiTokens.statusCautionTint,
               borderRadius: BorderRadius.circular(12),
             ),
             child: const Row(
@@ -1647,7 +1647,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 Icon(
                   Icons.verified_user_outlined,
                   size: 16,
-                  color: BitcoinBabiesTokens.statusCaution,
+                  color: KijijiTokens.statusCaution,
                 ),
                 SizedBox(width: 8),
                 Expanded(
@@ -1656,7 +1656,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.w600,
-                      color: BitcoinBabiesTokens.statusCaution,
+                      color: KijijiTokens.statusCaution,
                     ),
                   ),
                 ),
@@ -1672,7 +1672,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             key: const Key('amount_sheet_locked_invoice_banner'),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.statusPositiveTint,
+              color: KijijiTokens.statusPositiveTint,
               borderRadius: BorderRadius.circular(12),
             ),
             child: Row(
@@ -1680,7 +1680,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 const Icon(
                   Icons.verified_outlined,
                   size: 16,
-                  color: BitcoinBabiesTokens.statusPositive,
+                  color: KijijiTokens.statusPositive,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -1689,8 +1689,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     style: const TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.statusPositive,
-                      fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                      color: KijijiTokens.statusPositive,
+                      fontFeatures: KijijiTokens.tabularFigures,
                     ),
                   ),
                 ),
@@ -1716,9 +1716,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     style: const TextStyle(
                       fontSize: 36,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                       letterSpacing: -0.6,
-                      fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                      fontFeatures: KijijiTokens.tabularFigures,
                     ),
                   ),
                 ),
@@ -1734,7 +1734,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                         vertical: 5,
                       ),
                       decoration: BoxDecoration(
-                        color: BitcoinBabiesTokens.surfacePaper,
+                        color: KijijiTokens.surfacePaper,
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Directionality(
@@ -1745,8 +1745,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                           style: const TextStyle(
                             fontSize: 13.5,
                             fontWeight: FontWeight.w700,
-                            color: BitcoinBabiesTokens.inkSecondary,
-                            fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                            color: KijijiTokens.inkSecondary,
+                            fontFeatures: KijijiTokens.tabularFigures,
                           ),
                         ),
                       ),
@@ -1754,9 +1754,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   const SizedBox(width: 8),
                   Material(
                     color: _isSatsOnlyLocked
-                        ? BitcoinBabiesTokens.surfacePaper
+                        ? KijijiTokens.surfacePaper
                             .withValues(alpha: 0.55)
-                        : BitcoinBabiesTokens.surfacePaper,
+                        : KijijiTokens.surfacePaper,
                     shape: const CircleBorder(),
                     child: InkWell(
                       key: const Key('amount_currency_swap_btn'),
@@ -1773,8 +1773,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                             Icons.swap_vert,
                             size: 20,
                             color: _isSatsOnlyLocked
-                                ? BitcoinBabiesTokens.inkMuted
-                                : BitcoinBabiesTokens.surfaceEspresso,
+                                ? KijijiTokens.inkMuted
+                                : KijijiTokens.surfaceEspresso,
                           ),
                         ),
                       ),
@@ -1792,7 +1792,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     vertical: 4,
                   ),
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.statusCautionTint,
+                    color: KijijiTokens.statusCautionTint,
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: const Text(
@@ -1800,7 +1800,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.w700,
-                      color: BitcoinBabiesTokens.statusCaution,
+                      color: KijijiTokens.statusCaution,
                     ),
                   ),
                 ),
@@ -1813,7 +1813,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     vertical: 4,
                   ),
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.statusCautionTint,
+                    color: KijijiTokens.statusCautionTint,
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: const Text(
@@ -1821,7 +1821,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.w700,
-                      color: BitcoinBabiesTokens.statusCaution,
+                      color: KijijiTokens.statusCaution,
                     ),
                   ),
                 ),
@@ -1841,10 +1841,10 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             key: const Key('amount_sheet_payout_change_confirm_card'),
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.statusCautionTint,
+              color: KijijiTokens.statusCautionTint,
               borderRadius: BorderRadius.circular(14),
               border: Border.all(
-                color: BitcoinBabiesTokens.statusCaution.withValues(alpha: 0.4),
+                color: KijijiTokens.statusCaution.withValues(alpha: 0.4),
               ),
             ),
             child: Column(
@@ -1856,7 +1856,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     Icon(
                       Icons.gpp_maybe_outlined,
                       size: 18,
-                      color: BitcoinBabiesTokens.statusCaution,
+                      color: KijijiTokens.statusCaution,
                     ),
                     SizedBox(width: 8),
                     Expanded(
@@ -1868,7 +1868,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                             style: TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w800,
-                              color: BitcoinBabiesTokens.statusCaution,
+                              color: KijijiTokens.statusCaution,
                             ),
                           ),
                           SizedBox(height: 4),
@@ -1877,7 +1877,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                             style: TextStyle(
                               fontSize: 12,
                               height: 1.35,
-                              color: BitcoinBabiesTokens.inkPrimary,
+                              color: KijijiTokens.inkPrimary,
                             ),
                           ),
                         ],
@@ -1920,7 +1920,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                           _submitAction();
                         },
                         style: FilledButton.styleFrom(
-                          backgroundColor: BitcoinBabiesTokens.statusCaution,
+                          backgroundColor: KijijiTokens.statusCaution,
                           foregroundColor: const Color(0xFFFFFFFF),
                           minimumSize: const Size(44, 44),
                           padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -1946,7 +1946,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             key: const Key('amount_sheet_error_banner'),
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.statusDangerTint,
+              color: KijijiTokens.statusDangerTint,
               borderRadius: BorderRadius.circular(12),
             ),
             child: Column(
@@ -1957,7 +1957,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   style: const TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.statusDanger,
+                    color: KijijiTokens.statusDanger,
                   ),
                 ),
                 if (_errorTraceId != null &&
@@ -1971,7 +1971,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                       style: const TextStyle(
                         fontSize: 11,
                         fontFamily: 'monospace',
-                        color: BitcoinBabiesTokens.inkSecondary,
+                        color: KijijiTokens.inkSecondary,
                       ),
                     ),
                   ),
@@ -1995,15 +1995,15 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             key: const Key('amount_sheet_primary_cta'),
             onPressed: _canSubmit ? _submitAction : null,
             style: FilledButton.styleFrom(
-              backgroundColor: BitcoinBabiesTokens.accentBitcoin,
-              foregroundColor: BitcoinBabiesTokens.surfaceEspresso,
-              disabledBackgroundColor: BitcoinBabiesTokens.surfaceCappuccino,
-              disabledForegroundColor: BitcoinBabiesTokens.inkMuted,
+              backgroundColor: KijijiTokens.accentBitcoin,
+              foregroundColor: KijijiTokens.surfaceEspresso,
+              disabledBackgroundColor: KijijiTokens.surfaceCappuccino,
+              disabledForegroundColor: KijijiTokens.inkMuted,
               shape: const StadiumBorder(),
               textStyle: const TextStyle(
                 fontSize: 15.5,
                 fontWeight: FontWeight.w800,
-                fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                fontFeatures: KijijiTokens.tabularFigures,
               ),
             ),
             child: Text(
@@ -2040,7 +2040,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfacePaper,
+              color: KijijiTokens.surfacePaper,
               borderRadius: BorderRadius.circular(14),
             ),
             child: Column(
@@ -2053,7 +2053,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   style: const TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.inkPrimary,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
                 if (memoVal.isNotEmpty) ...<Widget>[
@@ -2064,7 +2064,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 12,
-                      color: BitcoinBabiesTokens.inkSecondary,
+                      color: KijijiTokens.inkSecondary,
                     ),
                   ),
                 ],
@@ -2086,12 +2086,12 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             if (isEditableSend)
               ActionChip(
                 key: const Key('amount_sheet_recipient_chip'),
-                backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                backgroundColor: KijijiTokens.surfacePaper,
                 side: BorderSide.none,
                 avatar: const Icon(
                   Icons.person_outline,
                   size: 16,
-                  color: BitcoinBabiesTokens.surfaceEspresso,
+                  color: KijijiTokens.surfaceEspresso,
                 ),
                 label: Text(
                   recipientVal.isEmpty
@@ -2102,7 +2102,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   style: const TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.inkPrimary,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
                 onPressed: () => setState(
@@ -2116,13 +2116,13 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               ),
               child: ActionChip(
                 key: const Key('amount_sheet_note_chip'),
-                backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                backgroundColor: KijijiTokens.surfacePaper,
                 side: BorderSide.none,
                 materialTapTargetSize: MaterialTapTargetSize.padded,
                 avatar: const Icon(
                   Icons.edit_note_outlined,
                   size: 16,
-                  color: BitcoinBabiesTokens.inkSecondary,
+                  color: KijijiTokens.inkSecondary,
                 ),
                 label: Text(
                   memoVal.isEmpty ? '+ Note' : 'Note: $memoVal',
@@ -2131,7 +2131,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   style: const TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
                 onPressed: () => _openNoteDialog(context),
@@ -2153,9 +2153,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             }),
             decoration: InputDecoration(
               labelText: 'Lightning Address or Neighbor',
-              hintText: 'e.g. mamagrace@kijiji.app',
+              hintText: 'e.g. mamagrace@rindingvijk.com',
               filled: true,
-              fillColor: BitcoinBabiesTokens.surfacePaper,
+              fillColor: KijijiTokens.surfacePaper,
               isDense: true,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(14),
@@ -2173,14 +2173,14 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     padding: const EdgeInsetsDirectional.only(end: 6),
                     child: ActionChip(
                       key: Key('amount_quick_contact_${c.id}'),
-                      backgroundColor: BitcoinBabiesTokens.surfaceEditorialTint,
+                      backgroundColor: KijijiTokens.surfaceEditorialTint,
                       side: BorderSide.none,
                       label: Text(
                         c.displayName,
                         style: const TextStyle(
                           fontSize: 11.5,
                           fontWeight: FontWeight.w700,
-                          color: BitcoinBabiesTokens.inkPrimary,
+                          color: KijijiTokens.inkPrimary,
                         ),
                       ),
                       onPressed: () {
@@ -2247,7 +2247,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               child: Opacity(
                 opacity: _isSatsPrimary ? 0.32 : 1.0,
                 child: Material(
-                  color: BitcoinBabiesTokens.surfacePaper,
+                  color: KijijiTokens.surfacePaper,
                   borderRadius: BorderRadius.circular(16),
                   child: InkWell(
                     key: const Key('keypad_dot'),
@@ -2261,7 +2261,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                           style: TextStyle(
                             fontSize: 22,
                             fontWeight: FontWeight.w800,
-                            color: BitcoinBabiesTokens.inkPrimary,
+                            color: KijijiTokens.inkPrimary,
                           ),
                         ),
                       ),
@@ -2273,7 +2273,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             _buildDigitKey('0', keyHeight),
             Expanded(
               child: Material(
-                color: BitcoinBabiesTokens.surfacePaper,
+                color: KijijiTokens.surfacePaper,
                 borderRadius: BorderRadius.circular(16),
                 child: InkWell(
                   key: const Key('keypad_backspace'),
@@ -2289,7 +2289,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                         child: Icon(
                           Icons.backspace_outlined,
                           size: 20,
-                          color: BitcoinBabiesTokens.inkPrimary,
+                          color: KijijiTokens.inkPrimary,
                         ),
                       ),
                     ),
@@ -2321,7 +2321,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   Widget _buildDigitKey(String digit, double keyHeight) {
     return Expanded(
       child: Material(
-        color: BitcoinBabiesTokens.surfacePaper,
+        color: KijijiTokens.surfacePaper,
         borderRadius: BorderRadius.circular(16),
         child: InkWell(
           key: Key('keypad_digit_$digit'),
@@ -2335,8 +2335,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 style: const TextStyle(
                   fontSize: 21,
                   fontWeight: FontWeight.w800,
-                  color: BitcoinBabiesTokens.inkPrimary,
-                  fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                  color: KijijiTokens.inkPrimary,
+                  fontFeatures: KijijiTokens.tabularFigures,
                 ),
               ),
             ),
@@ -2368,7 +2368,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             width: 64,
             height: 64,
             decoration: const BoxDecoration(
-              color: BitcoinBabiesTokens.statusPaidCelebration,
+              color: KijijiTokens.statusPaidCelebration,
               shape: BoxShape.circle,
             ),
             child: const Icon(
@@ -2385,7 +2385,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           style: TextStyle(
             fontSize: 24,
             fontWeight: FontWeight.w800,
-            color: BitcoinBabiesTokens.statusPaidCelebration,
+            color: KijijiTokens.statusPaidCelebration,
           ),
         ),
         const SizedBox(height: 8),
@@ -2398,8 +2398,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               style: const TextStyle(
                 fontSize: 20,
                 fontWeight: FontWeight.w800,
-                color: BitcoinBabiesTokens.inkPrimary,
-                fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                color: KijijiTokens.inkPrimary,
+                fontFeatures: KijijiTokens.tabularFigures,
               ),
             ),
           ),
@@ -2412,8 +2412,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               style: const TextStyle(
                 fontSize: 13.5,
                 fontWeight: FontWeight.w700,
-                color: BitcoinBabiesTokens.inkSecondary,
-                fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                color: KijijiTokens.inkSecondary,
+                fontFeatures: KijijiTokens.tabularFigures,
               ),
             ),
           ),
@@ -2426,8 +2426,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               style: const TextStyle(
                 fontSize: 20,
                 fontWeight: FontWeight.w800,
-                color: BitcoinBabiesTokens.inkPrimary,
-                fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                color: KijijiTokens.inkPrimary,
+                fontFeatures: KijijiTokens.tabularFigures,
               ),
             ),
           ),
@@ -2438,7 +2438,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           style: const TextStyle(
             fontSize: 13.5,
             fontWeight: FontWeight.w600,
-            color: BitcoinBabiesTokens.inkSecondary,
+            color: KijijiTokens.inkSecondary,
           ),
         ),
         if (hint != null) ...<Widget>[
@@ -2447,9 +2447,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             key: const Key('organic_community_switch_card'),
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfacePaper,
+              color: KijijiTokens.surfacePaper,
               borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: BitcoinBabiesTokens.hairlineWarm),
+              border: Border.all(color: KijijiTokens.hairlineWarm),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -2469,7 +2469,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                         style: const TextStyle(
                           fontSize: 15,
                           fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.inkPrimary,
+                          color: KijijiTokens.inkPrimary,
                         ),
                       ),
                     ),
@@ -2480,7 +2480,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   'You paid a merchant in ${hint.communityName}. Switch to this community?',
                   style: const TextStyle(
                     fontSize: 13,
-                    color: BitcoinBabiesTokens.inkPrimary,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
                 const SizedBox(height: 4),
@@ -2488,7 +2488,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   'Your chats, posts, and wallet history always stay safely on your phone.',
                   style: TextStyle(
                     fontSize: 12,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -2571,9 +2571,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           child: Container(
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.qrQuietZoneBackground,
+              color: KijijiTokens.qrQuietZoneBackground,
               borderRadius: BorderRadius.circular(20),
-              boxShadow: BitcoinBabiesTokens.cardShadow,
+              boxShadow: KijijiTokens.cardShadow,
             ),
             child: QrCodeView(
               data: 'LIGHTNING:${cleanInvoice.toUpperCase()}',
@@ -2592,8 +2592,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               style: const TextStyle(
                 fontSize: 16,
                 fontWeight: FontWeight.w800,
-                color: BitcoinBabiesTokens.inkPrimary,
-                fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                color: KijijiTokens.inkPrimary,
+                fontFeatures: KijijiTokens.tabularFigures,
               ),
             ),
           )
@@ -2606,8 +2606,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               style: const TextStyle(
                 fontSize: 16,
                 fontWeight: FontWeight.w800,
-                color: BitcoinBabiesTokens.inkPrimary,
-                fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                color: KijijiTokens.inkPrimary,
+                fontFeatures: KijijiTokens.tabularFigures,
               ),
             ),
           ),
@@ -2621,7 +2621,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             style: const TextStyle(
               fontSize: 12.5,
               fontWeight: FontWeight.w600,
-              color: BitcoinBabiesTokens.inkSecondary,
+              color: KijijiTokens.inkSecondary,
             ),
           ),
         ],
@@ -2629,7 +2629,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         Container(
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.surfacePaper,
+            color: KijijiTokens.surfacePaper,
             borderRadius: BorderRadius.circular(14),
           ),
           child: Directionality(
@@ -2643,7 +2643,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               style: const TextStyle(
                 fontFamily: 'monospace',
                 fontSize: 11.5,
-                color: BitcoinBabiesTokens.inkSecondary,
+                color: KijijiTokens.inkSecondary,
               ),
             ),
           ),
@@ -2657,8 +2657,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 ? null
                 : () => _openDmRecipientPicker(context, invoice),
             style: FilledButton.styleFrom(
-              backgroundColor: BitcoinBabiesTokens.accentBitcoin,
-              foregroundColor: BitcoinBabiesTokens.surfaceEspresso,
+              backgroundColor: KijijiTokens.accentBitcoin,
+              foregroundColor: KijijiTokens.surfaceEspresso,
               shape: const StadiumBorder(),
               textStyle: const TextStyle(
                 fontSize: 14,
@@ -2675,7 +2675,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             key: const Key('receive_dm_request_sent_banner'),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.statusPositiveTint,
+              color: KijijiTokens.statusPositiveTint,
               borderRadius: BorderRadius.circular(14),
             ),
             child: Row(
@@ -2683,7 +2683,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 const Icon(
                   Icons.check_circle_outline,
                   size: 18,
-                  color: BitcoinBabiesTokens.statusPositive,
+                  color: KijijiTokens.statusPositive,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -2692,7 +2692,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     style: const TextStyle(
                       fontSize: 12.5,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.statusPositive,
+                      color: KijijiTokens.statusPositive,
                     ),
                   ),
                 ),
@@ -2719,7 +2719,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             key: const Key('receive_dm_request_error_banner'),
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.statusDangerTint,
+              color: KijijiTokens.statusDangerTint,
               borderRadius: BorderRadius.circular(12),
             ),
             child: Column(
@@ -2730,7 +2730,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   style: const TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.statusDanger,
+                    color: KijijiTokens.statusDanger,
                   ),
                 ),
                 if (_dmRequestErrorTraceId != null &&
@@ -2743,7 +2743,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                       style: const TextStyle(
                         fontSize: 10.5,
                         fontFamily: 'monospace',
-                        color: BitcoinBabiesTokens.inkSecondary,
+                        color: KijijiTokens.inkSecondary,
                       ),
                     ),
                   ),
@@ -2822,9 +2822,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           key: const Key('pos_invoice_qr_card'),
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.qrQuietZoneBackground,
+            color: KijijiTokens.qrQuietZoneBackground,
             borderRadius: BorderRadius.circular(20),
-            boxShadow: BitcoinBabiesTokens.cardShadow,
+            boxShadow: KijijiTokens.cardShadow,
           ),
           child: Column(
             children: <Widget>[
@@ -2842,8 +2842,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     style: const TextStyle(
                       fontSize: 20,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.qrQuietZoneModules,
-                      fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                      color: KijijiTokens.qrQuietZoneModules,
+                      fontFeatures: KijijiTokens.tabularFigures,
                     ),
                   ),
                 ),
@@ -2854,8 +2854,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   style: const TextStyle(
                     fontSize: 13.5,
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.inkSecondary,
-                    fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                    color: KijijiTokens.inkSecondary,
+                    fontFeatures: KijijiTokens.tabularFigures,
                   ),
                 ),
               ),
@@ -2871,7 +2871,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   style: const TextStyle(
                     fontFamily: 'monospace',
                     fontSize: 11,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
               ),
@@ -2909,7 +2909,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: BitcoinBabiesTokens.surfacePaper,
+        color: KijijiTokens.surfacePaper,
         borderRadius: BorderRadius.circular(16),
       ),
       child: Column(
@@ -2920,7 +2920,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               Icon(
                 Icons.tv_outlined,
                 size: 18,
-                color: BitcoinBabiesTokens.surfaceEspresso,
+                color: KijijiTokens.surfaceEspresso,
               ),
               SizedBox(width: 8),
               Expanded(
@@ -2932,14 +2932,14 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                       style: TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.inkPrimary,
+                        color: KijijiTokens.inkPrimary,
                       ),
                     ),
                     Text(
                       'Read-only link · No balance or wallet keys',
                       style: TextStyle(
                         fontSize: 11.5,
-                        color: BitcoinBabiesTokens.inkSecondary,
+                        color: KijijiTokens.inkSecondary,
                       ),
                     ),
                   ],
@@ -3021,7 +3021,7 @@ class _PaymentNoteDialogState extends State<_PaymentNoteDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       key: const Key('amount_note_dialog'),
-      backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
+      backgroundColor: KijijiTokens.surfaceCardWhite,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(22),
       ),
@@ -3030,7 +3030,7 @@ class _PaymentNoteDialogState extends State<_PaymentNoteDialog> {
         style: TextStyle(
           fontSize: 16,
           fontWeight: FontWeight.w800,
-          color: BitcoinBabiesTokens.inkPrimary,
+          color: KijijiTokens.inkPrimary,
         ),
       ),
       content: TextField(
@@ -3045,7 +3045,7 @@ class _PaymentNoteDialogState extends State<_PaymentNoteDialog> {
         decoration: InputDecoration(
           hintText: 'e.g. Fresh mangoes',
           filled: true,
-          fillColor: BitcoinBabiesTokens.surfacePaper,
+          fillColor: KijijiTokens.surfacePaper,
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(14),
             borderSide: BorderSide.none,

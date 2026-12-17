@@ -238,7 +238,7 @@ void main() {
       expect(prov['status'], equals('ok'));
 
       final HomeSnapshot lockedSnap = facade.loadHomeSnapshot();
-      expect(lockedSnap.communityName, equals('Bitcoin Babies · Kimbo, Ruiru'));
+      expect(lockedSnap.communityName, equals('Kijiji Community'));
       expect(lockedSnap.cityWeatherCode, equals('rainy'));
       expect(
         lockedSnap.walletBackupState,
@@ -894,7 +894,7 @@ void main() {
     await tester.pumpWidget(SovereignCommunityApp(facade: facade));
     await tester.pumpAndSettle();
 
-    expect(find.text('Bitcoin Babies · Kimbo, Ruiru'), findsOneWidget);
+    expect(find.text('Kijiji Community'), findsOneWidget);
     expect(find.byKey(const mui.Key('wallet_balance_ltr')), findsOneWidget);
     expect(
       tester
@@ -1154,13 +1154,13 @@ void main() {
         handle: 'grace_kimbo',
       );
       expect(reserved.success, isTrue);
-      expect(reserved.lud16, equals('grace_kimbo@kijiji.app'));
+      expect(reserved.lud16, equals('grace_kimbo@rindingvijk.com'));
       expect(reserved.lud16State, equals(Lud16States.reservedPendingBackup));
 
       // CR-P4S5-03 / QA-P4S5-01: reserved_lud16 displays cleanly on live FFI while nip05 remains null!
       final UserProfileModel lockedPersonal =
           facade.loadOwnProfile(isShop: false);
-      expect(lockedPersonal.lud16, equals('grace_kimbo@kijiji.app'));
+      expect(lockedPersonal.lud16, equals('grace_kimbo@rindingvijk.com'));
       expect(lockedPersonal.nip05, isNull);
       expect(
         lockedPersonal.lud16State,
@@ -1266,14 +1266,14 @@ void main() {
         handle: 'mamagrace',
       );
       expect(shopReserveLocked.success, isTrue);
-      expect(shopReserveLocked.lud16, equals('mamagrace@kijiji.app'));
+      expect(shopReserveLocked.lud16, equals('mamagrace@rindingvijk.com'));
       expect(
         shopReserveLocked.lud16State,
         equals(Lud16States.reservedPendingBackup),
       );
       final UserProfileModel lockedShopProfile =
           facade.loadOwnProfile(isShop: true);
-      expect(lockedShopProfile.lud16, equals('mamagrace@kijiji.app'));
+      expect(lockedShopProfile.lud16, equals('mamagrace@rindingvijk.com'));
       expect(lockedShopProfile.nip05, isNull);
 
       final Map<String, dynamic> shopWordsResp = facade.getShopBackupWords();
@@ -1315,7 +1315,7 @@ void main() {
         handle: 'mamagrace_shop',
       );
       expect(shopRenameOk.success, isTrue);
-      expect(shopRenameOk.lud16, equals('mamagrace_shop@kijiji.app'));
+      expect(shopRenameOk.lud16, equals('mamagrace_shop@rindingvijk.com'));
       expect(shopRenameOk.lud16State, equals(Lud16States.activeSparkBound));
 
       final ProfileOperationResult shopByoOk =
@@ -1361,7 +1361,7 @@ void main() {
       // 6. join_community_with_invite + switch_active_community
       final CommunityOperationResult joined = facade.joinCommunityWithInvite(
         relayUrl: 'wss://kilifi.circular.example',
-        inviteCode: 'KIMBO-KILIFI-2026',
+        inviteCode: 'KIJIJI-KILIFI-2026',
       );
       expect(joined.success, isTrue);
       expect(joined.community, isNotNull);
@@ -1425,7 +1425,7 @@ void main() {
       facade.toggleFollowPubkey(peerPubkey);
       facade.addWalletContact(
         displayName: 'Amina O.',
-        lud16: 'amina@kijiji.app',
+        lud16: 'amina@rindingvijk.com',
       );
       expect(facade.slice5CacheEntryCountForTest, greaterThan(0));
 
@@ -1488,7 +1488,7 @@ void main() {
       tester
           .widget<mui.Text>(find.byKey(const mui.Key('profile_current_lud16')))
           .data,
-      equals('grace_kimbo@kijiji.app'),
+      equals('grace_kimbo@rindingvijk.com'),
     );
     expect(find.text('Complete backup to activate'), findsOneWidget);
     expect(facade.loadOwnProfile(isShop: false).nip05, isNull);
@@ -1532,12 +1532,12 @@ void main() {
       tester
           .widget<mui.Text>(find.byKey(const mui.Key('profile_current_lud16')))
           .data,
-      equals('grace_kimbo@kijiji.app'),
+      equals('grace_kimbo@rindingvijk.com'),
     );
     expect(find.text('Ready to receive'), findsOneWidget);
     expect(
       facade.loadOwnProfile(isShop: false).nip05,
-      equals('grace_kimbo@kijiji.app'),
+      equals('grace_kimbo@rindingvijk.com'),
     );
     expect(tester.takeException(), isNull);
   });
@@ -1553,12 +1553,12 @@ void main() {
       expect(facade.slice5CacheEntryCountForTest, equals(0));
 
       final CommunityOperationResult portAndSlash =
-          facade.addPublicRelay('wss://kimbo.bitcoinbabies.org:443/');
+          facade.addPublicRelay('wss://relay.kijiji.example:443/');
       expect(portAndSlash.success, isFalse);
       expect(portAndSlash.errorCode, equals('RELAY_SCOPE_LEAK_BLOCKED'));
 
       final CommunityOperationResult fqdnTrailingDot =
-          facade.addPublicRelay('wss://KIMBO.BITCOINBABIES.ORG./');
+          facade.addPublicRelay('wss://RELAY.KIJIJI.EXAMPLE./');
       expect(fqdnTrailingDot.success, isFalse);
       expect(fqdnTrailingDot.errorCode, equals('RELAY_SCOPE_LEAK_BLOCKED'));
 
@@ -2002,7 +2002,7 @@ void main() {
       expect(facade.provisionNativeAccount('246810')['status'], equals('ok'));
       final WalletOperationResult zapLockedA2 = facade.sendNip57Zap(
         recipientPubkey: merchantPk,
-        recipientLud16: 'mamagrace@kijiji.app',
+        recipientLud16: 'mamagrace@rindingvijk.com',
         amountSats: 500,
         scope: 'LOCAL_COMMUNITY',
       );
@@ -2030,7 +2030,7 @@ void main() {
       // 2. Spend PIN locked -> SendNip57Zap fails closed (`PIN_LOCKED_COOLDOWN`)
       final WalletOperationResult zapNoPin = facade.sendNip57Zap(
         recipientPubkey: merchantPk,
-        recipientLud16: 'mamagrace@kijiji.app',
+        recipientLud16: 'mamagrace@rindingvijk.com',
         amountSats: 500,
         scope: 'LOCAL_COMMUNITY',
       );
@@ -2041,7 +2041,7 @@ void main() {
       expect(facade.unlockSpendPin('246810').success, isTrue);
       final WalletOperationResult zapShopUnprovisioned = facade.sendNip57Zap(
         recipientPubkey: merchantPk,
-        recipientLud16: 'mamagrace@kijiji.app',
+        recipientLud16: 'mamagrace@rindingvijk.com',
         amountSats: 500,
         scope: 'LOCAL_COMMUNITY',
         isShopSlot: true,
@@ -2053,9 +2053,9 @@ void main() {
       );
 
       // 3. Target-bound 72h anti-swap confirmation via Rust execute_send_payment:
-      //    First sighting pins `mamagrace@kijiji.app` inside Rust persistence.
+      //    First sighting pins `mamagrace@rindingvijk.com` inside Rust persistence.
       final WalletOperationResult firstPay = facade.executeSendPayment(
-        'mamagrace@kijiji.app',
+        'mamagrace@rindingvijk.com',
         1000,
         memo: 'First sighting',
         merchantPubkey: merchantPk,
@@ -2066,7 +2066,7 @@ void main() {
       // Equivalent HTTPS LNURL form hashes identically -> ZERO false swap!
       facade.advanceVirtualClockForTest(125);
       final WalletOperationResult equivPay = facade.executeSendPayment(
-        'https://kijiji.app:443/.well-known/lnurlp/mamagrace/',
+        'https://rindingvijk.com:443/.well-known/lnurlp/mamagrace/',
         1000,
         memo: 'Equivalent HTTPS form',
         merchantPubkey: merchantPk,
@@ -2088,10 +2088,10 @@ void main() {
       );
       expect(bolt11Pay.success, isTrue);
 
-      // Silent swap to target A (`newshop@kijiji.app`) -> Rust fails closed with `WALLET_PAYOUT_TARGET_RECENTLY_CHANGED`
+      // Silent swap to target A (`newshop@rindingvijk.com`) -> Rust fails closed with `WALLET_PAYOUT_TARGET_RECENTLY_CHANGED`
       // and returns `confirm_target_sha256=<64hex>` matching Dart's `classifyAndHashPayoutTargetV1` BIT-FOR-BIT!
       final WalletOperationResult swapBlockedA = facade.executeSendPayment(
-        'newshop@kijiji.app',
+        'newshop@rindingvijk.com',
         1200,
         memo: 'Swapped target A',
         merchantPubkey: merchantPk,
@@ -2101,7 +2101,7 @@ void main() {
       expect(swapBlockedA.requiresPayoutTargetChangeConfirmation, isTrue);
       final String rustDigestA = swapBlockedA.pendingConfirmTargetSha256!;
       final String dartDigestA = AppRuntimeFacade.classifyAndHashPayoutTargetV1(
-        'newshop@kijiji.app',
+        'newshop@rindingvijk.com',
       ).targetSha256;
       expect(rustDigestA, equals(dartDigestA));
       // Plain-language message must NEVER leak raw confirm_target_sha256=<hex>
@@ -2125,7 +2125,7 @@ void main() {
 
       // Confirming target A with its exact single-use digest succeeds ONCE!
       final WalletOperationResult confirmAOk = facade.executeSendPayment(
-        'newshop@kijiji.app',
+        'newshop@rindingvijk.com',
         1200,
         memo: 'Confirmed target A',
         merchantPubkey: merchantPk,
@@ -2137,7 +2137,7 @@ void main() {
       // Replaying consumed target A digest within 72h FAILS CLOSED!
       facade.advanceVirtualClockForTest(125);
       final WalletOperationResult replayBlocked = facade.executeSendPayment(
-        'newshop@kijiji.app',
+        'newshop@rindingvijk.com',
         1300,
         memo: 'Replay consumed confirm',
         merchantPubkey: merchantPk,
@@ -2172,10 +2172,10 @@ void main() {
       expect(zapSsrfBlocked.success, isFalse);
       expect(zapSsrfBlocked.errorCode, equals('WALLET_LNURL_SSRF_BLOCKED'));
 
-      // Target-bound 72h anti-swap challenge inside Rust `send_nip57_zap` (swapped from pinned `newshop@kijiji.app`)
+      // Target-bound 72h anti-swap challenge inside Rust `send_nip57_zap` (swapped from pinned `newshop@rindingvijk.com`)
       final WalletOperationResult zapSwapBlocked = facade.sendNip57Zap(
         recipientPubkey: merchantPk,
-        recipientLud16: 'another@kijiji.app',
+        recipientLud16: 'another@rindingvijk.com',
         amountSats: 500,
         scope: 'LOCAL_COMMUNITY',
       );
@@ -2185,7 +2185,7 @@ void main() {
       expect(
         zapChallengeHash,
         equals(
-          AppRuntimeFacade.classifyAndHashPayoutTargetV1('another@kijiji.app')
+          AppRuntimeFacade.classifyAndHashPayoutTargetV1('another@rindingvijk.com')
               .targetSha256,
         ),
       );
@@ -2193,7 +2193,7 @@ void main() {
       // Dual-Scope Firewall blocks LOCAL_COMMUNITY origin -> PUBLIC_INTERNATIONAL scope!
       final WalletOperationResult zapCrossScope = facade.sendNip57Zap(
         recipientPubkey: merchantPk,
-        recipientLud16: 'another@kijiji.app',
+        recipientLud16: 'another@rindingvijk.com',
         amountSats: 500,
         scope: 'PUBLIC_INTERNATIONAL',
         originScope: 'LOCAL_COMMUNITY',
@@ -2206,14 +2206,14 @@ void main() {
       // and fails closed cleanly at Step 6 offline DisabledLiveTlsConnector (`WALLET_SSP_UNREACHABLE`)!
       final WalletOperationResult zapSwapChallenge2 = facade.sendNip57Zap(
         recipientPubkey: merchantPk,
-        recipientLud16: 'another@kijiji.app',
+        recipientLud16: 'another@rindingvijk.com',
         amountSats: 500,
         scope: 'LOCAL_COMMUNITY',
       );
       expect(zapSwapChallenge2.requiresPayoutTargetChangeConfirmation, isTrue);
       final WalletOperationResult zapOfflineSsp = facade.sendNip57Zap(
         recipientPubkey: merchantPk,
-        recipientLud16: 'another@kijiji.app',
+        recipientLud16: 'another@rindingvijk.com',
         amountSats: 500,
         scope: 'LOCAL_COMMUNITY',
         originScope: 'LOCAL_COMMUNITY',

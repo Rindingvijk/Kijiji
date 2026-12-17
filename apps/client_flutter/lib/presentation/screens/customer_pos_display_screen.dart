@@ -431,17 +431,17 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
     }
 
     final Color bg = _isDaylightMode
-        ? BitcoinBabiesTokens.surfacePaper
-        : BitcoinBabiesTokens.surfaceEspresso;
+        ? KijijiTokens.surfacePaper
+        : KijijiTokens.surfaceEspresso;
     final Color primaryInk = _isDaylightMode
-        ? BitcoinBabiesTokens.inkPrimary
+        ? KijijiTokens.inkPrimary
         : const Color(0xFFFFFFFF);
     final Color secondaryInk = _isDaylightMode
-        ? BitcoinBabiesTokens.inkSecondary
-        : BitcoinBabiesTokens.inkOnEspressoMuted;
+        ? KijijiTokens.inkSecondary
+        : KijijiTokens.inkOnEspressoMuted;
     final Color pillBg = _isDaylightMode
-        ? BitcoinBabiesTokens.surfaceCardWhite
-        : BitcoinBabiesTokens.surfaceEspressoElevated;
+        ? KijijiTokens.surfaceCardWhite
+        : KijijiTokens.surfaceEspressoElevated;
 
     return Scaffold(
       key: const Key('customer_pos_display_screen'),
@@ -511,7 +511,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                                   const Icon(
                                     Icons.tv_outlined,
                                     size: 15,
-                                    color: BitcoinBabiesTokens.accentBitcoin,
+                                    color: KijijiTokens.accentBitcoin,
                                   ),
                                   const SizedBox(width: 6),
                                   Flexible(
@@ -549,7 +549,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                           const Icon(
                             Icons.tv_outlined,
                             size: 14,
-                            color: BitcoinBabiesTokens.accentBitcoin,
+                            color: KijijiTokens.accentBitcoin,
                           ),
                           const SizedBox(width: 5),
                           Text(
@@ -582,7 +582,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                             ? Icons.dark_mode_outlined
                             : Icons.wb_sunny_outlined,
                         size: 20,
-                        color: BitcoinBabiesTokens.accentBitcoin,
+                        color: KijijiTokens.accentBitcoin,
                       ),
                       onPressed: () =>
                           setState(() => _isDaylightMode = !_isDaylightMode),
@@ -614,7 +614,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
   Widget _buildInvalidTokenView() {
     return Scaffold(
       key: const Key('pos_display_invalid_token'),
-      backgroundColor: BitcoinBabiesTokens.surfaceEspresso,
+      backgroundColor: KijijiTokens.surfaceEspresso,
       body: SafeArea(
         child: Center(
           child: Padding(
@@ -623,9 +623,9 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
               constraints: const BoxConstraints(maxWidth: 360),
               padding: const EdgeInsets.all(24),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.surfaceEspressoElevated,
+                color: KijijiTokens.surfaceEspressoElevated,
                 borderRadius:
-                    BorderRadius.circular(BitcoinBabiesTokens.cardRadius),
+                    BorderRadius.circular(KijijiTokens.cardRadius),
               ),
               child: const Column(
                 mainAxisSize: MainAxisSize.min,
@@ -633,7 +633,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                   Icon(
                     Icons.link_off_outlined,
                     size: 44,
-                    color: BitcoinBabiesTokens.accentBitcoin,
+                    color: KijijiTokens.accentBitcoin,
                   ),
                   SizedBox(height: 14),
                   Text(
@@ -652,7 +652,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                     style: TextStyle(
                       fontSize: 14,
                       height: 1.4,
-                      color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                      color: KijijiTokens.inkOnEspressoMuted,
                     ),
                   ),
                 ],
@@ -681,12 +681,12 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
               height: 88,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: BitcoinBabiesTokens.surfaceSunGold,
+                color: KijijiTokens.surfaceSunGold,
                 border: Border.all(
-                  color: BitcoinBabiesTokens.surfaceSunGold,
+                  color: KijijiTokens.surfaceSunGold,
                   width: 3,
                 ),
-                boxShadow: BitcoinBabiesTokens.medallionShadow,
+                boxShadow: KijijiTokens.medallionShadow,
               ),
               clipBehavior: Clip.antiAlias,
               alignment: Alignment.center,
@@ -702,7 +702,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                       style: const TextStyle(
                         fontSize: 28,
                         fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.surfaceEspresso,
+                        color: KijijiTokens.surfaceEspresso,
                       ),
                     ),
             ),
@@ -733,7 +733,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                     width: 10,
                     height: 10,
                     decoration: const BoxDecoration(
-                      color: BitcoinBabiesTokens.accentBitcoin,
+                      color: KijijiTokens.accentBitcoin,
                       shape: BoxShape.circle,
                     ),
                   ),
@@ -815,7 +815,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                     fontWeight: FontWeight.w800,
                     color: primaryInk,
                     letterSpacing: -0.6,
-                    fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                    fontFeatures: KijijiTokens.tabularFigures,
                   ),
                 ),
               ),
@@ -831,9 +831,9 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                     fontSize: 18,
                     fontWeight: FontWeight.w700,
                     color: _isDaylightMode
-                        ? BitcoinBabiesTokens.inkSecondary
-                        : BitcoinBabiesTokens.surfaceSunGold,
-                    fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                        ? KijijiTokens.inkSecondary
+                        : KijijiTokens.surfaceSunGold,
+                    fontFeatures: KijijiTokens.tabularFigures,
                   ),
                 ),
               ),
@@ -858,10 +858,10 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
               key: const Key('customer_pos_qr_card'),
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.qrQuietZoneBackground,
+                color: KijijiTokens.qrQuietZoneBackground,
                 borderRadius:
-                    BorderRadius.circular(BitcoinBabiesTokens.sheetTopRadius),
-                boxShadow: BitcoinBabiesTokens.dockShadow,
+                    BorderRadius.circular(KijijiTokens.sheetTopRadius),
+                boxShadow: KijijiTokens.dockShadow,
               ),
               child: QrCodeView(
                 data: _qrPayloadForInvoice(_state.invoice ?? ''),
@@ -877,7 +877,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                 const Icon(
                   Icons.qr_code_scanner_outlined,
                   size: 19,
-                  color: BitcoinBabiesTokens.accentBitcoin,
+                  color: KijijiTokens.accentBitcoin,
                 ),
                 const SizedBox(width: 8),
                 Flexible(
@@ -906,7 +906,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                       key: const Key('pos_display_simulate_paid_btn'),
                       onPressed: _simulatePaymentReceived,
                       style: FilledButton.styleFrom(
-                        backgroundColor: BitcoinBabiesTokens.statusPaidCelebration,
+                        backgroundColor: KijijiTokens.statusPaidCelebration,
                         foregroundColor: const Color(0xFFFFFFFF),
                         minimumSize: const Size(48, 44),
                       ),
@@ -954,7 +954,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
 
     return Scaffold(
       key: const Key('pos_display_paid_green'),
-      backgroundColor: BitcoinBabiesTokens.statusPaidCelebration,
+      backgroundColor: KijijiTokens.statusPaidCelebration,
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
@@ -1002,7 +1002,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                         fontSize: 26,
                         fontWeight: FontWeight.w800,
                         color: Color(0xFFFFFFFF),
-                        fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                        fontFeatures: KijijiTokens.tabularFigures,
                       ),
                     ),
                   ),
@@ -1015,8 +1015,8 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                       style: const TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w700,
-                        color: BitcoinBabiesTokens.statusPaidCelebrationSub,
-                        fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                        color: KijijiTokens.statusPaidCelebrationSub,
+                        fontFeatures: KijijiTokens.tabularFigures,
                       ),
                     ),
                   ),
@@ -1030,7 +1030,7 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                         fontSize: 26,
                         fontWeight: FontWeight.w800,
                         color: Color(0xFFFFFFFF),
-                        fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                        fontFeatures: KijijiTokens.tabularFigures,
                       ),
                     ),
                   ),
@@ -1052,8 +1052,8 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                   style: const TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
-                    color: BitcoinBabiesTokens.statusPaidCelebrationSub,
-                    fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                    color: KijijiTokens.statusPaidCelebrationSub,
+                    fontFeatures: KijijiTokens.tabularFigures,
                   ),
                 ),
               ],

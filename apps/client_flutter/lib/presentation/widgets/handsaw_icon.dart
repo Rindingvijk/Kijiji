@@ -11,7 +11,7 @@ class HandsawIcon extends StatelessWidget {
   const HandsawIcon({
     super.key,
     this.size = 22.0,
-    this.color = BitcoinBabiesTokens.dockIconInactive,
+    this.color = KijijiTokens.dockIconInactive,
     this.strokeWidth = 1.8,
   });
 

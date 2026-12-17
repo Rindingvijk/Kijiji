@@ -77,8 +77,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      title: 'Kijiji',
       debugShowCheckedModeBanner: false,
-      theme: buildBitcoinBabiesTheme(),
+      theme: buildKijijiTheme(),
       locale: _language.locale,
       supportedLocales: AppLanguage.values
           .map((AppLanguage l) => l.locale)
@@ -116,7 +117,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             (_activeTab == AppTab.market || _activeTab == AppTab.townsquare);
 
         final Widget mainColumn = ColoredBox(
-          color: BitcoinBabiesTokens.surfaceEspresso,
+          color: KijijiTokens.surfaceEspresso,
           child: Column(
             children: <Widget>[
               EspressoMasterHeader(
@@ -130,10 +131,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               Expanded(
                 child: ClipRRect(
                   borderRadius: const BorderRadius.vertical(
-                    top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+                    top: Radius.circular(KijijiTokens.sheetTopRadius),
                   ),
                   child: ColoredBox(
-                    color: BitcoinBabiesTokens.surfacePaper,
+                    color: KijijiTokens.surfacePaper,
                     child: _buildBodyContent(context, snapshot),
                   ),
                 ),
@@ -143,7 +144,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         );
 
         return Scaffold(
-          backgroundColor: BitcoinBabiesTokens.surfacePaper,
+          backgroundColor: KijijiTokens.surfacePaper,
           extendBody: !isDesktop,
           body: isDesktop
               ? Row(
@@ -162,8 +163,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           floatingActionButton: showFab
               ? FloatingActionButton(
                   key: const Key('primary_add_fab'),
-                  backgroundColor: BitcoinBabiesTokens.accentBitcoin,
-                  foregroundColor: BitcoinBabiesTokens.surfaceEspresso,
+                  backgroundColor: KijijiTokens.accentBitcoin,
+                  foregroundColor: KijijiTokens.surfaceEspresso,
                   elevation: 4,
                   shape: const CircleBorder(),
                   tooltip: _activeTab == AppTab.market
@@ -251,7 +252,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             Expanded(
               child: locked
                   ? Material(
-                      color: BitcoinBabiesTokens.surfaceEspressoElevated,
+                      color: KijijiTokens.surfaceEspressoElevated,
                       borderRadius: BorderRadius.circular(14),
                       child: InkWell(
                         key: const Key('wallet_locked_a2_banner'),
@@ -267,7 +268,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                               const Icon(
                                 Icons.lock_outline,
                                 size: 18,
-                                color: BitcoinBabiesTokens.accentBitcoin,
+                                color: KijijiTokens.accentBitcoin,
                               ),
                               const SizedBox(width: 8),
                               Expanded(
@@ -276,14 +277,14 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                                   style: const TextStyle(
                                     fontSize: 12.5,
                                     fontWeight: FontWeight.w700,
-                                    color: BitcoinBabiesTokens.inkOnEspresso,
+                                    color: KijijiTokens.inkOnEspresso,
                                   ),
                                 ),
                               ),
                               const Icon(
                                 Icons.chevron_right,
                                 size: 18,
-                                color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                                color: KijijiTokens.inkOnEspressoMuted,
                               ),
                             ],
                           ),
@@ -305,7 +306,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                               fontWeight: FontWeight.w800,
                               color: Color(0xFFFFFFFF),
                               letterSpacing: -0.4,
-                              fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                              fontFeatures: KijijiTokens.tabularFigures,
                             ),
                           ),
                         ),
@@ -319,9 +320,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                               style: const TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600,
-                                color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                                color: KijijiTokens.inkOnEspressoMuted,
                                 fontFeatures:
-                                    BitcoinBabiesTokens.tabularFigures,
+                                    KijijiTokens.tabularFigures,
                               ),
                             ),
                           ),
@@ -335,7 +336,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 _hideBalance
                     ? Icons.visibility_off_outlined
                     : Icons.visibility_outlined,
-                color: BitcoinBabiesTokens.inkOnEspresso,
+                color: KijijiTokens.inkOnEspresso,
                 size: 21,
               ),
               onPressed: () => setState(() => _hideBalance = !_hideBalance),
@@ -385,7 +386,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           height: 42,
           padding: const EdgeInsets.symmetric(horizontal: 14),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.surfaceEspressoElevated,
+            color: KijijiTokens.surfaceEspressoElevated,
             borderRadius: BorderRadius.circular(999),
           ),
           child: Row(
@@ -393,7 +394,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               const Icon(
                 Icons.search,
                 size: 18,
-                color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                color: KijijiTokens.inkOnEspressoMuted,
               ),
               const SizedBox(width: 8),
               Expanded(
@@ -406,10 +407,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                     color: Color(0xFFFFFFFF),
                   ),
                   decoration: const InputDecoration(
-                    hintText: 'Search Kimbo products & stalls…',
+                    hintText: 'Search community products & stalls…',
                     hintStyle: TextStyle(
                       fontSize: 13,
-                      color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                      color: KijijiTokens.inkOnEspressoMuted,
                     ),
                     border: InputBorder.none,
                     isDense: true,
@@ -424,7 +425,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         Container(
           padding: const EdgeInsets.all(3),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.surfaceEspressoElevated,
+            color: KijijiTokens.surfaceEspressoElevated,
             borderRadius: BorderRadius.circular(999),
           ),
           child: Row(
@@ -461,7 +462,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           style: const TextStyle(
             fontSize: 12.5,
             fontWeight: FontWeight.w600,
-            color: BitcoinBabiesTokens.inkOnEspressoMuted,
+            color: KijijiTokens.inkOnEspressoMuted,
           ),
         ),
         const SizedBox(height: 4),
@@ -473,8 +474,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           style: const TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.w800,
-            color: BitcoinBabiesTokens.accentBitcoin,
-            fontFeatures: BitcoinBabiesTokens.tabularFigures,
+            color: KijijiTokens.accentBitcoin,
+            fontFeatures: KijijiTokens.tabularFigures,
           ),
         ),
         const SizedBox(height: 8),
@@ -484,9 +485,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             key: const Key('classroom_progress_bar'),
             minHeight: 8,
             value: snapshot.classroomProgress,
-            backgroundColor: BitcoinBabiesTokens.surfaceEspressoElevated,
+            backgroundColor: KijijiTokens.surfaceEspressoElevated,
             valueColor: const AlwaysStoppedAnimation<Color>(
-              BitcoinBabiesTokens.accentBitcoin,
+              KijijiTokens.accentBitcoin,
             ),
           ),
         ),
@@ -516,7 +517,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 key: const Key('townsquare_scope_switcher'),
                 padding: const EdgeInsets.all(3),
                 decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceEspressoElevated,
+                  color: KijijiTokens.surfaceEspressoElevated,
                   borderRadius: BorderRadius.circular(999),
                 ),
                 child: Row(
@@ -559,8 +560,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 message: 'Direct messages',
                 child: Material(
                   color: isDmsActive
-                      ? BitcoinBabiesTokens.accentBitcoin
-                      : BitcoinBabiesTokens.surfaceEspressoElevated,
+                      ? KijijiTokens.accentBitcoin
+                      : KijijiTokens.surfaceEspressoElevated,
                   borderRadius: BorderRadius.circular(999),
                   child: InkWell(
                     key: const Key('townsquare_dms_btn'),
@@ -590,8 +591,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                               Icons.chat_bubble_outline,
                               size: compact ? 18 : 17,
                               color: isDmsActive
-                                  ? BitcoinBabiesTokens.surfaceEspresso
-                                  : BitcoinBabiesTokens.inkOnEspresso,
+                                  ? KijijiTokens.surfaceEspresso
+                                  : KijijiTokens.inkOnEspresso,
                             ),
                             if (!compact) ...<Widget>[
                               const SizedBox(width: 5),
@@ -603,8 +604,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                                   fontSize: 12,
                                   fontWeight: FontWeight.w800,
                                   color: isDmsActive
-                                      ? BitcoinBabiesTokens.surfaceEspresso
-                                      : BitcoinBabiesTokens.inkOnEspresso,
+                                      ? KijijiTokens.surfaceEspresso
+                                      : KijijiTokens.inkOnEspresso,
                                 ),
                               ),
                             ],
@@ -618,8 +619,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                                 ),
                                 decoration: BoxDecoration(
                                   color: isDmsActive
-                                      ? BitcoinBabiesTokens.surfaceEspresso
-                                      : BitcoinBabiesTokens.accentBitcoin,
+                                      ? KijijiTokens.surfaceEspresso
+                                      : KijijiTokens.accentBitcoin,
                                   borderRadius: BorderRadius.circular(999),
                                 ),
                                 child: Text(
@@ -629,9 +630,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                                     fontWeight: FontWeight.w800,
                                     color: isDmsActive
                                         ? const Color(0xFFFFFFFF)
-                                        : BitcoinBabiesTokens.surfaceEspresso,
+                                        : KijijiTokens.surfaceEspresso,
                                     fontFeatures:
-                                        BitcoinBabiesTokens.tabularFigures,
+                                        KijijiTokens.tabularFigures,
                                   ),
                                 ),
                               ),
@@ -719,7 +720,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: <Widget>[
               Material(
-                color: BitcoinBabiesTokens.surfaceEspressoElevated,
+                color: KijijiTokens.surfaceEspressoElevated,
                 borderRadius: BorderRadius.circular(999),
                 child: InkWell(
                   key: const Key('townsquare_dms_back_to_feed_btn'),
@@ -738,7 +739,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                           Icon(
                             Icons.arrow_back,
                             size: 15,
-                            color: BitcoinBabiesTokens.inkOnEspresso,
+                            color: KijijiTokens.inkOnEspresso,
                           ),
                           SizedBox(width: 5),
                           Text(
@@ -746,7 +747,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                             style: TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w800,
-                              color: BitcoinBabiesTokens.inkOnEspresso,
+                              color: KijijiTokens.inkOnEspresso,
                             ),
                           ),
                         ],
@@ -763,7 +764,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                     Icon(
                       Icons.lock_outline,
                       size: 14,
-                      color: BitcoinBabiesTokens.accentBitcoin,
+                      color: KijijiTokens.accentBitcoin,
                     ),
                     SizedBox(width: 5),
                     Flexible(
@@ -774,7 +775,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
-                          color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                          color: KijijiTokens.inkOnEspressoMuted,
                         ),
                       ),
                     ),
@@ -797,8 +798,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       padding: const EdgeInsetsDirectional.only(end: 8),
       child: Material(
         color: selected
-            ? BitcoinBabiesTokens.accentBitcoin
-            : BitcoinBabiesTokens.surfaceEspressoElevated,
+            ? KijijiTokens.accentBitcoin
+            : KijijiTokens.surfaceEspressoElevated,
         borderRadius: BorderRadius.circular(999),
         child: InkWell(
           key: key,
@@ -817,8 +818,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 fontSize: 12,
                 fontWeight: FontWeight.w800,
                 color: selected
-                    ? BitcoinBabiesTokens.surfaceEspresso
-                    : BitcoinBabiesTokens.inkOnEspresso,
+                    ? KijijiTokens.surfaceEspresso
+                    : KijijiTokens.inkOnEspresso,
               ),
             ),
           ),
@@ -833,7 +834,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       (
         label: 'How do sats work?',
         answer:
-            '100,000,000 sats equal 1 Bitcoin. In Kimbo, everyday groceries and bus fares are priced in small sats amounts paid instantly with Bitcoin.',
+            '100,000,000 sats equal 1 Bitcoin. In your local circular economy, everyday groceries and bus fares are priced in small sats amounts paid instantly with Bitcoin.',
       ),
       (
         label: 'Backup checklist',
@@ -843,7 +844,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       (
         label: 'Saturday market hours',
         answer:
-            'Saturday Market meets at Kimbo Center starting at 10:00 with verified produce stalls, merchant onboarding, and offline audio sync.',
+            'Community Market meets regularly with verified produce stalls, merchant onboarding, and offline audio sync.',
       ),
     ];
 
@@ -854,7 +855,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           width: double.infinity,
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.surfaceEspressoElevated,
+            color: KijijiTokens.surfaceEspressoElevated,
             borderRadius: BorderRadius.circular(999),
           ),
           child: const Row(
@@ -862,7 +863,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               Icon(
                 Icons.auto_awesome_outlined,
                 size: 16,
-                color: BitcoinBabiesTokens.accentBitcoin,
+                color: KijijiTokens.accentBitcoin,
               ),
               SizedBox(width: 8),
               Expanded(
@@ -872,7 +873,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 12.5,
-                    color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                    color: KijijiTokens.inkOnEspressoMuted,
                   ),
                 ),
               ),
@@ -887,7 +888,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               return Padding(
                 padding: const EdgeInsetsDirectional.only(end: 8),
                 child: Material(
-                  color: BitcoinBabiesTokens.surfaceEspressoElevated,
+                  color: KijijiTokens.surfaceEspressoElevated,
                   borderRadius: BorderRadius.circular(999),
                   child: InkWell(
                     key: Key('workshop_prompt_${prompt.label}'),
@@ -907,7 +908,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                         style: const TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
-                          color: BitcoinBabiesTokens.inkOnEspresso,
+                          color: KijijiTokens.inkOnEspresso,
                         ),
                       ),
                     ),
@@ -949,7 +950,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                       fontWeight: FontWeight.w800,
                       color: Color(0xFFFFFFFF),
                       letterSpacing: -0.4,
-                      fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                      fontFeatures: KijijiTokens.tabularFigures,
                     ),
                   ),
                 ),
@@ -964,7 +965,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 _hideBalance
                     ? Icons.visibility_off_outlined
                     : Icons.visibility_outlined,
-                color: BitcoinBabiesTokens.inkOnEspresso,
+                color: KijijiTokens.inkOnEspresso,
                 size: 21,
               ),
               onPressed: () => setState(() => _hideBalance = !_hideBalance),
@@ -981,8 +982,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               style: const TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.w600,
-                color: BitcoinBabiesTokens.inkOnEspressoMuted,
-                fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                color: KijijiTokens.inkOnEspressoMuted,
+                fontFeatures: KijijiTokens.tabularFigures,
               ),
             ),
           ),
@@ -1060,7 +1061,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         CircleAvatar(
           key: const Key('settings_header_avatar'),
           radius: 20,
-          backgroundColor: BitcoinBabiesTokens.surfaceSunGold,
+          backgroundColor: KijijiTokens.surfaceSunGold,
           child: ownPersonal.pictureBytes != null
               ? ClipOval(
                   child: Image.memory(
@@ -1078,7 +1079,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   style: const TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.surfaceEspresso,
+                    color: KijijiTokens.surfaceEspresso,
                   ),
                 ),
         ),
@@ -1106,7 +1107,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   style: const TextStyle(
                     fontSize: 12,
                     fontFamily: 'monospace',
-                    color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                    color: KijijiTokens.inkOnEspressoMuted,
                   ),
                 ),
               ),
@@ -1117,7 +1118,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.surfaceEspressoElevated,
+            color: KijijiTokens.surfaceEspressoElevated,
             borderRadius: BorderRadius.circular(999),
           ),
           child: Text(
@@ -1127,7 +1128,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             style: const TextStyle(
               fontSize: 11,
               fontWeight: FontWeight.w700,
-              color: BitcoinBabiesTokens.accentBitcoin,
+              color: KijijiTokens.accentBitcoin,
             ),
           ),
         ),
@@ -1145,7 +1146,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   }) {
     return Expanded(
       child: Material(
-        color: selected ? BitcoinBabiesTokens.accentBitcoin : Colors.transparent,
+        color: selected ? KijijiTokens.accentBitcoin : Colors.transparent,
         borderRadius: BorderRadius.circular(999),
         child: InkWell(
           key: key,
@@ -1166,8 +1167,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                     fontSize: fontSize,
                     fontWeight: FontWeight.w800,
                     color: selected
-                        ? BitcoinBabiesTokens.surfaceEspresso
-                        : BitcoinBabiesTokens.inkOnEspresso,
+                        ? KijijiTokens.surfaceEspresso
+                        : KijijiTokens.inkOnEspresso,
                   ),
                 ),
               ),
@@ -1184,7 +1185,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         return const Center(
           key: Key('view_state_loading'),
           child: CircularProgressIndicator(
-            color: BitcoinBabiesTokens.accentBitcoin,
+            color: KijijiTokens.accentBitcoin,
           ),
         );
       case ViewState.empty:
@@ -1196,7 +1197,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               assetPath: 'assets/stickers/townsquare_empty.png',
               title: 'Nothing here yet.',
               subtitle:
-                  'Your Kimbo, Ruiru feed is quiet right now — check back shortly or share an update.',
+                  'Your ${snapshot.communityShortName} feed is quiet right now — check back shortly or share an update.',
               ctaLabel: 'Refresh Relay',
               onCtaPressed: () => setState(() {}),
             ),
@@ -1563,7 +1564,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         builder: (BuildContext dialogContext) {
           return AlertDialog(
             key: const Key('post_zap_payout_change_dialog'),
-            backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
+            backgroundColor: KijijiTokens.surfaceCardWhite,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(22),
             ),
@@ -1572,7 +1573,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               style: TextStyle(
                 fontSize: 16,
                 fontWeight: FontWeight.w800,
-                color: BitcoinBabiesTokens.inkPrimary,
+                color: KijijiTokens.inkPrimary,
               ),
             ),
             content: Text(
@@ -1580,7 +1581,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               style: const TextStyle(
                 fontSize: 13.5,
                 height: 1.4,
-                color: BitcoinBabiesTokens.inkSecondary,
+                color: KijijiTokens.inkSecondary,
               ),
             ),
             actions: <Widget>[
@@ -1593,7 +1594,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               FilledButton(
                 key: const Key('post_zap_payout_change_confirm_btn'),
                 style: FilledButton.styleFrom(
-                  backgroundColor: BitcoinBabiesTokens.statusCaution,
+                  backgroundColor: KijijiTokens.statusCaution,
                   foregroundColor: const Color(0xFFFFFFFF),
                   minimumSize: const Size(44, 44),
                 ),
@@ -2032,7 +2033,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         widget.facade.loadPublicDirectory();
     return Scaffold(
       key: const Key('web_oq_exp_04_gate'),
-      backgroundColor: BitcoinBabiesTokens.surfaceEspresso,
+      backgroundColor: KijijiTokens.surfaceEspresso,
       body: Column(
         children: <Widget>[
           SafeArea(
@@ -2044,7 +2045,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   const Icon(
                     Icons.shield_outlined,
                     size: 20,
-                    color: BitcoinBabiesTokens.accentBitcoin,
+                    color: KijijiTokens.accentBitcoin,
                   ),
                   const SizedBox(width: 8),
                   const Expanded(
@@ -2078,7 +2079,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                         vertical: 6,
                       ),
                       decoration: BoxDecoration(
-                        color: BitcoinBabiesTokens.surfaceEspressoElevated,
+                        color: KijijiTokens.surfaceEspressoElevated,
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Text(
@@ -2086,7 +2087,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                         style: const TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.accentBitcoin,
+                          color: KijijiTokens.accentBitcoin,
                         ),
                       ),
                     ),
@@ -2098,10 +2099,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           Expanded(
             child: ClipRRect(
               borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+                top: Radius.circular(KijijiTokens.sheetTopRadius),
               ),
               child: ColoredBox(
-                color: BitcoinBabiesTokens.surfacePaper,
+                color: KijijiTokens.surfacePaper,
                 child: ListView(
                   padding: const EdgeInsets.all(16),
                   children: <Widget>[
@@ -2110,13 +2111,13 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                       runSpacing: 8,
                       children: <Widget>[
                         Chip(
-                          backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
+                          backgroundColor: KijijiTokens.surfaceCardWhite,
                           side: BorderSide.none,
                           avatar: Icon(Icons.location_off_outlined, size: 16),
                           label: Text('Location Never Tracked'),
                         ),
                         Chip(
-                          backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
+                          backgroundColor: KijijiTokens.surfaceCardWhite,
                           side: BorderSide.none,
                           avatar: Icon(Icons.shield_outlined, size: 16),
                           label: Text('Zero Browser Wallet Seeds'),
@@ -2133,7 +2134,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                             style: TextStyle(
                               fontSize: 16,
                               fontWeight: FontWeight.w800,
-                              color: BitcoinBabiesTokens.inkPrimary,
+                              color: KijijiTokens.inkPrimary,
                             ),
                           ),
                           const SizedBox(height: 8),
@@ -2141,7 +2142,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                             'Your Bitcoin & ID stay inside your phone hardware chip — never in browser IndexedDB.',
                             style: TextStyle(
                               fontSize: 13.5,
-                              color: BitcoinBabiesTokens.inkSecondary,
+                              color: KijijiTokens.inkSecondary,
                             ),
                           ),
                           const SizedBox(height: 14),
@@ -2191,7 +2192,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                                 style: const TextStyle(
                                   fontSize: 15,
                                   fontWeight: FontWeight.w800,
-                                  color: BitcoinBabiesTokens.inkPrimary,
+                                  color: KijijiTokens.inkPrimary,
                                 ),
                               ),
                               const SizedBox(height: 4),
@@ -2199,7 +2200,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                                 '${c.welcomeSummary} · ~${c.approxMemberCount} members · ${c.verifiedMerchantCount} verified merchants · ${c.localCurrency}',
                                 style: const TextStyle(
                                   fontSize: 12.5,
-                                  color: BitcoinBabiesTokens.inkSecondary,
+                                  color: KijijiTokens.inkSecondary,
                                 ),
                               ),
                             ],

@@ -41,7 +41,7 @@ function encodeUleb128(value) {
  * `endian_tag = 0x12345678`, `string_ids`, `type_ids`, and `class_defs` tables.
  */
 function buildSyntheticDexBuffer({
-  definedClasses = ["Lorg/bitcoinbabies/community/MainActivity;"],
+  definedClasses = ["Lorg/kijiji/community/MainActivity;"],
   externalTypes = [],
   extraStrings = [],
   endianTag = 0x12345678,
@@ -368,7 +368,7 @@ test("auditApkEntries accepts clean unsigned FOSS APK and rejects GMS/Firebase, 
 test("SEC-P5S4D-01 Option A: auditApkBuffer enforces fail-closed DEX class_defs + exact 11-stub Set + ELF64/ELF32 exports", () => {
   const flutterStubDex = buildSyntheticDexBuffer({
     definedClasses: [
-      "Lorg/bitcoinbabies/community/MainActivity;",
+      "Lorg/kijiji/community/MainActivity;",
       "Lcom/google/common/util/concurrent/ListenableFuture;",
     ],
     externalTypes: [...ALLOWED_FLUTTER_COMPILE_ONLY_PLAY_STUBS],
@@ -396,7 +396,7 @@ test("SEC-P5S4D-01 Option A: auditApkBuffer enforces fail-closed DEX class_defs 
   // (b) A Play Core class DEFINED in class_defs (even one of the 11 Flutter stub names!) FAILS CLOSED!
   const definedPlayDex = buildSyntheticDexBuffer({
     definedClasses: [
-      "Lorg/bitcoinbabies/community/MainActivity;",
+      "Lorg/kijiji/community/MainActivity;",
       "Lcom/google/android/play/core/splitinstall/SplitInstallManager;",
     ],
   });

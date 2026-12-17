@@ -15,7 +15,7 @@ import '../theme.dart';
 Future<T?> showRoundedCommunitySheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
-  Color backgroundColor = BitcoinBabiesTokens.surfaceCardWhite,
+  Color backgroundColor = KijijiTokens.surfaceCardWhite,
   bool isDismissible = true,
   bool enableDrag = true,
 }) {
@@ -29,13 +29,13 @@ Future<T?> showRoundedCommunitySheet<T>({
     backgroundColor: backgroundColor,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(
-        top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+        top: Radius.circular(KijijiTokens.sheetTopRadius),
       ),
     ),
     builder: (BuildContext sheetContext) {
       return ClipRRect(
         borderRadius: const BorderRadius.vertical(
-          top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+          top: Radius.circular(KijijiTokens.sheetTopRadius),
         ),
         child: builder(sheetContext),
       );
@@ -107,9 +107,9 @@ class RoundedSheetFrame extends StatelessWidget {
     this.leading,
     this.headerContent,
     this.footer,
-    this.backgroundColor = BitcoinBabiesTokens.surfaceCardWhite,
+    this.backgroundColor = KijijiTokens.surfaceCardWhite,
     this.maxHeightFraction = 0.90,
-    this.topRadius = BitcoinBabiesTokens.sheetTopRadius,
+    this.topRadius = KijijiTokens.sheetTopRadius,
     this.expandBody = false,
     this.showDragHandle = true,
     this.showCloseButton = true,
@@ -178,7 +178,7 @@ class RoundedSheetFrame extends StatelessWidget {
                     height: 4,
                     margin: const EdgeInsets.only(top: 12, bottom: 8),
                     decoration: BoxDecoration(
-                      color: BitcoinBabiesTokens.surfaceCappuccino,
+                      color: KijijiTokens.surfaceCappuccino,
                       borderRadius: BorderRadius.circular(999),
                     ),
                   ),
@@ -209,7 +209,7 @@ class RoundedSheetFrame extends StatelessWidget {
                                   style: const TextStyle(
                                     fontSize: 16.5,
                                     fontWeight: FontWeight.w800,
-                                    color: BitcoinBabiesTokens.inkPrimary,
+                                    color: KijijiTokens.inkPrimary,
                                   ),
                                 ),
                               if (subtitle != null &&
@@ -222,7 +222,7 @@ class RoundedSheetFrame extends StatelessWidget {
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
                                       fontSize: 12,
-                                      color: BitcoinBabiesTokens.inkSecondary,
+                                      color: KijijiTokens.inkSecondary,
                                     ),
                                   ),
                                 ),
@@ -241,7 +241,7 @@ class RoundedSheetFrame extends StatelessWidget {
                             icon: const Icon(
                               Icons.close,
                               size: 20,
-                              color: BitcoinBabiesTokens.inkPrimary,
+                              color: KijijiTokens.inkPrimary,
                             ),
                             onPressed:
                                 onClose ?? () => Navigator.of(context).pop(),
@@ -255,7 +255,7 @@ class RoundedSheetFrame extends StatelessWidget {
                 const Divider(
                   height: 1,
                   thickness: 1,
-                  color: BitcoinBabiesTokens.hairlineWarm,
+                  color: KijijiTokens.hairlineWarm,
                 ),
               if (scrollable)
                 Flexible(
@@ -273,10 +273,10 @@ class RoundedSheetFrame extends StatelessWidget {
               if (footer != null)
                 Container(
                   decoration: const BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceCardWhite,
+                    color: KijijiTokens.surfaceCardWhite,
                     border: Border(
                       top: BorderSide(
-                        color: BitcoinBabiesTokens.hairlineWarm,
+                        color: KijijiTokens.hairlineWarm,
                         width: 1,
                       ),
                     ),

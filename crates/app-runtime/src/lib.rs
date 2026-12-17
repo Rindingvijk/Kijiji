@@ -69,10 +69,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-const DEFAULT_COMMUNITY_ID: &str = "kimbo-ruiru";
-const DEFAULT_COMMUNITY_NAME: &str = "Bitcoin Babies · Kimbo, Ruiru";
-const DEFAULT_COMMUNITY_RELAY_URL: &str = "wss://kimbo.bitcoinbabies.org";
-const DEFAULT_COMMUNITY_BLOSSOM_URL: &str = "https://media.kimbo.bitcoinbabies.org";
+const DEFAULT_COMMUNITY_ID: &str = "kijiji-local";
+const DEFAULT_COMMUNITY_NAME: &str = "Kijiji Community";
+const DEFAULT_COMMUNITY_RELAY_URL: &str = "wss://relay.kijiji.example";
+const DEFAULT_COMMUNITY_BLOSSOM_URL: &str = "https://media.kijiji.example";
 const KILIFI_COMMUNITY_ID: &str = "kilifi-coast";
 const KILIFI_COMMUNITY_NAME: &str = "Kilifi Circular Economy";
 const KILIFI_COMMUNITY_RELAY_URL: &str = "wss://kilifi.circular.example";
@@ -86,7 +86,7 @@ pub const DEFAULT_KILIFI_INVITE_CODE: &str = "inv_202600000000000000000000000000
 /// Human-friendly offline showcase alias strictly scoped to RFC 2606 `.example` demo relay
 /// `wss://kilifi.circular.example` (matches Flutter showcase hint; real production relays
 /// exclusively verify 128-bit CSPRNG `inv_<32hex>` codes via `AdmissionAdapter::issue_invite_code`).
-pub const DEMO_KILIFI_INVITE_CODE: &str = "KIMBO-KILIFI-2026";
+pub const DEMO_KILIFI_INVITE_CODE: &str = "KIJIJI-KILIFI-2026";
 
 const DEFAULT_FIAT_CURRENCY: &str = "KES";
 const DEFAULT_SATS_PER_FIAT_MAJOR_X100: u64 = 1_000;
@@ -694,7 +694,7 @@ struct CommunityRegistryState {
 
 impl CommunityRegistryState {
     fn seeded() -> Self {
-        let kimbo = CommunityStateDto {
+        let default_community = CommunityStateDto {
             community_id: DEFAULT_COMMUNITY_ID.to_string(),
             name: DEFAULT_COMMUNITY_NAME.to_string(),
             relay_url: DEFAULT_COMMUNITY_RELAY_URL.to_string(),
@@ -719,11 +719,14 @@ impl CommunityRegistryState {
             role: CommunityRole::Neighbor,
         };
         let mut catalog_by_relay = BTreeMap::new();
-        catalog_by_relay.insert(kimbo.relay_url.clone(), kimbo.clone());
+        catalog_by_relay.insert(
+            default_community.relay_url.clone(),
+            default_community.clone(),
+        );
         catalog_by_relay.insert(kilifi.relay_url.clone(), kilifi);
         Self {
             active_community_id: DEFAULT_COMMUNITY_ID.to_string(),
-            joined: vec![kimbo],
+            joined: vec![default_community],
             catalog_by_relay,
         }
     }
@@ -838,7 +841,7 @@ impl AppRuntime {
             DEFAULT_COMMUNITY_RELAY_URL,
             vec![],
             vec!["general".to_string(), "announcements".to_string()],
-            "seed-kimbo",
+            "seed-kijiji",
         );
         let _ = admission.register_community_metadata(
             KILIFI_COMMUNITY_RELAY_URL,
@@ -3734,11 +3737,11 @@ mod tests {
             RuntimeCommand::PublishProfileMetadata {
                 slot: ProfileSlot::Personal,
                 display_name: "Grace Wanjiku".to_string(),
-                about: "Neighbor in Kimbo".to_string(),
+                about: "Local neighbor".to_string(),
                 picture_url: None,
                 banner_url: None,
                 website: None,
-                neighborhood_label: Some("Kimbo".to_string()),
+                neighborhood_label: Some("Local Hub".to_string()),
                 linked_shop_pubkey: None,
                 linked_owner_pubkey: None,
             },

@@ -77,7 +77,7 @@ class HomeSnapshot {
     required this.shopName,
     required this.nextEventTitle,
     required this.latestNewsTitle,
-    this.communityShortName = 'Kimbo, Ruiru',
+    this.communityShortName = 'Local Hub',
     this.cityWeatherCode = 'rainy',
     this.cityTemperatureCelsius = 23,
     this.memberDisplayName = 'Grace Wanjiku',
@@ -309,7 +309,7 @@ abstract class AppRuntimeFacade {
   void clearPosDisplay();
   String rotatePosDisplayToken();
   String buildPosDisplayShareUrl({
-    String baseOrigin = 'https://pay.kimbo.example',
+    String baseOrigin = 'https://pay.kijiji.example',
   });
 
   /// Generates a fresh 128-bit lowercase read-only Customer POS Display token
@@ -339,7 +339,7 @@ abstract class AppRuntimeFacade {
         'POS display token must match ^pos_[0-9a-f]{32}\$',
       );
     }
-    final Uri fallback = Uri.parse('https://pay.kimbo.example');
+    final Uri fallback = Uri.parse('https://pay.kijiji.example');
     final Uri? candidate = Uri.tryParse(origin.trim());
     final Uri parsed = (candidate != null &&
             candidate.scheme == 'https' &&
@@ -387,33 +387,32 @@ abstract class AppRuntimeFacade {
           relayUrl: comm.relayUrl,
           demoInviteCode: allowDemoInviteCode
               ? (commIdNorm.contains('kilifi')
-                  ? 'KIMBO-KILIFI-2026'
-                  : (commIdNorm.contains('kimbo') ? 'KILIFI-KIMBO-2026' : null))
+                  ? 'KIJIJI-KILIFI-2026'
+                  : (commIdNorm.contains('kijiji') ? 'KILIFI-KIJIJI-2026' : null))
               : null,
         );
       }
     }
 
-    if (activeNorm.contains('kimbo') &&
+    if (activeNorm.contains('kijiji') &&
         (targetNorm.contains('kilifi.circular.example') ||
             targetNorm.contains('kilifi'))) {
       return CrossCommunitySwitchHint(
         communityId: 'kilifi_circular',
         communityName: 'Kilifi Circular Economy',
         relayUrl: 'wss://kilifi.circular.example',
-        demoInviteCode: allowDemoInviteCode ? 'KIMBO-KILIFI-2026' : null,
+        demoInviteCode: allowDemoInviteCode ? 'KIJIJI-KILIFI-2026' : null,
       );
     }
 
     if (activeNorm.contains('kilifi') &&
-        (targetNorm.contains('kimbo') ||
-            targetNorm.contains('ruiru') ||
-            targetNorm.contains('kijiji.app'))) {
+        (targetNorm.contains('kijiji') ||
+            targetNorm.contains('rindingvijk.com'))) {
       return CrossCommunitySwitchHint(
-        communityId: 'kimbo_ruiru',
-        communityName: 'Bitcoin Babies · Kimbo, Ruiru',
-        relayUrl: 'wss://relay.kimbo.example',
-        demoInviteCode: allowDemoInviteCode ? 'KILIFI-KIMBO-2026' : null,
+        communityId: 'kijiji-local',
+        communityName: 'Kijiji Community',
+        relayUrl: 'wss://relay.kijiji.example',
+        demoInviteCode: allowDemoInviteCode ? 'KILIFI-KIJIJI-2026' : null,
       );
     }
 
@@ -985,12 +984,12 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     this.nowUnix = 1700000300,
     this.isMerchantOrStaff = true,
     this.isWebSurface = false,
-    this.communityName = 'Bitcoin Babies · Kimbo, Ruiru',
-    this.communityShortName = 'Kimbo, Ruiru',
+    this.communityName = 'Kijiji Community',
+    this.communityShortName = 'Local Hub',
     this.cityWeatherCode = 'rainy',
     this.cityTemperatureCelsius = 23,
     this.shopName = 'Mama Grace',
-    this.nextEventTitle = '10:00 · Saturday Market · Kimbo Center',
+    this.nextEventTitle = '10:00 · Saturday Market · Town Square',
     this.latestNewsTitle = 'Weekly Sats Savings',
     bool hasInitialCommunityHandles = true,
     List<WalletActivityItem>? initialActivities,
@@ -1018,11 +1017,11 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
             hasInitialCommunityHandles ? 'mamagrace' : null {
     _communities = <CommunitySummaryModel>[
       CommunitySummaryModel(
-        id: 'kimbo_ruiru',
+        id: 'kijiji-local',
         name: communityName,
         shortName: communityShortName,
-        relayUrl: 'wss://relay.kimbo.example',
-        lnurlDomain: 'kijiji.app',
+        relayUrl: 'wss://relay.kijiji.example',
+        lnurlDomain: 'rindingvijk.com',
         addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
         isMockupFallbackDomain: true,
         approxMemberCount: 420,
@@ -1067,19 +1066,19 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isShopProfile: false,
       displayName: 'Grace Wanjiku',
       handle: hasInitialCommunityHandles ? 'grace' : null,
-      lud16: hasInitialCommunityHandles ? 'grace@kijiji.app' : null,
+      lud16: hasInitialCommunityHandles ? 'grace@rindingvijk.com' : null,
       lud16State: initialLud16State,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
       nip05: hasInitialCommunityHandles &&
               walletBackupState == WalletBackupState.active
-          ? 'grace@kijiji.app'
+          ? 'grace@rindingvijk.com'
           : null,
       about:
-          'Mother, savings circle organizer, and weekly market regular in Kimbo, Ruiru.',
+          'Mother, savings circle organizer, and weekly market regular in our local community.',
       pictureAssetPath: 'assets/stickers/profile_setup.png',
       bannerColorHex: 0xFF33251F,
-      website: 'https://kimbo.circular.example/grace',
-      neighborhoodLabel: 'Kimbo Center · Ruiru',
+      website: 'https://hub.kijiji.example/grace',
+      neighborhoodLabel: 'Town Square · Local Hub',
       roleBadge: 'Community Member',
       linkedShopPubkey: defaultShopPubkey,
     );
@@ -1088,20 +1087,20 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isShopProfile: true,
       displayName: 'Mama Grace Fresh Produce',
       handle: hasInitialCommunityHandles ? 'mamagrace' : null,
-      lud16: hasInitialCommunityHandles ? 'mamagrace@kijiji.app' : null,
+      lud16: hasInitialCommunityHandles ? 'mamagrace@rindingvijk.com' : null,
       lud16State: initialLud16State,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
       nip05: hasInitialCommunityHandles &&
               walletBackupState == WalletBackupState.active
-          ? 'mamagrace@kijiji.app'
+          ? 'mamagrace@rindingvijk.com'
           : null,
       about:
           'Fresh sukuma wiki, mangoes, avocados, and daily produce bundles accepting instant Bitcoin sats at Stall #4.',
       pictureAssetPath: 'assets/illustrations/market_stall.png',
       bannerColorHex: 0xFFF9C53D,
       bannerAssetPath: 'assets/illustrations/market_stall.png',
-      website: 'https://kimbo.circular.example/mama-grace',
-      neighborhoodLabel: 'Kimbo Center · Stall #4',
+      website: 'https://hub.kijiji.example/mama-grace',
+      neighborhoodLabel: 'Community Center · Stall #4',
       roleBadge: 'Verified Merchant',
       linkedOwnerPubkey: defaultPersonalPubkey,
     );
@@ -1187,7 +1186,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   late UserProfileModel _shopProfile;
   late List<CommunitySummaryModel> _communities;
   late PosDisplayInvoiceState _posDisplayState;
-  String _activeCommunityId = 'kimbo_ruiru';
+  String _activeCommunityId = 'kijiji-local';
   final Set<String> _followedPubkeys = <String>{aminaPubkey};
   final List<String> _publicRelays;
   final List<PrivateDmMessage> _privateDms = <PrivateDmMessage>[];
@@ -1552,15 +1551,15 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isShopProfile: false,
       displayName: 'Amina O.',
       handle: 'amina',
-      lud16: 'amina@kijiji.app',
+      lud16: 'amina@rindingvijk.com',
       lud16State: Lud16States.activeSparkBound,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
-      nip05: 'amina@kijiji.app',
+      nip05: 'amina@rindingvijk.com',
       about:
-          'Organizing Saturday backup rehearsals and household sats savings circles for Kimbo mothers.',
+          'Organizing Saturday backup rehearsals and household sats savings circles for local mothers.',
       pictureAssetPath: 'assets/stickers/welcome_village.png',
       bannerColorHex: 0xFF33251F,
-      neighborhoodLabel: 'Kimbo North · Ruiru',
+      neighborhoodLabel: 'North Market District',
       roleBadge: 'Savings Circle Lead',
     ),
     UserProfileModel(
@@ -1568,49 +1567,49 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isShopProfile: false,
       displayName: 'Coach John',
       handle: 'coachjohn',
-      lud16: 'coachjohn@kijiji.app',
+      lud16: 'coachjohn@rindingvijk.com',
       lud16State: Lud16States.activeSparkBound,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
-      nip05: 'coachjohn@kijiji.app',
+      nip05: 'coachjohn@rindingvijk.com',
       about:
           'Youth football coach, Bitcoin educator, and community steward helping stalls accept Bitcoin.',
       pictureAssetPath: 'assets/stickers/classroom_empty.png',
       bannerColorHex: 0xFF33251F,
-      neighborhoodLabel: 'Kimbo Youth Field · Ruiru',
+      neighborhoodLabel: 'Community Youth Field',
       roleBadge: 'Community Steward',
     ),
     UserProfileModel(
       pubkey: danielPubkey,
       isShopProfile: true,
-      displayName: 'Daniel M. · Ruiru Grain Mill',
-      handle: 'ruirumill',
-      lud16: 'ruirumill@kijiji.app',
+      displayName: 'Daniel M. · Local Grain Mill',
+      handle: 'grainmill',
+      lud16: 'grainmill@rindingvijk.com',
       lud16State: Lud16States.activeSparkBound,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
-      nip05: 'ruirumill@kijiji.app',
+      nip05: 'grainmill@rindingvijk.com',
       about:
           'Stone-ground organic maize flour (unga), beans, and millet with instant Bitcoin checkout.',
       pictureAssetPath: 'assets/illustrations/market_stall.png',
       bannerColorHex: 0xFFF9C53D,
       bannerAssetPath: 'assets/illustrations/market_stall.png',
-      neighborhoodLabel: 'Kimbo Market Road',
+      neighborhoodLabel: 'Market Square Road',
       roleBadge: 'Verified Merchant',
     ),
     UserProfileModel(
       pubkey: tailorsPubkey,
       isShopProfile: true,
-      displayName: 'Kimbo Tailors Collective',
-      handle: 'kimbotailors',
-      lud16: 'kimbotailors@kijiji.app',
+      displayName: 'Community Tailors Collective',
+      handle: 'tailors',
+      lud16: 'tailors@rindingvijk.com',
       lud16State: Lud16States.activeSparkBound,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
-      nip05: 'kimbotailors@kijiji.app',
+      nip05: 'tailors@rindingvijk.com',
       about:
           'Handwoven baby carrier wraps, school uniforms, and local repairs paid in sats.',
       pictureAssetPath: 'assets/illustrations/classroom_savings.jpg',
       bannerColorHex: 0xFFF9C53D,
       bannerAssetPath: 'assets/illustrations/classroom_savings.jpg',
-      neighborhoodLabel: 'Ruiru Bypass Annex',
+      neighborhoodLabel: 'Craft Annex',
       roleBadge: 'Verified Merchant',
     ),
     UserProfileModel(
@@ -1618,15 +1617,15 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isShopProfile: false,
       displayName: 'Educator Faith',
       handle: 'faith',
-      lud16: 'faith@kijiji.app',
+      lud16: 'faith@rindingvijk.com',
       lud16State: Lud16States.activeSparkBound,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
-      nip05: 'faith@kijiji.app',
+      nip05: 'faith@rindingvijk.com',
       about:
-          'Authoring offline Swahili & English Bitcoin self-custody audio guides for Kimbo families.',
+          'Authoring offline Swahili & English Bitcoin self-custody audio guides for local families.',
       pictureAssetPath: 'assets/illustrations/classroom_savings.jpg',
       bannerColorHex: 0xFF33251F,
-      neighborhoodLabel: 'Kimbo Library Hub',
+      neighborhoodLabel: 'Community Library Hub',
       roleBadge: 'Classroom Educator',
     ),
   ];
@@ -1638,32 +1637,32 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       pubkey: defaultShopPubkey,
       displayName: 'Mama Grace Fresh Produce',
       roleBadge: 'Verified Merchant',
-      lud16: 'mamagrace@kijiji.app',
-      neighborhoodLabel: 'Kimbo Center · Stall #4',
+      lud16: 'mamagrace@rindingvijk.com',
+      neighborhoodLabel: 'Community Center · Stall #4',
     ),
     WalletContactItem(
       id: 'contact_2',
       pubkey: aminaPubkey,
       displayName: 'Amina O.',
       roleBadge: 'Savings Circle Lead',
-      lud16: 'amina@kijiji.app',
-      neighborhoodLabel: 'Kimbo North · Ruiru',
+      lud16: 'amina@rindingvijk.com',
+      neighborhoodLabel: 'North Market District',
     ),
     WalletContactItem(
       id: 'contact_3',
       pubkey: coachJohnPubkey,
       displayName: 'Coach John',
       roleBadge: 'Community Steward',
-      lud16: 'coachjohn@kijiji.app',
-      neighborhoodLabel: 'Kimbo Youth Field · Ruiru',
+      lud16: 'coachjohn@rindingvijk.com',
+      neighborhoodLabel: 'Community Youth Field',
     ),
     WalletContactItem(
       id: 'contact_4',
       pubkey: danielPubkey,
-      displayName: 'Daniel M. · Ruiru Grain Mill',
+      displayName: 'Daniel M. · Local Grain Mill',
       roleBadge: 'Verified Merchant',
-      lud16: 'ruirumill@kijiji.app',
-      neighborhoodLabel: 'Kimbo Market Road',
+      lud16: 'grainmill@rindingvijk.com',
+      neighborhoodLabel: 'Market Square Road',
     ),
   ];
 
@@ -1715,7 +1714,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       authorPubkey: defaultShopPubkey,
       timestampLabel: '12m ago',
       body:
-          'Fresh sukuma wiki, mangoes, and unga bundles ready at Kimbo Center stall #4. Pay with Bitcoin sats before 5 PM.',
+          'Fresh sukuma wiki, mangoes, and unga bundles ready at Community Center stall #4. Pay with Bitcoin sats before 5 PM.',
       repliesCount: 4,
       repostsCount: 7,
       zapsSats: 420,
@@ -1731,7 +1730,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       authorPubkey: aminaPubkey,
       timestampLabel: '45m ago',
       body:
-          'Rain cleared over Kimbo just in time for the afternoon savings circle. Three new mothers verified their 12-word backups today.',
+          'Rain cleared over Market Square just in time for the afternoon savings circle. Three new mothers verified their 12-word backups today.',
       repliesCount: 9,
       repostsCount: 5,
       zapsSats: 1250,
@@ -1742,8 +1741,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     TownsquarePostItem(
       id: 'ts_event_1',
       kind: TownsquarePostKind.event,
-      authorName: 'Kimbo Stewards',
-      authorInitials: 'KS',
+      authorName: 'Community Stewards',
+      authorInitials: 'CS',
       authorPubkey: coachJohnPubkey,
       timestampLabel: '2h ago',
       body:
@@ -1752,8 +1751,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       repostsCount: 11,
       zapsSats: 840,
       eventDayBadge: 'SAT 14',
-      eventTitle: 'Saturday Market · Kimbo Center',
-      eventMeta: '10:00 · Saturday Market · Kimbo Center',
+      eventTitle: 'Saturday Market · Town Square',
+      eventMeta: '10:00 · Saturday Market · Town Square',
       createdAtUnix: 1699993100,
     ),
     TownsquarePostItem(
@@ -1769,7 +1768,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       repostsCount: 18,
       zapsSats: 2100,
       articleMeta: 'ARTICLE · 4 MIN READ',
-      articleHeadline: 'Weekly Sats Savings for Kimbo Families',
+      articleHeadline: 'Weekly Sats Savings for Local Families',
       photoAssetPath: 'assets/illustrations/classroom_savings.jpg',
       createdAtUnix: 1699982300,
     ),
@@ -1785,7 +1784,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       authorPubkey: coachJohnPubkey,
       timestampLabel: '18m ago',
       body:
-          'Greeting circular economy builders from Ruiru, Kampala, Dakar, and Karachi sharing open-source classroom guides worldwide.',
+          'Greeting circular economy builders from Nairobi, Kampala, Dakar, and Karachi sharing open-source classroom guides worldwide.',
       repliesCount: 14,
       repostsCount: 22,
       zapsSats: 5400,
@@ -1834,7 +1833,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       listingId: 'lst_seed_produce_1',
       name: 'Fresh Produce Basket (Sukuma & Mangoes)',
       description:
-          'Morning harvest from Kimbo greenhouse, ripe and ready for pickup at Stall #4.',
+          'Morning harvest from local greenhouse, ripe and ready for pickup at Stall #4.',
       merchantName: 'Mama Grace',
       merchantPubkey: defaultShopPubkey,
       priceSats: 2500,
@@ -1849,8 +1848,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       listingId: 'lst_seed_unga_2',
       name: 'Organic Maize Flour (2 kg Unga)',
       description:
-          'Freshly stone-ground organic maize flour milled daily on Kimbo Market Road.',
-      merchantName: 'Ruiru Grain Mill',
+          'Freshly stone-ground organic maize flour milled daily on Market Square Road.',
+      merchantName: 'Local Grain Mill',
       merchantPubkey: danielPubkey,
       priceSats: 1800,
       priceAmountStr: '180',
@@ -1862,8 +1861,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       listingId: 'lst_seed_wrap_3',
       name: 'Handwoven Baby Carrier Wrap',
       description:
-          'Soft breathable cotton carrier stitched locally by Kimbo Tailors Collective.',
-      merchantName: 'Kimbo Tailors Collective',
+          'Soft breathable cotton carrier stitched locally by Community Tailors Collective.',
+      merchantName: 'Community Tailors Collective',
       merchantPubkey: tailorsPubkey,
       priceSats: 12000,
       priceAmountStr: '1200',
@@ -1886,7 +1885,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isCompleted: true,
       isDripLocked: false,
       lessonBodyPlainText:
-          'Every Bitcoin divides into 100,000,000 satoshis (sats). With self-custody, your phone hardware chip holds your keys directly—no bank branch, no third-party freeze, and instant everyday payments across Kimbo Center.\n\nKey takeaway: When you verify your 12 recovery words on paper, only you control your family savings even if your phone is lost or replaced.',
+          'Every Bitcoin divides into 100,000,000 satoshis (sats). With self-custody, your phone hardware chip holds your keys directly—no bank branch, no third-party freeze, and instant everyday payments across Town Square.\n\nKey takeaway: When you verify your 12 recovery words on paper, only you control your family savings even if your phone is lost or replaced.',
       quizQuestion: 'Who controls the signing keys in a self-custody Bitcoin wallet?',
       quizChoices: <String>[
         'Only you, via your device hardware chip & 12 written words',
@@ -1928,7 +1927,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isCompleted: true,
       isDripLocked: false,
       lessonBodyPlainText:
-          'When buying produce at Kimbo Market, scan the merchant POS QR code, verify the exact sats amount (not just the fiat estimate), and confirm with your Spend PIN.\n\nIf connectivity drops mid-payment, the receipt enters Pending Verification—never pay a second time until reconciled.',
+          'When buying produce at the Community Market, scan the merchant POS QR code, verify the exact sats amount (not just the fiat estimate), and confirm with your Spend PIN.\n\nIf connectivity drops mid-payment, the receipt enters Pending Verification—never pay a second time until reconciled.',
       quizQuestion: 'What should you do if a payment shows Pending Verification?',
       quizChoices: <String>[
         'Immediately send the exact payment a second time',
@@ -2019,7 +2018,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   List<DirectoryCard7Fields> loadPublicDirectory() =>
       const <DirectoryCard7Fields>[
         DirectoryCard7Fields(
-          name: 'Bitcoin Babies · Kimbo, Ruiru',
+          name: 'Kijiji Community',
           welcomeSummary:
               'Daily sats for mothers, fresh produce, tailoring & solar savings.',
           approxMemberCount: 420,
@@ -2758,7 +2757,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     return WalletOperationResult(
       success: true,
       invoiceOrReceipt:
-          'ncryptsec1qgg9947rlpvke7h5y0demo0kimbo0backup0card0nip49',
+          'ncryptsec1qgg9947rlpvke7h5y0demo0kijiji0backup0card0nip49',
       message: 'Encrypted recovery card ready to save offline.',
       traceId: traceId,
     );
@@ -3229,25 +3228,25 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
           merchantPubkey: activeShopPubkey,
           specialty: 'Fresh Vegetables, Fruits & Daily Groceries',
           neighborhood:
-              _shopProfile.neighborhoodLabel ?? 'Kimbo Center · Stall #4',
+              _shopProfile.neighborhoodLabel ?? 'Community Center · Stall #4',
           acceptsSpark: true,
           verified: true,
         ),
         const MarketMerchantItem(
           id: 'merch_2',
-          name: 'Ruiru Grain Mill',
+          name: 'Local Grain Mill',
           merchantPubkey: danielPubkey,
           specialty: 'Stone-Ground Unga, Beans & Millet',
-          neighborhood: 'Kimbo Market Road',
+          neighborhood: 'Market Square Road',
           acceptsSpark: true,
           verified: true,
         ),
         const MarketMerchantItem(
           id: 'merch_3',
-          name: 'Kimbo Tailors Collective',
+          name: 'Community Tailors Collective',
           merchantPubkey: tailorsPubkey,
           specialty: 'School Uniforms, Baby Wraps & Repairs',
-          neighborhood: 'Ruiru Bypass Annex',
+          neighborhood: 'Craft Annex',
           acceptsSpark: true,
           verified: true,
         ),
@@ -3300,7 +3299,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       );
     }
     final int seq = _pairingCounter++;
-    final String code = 'KIMBO-POS-${seq.toString().padLeft(4, '0')}';
+    final String code = 'KIJIJI-POS-${seq.toString().padLeft(4, '0')}';
     _pendingPairings[code] = (
       shopPubkey: shopPubkey,
       role: role,
@@ -3564,7 +3563,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
 
   @override
   String buildPosDisplayShareUrl({
-    String baseOrigin = 'https://pay.kimbo.example',
+    String baseOrigin = 'https://pay.kijiji.example',
   }) =>
       AppRuntimeFacade.buildShareUrlForPosDisplay(
         baseOrigin,
@@ -4127,9 +4126,9 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   CommunitySummaryModel previewClosedCommunityByInvite(String inviteCode) {
     final String clean = inviteCode.trim();
     final String upper = clean.toUpperCase();
-    if (upper == 'KILIFI-KIMBO-2026') {
+    if (upper == 'KILIFI-KIJIJI-2026') {
       return _communities.firstWhere(
-        (CommunitySummaryModel c) => c.id == 'kimbo_ruiru',
+        (CommunitySummaryModel c) => c.id == 'kijiji-local',
         orElse: () => _communities.first,
       );
     }
@@ -4138,7 +4137,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       orElse: () => _communities.last,
     );
     if (clean.isEmpty ||
-        upper == 'KIMBO-KILIFI-2026' ||
+        upper == 'KIJIJI-KILIFI-2026' ||
         clean.toLowerCase().startsWith('inv_')) {
       return kilifi;
     }
@@ -4183,17 +4182,17 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       return CommunityOperationResult(
         success: false,
         errorCode: 'COMMUNITY_INVITE_INVALID',
-        message: 'Enter a valid closed-community invite code (e.g. KIMBO-KILIFI-2026).',
+        message: 'Enter a valid closed-community invite code (e.g. KIJIJI-KILIFI-2026).',
         traceId: traceId,
       );
     }
     final int existingIdx = _communities.indexWhere(
       (CommunitySummaryModel c) =>
           c.relayUrl.toLowerCase() == cleanRelay.toLowerCase() ||
-          (cleanInvite.toUpperCase() == 'KIMBO-KILIFI-2026' &&
+          (cleanInvite.toUpperCase() == 'KIJIJI-KILIFI-2026' &&
               c.id == 'kilifi_circular') ||
-          (cleanInvite.toUpperCase() == 'KILIFI-KIMBO-2026' &&
-              c.id == 'kimbo_ruiru'),
+          (cleanInvite.toUpperCase() == 'KILIFI-KIJIJI-2026' &&
+              c.id == 'kijiji-local'),
     );
     if (existingIdx >= 0) {
       final CommunitySummaryModel joined =
@@ -4313,8 +4312,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       );
     }
     final Set<String> blockedCommunityHosts = <String>{
-      'kimbo.bitcoinbabies.org',
-      'relay.kimbo.example',
+      'relay.kijiji.example',
       'kilifi.circular.example',
     };
     for (final CommunitySummaryModel c in _communities) {

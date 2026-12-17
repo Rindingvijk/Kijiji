@@ -79,7 +79,7 @@ String weatherConditionLabel(String cityWeatherCode) {
 Widget buildWeatherIconWidget(
   String cityWeatherCode, {
   Key? key,
-  Color color = BitcoinBabiesTokens.accentBitcoin,
+  Color color = KijijiTokens.accentBitcoin,
   double size = 20.0,
 }) {
   switch (_normalizeWeatherCode(cityWeatherCode)) {
@@ -234,9 +234,9 @@ class _InteractiveHeaderWeatherSlotState
                               style: const TextStyle(
                                 fontSize: 13.5,
                                 fontWeight: FontWeight.w800,
-                                color: BitcoinBabiesTokens.accentBitcoin,
+                                color: KijijiTokens.accentBitcoin,
                                 fontFeatures:
-                                    BitcoinBabiesTokens.tabularFigures,
+                                    KijijiTokens.tabularFigures,
                               ),
                             ),
                           ),
@@ -246,7 +246,7 @@ class _InteractiveHeaderWeatherSlotState
                         widget.weatherCode,
                         key: const Key('header_weather_icon'),
                         size: 20,
-                        color: BitcoinBabiesTokens.accentBitcoin,
+                        color: KijijiTokens.accentBitcoin,
                       ),
               ),
             ),
@@ -327,7 +327,7 @@ class EspressoMasterHeader extends StatelessWidget {
 
     return ColoredBox(
       key: const Key('espresso_master_header'),
-      color: BitcoinBabiesTokens.surfaceEspresso,
+      color: KijijiTokens.surfaceEspresso,
       child: SafeArea(
         bottom: false,
         child: Padding(
@@ -441,9 +441,9 @@ class FloatingCappuccinoDock extends StatelessWidget {
               height: dockHeight,
               padding: innerPadding,
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.surfaceCappuccino,
+                color: KijijiTokens.surfaceCappuccino,
                 borderRadius: BorderRadius.circular(999),
-                boxShadow: BitcoinBabiesTokens.dockShadow,
+                boxShadow: KijijiTokens.dockShadow,
               ),
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
@@ -485,16 +485,16 @@ class FloatingCappuccinoDock extends StatelessWidget {
                                       height: medallionSize,
                                       decoration: const BoxDecoration(
                                         color:
-                                            BitcoinBabiesTokens.accentBitcoin,
+                                            KijijiTokens.accentBitcoin,
                                         shape: BoxShape.circle,
                                         boxShadow:
-                                            BitcoinBabiesTokens.medallionShadow,
+                                            KijijiTokens.medallionShadow,
                                       ),
                                       alignment: Alignment.center,
                                       child: buildTabOutlinedIcon(
                                         tab: tab,
                                         // Strict DESIGN.md invariant: #1E1512 dark espresso on #F7931A orange!
-                                        color: BitcoinBabiesTokens
+                                        color: KijijiTokens
                                             .surfaceEspresso,
                                         size: iconSize,
                                       ),
@@ -506,7 +506,7 @@ class FloatingCappuccinoDock extends StatelessWidget {
                                     child: Center(
                                       child: buildTabOutlinedIcon(
                                         tab: tab,
-                                        color: BitcoinBabiesTokens
+                                        color: KijijiTokens
                                             .dockIconInactive,
                                         size: iconSize,
                                       ),
@@ -527,7 +527,7 @@ class FloatingCappuccinoDock extends StatelessWidget {
                                             ? FontWeight.w800
                                             : FontWeight.w600,
                                         color:
-                                            BitcoinBabiesTokens.surfaceEspresso,
+                                            KijijiTokens.surfaceEspresso,
                                       ),
                                     ),
                                   ),
@@ -569,18 +569,18 @@ class DesktopMasterSidebar extends StatelessWidget {
       key: const Key('desktop_sidebar'),
       width: 236,
       child: Material(
-        color: BitcoinBabiesTokens.surfaceCardWhite,
+        color: KijijiTokens.surfaceCardWhite,
         child: Column(
           children: <Widget>[
             Container(
               width: double.infinity,
               padding: const EdgeInsets.fromLTRB(18, 22, 18, 18),
-              color: BitcoinBabiesTokens.surfaceEspresso,
+              color: KijijiTokens.surfaceEspresso,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   const Text(
-                    'Bitcoin Babies',
+                    'Kijiji',
                     style: TextStyle(
                       color: Color(0xFFFFFFFF),
                       fontSize: 16,
@@ -591,7 +591,7 @@ class DesktopMasterSidebar extends StatelessWidget {
                   Text(
                     communityShortName,
                     style: const TextStyle(
-                      color: BitcoinBabiesTokens.accentBitcoin,
+                      color: KijijiTokens.accentBitcoin,
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
                     ),
@@ -614,13 +614,13 @@ class DesktopMasterSidebar extends StatelessWidget {
                         borderRadius: BorderRadius.circular(14),
                       ),
                       selected: selected,
-                      selectedTileColor: BitcoinBabiesTokens.surfaceCappuccino
+                      selectedTileColor: KijijiTokens.surfaceCappuccino
                           .withValues(alpha: 0.55),
                       leading: buildTabOutlinedIcon(
                         tab: tab,
                         color: selected
-                            ? BitcoinBabiesTokens.surfaceEspresso
-                            : BitcoinBabiesTokens.dockIconInactive,
+                            ? KijijiTokens.surfaceEspresso
+                            : KijijiTokens.dockIconInactive,
                         size: 21,
                       ),
                       title: Text(
@@ -628,7 +628,7 @@ class DesktopMasterSidebar extends StatelessWidget {
                         style: TextStyle(
                           fontWeight:
                               selected ? FontWeight.w800 : FontWeight.w600,
-                          color: BitcoinBabiesTokens.inkPrimary,
+                          color: KijijiTokens.inkPrimary,
                         ),
                       ),
                       onTap: () => onSelectTab(tab),
@@ -643,14 +643,14 @@ class DesktopMasterSidebar extends StatelessWidget {
               enabled: true,
               leading: const HandsawIcon(
                 size: 20,
-                color: BitcoinBabiesTokens.inkSecondary,
+                color: KijijiTokens.inkSecondary,
               ),
               title: const Text(
                 'Workshop · Preview',
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
-                  color: BitcoinBabiesTokens.inkSecondary,
+                  color: KijijiTokens.inkSecondary,
                 ),
               ),
               onTap: () => onSelectTab(AppTab.workshop),
@@ -680,10 +680,10 @@ class EspressoActionPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final Color bg = isPrimary
-        ? BitcoinBabiesTokens.accentBitcoin
-        : BitcoinBabiesTokens.surfaceEspressoElevated;
+        ? KijijiTokens.accentBitcoin
+        : KijijiTokens.surfaceEspressoElevated;
     final Color fg = isPrimary
-        ? BitcoinBabiesTokens.surfaceEspresso
+        ? KijijiTokens.surfaceEspresso
         : const Color(0xFFFFFFFF);
 
     return Material(

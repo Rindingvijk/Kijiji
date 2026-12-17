@@ -992,7 +992,7 @@ mod tests {
         );
         assert_eq!(
             snap["wallet"]["community_name"],
-            "Bitcoin Babies · Kimbo, Ruiru"
+            "Kijiji Community"
         );
         assert_eq!(snap["wallet"]["city_weather_code"], "rainy");
         assert_eq!(snap["wallet"]["activities"].as_array().unwrap().len(), 0);
@@ -1636,7 +1636,7 @@ mod tests {
         assert_eq!(null_dms["status"], "err");
         assert_eq!(null_dms["error"]["code"], "KEYSTORE_UNAVAILABLE");
 
-        // Live native handle returns seeded Kimbo community & empty volatile DM list
+        // Live native handle returns seeded Kijiji community & empty volatile DM list
         let handle = pca_runtime_new(0);
         assert!(!handle.is_null());
 
@@ -1647,8 +1647,8 @@ mod tests {
             ))
         };
         assert_eq!(prof["status"], "ok");
-        assert_eq!(prof["active_community"]["community_id"], "kimbo-ruiru");
-        assert_eq!(prof["active_community"]["lnurl_domain"], "kijiji.app");
+        assert_eq!(prof["active_community"]["community_id"], "kijiji-local");
+        assert_eq!(prof["active_community"]["lnurl_domain"], "rindingvijk.com");
         assert_eq!(prof["personal_profile"]["address_state"], "UNCLAIMED");
         assert_eq!(prof["shop_profile"]["address_state"], "UNCLAIMED");
         assert_eq!(prof["communities"].as_array().unwrap().len(), 1);
@@ -1871,7 +1871,7 @@ mod tests {
         );
         assert_eq!(
             prof_active["shop_profile"]["lud16"],
-            "kibera_stall@kijiji.app"
+            "kibera_stall@rindingvijk.com"
         );
 
         // 5. Once Shop is Active: Shop words, active Shop handle rename, and Shop BYO are gated by SHOP PIN!
@@ -1947,7 +1947,7 @@ mod tests {
         };
         assert_eq!(byo_ok["status"], "ok");
 
-        // Revert Shop BYO back to prior community handle ("kibera_stall_v2@kijiji.app") with 72h anti-swap stamp!
+        // Revert Shop BYO back to prior community handle ("kibera_stall_v2@rindingvijk.com") with 72h anti-swap stamp!
         let reset_shop_cmd = CString::new(
             r#"{"command":"reset_to_community_lightning_address","slot":"shop"}"#,
         )
@@ -1963,7 +1963,7 @@ mod tests {
         let reset_payload: serde_json::Value =
             serde_json::from_str(reset_shop["message"].as_str().unwrap()).unwrap();
         assert_eq!(reset_payload["state"], "ACTIVE_SPARK_BOUND");
-        assert_eq!(reset_payload["lud16"], "kibera_stall_v2@kijiji.app");
+        assert_eq!(reset_payload["lud16"], "kibera_stall_v2@rindingvijk.com");
         assert_eq!(reset_payload["payout_target_changed_recently"], true);
 
         unsafe { pca_runtime_drop(handle) };

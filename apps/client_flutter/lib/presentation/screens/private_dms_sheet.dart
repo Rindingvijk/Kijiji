@@ -190,13 +190,13 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
         width: 36,
         height: 36,
         decoration: BoxDecoration(
-          color: BitcoinBabiesTokens.surfaceEspresso,
+          color: KijijiTokens.surfaceEspresso,
           borderRadius: BorderRadius.circular(12),
         ),
         child: const Icon(
           Icons.lock_outline,
           size: 19,
-          color: BitcoinBabiesTokens.accentBitcoin,
+          color: KijijiTokens.accentBitcoin,
         ),
       ),
       title: 'Private Messages',
@@ -214,7 +214,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                 hintText: 'Write a private message…',
                 isDense: true,
                 filled: true,
-                fillColor: BitcoinBabiesTokens.surfacePaper,
+                fillColor: KijijiTokens.surfacePaper,
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(14),
                   borderSide: BorderSide.none,
@@ -243,7 +243,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
             key: const Key('dm_nip17_badge'),
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.statusPositiveTint,
+              color: KijijiTokens.statusPositiveTint,
               borderRadius: BorderRadius.circular(999),
             ),
             child: const Row(
@@ -252,7 +252,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                 Icon(
                   Icons.verified_user_outlined,
                   size: 14,
-                  color: BitcoinBabiesTokens.statusPositive,
+                  color: KijijiTokens.statusPositive,
                 ),
                 SizedBox(width: 6),
                 Flexible(
@@ -263,7 +263,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.statusPositive,
+                      color: KijijiTokens.statusPositive,
                     ),
                   ),
                 ),
@@ -279,20 +279,20 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
               width: double.infinity,
               padding: const EdgeInsets.all(11),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.surfacePaper,
+                color: KijijiTokens.surfacePaper,
                 borderRadius: BorderRadius.circular(14),
               ),
               child: Row(
                 children: <Widget>[
                   CircleAvatar(
                     radius: 17,
-                    backgroundColor: BitcoinBabiesTokens.surfaceSunGold,
+                    backgroundColor: KijijiTokens.surfaceSunGold,
                     child: Text(
                       selectedPeer?.initials ?? 'NB',
                       style: const TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.surfaceEspresso,
+                        color: KijijiTokens.surfaceEspresso,
                       ),
                     ),
                   ),
@@ -308,7 +308,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                           style: const TextStyle(
                             fontSize: 13.5,
                             fontWeight: FontWeight.w800,
-                            color: BitcoinBabiesTokens.inkPrimary,
+                            color: KijijiTokens.inkPrimary,
                           ),
                         ),
                         if (selectedPeer?.roleBadge != null)
@@ -316,7 +316,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                             selectedPeer!.roleBadge,
                             style: const TextStyle(
                               fontSize: 11,
-                              color: BitcoinBabiesTokens.inkSecondary,
+                              color: KijijiTokens.inkSecondary,
                             ),
                           ),
                       ],
@@ -332,7 +332,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                 fontSize: 10.5,
                 fontWeight: FontWeight.w800,
                 letterSpacing: 0.7,
-                color: BitcoinBabiesTokens.inkMuted,
+                color: KijijiTokens.inkMuted,
               ),
             ),
             const SizedBox(height: 6),
@@ -350,8 +350,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                         style: const TextStyle(fontSize: 11.5),
                       ),
                       selected: selected,
-                      selectedColor: BitcoinBabiesTokens.surfaceSunGold,
-                      backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                      selectedColor: KijijiTokens.surfaceSunGold,
+                      backgroundColor: KijijiTokens.surfacePaper,
                       side: BorderSide.none,
                       onSelected: (_) => setState(() {
                         _selectedPeerPubkey = peer.pubkey;
@@ -373,7 +373,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
             constraints: const BoxConstraints(minHeight: 110),
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfaceEditorialTint,
+              color: KijijiTokens.surfaceEditorialTint,
               borderRadius: BorderRadius.circular(18),
             ),
             child: messages.isEmpty
@@ -385,7 +385,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                         textAlign: TextAlign.center,
                         style: const TextStyle(
                           fontSize: 12.5,
-                          color: BitcoinBabiesTokens.inkSecondary,
+                          color: KijijiTokens.inkSecondary,
                         ),
                       ),
                     ),
@@ -414,7 +414,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
               width: double.infinity,
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.statusDangerTint,
+                color: KijijiTokens.statusDangerTint,
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Column(
@@ -425,7 +425,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                     style: const TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
-                      color: BitcoinBabiesTokens.statusDanger,
+                      color: KijijiTokens.statusDanger,
                     ),
                   ),
                   if (_errorTraceId != null &&
@@ -439,7 +439,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                         style: const TextStyle(
                           fontSize: 11,
                           fontFamily: 'monospace',
-                          color: BitcoinBabiesTokens.inkSecondary,
+                          color: KijijiTokens.inkSecondary,
                         ),
                       ),
                     ),
@@ -465,8 +465,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
         constraints: const BoxConstraints(maxWidth: 260),
         decoration: BoxDecoration(
           color: msg.isOutgoing
-              ? BitcoinBabiesTokens.surfaceEspresso
-              : BitcoinBabiesTokens.surfacePaper,
+              ? KijijiTokens.surfaceEspresso
+              : KijijiTokens.surfacePaper,
           borderRadius: BorderRadius.circular(16),
         ),
         child: Column(
@@ -478,7 +478,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                 fontSize: 13,
                 color: msg.isOutgoing
                     ? const Color(0xFFFFFFFF)
-                    : BitcoinBabiesTokens.inkPrimary,
+                    : KijijiTokens.inkPrimary,
               ),
             ),
             const SizedBox(height: 4),
@@ -487,8 +487,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
               style: TextStyle(
                 fontSize: 10,
                 color: msg.isOutgoing
-                    ? BitcoinBabiesTokens.inkOnEspressoMuted
-                    : BitcoinBabiesTokens.inkMuted,
+                    ? KijijiTokens.inkOnEspressoMuted
+                    : KijijiTokens.inkMuted,
               ),
             ),
           ],
@@ -520,7 +520,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
           constraints: const BoxConstraints(maxWidth: 272),
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.surfaceEspresso,
+            color: KijijiTokens.surfaceEspresso,
             borderRadius: BorderRadius.circular(18),
           ),
           child: Column(
@@ -531,7 +531,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                   Icon(
                     Icons.bolt_outlined,
                     size: 16,
-                    color: BitcoinBabiesTokens.accentBitcoin,
+                    color: KijijiTokens.accentBitcoin,
                   ),
                   SizedBox(width: 5),
                   Expanded(
@@ -542,7 +542,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.inkOnEspresso,
+                        color: KijijiTokens.inkOnEspresso,
                       ),
                     ),
                   ),
@@ -560,7 +560,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                         fontSize: 18,
                         fontWeight: FontWeight.w800,
                         color: Color(0xFFFFFFFF),
-                        fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                        fontFeatures: KijijiTokens.tabularFigures,
                       ),
                     ),
                     const SizedBox(height: 2),
@@ -570,8 +570,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                       style: const TextStyle(
                         fontSize: 11.5,
                         fontWeight: FontWeight.w700,
-                        color: BitcoinBabiesTokens.inkOnEspressoMuted,
-                        fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                        color: KijijiTokens.inkOnEspressoMuted,
+                        fontFeatures: KijijiTokens.tabularFigures,
                       ),
                     ),
                   ],
@@ -586,7 +586,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     fontSize: 12,
-                    color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                    color: KijijiTokens.inkOnEspressoMuted,
                   ),
                 ),
               ],
@@ -603,10 +603,10 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                   style: OutlinedButton.styleFrom(
                     foregroundColor: const Color(0xFFFFFFFF),
                     side: const BorderSide(
-                      color: BitcoinBabiesTokens.surfaceEspressoElevated,
+                      color: KijijiTokens.surfaceEspressoElevated,
                     ),
                     backgroundColor:
-                        BitcoinBabiesTokens.surfaceEspressoElevated,
+                        KijijiTokens.surfaceEspressoElevated,
                     minimumSize: const Size(double.infinity, 44),
                   ),
                   icon: Icon(
@@ -621,7 +621,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                 '${msg.timestampLabel} · ${msg.protocolLabel}',
                 style: const TextStyle(
                   fontSize: 10,
-                  color: BitcoinBabiesTokens.inkOnEspressoMuted,
+                  color: KijijiTokens.inkOnEspressoMuted,
                 ),
               ),
             ],
@@ -645,9 +645,9 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
           margin: const EdgeInsets.only(bottom: 10),
           constraints: const BoxConstraints(maxWidth: 272),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.surfaceCardWhite,
+            color: KijijiTokens.surfaceCardWhite,
             borderRadius: BorderRadius.circular(18),
-            boxShadow: BitcoinBabiesTokens.cardShadow,
+            boxShadow: KijijiTokens.cardShadow,
           ),
           clipBehavior: Clip.antiAlias,
           child: IntrinsicHeight(
@@ -656,7 +656,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
               children: <Widget>[
                 const SizedBox(
                   width: 3,
-                  child: ColoredBox(color: BitcoinBabiesTokens.accentBitcoin),
+                  child: ColoredBox(color: KijijiTokens.accentBitcoin),
                 ),
                 Expanded(
                   child: Padding(
@@ -669,7 +669,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                             Icon(
                               Icons.bolt_outlined,
                               size: 16,
-                              color: BitcoinBabiesTokens.accentBitcoin,
+                              color: KijijiTokens.accentBitcoin,
                             ),
                             SizedBox(width: 5),
                             Expanded(
@@ -680,7 +680,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                                 style: TextStyle(
                                   fontSize: 12,
                                   fontWeight: FontWeight.w800,
-                                  color: BitcoinBabiesTokens.inkPrimary,
+                                  color: KijijiTokens.inkPrimary,
                                 ),
                               ),
                             ),
@@ -696,7 +696,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                               ),
                               padding: const EdgeInsets.all(9),
                               decoration: BoxDecoration(
-                                color: BitcoinBabiesTokens.statusCautionTint,
+                                color: KijijiTokens.statusCautionTint,
                                 borderRadius: BorderRadius.circular(12),
                               ),
                               child: const Row(
@@ -705,7 +705,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                                   Icon(
                                     Icons.warning_amber_outlined,
                                     size: 16,
-                                    color: BitcoinBabiesTokens.statusCaution,
+                                    color: KijijiTokens.statusCaution,
                                   ),
                                   SizedBox(width: 6),
                                   Expanded(
@@ -716,7 +716,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                                         height: 1.32,
                                         fontWeight: FontWeight.w700,
                                         color:
-                                            BitcoinBabiesTokens.statusCaution,
+                                            KijijiTokens.statusCaution,
                                       ),
                                     ),
                                   ),
@@ -733,7 +733,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                             vertical: 10,
                           ),
                           decoration: BoxDecoration(
-                            color: BitcoinBabiesTokens.surfacePaper,
+                            color: KijijiTokens.surfacePaper,
                             borderRadius: BorderRadius.circular(12),
                           ),
                           child: Directionality(
@@ -746,9 +746,9 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                                   style: const TextStyle(
                                     fontSize: 18,
                                     fontWeight: FontWeight.w800,
-                                    color: BitcoinBabiesTokens.inkPrimary,
+                                    color: KijijiTokens.inkPrimary,
                                     fontFeatures:
-                                        BitcoinBabiesTokens.tabularFigures,
+                                        KijijiTokens.tabularFigures,
                                   ),
                                 ),
                                 const SizedBox(height: 3),
@@ -757,7 +757,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                                     const Icon(
                                       Icons.verified_outlined,
                                       size: 13,
-                                      color: BitcoinBabiesTokens.statusPositive,
+                                      color: KijijiTokens.statusPositive,
                                     ),
                                     const SizedBox(width: 4),
                                     Expanded(
@@ -771,9 +771,9 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                                         style: const TextStyle(
                                           fontSize: 11.5,
                                           fontWeight: FontWeight.w700,
-                                          color: BitcoinBabiesTokens
+                                          color: KijijiTokens
                                               .statusPositive,
-                                          fontFeatures: BitcoinBabiesTokens
+                                          fontFeatures: KijijiTokens
                                               .tabularFigures,
                                         ),
                                       ),
@@ -793,7 +793,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontSize: 12.5,
-                              color: BitcoinBabiesTokens.inkSecondary,
+                              color: KijijiTokens.inkSecondary,
                             ),
                           ),
                         ],
@@ -807,7 +807,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                               vertical: 10,
                             ),
                             decoration: BoxDecoration(
-                              color: BitcoinBabiesTokens.statusPositiveTint,
+                              color: KijijiTokens.statusPositiveTint,
                               borderRadius: BorderRadius.circular(999),
                             ),
                             child: const Row(
@@ -816,7 +816,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                                 Icon(
                                   Icons.check_circle_outline,
                                   size: 16,
-                                  color: BitcoinBabiesTokens.statusPositive,
+                                  color: KijijiTokens.statusPositive,
                                 ),
                                 SizedBox(width: 6),
                                 Text(
@@ -824,7 +824,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                                   style: TextStyle(
                                     fontSize: 13,
                                     fontWeight: FontWeight.w800,
-                                    color: BitcoinBabiesTokens.statusPositive,
+                                    color: KijijiTokens.statusPositive,
                                   ),
                                 ),
                               ],
@@ -838,9 +838,9 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                               onPressed: () => _payIncomingRequest(msg, parsed),
                               style: FilledButton.styleFrom(
                                 backgroundColor:
-                                    BitcoinBabiesTokens.accentBitcoin,
+                                    KijijiTokens.accentBitcoin,
                                 foregroundColor:
-                                    BitcoinBabiesTokens.surfaceEspresso,
+                                    KijijiTokens.surfaceEspresso,
                                 minimumSize: const Size(double.infinity, 44),
                                 textStyle: const TextStyle(
                                   fontSize: 13.5,
@@ -855,7 +855,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                           '${msg.timestampLabel} · ${msg.protocolLabel}',
                           style: const TextStyle(
                             fontSize: 10,
-                            color: BitcoinBabiesTokens.inkMuted,
+                            color: KijijiTokens.inkMuted,
                           ),
                         ),
                       ],

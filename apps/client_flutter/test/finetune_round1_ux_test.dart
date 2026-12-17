@@ -395,7 +395,7 @@ void main() {
     );
     expect(find.text('Switch to Kilifi Circular Economy?'), findsOneWidget);
 
-    // Tap "Switch with Invite Code" -> opens CommunityRelaysPage pre-filled with KIMBO-KILIFI-2026!
+    // Tap "Switch with Invite Code" -> opens CommunityRelaysPage pre-filled with KIJIJI-KILIFI-2026!
     await tester.ensureVisible(find.byKey(const Key('organic_switch_open_btn')));
     await tester.tap(find.byKey(const Key('organic_switch_open_btn')));
     await tester.pumpAndSettle();
@@ -404,7 +404,7 @@ void main() {
     final TextField inviteField = tester.widget<TextField>(
       find.byKey(const Key('community_invite_code_input')),
     );
-    expect(inviteField.controller?.text, equals('KIMBO-KILIFI-2026'));
+    expect(inviteField.controller?.text, equals('KIJIJI-KILIFI-2026'));
 
     // Tap Switch Community -> switches atomically to Kilifi Circular Economy!
     await tester.ensureVisible(find.byKey(const Key('community_join_btn')));
@@ -451,7 +451,7 @@ void main() {
         clip.borderRadius,
         equals(
           const BorderRadius.vertical(
-            top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+            top: Radius.circular(KijijiTokens.sheetTopRadius),
           ),
         ),
       );
@@ -697,7 +697,7 @@ void main() {
     );
     // Legacy `?inv=` URL query injection MUST be ignored fail-closed!
     final Uri legacyInjectedUri = Uri.parse(
-      'https://pay.kimbo.example/?pos_display=$validPosToken&shop=Attacker&currency=KES&sats=3500&fiat=350&inv=$valid3500Inv',
+      'https://pay.kijiji.example/?pos_display=$validPosToken&shop=Attacker&currency=KES&sats=3500&fiat=350&inv=$valid3500Inv',
     );
     final InMemoryPosDisplaySessionClient emptyClient =
         InMemoryPosDisplaySessionClient();
@@ -732,7 +732,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
     final Uri standaloneUri = Uri.parse(
-      'https://pay.kimbo.example/?pos_display=$validPosToken',
+      'https://pay.kijiji.example/?pos_display=$validPosToken',
     );
     await tester.pumpWidget(
       buildRootAppForUri(
@@ -764,7 +764,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
     final Uri badTokenUri = Uri.parse(
-      'https://pay.kimbo.example/?pos_display=bad!',
+      'https://pay.kijiji.example/?pos_display=bad!',
     );
     await tester.pumpWidget(
       buildRootAppForUri(
@@ -1184,7 +1184,7 @@ void main() {
     // Un-checksummed legacy string MUST be rejected fail-closed!
     expect(decodeMainnetBolt11Sats('lnbc35000n1pqpzry9x8gf2tvdw0s'), isNull);
 
-    // Non-https baseOrigin in buildPosDisplayShareUrl falls back to https://pay.kimbo.example
+    // Non-https baseOrigin in buildPosDisplayShareUrl falls back to https://pay.kijiji.example
     // and emits STRICTLY token-only `?pos_display=pos_<32hex>` (`SEC-P4S6-SPEC-05`)
     final FakeAppRuntimeFacade shareFacade = FakeAppRuntimeFacade(
       walletBackupState: WalletBackupState.active,
@@ -1195,11 +1195,11 @@ void main() {
         shareFacade.buildPosDisplayShareUrl(baseOrigin: 'javascript:alert(1)');
     expect(
       fallbackHttpUrl,
-      matches(RegExp(r'^https://pay\.kimbo\.example/\?pos_display=pos_[0-9a-f]{32}$')),
+      matches(RegExp(r'^https://pay\.kijiji\.example/\?pos_display=pos_[0-9a-f]{32}$')),
     );
     expect(
       fallbackJsUrl,
-      matches(RegExp(r'^https://pay\.kimbo\.example/\?pos_display=pos_[0-9a-f]{32}$')),
+      matches(RegExp(r'^https://pay\.kijiji\.example/\?pos_display=pos_[0-9a-f]{32}$')),
     );
     expect(fallbackHttpUrl, isNot(contains('inv=')));
     expect(fallbackHttpUrl, isNot(contains('sats=')));
@@ -1254,7 +1254,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.pumpWidget(
         buildRootAppForUri(
-          Uri.parse('https://pay.kimbo.example/?pos_display=$validTok'),
+          Uri.parse('https://pay.kijiji.example/?pos_display=$validTok'),
           isWeb: true,
           posSessionClient: badClient,
         ),
@@ -1275,7 +1275,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pumpWidget(
       buildRootAppForUri(
-        Uri.parse('https://pay.kimbo.example/?pos_display='),
+        Uri.parse('https://pay.kijiji.example/?pos_display='),
         isWeb: true,
         posSessionClient: unusedClient,
       ),
@@ -1295,7 +1295,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.pumpWidget(
         buildRootAppForUri(
-          Uri.parse('https://pay.kimbo.example/?pos_display=$invalidTok'),
+          Uri.parse('https://pay.kijiji.example/?pos_display=$invalidTok'),
           isWeb: true,
           posSessionClient: unusedClient,
         ),
@@ -1323,7 +1323,7 @@ void main() {
           );
     await tester.pumpWidget(
       buildRootAppForUri(
-        Uri.parse('https://pay.kimbo.example/?pos_display=$validTok'),
+        Uri.parse('https://pay.kijiji.example/?pos_display=$validTok'),
         isWeb: true,
         posSessionClient: sanitizedClient,
       ),
@@ -1406,7 +1406,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const Key('amount_sheet_recipient_input')),
-      'amina@kijiji.app',
+      'amina@rindingvijk.com',
     );
     await tester.tap(find.byKey(const Key('keypad_digit_5')));
     await tester.tap(find.byKey(const Key('keypad_digit_0')));
@@ -1472,7 +1472,7 @@ void main() {
   });
 
   testWidgets(
-      '13. CR-FT1-01 & SEC-FT1-06: non-Kilifi direct switch does NOT route to Kilifi, KILIFI-KIMBO-2026 previews Kimbo, and free-form memo "kilifi" never triggers switch prompt',
+      '13. CR-FT1-01 & SEC-FT1-06: non-Kilifi direct switch does NOT route to Kilifi, KILIFI-KIJIJI-2026 previews Kijiji Community, and free-form memo "kilifi" never triggers switch prompt',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
@@ -1483,16 +1483,16 @@ void main() {
       walletBackupState: WalletBackupState.active,
     );
 
-    // 1. KILIFI-KIMBO-2026 previews Bitcoin Babies · Kimbo, Ruiru (case-insensitive)
-    final CommunitySummaryModel kimboPreview =
-        facade.previewClosedCommunityByInvite('kilifi-kimbo-2026');
-    expect(kimboPreview.id, equals('kimbo_ruiru'));
-    expect(kimboPreview.name, equals('Bitcoin Babies · Kimbo, Ruiru'));
-    expect(kimboPreview.relayUrl, equals('wss://relay.kimbo.example'));
+    // 1. KILIFI-KIJIJI-2026 previews Kijiji Community (case-insensitive)
+    final CommunitySummaryModel localPreview =
+        facade.previewClosedCommunityByInvite('kilifi-kijiji-2026');
+    expect(localPreview.id, equals('kijiji-local'));
+    expect(localPreview.name, equals('Kijiji Community'));
+    expect(localPreview.relayUrl, equals('wss://relay.kijiji.example'));
 
-    // 2. Free-form memo "kilifi" when paying local Kimbo recipient NEVER triggers cross-community hint
+    // 2. Free-form memo "kilifi" when paying local recipient NEVER triggers cross-community hint
     final WalletOperationResult memoSend = facade.executeSendPayment(
-      'amina@kijiji.app',
+      'amina@rindingvijk.com',
       1000,
       memo: 'kilifi holiday savings',
     );
@@ -1502,7 +1502,7 @@ void main() {
     // 3. Direct detectCrossCommunitySwitchHint with allowDemoInviteCode: false omits demoInviteCode
     final CrossCommunitySwitchHint? liveStyleHint =
         AppRuntimeFacade.detectCrossCommunitySwitchHint(
-      activeCommunityId: 'kimbo_ruiru',
+      activeCommunityId: 'kijiji-local',
       target: 'mama.amina@kilifi.circular.example',
       allowDemoInviteCode: false,
     );
@@ -1550,14 +1550,14 @@ void main() {
     );
     await tester.pumpWidget(
       MaterialApp(
-        theme: buildBitcoinBabiesTheme(),
+        theme: buildKijijiTheme(),
         home: Scaffold(
           body: BitcoinAmountSheet(
             key: const ValueKey<String>('decimal_kes_sheet'),
             mode: BitcoinAmountSheetMode.marketPay,
             facade: decimalFacade,
             snapshot: decimalFacade.loadHomeSnapshot(),
-            recipientTarget: 'mamagrace@kijiji.app',
+            recipientTarget: 'mamagrace@rindingvijk.com',
             recipientDisplayName: 'Mama Grace',
           ),
         ),
@@ -1585,14 +1585,14 @@ void main() {
     );
     await tester.pumpWidget(
       MaterialApp(
-        theme: buildBitcoinBabiesTheme(),
+        theme: buildKijijiTheme(),
         home: Scaffold(
           body: BitcoinAmountSheet(
             key: const ValueKey<String>('insufficient_balance_sheet'),
             mode: BitcoinAmountSheetMode.marketPay,
             facade: lowBalFacade,
             snapshot: lowBalFacade.loadHomeSnapshot(),
-            recipientTarget: 'mamagrace@kijiji.app',
+            recipientTarget: 'mamagrace@rindingvijk.com',
             recipientDisplayName: 'Mama Grace',
             initialAmountSats: 2500,
           ),
@@ -1619,7 +1619,7 @@ void main() {
     );
     await tester.pumpWidget(
       MaterialApp(
-        theme: buildBitcoinBabiesTheme(),
+        theme: buildKijijiTheme(),
         home: Scaffold(
           body: BitcoinAmountSheet(
             key: const ValueKey<String>('stale_amber_sheet'),
@@ -1643,7 +1643,7 @@ void main() {
     );
     await tester.pumpWidget(
       MaterialApp(
-        theme: buildBitcoinBabiesTheme(),
+        theme: buildKijijiTheme(),
         home: Scaffold(
           body: BitcoinAmountSheet(
             key: const ValueKey<String>('suppressed_24h_sheet'),

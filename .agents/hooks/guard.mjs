@@ -74,7 +74,7 @@ export function globToRegExp(glob) {
   return new RegExp(alts.join("|"), "i");
 }
 
-// Explicit Tier-1 immutable globs per BOUNDED_CONTEXTS_AND_TIER_MAP.md §4 (evaluated BEFORE Tier 2/3)
+// Explicit Tier-1 immutable globs per BOUNDED_CONTEXTS_AND_TIER_MAP.md §4 & ADR-0006 §6.3 (evaluated BEFORE Tier 2/3)
 const TIER_1_EXPLICIT_GLOBS = [
   "AGENTS.md",
   "GEMINI.md",
@@ -96,6 +96,7 @@ const TIER_1_EXPLICIT_GLOBS = [
   "**/pubspec.lock",
   "pubspec.lock",
   "justfile",
+  "scripts/**",
   "crates/core-types/**",
   "crates/core-ports/**",
   "crates/core-protocol-engine/**",
@@ -120,8 +121,15 @@ const TIER_1_EXPLICIT_GLOBS = [
   "services/relay-server/src/tombstone_ledger.rs",
   "services/relay-server/src/sovereign_export.rs",
   "services/relay-server/src/live_revocation.rs",
+  "services/relay-server/src/auth_nip98.rs",
+  "services/relay-server/src/admin_api/**",
   "services/scan-worker/src/quarantine_gate.rs",
+  "apps/admin_web/**",
   "apps/client_flutter/android/**/security/**",
+  "apps/client_flutter/android/app/build.gradle.kts",
+  "apps/client_flutter/android/app/src/main/AndroidManifest.xml",
+  "apps/client_flutter/android/app/src/main/res/xml/network_security_config.xml",
+  "apps/client_flutter/ios/**",
   "apps/client_flutter/ios/**/Security/**",
   "apps/client_flutter/{linux,macos,windows}/**/security/**",
   "apps/client_flutter/macos/**/Security/**",
@@ -129,11 +137,15 @@ const TIER_1_EXPLICIT_GLOBS = [
   "apps/client_flutter/lib/core/security/**",
   "tests/neg_suites/**",
   "infra/{caddy,pdf-sandbox,seccomp}/**",
+  "infra/compose/otel-collector.yaml",
+  "infra/start9/**",
+  "infra/umbrel/**",
+  "docs-site/scripts/**",
   "docs/security/**",
   "docs/adr/ADR-*.md",
 ];
 
-// Explicit Tier-2 globs (narrow infra/compose/** per sec-phase3-gate.md §(d).1)
+// Explicit Tier-2 globs (narrow infra/compose/** per sec-phase3-gate.md §(d).1 + ADR-0006 §6.3)
 const TIER_2_GLOBS = [
   "crates/adapter-relay-sync/**",
   "crates/adapter-blossom-cache/**",
@@ -143,6 +155,7 @@ const TIER_2_GLOBS = [
   "crates/adapter-push-coalesce/**",
   "crates/adapter-local-index/**",
   "crates/adapter-ai-assistant/**",
+  "crates/adapter-receipt-printer/**",
   "crates/test-doubles/**",
   "crates/app-runtime/src/queries/**",
   "services/relay-server/src/ws_transport/**",
@@ -150,11 +163,12 @@ const TIER_2_GLOBS = [
   "services/scan-worker/src/queue/**",
   "services/rate-aggregator/**",
   "apps/client_flutter/lib/application/**",
+  "apps/client_flutter/lib/application/receipt_printer/**",
   "apps/client_flutter/lib/features/workshop/**",
   "infra/compose/**",
 ];
 
-// Explicit Tier-3 isolated leaf globs
+// Explicit Tier-3 isolated leaf globs (incl. ADR-0006 §6.3 docs-site content)
 const TIER_3_GLOBS = [
   "apps/client_flutter/lib/presentation/**",
   "apps/client_flutter/l10n/**",
@@ -162,6 +176,7 @@ const TIER_3_GLOBS = [
   "docs/design/**",
   "docs/qa/**",
   "docs/ops/**",
+  "docs-site/content/**",
 ];
 
 const TIER_1_REGEXES = TIER_1_EXPLICIT_GLOBS.map(globToRegExp);
@@ -237,7 +252,7 @@ export function evaluateHookPayload(payload, env = process.env) {
         {
           systemMessage: {
             systemMessage:
-              "Phase 5 Active (Phases 0–4 & ADR-0001..ADR-0005 Signed Off; Tier-1 HITL & Prod Go-Live Human-gated). Blast-Radius Default-Deny guard enabled (unmapped paths -> Tier 1 HITL_REQUIRED; zero deprecated .agents/workflows/**; <24KB rule cap; zero real secrets).",
+              "Phase 5 Active (Phases 0–4 & ADR-0001..ADR-0006 Signed Off; Tier-1 HITL & Prod Go-Live Human-gated). Blast-Radius Default-Deny guard enabled (unmapped paths -> Tier 1 HITL_REQUIRED; zero deprecated .agents/workflows/**; <24KB rule cap; zero real secrets).",
           },
         },
       ],

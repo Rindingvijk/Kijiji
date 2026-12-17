@@ -56,6 +56,7 @@ check-governance: test-hooks
     node --test scripts/check_spark_bitcoin_only.test.mjs
     node --test scripts/verify_reproducible_apk.test.mjs
     node scripts/verify_reproducible_apk.mjs --audit-static-only
+    node --test scripts/check_governance_ci.test.mjs
     node scripts/check_governance_ci.mjs
 
 # Run Stage 6 dual-storage parity & rollback drill (SQLite WAL + live PostgreSQL 16+; NOT part of offline verify-r3-gate)

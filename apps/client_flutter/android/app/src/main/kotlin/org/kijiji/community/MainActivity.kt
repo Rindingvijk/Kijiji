@@ -1,9 +1,9 @@
-package org.bitcoinbabies.community
+package org.kijiji.community
 
 import android.os.Bundle
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
-import org.bitcoinbabies.community.security.ScreenSecurityGuard
+import org.kijiji.community.security.ScreenSecurityGuard
 
 class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {

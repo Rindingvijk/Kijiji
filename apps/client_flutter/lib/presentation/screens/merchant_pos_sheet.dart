@@ -90,7 +90,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
           style: const TextStyle(
             fontSize: 11,
             fontFamily: 'monospace',
-            color: BitcoinBabiesTokens.inkSecondary,
+            color: KijijiTokens.inkSecondary,
           ),
         ),
       ),
@@ -219,13 +219,13 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
         width: 38,
         height: 38,
         decoration: BoxDecoration(
-          color: BitcoinBabiesTokens.surfaceSunGold,
+          color: KijijiTokens.surfaceSunGold,
           borderRadius: BorderRadius.circular(12),
         ),
         child: const Icon(
           Icons.storefront_outlined,
           size: 20,
-          color: BitcoinBabiesTokens.surfaceEspresso,
+          color: KijijiTokens.surfaceEspresso,
         ),
       ),
       title: 'My Shop · ${widget.snapshot.shopName}',
@@ -239,7 +239,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
             key: const Key('shop_mgmt_profile_card'),
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfaceSunGold,
+              color: KijijiTokens.surfaceSunGold,
               borderRadius: BorderRadius.circular(18),
             ),
             child: Column(
@@ -250,7 +250,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                   style: TextStyle(
                     fontSize: 14.5,
                     fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.inkPrimary,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
                 const SizedBox(height: 4),
@@ -259,7 +259,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                   style: TextStyle(
                     fontSize: 12.5,
                     height: 1.35,
-                    color: BitcoinBabiesTokens.inkPrimary,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
                 if (widget.onEditShopProfile != null) ...<Widget>[
@@ -284,7 +284,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
             key: const Key('shop_mgmt_display_card'),
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfacePaper,
+              color: KijijiTokens.surfacePaper,
               borderRadius: BorderRadius.circular(18),
             ),
             child: Column(
@@ -295,7 +295,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                     Icon(
                       Icons.tv_outlined,
                       size: 19,
-                      color: BitcoinBabiesTokens.surfaceEspresso,
+                      color: KijijiTokens.surfaceEspresso,
                     ),
                     SizedBox(width: 8),
                     Expanded(
@@ -304,7 +304,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                         style: TextStyle(
                           fontSize: 14.5,
                           fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.inkPrimary,
+                          color: KijijiTokens.inkPrimary,
                         ),
                       ),
                     ),
@@ -316,7 +316,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                   style: TextStyle(
                     fontSize: 12,
                     height: 1.4,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -325,7 +325,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceCardWhite,
+                    color: KijijiTokens.surfaceCardWhite,
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Directionality(
@@ -338,7 +338,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                       style: const TextStyle(
                         fontSize: 11.5,
                         fontFamily: 'monospace',
-                        color: BitcoinBabiesTokens.inkSecondary,
+                        color: KijijiTokens.inkSecondary,
                       ),
                     ),
                   ),
@@ -405,7 +405,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
             key: const Key('shop_mgmt_staff_card'),
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfaceEditorialTint,
+              color: KijijiTokens.surfaceEditorialTint,
               borderRadius: BorderRadius.circular(18),
             ),
             child: Column(
@@ -416,7 +416,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                   style: TextStyle(
                     fontSize: 14.5,
                     fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.inkPrimary,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
                 const SizedBox(height: 4),
@@ -425,7 +425,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                   style: TextStyle(
                     fontSize: 12,
                     height: 1.4,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -445,7 +445,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                     width: double.infinity,
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
-                      color: BitcoinBabiesTokens.surfaceSunGold,
+                      color: KijijiTokens.surfaceSunGold,
                       borderRadius: BorderRadius.circular(14),
                     ),
                     child: Column(
@@ -457,7 +457,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                             fontSize: 10,
                             fontWeight: FontWeight.w800,
                             letterSpacing: 0.6,
-                            color: BitcoinBabiesTokens.inkSecondary,
+                            color: KijijiTokens.inkSecondary,
                           ),
                         ),
                         const SizedBox(height: 4),
@@ -470,7 +470,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                               fontSize: 15,
                               fontWeight: FontWeight.w800,
                               fontFamily: 'monospace',
-                              color: BitcoinBabiesTokens.inkPrimary,
+                              color: KijijiTokens.inkPrimary,
                             ),
                           ),
                         ),
@@ -489,7 +489,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                               labelText: 'Cashier Device Key (64-hex)',
                               hintText: 'Paste 64-char lowercase hex key',
                               filled: true,
-                              fillColor: BitcoinBabiesTokens.surfaceCardWhite,
+                              fillColor: KijijiTokens.surfaceCardWhite,
                               border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(12),
                                 borderSide: BorderSide.none,
@@ -522,8 +522,8 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
                       color: _staffStatusIsError
-                          ? BitcoinBabiesTokens.statusDangerTint
-                          : BitcoinBabiesTokens.statusPositiveTint,
+                          ? KijijiTokens.statusDangerTint
+                          : KijijiTokens.statusPositiveTint,
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Column(
@@ -535,8 +535,8 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                             fontSize: 12,
                             fontWeight: FontWeight.w700,
                             color: _staffStatusIsError
-                                ? BitcoinBabiesTokens.statusDanger
-                                : BitcoinBabiesTokens.statusPositive,
+                                ? KijijiTokens.statusDanger
+                                : KijijiTokens.statusPositive,
                           ),
                         ),
                         if (_staffStatusIsError)
@@ -555,7 +555,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                     fontSize: 10.5,
                     fontWeight: FontWeight.w800,
                     letterSpacing: 0.7,
-                    color: BitcoinBabiesTokens.inkMuted,
+                    color: KijijiTokens.inkMuted,
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -566,7 +566,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                       'No cashiers paired yet. Issue a 5-minute code above to add a receive-only till device.',
                       style: TextStyle(
                         fontSize: 12.5,
-                        color: BitcoinBabiesTokens.inkSecondary,
+                        color: KijijiTokens.inkSecondary,
                       ),
                     ),
                   )
@@ -580,7 +580,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                       margin: const EdgeInsets.only(bottom: 8),
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
-                        color: BitcoinBabiesTokens.surfaceCardWhite,
+                        color: KijijiTokens.surfaceCardWhite,
                         borderRadius: BorderRadius.circular(14),
                       ),
                       child: Row(
@@ -596,7 +596,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                                   style: const TextStyle(
                                     fontSize: 13.5,
                                     fontWeight: FontWeight.w800,
-                                    color: BitcoinBabiesTokens.inkPrimary,
+                                    color: KijijiTokens.inkPrimary,
                                   ),
                                 ),
                                 Text(
@@ -605,7 +605,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
                                     fontSize: 11.5,
-                                    color: BitcoinBabiesTokens.inkSecondary,
+                                    color: KijijiTokens.inkSecondary,
                                   ),
                                 ),
                               ],
@@ -622,7 +622,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                                 vertical: 5,
                               ),
                               decoration: BoxDecoration(
-                                color: BitcoinBabiesTokens.statusDangerTint,
+                                color: KijijiTokens.statusDangerTint,
                                 borderRadius: BorderRadius.circular(999),
                               ),
                               child: const Text(
@@ -630,7 +630,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                                 style: TextStyle(
                                   fontSize: 11.5,
                                   fontWeight: FontWeight.w800,
-                                  color: BitcoinBabiesTokens.statusDanger,
+                                  color: KijijiTokens.statusDanger,
                                 ),
                               ),
                             )
@@ -640,7 +640,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                               onPressed: () => _revokeStaff(member),
                               style: FilledButton.styleFrom(
                                 backgroundColor:
-                                    BitcoinBabiesTokens.statusDanger,
+                                    KijijiTokens.statusDanger,
                                 foregroundColor: const Color(0xFFFFFFFF),
                                 minimumSize: const Size(44, 34),
                                 padding: const EdgeInsets.symmetric(

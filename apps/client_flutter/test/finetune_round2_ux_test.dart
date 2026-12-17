@@ -12,7 +12,7 @@
 /// 6. `WEATHER-STABLE-01`: 0.0px header title shift & flush centerStart alignment across crossfade + 5s auto-revert
 /// 7. Market `kind: 30402` composer & cards: EXIF-strip + Remove zeroization, KES<->sats, optional category/discount,
 ///    reserved trust-word rejection, >1 BTC rejection, member vs verified badge exclusivity & Market Pay
-/// 8. Townsquare 2-way switch (`Kimbo, Ruiru | International`) + standalone DM button + scope-matched filters
+/// 8. Townsquare 2-way switch (`Local Hub | International`) + standalone DM button + scope-matched filters
 ///    (`All·Following·Trending·24h`) + DMs hiding all filters + `+` FAB -> New Chat (`PrivateDmsSheet`)
 /// 9. Wallet header polish: `"Self-Custody Bitcoin"` removed, eye aligned on same row as balance, `QR` -> Static LN QR
 /// 10. Edit Profile 2 consistent upload buttons + Settings collapsed `Advanced Wallet Settings` below Preferences
@@ -497,7 +497,7 @@ void main() {
 
       // 2. Lowercase Static Lightning Address URI (Byte mode due to `@` and lowercase)
       final QrMatrix? staticLn = QrCodeEncoder.tryEncode(
-        'lightning:mamagrace@kimbo.bitcoinbabies.org',
+        'lightning:mamagrace@rindingvijk.com',
       );
       expect(staticLn, isNotNull);
       expect(staticLn!.isAlphanumericMode, isFalse);
@@ -515,7 +515,7 @@ void main() {
 
       // 4. 450-byte UTF-8 Byte mode payload (exercises multi-block RS interleaving on V16/V17)
       final String byte450 =
-          'lightning:${'a' * 430}@kimbo.app';
+          'lightning:${'a' * 424}@rindingvijk.com';
       expect(utf8.encode(byte450).length, equals(450));
       final QrMatrix? byteQr = QrCodeEncoder.tryEncode(byte450);
       expect(byteQr, isNotNull);
@@ -858,8 +858,8 @@ void main() {
 
       // Strict lud16 validator parity with Rust validate_lud16_format
       expect(
-        AppRuntimeFacade.validateLud16FormatStrict('grace@kijiji.app'),
-        equals('grace@kijiji.app'),
+        AppRuntimeFacade.validateLud16FormatStrict('grace@rindingvijk.com'),
+        equals('grace@rindingvijk.com'),
       );
       expect(
         AppRuntimeFacade.validateLud16FormatStrict(
@@ -1153,7 +1153,7 @@ void main() {
         find.byKey(Key('market_product_discount_${published.id}')),
       );
       final BoxDecoration memberDec = memberPill.decoration! as BoxDecoration;
-      expect(memberDec.color, equals(BitcoinBabiesTokens.surfacePaper));
+      expect(memberDec.color, equals(KijijiTokens.surfacePaper));
       expect(memberDec.border, isNotNull);
 
       // Seeded verified merchant discount pill uses Sun-Gold exclusively
@@ -1162,7 +1162,7 @@ void main() {
       );
       final BoxDecoration verifiedDec =
           verifiedPill.decoration! as BoxDecoration;
-      expect(verifiedDec.color, equals(BitcoinBabiesTokens.surfaceSunGold));
+      expect(verifiedDec.color, equals(KijijiTokens.surfaceSunGold));
 
       // CR-FT2-06: Fiat leading-zero ("050" -> "50" KES) and sub-1-unit ("0.50" -> "5" SAT) canonicalization
       await tester.tap(find.byKey(const Key('primary_add_fab')));
@@ -1960,7 +1960,7 @@ void main() {
       );
       await tester.pumpWidget(
         MaterialApp(
-          theme: buildBitcoinBabiesTheme(),
+          theme: buildKijijiTheme(),
           home: Scaffold(
             body: SettingsTabBody(
               snapshot: webFacade.loadHomeSnapshot(),
@@ -2007,7 +2007,7 @@ void main() {
       );
       await tester.pumpWidget(
         MaterialApp(
-          theme: buildBitcoinBabiesTheme(),
+          theme: buildKijijiTheme(),
           home: Scaffold(
             body: MarketTabBody(
               section: MarketSection.products,

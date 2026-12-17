@@ -73,7 +73,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
             vertical: 4,
           ),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.surfaceEditorialTint,
+            color: KijijiTokens.surfaceEditorialTint,
             borderRadius: BorderRadius.circular(999),
           ),
           child: const Text(
@@ -82,7 +82,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
               fontSize: 10,
               fontWeight: FontWeight.w800,
               letterSpacing: 0.6,
-              color: BitcoinBabiesTokens.accentBitcoin,
+              color: KijijiTokens.accentBitcoin,
             ),
           ),
         ),
@@ -96,7 +96,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
             style: const TextStyle(
               fontSize: 18,
               fontWeight: FontWeight.w800,
-              color: BitcoinBabiesTokens.inkPrimary,
+              color: KijijiTokens.inkPrimary,
             ),
           ),
           const SizedBox(height: 4),
@@ -105,8 +105,8 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
             style: const TextStyle(
               fontSize: 12,
               fontWeight: FontWeight.w700,
-              color: BitcoinBabiesTokens.inkMuted,
-              fontFeatures: BitcoinBabiesTokens.tabularFigures,
+              color: KijijiTokens.inkMuted,
+              fontFeatures: KijijiTokens.tabularFigures,
             ),
           ),
           const SizedBox(height: 12),
@@ -116,7 +116,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
               width: double.infinity,
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.statusCautionTint,
+                color: KijijiTokens.statusCautionTint,
                 borderRadius: BorderRadius.circular(14),
               ),
               child: const Text(
@@ -124,7 +124,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w700,
-                  color: BitcoinBabiesTokens.statusCaution,
+                  color: KijijiTokens.statusCaution,
                 ),
               ),
             ),
@@ -141,7 +141,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.surfaceEditorialTint,
+                  color: KijijiTokens.surfaceEditorialTint,
                   borderRadius: BorderRadius.circular(16),
                 ),
                 child: Text(
@@ -152,7 +152,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                   style: const TextStyle(
                     fontSize: 13.5,
                     height: 1.5,
-                    color: BitcoinBabiesTokens.inkPrimary,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
               ),
@@ -163,7 +163,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                   width: double.infinity,
                   padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfacePaper,
+                    color: KijijiTokens.surfacePaper,
                     borderRadius: BorderRadius.circular(16),
                   ),
                   child: Column(
@@ -175,7 +175,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                           fontSize: 10.5,
                           fontWeight: FontWeight.w800,
                           letterSpacing: 0.6,
-                          color: BitcoinBabiesTokens.accentBitcoin,
+                          color: KijijiTokens.accentBitcoin,
                         ),
                       ),
                       const SizedBox(height: 6),
@@ -184,7 +184,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                         style: const TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.inkPrimary,
+                          color: KijijiTokens.inkPrimary,
                         ),
                       ),
                       const SizedBox(height: 10),
@@ -193,8 +193,8 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                           padding: const EdgeInsets.only(bottom: 8),
                           child: Material(
                             color: _selectedChoice == i
-                                ? BitcoinBabiesTokens.surfaceSunGold
-                                : BitcoinBabiesTokens.surfaceCardWhite,
+                                ? KijijiTokens.surfaceSunGold
+                                : KijijiTokens.surfaceCardWhite,
                             borderRadius: BorderRadius.circular(12),
                             child: InkWell(
                               key: Key('classroom_choice_$i'),
@@ -215,7 +215,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                                           ? Icons.radio_button_checked
                                           : Icons.radio_button_off,
                                       size: 18,
-                                      color: BitcoinBabiesTokens.surfaceEspresso,
+                                      color: KijijiTokens.surfaceEspresso,
                                     ),
                                     const SizedBox(width: 10),
                                     Expanded(
@@ -224,7 +224,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                                         style: const TextStyle(
                                           fontSize: 13,
                                           fontWeight: FontWeight.w600,
-                                          color: BitcoinBabiesTokens.inkPrimary,
+                                          color: KijijiTokens.inkPrimary,
                                         ),
                                       ),
                                     ),
@@ -241,7 +241,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                           margin: const EdgeInsets.only(bottom: 10),
                           padding: const EdgeInsets.all(10),
                           decoration: BoxDecoration(
-                            color: BitcoinBabiesTokens.statusDangerTint,
+                            color: KijijiTokens.statusDangerTint,
                             borderRadius: BorderRadius.circular(12),
                           ),
                           child: const Text(
@@ -249,7 +249,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                             style: TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w700,
-                              color: BitcoinBabiesTokens.statusDanger,
+                              color: KijijiTokens.statusDanger,
                             ),
                           ),
                         ),
@@ -260,7 +260,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                           width: double.infinity,
                           padding: const EdgeInsets.all(12),
                           decoration: BoxDecoration(
-                            color: BitcoinBabiesTokens.statusPositiveTint,
+                            color: KijijiTokens.statusPositiveTint,
                             borderRadius: BorderRadius.circular(12),
                           ),
                           child: Column(
@@ -271,7 +271,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                                 style: TextStyle(
                                   fontSize: 13.5,
                                   fontWeight: FontWeight.w800,
-                                  color: BitcoinBabiesTokens.statusPositive,
+                                  color: KijijiTokens.statusPositive,
                                 ),
                               ),
                               if (lesson.quizExplanation.isNotEmpty) ...<Widget>[
@@ -280,7 +280,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                                   lesson.quizExplanation,
                                   style: const TextStyle(
                                     fontSize: 12,
-                                    color: BitcoinBabiesTokens.inkPrimary,
+                                    color: KijijiTokens.inkPrimary,
                                   ),
                                 ),
                               ],

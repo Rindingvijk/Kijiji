@@ -102,7 +102,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
           style: const TextStyle(
             fontSize: 11,
             fontFamily: 'monospace',
-            color: BitcoinBabiesTokens.inkSecondary,
+            color: KijijiTokens.inkSecondary,
           ),
         ),
       ),
@@ -210,16 +210,16 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
         height: 36,
         decoration: BoxDecoration(
           color: _isUnlocked
-              ? BitcoinBabiesTokens.statusPositiveTint
-              : BitcoinBabiesTokens.surfaceSunGold,
+              ? KijijiTokens.statusPositiveTint
+              : KijijiTokens.surfaceSunGold,
           borderRadius: BorderRadius.circular(12),
         ),
         child: Icon(
           _isUnlocked ? Icons.verified_user_outlined : Icons.vpn_key_outlined,
           size: 19,
           color: _isUnlocked
-              ? BitcoinBabiesTokens.statusPositive
-              : BitcoinBabiesTokens.surfaceEspresso,
+              ? KijijiTokens.statusPositive
+              : KijijiTokens.surfaceEspresso,
         ),
       ),
       title: _isUnlocked
@@ -246,7 +246,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
             width: double.infinity,
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.statusDangerTint,
+              color: KijijiTokens.statusDangerTint,
               borderRadius: BorderRadius.circular(14),
             ),
             child: Column(
@@ -259,7 +259,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                   style: const TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.statusDanger,
+                    color: KijijiTokens.statusDanger,
                   ),
                 ),
                 _buildTraceIdLine(
@@ -288,7 +288,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
           width: double.infinity,
           padding: const EdgeInsets.all(11),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.statusCautionTint,
+            color: KijijiTokens.statusCautionTint,
             borderRadius: BorderRadius.circular(14),
           ),
           child: const Row(
@@ -296,7 +296,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
               Icon(
                 Icons.shield_outlined,
                 size: 18,
-                color: BitcoinBabiesTokens.statusCaution,
+                color: KijijiTokens.statusCaution,
               ),
               SizedBox(width: 8),
               Expanded(
@@ -305,7 +305,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.statusCaution,
+                    color: KijijiTokens.statusCaution,
                   ),
                 ),
               ),
@@ -333,7 +333,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                       vertical: 8,
                     ),
                     decoration: BoxDecoration(
-                      color: BitcoinBabiesTokens.surfacePaper,
+                      color: KijijiTokens.surfacePaper,
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Text(
@@ -344,8 +344,8 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                         fontSize: 12.5,
                         fontWeight: FontWeight.w800,
                         fontFamily: 'monospace',
-                        color: BitcoinBabiesTokens.inkPrimary,
-                        fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                        color: KijijiTokens.inkPrimary,
+                        fontFeatures: KijijiTokens.tabularFigures,
                       ),
                     ),
                   );
@@ -360,7 +360,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
             width: double.infinity,
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.statusDangerTint,
+              color: KijijiTokens.statusDangerTint,
               borderRadius: BorderRadius.circular(12),
             ),
             child: Column(
@@ -371,7 +371,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                   style: const TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.statusDanger,
+                    color: KijijiTokens.statusDanger,
                   ),
                 ),
                 _buildTraceIdLine(
@@ -403,7 +403,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
           'Confirm 3 words from your paper backup to activate sending and receiving Bitcoin.',
           style: TextStyle(
             fontSize: 13,
-            color: BitcoinBabiesTokens.inkSecondary,
+            color: KijijiTokens.inkSecondary,
           ),
         ),
         const SizedBox(height: 12),
@@ -414,7 +414,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
             margin: const EdgeInsets.only(bottom: 12),
             padding: const EdgeInsets.all(11),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.statusDangerTint,
+              color: KijijiTokens.statusDangerTint,
               borderRadius: BorderRadius.circular(12),
             ),
             child: Column(
@@ -425,7 +425,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                   style: const TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.statusDanger,
+                    color: KijijiTokens.statusDanger,
                   ),
                 ),
                 _buildTraceIdLine(
@@ -447,7 +447,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
               labelText: 'Word #${_quizIndices[i] + 1}',
               hintText: 'Enter word #${_quizIndices[i] + 1}',
               filled: true,
-              fillColor: BitcoinBabiesTokens.surfaceEditorialTint,
+              fillColor: KijijiTokens.surfaceEditorialTint,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(14),
                 borderSide: BorderSide.none,
@@ -491,14 +491,14 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
           width: double.infinity,
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: BitcoinBabiesTokens.statusPositiveTint,
+            color: KijijiTokens.statusPositiveTint,
             borderRadius: BorderRadius.circular(14),
           ),
           child: const Row(
             children: <Widget>[
               Icon(
                 Icons.check_circle_outline,
-                color: BitcoinBabiesTokens.statusPositive,
+                color: KijijiTokens.statusPositive,
                 size: 20,
               ),
               SizedBox(width: 8),
@@ -508,7 +508,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.statusPositive,
+                    color: KijijiTokens.statusPositive,
                   ),
                 ),
               ),
@@ -521,7 +521,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
           style: TextStyle(
             fontSize: 13.5,
             fontWeight: FontWeight.w800,
-            color: BitcoinBabiesTokens.inkPrimary,
+            color: KijijiTokens.inkPrimary,
           ),
         ),
         const SizedBox(height: 4),
@@ -529,7 +529,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
           'Encrypt your identity key with a passphrase for safe offline storage.',
           style: TextStyle(
             fontSize: 12,
-            color: BitcoinBabiesTokens.inkSecondary,
+            color: KijijiTokens.inkSecondary,
           ),
         ),
         const SizedBox(height: 10),
@@ -544,7 +544,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
             decoration: InputDecoration(
               labelText: 'Spend PIN (authorizes encrypted export)',
               filled: true,
-              fillColor: BitcoinBabiesTokens.surfaceEditorialTint,
+              fillColor: KijijiTokens.surfaceEditorialTint,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(14),
                 borderSide: BorderSide.none,
@@ -562,7 +562,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
           decoration: InputDecoration(
             labelText: 'Backup Passphrase (min 8 chars)',
             filled: true,
-            fillColor: BitcoinBabiesTokens.surfaceEditorialTint,
+            fillColor: KijijiTokens.surfaceEditorialTint,
             border: OutlineInputBorder(
               borderRadius: BorderRadius.circular(14),
               borderSide: BorderSide.none,
@@ -584,7 +584,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
             width: double.infinity,
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.statusDangerTint,
+              color: KijijiTokens.statusDangerTint,
               borderRadius: BorderRadius.circular(12),
             ),
             child: Column(
@@ -596,7 +596,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                   style: const TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.statusDanger,
+                    color: KijijiTokens.statusDanger,
                   ),
                 ),
                 _buildTraceIdLine(
@@ -613,7 +613,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
             width: double.infinity,
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfacePaper,
+              color: KijijiTokens.surfacePaper,
               borderRadius: BorderRadius.circular(12),
             ),
             child: Column(
@@ -627,7 +627,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                     style: const TextStyle(
                       fontSize: 11.5,
                       fontFamily: 'monospace',
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                     ),
                   ),
                 ),

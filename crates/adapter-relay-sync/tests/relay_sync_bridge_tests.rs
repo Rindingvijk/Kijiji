@@ -65,10 +65,10 @@ async fn app_runtime_relay_sync_bridge_transmits_posts_profiles_dms_and_zaps_wit
         .provision_native_account(rng.as_ref(), "333333", "t-nb-prov")
         .unwrap();
 
-    let canonical_wss = "wss://kimbo.bitcoinbabies.org";
-    let blossom_url = "https://media.kimbo.bitcoinbabies.org";
+    let canonical_wss = "wss://relay.kijiji.example";
+    let blossom_url = "https://media.kijiji.example";
     let cfg = RelayServerConfig {
-        community_slug: "kimbo-ruiru".to_string(),
+        community_slug: "kijiji-local".to_string(),
         boot: RelayBootConfig {
             require_relay_membership: true,
             nip42_enforce_read: true,
@@ -85,7 +85,7 @@ async fn app_runtime_relay_sync_bridge_transmits_posts_profiles_dms_and_zaps_wit
         enforce_blossom_host_header: false,
         allow_shop_manager_in_merchants: true,
         directory_card: DirectoryCard7Fields {
-            name: "Bitcoin Babies Kimbo".to_string(),
+            name: "Kijiji Community".to_string(),
             welcome_summary: "Closed Bitcoin circular economy community.".to_string(),
             approx_member_count: 150,
             verified_merchant_count: 18,
@@ -95,8 +95,8 @@ async fn app_runtime_relay_sync_bridge_transmits_posts_profiles_dms_and_zaps_wit
         },
         lnurl_profile: Some(CommunityLnurlProfileV1 {
             mode: CommunityLnurlMode::SelfHostedCommunityLnurl,
-            lnurl_domain: "kimbo.bitcoinbabies.org".to_string(),
-            nip05_domain: Some("kimbo.bitcoinbabies.org".to_string()),
+            lnurl_domain: "relay.kijiji.example".to_string(),
+            nip05_domain: Some("relay.kijiji.example".to_string()),
             authoritative_lnurl_nostr_pubkey: lnurl_signer.nostr_pubkey_hex64().to_string(),
             zap_receipt_publisher_pubkey: Some(lnurl_signer.nostr_pubkey_hex64().to_string()),
             expose_public_nip05: false,
@@ -152,7 +152,7 @@ async fn app_runtime_relay_sync_bridge_transmits_posts_profiles_dms_and_zaps_wit
             about: "Kimbo Savings Circle Coordinator".to_string(),
             picture_url: Some(format!("{blossom_url}/blossom/{}", "a".repeat(64))),
             banner_url: None,
-            website: Some("https://kimbo.bitcoinbabies.org/grace".to_string()),
+            website: Some("https://relay.kijiji.example/grace".to_string()),
             neighborhood_label: Some("Kimbo Center, Ruiru".to_string()),
             linked_shop_pubkey: None,
             linked_owner_pubkey: None,
@@ -399,7 +399,7 @@ async fn app_runtime_relay_sync_bridge_transmits_posts_profiles_dms_and_zaps_wit
 async fn app_runtime_relay_sync_bridge_live_mid_stream_neg13_closed_before_event_on_revocation() {
     let rng = Arc::new(SeededDeterministicRng::new(1313));
     let clock = Arc::new(VirtualClock::new(1_700_550_000));
-    let canonical_wss = "wss://kimbo.bitcoinbabies.org";
+    let canonical_wss = "wss://relay.kijiji.example";
 
     let owner_vault = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-n13-own").unwrap();
     let mother_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
@@ -408,7 +408,7 @@ async fn app_runtime_relay_sync_bridge_live_mid_stream_neg13_closed_before_event
         .unwrap();
 
     let cfg = RelayServerConfig {
-        community_slug: "kimbo-ruiru".to_string(),
+        community_slug: "kijiji-local".to_string(),
         boot: RelayBootConfig {
             require_relay_membership: true,
             nip42_enforce_read: true,
@@ -418,14 +418,14 @@ async fn app_runtime_relay_sync_bridge_live_mid_stream_neg13_closed_before_event
             rate_limiter_enabled: true,
             owner_pubkey_hex64: owner_vault.nostr_pubkey_hex64().to_string(),
         },
-        blossom_url: "https://media.kimbo.bitcoinbabies.org".to_string(),
+        blossom_url: "https://media.kijiji.example".to_string(),
         max_connections_per_pubkey: 5,
         events_per_minute_per_pubkey: 60,
         pre_auth_timeout_secs: 15,
         enforce_blossom_host_header: false,
         allow_shop_manager_in_merchants: true,
         directory_card: DirectoryCard7Fields {
-            name: "Bitcoin Babies Kimbo".to_string(),
+            name: "Kijiji Community".to_string(),
             welcome_summary: "Closed Bitcoin circular economy community.".to_string(),
             approx_member_count: 150,
             verified_merchant_count: 18,

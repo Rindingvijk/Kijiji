@@ -339,22 +339,22 @@ class _EditProfilePageState extends State<EditProfilePage> {
       case Lud16States.activeByoOverride:
         return (
           label: 'Ready to receive',
-          bg: BitcoinBabiesTokens.statusPositiveTint,
-          fg: BitcoinBabiesTokens.statusPositive,
+          bg: KijijiTokens.statusPositiveTint,
+          fg: KijijiTokens.statusPositive,
           icon: Icons.check_circle_outline,
         );
       case Lud16States.reservedPendingBackup:
         return (
           label: 'Complete backup to activate',
-          bg: BitcoinBabiesTokens.statusCautionTint,
-          fg: BitcoinBabiesTokens.statusCaution,
+          bg: KijijiTokens.statusCautionTint,
+          fg: KijijiTokens.statusCaution,
           icon: Icons.lock_clock_outlined,
         );
       default:
         return (
           label: 'Not set yet',
-          bg: BitcoinBabiesTokens.surfacePaper,
-          fg: BitcoinBabiesTokens.inkSecondary,
+          bg: KijijiTokens.surfacePaper,
+          fg: KijijiTokens.inkSecondary,
           icon: Icons.alternate_email,
         );
     }
@@ -370,7 +370,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
 
     return Scaffold(
       key: const Key('edit_profile_page'),
-      backgroundColor: BitcoinBabiesTokens.surfaceEspresso,
+      backgroundColor: KijijiTokens.surfaceEspresso,
       resizeToAvoidBottomInset: true,
       body: Column(
         children: <Widget>[
@@ -412,8 +412,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
                     key: const Key('edit_profile_appbar_save_btn'),
                     onPressed: _saveProfile,
                     style: FilledButton.styleFrom(
-                      backgroundColor: BitcoinBabiesTokens.accentBitcoin,
-                      foregroundColor: BitcoinBabiesTokens.surfaceEspresso,
+                      backgroundColor: KijijiTokens.accentBitcoin,
+                      foregroundColor: KijijiTokens.surfaceEspresso,
                       minimumSize: const Size(64, 38),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 16,
@@ -437,10 +437,10 @@ class _EditProfilePageState extends State<EditProfilePage> {
           Expanded(
             child: ClipRRect(
               borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(BitcoinBabiesTokens.sheetTopRadius),
+                top: Radius.circular(KijijiTokens.sheetTopRadius),
               ),
               child: ColoredBox(
-                color: BitcoinBabiesTokens.surfacePaper,
+                color: KijijiTokens.surfacePaper,
                 child: SingleChildScrollView(
                   key: const Key('profiles_settings_sheet'),
                   keyboardDismissBehavior:
@@ -459,9 +459,9 @@ class _EditProfilePageState extends State<EditProfilePage> {
                         Container(
                           padding: const EdgeInsets.all(4),
                           decoration: BoxDecoration(
-                            color: BitcoinBabiesTokens.surfaceCardWhite,
+                            color: KijijiTokens.surfaceCardWhite,
                             borderRadius: BorderRadius.circular(999),
-                            boxShadow: BitcoinBabiesTokens.cardShadow,
+                            boxShadow: KijijiTokens.cardShadow,
                           ),
                           child: Row(
                             children: <Widget>[
@@ -469,7 +469,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                                 key: const Key('profile_tab_personal'),
                                 label: 'Personal',
                                 selected: !_isShop,
-                                activeBg: BitcoinBabiesTokens.surfaceEspresso,
+                                activeBg: KijijiTokens.surfaceEspresso,
                                 activeFg: const Color(0xFFFFFFFF),
                                 onTap: () => _switchSlot(false),
                               ),
@@ -477,8 +477,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
                                 key: const Key('profile_tab_shop'),
                                 label: 'Shop',
                                 selected: _isShop,
-                                activeBg: BitcoinBabiesTokens.surfaceSunGold,
-                                activeFg: BitcoinBabiesTokens.surfaceEspresso,
+                                activeBg: KijijiTokens.surfaceSunGold,
+                                activeFg: KijijiTokens.surfaceEspresso,
                                 onTap: () => _switchSlot(true),
                               ),
                             ],
@@ -494,9 +494,9 @@ class _EditProfilePageState extends State<EditProfilePage> {
                           width: double.infinity,
                           padding: const EdgeInsets.all(14),
                           decoration: BoxDecoration(
-                            color: BitcoinBabiesTokens.surfaceSunGold,
+                            color: KijijiTokens.surfaceSunGold,
                             borderRadius: BorderRadius.circular(
-                              BitcoinBabiesTokens.cardRadius,
+                              KijijiTokens.cardRadius,
                             ),
                           ),
                           child: Column(
@@ -509,7 +509,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                                   vertical: 5,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: BitcoinBabiesTokens.surfaceEspresso,
+                                  color: KijijiTokens.surfaceEspresso,
                                   borderRadius: BorderRadius.circular(999),
                                 ),
                                 child: const Row(
@@ -518,7 +518,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                                     Icon(
                                       Icons.verified_outlined,
                                       size: 14,
-                                      color: BitcoinBabiesTokens.accentBitcoin,
+                                      color: KijijiTokens.accentBitcoin,
                                     ),
                                     SizedBox(width: 5),
                                     Flexible(
@@ -542,7 +542,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                                 style: TextStyle(
                                   fontSize: 12.5,
                                   height: 1.35,
-                                  color: BitcoinBabiesTokens.inkPrimary,
+                                  color: KijijiTokens.inkPrimary,
                                 ),
                               ),
                             ],
@@ -565,8 +565,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
                           padding: const EdgeInsets.all(12),
                           decoration: BoxDecoration(
                             color: _statusIsError
-                                ? BitcoinBabiesTokens.statusDangerTint
-                                : BitcoinBabiesTokens.statusPositiveTint,
+                                ? KijijiTokens.statusDangerTint
+                                : KijijiTokens.statusPositiveTint,
                             borderRadius: BorderRadius.circular(16),
                           ),
                           child: Column(
@@ -578,8 +578,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
                                   fontSize: 12.5,
                                   fontWeight: FontWeight.w700,
                                   color: _statusIsError
-                                      ? BitcoinBabiesTokens.statusDanger
-                                      : BitcoinBabiesTokens.statusPositive,
+                                      ? KijijiTokens.statusDanger
+                                      : KijijiTokens.statusPositive,
                                 ),
                               ),
                               if (_statusIsError &&
@@ -594,7 +594,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                                     style: const TextStyle(
                                       fontSize: 11,
                                       fontFamily: 'monospace',
-                                      color: BitcoinBabiesTokens.inkSecondary,
+                                      color: KijijiTokens.inkSecondary,
                                     ),
                                   ),
                                 ),
@@ -688,15 +688,15 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   height: 76,
                   padding: const EdgeInsets.all(3),
                   decoration: const BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceCardWhite,
+                    color: KijijiTokens.surfaceCardWhite,
                     shape: BoxShape.circle,
-                    boxShadow: BitcoinBabiesTokens.cardShadow,
+                    boxShadow: KijijiTokens.cardShadow,
                   ),
                   child: ClipOval(
                     child: Container(
                       color: _isShop
-                          ? BitcoinBabiesTokens.surfaceSunGold
-                          : BitcoinBabiesTokens.surfacePaper,
+                          ? KijijiTokens.surfaceSunGold
+                          : KijijiTokens.surfacePaper,
                       alignment: Alignment.center,
                       child: hasAvatarBytes
                           ? Image.memory(
@@ -714,7 +714,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                               style: const TextStyle(
                                 fontSize: 22,
                                 fontWeight: FontWeight.w800,
-                                color: BitcoinBabiesTokens.inkPrimary,
+                                color: KijijiTokens.inkPrimary,
                               ),
                             ),
                     ),
@@ -794,7 +794,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                     onPressed: () => _clearImage(isBanner: false),
                     style: TextButton.styleFrom(
                       minimumSize: const Size(44, 44),
-                      foregroundColor: BitcoinBabiesTokens.inkMuted,
+                      foregroundColor: KijijiTokens.inkMuted,
                     ),
                     child: const Text('Remove Profile'),
                   ),
@@ -804,7 +804,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                     onPressed: () => _clearImage(isBanner: true),
                     style: TextButton.styleFrom(
                       minimumSize: const Size(44, 44),
-                      foregroundColor: BitcoinBabiesTokens.inkMuted,
+                      foregroundColor: KijijiTokens.inkMuted,
                     ),
                     child: const Text('Remove Cover'),
                   ),
@@ -820,7 +820,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
               Icon(
                 Icons.shield_outlined,
                 size: 15,
-                color: BitcoinBabiesTokens.statusPositive,
+                color: KijijiTokens.statusPositive,
               ),
               SizedBox(width: 6),
               Expanded(
@@ -829,7 +829,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   style: TextStyle(
                     fontSize: 12,
                     height: 1.35,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
               ),
@@ -851,7 +851,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
             style: const TextStyle(
               fontSize: 15,
               fontWeight: FontWeight.w800,
-              color: BitcoinBabiesTokens.inkPrimary,
+              color: KijijiTokens.inkPrimary,
             ),
           ),
           const SizedBox(height: 14),
@@ -887,7 +887,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
             scrollPadding: _keyboardSafeScrollPadding,
             decoration: _softInputDecoration(
               label: 'Neighborhood',
-              hint: 'e.g. Kimbo Main Market — never GPS',
+              hint: 'e.g. Main Market Square — never GPS',
               helper: 'General area or stall name only.',
             ),
           ),
@@ -928,7 +928,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
               Icon(
                 Icons.bolt_outlined,
                 size: 18,
-                color: BitcoinBabiesTokens.accentBitcoin,
+                color: KijijiTokens.accentBitcoin,
               ),
               SizedBox(width: 6),
               Expanded(
@@ -937,7 +937,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   style: TextStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.w800,
-                    color: BitcoinBabiesTokens.inkPrimary,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
               ),
@@ -949,7 +949,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
             style: TextStyle(
               fontSize: 12.5,
               height: 1.35,
-              color: BitcoinBabiesTokens.inkSecondary,
+              color: KijijiTokens.inkSecondary,
             ),
           ),
           const SizedBox(height: 12),
@@ -958,7 +958,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             decoration: BoxDecoration(
-              color: BitcoinBabiesTokens.surfacePaper,
+              color: KijijiTokens.surfacePaper,
               borderRadius: BorderRadius.circular(14),
             ),
             child: Row(
@@ -975,7 +975,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                         fontSize: 14,
                         fontWeight: FontWeight.w800,
                         fontFamily: 'monospace',
-                        color: BitcoinBabiesTokens.inkPrimary,
+                        color: KijijiTokens.inkPrimary,
                       ),
                     ),
                   ),
@@ -992,8 +992,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
                         _copiedLud16 ? Icons.check : Icons.copy_outlined,
                         size: 18,
                         color: _copiedLud16
-                            ? BitcoinBabiesTokens.statusPositive
-                            : BitcoinBabiesTokens.inkPrimary,
+                            ? KijijiTokens.statusPositive
+                            : KijijiTokens.inkPrimary,
                       ),
                       onPressed: () {
                         Clipboard.setData(
@@ -1047,7 +1047,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfacePaper,
+                    color: KijijiTokens.surfacePaper,
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: const Text(
@@ -1055,7 +1055,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                     style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.w700,
-                      color: BitcoinBabiesTokens.inkMuted,
+                      color: KijijiTokens.inkMuted,
                     ),
                   ),
                 ),
@@ -1070,7 +1070,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
               width: double.infinity,
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.statusCautionTint,
+                color: KijijiTokens.statusCautionTint,
                 borderRadius: BorderRadius.circular(14),
               ),
               child: const Row(
@@ -1079,7 +1079,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   Icon(
                     Icons.verified_user_outlined,
                     size: 16,
-                    color: BitcoinBabiesTokens.statusCaution,
+                    color: KijijiTokens.statusCaution,
                   ),
                   SizedBox(width: 8),
                   Expanded(
@@ -1089,7 +1089,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                         fontSize: 12,
                         height: 1.35,
                         fontWeight: FontWeight.w600,
-                        color: BitcoinBabiesTokens.statusCaution,
+                        color: KijijiTokens.statusCaution,
                       ),
                     ),
                   ),
@@ -1103,7 +1103,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: BitcoinBabiesTokens.statusCautionTint,
+                  color: KijijiTokens.statusCautionTint,
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: const Text(
@@ -1111,7 +1111,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   style: TextStyle(
                     fontSize: 11.5,
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.statusCaution,
+                    color: KijijiTokens.statusCaution,
                   ),
                 ),
               ),
@@ -1179,7 +1179,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
               width: double.infinity,
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.statusCautionTint,
+                color: KijijiTokens.statusCautionTint,
                 borderRadius: BorderRadius.circular(14),
               ),
               child: Row(
@@ -1188,7 +1188,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   const Icon(
                     Icons.open_in_new_outlined,
                     size: 16,
-                    color: BitcoinBabiesTokens.statusCaution,
+                    color: KijijiTokens.statusCaution,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -1198,7 +1198,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                         fontSize: 12,
                         height: 1.35,
                         fontWeight: FontWeight.w600,
-                        color: BitcoinBabiesTokens.statusCaution,
+                        color: KijijiTokens.statusCaution,
                       ),
                     ),
                   ),
@@ -1224,7 +1224,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
       suffixText: suffixText,
       isDense: true,
       filled: true,
-      fillColor: BitcoinBabiesTokens.surfacePaper,
+      fillColor: KijijiTokens.surfacePaper,
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
         borderSide: BorderSide.none,
@@ -1259,7 +1259,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
               style: TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.w800,
-                color: selected ? activeFg : BitcoinBabiesTokens.inkSecondary,
+                color: selected ? activeFg : KijijiTokens.inkSecondary,
               ),
             ),
           ),

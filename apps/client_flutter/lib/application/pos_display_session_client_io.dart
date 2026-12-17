@@ -28,7 +28,7 @@ class IoPosDisplaySessionClient implements PosDisplaySessionClient {
     this.maxBodyBytes = maxPosDisplayResponseBytes,
   });
 
-  /// Explicit trusted origin (e.g. `https://relay.kimbo.example`). When `null`,
+  /// Explicit trusted origin (e.g. `https://relay.kijiji.example`). When `null`,
   /// fails closed without attempting any outbound network connection.
   final Uri? baseOrigin;
   final Duration timeout;

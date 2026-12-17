@@ -60,7 +60,7 @@ class WalletTabBody extends StatelessWidget {
         if (lockCode != null) ...<Widget>[
           BorderlessCard(
             key: const Key('wallet_tab_a2_lock'),
-            color: BitcoinBabiesTokens.surfaceSunGold,
+            color: KijijiTokens.surfaceSunGold,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
@@ -68,7 +68,7 @@ class WalletTabBody extends StatelessWidget {
                   children: <Widget>[
                     const Icon(
                       Icons.lock_outline,
-                      color: BitcoinBabiesTokens.surfaceEspresso,
+                      color: KijijiTokens.surfaceEspresso,
                       size: 20,
                     ),
                     const SizedBox(width: 8),
@@ -78,7 +78,7 @@ class WalletTabBody extends StatelessWidget {
                         style: const TextStyle(
                           fontSize: 14.5,
                           fontWeight: FontWeight.w800,
-                          color: BitcoinBabiesTokens.inkPrimary,
+                          color: KijijiTokens.inkPrimary,
                         ),
                       ),
                     ),
@@ -90,7 +90,7 @@ class WalletTabBody extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w600,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -117,8 +117,8 @@ class WalletTabBody extends StatelessWidget {
           BorderlessCard(
             key: const Key('wallet_operation_status_card'),
             color: lastOperation!.success
-                ? BitcoinBabiesTokens.statusPositiveTint
-                : BitcoinBabiesTokens.statusDangerTint,
+                ? KijijiTokens.statusPositiveTint
+                : KijijiTokens.statusDangerTint,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
@@ -128,8 +128,8 @@ class WalletTabBody extends StatelessWidget {
                     fontSize: 13.5,
                     fontWeight: FontWeight.w800,
                     color: lastOperation!.success
-                        ? BitcoinBabiesTokens.statusPositive
-                        : BitcoinBabiesTokens.statusDanger,
+                        ? KijijiTokens.statusPositive
+                        : KijijiTokens.statusDanger,
                   ),
                 ),
                 if (lastOperation!.invoiceOrReceipt != null) ...<Widget>[
@@ -142,7 +142,7 @@ class WalletTabBody extends StatelessWidget {
                       style: const TextStyle(
                         fontSize: 11.5,
                         fontFamily: 'monospace',
-                        color: BitcoinBabiesTokens.inkPrimary,
+                        color: KijijiTokens.inkPrimary,
                       ),
                     ),
                   ),
@@ -157,7 +157,7 @@ class WalletTabBody extends StatelessWidget {
                       style: const TextStyle(
                         fontSize: 11,
                         fontFamily: 'monospace',
-                        color: BitcoinBabiesTokens.inkSecondary,
+                        color: KijijiTokens.inkSecondary,
                       ),
                     ),
                   ),
@@ -186,13 +186,13 @@ class WalletTabBody extends StatelessWidget {
                       width: 36,
                       height: 36,
                       decoration: BoxDecoration(
-                        color: BitcoinBabiesTokens.surfacePaper,
+                        color: KijijiTokens.surfacePaper,
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: const Icon(
                         Icons.bolt_outlined,
                         size: 19,
-                        color: BitcoinBabiesTokens.accentBitcoin,
+                        color: KijijiTokens.accentBitcoin,
                       ),
                     ),
                     const SizedBox(width: 10),
@@ -211,7 +211,7 @@ class WalletTabBody extends StatelessWidget {
                                 fontSize: 13,
                                 fontWeight: FontWeight.w800,
                                 fontFamily: 'monospace',
-                                color: BitcoinBabiesTokens.inkPrimary,
+                                color: KijijiTokens.inkPrimary,
                               ),
                             ),
                           ),
@@ -232,8 +232,8 @@ class WalletTabBody extends StatelessWidget {
                               color: personalProfile
                                           ?.isLud16ReservedPendingBackup ==
                                       true
-                                  ? BitcoinBabiesTokens.statusCaution
-                                  : BitcoinBabiesTokens.statusPositive,
+                                  ? KijijiTokens.statusCaution
+                                  : KijijiTokens.statusPositive,
                             ),
                           ),
                         ],
@@ -242,7 +242,7 @@ class WalletTabBody extends StatelessWidget {
                     const Icon(
                       Icons.chevron_right,
                       size: 18,
-                      color: BitcoinBabiesTokens.inkMuted,
+                      color: KijijiTokens.inkMuted,
                     ),
                   ],
                 ),
@@ -274,7 +274,7 @@ class WalletTabBody extends StatelessWidget {
                             Icon(
                               Icons.contacts_outlined,
                               size: 18,
-                              color: BitcoinBabiesTokens.surfaceEspresso,
+                              color: KijijiTokens.surfaceEspresso,
                             ),
                             SizedBox(width: 7),
                             Flexible(
@@ -286,7 +286,7 @@ class WalletTabBody extends StatelessWidget {
                                 style: TextStyle(
                                   fontSize: 13,
                                   fontWeight: FontWeight.w800,
-                                  color: BitcoinBabiesTokens.inkPrimary,
+                                  color: KijijiTokens.inkPrimary,
                                 ),
                               ),
                             ),
@@ -301,7 +301,7 @@ class WalletTabBody extends StatelessWidget {
               if (showShopPos)
                 Expanded(
                   child: BorderlessCard(
-                    color: BitcoinBabiesTokens.surfaceSunGold,
+                    color: KijijiTokens.surfaceSunGold,
                     padding: EdgeInsets.zero,
                     child: InkWell(
                       key: const Key('wallet_open_shop_pos_btn'),
@@ -317,7 +317,7 @@ class WalletTabBody extends StatelessWidget {
                             Icon(
                               Icons.point_of_sale_outlined,
                               size: 18,
-                              color: BitcoinBabiesTokens.surfaceEspresso,
+                              color: KijijiTokens.surfaceEspresso,
                             ),
                             SizedBox(width: 7),
                             Flexible(
@@ -329,7 +329,7 @@ class WalletTabBody extends StatelessWidget {
                                 style: TextStyle(
                                   fontSize: 13,
                                   fontWeight: FontWeight.w800,
-                                  color: BitcoinBabiesTokens.inkPrimary,
+                                  color: KijijiTokens.inkPrimary,
                                 ),
                               ),
                             ),
@@ -350,7 +350,7 @@ class WalletTabBody extends StatelessWidget {
             fontSize: 11,
             fontWeight: FontWeight.w800,
             letterSpacing: 0.7,
-            color: BitcoinBabiesTokens.inkMuted,
+            color: KijijiTokens.inkMuted,
           ),
         ),
         const SizedBox(height: 8),
@@ -385,21 +385,21 @@ class WalletTabBody extends StatelessWidget {
             final Color leadingBg = !badge.isSettled
                 ? badge.bg
                 : (tx.isIncoming
-                    ? BitcoinBabiesTokens.statusPositiveTint
-                    : BitcoinBabiesTokens.surfacePaper);
+                    ? KijijiTokens.statusPositiveTint
+                    : KijijiTokens.surfacePaper);
             final IconData leadingIcon = !badge.isSettled
                 ? badge.icon
                 : (tx.isIncoming ? Icons.arrow_downward : Icons.arrow_upward);
             final Color leadingFg = !badge.isSettled
                 ? badge.fg
                 : (tx.isIncoming
-                    ? BitcoinBabiesTokens.statusPositive
-                    : BitcoinBabiesTokens.inkPrimary);
+                    ? KijijiTokens.statusPositive
+                    : KijijiTokens.inkPrimary);
             final Color amountColor = !badge.isSettled
                 ? badge.fg
                 : (tx.isIncoming
-                    ? BitcoinBabiesTokens.statusPositive
-                    : BitcoinBabiesTokens.inkPrimary);
+                    ? KijijiTokens.statusPositive
+                    : KijijiTokens.inkPrimary);
 
             return Padding(
               padding: const EdgeInsets.only(bottom: 10),
@@ -436,7 +436,7 @@ class WalletTabBody extends StatelessWidget {
                             style: const TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.w800,
-                              color: BitcoinBabiesTokens.inkPrimary,
+                              color: KijijiTokens.inkPrimary,
                             ),
                           ),
                           Text(
@@ -445,7 +445,7 @@ class WalletTabBody extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontSize: 12,
-                              color: BitcoinBabiesTokens.inkSecondary,
+                              color: KijijiTokens.inkSecondary,
                             ),
                           ),
                           const SizedBox(height: 5),
@@ -495,7 +495,7 @@ class WalletTabBody extends StatelessWidget {
                           decoration: badge.isFailed
                               ? TextDecoration.lineThrough
                               : null,
-                          fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                          fontFeatures: KijijiTokens.tabularFigures,
                         ),
                       ),
                     ),
@@ -523,8 +523,8 @@ class WalletTabBody extends StatelessWidget {
         return (
           label: 'Settled',
           icon: Icons.check_circle_outline,
-          fg: BitcoinBabiesTokens.statusPositive,
-          bg: BitcoinBabiesTokens.statusPositiveTint,
+          fg: KijijiTokens.statusPositive,
+          bg: KijijiTokens.statusPositiveTint,
           isSettled: true,
           isFailed: false,
         );
@@ -533,8 +533,8 @@ class WalletTabBody extends StatelessWidget {
         return (
           label: 'Failed',
           icon: Icons.error_outline,
-          fg: BitcoinBabiesTokens.statusDanger,
-          bg: BitcoinBabiesTokens.statusDangerTint,
+          fg: KijijiTokens.statusDanger,
+          bg: KijijiTokens.statusDangerTint,
           isSettled: false,
           isFailed: true,
         );
@@ -543,8 +543,8 @@ class WalletTabBody extends StatelessWidget {
         return (
           label: 'Pending Verification',
           icon: Icons.schedule_outlined,
-          fg: BitcoinBabiesTokens.statusCaution,
-          bg: BitcoinBabiesTokens.statusCautionTint,
+          fg: KijijiTokens.statusCaution,
+          bg: KijijiTokens.statusCautionTint,
           isSettled: false,
           isFailed: false,
         );

@@ -1,4 +1,4 @@
-package org.bitcoinbabies.community.security
+package org.kijiji.community.security
 
 import android.view.Window
 import android.view.WindowManager
@@ -12,7 +12,7 @@ import io.flutter.plugin.common.MethodChannel
  * (`enabled = true`) whenever channel arguments are missing or malformed.
  */
 object ScreenSecurityGuard {
-    const val CHANNEL_NAME: String = "org.bitcoinbabies.community/screen_security"
+    const val CHANNEL_NAME: String = "org.kijiji.community/screen_security"
 
     fun applyDefaultProtection(window: Window) {
         setFlagSecure(window, enabled = true)

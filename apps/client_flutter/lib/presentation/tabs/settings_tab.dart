@@ -61,8 +61,8 @@ class SettingsTabBody extends StatelessWidget {
         BorderlessCard(
           key: const Key('settings_sovereign_backup_card'),
           color: unlocked
-              ? BitcoinBabiesTokens.statusPositiveTint
-              : BitcoinBabiesTokens.surfaceSunGold,
+              ? KijijiTokens.statusPositiveTint
+              : KijijiTokens.surfaceSunGold,
           padding: const EdgeInsets.all(12),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -91,8 +91,8 @@ class SettingsTabBody extends StatelessWidget {
                             fontSize: 14,
                             fontWeight: FontWeight.w800,
                             color: unlocked
-                                ? BitcoinBabiesTokens.statusPositive
-                                : BitcoinBabiesTokens.inkPrimary,
+                                ? KijijiTokens.statusPositive
+                                : KijijiTokens.inkPrimary,
                           ),
                         ),
                         const SizedBox(height: 2),
@@ -104,7 +104,7 @@ class SettingsTabBody extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                             fontSize: 11.5,
-                            color: BitcoinBabiesTokens.inkSecondary,
+                            color: KijijiTokens.inkSecondary,
                           ),
                         ),
                       ],
@@ -145,7 +145,7 @@ class SettingsTabBody extends StatelessWidget {
                       onPressed: onCompleteBackupUnlock,
                       style: OutlinedButton.styleFrom(
                         minimumSize: const Size(44, 36),
-                        backgroundColor: BitcoinBabiesTokens.surfaceCardWhite,
+                        backgroundColor: KijijiTokens.surfaceCardWhite,
                         side: BorderSide.none,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
@@ -181,17 +181,17 @@ class SettingsTabBody extends StatelessWidget {
                   'Show Dock Labels',
                   style: TextStyle(
                     fontWeight: FontWeight.w700,
-                    color: BitcoinBabiesTokens.inkPrimary,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
                 subtitle: const Text(
                   'Display tab titles beneath the 7 dock icons',
                   style: TextStyle(
                     fontSize: 12,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
-                activeThumbColor: BitcoinBabiesTokens.accentBitcoin,
+                activeThumbColor: KijijiTokens.accentBitcoin,
                 value: showDockLabels,
                 onChanged: onToggleDockLabels,
               ),
@@ -201,11 +201,11 @@ class SettingsTabBody extends StatelessWidget {
                   key: const Key('settings_profiles_tile'),
                   leading: const CircleAvatar(
                     radius: 18,
-                    backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                    backgroundColor: KijijiTokens.surfacePaper,
                     child: Icon(
                       Icons.badge_outlined,
                       size: 18,
-                      color: BitcoinBabiesTokens.surfaceEspresso,
+                      color: KijijiTokens.surfaceEspresso,
                     ),
                   ),
                   title: const Text(
@@ -215,7 +215,7 @@ class SettingsTabBody extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 13.5,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                     ),
                   ),
                   subtitle: const Text(
@@ -224,12 +224,12 @@ class SettingsTabBody extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 12,
-                      color: BitcoinBabiesTokens.inkSecondary,
+                      color: KijijiTokens.inkSecondary,
                     ),
                   ),
                   trailing: const Icon(
                     Icons.chevron_right,
-                    color: BitcoinBabiesTokens.inkMuted,
+                    color: KijijiTokens.inkMuted,
                   ),
                   onTap: onOpenProfiles,
                 ),
@@ -240,11 +240,11 @@ class SettingsTabBody extends StatelessWidget {
                   key: const Key('settings_communities_relays_tile'),
                   leading: const CircleAvatar(
                     radius: 18,
-                    backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                    backgroundColor: KijijiTokens.surfacePaper,
                     child: Icon(
                       Icons.hub_outlined,
                       size: 18,
-                      color: BitcoinBabiesTokens.surfaceEspresso,
+                      color: KijijiTokens.surfaceEspresso,
                     ),
                   ),
                   title: const Text(
@@ -254,7 +254,7 @@ class SettingsTabBody extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 13.5,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                     ),
                   ),
                   subtitle: Text(
@@ -265,12 +265,12 @@ class SettingsTabBody extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 12,
-                      color: BitcoinBabiesTokens.inkSecondary,
+                      color: KijijiTokens.inkSecondary,
                     ),
                   ),
                   trailing: const Icon(
                     Icons.chevron_right,
-                    color: BitcoinBabiesTokens.inkMuted,
+                    color: KijijiTokens.inkMuted,
                   ),
                   onTap: onOpenCommunitiesRelays,
                 ),
@@ -281,11 +281,11 @@ class SettingsTabBody extends StatelessWidget {
                   key: const Key('settings_my_shop_tile'),
                   leading: const CircleAvatar(
                     radius: 18,
-                    backgroundColor: BitcoinBabiesTokens.surfaceSunGold,
+                    backgroundColor: KijijiTokens.surfaceSunGold,
                     child: Icon(
                       Icons.storefront_outlined,
                       size: 18,
-                      color: BitcoinBabiesTokens.surfaceEspresso,
+                      color: KijijiTokens.surfaceEspresso,
                     ),
                   ),
                   title: Text(
@@ -295,7 +295,7 @@ class SettingsTabBody extends StatelessWidget {
                     style: const TextStyle(
                       fontSize: 13.5,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                     ),
                   ),
                   subtitle: const Text(
@@ -304,12 +304,12 @@ class SettingsTabBody extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 12,
-                      color: BitcoinBabiesTokens.inkSecondary,
+                      color: KijijiTokens.inkSecondary,
                     ),
                   ),
                   trailing: const Icon(
                     Icons.chevron_right,
-                    color: BitcoinBabiesTokens.inkMuted,
+                    color: KijijiTokens.inkMuted,
                   ),
                   onTap: onOpenMerchantPos,
                 ),
@@ -325,7 +325,7 @@ class SettingsTabBody extends StatelessWidget {
                       style: TextStyle(
                         fontSize: 13.5,
                         fontWeight: FontWeight.w700,
-                        color: BitcoinBabiesTokens.inkPrimary,
+                        color: KijijiTokens.inkPrimary,
                       ),
                     ),
                     const SizedBox(height: 8),
@@ -339,8 +339,8 @@ class SettingsTabBody extends StatelessWidget {
                           key: Key('lang_chip_${lang.code}'),
                           label: Text(lang.code.toUpperCase()),
                           selected: selected,
-                          selectedColor: BitcoinBabiesTokens.surfaceSunGold,
-                          backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                          selectedColor: KijijiTokens.surfaceSunGold,
+                          backgroundColor: KijijiTokens.surfacePaper,
                           side: BorderSide.none,
                           onSelected: (_) => onSelectLanguage(lang),
                         );
@@ -379,13 +379,13 @@ class SettingsTabBody extends StatelessWidget {
                       width: 38,
                       height: 38,
                       decoration: BoxDecoration(
-                        color: BitcoinBabiesTokens.statusDangerTint,
+                        color: KijijiTokens.statusDangerTint,
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: const Icon(
                         Icons.lock_outline,
                         size: 20,
-                        color: BitcoinBabiesTokens.statusDanger,
+                        color: KijijiTokens.statusDanger,
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -398,7 +398,7 @@ class SettingsTabBody extends StatelessWidget {
                             style: TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.w800,
-                              color: BitcoinBabiesTokens.inkPrimary,
+                              color: KijijiTokens.inkPrimary,
                             ),
                           ),
                           SizedBox(height: 3),
@@ -407,7 +407,7 @@ class SettingsTabBody extends StatelessWidget {
                             style: TextStyle(
                               fontSize: 12,
                               height: 1.35,
-                              color: BitcoinBabiesTokens.inkSecondary,
+                              color: KijijiTokens.inkSecondary,
                             ),
                           ),
                         ],
@@ -422,9 +422,9 @@ class SettingsTabBody extends StatelessWidget {
                     key: const Key('lock_and_wipe_web_session'),
                     onPressed: onLockAndWipeWebSession,
                     style: OutlinedButton.styleFrom(
-                      foregroundColor: BitcoinBabiesTokens.statusDanger,
+                      foregroundColor: KijijiTokens.statusDanger,
                       side: const BorderSide(
-                        color: BitcoinBabiesTokens.statusDanger,
+                        color: KijijiTokens.statusDanger,
                       ),
                       minimumSize: const Size(double.infinity, 44),
                     ),
@@ -444,7 +444,7 @@ class SettingsTabBody extends StatelessWidget {
             children: <Widget>[
               const Icon(
                 Icons.location_off_outlined,
-                color: BitcoinBabiesTokens.accentBitcoin,
+                color: KijijiTokens.accentBitcoin,
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -452,7 +452,7 @@ class SettingsTabBody extends StatelessWidget {
                   '${snapshot.communityShortName} · City-level weather & Community Privacy Protection active',
                   style: const TextStyle(
                     fontSize: 12.5,
-                    color: BitcoinBabiesTokens.inkSecondary,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
               ),
@@ -713,7 +713,7 @@ class _AdvancedWalletSettingsCardState
                 _syncSlotState();
               }
             }),
-            borderRadius: BorderRadius.circular(BitcoinBabiesTokens.cardRadius),
+            borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
             child: ConstrainedBox(
               constraints: const BoxConstraints(minHeight: 52),
               child: Padding(
@@ -725,11 +725,11 @@ class _AdvancedWalletSettingsCardState
                   children: <Widget>[
                     const CircleAvatar(
                       radius: 18,
-                      backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                      backgroundColor: KijijiTokens.surfacePaper,
                       child: Icon(
                         Icons.tune_outlined,
                         size: 18,
-                        color: BitcoinBabiesTokens.surfaceEspresso,
+                        color: KijijiTokens.surfaceEspresso,
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -744,7 +744,7 @@ class _AdvancedWalletSettingsCardState
                             style: TextStyle(
                               fontSize: 13.5,
                               fontWeight: FontWeight.w800,
-                              color: BitcoinBabiesTokens.inkPrimary,
+                              color: KijijiTokens.inkPrimary,
                             ),
                           ),
                           const SizedBox(height: 2),
@@ -760,8 +760,8 @@ class _AdvancedWalletSettingsCardState
                                   ? FontWeight.w700
                                   : FontWeight.w500,
                               color: anyExternalActive
-                                  ? BitcoinBabiesTokens.statusCaution
-                                  : BitcoinBabiesTokens.inkSecondary,
+                                  ? KijijiTokens.statusCaution
+                                  : KijijiTokens.inkSecondary,
                             ),
                           ),
                         ],
@@ -770,7 +770,7 @@ class _AdvancedWalletSettingsCardState
                     const SizedBox(width: 6),
                     Icon(
                       _expanded ? Icons.expand_less : Icons.expand_more,
-                      color: BitcoinBabiesTokens.inkMuted,
+                      color: KijijiTokens.inkMuted,
                     ),
                   ],
                 ),
@@ -792,7 +792,7 @@ class _AdvancedWalletSettingsCardState
                       key: const Key('settings_external_ln_warning'),
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
-                        color: BitcoinBabiesTokens.statusCautionTint,
+                        color: KijijiTokens.statusCautionTint,
                         borderRadius: BorderRadius.circular(14),
                       ),
                       child: const Row(
@@ -801,7 +801,7 @@ class _AdvancedWalletSettingsCardState
                           Icon(
                             Icons.warning_amber_outlined,
                             size: 18,
-                            color: BitcoinBabiesTokens.statusCaution,
+                            color: KijijiTokens.statusCaution,
                           ),
                           SizedBox(width: 8),
                           Expanded(
@@ -813,7 +813,7 @@ class _AdvancedWalletSettingsCardState
                                   style: TextStyle(
                                     fontSize: 12.5,
                                     fontWeight: FontWeight.w800,
-                                    color: BitcoinBabiesTokens.statusCaution,
+                                    color: KijijiTokens.statusCaution,
                                   ),
                                 ),
                                 SizedBox(height: 3),
@@ -822,7 +822,7 @@ class _AdvancedWalletSettingsCardState
                                   style: TextStyle(
                                     fontSize: 12,
                                     height: 1.35,
-                                    color: BitcoinBabiesTokens.statusCaution,
+                                    color: KijijiTokens.statusCaution,
                                   ),
                                 ),
                               ],
@@ -838,7 +838,7 @@ class _AdvancedWalletSettingsCardState
                     Container(
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
-                        color: BitcoinBabiesTokens.surfacePaper,
+                        color: KijijiTokens.surfacePaper,
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: const Row(
@@ -847,7 +847,7 @@ class _AdvancedWalletSettingsCardState
                           Icon(
                             Icons.phone_android_outlined,
                             size: 16,
-                            color: BitcoinBabiesTokens.inkSecondary,
+                            color: KijijiTokens.inkSecondary,
                           ),
                           SizedBox(width: 8),
                           Expanded(
@@ -856,7 +856,7 @@ class _AdvancedWalletSettingsCardState
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
-                                color: BitcoinBabiesTokens.inkSecondary,
+                                color: KijijiTokens.inkSecondary,
                               ),
                             ),
                           ),
@@ -870,7 +870,7 @@ class _AdvancedWalletSettingsCardState
                     Container(
                       padding: const EdgeInsets.all(3),
                       decoration: BoxDecoration(
-                        color: BitcoinBabiesTokens.surfacePaper,
+                        color: KijijiTokens.surfacePaper,
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Row(
@@ -901,7 +901,7 @@ class _AdvancedWalletSettingsCardState
                       style: TextStyle(
                         fontSize: 13.5,
                         fontWeight: FontWeight.w700,
-                        color: BitcoinBabiesTokens.inkPrimary,
+                        color: KijijiTokens.inkPrimary,
                       ),
                     ),
                     subtitle: Text(
@@ -912,10 +912,10 @@ class _AdvancedWalletSettingsCardState
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         fontSize: 11.5,
-                        color: BitcoinBabiesTokens.inkSecondary,
+                        color: KijijiTokens.inkSecondary,
                       ),
                     ),
-                    activeThumbColor: BitcoinBabiesTokens.accentBitcoin,
+                    activeThumbColor: KijijiTokens.accentBitcoin,
                     value: _externalSwitchOn || isCurrentlyExternal,
                     onChanged:
                         widget.isWebSurface ? null : _onExternalSwitchChanged,
@@ -926,7 +926,7 @@ class _AdvancedWalletSettingsCardState
                     Container(
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
-                        color: BitcoinBabiesTokens.statusCautionTint,
+                        color: KijijiTokens.statusCautionTint,
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Text(
@@ -936,7 +936,7 @@ class _AdvancedWalletSettingsCardState
                         style: const TextStyle(
                           fontSize: 11.5,
                           fontWeight: FontWeight.w600,
-                          color: BitcoinBabiesTokens.statusCaution,
+                          color: KijijiTokens.statusCaution,
                         ),
                       ),
                     ),
@@ -952,7 +952,7 @@ class _AdvancedWalletSettingsCardState
                         hintText: 'Enter owner PIN',
                         isDense: true,
                         filled: true,
-                        fillColor: BitcoinBabiesTokens.surfacePaper,
+                        fillColor: KijijiTokens.surfacePaper,
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(14),
                           borderSide: BorderSide.none,
@@ -977,7 +977,7 @@ class _AdvancedWalletSettingsCardState
                           hintText: 'you@yourwallet.com',
                           isDense: true,
                           filled: true,
-                          fillColor: BitcoinBabiesTokens.surfacePaper,
+                          fillColor: KijijiTokens.surfacePaper,
                           border: OutlineInputBorder(
                             borderRadius: BorderRadius.circular(14),
                             borderSide: BorderSide.none,
@@ -1017,8 +1017,8 @@ class _AdvancedWalletSettingsCardState
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
                         color: _statusIsError
-                            ? BitcoinBabiesTokens.statusDangerTint
-                            : BitcoinBabiesTokens.statusPositiveTint,
+                            ? KijijiTokens.statusDangerTint
+                            : KijijiTokens.statusPositiveTint,
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Column(
@@ -1030,8 +1030,8 @@ class _AdvancedWalletSettingsCardState
                               fontSize: 12,
                               fontWeight: FontWeight.w700,
                               color: _statusIsError
-                                  ? BitcoinBabiesTokens.statusDanger
-                                  : BitcoinBabiesTokens.statusPositive,
+                                  ? KijijiTokens.statusDanger
+                                  : KijijiTokens.statusPositive,
                             ),
                           ),
                           if (_statusIsError &&
@@ -1048,7 +1048,7 @@ class _AdvancedWalletSettingsCardState
                                 style: const TextStyle(
                                   fontSize: 11,
                                   fontFamily: 'monospace',
-                                  color: BitcoinBabiesTokens.inkSecondary,
+                                  color: KijijiTokens.inkSecondary,
                                 ),
                               ),
                             ),
@@ -1075,7 +1075,7 @@ class _AdvancedWalletSettingsCardState
     return Expanded(
       child: Material(
         color: selected
-            ? BitcoinBabiesTokens.surfaceEspresso
+            ? KijijiTokens.surfaceEspresso
             : Colors.transparent,
         borderRadius: BorderRadius.circular(999),
         child: InkWell(
@@ -1094,7 +1094,7 @@ class _AdvancedWalletSettingsCardState
                 fontWeight: FontWeight.w800,
                 color: selected
                     ? const Color(0xFFFFFFFF)
-                    : BitcoinBabiesTokens.inkSecondary,
+                    : KijijiTokens.inkSecondary,
               ),
             ),
           ),

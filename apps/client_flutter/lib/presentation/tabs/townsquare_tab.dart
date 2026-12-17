@@ -120,14 +120,14 @@ class TownsquareTabBody extends StatelessWidget {
           Container(
             key: const Key('international_public_warning_banner'),
             width: double.infinity,
-            color: BitcoinBabiesTokens.statusCautionTint,
+            color: KijijiTokens.statusCautionTint,
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             child: Row(
               children: <Widget>[
                 const Icon(
                   Icons.public_outlined,
                   size: 18,
-                  color: BitcoinBabiesTokens.statusCaution,
+                  color: KijijiTokens.statusCaution,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -136,7 +136,7 @@ class TownsquareTabBody extends StatelessWidget {
                     style: const TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.statusCaution,
+                      color: KijijiTokens.statusCaution,
                     ),
                   ),
                 ),
@@ -221,11 +221,11 @@ class TownsquareTabBody extends StatelessWidget {
                       children: <Widget>[
                         const CircleAvatar(
                           radius: 20,
-                          backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                          backgroundColor: KijijiTokens.surfacePaper,
                           child: Icon(
                             Icons.lock_outline,
                             size: 18,
-                            color: BitcoinBabiesTokens.statusPositive,
+                            color: KijijiTokens.statusPositive,
                           ),
                         ),
                         const SizedBox(width: 12),
@@ -240,7 +240,7 @@ class TownsquareTabBody extends StatelessWidget {
                                 style: const TextStyle(
                                   fontSize: 14,
                                   fontWeight: FontWeight.w800,
-                                  color: BitcoinBabiesTokens.inkPrimary,
+                                  color: KijijiTokens.inkPrimary,
                                 ),
                               ),
                               const SizedBox(height: 2),
@@ -250,7 +250,7 @@ class TownsquareTabBody extends StatelessWidget {
                                     const Icon(
                                       Icons.bolt_outlined,
                                       size: 14,
-                                      color: BitcoinBabiesTokens.accentBitcoin,
+                                      color: KijijiTokens.accentBitcoin,
                                     ),
                                     const SizedBox(width: 4),
                                     Expanded(
@@ -264,8 +264,8 @@ class TownsquareTabBody extends StatelessWidget {
                                             fontSize: 12.5,
                                             fontWeight: FontWeight.w700,
                                             color:
-                                                BitcoinBabiesTokens.inkPrimary,
-                                            fontFeatures: BitcoinBabiesTokens
+                                                KijijiTokens.inkPrimary,
+                                            fontFeatures: KijijiTokens
                                                 .tabularFigures,
                                           ),
                                         ),
@@ -280,7 +280,7 @@ class TownsquareTabBody extends StatelessWidget {
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
                                     fontSize: 12.5,
-                                    color: BitcoinBabiesTokens.inkSecondary,
+                                    color: KijijiTokens.inkSecondary,
                                   ),
                                 ),
                               const SizedBox(height: 3),
@@ -289,7 +289,7 @@ class TownsquareTabBody extends StatelessWidget {
                                 style: const TextStyle(
                                   fontSize: 11,
                                   fontWeight: FontWeight.w700,
-                                  color: BitcoinBabiesTokens.statusPositive,
+                                  color: KijijiTokens.statusPositive,
                                 ),
                               ),
                             ],
@@ -298,7 +298,7 @@ class TownsquareTabBody extends StatelessWidget {
                         const Icon(
                           Icons.chevron_right,
                           size: 18,
-                          color: BitcoinBabiesTokens.inkMuted,
+                          color: KijijiTokens.inkMuted,
                         ),
                       ],
                     ),
@@ -370,13 +370,13 @@ class TownsquareTabBody extends StatelessWidget {
                     children: <Widget>[
                       CircleAvatar(
                         radius: 19,
-                        backgroundColor: BitcoinBabiesTokens.surfacePaper,
+                        backgroundColor: KijijiTokens.surfacePaper,
                         child: Text(
                           post.authorInitials,
                           style: const TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w800,
-                            color: BitcoinBabiesTokens.inkPrimary,
+                            color: KijijiTokens.inkPrimary,
                           ),
                         ),
                       ),
@@ -392,16 +392,16 @@ class TownsquareTabBody extends StatelessWidget {
                               style: const TextStyle(
                                 fontSize: 14,
                                 fontWeight: FontWeight.w800,
-                                color: BitcoinBabiesTokens.inkPrimary,
+                                color: KijijiTokens.inkPrimary,
                               ),
                             ),
                             Text(
                               post.timestampLabel,
                               style: const TextStyle(
                                 fontSize: 11.5,
-                                color: BitcoinBabiesTokens.inkMuted,
+                                color: KijijiTokens.inkMuted,
                                 fontFeatures:
-                                    BitcoinBabiesTokens.tabularFigures,
+                                    KijijiTokens.tabularFigures,
                               ),
                             ),
                           ],
@@ -419,7 +419,7 @@ class TownsquareTabBody extends StatelessWidget {
                     vertical: 4,
                   ),
                   decoration: BoxDecoration(
-                    color: BitcoinBabiesTokens.surfaceSunGold,
+                    color: KijijiTokens.surfaceSunGold,
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: Text(
@@ -429,7 +429,7 @@ class TownsquareTabBody extends StatelessWidget {
                     style: const TextStyle(
                       fontSize: 10.5,
                       fontWeight: FontWeight.w800,
-                      color: BitcoinBabiesTokens.inkPrimary,
+                      color: KijijiTokens.inkPrimary,
                     ),
                   ),
                 ),
@@ -442,7 +442,7 @@ class TownsquareTabBody extends StatelessWidget {
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.surfaceEditorialTint,
+                color: KijijiTokens.surfaceEditorialTint,
                 borderRadius: BorderRadius.circular(16),
               ),
               child: Row(
@@ -451,7 +451,7 @@ class TownsquareTabBody extends StatelessWidget {
                     width: 48,
                     padding: const EdgeInsets.symmetric(vertical: 6),
                     decoration: BoxDecoration(
-                      color: BitcoinBabiesTokens.surfaceEspresso,
+                      color: KijijiTokens.surfaceEspresso,
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Text(
@@ -460,8 +460,8 @@ class TownsquareTabBody extends StatelessWidget {
                       style: const TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.accentBitcoin,
-                        fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                        color: KijijiTokens.accentBitcoin,
+                        fontFeatures: KijijiTokens.tabularFigures,
                       ),
                     ),
                   ),
@@ -474,7 +474,7 @@ class TownsquareTabBody extends StatelessWidget {
                       style: const TextStyle(
                         fontSize: 13.5,
                         fontWeight: FontWeight.w800,
-                        color: BitcoinBabiesTokens.inkPrimary,
+                        color: KijijiTokens.inkPrimary,
                       ),
                     ),
                   ),
@@ -484,8 +484,8 @@ class TownsquareTabBody extends StatelessWidget {
                     onPressed: () => onToggleRsvp(post.id),
                     style: FilledButton.styleFrom(
                       backgroundColor: isGoing
-                          ? BitcoinBabiesTokens.statusPositive
-                          : BitcoinBabiesTokens.surfaceEspresso,
+                          ? KijijiTokens.statusPositive
+                          : KijijiTokens.surfaceEspresso,
                       foregroundColor: const Color(0xFFFFFFFF),
                       minimumSize: const Size(44, 34),
                       padding: const EdgeInsets.symmetric(
@@ -510,7 +510,7 @@ class TownsquareTabBody extends StatelessWidget {
           ] else if (post.kind == TownsquarePostKind.article) ...<Widget>[
             Container(
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.surfaceEditorialTint,
+                color: KijijiTokens.surfaceEditorialTint,
                 borderRadius: BorderRadius.circular(16),
               ),
               clipBehavior: Clip.antiAlias,
@@ -538,7 +538,7 @@ class TownsquareTabBody extends StatelessWidget {
                             fontSize: 10.5,
                             fontWeight: FontWeight.w800,
                             letterSpacing: 0.6,
-                            color: BitcoinBabiesTokens.accentBitcoin,
+                            color: KijijiTokens.accentBitcoin,
                           ),
                         ),
                         const SizedBox(height: 3),
@@ -547,7 +547,7 @@ class TownsquareTabBody extends StatelessWidget {
                           style: const TextStyle(
                             fontSize: 15,
                             fontWeight: FontWeight.w800,
-                            color: BitcoinBabiesTokens.inkPrimary,
+                            color: KijijiTokens.inkPrimary,
                           ),
                         ),
                       ],
@@ -564,7 +564,7 @@ class TownsquareTabBody extends StatelessWidget {
             style: const TextStyle(
               fontSize: 13.5,
               height: 1.42,
-              color: BitcoinBabiesTokens.inkPrimary,
+              color: KijijiTokens.inkPrimary,
             ),
           ),
 
@@ -575,7 +575,7 @@ class TownsquareTabBody extends StatelessWidget {
               width: double.infinity,
               height: 120,
               decoration: BoxDecoration(
-                color: BitcoinBabiesTokens.surfaceEditorialTint,
+                color: KijijiTokens.surfaceEditorialTint,
                 borderRadius: BorderRadius.circular(16),
               ),
               padding: const EdgeInsets.all(10),
@@ -594,7 +594,7 @@ class TownsquareTabBody extends StatelessWidget {
                 key: Key('claim_deal_${post.id}'),
                 onPressed: () => onClaimDeal(post),
                 style: FilledButton.styleFrom(
-                  backgroundColor: BitcoinBabiesTokens.surfaceEspresso,
+                  backgroundColor: KijijiTokens.surfaceEspresso,
                   foregroundColor: const Color(0xFFFFFFFF),
                   minimumSize: const Size(44, 36),
                   padding: const EdgeInsets.symmetric(
@@ -638,7 +638,7 @@ class TownsquareTabBody extends StatelessWidget {
                     _PostActionChip(
                       key: Key('zap_post_${post.id}'),
                       icon: Icons.bolt_outlined,
-                      iconColor: BitcoinBabiesTokens.accentBitcoin,
+                      iconColor: KijijiTokens.accentBitcoin,
                       label: formatGroupedInt(post.zapsSats),
                       onTap: () => onZapPost(post.id),
                     ),
@@ -656,7 +656,7 @@ class TownsquareTabBody extends StatelessWidget {
                     child: Icon(
                       Icons.flag_outlined,
                       size: 18,
-                      color: BitcoinBabiesTokens.inkMuted,
+                      color: KijijiTokens.inkMuted,
                     ),
                   ),
                 ),
@@ -670,8 +670,8 @@ class TownsquareTabBody extends StatelessWidget {
                     isSaved ? Icons.bookmark : Icons.bookmark_border,
                     size: 19,
                     color: isSaved
-                        ? BitcoinBabiesTokens.accentBitcoin
-                        : BitcoinBabiesTokens.inkSecondary,
+                        ? KijijiTokens.accentBitcoin
+                        : KijijiTokens.inkSecondary,
                   ),
                 ),
               ),
@@ -692,7 +692,7 @@ class TownsquareTabBody extends StatelessWidget {
             children: <Widget>[
               const SizedBox(
                 width: 4,
-                child: ColoredBox(color: BitcoinBabiesTokens.surfaceSunGold),
+                child: ColoredBox(color: KijijiTokens.surfaceSunGold),
               ),
               Expanded(child: cardInner),
             ],
@@ -715,7 +715,7 @@ class _PostActionChip extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
-    this.iconColor = BitcoinBabiesTokens.inkSecondary,
+    this.iconColor = KijijiTokens.inkSecondary,
   });
 
   final IconData icon;
@@ -740,8 +740,8 @@ class _PostActionChip extends StatelessWidget {
               style: const TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w700,
-                color: BitcoinBabiesTokens.inkSecondary,
-                fontFeatures: BitcoinBabiesTokens.tabularFigures,
+                color: KijijiTokens.inkSecondary,
+                fontFeatures: KijijiTokens.tabularFigures,
               ),
             ),
           ],

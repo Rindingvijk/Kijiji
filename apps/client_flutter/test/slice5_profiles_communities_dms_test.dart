@@ -47,7 +47,7 @@ void main() {
     await tester.tap(find.byKey(const Key('profile_reserve_handle_btn')));
     await tester.pumpAndSettle();
 
-    expect(find.text('grace_kimbo@kijiji.app'), findsOneWidget);
+    expect(find.text('grace_kimbo@rindingvijk.com'), findsOneWidget);
     expect(find.text('Complete backup to activate'), findsOneWidget);
     expect(
       facade.loadOwnProfile(isShop: false).lud16State,
@@ -95,7 +95,7 @@ void main() {
     final Container shopHeader = tester.widget<Container>(shopHeaderFinder);
     expect(
       (shopHeader.decoration! as BoxDecoration).color,
-      equals(BitcoinBabiesTokens.surfaceSunGold),
+      equals(KijijiTokens.surfaceSunGold),
     );
     expect(find.byKey(const Key('shop_owner_only_badge')), findsOneWidget);
     await tester.ensureVisible(find.byKey(const Key('shop_72h_antiswap_badge')));
@@ -338,7 +338,7 @@ void main() {
   });
 
   testWidgets(
-      'Multi-community join (KIMBO-KILIFI-2026) -> 7-field preview -> live switch updates Espresso Header title & International wss:// relay guard rejects ws:// and private community relays',
+      'Multi-community join (KIJIJI-KILIFI-2026) -> 7-field preview -> live switch updates Espresso Header title & International wss:// relay guard rejects ws:// and private community relays',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
@@ -351,7 +351,7 @@ void main() {
     await tester.pumpWidget(SovereignCommunityApp(facade: facade));
     await tester.pumpAndSettle();
 
-    expect(find.text('Bitcoin Babies · Kimbo, Ruiru'), findsOneWidget);
+    expect(find.text('Kijiji Community'), findsOneWidget);
 
     // Settings -> Communities & Relays
     await tester.tap(find.byKey(const Key('dock_tab_settings')));
@@ -363,13 +363,13 @@ void main() {
     expect(find.byKey(const Key('my_community_active_card')), findsOneWidget);
     expect(find.byKey(const Key('locked_community_relay_card')), findsOneWidget);
 
-    // Enter KIMBO-KILIFI-2026 -> Preview -> Community Preview card
+    // Enter KIJIJI-KILIFI-2026 -> Preview -> Community Preview card
     await tester.ensureVisible(
       find.byKey(const Key('community_invite_code_input')),
     );
     await tester.enterText(
       find.byKey(const Key('community_invite_code_input')),
-      'KIMBO-KILIFI-2026',
+      'KIJIJI-KILIFI-2026',
     );
     await tester.ensureVisible(
       find.byKey(const Key('community_preview_invite_btn')),
@@ -406,7 +406,7 @@ void main() {
 
     await tester.enterText(
       find.byKey(const Key('public_relay_url_input')),
-      'wss://relay.kimbo.example',
+      'wss://relay.kijiji.example',
     );
     await tester.tap(find.byKey(const Key('add_public_relay_btn')));
     await tester.pumpAndSettle();
@@ -468,7 +468,7 @@ void main() {
     );
     await tester.enterText(
       find.byKey(const Key('contact_lud16_input')),
-      'njeri@kijiji.app',
+      'njeri@rindingvijk.com',
     );
     await tester.tap(find.byKey(const Key('contact_save_btn')));
     await tester.pumpAndSettle();
@@ -738,7 +738,7 @@ void main() {
     // Mount PublicProfileSheet for unilateral impersonator -> ZERO linked card or Verified Linked Shop badge
     await tester.pumpWidget(
       MaterialApp(
-        theme: buildBitcoinBabiesTheme(),
+        theme: buildKijijiTheme(),
         home: Scaffold(
           body: PublicProfileSheet(
             key: const ValueKey<String>(impersonatorPubkey),
@@ -762,7 +762,7 @@ void main() {
     // Mount PublicProfileSheet for unilateral fake shop -> ZERO linked card or Verified Shop Owner badge
     await tester.pumpWidget(
       MaterialApp(
-        theme: buildBitcoinBabiesTheme(),
+        theme: buildKijijiTheme(),
         home: Scaffold(
           body: PublicProfileSheet(
             key: const ValueKey<String>(fakeShopPubkey),
@@ -834,15 +834,15 @@ void main() {
     await tester.pumpAndSettle();
 
     const List<String> invalidLud16Inputs = <String>[
-      'bad..dots@kijiji.app',
+      'bad..dots@rindingvijk.com',
       'user@bad..domain.app',
       'user@short.c',
-      '<script>@kijiji.app',
-      'alice\u202E@kijiji.app',
-      'alice\u2066@kijiji.app',
-      'alice\u200B@kijiji.app',
-      '\uFEFFalice@kijiji.app',
-      'alice\u0007@kijiji.app',
+      '<script>@rindingvijk.com',
+      'alice\u202E@rindingvijk.com',
+      'alice\u2066@rindingvijk.com',
+      'alice\u200B@rindingvijk.com',
+      '\uFEFFalice@rindingvijk.com',
+      'alice\u0007@rindingvijk.com',
     ];
     for (final String bad in invalidLud16Inputs) {
       await tester.enterText(
@@ -874,12 +874,12 @@ void main() {
     );
     await tester.enterText(
       find.byKey(const Key('contact_lud16_input')),
-      'njeri@kijiji.app',
+      'njeri@rindingvijk.com',
     );
     await tester.tap(find.byKey(const Key('contact_save_btn')));
     await tester.pumpAndSettle();
     expect(facade.loadWalletContacts().length, equals(1));
-    expect(facade.loadWalletContacts().first.lud16, equals('njeri@kijiji.app'));
+    expect(facade.loadWalletContacts().first.lud16, equals('njeri@rindingvijk.com'));
     expect(tester.takeException(), isNull);
   });
 }

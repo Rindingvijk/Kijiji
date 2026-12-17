@@ -675,6 +675,144 @@ export function checkPrBlastRadius(repoRoot, env = process.env) {
   return { ok: errors.length === 0, skipped: false, summary, errors };
 }
 
+const FORBIDDEN_KIJIJI_BRAND_PATTERNS = [
+  { label: "hardcoded Bitcoin Babies branding", re: /bitcoin[\s_-]+babies/i },
+  { label: "legacy pilot package org.bitcoinbabies.community", re: /org\.bitcoinbabies\.community/i },
+  { label: "legacy pilot domain bitcoinbabies.org", re: /bitcoinbabies\.org/i },
+  { label: "legacy BitcoinBabiesTokens symbol", re: /\bBitcoinBabiesTokens\b/ },
+  { label: "legacy buildBitcoinBabiesTheme symbol", re: /\bbuildBitcoinBabiesTheme\b/ },
+];
+
+const FORBIDDEN_ANDROID_PRESENCE_PERM_RE =
+  /\b(?:android\.permission\.)?(?:BLUETOOTH_SCAN|ACCESS_FINE_LOCATION|ACCESS_COARSE_LOCATION|ACCESS_BACKGROUND_LOCATION)\b/i;
+
+/** Check 7: Neutral Kijiji Platform Hygiene & Zero-GPS Android Manifest Guard (ADR-0006 §7 #1 NEG-19). */
+export function checkNeutralKijijiHygiene(repoRoot) {
+  const errors = [];
+  const targetFiles = [];
+
+  const requiredDirs = [
+    path.join(repoRoot, "apps", "client_flutter", "lib"),
+    path.join(repoRoot, "apps", "client_flutter", "android", "app", "src", "main", "kotlin"),
+  ];
+  for (const dir of requiredDirs) {
+    const relDir = toPosixRel(dir, repoRoot);
+    if (!fs.existsSync(dir)) {
+      errors.push(`NEG-19: missing required neutral runtime directory: ${relDir}`);
+      continue;
+    }
+    const found = walkFiles(dir).sort();
+    if (found.length === 0) {
+      errors.push(`NEG-19: no files found under required neutral runtime directory: ${relDir}`);
+    } else {
+      targetFiles.push(...found);
+    }
+  }
+
+  const requiredSingleFiles = [
+    "apps/client_flutter/web/index.html",
+    "apps/client_flutter/android/app/build.gradle.kts",
+    "apps/client_flutter/android/app/src/main/AndroidManifest.xml",
+    "crates/app-runtime/src/lib.rs",
+    "infra/compose/.env.byor.example",
+    "infra/compose/.env.managed.example",
+  ];
+  for (const rel of requiredSingleFiles) {
+    const full = path.join(repoRoot, rel);
+    if (!fs.existsSync(full)) {
+      errors.push(`NEG-19: missing required neutral runtime file: ${rel}`);
+    } else {
+      targetFiles.push(full);
+    }
+  }
+
+  let scannedFiles = 0;
+  for (const full of targetFiles) {
+    const rel = toPosixRel(full, repoRoot);
+    const buf = fs.readFileSync(full);
+    if (buf.subarray(0, 8192).includes(0)) continue; // skip binary assets
+    scannedFiles += 1;
+    const lines = buf.toString("utf8").split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx++) {
+      const line = lines[idx];
+      for (const pat of FORBIDDEN_KIJIJI_BRAND_PATTERNS) {
+        if (pat.re.test(line)) {
+          errors.push(`NEG-19 violation at ${rel}:${idx + 1}: forbidden ${pat.label}`);
+        }
+      }
+    }
+  }
+
+  // Verify AndroidManifest.xml declares android:label="Kijiji" and ZERO BT-scan / GPS permissions.
+  const manifestRel = "apps/client_flutter/android/app/src/main/AndroidManifest.xml";
+  const manifestFull = path.join(repoRoot, manifestRel);
+  if (fs.existsSync(manifestFull)) {
+    const rawManifest = fs.readFileSync(manifestFull, "utf8");
+    const strippedManifest = rawManifest.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, " "));
+    if (!/\bandroid:label\s*=\s*"Kijiji"/.test(strippedManifest)) {
+      errors.push(`NEG-19 violation in ${manifestRel}: missing required android:label="Kijiji"`);
+    }
+    const manifestLines = strippedManifest.split(/\r?\n/);
+    for (let idx = 0; idx < manifestLines.length; idx++) {
+      const permMatch = manifestLines[idx].match(FORBIDDEN_ANDROID_PRESENCE_PERM_RE);
+      if (permMatch) {
+        errors.push(
+          `NEG-19 violation at ${manifestRel}:${idx + 1}: forbidden Zero-GPS/BT-scan permission (${permMatch[0]})`,
+        );
+      }
+    }
+  }
+
+  // Verify Android build.gradle.kts declares neutral pre-store org.kijiji.community package ID (zero personal domain).
+  const gradleRel = "apps/client_flutter/android/app/build.gradle.kts";
+  const gradleFull = path.join(repoRoot, gradleRel);
+  if (fs.existsSync(gradleFull)) {
+    const gradleCode = stripDartCommentsPreserveLines(fs.readFileSync(gradleFull, "utf8"));
+    if (!/^\s*namespace\s*=\s*"org\.kijiji\.community"/m.test(gradleCode)) {
+      errors.push(`NEG-19 violation in ${gradleRel}: namespace must be "org.kijiji.community"`);
+    }
+    if (!/^\s*applicationId\s*=\s*"org\.kijiji\.community"/m.test(gradleCode)) {
+      errors.push(`NEG-19 violation in ${gradleRel}: applicationId must be "org.kijiji.community"`);
+    }
+    if (/rindingvijk/i.test(gradleCode)) {
+      errors.push(
+        `NEG-19 violation in ${gradleRel}: personal interim domain rindingvijk must NOT appear in Android Gradle config`,
+      );
+    }
+  }
+
+  // Verify crates/core-types/src/constants.rs does NOT retain placeholder DEFAULT_FALLBACK_LNURL_DOMAIN = "kijiji.app".
+  const constantsRel = "crates/core-types/src/constants.rs";
+  const constantsFull = path.join(repoRoot, constantsRel);
+  if (!fs.existsSync(constantsFull)) {
+    errors.push(`NEG-19: missing required constants file: ${constantsRel}`);
+  } else {
+    scannedFiles += 1;
+    const rawConstants = fs.readFileSync(constantsFull, "utf8");
+    const matches = [
+      ...rawConstants.matchAll(
+        /^\s*pub\s+const\s+DEFAULT_FALLBACK_LNURL_DOMAIN\s*:\s*&str\s*=\s*"([^"]*)"\s*;/gm,
+      ),
+    ];
+    if (matches.length === 0) {
+      errors.push(
+        `NEG-19 violation in ${constantsRel}: missing pub const DEFAULT_FALLBACK_LNURL_DOMAIN: &str`,
+      );
+    } else {
+      for (const m of matches) {
+        const val = m[1].trim();
+        if (val === "" || val.toLowerCase() === "kijiji.app") {
+          errors.push(
+            `NEG-19 violation in ${constantsRel}: DEFAULT_FALLBACK_LNURL_DOMAIN must NOT be placeholder "kijiji.app" or empty (found "${m[1]}")`,
+          );
+        }
+      }
+    }
+  }
+
+  return { ok: errors.length === 0, scannedFiles, errors };
+}
+
 export function runAllGovernanceChecks(repoRoot = process.cwd(), env = process.env) {
   const results = {
     workflows: checkNoDeprecatedWorkflows(repoRoot),
@@ -683,6 +821,7 @@ export function runAllGovernanceChecks(repoRoot = process.cwd(), env = process.e
     dag03: checkDag03PresentationImports(repoRoot),
     githubWorkflows: checkGithubWorkflowsSecurity(repoRoot),
     blastRadius: checkPrBlastRadius(repoRoot, env),
+    neutralKijiji: checkNeutralKijijiHygiene(repoRoot),
   };
 
   const allErrors = Object.values(results).flatMap((r) => r.errors);
@@ -707,17 +846,20 @@ if (isMain) {
 
   const maxRuleBytes = Math.max(...results.ruleCaps.checked.map((c) => c.bytes));
   const totalRuleBytes = results.ruleCaps.checked.reduce((a, c) => a + c.bytes, 0);
-  console.log("PASS [Check 1/6]: 0 deprecated .agents/workflows/** paths");
+  console.log("PASS [Check 1/7]: 0 deprecated .agents/workflows/** paths");
   console.log(
-    `PASS [Check 2/6]: ${results.ruleCaps.checked.length} rule/entrypoint files < ${RULE_BYTE_CAP} B (max=${maxRuleBytes} B, total=${totalRuleBytes} B, valid trigger frontmatter)`,
+    `PASS [Check 2/7]: ${results.ruleCaps.checked.length} rule/entrypoint files < ${RULE_BYTE_CAP} B (max=${maxRuleBytes} B, total=${totalRuleBytes} B, valid trigger frontmatter)`,
   );
-  console.log(`PASS [Check 3/6]: 0 real secret literals across ${results.secrets.scannedCount} tracked files`);
+  console.log(`PASS [Check 3/7]: 0 real secret literals across ${results.secrets.scannedCount} tracked files`);
   console.log(
-    `PASS [Check 4/6]: 0 DAG-03 forbidden imports across ${results.dag03.scannedFiles} presentation/*.dart files`,
+    `PASS [Check 4/7]: 0 DAG-03 forbidden imports across ${results.dag03.scannedFiles} presentation/*.dart files`,
   );
   console.log(
-    `PASS [Check 5/6]: ${results.githubWorkflows.scannedFiles} workflow file(s) passed read-only permissions, SHA-40 pinning, anti-injection & zero-secrets audit`,
+    `PASS [Check 5/7]: ${results.githubWorkflows.scannedFiles} workflow file(s) passed read-only permissions, SHA-40 pinning, anti-injection & zero-secrets audit`,
   );
-  console.log(`PASS [Check 6/6]: ${results.blastRadius.summary}`);
+  console.log(`PASS [Check 6/7]: ${results.blastRadius.summary}`);
+  console.log(
+    `PASS [Check 7/7]: Neutral Kijiji platform hygiene (NEG-19) passed across ${results.neutralKijiji.scannedFiles} runtime file(s)`,
+  );
   process.exit(0);
 }
