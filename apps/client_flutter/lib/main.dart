@@ -1,4 +1,4 @@
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show FlutterErrorDetails, kIsWeb;
 import 'package:material_ui/material_ui.dart';
 
 import 'application/app_runtime_facade.dart';
@@ -9,6 +9,49 @@ import 'presentation/screens/customer_pos_display_screen.dart';
 import 'presentation/screens/locked_session_screen.dart';
 import 'presentation/screens/onboarding_flow_screen.dart';
 import 'presentation/theme.dart';
+
+/// Calm Frame-1 Kijiji Yellow splash surface displayed while native Android
+/// Keystore/StrongBox + Rust FFI storage bootstrap runs off the main frame.
+class KijijiLaunchSplashApp extends StatelessWidget {
+  const KijijiLaunchSplashApp({super.key});
+
+  /// Matches Android `kijiji_splash_yellow` and `assets/branding/kijiji_logo.png`.
+  static const Color splashYellow = Color(0xFFE4AE2C);
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Kijiji',
+      debugShowCheckedModeBanner: false,
+      theme: buildKijijiTheme(),
+      home: Scaffold(
+        key: const Key('kijiji_launch_splash_screen'),
+        backgroundColor: splashYellow,
+        body: Center(
+          child: Image.asset(
+            'assets/branding/kijiji_logo.png',
+            width: 220,
+            fit: BoxFit.contain,
+            semanticLabel: 'Kijiji',
+            errorBuilder: (
+              BuildContext context,
+              Object error,
+              StackTrace? stackTrace,
+            ) =>
+                const Text(
+              'Kijiji',
+              style: TextStyle(
+                fontSize: 32,
+                fontWeight: FontWeight.w800,
+                color: KijijiTokens.inkPrimary,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 /// Fail-closed blocking error screen shown on native Android whenever Android
 /// Keystore/StrongBox or `libapp_runtime.so` bootstrap fails (`ARCH-M2S1-001` §4 #1).
@@ -236,14 +279,14 @@ class KijijiRootBootstrapHost extends StatefulWidget {
     super.key,
     required this.baseUri,
     required this.isWeb,
-    required this.initialResult,
+    this.initialResult,
     required this.screenSecurityController,
     this.bootstrapLoader,
   });
 
   final Uri baseUri;
   final bool isWeb;
-  final RuntimeBootstrapResult initialResult;
+  final RuntimeBootstrapResult? initialResult;
   final ScreenSecurityController screenSecurityController;
   final Future<RuntimeBootstrapResult> Function()? bootstrapLoader;
 
@@ -253,12 +296,26 @@ class KijijiRootBootstrapHost extends StatefulWidget {
 }
 
 class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
-  late RuntimeBootstrapResult _result = widget.initialResult;
-  late bool _hasCompletedOnboarding =
-      !widget.initialResult.isNativeAndroidRuntime ||
-      widget.initialResult.hasPersonalVault;
+  RuntimeBootstrapResult? _result;
+  bool _booting = false;
+  bool _hasCompletedOnboarding = false;
   bool _isSessionLocked = false;
   bool _retrying = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final RuntimeBootstrapResult? initial = widget.initialResult;
+    if (initial != null) {
+      _result = initial;
+      _booting = false;
+      _hasCompletedOnboarding =
+          !initial.isNativeAndroidRuntime || initial.hasPersonalVault;
+    } else {
+      _booting = true;
+      _runInitialBootstrap().ignore();
+    }
+  }
 
   Future<RuntimeBootstrapResult> _loadBootstrap() {
     final Future<RuntimeBootstrapResult> Function()? loader =
@@ -269,17 +326,53 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
     return bootstrapNativeRuntimeIfAndroid(isWeb: widget.isWeb);
   }
 
+  Future<void> _runInitialBootstrap() async {
+    RuntimeBootstrapResult res;
+    try {
+      if (!widget.isWeb) {
+        await widget.screenSecurityController.ensureDefaultProtection();
+      }
+      res = await _loadBootstrap();
+    } on Object {
+      res = const RuntimeBootstrapResult.failure(
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        safeMessage:
+            'Secure device storage is unavailable right now. Tap Retry to try again.',
+      );
+    }
+    if (!mounted) {
+      res.facade?.disposeAndDrain().ignore();
+      return;
+    }
+    setState(() {
+      _result = res;
+      _booting = false;
+      _hasCompletedOnboarding =
+          !res.isNativeAndroidRuntime || res.hasPersonalVault;
+    });
+  }
+
   Future<void> _retryBootstrap() async {
     if (_retrying) return;
     setState(() => _retrying = true);
-    final RuntimeBootstrapResult next = await _loadBootstrap();
+    RuntimeBootstrapResult next;
+    try {
+      next = await _loadBootstrap();
+    } on Object {
+      next = const RuntimeBootstrapResult.failure(
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        safeMessage:
+            'Secure device storage is unavailable right now. Tap Retry to try again.',
+      );
+    }
     if (!mounted) {
       next.facade?.disposeAndDrain().ignore();
       return;
     }
-    final AppRuntimeFacade? previousFacade = _result.facade;
+    final AppRuntimeFacade? previousFacade = _result?.facade;
     setState(() {
       _result = next;
+      _booting = false;
       _hasCompletedOnboarding =
           !next.isNativeAndroidRuntime || next.hasPersonalVault;
       _isSessionLocked = false;
@@ -291,7 +384,7 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
   }
 
   Future<void> _handleLockRequested() async {
-    final AppRuntimeFacade? current = _result.facade;
+    final AppRuntimeFacade? current = _result?.facade;
     if (current != null) {
       try {
         current.lockAndWipeWebSession();
@@ -311,7 +404,16 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
   }
 
   Future<WalletOperationResult> _handleUnlockWithPin(String spendPin) async {
-    final RuntimeBootstrapResult next = await _loadBootstrap();
+    RuntimeBootstrapResult next;
+    try {
+      next = await _loadBootstrap();
+    } on Object {
+      next = const RuntimeBootstrapResult.failure(
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        safeMessage:
+            'Secure device storage could not be unlocked. Please try again.',
+      );
+    }
     if (!next.isReady || next.facade == null) {
       next.facade?.disposeAndDrain().ignore();
       return WalletOperationResult(
@@ -341,21 +443,28 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
 
   @override
   void dispose() {
-    _result.facade?.disposeAndDrain().ignore();
+    _result?.facade?.disposeAndDrain().ignore();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_booting || _result == null) {
+      return ScreenSecurityScope(
+        controller: widget.screenSecurityController,
+        child: const KijijiLaunchSplashApp(),
+      );
+    }
+    final RuntimeBootstrapResult resolved = _result!;
     return buildRootAppForUri(
       widget.baseUri,
       isWeb: widget.isWeb,
-      bootstrapResult: _result,
+      bootstrapResult: resolved,
       screenSecurityController: widget.screenSecurityController,
       onRetryBootstrap: _retrying ? null : () => _retryBootstrap().ignore(),
       onOnboardingComplete: () =>
           setState(() => _hasCompletedOnboarding = true),
-      onLockRequested: _result.isNativeAndroidRuntime
+      onLockRequested: resolved.isNativeAndroidRuntime
           ? _handleLockRequested
           : null,
       isSessionLocked: _isSessionLocked,
@@ -365,21 +474,38 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
   }
 }
 
-Future<void> main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  ErrorWidget.builder = (FlutterErrorDetails details) {
+    return const ColoredBox(
+      color: Color(0xFFFBF9F5),
+      child: Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: Text(
+              'Kijiji encountered a display issue. Please restart the app.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: KijijiTokens.inkPrimary,
+                decoration: TextDecoration.none,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  };
   final ScreenSecurityController screenSecurity = ScreenSecurityController(
     defaultSecure: true,
   );
-  if (!kIsWeb) {
-    await screenSecurity.ensureDefaultProtection();
-  }
-  final RuntimeBootstrapResult initialResult =
-      await bootstrapNativeRuntimeIfAndroid(isWeb: kIsWeb);
   runApp(
     KijijiRootBootstrapHost(
       baseUri: Uri.base,
       isWeb: kIsWeb,
-      initialResult: initialResult,
       screenSecurityController: screenSecurity,
     ),
   );

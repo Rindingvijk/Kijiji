@@ -399,10 +399,17 @@ abstract class AppRuntimeFacade {
     return null;
   }
 
-  /// Overwrites volatile image byte buffers with zeroes on lock/wipe/dispose.
+  /// Overwrites volatile key and image byte buffers with zeroes on lock/wipe/dispose.
+  ///
+  /// Safely ignores `UnsupportedError` on read-only typed-data views.
   static void zeroizeByteBuffer(Uint8List? bytes) {
-    if (bytes != null && bytes.isNotEmpty) {
+    if (bytes == null || bytes.isEmpty) {
+      return;
+    }
+    try {
       bytes.fillRange(0, bytes.length, 0);
+    } on UnsupportedError {
+      // Read-only typed-data view (e.g., `_UnmodifiableUint8ArrayView`).
     }
   }
 

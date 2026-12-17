@@ -187,12 +187,13 @@ Future<RuntimeBootstrapResult> bootstrapAndroidRuntimeWithInjectors({
   required KeystoreBootstrapLoader loadKeystoreBootstrap,
   required NativeFacadeFactory openNativeFacade,
   required NativeStorageConfigurer configureStorage,
+  Duration bootstrapTimeout = const Duration(seconds: 15),
 }) async {
   KeystoreBootstrapPayload? payload;
   AppRuntimeFacade? nativeFacade;
   bool success = false;
   try {
-    payload = await loadKeystoreBootstrap();
+    payload = await loadKeystoreBootstrap().timeout(bootstrapTimeout);
     if (payload.storageRootDir.trim().isEmpty ||
         payload.dbPath.trim().isEmpty ||
         payload.masterStorageKeyBytes.length !=

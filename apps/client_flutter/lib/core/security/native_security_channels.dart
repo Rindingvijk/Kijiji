@@ -9,6 +9,20 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart'
     show MethodChannel, MissingPluginException, PlatformException;
 
+/// Overwrites [bytes] with zeroes in-place when mutable, safely ignoring
+/// `UnsupportedError` on read-only typed-data views returned by Android's
+/// `StandardMethodCodec` (`_UnmodifiableUint8ArrayView`).
+void safeZeroizeBytes(Uint8List? bytes) {
+  if (bytes == null || bytes.isEmpty) {
+    return;
+  }
+  try {
+    bytes.fillRange(0, bytes.length, 0);
+  } on UnsupportedError {
+    // Read-only platform StandardMethodCodec view (`_UnmodifiableUint8ArrayView`).
+  }
+}
+
 /// Transient storage bootstrap payload returned by Android `KeystoreVaultBridge`.
 ///
 /// Callers MUST invoke [wipeKeyBytes] inside a `finally` block immediately after
@@ -28,7 +42,7 @@ class KeystoreBootstrapPayload {
 
   /// Overwrites every byte of [masterStorageKeyBytes] with zero in-place.
   void wipeKeyBytes() {
-    masterStorageKeyBytes.fillRange(0, masterStorageKeyBytes.length, 0);
+    safeZeroizeBytes(masterStorageKeyBytes);
   }
 
   @override
@@ -69,9 +83,11 @@ class KeystoreVaultChannel {
   }
 
   /// Validates and parses the decoded platform-channel bootstrap map fail-closed,
-  /// wiping any received `masterStorageKeyBytes` buffer in-place on rejection.
+  /// copying `masterStorageKeyBytes` into a guaranteed-mutable owned buffer and
+  /// safely wiping any mutable input buffer in `finally`.
   static KeystoreBootstrapPayload parseBootstrapPayload(Object? raw) {
-    Uint8List? keyBytes;
+    Uint8List? rawKeyBytes;
+    Uint8List? ownedKey;
     try {
       if (raw is! Map<Object?, Object?>) {
         throw StateError('KEYSTORE_UNAVAILABLE');
@@ -83,7 +99,7 @@ class KeystoreVaultChannel {
       final Object? rawStrongBox = raw['strongBoxBacked'];
 
       if (rawKey is Uint8List) {
-        keyBytes = rawKey;
+        rawKeyBytes = rawKey;
       }
 
       if (rawRoot is! String ||
@@ -104,25 +120,25 @@ class KeystoreVaultChannel {
         throw StateError('KEYSTORE_UNAVAILABLE');
       }
 
-      // Transfer ownership of the mutable key buffer to caller without extra copies.
-      final Uint8List ownedKey = rawKey;
-      keyBytes = null;
+      // Copy into a guaranteed-mutable owned buffer because Android's
+      // `StandardMethodCodec` decodes Kotlin `ByteArray` into a read-only
+      // `_UnmodifiableUint8ArrayView` that throws `UnsupportedError` on write.
+      ownedKey = Uint8List(rawKey.length)..setAll(0, rawKey);
+      final Uint8List transferredKey = ownedKey;
+      ownedKey = null;
       return KeystoreBootstrapPayload(
         storageRootDir: storageRootDir,
         dbPath: dbPath,
-        masterStorageKeyBytes: ownedKey,
+        masterStorageKeyBytes: transferredKey,
         strongBoxBacked: rawStrongBox == true,
       );
     } on StateError {
-      if (keyBytes != null) {
-        keyBytes.fillRange(0, keyBytes.length, 0);
-      }
       rethrow;
     } on Object {
-      if (keyBytes != null) {
-        keyBytes.fillRange(0, keyBytes.length, 0);
-      }
       throw StateError('KEYSTORE_UNAVAILABLE');
+    } finally {
+      safeZeroizeBytes(rawKeyBytes);
+      safeZeroizeBytes(ownedKey);
     }
   }
 

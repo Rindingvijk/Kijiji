@@ -110,7 +110,8 @@ RUN mkdir -p /opt/pca-cache/cargo-home /opt/pca-cache/pub-cache /opt/pca-cache/g
 COPY .ci/reproducible-apk/build_reproducible_apk.sh /usr/local/bin/build_reproducible_apk.sh
 COPY .ci/reproducible-apk/canonicalize_apk.py /usr/local/bin/canonicalize_apk.py
 RUN sed -i 's/\r$//' /usr/local/bin/build_reproducible_apk.sh /usr/local/bin/canonicalize_apk.py \
-    && chmod 0755 /usr/local/bin/build_reproducible_apk.sh /usr/local/bin/canonicalize_apk.py
+    && chmod 0755 /usr/local/bin/build_reproducible_apk.sh /usr/local/bin/canonicalize_apk.py \
+    && chown -R 0:0 /opt/flutter/bin/cache /opt/flutter/packages/flutter_tools
 
 WORKDIR /out
 ENTRYPOINT ["/usr/local/bin/build_reproducible_apk.sh"]

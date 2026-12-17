@@ -4,6 +4,8 @@ import android.annotation.TargetApi
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
@@ -25,6 +27,8 @@ import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
 import java.security.SecureRandom
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -77,31 +81,70 @@ object KeystoreVaultBridge {
 
     private class KeystoreUnavailableException : Exception()
 
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+    private val ioExecutor: ExecutorService by lazy {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "kijiji-keystore-io").apply {
+                isDaemon = true
+            }
+        }
+    }
+
     fun register(messenger: BinaryMessenger, context: Context) {
         val appContext = context.applicationContext ?: context
         MethodChannel(messenger, CHANNEL_NAME).setMethodCallHandler { call, result ->
             when (call.method) {
                 METHOD_GET_OR_CREATE_STORAGE_BOOTSTRAP -> {
-                    var bootstrap: StorageBootstrapResult? = null
                     try {
-                        val current = getOrCreateStorageBootstrap(appContext)
-                        bootstrap = current
-                        val payload = mapOf<String, Any>(
-                            "storageRootDir" to current.storageRootDir,
-                            "dbPath" to current.dbPath,
-                            "masterStorageKeyBytes" to current.masterStorageKeyBytes,
-                            "strongBoxBacked" to current.strongBoxBacked,
-                        )
-                        // MethodChannel serializes ByteArray synchronously inside result.success().
-                        result.success(payload)
-                    } catch (_: Exception) {
+                        ioExecutor.execute {
+                            var bootstrap: StorageBootstrapResult? = null
+                            try {
+                                val current = getOrCreateStorageBootstrap(appContext)
+                                bootstrap = current
+                                val posted = mainHandler.post {
+                                    var successInvoked = false
+                                    try {
+                                        val payload = mapOf<String, Any>(
+                                            "storageRootDir" to current.storageRootDir,
+                                            "dbPath" to current.dbPath,
+                                            "masterStorageKeyBytes" to current.masterStorageKeyBytes,
+                                            "strongBoxBacked" to current.strongBoxBacked,
+                                        )
+                                        // MethodChannel serializes ByteArray synchronously inside result.success().
+                                        successInvoked = true
+                                        result.success(payload)
+                                    } catch (_: Throwable) {
+                                        if (!successInvoked) {
+                                            result.error(
+                                                ERROR_CODE_KEYSTORE_UNAVAILABLE,
+                                                ERROR_MSG_KEYSTORE_UNAVAILABLE,
+                                                null,
+                                            )
+                                        }
+                                    } finally {
+                                        current.masterStorageKeyBytes.fill(0)
+                                    }
+                                }
+                                if (!posted) {
+                                    current.masterStorageKeyBytes.fill(0)
+                                }
+                            } catch (_: Throwable) {
+                                bootstrap?.masterStorageKeyBytes?.fill(0)
+                                mainHandler.post {
+                                    result.error(
+                                        ERROR_CODE_KEYSTORE_UNAVAILABLE,
+                                        ERROR_MSG_KEYSTORE_UNAVAILABLE,
+                                        null,
+                                    )
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
                         result.error(
                             ERROR_CODE_KEYSTORE_UNAVAILABLE,
                             ERROR_MSG_KEYSTORE_UNAVAILABLE,
                             null,
                         )
-                    } finally {
-                        bootstrap?.masterStorageKeyBytes?.fill(0)
                     }
                 }
                 else -> result.notImplemented()
@@ -208,7 +251,7 @@ object KeystoreVaultBridge {
                 masterStorageKeyBytes = msk,
                 strongBoxBacked = strongBoxBacked,
             )
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             msk.fill(0)
             throw if (e is KeystoreUnavailableException) e else KeystoreUnavailableException()
         }

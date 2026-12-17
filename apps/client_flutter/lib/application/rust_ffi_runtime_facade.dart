@@ -548,7 +548,7 @@ class RustAppRuntimeLibrary {
         _freeBytes(cPtr, len);
       }
     } finally {
-      cmdUtf8.fillRange(0, cmdUtf8.length, 0);
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
     }
   }
 
@@ -664,7 +664,7 @@ Future<void> _rustFfiWorkerEntry(SendPort mainPort) async {
     } on Object catch (err) {
       replyPort.send(<String, Object?>{'err': err.toString()});
     } finally {
-      cmdBytes.fillRange(0, cmdBytes.length, 0);
+      AppRuntimeFacade.zeroizeByteBuffer(cmdBytes);
     }
   }
 }
@@ -1312,10 +1312,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       }
       return result;
     } finally {
-      masterStorageKeyBytes.fillRange(0, masterStorageKeyBytes.length, 0);
-      if (cmdUtf8 != null) {
-        cmdUtf8.fillRange(0, cmdUtf8.length, 0);
-      }
+      AppRuntimeFacade.zeroizeByteBuffer(masterStorageKeyBytes);
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
       if (prefixBytes != null) {
         prefixBytes.fillRange(0, prefixBytes.length, 0);
       }
@@ -3991,7 +3989,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     String traceId,
   ) {
     if (_disposing || _disposed || _handle == nullptr) {
-      cmdUtf8.fillRange(0, cmdUtf8.length, 0);
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
       return Future<Map<String, dynamic>>.error(
         StateError('RustFfiRuntimeFacade has been disposed'),
       );
@@ -3999,7 +3997,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     try {
       _guardNoNul(traceId, 'traceId');
     } on Object {
-      cmdUtf8.fillRange(0, cmdUtf8.length, 0);
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
       rethrow;
     }
     _inFlightFfiOps++;
@@ -4023,7 +4021,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           final TransferableTypedData transferable =
               TransferableTypedData.fromList(<Uint8List>[cmdUtf8]);
           // Wipe caller buffer immediately after copy into zero-copy transferable
-          cmdUtf8.fillRange(0, cmdUtf8.length, 0);
+          AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
           final _RustFfiWorkerIsolate worker =
               _worker ??= await _RustFfiWorkerIsolate.spawn();
           if (_disposed || _handle == nullptr) {
@@ -4040,7 +4038,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       } on Object catch (err, st) {
         resultCompleter.completeError(err, st);
       } finally {
-        cmdUtf8.fillRange(0, cmdUtf8.length, 0);
+        AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
         _decrementInFlight();
       }
     }

@@ -1,6 +1,7 @@
 // Slice M2.1 Security, Screen-Protection, Keystore Channel & Fail-Closed Bootstrap Tests
 // (`ARCH-M2S1-001` §5.2 `NEG-M21-08`, `SEC-M21-01`, `SEC-M21-06`, `DAG-03`, `DAG-04`, `NEG-19`).
 
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -14,6 +15,7 @@ import 'package:project_communty_app/application/screen_security_controller.dart
 import 'package:project_communty_app/core/security/native_security_channels.dart';
 import 'package:project_communty_app/main.dart';
 import 'package:project_communty_app/presentation/app_shell.dart';
+import 'package:project_communty_app/presentation/screens/onboarding_flow_screen.dart';
 import 'package:project_communty_app/presentation/screens/sovereign_backup_sheet.dart';
 
 class _RecordingScreenSecurityTransport implements ScreenSecurityTransport {
@@ -464,6 +466,286 @@ void main() {
 
       expect(find.byType(SovereignCommunityApp), findsOneWidget);
       expect(find.byType(KijijiRuntimeErrorApp), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group(
+      'Real-Device Android Startup Crash Regression (UnmodifiableUint8ListView & Frame-1 Splash)',
+      () {
+    test(
+        'KeystoreVaultChannel.parseBootstrapPayload handles read-only Uint8List view cleanly on both valid and short-key rejection paths',
+        () {
+      final Uint8List sourceBytes = _sampleMskBytes(0x77);
+      final List<int> expectedCopy = List<int>.of(sourceBytes);
+      final Uint8List readOnlyKey = sourceBytes.asUnmodifiableView();
+      expect(
+        () => readOnlyKey.fillRange(0, readOnlyKey.length, 0),
+        throwsUnsupportedError,
+      );
+
+      final KeystoreBootstrapPayload payload =
+          KeystoreVaultChannel.parseBootstrapPayload(<String, Object>{
+        'storageRootDir': '/data/user/0/org.kijiji.community/no_backup',
+        'dbPath': '/data/user/0/org.kijiji.community/no_backup/kijiji_vault.db',
+        'masterStorageKeyBytes': readOnlyKey,
+        'strongBoxBacked': true,
+      });
+
+      expect(payload.strongBoxBacked, isTrue);
+      expect(payload.masterStorageKeyBytes.length, equals(32));
+      expect(payload.masterStorageKeyBytes, equals(expectedCopy));
+      expect(
+        identical(payload.masterStorageKeyBytes, readOnlyKey),
+        isFalse,
+        reason: 'Parsed payload must hold a guaranteed-mutable owned copy',
+      );
+
+      // Must wipe in-place without throwing UnsupportedError
+      payload.wipeKeyBytes();
+      expect(payload.masterStorageKeyBytes.every((int b) => b == 0), isTrue);
+
+      // Invalid/short read-only Uint8List view must fail closed with
+      // StateError('KEYSTORE_UNAVAILABLE') and NEVER throw UnsupportedError
+      final Uint8List readOnlyShortKey =
+          Uint8List.fromList(List<int>.filled(31, 0xAB)).asUnmodifiableView();
+      expect(
+        () => KeystoreVaultChannel.parseBootstrapPayload(<String, Object>{
+          'storageRootDir': '/secret/dir',
+          'dbPath': '/secret/dir/vault.db',
+          'masterStorageKeyBytes': readOnlyShortKey,
+        }),
+        throwsA(
+          isA<StateError>().having(
+            (StateError e) => e.message,
+            'message',
+            'KEYSTORE_UNAVAILABLE',
+          ),
+        ),
+      );
+    });
+
+    test(
+        'bootstrapAndroidRuntimeWithInjectors handles read-only Uint8List view without UnsupportedError on BOTH success and storage-failure paths',
+        () async {
+      // A. Success path with read-only StandardMethodCodec-style key view
+      final _DisposableTrackingFacade okFacade = _DisposableTrackingFacade();
+      addTearDown(okFacade.dispose);
+      final Uint8List okReadOnlyKey = _sampleMskBytes(0x51).asUnmodifiableView();
+
+      final RuntimeBootstrapResult okRes =
+          await bootstrapAndroidRuntimeWithInjectors(
+        loadKeystoreBootstrap: () async => KeystoreBootstrapPayload(
+          storageRootDir: '/data/user/0/org.kijiji.community/no_backup',
+          dbPath: '/data/user/0/org.kijiji.community/no_backup/kijiji_vault.db',
+          masterStorageKeyBytes: okReadOnlyKey,
+          strongBoxBacked: true,
+        ),
+        openNativeFacade: () => okFacade,
+        configureStorage: (
+          AppRuntimeFacade facade, {
+          required String storageRootDir,
+          required String dbPath,
+          required Uint8List masterStorageKeyBytes,
+        }) {
+          expect(masterStorageKeyBytes.length, equals(32));
+          AppRuntimeFacade.zeroizeByteBuffer(masterStorageKeyBytes);
+          return const NativeStorageInitResult(
+            success: true,
+            storageConfigured: true,
+            hasPersonalVault: false,
+          );
+        },
+      );
+
+      expect(okRes.isReady, isTrue);
+      expect(identical(okRes.facade, okFacade), isTrue);
+      expect(okRes.isNativeAndroidRuntime, isTrue);
+      expect(okRes.strongBoxBacked, isTrue);
+      expect(okFacade.disposed, isFalse);
+
+      // B. Storage-failure path with read-only key view -> zero UnsupportedError,
+      // partial facade disposed, fail-closed result returned
+      final _DisposableTrackingFacade failFacade = _DisposableTrackingFacade();
+      final Uint8List failReadOnlyKey =
+          _sampleMskBytes(0x63).asUnmodifiableView();
+
+      final RuntimeBootstrapResult failRes =
+          await bootstrapAndroidRuntimeWithInjectors(
+        loadKeystoreBootstrap: () async => KeystoreBootstrapPayload(
+          storageRootDir: '/data/user/0/org.kijiji.community/no_backup',
+          dbPath: '/data/user/0/org.kijiji.community/no_backup/kijiji_vault.db',
+          masterStorageKeyBytes: failReadOnlyKey,
+        ),
+        openNativeFacade: () => failFacade,
+        configureStorage: (
+          AppRuntimeFacade facade, {
+          required String storageRootDir,
+          required String dbPath,
+          required Uint8List masterStorageKeyBytes,
+        }) {
+          AppRuntimeFacade.zeroizeByteBuffer(masterStorageKeyBytes);
+          return const NativeStorageInitResult(
+            success: false,
+            errorCode: 'KEYSTORE_UNAVAILABLE',
+            message: 'storage unlock failed',
+          );
+        },
+      );
+
+      expect(failRes.isReady, isFalse);
+      expect(failRes.facade, isNull);
+      expect(failRes.errorCode, equals('KEYSTORE_UNAVAILABLE'));
+      expect(failFacade.disposed, isTrue);
+    });
+
+    test(
+        'AppRuntimeFacade.zeroizeByteBuffer ignores read-only Uint8List view safely while wiping mutable Uint8List in-place',
+        () {
+      final Uint8List mutableBuf = _sampleMskBytes(0x9A);
+      expect(mutableBuf.any((int b) => b != 0), isTrue);
+      AppRuntimeFacade.zeroizeByteBuffer(mutableBuf);
+      expect(mutableBuf.every((int b) => b == 0), isTrue);
+
+      final Uint8List readOnlyBuf = _sampleMskBytes(0x9B).asUnmodifiableView();
+      expect(
+        () => AppRuntimeFacade.zeroizeByteBuffer(readOnlyBuf),
+        returnsNormally,
+      );
+      expect(() => AppRuntimeFacade.zeroizeByteBuffer(null), returnsNormally);
+    });
+
+    test(
+        'bootstrapAndroidRuntimeWithInjectors enforces bootstrapTimeout fail-closed to KEYSTORE_UNAVAILABLE',
+        () async {
+      final Completer<KeystoreBootstrapPayload> neverCompletes =
+          Completer<KeystoreBootstrapPayload>();
+
+      final RuntimeBootstrapResult timedOut =
+          await bootstrapAndroidRuntimeWithInjectors(
+        loadKeystoreBootstrap: () => neverCompletes.future,
+        openNativeFacade: () => fail('must not open FFI after Keystore timeout'),
+        configureStorage: (
+          AppRuntimeFacade facade, {
+          required String storageRootDir,
+          required String dbPath,
+          required Uint8List masterStorageKeyBytes,
+        }) =>
+            fail('must not configure storage after Keystore timeout'),
+        bootstrapTimeout: const Duration(milliseconds: 20),
+      );
+
+      expect(timedOut.isReady, isFalse);
+      expect(timedOut.facade, isNull);
+      expect(timedOut.errorCode, equals('KEYSTORE_UNAVAILABLE'));
+      expect(timedOut.safeMessage, isNotNull);
+    });
+
+    testWidgets(
+        'KijijiRootBootstrapHost renders Frame-1 Kijiji Yellow splash, enforces FLAG_SECURE, and transitions to KijijiOnboardingFlow on ready',
+        (WidgetTester tester) async {
+      final _RecordingScreenSecurityTransport transport =
+          _RecordingScreenSecurityTransport();
+      final ScreenSecurityController controller = ScreenSecurityController(
+        transport: transport,
+        defaultSecure: true,
+      );
+      addTearDown(controller.dispose);
+
+      final FakeAppRuntimeFacade nativeFacade =
+          FakeAppRuntimeFacade(isWebSurface: false);
+      final Completer<RuntimeBootstrapResult> bootCompleter =
+          Completer<RuntimeBootstrapResult>();
+
+      await tester.pumpWidget(
+        KijijiRootBootstrapHost(
+          baseUri: Uri.parse('https://kijiji.example/'),
+          isWeb: false,
+          screenSecurityController: controller,
+          bootstrapLoader: () => bootCompleter.future,
+        ),
+      );
+
+      // Frame 1 immediately renders the solid Kijiji Yellow splash screen
+      final Finder splashFinder =
+          find.byKey(const Key('kijiji_launch_splash_screen'));
+      expect(splashFinder, findsOneWidget);
+      final Scaffold splashScaffold = tester.widget<Scaffold>(splashFinder);
+      expect(splashScaffold.backgroundColor, equals(const Color(0xFFE4AE2C)));
+      expect(find.byType(KijijiOnboardingFlow), findsNothing);
+      expect(find.byType(KijijiRuntimeErrorApp), findsNothing);
+
+      // Flush microtask for ensureDefaultProtection() before bootstrap completes
+      await tester.pump();
+      expect(transport.calls, contains(true));
+      expect(transport.calls.contains(false), isFalse);
+
+      // Resolve bootstrap for fresh Android install (no personal vault yet)
+      bootCompleter.complete(
+        RuntimeBootstrapResult.ready(
+          facade: nativeFacade,
+          isNativeAndroidRuntime: true,
+          hasPersonalVaultOverride: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(splashFinder, findsNothing);
+      expect(find.byType(KijijiOnboardingFlow), findsOneWidget);
+      expect(transport.calls.contains(false), isFalse);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'KijijiRootBootstrapHost transitions from Frame-1 Kijiji Yellow splash to fail-closed KijijiRuntimeErrorApp when bootstrap fails',
+        (WidgetTester tester) async {
+      final _RecordingScreenSecurityTransport transport =
+          _RecordingScreenSecurityTransport();
+      final ScreenSecurityController controller = ScreenSecurityController(
+        transport: transport,
+        defaultSecure: true,
+      );
+      addTearDown(controller.dispose);
+
+      final Completer<RuntimeBootstrapResult> bootCompleter =
+          Completer<RuntimeBootstrapResult>();
+
+      await tester.pumpWidget(
+        KijijiRootBootstrapHost(
+          baseUri: Uri.parse('https://kijiji.example/'),
+          isWeb: false,
+          screenSecurityController: controller,
+          bootstrapLoader: () => bootCompleter.future,
+        ),
+      );
+
+      expect(
+        find.byKey(const Key('kijiji_launch_splash_screen')),
+        findsOneWidget,
+      );
+      await tester.pump();
+      expect(transport.calls, contains(true));
+
+      bootCompleter.complete(
+        const RuntimeBootstrapResult.failure(
+          errorCode: 'KEYSTORE_UNAVAILABLE',
+          safeMessage:
+              'Secure device storage is unavailable right now. Tap Retry to try again.',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('kijiji_launch_splash_screen')),
+        findsNothing,
+      );
+      expect(find.byType(KijijiRuntimeErrorApp), findsOneWidget);
+      expect(
+        find.byKey(const Key('runtime_bootstrap_error_screen')),
+        findsOneWidget,
+      );
+      expect(find.byType(SovereignCommunityApp), findsNothing);
+      expect(transport.calls.contains(false), isFalse);
       expect(tester.takeException(), isNull);
     });
   });
