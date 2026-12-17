@@ -101,13 +101,52 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
   String? _relayBanner;
   String? _relayTraceId;
   bool _relayIsError = false;
+  bool _syncingNow = false;
 
   @override
   void dispose() {
+    _inviteCodeController.clear();
     _inviteCodeController.dispose();
     _communityRelayController.dispose();
     _publicRelayController.dispose();
     super.dispose();
+  }
+
+  Future<void> _syncNow() async {
+    if (_syncingNow) return;
+    setState(() => _syncingNow = true);
+    try {
+      final SyncActiveCommunityResultDto res =
+          await widget.facade.syncActiveCommunity(
+        includePublicInternational: true,
+        flushOutboxFirst: true,
+      );
+      if (!mounted) return;
+      setState(() {
+        _syncingNow = false;
+        _relayBanner =
+            'Synced (${res.pulledCommunityEvents} community, ${res.flushedOutboxCount} queued sent).';
+        _relayTraceId = null;
+        _relayIsError = false;
+      });
+      widget.onCommunityChanged();
+    } on RuntimeCommandException catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _syncingNow = false;
+        _relayBanner = '${err.message} (${err.errorCode})';
+        _relayTraceId = err.traceId;
+        _relayIsError = true;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _syncingNow = false;
+        _relayBanner = 'Sync unavailable right now. Queued items stay safe.';
+        _relayTraceId = null;
+        _relayIsError = true;
+      });
+    }
   }
 
   void _previewInvite() {
@@ -783,6 +822,19 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                   ),
                 ),
               ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              key: const Key('communities_sync_now_btn'),
+              onPressed: _syncingNow ? null : () => _syncNow().ignore(),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(double.infinity, 48),
+              ),
+              icon: const Icon(Icons.sync, size: 17),
+              label: Text(_syncingNow ? 'Syncing…' : 'Sync Community Now'),
             ),
           ),
           const SizedBox(height: 14),

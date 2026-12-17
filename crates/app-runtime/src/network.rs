@@ -1,0 +1,1234 @@
+//! Tier-1 Live Relay/Blossom Transport Seam, Invite Code Redaction & Partitioned Media Cache
+//! (`crates/app-runtime/src/network.rs`, `ARCH-M2S2-001` §1.2–§1.4, §2).
+//!
+//! Enforces:
+//! - `RedactedInviteCode`: non-`Clone`, `Zeroize`, `ZeroizeOnDrop`, manual redacted `fmt::Debug`.
+//! - `LiveNetworkTransport`: hexagonal async transport seam with cooperative `watch::Receiver<u64>`
+//!   cancellation (`SEC-M22-SPEC-04`):
+//!   - `DisabledLiveNetworkTransport` (default `default = []`, compiles `0` TLS crates).
+//!   - `RustlsLiveNetworkTransport` (`#[cfg(feature = "live-network")]`, `ring` + `webpki-roots`).
+//! - `StagingFileCleanupGuard` RAII + dedicated Tier-1 `0700`/`0600` symlink-verified staging/cache
+//!   path validation (`validate_staged_file_path`, `read_bounded_staged_file`, `write_cached_media_atomic`).
+//! - Partitioned `<root>/media_cache/b1/<sha256>` (private) and `<root>/media_cache/a/<sha256>` (public)
+//!   with global LRU ceiling `<= 64 MiB` AND `<= 64` files, and unconditional `b1/` + `media_staging/` purge
+//!   on `LockAndWipeSession`, community switch, `CLOSED` revocation, and cold start (`SEC-M22-SPEC-03`).
+
+use adapter_relay_sync::http_client::{
+    AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
+    Nip11FetchedDocument,
+};
+#[cfg(feature = "live-network")]
+use adapter_relay_sync::{
+    http_client::PinnedRelayHttpsClient, CommunityRelayClient, PublicInternationalRelayClient,
+};
+use core_protocol_engine::handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64};
+use core_types::{
+    CommunityLnurlMode, CommunityRole, DirectoryCard7Fields, DomainError, ErrorCode, MediaClass,
+    NostrEventEnvelope, MEDIA_IMAGE_MAX_BYTES,
+};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::future::Future;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+#[cfg(feature = "live-network")]
+use std::time::Duration;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+const MODULE_BOUNDARY: &str = "app-runtime::network";
+
+/// Staging subdirectory directly beneath canonicalized `storage_root_dir`.
+pub const MEDIA_STAGING_DIR_NAME: &str = "media_staging";
+/// Partitioned media cache root directly beneath canonicalized `storage_root_dir`.
+pub const MEDIA_CACHE_DIR_NAME: &str = "media_cache";
+/// Class B-1 (auth-gated private community media) cache partition — purged on lock/switch/CLOSED/startup!
+pub const MEDIA_CACHE_B1_SUBDIR: &str = "b1";
+/// Class A (verified joined-community public classroom media) cache partition.
+pub const MEDIA_CACHE_A_SUBDIR: &str = "a";
+
+/// Hard global byte ceiling across `media_cache/b1` + `media_cache/a` (`64 MiB`, `SEC-M22-SPEC-03`).
+pub const MEDIA_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard global file count ceiling across `media_cache/b1` + `media_cache/a` (`64` files, `SEC-M22-SPEC-03`).
+pub const MEDIA_CACHE_MAX_FILES: usize = 64;
+
+const MAX_STAGED_FILENAME_LEN: usize = 128;
+const FORBIDDEN_ROOT_PREFIXES: &[&str] = &[
+    "/tmp",
+    "/var/tmp",
+    "/private/tmp",
+    "/private/var/tmp",
+    "/sdcard",
+    "/storage/emulated",
+    "/data/local/tmp",
+];
+
+#[cfg(feature = "live-network")]
+const LIVE_WS_SYNC_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(feature = "live-network")]
+const LIVE_WS_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Zeroizing, NON-`Clone` admission invite code wrapper (`SEC-M22-03`).
+/// Never persisted to SQLite, never echoed in errors or `Debug` output.
+#[derive(PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct RedactedInviteCode(Zeroizing<String>);
+
+impl RedactedInviteCode {
+    #[must_use]
+    pub fn new(code: impl Into<String>) -> Self {
+        Self(Zeroizing::new(code.into()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<String> for RedactedInviteCode {
+    fn from(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+}
+
+impl From<&str> for RedactedInviteCode {
+    fn from(value: &str) -> Self {
+        Self(Zeroizing::new(value.to_string()))
+    }
+}
+
+impl fmt::Debug for RedactedInviteCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<REDACTED_INVITE_CODE>")
+    }
+}
+
+impl Serialize for RedactedInviteCode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for RedactedInviteCode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self(Zeroizing::new(raw)))
+    }
+}
+
+// =========================================================================
+// Locked Cross-Agent M2.2 Wire Response DTOs (`ARCH-M2S2-001` §2 L76-84)
+// =========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nip11PreviewResponseDto {
+    pub canonical_wss_url: String,
+    pub blossom_url: String,
+    pub supported_nips: Vec<u16>,
+    pub auth_required: bool,
+    pub restricted_writes: bool,
+    pub pubkey: Option<String>,
+    pub lnurl_domain: String,
+    pub address_rail_mode: CommunityLnurlMode,
+    pub directory_card: DirectoryCard7Fields,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinCommunityLiveResponseDto {
+    pub community_id: String,
+    pub community_name: String,
+    pub relay_url: String,
+    pub blossom_url: String,
+    pub admitted_live: bool,
+    pub synced_event_count: u32,
+    pub role: CommunityRole,
+    pub directory_card: DirectoryCard7Fields,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncConnectivity {
+    Online,
+    Syncing,
+    Offline,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatusDto {
+    pub connectivity: SyncConnectivity,
+    pub active_relay_url: String,
+    pub active_blossom_url: String,
+    pub last_sync_unix: Option<i64>,
+    pub pending_outbox_count: u32,
+    pub revoked_or_closed: bool,
+    pub last_error_code: Option<String>,
+    pub is_live_network_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncActiveCommunityResponseDto {
+    pub status: SyncStatusDto,
+    pub pulled_community_events: u32,
+    pub pulled_public_events: u32,
+    pub flushed_outbox_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlushOutboxResponseDto {
+    pub flushed_count: u32,
+    pub remaining_count: u32,
+    pub dropped_rejected_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadBlossomImageResponseDto {
+    pub sha256: String,
+    pub blossom_url: String,
+    pub full_url: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub storage_class: MediaClass,
+    pub scan_status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchBlossomImageResponseDto {
+    pub sha256: String,
+    pub cached_file_path: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub storage_class: MediaClass,
+}
+
+// =========================================================================
+// Hexagonal Live Network Transport Seam (`SEC-M22-SPEC-04`)
+// =========================================================================
+
+pub type Nip42SignerFn =
+    Box<dyn Fn(&str, &str, &str) -> Result<NostrEventEnvelope, DomainError> + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelaySyncBatchResult {
+    pub events: Vec<NostrEventEnvelope>,
+    pub revoked_or_closed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayPublishResult {
+    pub accepted: bool,
+    pub message: String,
+    pub revoked_or_closed: bool,
+}
+
+/// Boxed `Send` future alias used across [`LiveNetworkTransport`] trait methods.
+pub type TransportFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, DomainError>> + Send + 'a>>;
+
+/// Async transport port for live `https://` NIP-11 / admission / Blossom and `wss://` relay sync.
+pub trait LiveNetworkTransport: Send + Sync {
+    fn is_live_enabled(&self) -> bool;
+
+    fn fetch_nip11<'a>(
+        &'a self,
+        relay_url: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Nip11FetchedDocument>;
+
+    fn redeem_admission_invite<'a>(
+        &'a self,
+        relay_url: &'a str,
+        invite_code: &'a str,
+        x_nostr_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, AdmissionRedeemWireResult>;
+
+    fn sync_community_relay<'a>(
+        &'a self,
+        canonical_relay_url: &'a str,
+        since_unix: Option<i64>,
+        sign_nip42: Nip42SignerFn,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, RelaySyncBatchResult>;
+
+    fn publish_community_event<'a>(
+        &'a self,
+        canonical_relay_url: &'a str,
+        event: &'a NostrEventEnvelope,
+        sign_nip42: Nip42SignerFn,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, RelayPublishResult>;
+
+    fn sync_public_relay<'a>(
+        &'a self,
+        public_relay_url: &'a str,
+        since_unix: Option<i64>,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<NostrEventEnvelope>>;
+
+    fn publish_public_event<'a>(
+        &'a self,
+        public_relay_url: &'a str,
+        event: &'a NostrEventEnvelope,
+        known_private_origins: &'a [String],
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, (bool, String)>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_blossom<'a>(
+        &'a self,
+        blossom_origin: &'a str,
+        storage_class: MediaClass,
+        mime: &'a str,
+        stripped_bytes: &'a [u8],
+        expected_sha256: &'a str,
+        x_nostr_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, BlossomUploadWireResult>;
+
+    fn fetch_blossom<'a>(
+        &'a self,
+        blossom_origin: &'a str,
+        sha256: &'a str,
+        storage_class: MediaClass,
+        x_nostr_auth_json: Option<&'a str>,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, BlossomFetchWireResult>;
+}
+
+/// Fail-closed default transport active whenever `live-network` is NOT compiled (`0` TLS crates!).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DisabledLiveNetworkTransport;
+
+impl LiveNetworkTransport for DisabledLiveNetworkTransport {
+    fn is_live_enabled(&self) -> bool {
+        false
+    }
+
+    fn fetch_nip11<'a>(
+        &'a self,
+        relay_url: &'a str,
+        _cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Nip11FetchedDocument> {
+        Box::pin(async move {
+            let _ =
+                adapter_relay_sync::http_client::validate_relay_origin_for_https(relay_url, trace_id)?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    fn redeem_admission_invite<'a>(
+        &'a self,
+        relay_url: &'a str,
+        _invite_code: &'a str,
+        _x_nostr_auth_json: &'a str,
+        _cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, AdmissionRedeemWireResult> {
+        Box::pin(async move {
+            let _ =
+                adapter_relay_sync::http_client::validate_relay_origin_for_https(relay_url, trace_id)?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    fn sync_community_relay<'a>(
+        &'a self,
+        canonical_relay_url: &'a str,
+        _since_unix: Option<i64>,
+        _sign_nip42: Nip42SignerFn,
+        _cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, RelaySyncBatchResult> {
+        Box::pin(async move {
+            let _ = adapter_relay_sync::validate_raw_wss_relay_url(canonical_relay_url, trace_id)?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    fn publish_community_event<'a>(
+        &'a self,
+        canonical_relay_url: &'a str,
+        _event: &'a NostrEventEnvelope,
+        _sign_nip42: Nip42SignerFn,
+        _cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, RelayPublishResult> {
+        Box::pin(async move {
+            let _ = adapter_relay_sync::validate_raw_wss_relay_url(canonical_relay_url, trace_id)?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    fn sync_public_relay<'a>(
+        &'a self,
+        public_relay_url: &'a str,
+        _since_unix: Option<i64>,
+        _cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+        Box::pin(async move {
+            let _ = adapter_relay_sync::validate_public_wss_url(public_relay_url, trace_id)?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    fn publish_public_event<'a>(
+        &'a self,
+        public_relay_url: &'a str,
+        _event: &'a NostrEventEnvelope,
+        _known_private_origins: &'a [String],
+        _cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, (bool, String)> {
+        Box::pin(async move {
+            let _ = adapter_relay_sync::validate_public_wss_url(public_relay_url, trace_id)?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    fn upload_blossom<'a>(
+        &'a self,
+        blossom_origin: &'a str,
+        _storage_class: MediaClass,
+        _mime: &'a str,
+        _stripped_bytes: &'a [u8],
+        _expected_sha256: &'a str,
+        _x_nostr_auth_json: &'a str,
+        _cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, BlossomUploadWireResult> {
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_blossom_origin_for_https(
+                blossom_origin,
+                ErrorCode::BlossomSsrfBlocked,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    fn fetch_blossom<'a>(
+        &'a self,
+        blossom_origin: &'a str,
+        _sha256: &'a str,
+        _storage_class: MediaClass,
+        _x_nostr_auth_json: Option<&'a str>,
+        _cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, BlossomFetchWireResult> {
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_blossom_origin_for_https(
+                blossom_origin,
+                ErrorCode::BlossomSsrfBlocked,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+}
+
+#[cfg(feature = "live-network")]
+async fn race_with_cancel<F, T>(
+    mut cancel_rx: tokio::sync::watch::Receiver<u64>,
+    trace_id: &str,
+    fut: F,
+) -> Result<T, DomainError>
+where
+    F: Future<Output = Result<T, DomainError>>,
+{
+    let mut fut = std::pin::pin!(fut);
+    let mut cancel_fut = std::pin::pin!(cancel_rx.changed());
+    std::future::poll_fn(|cx| {
+        if cancel_fut.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("live network operation aborted due to session lock/wipe")));
+        }
+        fut.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// Opt-in live pure-Rust `rustls` (`ring` + `webpki-roots`) transport (`--features live-network`).
+#[cfg(feature = "live-network")]
+#[derive(Debug, Clone)]
+pub struct RustlsLiveNetworkTransport {
+    https: PinnedRelayHttpsClient,
+}
+
+#[cfg(feature = "live-network")]
+impl RustlsLiveNetworkTransport {
+    pub fn new() -> Result<Self, DomainError> {
+        Ok(Self {
+            https: PinnedRelayHttpsClient::new()?,
+        })
+    }
+}
+
+#[cfg(feature = "live-network")]
+impl LiveNetworkTransport for RustlsLiveNetworkTransport {
+    fn is_live_enabled(&self) -> bool {
+        true
+    }
+
+    fn fetch_nip11<'a>(
+        &'a self,
+        relay_url: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Nip11FetchedDocument> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.fetch_nip11_preview(relay_url, trace_id),
+            )
+            .await
+        })
+    }
+
+    fn redeem_admission_invite<'a>(
+        &'a self,
+        relay_url: &'a str,
+        invite_code: &'a str,
+        x_nostr_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, AdmissionRedeemWireResult> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https
+                    .redeem_admission_invite(relay_url, invite_code, x_nostr_auth_json, trace_id),
+            )
+            .await
+        })
+    }
+
+    fn sync_community_relay<'a>(
+        &'a self,
+        canonical_relay_url: &'a str,
+        since_unix: Option<i64>,
+        sign_nip42: Nip42SignerFn,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, RelaySyncBatchResult> {
+        Box::pin(async move {
+            race_with_cancel(cancel_rx, trace_id, async {
+                let mut client = CommunityRelayClient::connect_and_authenticate_with_signer(
+                    canonical_relay_url,
+                    move |conn, decl, chal| sign_nip42(conn, decl, chal),
+                    LIVE_WS_SYNC_TIMEOUT,
+                    trace_id,
+                )
+                .await?;
+                let mut filter = serde_json::Map::new();
+                filter.insert(
+                    "kinds".to_string(),
+                    serde_json::json!([0, 1, 7, 1059, 9735, 30023, 30402, 31922, 31923]),
+                );
+                filter.insert(
+                    "limit".to_string(),
+                    serde_json::json!(adapter_relay_sync::MAX_REQ_LIMIT),
+                );
+                if let Some(since) = since_unix {
+                    filter.insert("since".to_string(), serde_json::json!(since));
+                }
+                let res = client
+                    .fetch_events_until_eose(
+                        "sub-m22-sync",
+                        serde_json::Value::Object(filter),
+                        LIVE_WS_SYNC_TIMEOUT,
+                        trace_id,
+                    )
+                    .await;
+                client.close().await;
+                match res {
+                    Ok(events) => Ok(RelaySyncBatchResult {
+                        events,
+                        revoked_or_closed: false,
+                    }),
+                    Err(err)
+                        if matches!(
+                            err.code,
+                            ErrorCode::RelayChannelAclDenied | ErrorCode::RelayMembershipDenied
+                        ) =>
+                    {
+                        Ok(RelaySyncBatchResult {
+                            events: Vec::new(),
+                            revoked_or_closed: true,
+                        })
+                    }
+                    Err(err) => Err(err),
+                }
+            })
+            .await
+        })
+    }
+
+    fn publish_community_event<'a>(
+        &'a self,
+        canonical_relay_url: &'a str,
+        event: &'a NostrEventEnvelope,
+        sign_nip42: Nip42SignerFn,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, RelayPublishResult> {
+        Box::pin(async move {
+            race_with_cancel(cancel_rx, trace_id, async {
+                let mut client = CommunityRelayClient::connect_and_authenticate_with_signer(
+                    canonical_relay_url,
+                    move |conn, decl, chal| sign_nip42(conn, decl, chal),
+                    LIVE_WS_PUBLISH_TIMEOUT,
+                    trace_id,
+                )
+                .await?;
+                let res = client
+                    .publish_local_event(event, LIVE_WS_PUBLISH_TIMEOUT, trace_id)
+                    .await;
+                client.close().await;
+                match res {
+                    Ok((accepted, message)) => {
+                        let revoked = !accepted
+                            && (message.contains(ErrorCode::RelayMembershipDenied.as_str())
+                                || message.contains(ErrorCode::RelayChannelAclDenied.as_str()));
+                        Ok(RelayPublishResult {
+                            accepted,
+                            message,
+                            revoked_or_closed: revoked,
+                        })
+                    }
+                    Err(err) => Err(err),
+                }
+            })
+            .await
+        })
+    }
+
+    fn sync_public_relay<'a>(
+        &'a self,
+        public_relay_url: &'a str,
+        since_unix: Option<i64>,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+        Box::pin(async move {
+            race_with_cancel(cancel_rx, trace_id, async {
+                let mut client = PublicInternationalRelayClient::connect(
+                    public_relay_url,
+                    LIVE_WS_SYNC_TIMEOUT,
+                    trace_id,
+                )
+                .await?;
+                let mut filter = serde_json::Map::new();
+                filter.insert("kinds".to_string(), serde_json::json!([0, 1, 7, 9735]));
+                filter.insert(
+                    "limit".to_string(),
+                    serde_json::json!(adapter_relay_sync::MAX_REQ_LIMIT),
+                );
+                if let Some(since) = since_unix {
+                    filter.insert("since".to_string(), serde_json::json!(since));
+                }
+                let res = client
+                    .fetch_events_until_eose(
+                        "sub-m22-pub",
+                        serde_json::Value::Object(filter),
+                        LIVE_WS_SYNC_TIMEOUT,
+                        trace_id,
+                    )
+                    .await;
+                client.close().await;
+                res
+            })
+            .await
+        })
+    }
+
+    fn publish_public_event<'a>(
+        &'a self,
+        public_relay_url: &'a str,
+        event: &'a NostrEventEnvelope,
+        known_private_origins: &'a [String],
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, (bool, String)> {
+        Box::pin(async move {
+            race_with_cancel(cancel_rx, trace_id, async {
+                let refs: Vec<&str> = known_private_origins.iter().map(String::as_str).collect();
+                let mut client = PublicInternationalRelayClient::connect(
+                    public_relay_url,
+                    LIVE_WS_PUBLISH_TIMEOUT,
+                    trace_id,
+                )
+                .await?;
+                let res = client
+                    .publish_public_event(
+                        event,
+                        core_types::RelayScope::PublicInternational,
+                        &refs,
+                        LIVE_WS_PUBLISH_TIMEOUT,
+                        trace_id,
+                    )
+                    .await;
+                client.close().await;
+                res
+            })
+            .await
+        })
+    }
+
+    fn upload_blossom<'a>(
+        &'a self,
+        blossom_origin: &'a str,
+        storage_class: MediaClass,
+        mime: &'a str,
+        stripped_bytes: &'a [u8],
+        expected_sha256: &'a str,
+        x_nostr_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, BlossomUploadWireResult> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.upload_blossom_bytes(
+                    blossom_origin,
+                    storage_class,
+                    mime,
+                    stripped_bytes,
+                    expected_sha256,
+                    x_nostr_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+
+    fn fetch_blossom<'a>(
+        &'a self,
+        blossom_origin: &'a str,
+        sha256: &'a str,
+        storage_class: MediaClass,
+        x_nostr_auth_json: Option<&'a str>,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, BlossomFetchWireResult> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.fetch_blossom_bytes(
+                    blossom_origin,
+                    sha256,
+                    storage_class,
+                    x_nostr_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+}
+
+// =========================================================================
+// Tier-1 Staging & Partitioned Media Cache File Security (`SEC-M22-04`, `SEC-M22-SPEC-03`)
+// =========================================================================
+
+fn has_parent_dir_traversal(raw: &str) -> bool {
+    if Path::new(raw)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return true;
+    }
+    raw.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn has_forbidden_root_prefix(raw: &str) -> bool {
+    let slash_norm = raw.replace('\\', "/");
+    let stripped = slash_norm
+        .strip_prefix("//?/")
+        .or_else(|| slash_norm.strip_prefix("//./"))
+        .unwrap_or(&slash_norm);
+    let lower = stripped.to_ascii_lowercase();
+    FORBIDDEN_ROOT_PREFIXES.iter().any(|&prefix| {
+        lower == prefix
+            || lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn normalize_canonical_dir_for_eq(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        stripped
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() && raw.starts_with('/') {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+fn strip_windows_verbatim_prefix(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = p.to_str() {
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                if !stripped.starts_with("UNC\\") && stripped.len() < 240 {
+                    return PathBuf::from(stripped);
+                }
+            }
+        }
+    }
+    p
+}
+
+#[cfg(unix)]
+fn set_unix_dir_mode_0700(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_unix_dir_mode_0700(_path: &Path) {}
+
+#[cfg(unix)]
+fn set_unix_file_mode_0600(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_unix_file_mode_0600(_path: &Path) {}
+
+fn assert_dir_not_symlink(dir: &Path, err_code: ErrorCode, trace_id: &str) -> Result<(), DomainError> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|_| {
+        DomainError::new(err_code, MODULE_BOUNDARY, trace_id)
+            .with_detail("required storage directory does not exist or cannot be stat'd")
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(DomainError::new(err_code, MODULE_BOUNDARY, trace_id)
+            .with_detail("storage directory must be a non-symlink directory"));
+    }
+    Ok(())
+}
+
+/// RAII cleanup guard unconditionally unlinking a validated staged upload file on BOTH `Ok` and `Err`
+/// (`SEC-M22-04`, `NEG-M22-04`).
+pub struct StagingFileCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagingFileCleanupGuard {
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+impl Drop for StagingFileCleanupGuard {
+    #[allow(clippy::disallowed_methods)]
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Dedicated Tier-1 staging path validator (`SEC-M22-04`, `NEG-M22-04`):
+/// - Rejects empty, NUL/control/BiDi, `..`, forbidden shared prefixes, symlinks on `<root>`,
+///   `<root>/media_staging`, OR the target file itself, and nested subpaths.
+/// - NEVER echoes any filesystem path in `DomainError.safe_detail`.
+pub fn validate_staged_file_path(
+    storage_root_dir: &Path,
+    staged_file_path: &str,
+    trace_id: &str,
+) -> Result<PathBuf, DomainError> {
+    if staged_file_path.is_empty()
+        || staged_file_path != staged_file_path.trim()
+        || has_forbidden_control_or_bidi(staged_file_path, false)
+        || has_parent_dir_traversal(staged_file_path)
+        || has_forbidden_root_prefix(staged_file_path)
+    {
+        return Err(
+            DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("staged media file path failed path hygiene checks"),
+        );
+    }
+
+    assert_dir_not_symlink(storage_root_dir, ErrorCode::BlossomSsrfBlocked, trace_id)?;
+    let canon_root = std::fs::canonicalize(storage_root_dir).map_err(|_| {
+        DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed to canonicalize storage root directory")
+    })?;
+    if has_forbidden_root_prefix(&canon_root.to_string_lossy()) {
+        return Err(
+            DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("storage root resolves inside forbidden shared directory"),
+        );
+    }
+
+    let staging_dir = canon_root.join(MEDIA_STAGING_DIR_NAME);
+    assert_dir_not_symlink(&staging_dir, ErrorCode::BlossomSsrfBlocked, trace_id)?;
+    set_unix_dir_mode_0700(&staging_dir);
+    let canon_staging = std::fs::canonicalize(&staging_dir).map_err(|_| {
+        DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed to canonicalize media_staging directory")
+    })?;
+
+    let raw_path = Path::new(staged_file_path);
+    let Some(file_name_os) = raw_path.file_name() else {
+        return Err(
+            DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("staged media path missing flat filename"),
+        );
+    };
+    let Some(file_name) = file_name_os.to_str() else {
+        return Err(
+            DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("staged media filename must be valid UTF-8"),
+        );
+    };
+    if file_name.is_empty()
+        || file_name.len() > MAX_STAGED_FILENAME_LEN
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || !file_name.bytes().all(|b| (0x21..=0x7E).contains(&b))
+    {
+        return Err(
+            DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("staged media filename failed flat printable-ASCII check"),
+        );
+    }
+
+    let Some(parent) = raw_path.parent() else {
+        return Err(
+            DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("staged media path missing parent directory"),
+        );
+    };
+    assert_dir_not_symlink(parent, ErrorCode::BlossomSsrfBlocked, trace_id)?;
+    let canon_parent = std::fs::canonicalize(parent).map_err(|_| {
+        DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed to canonicalize staged file parent directory")
+    })?;
+    if normalize_canonical_dir_for_eq(&canon_parent) != normalize_canonical_dir_for_eq(&canon_staging)
+    {
+        return Err(
+            DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("staged media file must reside directly inside media_staging"),
+        );
+    }
+
+    let candidate = canon_staging.join(file_name);
+    let file_meta = std::fs::symlink_metadata(&candidate).map_err(|_| {
+        DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+            .with_detail("staged media file does not exist")
+    })?;
+    if file_meta.file_type().is_symlink() || !file_meta.file_type().is_file() {
+        return Err(
+            DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("staged media target must be a regular non-symlink file"),
+        );
+    }
+
+    Ok(strip_windows_verbatim_prefix(candidate))
+}
+
+/// Reads a validated staged upload file using strict `file.take(MEDIA_IMAGE_MAX_BYTES + 1)` bound (`SEC-M22-04`).
+#[allow(clippy::disallowed_methods)]
+pub fn read_bounded_staged_file(path: &Path, trace_id: &str) -> Result<Vec<u8>, DomainError> {
+    let file = std::fs::File::open(path).map_err(|_| {
+        DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed opening validated staged media file")
+    })?;
+    let mut limited = file.take(MEDIA_IMAGE_MAX_BYTES + 1);
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf).map_err(|_| {
+        DomainError::new(ErrorCode::BlossomExifStripFailed, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed reading staged media file")
+    })?;
+    if buf.is_empty() || (buf.len() as u64) > MEDIA_IMAGE_MAX_BYTES {
+        return Err(
+            DomainError::new(ErrorCode::BlossomQuotaExceeded, MODULE_BOUNDARY, trace_id)
+                .with_detail("staged media file empty or exceeded 5 MiB limit"),
+        );
+    }
+    Ok(buf)
+}
+
+fn ensure_non_symlink_subdir(parent: &Path, child: &str, trace_id: &str) -> Result<PathBuf, DomainError> {
+    assert_dir_not_symlink(parent, ErrorCode::BlossomSsrfBlocked, trace_id)?;
+    let target = parent.join(child);
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomSsrfBlocked,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("media cache subdirectory is a symlink or non-directory"));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            std::fs::create_dir(&target).map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("failed creating media cache subdirectory")
+            })?;
+        }
+        Err(_) => {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("failed inspecting media cache subdirectory"));
+        }
+    }
+    set_unix_dir_mode_0700(&target);
+    Ok(target)
+}
+
+/// Unconditionally purges `<root>/media_staging/` and `<root>/media_cache/b1/` without following symlinks
+/// (`SEC-M22-SPEC-03`: invoked on cold startup, `LockAndWipeSession`, community switch, and `CLOSED` revocation).
+#[allow(clippy::disallowed_methods)]
+pub fn purge_private_media_b1_and_staging(storage_root_dir: &Path) {
+    let Ok(root_meta) = std::fs::symlink_metadata(storage_root_dir) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return;
+    }
+
+    // 1. Sweep `<root>/media_staging/`
+    purge_regular_files_in_dir(&storage_root_dir.join(MEDIA_STAGING_DIR_NAME));
+
+    // 2. Sweep `<root>/media_cache/b1/` (strictly leaving `media_cache/a/` intact on switch/lock)
+    let cache_root = storage_root_dir.join(MEDIA_CACHE_DIR_NAME);
+    if let Ok(cache_meta) = std::fs::symlink_metadata(&cache_root) {
+        if !cache_meta.file_type().is_symlink() && cache_meta.file_type().is_dir() {
+            purge_regular_files_in_dir(&cache_root.join(MEDIA_CACHE_B1_SUBDIR));
+        }
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn purge_regular_files_in_dir(dir: &Path) {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let p = entry.path();
+        if let Ok(m) = std::fs::symlink_metadata(&p) {
+            if !m.file_type().is_symlink() && m.file_type().is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// Atomically writes verified Blossom image bytes (`0600`) into `<root>/media_cache/{b1|a}/{sha256}`
+/// and enforces the global LRU cap (`<= 64 MiB` AND `<= 64` files across `b1` + `a`, `SEC-M22-SPEC-03`).
+#[allow(clippy::disallowed_methods)]
+pub fn write_cached_media_atomic(
+    storage_root_dir: &Path,
+    storage_class: MediaClass,
+    sha256: &str,
+    bytes: &[u8],
+    trace_id: &str,
+) -> Result<PathBuf, DomainError> {
+    if !is_canonical_hex64(sha256) {
+        return Err(
+            DomainError::new(ErrorCode::BlossomHashMismatch, MODULE_BOUNDARY, trace_id)
+                .with_detail("cache filename must be canonical 64-char lowercase hex SHA-256"),
+        );
+    }
+    let partition_name = match storage_class {
+        MediaClass::ClassB1 => MEDIA_CACHE_B1_SUBDIR,
+        MediaClass::ClassA => MEDIA_CACHE_A_SUBDIR,
+        MediaClass::ClassB2 => {
+            return Err(
+                DomainError::new(ErrorCode::BlossomMimeRejected, MODULE_BOUNDARY, trace_id)
+                    .with_detail("Class B-2 is forbidden in plaintext media cache"),
+            );
+        }
+    };
+
+    let cache_root = ensure_non_symlink_subdir(storage_root_dir, MEDIA_CACHE_DIR_NAME, trace_id)?;
+    let part_dir = ensure_non_symlink_subdir(&cache_root, partition_name, trace_id)?;
+    let final_path = part_dir.join(sha256);
+    if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(
+                DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                    .with_detail("refusing to overwrite symlink in media cache"),
+            );
+        }
+    }
+
+    let tmp_path = part_dir.join(format!("{sha256}.tmp"));
+    if let Ok(meta) = std::fs::symlink_metadata(&tmp_path) {
+        if meta.file_type().is_symlink() {
+            return Err(
+                DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                    .with_detail("refusing to write through symlink temp file in media cache"),
+            );
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("failed creating temporary media cache file")
+            })?;
+        set_unix_file_mode_0600(&tmp_path);
+        if f.write_all(bytes).is_err() || f.sync_all().is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(
+                DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("failed writing verified media bytes to cache"),
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    if final_path.exists() {
+        let _ = std::fs::remove_file(&final_path);
+    }
+
+    if std::fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(
+            DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                .with_detail("failed atomically moving verified media file into cache"),
+        );
+    }
+    set_unix_file_mode_0600(&final_path);
+
+    enforce_media_cache_lru_caps(&cache_root, &final_path);
+
+    Ok(strip_windows_verbatim_prefix(final_path))
+}
+
+#[allow(clippy::disallowed_methods)]
+fn enforce_media_cache_lru_caps(cache_root: &Path, protected_newest: &Path) {
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for sub in [MEDIA_CACHE_B1_SUBDIR, MEDIA_CACHE_A_SUBDIR] {
+        let dir = cache_root.join(sub);
+        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            let p = item.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let size = meta.len();
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(size);
+            entries.push((p, size, mtime));
+        }
+    }
+
+    if entries.len() <= MEDIA_CACHE_MAX_FILES && total_bytes <= MEDIA_CACHE_MAX_TOTAL_BYTES {
+        return;
+    }
+
+    // Oldest modified first; tie-break deterministically by path string.
+    entries.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+    let mut file_count = entries.len();
+    for (p, size, _) in entries {
+        if file_count <= MEDIA_CACHE_MAX_FILES && total_bytes <= MEDIA_CACHE_MAX_TOTAL_BYTES {
+            break;
+        }
+        if p == protected_newest {
+            continue;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            file_count = file_count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(size);
+        }
+    }
+}

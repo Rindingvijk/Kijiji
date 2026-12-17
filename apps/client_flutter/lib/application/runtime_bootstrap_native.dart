@@ -40,6 +40,7 @@ Future<RuntimeBootstrapResult> bootstrapPlatformNativeRuntime({
       );
       return RustFfiRuntimeFacade.openProduction(
         dynamicLibrary: lib,
+        dynamicLibraryPath: androidRustRuntimeLibraryName,
         isWebSurface: false,
       );
     },

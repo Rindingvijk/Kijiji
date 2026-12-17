@@ -40,12 +40,14 @@ class SovereignCommunityApp extends StatefulWidget {
     this.initialLanguage = AppLanguage.en,
     this.initialViewState = ViewState.normal,
     this.initialConnectivity = ConnectivityState.online,
+    this.onLockRequested,
   });
 
   final AppRuntimeFacade facade;
   final AppLanguage initialLanguage;
   final ViewState initialViewState;
   final ConnectivityState initialConnectivity;
+  final Future<void> Function()? onLockRequested;
 
   @override
   State<SovereignCommunityApp> createState() => _SovereignCommunityAppState();
@@ -64,9 +66,105 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   bool _showDockLabels = false;
   String? _workshopPlainTextAnswer;
   WalletOperationResult? _lastWalletOperation;
+  SyncStatusDto? _syncStatus;
+  bool _isSyncing = false;
   final Set<String> _savedPostIds = <String>{};
   final Set<String> _rsvpEventIds = <String>{};
   final TextEditingController _marketSearchController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _loadInitialSyncStatus().ignore();
+  }
+
+  @override
+  void didUpdateWidget(covariant SovereignCommunityApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.facade, widget.facade)) {
+      _loadInitialSyncStatus().ignore();
+    }
+  }
+
+  Future<void> _loadInitialSyncStatus() async {
+    try {
+      final SyncStatusDto status = await widget.facade.querySyncStatus();
+      if (!mounted) return;
+      setState(() => _syncStatus = status);
+    } on Object {
+      // Ignore if facade is locked, uninitialized, or disposed in a test double.
+    }
+  }
+
+  SyncStatusDto? _effectiveSyncStatus() {
+    final SyncStatusDto? current = _syncStatus;
+    if (current == null) {
+      return null;
+    }
+    if (_isSyncing) {
+      return current.copyWith(connectivity: SyncConnectivityState.syncing);
+    }
+    if (widget.initialConnectivity == ConnectivityState.offline &&
+        current.connectivity == SyncConnectivityState.online) {
+      return current.copyWith(connectivity: SyncConnectivityState.offline);
+    }
+    return current;
+  }
+
+  Future<void> _handleSyncRefresh() async {
+    if (_isSyncing) return;
+    setState(() => _isSyncing = true);
+    try {
+      final SyncActiveCommunityResultDto res =
+          await widget.facade.syncActiveCommunity(
+        includePublicInternational: true,
+        flushOutboxFirst: true,
+      );
+      if (!mounted) return;
+      setState(() {
+        _syncStatus = res.status;
+        _isSyncing = false;
+      });
+    } on RuntimeCommandException catch (err) {
+      if (!mounted) return;
+      final SyncStatusDto base = _syncStatus ??
+          const SyncStatusDto(
+            connectivity: SyncConnectivityState.offline,
+            activeRelayUrl: '',
+            activeBlossomUrl: '',
+            pendingOutboxCount: 0,
+            revokedOrClosed: false,
+            isLiveNetworkEnabled: false,
+          );
+      final bool revoked = err.errorCode == 'RELAY_MEMBERSHIP_DENIED' ||
+          err.errorCode == 'RELAY_CHANNEL_ACL_DENIED';
+      setState(() {
+        _syncStatus = base.copyWith(
+          connectivity: revoked
+              ? SyncConnectivityState.disconnected
+              : SyncConnectivityState.offline,
+          revokedOrClosed: revoked ? true : base.revokedOrClosed,
+          lastErrorCode: err.errorCode,
+        );
+        _isSyncing = false;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() => _isSyncing = false);
+    }
+  }
+
+  Future<void> _handleNativeLockRequested() async {
+    final Future<void> Function()? lockCallback = widget.onLockRequested;
+    if (lockCallback == null) return;
+    _lastWalletOperation = null;
+    _savedPostIds.clear();
+    _rsvpEventIds.clear();
+    _workshopPlainTextAnswer = null;
+    _marketQuery = '';
+    _marketSearchController.clear();
+    await lockCallback();
+  }
 
   @override
   void dispose() {
@@ -124,6 +222,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 activeTab: _activeTab,
                 snapshot: snapshot,
                 language: _language,
+                syncStatus: _effectiveSyncStatus(),
+                onSyncPressed: () => _handleSyncRefresh().ignore(),
                 onNotificationsPressed: () =>
                     _openNotificationsScreen(context, snapshot),
                 adaptiveContent: _buildAdaptiveHeaderContent(context, snapshot),
@@ -1257,67 +1357,77 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
 
     switch (_activeTab) {
       case AppTab.home:
-        return HomeTabBody(
-          snapshot: snapshot,
-          language: _language,
-          connectivity: widget.initialConnectivity,
-          onOpenPos: () => _openAmountSheet(
-            context,
+        return RefreshIndicator(
+          key: const Key('kijiji_pull_to_refresh'),
+          color: KijijiTokens.accentBitcoin,
+          onRefresh: _handleSyncRefresh,
+          child: HomeTabBody(
             snapshot: snapshot,
-            mode: BitcoinAmountSheetMode.shopPos,
-          ),
-          onOpenClassroom: () {
-            final List<ClassroomTrackItem> tracks =
-                widget.facade.loadClassroomTracks();
-            final ClassroomTrackItem target = tracks.firstWhere(
-              (ClassroomTrackItem t) => t.id == 'lesson_4',
-              orElse: () => tracks.first,
-            );
-            _openClassroomLessonSheet(context, target);
-          },
-          onOpenTownsquare: () =>
-              setState(() => _activeTab = AppTab.townsquare),
-        );
-      case AppTab.market:
-        return MarketTabBody(
-          section: _marketSection,
-          searchQuery: _marketQuery,
-          snapshot: snapshot,
-          products: widget.facade.loadMarketListings(),
-          merchants: widget.facade.loadMarketMerchants(),
-          onPayProduct: (MarketProductItem item) {
-            final UserProfileModel? merchantProfile =
-                item.merchantPubkey != null
-                    ? widget.facade.loadPublicProfile(item.merchantPubkey!)
-                    : null;
-            final String target = item.id == 'prod_kilifi_visit'
-                ? 'mama.amina@kilifi.circular.example'
-                : (merchantProfile?.lud16 ?? item.merchantName);
-            // CRITICAL (#8): Stay cleanly on Market tab — inline green Paid! view!
-            _openAmountSheet(
+            language: _language,
+            connectivity: widget.initialConnectivity,
+            onOpenPos: () => _openAmountSheet(
               context,
               snapshot: snapshot,
-              mode: BitcoinAmountSheetMode.marketPay,
-              recipientTarget: target,
-              recipientDisplayName: item.merchantName,
-              recipientPubkey: item.merchantPubkey,
-              itemTitle: item.name,
-              initialAmountSats: item.priceSats,
-              payoutTargetChangedRecently:
-                  merchantProfile?.payoutTargetChangedRecently ?? false,
-              relayPayoutTargetUpdatedAtUnix:
-                  merchantProfile?.payoutTargetUpdatedAtUnix,
-            );
-          },
-          onClearSearch: () {
-            _marketSearchController.clear();
-            setState(() => _marketQuery = '');
-          },
-          onOpenProfile: (String pubkey) => _openPublicProfileSheet(
-            context,
-            pubkey,
-            zapScope: 'LOCAL_COMMUNITY',
-            zapOriginScope: 'LOCAL_COMMUNITY',
+              mode: BitcoinAmountSheetMode.shopPos,
+            ),
+            onOpenClassroom: () {
+              final List<ClassroomTrackItem> tracks =
+                  widget.facade.loadClassroomTracks();
+              final ClassroomTrackItem target = tracks.firstWhere(
+                (ClassroomTrackItem t) => t.id == 'lesson_4',
+                orElse: () => tracks.first,
+              );
+              _openClassroomLessonSheet(context, target);
+            },
+            onOpenTownsquare: () =>
+                setState(() => _activeTab = AppTab.townsquare),
+          ),
+        );
+      case AppTab.market:
+        return RefreshIndicator(
+          key: const Key('kijiji_pull_to_refresh'),
+          color: KijijiTokens.accentBitcoin,
+          onRefresh: _handleSyncRefresh,
+          child: MarketTabBody(
+            section: _marketSection,
+            searchQuery: _marketQuery,
+            snapshot: snapshot,
+            products: widget.facade.loadMarketListings(),
+            merchants: widget.facade.loadMarketMerchants(),
+            onPayProduct: (MarketProductItem item) {
+              final UserProfileModel? merchantProfile =
+                  item.merchantPubkey != null
+                      ? widget.facade.loadPublicProfile(item.merchantPubkey!)
+                      : null;
+              final String target = item.id == 'prod_kilifi_visit'
+                  ? 'mama.amina@kilifi.circular.example'
+                  : (merchantProfile?.lud16 ?? item.merchantName);
+              // CRITICAL (#8): Stay cleanly on Market tab — inline green Paid! view!
+              _openAmountSheet(
+                context,
+                snapshot: snapshot,
+                mode: BitcoinAmountSheetMode.marketPay,
+                recipientTarget: target,
+                recipientDisplayName: item.merchantName,
+                recipientPubkey: item.merchantPubkey,
+                itemTitle: item.name,
+                initialAmountSats: item.priceSats,
+                payoutTargetChangedRecently:
+                    merchantProfile?.payoutTargetChangedRecently ?? false,
+                relayPayoutTargetUpdatedAtUnix:
+                    merchantProfile?.payoutTargetUpdatedAtUnix,
+              );
+            },
+            onClearSearch: () {
+              _marketSearchController.clear();
+              setState(() => _marketQuery = '');
+            },
+            onOpenProfile: (String pubkey) => _openPublicProfileSheet(
+              context,
+              pubkey,
+              zapScope: 'LOCAL_COMMUNITY',
+              zapOriginScope: 'LOCAL_COMMUNITY',
+            ),
           ),
         );
       case AppTab.classroom:
@@ -1327,84 +1437,89 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               _openClassroomLessonSheet(context, lesson),
         );
       case AppTab.townsquare:
-        return TownsquareTabBody(
-          scope: _townsquareScope,
-          filter: _townsquareFilter,
-          internationalFilter: _internationalFilter,
-          language: _language,
-          posts: widget.facade.loadTownsquareFeed(scope: _townsquareScope),
-          savedPostIds: _savedPostIds,
-          rsvpEventIds: _rsvpEventIds,
-          nowUnix: snapshot.nowUnix,
-          isFollowingPubkey: widget.facade.isFollowingPubkey,
-          onShowAllInternational: () => setState(
-            () => _internationalFilter = InternationalFilter.all,
-          ),
-          privateDms: _townsquareScope == TownsquareScope.dms
-              ? widget.facade.loadPrivateDms()
-              : const <PrivateDmMessage>[],
-          onZapPost: (String postId) {
-            _handleTownsquarePostZap(context, postId).ignore();
-          },
-          onToggleSave: (String postId) {
-            setState(() {
-              if (!_savedPostIds.add(postId)) {
-                _savedPostIds.remove(postId);
-              }
-            });
-          },
-          onToggleRsvp: (String postId) {
-            setState(() {
-              if (!_rsvpEventIds.add(postId)) {
-                _rsvpEventIds.remove(postId);
-              }
-            });
-          },
-          onClaimDeal: (TownsquarePostItem post) {
-            final UserProfileModel? authorProfile = post.authorPubkey != null
-                ? widget.facade.loadPublicProfile(post.authorPubkey!)
-                : null;
-            // Stay cleanly on Townsquare tab — inline green Paid! view!
-            _openAmountSheet(
+        return RefreshIndicator(
+          key: const Key('kijiji_pull_to_refresh'),
+          color: KijijiTokens.accentBitcoin,
+          onRefresh: _handleSyncRefresh,
+          child: TownsquareTabBody(
+            scope: _townsquareScope,
+            filter: _townsquareFilter,
+            internationalFilter: _internationalFilter,
+            language: _language,
+            posts: widget.facade.loadTownsquareFeed(scope: _townsquareScope),
+            savedPostIds: _savedPostIds,
+            rsvpEventIds: _rsvpEventIds,
+            nowUnix: snapshot.nowUnix,
+            isFollowingPubkey: widget.facade.isFollowingPubkey,
+            onShowAllInternational: () => setState(
+              () => _internationalFilter = InternationalFilter.all,
+            ),
+            privateDms: _townsquareScope == TownsquareScope.dms
+                ? widget.facade.loadPrivateDms()
+                : const <PrivateDmMessage>[],
+            onZapPost: (String postId) {
+              _handleTownsquarePostZap(context, postId).ignore();
+            },
+            onToggleSave: (String postId) {
+              setState(() {
+                if (!_savedPostIds.add(postId)) {
+                  _savedPostIds.remove(postId);
+                }
+              });
+            },
+            onToggleRsvp: (String postId) {
+              setState(() {
+                if (!_rsvpEventIds.add(postId)) {
+                  _rsvpEventIds.remove(postId);
+                }
+              });
+            },
+            onClaimDeal: (TownsquarePostItem post) {
+              final UserProfileModel? authorProfile = post.authorPubkey != null
+                  ? widget.facade.loadPublicProfile(post.authorPubkey!)
+                  : null;
+              // Stay cleanly on Townsquare tab — inline green Paid! view!
+              _openAmountSheet(
+                context,
+                snapshot: snapshot,
+                mode: BitcoinAmountSheetMode.marketPay,
+                recipientTarget: authorProfile?.lud16 ?? post.authorName,
+                recipientDisplayName: post.authorName,
+                recipientPubkey: post.authorPubkey,
+                itemTitle: post.discountBadge ?? 'Community Deal',
+                initialAmountSats: 2100,
+                payoutTargetChangedRecently:
+                    authorProfile?.payoutTargetChangedRecently ?? false,
+                relayPayoutTargetUpdatedAtUnix:
+                    authorProfile?.payoutTargetUpdatedAtUnix,
+              );
+            },
+            onBackToCommunity: () {
+              setState(() {
+                _townsquareScope = TownsquareScope.community;
+                _townsquareFilter = TownsquareFilter.all;
+              });
+            },
+            onOpenProfile: (String pubkey) {
+              final String activeScopeWire =
+                  _townsquareScope == TownsquareScope.international
+                      ? 'PUBLIC_INTERNATIONAL'
+                      : 'LOCAL_COMMUNITY';
+              _openPublicProfileSheet(
+                context,
+                pubkey,
+                zapScope: activeScopeWire,
+                zapOriginScope: activeScopeWire,
+              );
+            },
+            onReportPost: (TownsquarePostItem post) => _openReportContentSheet(
               context,
-              snapshot: snapshot,
-              mode: BitcoinAmountSheetMode.marketPay,
-              recipientTarget: authorProfile?.lud16 ?? post.authorName,
-              recipientDisplayName: post.authorName,
-              recipientPubkey: post.authorPubkey,
-              itemTitle: post.discountBadge ?? 'Community Deal',
-              initialAmountSats: 2100,
-              payoutTargetChangedRecently:
-                  authorProfile?.payoutTargetChangedRecently ?? false,
-              relayPayoutTargetUpdatedAtUnix:
-                  authorProfile?.payoutTargetUpdatedAtUnix,
-            );
-          },
-          onBackToCommunity: () {
-            setState(() {
-              _townsquareScope = TownsquareScope.community;
-              _townsquareFilter = TownsquareFilter.all;
-            });
-          },
-          onOpenProfile: (String pubkey) {
-            final String activeScopeWire =
-                _townsquareScope == TownsquareScope.international
-                    ? 'PUBLIC_INTERNATIONAL'
-                    : 'LOCAL_COMMUNITY';
-            _openPublicProfileSheet(
-              context,
-              pubkey,
-              zapScope: activeScopeWire,
-              zapOriginScope: activeScopeWire,
-            );
-          },
-          onReportPost: (TownsquarePostItem post) => _openReportContentSheet(
-            context,
-            targetRef: post.id,
-            targetLabel: '${post.authorName}: ${post.body}',
+              targetRef: post.id,
+              targetLabel: '${post.authorName}: ${post.body}',
+            ),
+            onOpenPrivateDm: (String? peerPubkey) =>
+                _openPrivateDmsSheet(context, initialPeerPubkey: peerPubkey),
           ),
-          onOpenPrivateDm: (String? peerPubkey) =>
-              _openPrivateDmsSheet(context, initialPeerPubkey: peerPubkey),
         );
       case AppTab.workshop:
         return WorkshopTabBody(
@@ -1444,6 +1559,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           onStateChanged: () => setState(() {}),
           activeCommunity: widget.facade.loadActiveCommunity(),
           isWebSurface: widget.facade.isWebSurface,
+          onLockAppRequested:
+              (!widget.facade.isWebSurface && widget.onLockRequested != null)
+                  ? () => _handleNativeLockRequested().ignore()
+                  : null,
           onLockAndWipeWebSession: widget.facade.isWebSurface
               ? () {
                   setState(() {

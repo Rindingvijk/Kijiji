@@ -54,14 +54,16 @@ dependencies = [
 name = "adapter-relay-sync"
 version = "0.1.0"
 dependencies = [
- "app-runtime",
+ "adapter-blossom-security",
  "axum 0.8.9",
+ "bytes",
  "core-custody",
  "core-ports",
  "core-protocol-engine",
  "core-types",
  "futures-util",
  "hex",
+ "httparse",
  "relay-server",
  "ring",
  "rustls",
@@ -74,6 +76,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "webpki-roots 1.0.12",
+ "zeroize",
 ]
 
 [[package]]
@@ -195,23 +198,30 @@ name = "app-runtime"
 version = "0.1.0"
 dependencies = [
  "adapter-admission",
+ "adapter-blossom-security",
  "adapter-merchant-delegation",
+ "adapter-relay-sync",
  "adapter-wallet-spark",
+ "axum 0.8.9",
  "chacha20poly1305",
  "core-custody",
  "core-ports",
  "core-protocol-engine",
  "core-redaction",
  "core-types",
+ "futures-util",
  "getrandom 0.2.17",
  "hex",
  "k256",
+ "relay-server",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "sqlx",
  "test-doubles",
  "tokio",
+ "tokio-tungstenite",
  "zeroize",
 ]
 

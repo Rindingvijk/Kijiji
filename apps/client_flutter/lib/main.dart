@@ -6,6 +6,8 @@ import 'application/runtime_bootstrap.dart';
 import 'application/screen_security_controller.dart';
 import 'presentation/app_shell.dart';
 import 'presentation/screens/customer_pos_display_screen.dart';
+import 'presentation/screens/locked_session_screen.dart';
+import 'presentation/screens/onboarding_flow_screen.dart';
 import 'presentation/theme.dart';
 
 /// Fail-closed blocking error screen shown on native Android whenever Android
@@ -146,6 +148,11 @@ Widget buildRootAppForUri(
   RuntimeBootstrapResult? bootstrapResult,
   ScreenSecurityController? screenSecurityController,
   VoidCallback? onRetryBootstrap,
+  VoidCallback? onOnboardingComplete,
+  Future<void> Function()? onLockRequested,
+  bool isSessionLocked = false,
+  SpendPinUnlockCallback? onUnlockWithPin,
+  bool forceOnboardingComplete = false,
 }) {
   if (isWeb && baseUri.queryParameters.containsKey('pos_display')) {
     final String posDisplayToken =
@@ -164,7 +171,20 @@ Widget buildRootAppForUri(
 
   final Widget rootWidget;
   if (facadeOverride != null) {
-    rootWidget = SovereignCommunityApp(facade: facadeOverride);
+    rootWidget = SovereignCommunityApp(
+      facade: facadeOverride,
+      onLockRequested: onLockRequested,
+    );
+  } else if (isSessionLocked && onUnlockWithPin != null) {
+    rootWidget = MaterialApp(
+      title: 'Kijiji',
+      debugShowCheckedModeBanner: false,
+      theme: buildKijijiTheme(),
+      home: KijijiLockedSessionScreen(
+        onUnlockWithPin: onUnlockWithPin,
+        screenSecurity: screenSecurityController,
+      ),
+    );
   } else if (bootstrapResult != null) {
     if (!bootstrapResult.isReady || bootstrapResult.facade == null) {
       rootWidget = KijijiRuntimeErrorApp(
@@ -173,12 +193,29 @@ Widget buildRootAppForUri(
             'Secure device storage could not be initialized. Tap Retry to try again.',
         onRetry: onRetryBootstrap,
       );
+    } else if (bootstrapResult.isNativeAndroidRuntime &&
+        !bootstrapResult.hasPersonalVault &&
+        !forceOnboardingComplete) {
+      rootWidget = MaterialApp(
+        title: 'Kijiji',
+        debugShowCheckedModeBanner: false,
+        theme: buildKijijiTheme(),
+        home: KijijiOnboardingFlow(
+          facade: bootstrapResult.facade!,
+          onOnboardingComplete: onOnboardingComplete ?? () {},
+          screenSecurity: screenSecurityController,
+        ),
+      );
     } else {
-      rootWidget = SovereignCommunityApp(facade: bootstrapResult.facade!);
+      rootWidget = SovereignCommunityApp(
+        facade: bootstrapResult.facade!,
+        onLockRequested: onLockRequested,
+      );
     }
   } else {
     rootWidget = SovereignCommunityApp(
       facade: FakeAppRuntimeFacade(isWebSurface: isWeb),
+      onLockRequested: onLockRequested,
     );
   }
 
@@ -191,50 +228,120 @@ Widget buildRootAppForUri(
   return rootWidget;
 }
 
-class _KijijiRootBootstrapHost extends StatefulWidget {
-  const _KijijiRootBootstrapHost({
+/// Root stateful lifecycle host coordinating native Android first-launch
+/// onboarding, live shell, Settings `Lock App` (`lockAndWipeWebSession` ->
+/// `disposeAndDrain`), and PIN re-unlock via fresh storage bootstrap (`CR-M21-N4(b)`).
+class KijijiRootBootstrapHost extends StatefulWidget {
+  const KijijiRootBootstrapHost({
+    super.key,
     required this.baseUri,
     required this.isWeb,
     required this.initialResult,
     required this.screenSecurityController,
+    this.bootstrapLoader,
   });
 
   final Uri baseUri;
   final bool isWeb;
   final RuntimeBootstrapResult initialResult;
   final ScreenSecurityController screenSecurityController;
+  final Future<RuntimeBootstrapResult> Function()? bootstrapLoader;
 
   @override
-  State<_KijijiRootBootstrapHost> createState() =>
+  State<KijijiRootBootstrapHost> createState() =>
       _KijijiRootBootstrapHostState();
 }
 
-class _KijijiRootBootstrapHostState extends State<_KijijiRootBootstrapHost> {
+class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
   late RuntimeBootstrapResult _result = widget.initialResult;
+  late bool _hasCompletedOnboarding =
+      !widget.initialResult.isNativeAndroidRuntime ||
+      widget.initialResult.hasPersonalVault;
+  bool _isSessionLocked = false;
   bool _retrying = false;
+
+  Future<RuntimeBootstrapResult> _loadBootstrap() {
+    final Future<RuntimeBootstrapResult> Function()? loader =
+        widget.bootstrapLoader;
+    if (loader != null) {
+      return loader();
+    }
+    return bootstrapNativeRuntimeIfAndroid(isWeb: widget.isWeb);
+  }
 
   Future<void> _retryBootstrap() async {
     if (_retrying) return;
     setState(() => _retrying = true);
-    final RuntimeBootstrapResult next =
-        await bootstrapNativeRuntimeIfAndroid(isWeb: widget.isWeb);
+    final RuntimeBootstrapResult next = await _loadBootstrap();
     if (!mounted) {
-      next.facade?.dispose();
+      next.facade?.disposeAndDrain().ignore();
       return;
     }
     final AppRuntimeFacade? previousFacade = _result.facade;
     setState(() {
       _result = next;
+      _hasCompletedOnboarding =
+          !next.isNativeAndroidRuntime || next.hasPersonalVault;
+      _isSessionLocked = false;
       _retrying = false;
     });
     if (previousFacade != null && !identical(previousFacade, next.facade)) {
-      previousFacade.dispose();
+      await previousFacade.disposeAndDrain();
     }
+  }
+
+  Future<void> _handleLockRequested() async {
+    final AppRuntimeFacade? current = _result.facade;
+    if (current != null) {
+      try {
+        current.lockAndWipeWebSession();
+      } on Object {
+        // Proceed to drain and lock even if partially wiped.
+      }
+      await current.disposeAndDrain();
+    }
+    if (!mounted) return;
+    setState(() {
+      _isSessionLocked = true;
+      _result = const RuntimeBootstrapResult.failure(
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        safeMessage: 'Session locked.',
+      );
+    });
+  }
+
+  Future<WalletOperationResult> _handleUnlockWithPin(String spendPin) async {
+    final RuntimeBootstrapResult next = await _loadBootstrap();
+    if (!next.isReady || next.facade == null) {
+      next.facade?.disposeAndDrain().ignore();
+      return WalletOperationResult(
+        success: false,
+        errorCode: next.errorCode ?? 'KEYSTORE_UNAVAILABLE',
+        message: next.safeMessage ??
+            'Secure device storage could not be unlocked. Please try again.',
+      );
+    }
+    final AppRuntimeFacade reopened = next.facade!;
+    final WalletOperationResult pinRes = reopened.unlockSpendPin(spendPin);
+    if (!pinRes.success) {
+      await reopened.disposeAndDrain();
+      return pinRes;
+    }
+    if (!mounted) {
+      await reopened.disposeAndDrain();
+      return pinRes;
+    }
+    setState(() {
+      _result = next;
+      _hasCompletedOnboarding = true;
+      _isSessionLocked = false;
+    });
+    return pinRes;
   }
 
   @override
   void dispose() {
-    _result.facade?.dispose();
+    _result.facade?.disposeAndDrain().ignore();
     super.dispose();
   }
 
@@ -246,6 +353,14 @@ class _KijijiRootBootstrapHostState extends State<_KijijiRootBootstrapHost> {
       bootstrapResult: _result,
       screenSecurityController: widget.screenSecurityController,
       onRetryBootstrap: _retrying ? null : () => _retryBootstrap().ignore(),
+      onOnboardingComplete: () =>
+          setState(() => _hasCompletedOnboarding = true),
+      onLockRequested: _result.isNativeAndroidRuntime
+          ? _handleLockRequested
+          : null,
+      isSessionLocked: _isSessionLocked,
+      onUnlockWithPin: _handleUnlockWithPin,
+      forceOnboardingComplete: _hasCompletedOnboarding,
     );
   }
 }
@@ -261,7 +376,7 @@ Future<void> main() async {
   final RuntimeBootstrapResult initialResult =
       await bootstrapNativeRuntimeIfAndroid(isWeb: kIsWeb);
   runApp(
-    _KijijiRootBootstrapHost(
+    KijijiRootBootstrapHost(
       baseUri: Uri.base,
       isWeb: kIsWeb,
       initialResult: initialResult,

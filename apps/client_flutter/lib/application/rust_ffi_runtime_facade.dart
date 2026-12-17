@@ -9,9 +9,11 @@
 /// (`NEG-07`), and session wipe executes inside compiled Rust `crates/app-runtime` +
 /// `crates/core-custody` + `crates/adapter-wallet-spark` + `crates/core-protocol-engine`.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -232,7 +234,7 @@ class RustAppRuntimeLibrary {
   _ShopQuizDart? _cachedShopQuiz;
 
   @visibleForTesting
-  static DynamicLibrary openWorkspaceDebugLibrary() {
+  static String resolveWorkspaceDebugLibraryPath() {
     final String fileName;
     if (Platform.isWindows) {
       fileName = 'app_runtime.dll';
@@ -248,13 +250,18 @@ class RustAppRuntimeLibrary {
     for (final String dir in candidates) {
       final File f = File('$dir$fileName');
       if (f.existsSync()) {
-        return DynamicLibrary.open(f.absolute.path);
+        return f.absolute.path;
       }
     }
     throw StateError(
       'Compiled Rust cdylib $fileName not found '
       '(run `cargo build -p app-runtime --features test-ffi-harness --offline`)',
     );
+  }
+
+  @visibleForTesting
+  static DynamicLibrary openWorkspaceDebugLibrary() {
+    return DynamicLibrary.open(resolveWorkspaceDebugLibraryPath());
   }
 
   T _withCString<T>(String input, T Function(Pointer<Uint8>) fn) {
@@ -617,35 +624,298 @@ class RustAppRuntimeLibrary {
   }
 }
 
+/// Top-level worker Isolate entrypoint executing live network FFI commands off
+/// the Flutter UI thread (`ARCH-M2S2-001` §2, `SEC-M22-SPEC-04`).
+///
+/// Loads each native `cdylib` once, materializes zero-copy [TransferableTypedData]
+/// into a mutable `Uint8List`, invokes `pca_runtime_dispatch_json` via
+/// [RustAppRuntimeLibrary.dispatchUtf8Bytes], and unconditionally wipes `cmdBytes`
+/// in `finally`.
+Future<void> _rustFfiWorkerEntry(SendPort mainPort) async {
+  final ReceivePort workerPort = ReceivePort();
+  mainPort.send(workerPort.sendPort);
+  final Map<String, RustAppRuntimeLibrary> loadedLibs =
+      <String, RustAppRuntimeLibrary>{};
+  await for (final dynamic message in workerPort) {
+    if (message == null) {
+      workerPort.close();
+      break;
+    }
+    if (message is! List<Object?> || message.length != 5) {
+      continue;
+    }
+    final SendPort replyPort = message[0]! as SendPort;
+    final int handleAddress = message[1]! as int;
+    final String dylibPath = message[2]! as String;
+    final TransferableTypedData payload = message[3]! as TransferableTypedData;
+    final String traceId = message[4]! as String;
+    final Uint8List cmdBytes = payload.materialize().asUint8List();
+    try {
+      final RustAppRuntimeLibrary lib = loadedLibs.putIfAbsent(
+        dylibPath,
+        () => RustAppRuntimeLibrary(DynamicLibrary.open(dylibPath)),
+      );
+      final Map<String, dynamic> resp = lib.dispatchUtf8Bytes(
+        Pointer<Void>.fromAddress(handleAddress),
+        cmdBytes,
+        traceId,
+      );
+      replyPort.send(<String, Object?>{'ok': resp});
+    } on Object catch (err) {
+      replyPort.send(<String, Object?>{'err': err.toString()});
+    } finally {
+      cmdBytes.fillRange(0, cmdBytes.length, 0);
+    }
+  }
+}
+
+class _RustFfiWorkerIsolate {
+  _RustFfiWorkerIsolate._(this._isolate, this._workerSendPort);
+
+  final Isolate _isolate;
+  final SendPort _workerSendPort;
+  bool _closed = false;
+
+  static Future<_RustFfiWorkerIsolate> spawn() async {
+    final ReceivePort initPort = ReceivePort();
+    try {
+      final Isolate isolate = await Isolate.spawn<SendPort>(
+        _rustFfiWorkerEntry,
+        initPort.sendPort,
+        debugName: 'kijiji-rust-ffi-worker',
+      );
+      final Object? first = await initPort.first;
+      if (first is! SendPort) {
+        isolate.kill(priority: Isolate.immediate);
+        throw StateError('Worker isolate failed to return SendPort');
+      }
+      return _RustFfiWorkerIsolate._(isolate, first);
+    } finally {
+      initPort.close();
+    }
+  }
+
+  Future<Map<String, dynamic>> dispatchUtf8Bytes({
+    required int handleAddress,
+    required String dylibPath,
+    required TransferableTypedData payload,
+    required String traceId,
+  }) async {
+    if (_closed) {
+      throw StateError('RustFfiWorkerIsolate has been shut down');
+    }
+    final ReceivePort replyPort = ReceivePort();
+    try {
+      _workerSendPort.send(<Object?>[
+        replyPort.sendPort,
+        handleAddress,
+        dylibPath,
+        payload,
+        traceId,
+      ]);
+      final Object? rawReply = await replyPort.first;
+      if (rawReply is Map<Object?, Object?>) {
+        final Object? ok = rawReply['ok'];
+        if (ok is Map<Object?, Object?>) {
+          return Map<String, dynamic>.from(ok);
+        }
+        final Object? err = rawReply['err'];
+        throw StateError('Worker FFI dispatch error: ${err ?? 'unknown'}');
+      }
+      throw StateError('Worker FFI returned malformed reply');
+    } finally {
+      replyPort.close();
+    }
+  }
+
+  Future<void> shutdown() async {
+    if (_closed) return;
+    _closed = true;
+    try {
+      _workerSendPort.send(null);
+    } on Object {
+      // Ignore if isolate already exited.
+    }
+    _isolate.kill(priority: Isolate.beforeNextEvent);
+  }
+}
+
+/// Wrapper enforcing `_inFlightFfiOps` / `_disposing` UAF barrier across 100% of
+/// synchronous `RustAppRuntimeLibrary` calls (`SEC-M22-SPEC-04`).
+class _GuardedSyncLibrary {
+  const _GuardedSyncLibrary(this._inner, this._runGuarded);
+
+  final RustAppRuntimeLibrary _inner;
+  final T Function<T>(T Function() body) _runGuarded;
+
+  int advanceClock(Pointer<Void> handle, int deltaSecs) =>
+      _runGuarded<int>(() => _inner.advanceClock(handle, deltaSecs));
+
+  Map<String, dynamic> creditSettledReceiveForTest(
+    Pointer<Void> handle,
+    String idempotencyKey,
+    String label,
+    int amountSats,
+    String trace,
+  ) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.creditSettledReceiveForTest(
+          handle,
+          idempotencyKey,
+          label,
+          amountSats,
+          trace,
+        ),
+      );
+
+  Map<String, dynamic> setSettlementModeForTest(
+    Pointer<Void> handle,
+    int mode,
+    String trace,
+  ) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.setSettlementModeForTest(handle, mode, trace),
+      );
+
+  Map<String, dynamic> provisionNative(
+    Pointer<Void> handle,
+    String pin,
+    String trace,
+  ) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.provisionNative(handle, pin, trace),
+      );
+
+  Map<String, dynamic> getBackupWords(Pointer<Void> handle, String trace) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.getBackupWords(handle, trace),
+      );
+
+  Map<String, dynamic> completeBackupQuiz(
+    Pointer<Void> handle,
+    List<int> idx,
+    List<String> words,
+    String trace,
+  ) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.completeBackupQuiz(handle, idx, words, trace),
+      );
+
+  Map<String, dynamic> provisionShop(
+    Pointer<Void> handle,
+    String initialShopPin,
+    String trace,
+  ) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.provisionShop(handle, initialShopPin, trace),
+      );
+
+  Map<String, dynamic> getShopBackupWords(Pointer<Void> handle, String trace) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.getShopBackupWords(handle, trace),
+      );
+
+  Map<String, dynamic> completeShopBackupQuiz(
+    Pointer<Void> handle,
+    List<int> idx,
+    List<String> words,
+    String trace,
+  ) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.completeShopBackupQuiz(handle, idx, words, trace),
+      );
+
+  Map<String, dynamic> dispatch(
+    Pointer<Void> handle,
+    Map<String, dynamic> cmd,
+    String trace,
+  ) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.dispatch(handle, cmd, trace),
+      );
+
+  Map<String, dynamic> dispatchUtf8Bytes(
+    Pointer<Void> handle,
+    Uint8List cmdUtf8,
+    String traceId,
+  ) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.dispatchUtf8Bytes(handle, cmdUtf8, traceId),
+      );
+
+  Map<String, dynamic> queryWalletSnapshot(Pointer<Void> handle, String trace) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.queryWalletSnapshot(handle, trace),
+      );
+
+  Map<String, dynamic> queryTownsquareFeed(
+    Pointer<Void> handle,
+    String scopeWire,
+    String trace,
+  ) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.queryTownsquareFeed(handle, scopeWire, trace),
+      );
+
+  Map<String, dynamic> queryProfileState(Pointer<Void> handle, String trace) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.queryProfileState(handle, trace),
+      );
+
+  Map<String, dynamic> queryPrivateDms(Pointer<Void> handle, String trace) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.queryPrivateDms(handle, trace),
+      );
+
+  Map<String, dynamic> queryMarketListings(Pointer<Void> handle, String trace) =>
+      _runGuarded<Map<String, dynamic>>(
+        () => _inner.queryMarketListings(handle, trace),
+      );
+}
+
 /// Live `AppRuntimeFacade` backed directly by compiled Rust `crates/app-runtime` via `dart:ffi`.
 ///
-/// Owns a native `PcaRuntimeHandle`; callers MUST invoke [dispose] when done to zeroize
-/// all in-memory Rust vault keys and volatile Spark wallet session state.
+/// Owns a native `PcaRuntimeHandle`; callers MUST invoke [disposeAndDrain] (or [dispose])
+/// when done to drain in-flight worker FFI ops and zeroize all in-memory Rust vault keys
+/// and volatile Spark wallet session state (`SEC-M22-SPEC-04`).
 class RustFfiRuntimeFacade implements AppRuntimeFacade {
   RustFfiRuntimeFacade._({
     required RustAppRuntimeLibrary library,
     required Pointer<Void> handle,
+    required String dylibPath,
     required this.isWebSurface,
     this.isMerchantOrStaff = false,
-  })  : _lib = library,
+    this.executeNetworkInline = false,
+  })  : _rawLib = library,
         _handle = handle,
+        _dylibPath = dylibPath,
         _contentDelegate = FakeAppRuntimeFacade(
           isMerchantOrStaff: isMerchantOrStaff,
           isWebSurface: isWebSurface,
-        );
+        ) {
+    _lib = _GuardedSyncLibrary(_rawLib, _runSyncFfi);
+  }
 
   /// Opens a production OS-clock Rust runtime handle (`pca_runtime_new`).
   factory RustFfiRuntimeFacade.openProduction({
     required DynamicLibrary dynamicLibrary,
+    String? dynamicLibraryPath,
     bool isWebSurface = false,
     bool isMerchantOrStaff = false,
+    bool executeNetworkInline = false,
   }) {
     final RustAppRuntimeLibrary lib = RustAppRuntimeLibrary(dynamicLibrary);
+    final String resolvedPath = dynamicLibraryPath ??
+        (Platform.isAndroid
+            ? 'libapp_runtime.so'
+            : RustAppRuntimeLibrary.resolveWorkspaceDebugLibraryPath());
     return RustFfiRuntimeFacade._(
       library: lib,
       handle: lib.newProduction(isWeb: isWebSurface),
+      dylibPath: resolvedPath,
       isWebSurface: isWebSurface,
       isMerchantOrStaff: isMerchantOrStaff,
+      executeNetworkInline: executeNetworkInline,
     );
   }
 
@@ -653,18 +923,24 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @visibleForTesting
   factory RustFfiRuntimeFacade.openVirtualForTest({
     DynamicLibrary? dynamicLibrary,
+    String? dynamicLibraryPath,
     bool isWebSurface = false,
     int initialUnix = 1700000000,
     bool isMerchantOrStaff = false,
+    bool executeNetworkInline = false,
   }) {
+    final String resolvedPath =
+        dynamicLibraryPath ?? RustAppRuntimeLibrary.resolveWorkspaceDebugLibraryPath();
     final RustAppRuntimeLibrary lib = RustAppRuntimeLibrary(
-      dynamicLibrary ?? RustAppRuntimeLibrary.openWorkspaceDebugLibrary(),
+      dynamicLibrary ?? DynamicLibrary.open(resolvedPath),
     );
     return RustFfiRuntimeFacade._(
       library: lib,
       handle: lib.newVirtual(isWeb: isWebSurface, initialUnix: initialUnix),
+      dylibPath: resolvedPath,
       isWebSurface: isWebSurface,
       isMerchantOrStaff: isMerchantOrStaff,
+      executeNetworkInline: executeNetworkInline,
     );
   }
 
@@ -672,22 +948,54 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @visibleForTesting
   factory RustFfiRuntimeFacade.openTestHarness({
     DynamicLibrary? dynamicLibrary,
+    String? dynamicLibraryPath,
     bool isWebSurface = false,
     int initialEpochSeconds = 1700000000,
     bool isMerchantOrStaff = false,
+    bool executeNetworkInline = false,
   }) {
     return RustFfiRuntimeFacade.openVirtualForTest(
       dynamicLibrary: dynamicLibrary,
+      dynamicLibraryPath: dynamicLibraryPath,
       isWebSurface: isWebSurface,
       initialUnix: initialEpochSeconds,
       isMerchantOrStaff: isMerchantOrStaff,
+      executeNetworkInline: executeNetworkInline,
     );
   }
 
-  final RustAppRuntimeLibrary _lib;
+  final RustAppRuntimeLibrary _rawLib;
+  late final _GuardedSyncLibrary _lib;
+  final String _dylibPath;
   Pointer<Void> _handle;
+  bool _disposing = false;
   bool _disposed = false;
+  int _inFlightFfiOps = 0;
+  Completer<void>? _drainCompleter;
+  Future<void>? _disposeFuture;
+  _RustFfiWorkerIsolate? _worker;
+  Future<void> _workerQueueTail = Future<void>.value();
   final bool isMerchantOrStaff;
+
+  /// When `true` in unit tests, executes M2.2 network FFI commands inline instead
+  /// of spawning a worker `Isolate` (still enforces `_inFlightFfiOps` barrier).
+  @visibleForTesting
+  bool executeNetworkInline;
+
+  /// Optional test hook replacing worker-Isolate dispatch to deterministically test
+  /// in-flight `_inFlightFfiOps` drain & UAF barrier before `pca_runtime_drop`.
+  @visibleForTesting
+  Future<Map<String, dynamic>> Function(Uint8List cmdUtf8, String traceId)?
+      workerHookForTest;
+
+  @visibleForTesting
+  int get inFlightFfiOpsForTest => _inFlightFfiOps;
+
+  @visibleForTesting
+  bool get isDisposingForTest => _disposing;
+
+  @visibleForTesting
+  bool get isDisposedForTest => _disposed;
   WebAuthMode _webAuthMode = WebAuthMode.unauthenticatedGate;
   int _cmdCounter = 1;
   String? _provisionedPubkey;
@@ -794,8 +1102,29 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   void _ensureOpen() {
-    if (_disposed || _handle == nullptr) {
+    if (_disposing || _disposed || _handle == nullptr) {
       throw StateError('RustFfiRuntimeFacade has been disposed');
+    }
+  }
+
+  T _runSyncFfi<T>(T Function() body) {
+    _ensureOpen();
+    _inFlightFfiOps++;
+    try {
+      return body();
+    } finally {
+      _decrementInFlight();
+    }
+  }
+
+  void _decrementInFlight() {
+    _inFlightFfiOps--;
+    if (_inFlightFfiOps <= 0) {
+      _inFlightFfiOps = 0;
+      final Completer<void>? c = _drainCompleter;
+      if (c != null && !c.isCompleted) {
+        c.complete();
+      }
     }
   }
 
@@ -845,9 +1174,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         : 'local_community';
   }
 
-  /// Zeroizes and frees the native Rust `AppRuntime` handle and wipes volatile Dart state.
-  @override
-  void dispose() {
+  void _finalizeDropAndWipe() {
     _issuedPairingMeta.clear();
     _trackedStaff.clear();
     _rustPostZapDeltas.clear();
@@ -856,10 +1183,57 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _provisionedPubkey = null;
     _provisionedShopPubkey = null;
     if (!_disposed && _handle != nullptr) {
-      _lib.dropHandle(_handle);
+      _rawLib.dropHandle(_handle);
       _handle = nullptr;
       _disposed = true;
     }
+  }
+
+  /// Gracefully drains all in-flight synchronous and worker-Isolate FFI operations,
+  /// shuts down the worker `Isolate`, and ONLY THEN invokes `pca_runtime_drop`
+  /// (`SEC-M22-SPEC-04` UAF barrier). Idempotent across repeated calls.
+  @override
+  Future<void> disposeAndDrain() {
+    final Future<void>? existing = _disposeFuture;
+    if (existing != null) {
+      return existing;
+    }
+    final Future<void> f = _disposeAndDrainInternal();
+    _disposeFuture = f;
+    return f;
+  }
+
+  Future<void> _disposeAndDrainInternal() async {
+    _disposing = true;
+    if (_inFlightFfiOps > 0) {
+      _drainCompleter ??= Completer<void>();
+      await _drainCompleter!.future;
+    }
+    final _RustFfiWorkerIsolate? worker = _worker;
+    _worker = null;
+    if (worker != null) {
+      await worker.shutdown();
+    }
+    _finalizeDropAndWipe();
+  }
+
+  /// Zeroizes and frees the native Rust `AppRuntime` handle and wipes volatile Dart state.
+  ///
+  /// When any worker-Isolate FFI operation is actively in flight (`_inFlightFfiOps > 0`),
+  /// defers `pca_runtime_drop` via [disposeAndDrain] to prevent native UAF (`SEC-M22-SPEC-04`).
+  @override
+  void dispose() {
+    _disposing = true;
+    if (_inFlightFfiOps > 0) {
+      disposeAndDrain().ignore();
+      return;
+    }
+    final _RustFfiWorkerIsolate? worker = _worker;
+    _worker = null;
+    if (worker != null) {
+      worker.shutdown().ignore();
+    }
+    _finalizeDropAndWipe();
   }
 
   /// Advances the test-harness virtual clock deterministically inside Rust `ClockPort`.
@@ -3555,5 +3929,401 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       message: err.message,
       traceId: err.traceId ?? traceId,
     );
+  }
+
+  // ---- Slice M2.2 Sovereign Provisioning, Serialized Worker Isolate & Live Relay/Blossom Commands ----
+
+  @override
+  WalletOperationResult provisionSovereignAccount(String spendPin) {
+    final String traceId = 'dart-ffi-sov-prov-${_cmdCounter++}';
+    if (isWebSurface) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Account keys are stored only on your phone.',
+        traceId: traceId,
+      );
+    }
+    if (!isValidSpendPinFormat(spendPin)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Choose a Spend PIN between 4 and 12 digits.',
+        traceId: traceId,
+      );
+    }
+    final Map<String, dynamic> resp = provisionNativeAccount(
+      spendPin,
+      traceId: traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final String? pubkey = resp['message'] as String?;
+      if (!_disposing && !_disposed) {
+        try {
+          _refreshProfileStateFromRust();
+        } on StateError {
+          // Ignore if disposed concurrently.
+        }
+      }
+      return WalletOperationResult(
+        success: true,
+        invoiceOrReceipt: pubkey,
+        message: 'Account created cleanly.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return WalletOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  Future<Map<String, dynamic>> _dispatchAsyncUtf8Bytes(
+    Uint8List cmdUtf8,
+    String traceId,
+  ) {
+    if (_disposing || _disposed || _handle == nullptr) {
+      cmdUtf8.fillRange(0, cmdUtf8.length, 0);
+      return Future<Map<String, dynamic>>.error(
+        StateError('RustFfiRuntimeFacade has been disposed'),
+      );
+    }
+    try {
+      _guardNoNul(traceId, 'traceId');
+    } on Object {
+      cmdUtf8.fillRange(0, cmdUtf8.length, 0);
+      rethrow;
+    }
+    _inFlightFfiOps++;
+
+    final Completer<Map<String, dynamic>> resultCompleter =
+        Completer<Map<String, dynamic>>();
+
+    Future<void> runSerialized() async {
+      try {
+        // Ops admitted before `disposeAndDrain()` hold an `_inFlightFfiOps` ref,
+        // so `_handle` stays alive until `_decrementInFlight()` in `finally`.
+        if (_disposed || _handle == nullptr) {
+          throw StateError('RustFfiRuntimeFacade has been disposed');
+        }
+        final Map<String, dynamic> resp;
+        if (workerHookForTest != null) {
+          resp = await workerHookForTest!(cmdUtf8, traceId);
+        } else if (executeNetworkInline) {
+          resp = _rawLib.dispatchUtf8Bytes(_handle, cmdUtf8, traceId);
+        } else {
+          final TransferableTypedData transferable =
+              TransferableTypedData.fromList(<Uint8List>[cmdUtf8]);
+          // Wipe caller buffer immediately after copy into zero-copy transferable
+          cmdUtf8.fillRange(0, cmdUtf8.length, 0);
+          final _RustFfiWorkerIsolate worker =
+              _worker ??= await _RustFfiWorkerIsolate.spawn();
+          if (_disposed || _handle == nullptr) {
+            throw StateError('RustFfiRuntimeFacade has been disposed');
+          }
+          resp = await worker.dispatchUtf8Bytes(
+            handleAddress: _handle.address,
+            dylibPath: _dylibPath,
+            payload: transferable,
+            traceId: traceId,
+          );
+        }
+        resultCompleter.complete(resp);
+      } on Object catch (err, st) {
+        resultCompleter.completeError(err, st);
+      } finally {
+        cmdUtf8.fillRange(0, cmdUtf8.length, 0);
+        _decrementInFlight();
+      }
+    }
+
+    _workerQueueTail = _workerQueueTail.then((_) => runSerialized());
+    return resultCompleter.future;
+  }
+
+  Future<Map<String, dynamic>> _dispatchAsyncJsonCommand(
+    Map<String, dynamic> cmd,
+    String traceId,
+  ) {
+    final Uint8List cmdUtf8 = Uint8List.fromList(utf8.encode(jsonEncode(cmd)));
+    return _dispatchAsyncUtf8Bytes(cmdUtf8, traceId);
+  }
+
+  static Map<String, dynamic> _parseOkJsonPayload(
+    Map<String, dynamic> resp,
+    String fallbackTraceId,
+  ) {
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? decoded = _tryDecodeJsonMap(resp['message']);
+      if (decoded != null) {
+        return decoded;
+      }
+      throw RuntimeCommandException(
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Unexpected runtime response format.',
+        traceId: fallbackTraceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    throw RuntimeCommandException(
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? fallbackTraceId,
+    );
+  }
+
+  /// Builds `join_community_live` JSON UTF-8 bytes directly into ONE mutable [Uint8List]
+  /// so `inviteCodeUtf8` NEVER becomes an immutable Dart `String` (`SEC-M22-SPEC-04`).
+  static Uint8List _buildJoinCommunityLiveUtf8Bytes({
+    required String relayUrl,
+    Uint8List? inviteCodeUtf8,
+    String? expectedBlossomUrl,
+  }) {
+    final StringBuffer prefix = StringBuffer()
+      ..write('{"command":"join_community_live","relay_url":')
+      ..write(jsonEncode(relayUrl));
+    if (expectedBlossomUrl != null && expectedBlossomUrl.trim().isNotEmpty) {
+      prefix
+        ..write(',"expected_blossom_url":')
+        ..write(jsonEncode(expectedBlossomUrl.trim()));
+    }
+    if (inviteCodeUtf8 == null || inviteCodeUtf8.isEmpty) {
+      prefix.write('}');
+      return Uint8List.fromList(utf8.encode(prefix.toString()));
+    }
+    prefix.write(',"invite_code":"');
+    final List<int> prefixBytes = utf8.encode(prefix.toString());
+    try {
+      int escapedLen = 0;
+      for (int i = 0; i < inviteCodeUtf8.length; i++) {
+        final int b = inviteCodeUtf8[i];
+        if (b == 0x22 || b == 0x5C || b == 0x0A || b == 0x0D || b == 0x09) {
+          escapedLen += 2;
+        } else if (b < 0x20) {
+          escapedLen += 6;
+        } else {
+          escapedLen += 1;
+        }
+      }
+      final Uint8List buf = Uint8List(prefixBytes.length + escapedLen + 2);
+      buf.setRange(0, prefixBytes.length, prefixBytes);
+      int pos = prefixBytes.length;
+      for (int i = 0; i < inviteCodeUtf8.length; i++) {
+        final int b = inviteCodeUtf8[i];
+        if (b == 0x22) {
+          buf[pos++] = 0x5C;
+          buf[pos++] = 0x22;
+        } else if (b == 0x5C) {
+          buf[pos++] = 0x5C;
+          buf[pos++] = 0x5C;
+        } else if (b == 0x0A) {
+          buf[pos++] = 0x5C;
+          buf[pos++] = 0x6E;
+        } else if (b == 0x0D) {
+          buf[pos++] = 0x5C;
+          buf[pos++] = 0x72;
+        } else if (b == 0x09) {
+          buf[pos++] = 0x5C;
+          buf[pos++] = 0x74;
+        } else if (b < 0x20) {
+          buf[pos++] = 0x5C;
+          buf[pos++] = 0x75;
+          buf[pos++] = 0x30;
+          buf[pos++] = 0x30;
+          buf[pos++] = _hexAsciiLower[(b >> 4) & 0x0F];
+          buf[pos++] = _hexAsciiLower[b & 0x0F];
+        } else {
+          buf[pos++] = b;
+        }
+      }
+      buf[pos++] = 0x22; // '"'
+      buf[pos++] = 0x7D; // '}'
+      return buf;
+    } finally {
+      prefixBytes.fillRange(0, prefixBytes.length, 0);
+    }
+  }
+
+  @override
+  Future<Nip11CommunityPreviewDto> fetchCommunityNip11Preview(
+    String relayUrl,
+  ) async {
+    _ensureOpen();
+    _guardNoNul(relayUrl, 'relayUrl');
+    final String traceId = 'dart-ffi-nip11-${_cmdCounter++}';
+    final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+      <String, dynamic>{
+        'command': 'fetch_community_nip11_preview',
+        'relay_url': relayUrl.trim(),
+      },
+      traceId,
+    );
+    return Nip11CommunityPreviewDto.fromJson(
+      _parseOkJsonPayload(resp, traceId),
+    );
+  }
+
+  @override
+  Future<JoinCommunityLiveResultDto> joinCommunityLive({
+    required String relayUrl,
+    Uint8List? inviteCodeUtf8,
+    String? expectedBlossomUrl,
+  }) async {
+    Uint8List? cmdUtf8;
+    try {
+      _ensureOpen();
+      _guardNoNul(relayUrl, 'relayUrl');
+      if (expectedBlossomUrl != null) {
+        _guardNoNul(expectedBlossomUrl, 'expectedBlossomUrl');
+      }
+      final String traceId = 'dart-ffi-join-live-${_cmdCounter++}';
+      cmdUtf8 = _buildJoinCommunityLiveUtf8Bytes(
+        relayUrl: relayUrl.trim(),
+        inviteCodeUtf8: inviteCodeUtf8,
+        expectedBlossomUrl: expectedBlossomUrl,
+      );
+      // Immediately wipe caller's invite buffer before awaiting worker completion
+      AppRuntimeFacade.zeroizeByteBuffer(inviteCodeUtf8);
+      final Map<String, dynamic> resp = await _dispatchAsyncUtf8Bytes(
+        cmdUtf8,
+        traceId,
+      );
+      final JoinCommunityLiveResultDto dto = JoinCommunityLiveResultDto.fromJson(
+        _parseOkJsonPayload(resp, traceId),
+      );
+      if (!_disposing && !_disposed) {
+        try {
+          _refreshProfileStateFromRust();
+        } on StateError {
+          // Ignore if disposed concurrently.
+        }
+      }
+      return dto;
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(inviteCodeUtf8);
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
+    }
+  }
+
+  @override
+  Future<SyncActiveCommunityResultDto> syncActiveCommunity({
+    bool includePublicInternational = true,
+    bool flushOutboxFirst = true,
+  }) async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-sync-${_cmdCounter++}';
+    final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+      <String, dynamic>{
+        'command': 'sync_active_community',
+        'include_public_international': includePublicInternational,
+        'flush_outbox_first': flushOutboxFirst,
+      },
+      traceId,
+    );
+    final SyncActiveCommunityResultDto dto =
+        SyncActiveCommunityResultDto.fromJson(
+      _parseOkJsonPayload(resp, traceId),
+    );
+    if (!_disposing && !_disposed) {
+      try {
+        _refreshProfileStateFromRust();
+      } on StateError {
+        // Ignore if disposed concurrently.
+      }
+    }
+    return dto;
+  }
+
+  @override
+  Future<FlushOutboxResultDto> flushOutbox() async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-flush-${_cmdCounter++}';
+    final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+      <String, dynamic>{'command': 'flush_outbox'},
+      traceId,
+    );
+    return FlushOutboxResultDto.fromJson(_parseOkJsonPayload(resp, traceId));
+  }
+
+  @override
+  Future<SyncStatusDto> querySyncStatus() async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-sync-status-${_cmdCounter++}';
+    if (workerHookForTest != null) {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{'command': 'query_sync_status'},
+        traceId,
+      );
+      return SyncStatusDto.fromJson(_parseOkJsonPayload(resp, traceId));
+    }
+    // Pure in-memory read (zero network/disk I/O); guarded by `_GuardedSyncLibrary`
+    // (`_inFlightFfiOps` / `_disposing` UAF barrier) without spawning a worker Isolate.
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{'command': 'query_sync_status'},
+      traceId,
+    );
+    return SyncStatusDto.fromJson(_parseOkJsonPayload(resp, traceId));
+  }
+
+  @override
+  Future<BlossomUploadResultDto> uploadBlossomImageFile({
+    required String stagedFilePath,
+    required String mime,
+    String storageClass = 'B-1',
+  }) async {
+    _ensureOpen();
+    _guardNoNul(stagedFilePath, 'stagedFilePath');
+    _guardNoNul(mime, 'mime');
+    _guardNoNul(storageClass, 'storageClass');
+    final String traceId = 'dart-ffi-blossom-up-${_cmdCounter++}';
+    final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+      <String, dynamic>{
+        'command': 'upload_blossom_image_file',
+        'staged_file_path': stagedFilePath,
+        'mime': mime,
+        'storage_class': storageClass,
+      },
+      traceId,
+    );
+    return BlossomUploadResultDto.fromJson(_parseOkJsonPayload(resp, traceId));
+  }
+
+  @override
+  Future<BlossomFetchResultDto> fetchBlossomImageFile({
+    required String sha256,
+    String storageClass = 'B-1',
+    String? blossomUrl,
+  }) async {
+    _ensureOpen();
+    _guardNoNul(sha256, 'sha256');
+    _guardNoNul(storageClass, 'storageClass');
+    if (blossomUrl != null) {
+      _guardNoNul(blossomUrl, 'blossomUrl');
+    }
+    final String traceId = 'dart-ffi-blossom-get-${_cmdCounter++}';
+    final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+      <String, dynamic>{
+        'command': 'fetch_blossom_image_file',
+        'sha256': sha256,
+        'storage_class': storageClass,
+        if (blossomUrl != null) 'blossom_url': blossomUrl,
+      },
+      traceId,
+    );
+    return BlossomFetchResultDto.fromJson(_parseOkJsonPayload(resp, traceId));
   }
 }

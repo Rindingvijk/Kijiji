@@ -158,26 +158,6 @@ class HomeSnapshot {
   int get classroomProgressPercent => (classroomProgress * 100).round();
 }
 
-class DirectoryCard7Fields {
-  const DirectoryCard7Fields({
-    required this.name,
-    required this.welcomeSummary,
-    required this.approxMemberCount,
-    required this.verifiedMerchantCount,
-    required this.supportedLanguages,
-    required this.localCurrency,
-    this.hasPublicClassroomPreview = false,
-  });
-
-  final String name;
-  final String welcomeSummary;
-  final int approxMemberCount;
-  final int verifiedMerchantCount;
-  final List<String> supportedLanguages;
-  final String localCurrency;
-  final bool hasPublicClassroomPreview;
-}
-
 /// Replaceable abstract facade backed by `crates/app-runtime` in production and
 /// `FakeAppRuntimeFacade` in offline headless `flutter test`.
 abstract class AppRuntimeFacade {
@@ -765,6 +745,33 @@ abstract class AppRuntimeFacade {
   void lockAndWipeWebSession();
   void dispose();
 
+  /// Slice M2.2 Sovereign Account Provisioning (user-chosen `4..=12` digit Spend PIN, `0` defaults),
+  /// Live NIP-11 / Relay Sync / Outbox / Blossom Media & Graceful Drain (`ARCH-M2S2-001` §2).
+  WalletOperationResult provisionSovereignAccount(String spendPin);
+  Future<Nip11CommunityPreviewDto> fetchCommunityNip11Preview(String relayUrl);
+  Future<JoinCommunityLiveResultDto> joinCommunityLive({
+    required String relayUrl,
+    Uint8List? inviteCodeUtf8,
+    String? expectedBlossomUrl,
+  });
+  Future<SyncActiveCommunityResultDto> syncActiveCommunity({
+    bool includePublicInternational = true,
+    bool flushOutboxFirst = true,
+  });
+  Future<FlushOutboxResultDto> flushOutbox();
+  Future<SyncStatusDto> querySyncStatus();
+  Future<BlossomUploadResultDto> uploadBlossomImageFile({
+    required String stagedFilePath,
+    required String mime,
+    String storageClass = 'B-1',
+  });
+  Future<BlossomFetchResultDto> fetchBlossomImageFile({
+    required String sha256,
+    String storageClass = 'B-1',
+    String? blossomUrl,
+  });
+  Future<void> disposeAndDrain();
+
   /// Slice 5 Profiles, Wallet-Linked Lightning Addresses (`lud16`), Multi-Community,
   /// Relays, Private NIP-17 DMs, Wallet Contacts & Confidential Reports.
   UserProfileModel loadOwnProfile({required bool isShop});
@@ -995,7 +1002,24 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     List<WalletActivityItem>? initialActivities,
     List<WalletContactItem>? initialContacts,
     List<UserProfileModel>? additionalPeerProfiles,
+    String? configuredSpendPin,
+    SyncStatusDto? initialSyncStatus,
+    this.previewOverride,
+    this.joinLiveOverride,
+    this.syncOverride,
   })  : _webGuard = WebCompanionSecurityGuard(isWebSurface: isWebSurface),
+        _configuredSpendPin = configuredSpendPin,
+        _accountProvisioned = configuredSpendPin != null,
+        _syncStatus = initialSyncStatus ??
+            SyncStatusDto(
+              connectivity: SyncConnectivityState.online,
+              activeRelayUrl: 'wss://relay.kijiji.example',
+              activeBlossomUrl: 'https://media.kijiji.example',
+              lastSyncUnix: nowUnix,
+              pendingOutboxCount: 0,
+              revokedOrClosed: false,
+              isLiveNetworkEnabled: false,
+            ),
         _activities = List<WalletActivityItem>.of(
           initialActivities ?? const <WalletActivityItem>[],
         ),
@@ -2703,6 +2727,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         success: false,
         errorCode: 'PIN_LOCKED_COOLDOWN',
         message: 'Enter a valid Spend PIN (at least 4 digits).',
+        traceId: traceId,
+      );
+    }
+    if (_configuredSpendPin != null && pin.trim() != _configuredSpendPin) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Incorrect Spend PIN. Please try again.',
         traceId: traceId,
       );
     }
@@ -4467,5 +4499,367 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
           'Sent confidentially to community stewards — your identity is never shared.',
       traceId: traceId,
     );
+  }
+
+  // ---- Slice M2.2 deterministic zero-sleep offline doubles ----
+
+  String? _configuredSpendPin;
+  bool _accountProvisioned;
+  SyncStatusDto _syncStatus;
+
+  /// Optional test hook overriding [fetchCommunityNip11Preview].
+  final Future<Nip11CommunityPreviewDto> Function(String relayUrl)?
+      previewOverride;
+
+  /// Optional test hook overriding [joinCommunityLive].
+  final Future<JoinCommunityLiveResultDto> Function({
+    required String relayUrl,
+    Uint8List? inviteCodeUtf8,
+    String? expectedBlossomUrl,
+  })? joinLiveOverride;
+
+  /// Optional test hook overriding [syncActiveCommunity].
+  final Future<SyncActiveCommunityResultDto> Function({
+    required bool includePublicInternational,
+    required bool flushOutboxFirst,
+  })? syncOverride;
+
+  int syncCallCount = 0;
+  int flushOutboxCallCount = 0;
+  bool disposedAndDrained = false;
+
+  bool get isAccountProvisioned => _accountProvisioned;
+
+  void setSyncStatusForTest(SyncStatusDto next) {
+    _syncStatus = next;
+  }
+
+  @override
+  WalletOperationResult provisionSovereignAccount(String spendPin) {
+    final String traceId = _nextTrace('provision');
+    if (isWebSurface) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Account keys are stored only on your phone.',
+        traceId: traceId,
+      );
+    }
+    if (!isValidSpendPinFormat(spendPin)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Choose a Spend PIN between 4 and 12 digits.',
+        traceId: traceId,
+      );
+    }
+    if (_accountProvisioned) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Account already exists on this device.',
+        traceId: traceId,
+      );
+    }
+    _configuredSpendPin = spendPin;
+    _accountProvisioned = true;
+    _personalSpendPinUnlocked = false;
+    _personalSpendPinUnlockedAtUnix = null;
+    walletBackupState = WalletBackupState.lockedUnbacked;
+    return WalletOperationResult(
+      success: true,
+      invoiceOrReceipt: defaultPersonalPubkey,
+      message: 'Account created cleanly.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  Future<Nip11CommunityPreviewDto> fetchCommunityNip11Preview(
+    String relayUrl,
+  ) async {
+    if (previewOverride != null) {
+      return previewOverride!(relayUrl);
+    }
+    final ParsedCommunityInviteUri? parsed = parseCommunityInviteUri(relayUrl);
+    try {
+      if (parsed == null) {
+        throw RuntimeCommandException(
+          errorCode: 'RELAY_NIP11_NON_COMPLIANT',
+          message: 'Please enter a valid encrypted community address.',
+          traceId: _nextTrace('nip11-err'),
+        );
+      }
+      final Uri uri = Uri.parse(parsed.canonicalWssUrl);
+      final String host = uri.host.toLowerCase();
+      final String blossomOrigin = 'https://media.$host';
+      final CommunitySummaryModel? matching = _communities
+          .cast<CommunitySummaryModel?>()
+          .firstWhere(
+            (CommunitySummaryModel? c) =>
+                c != null && c.relayUrl.toLowerCase() == parsed.canonicalWssUrl,
+            orElse: () => null,
+          );
+      final DirectoryCard7Fields card = DirectoryCard7Fields(
+        name: matching?.name ?? 'Local Community ($host)',
+        welcomeSummary: matching?.welcomeSummary ??
+            'Local neighbors, shops, and savings circles.',
+        approxMemberCount: matching?.approxMemberCount ?? 180,
+        verifiedMerchantCount: matching?.verifiedMerchantCount ?? 22,
+        supportedLanguages: const <String>['en', 'sw'],
+        localCurrency: matching?.localCurrency ?? 'KES',
+        hasPublicClassroomPreview: true,
+        publicClassroomPreviewRefs: const <String>['intro-savings'],
+      );
+      return Nip11CommunityPreviewDto(
+        canonicalWssUrl: parsed.canonicalWssUrl,
+        blossomUrl: blossomOrigin,
+        supportedNips: const <int>[
+          1, 9, 10, 11, 17, 22, 23, 25, 29, 40, 42, 43, 44, 50, 51, 52, 56, 57,
+          58, 59, 65, 70, 78, 86, 92, 98, 99,
+        ],
+        authRequired: true,
+        restrictedWrites: true,
+        pubkey: defaultShopPubkey,
+        lnurlDomain: matching?.lnurlDomain ?? host,
+        addressRailMode: matching?.addressRailMode ?? 'COMMUNITY_SPARK_MANAGED',
+        directoryCard: card,
+      );
+    } finally {
+      parsed?.wipeInviteBytes();
+    }
+  }
+
+  @override
+  Future<JoinCommunityLiveResultDto> joinCommunityLive({
+    required String relayUrl,
+    Uint8List? inviteCodeUtf8,
+    String? expectedBlossomUrl,
+  }) async {
+    try {
+      if (joinLiveOverride != null) {
+        return await joinLiveOverride!(
+          relayUrl: relayUrl,
+          inviteCodeUtf8: inviteCodeUtf8,
+          expectedBlossomUrl: expectedBlossomUrl,
+        );
+      }
+      final Nip11CommunityPreviewDto preview =
+          await fetchCommunityNip11Preview(relayUrl);
+      if (expectedBlossomUrl != null &&
+          expectedBlossomUrl.trim().isNotEmpty &&
+          expectedBlossomUrl.trim().toLowerCase() !=
+              preview.blossomUrl.toLowerCase()) {
+        throw RuntimeCommandException(
+          errorCode: 'BLOSSOM_ORIGIN_INSECURE',
+          message: 'Community media host changed during verification.',
+          traceId: _nextTrace('join-blossom-mismatch'),
+        );
+      }
+      if (inviteCodeUtf8 != null && inviteCodeUtf8.isNotEmpty) {
+        final String decoded = utf8.decode(inviteCodeUtf8).trim().toUpperCase();
+        if (decoded == 'INVALID' || decoded == 'EXPIRED') {
+          throw RuntimeCommandException(
+            errorCode: 'ADMISSION_INVITE_INVALID',
+            message:
+                "That invite couldn't be used. Ask for a fresh one and try again.",
+            traceId: _nextTrace('join-invalid'),
+          );
+        }
+        if (decoded == 'RATE_LIMIT') {
+          throw RuntimeCommandException(
+            errorCode: 'ADMISSION_RATE_LIMITED',
+            message: 'Too many attempts. Please wait a few minutes.',
+            traceId: _nextTrace('join-ratelimit'),
+          );
+        }
+      }
+
+      final String host = Uri.parse(preview.canonicalWssUrl).host.toLowerCase();
+      final String commId = host.replaceAll('.', '_');
+      final int existingIdx = _communities.indexWhere(
+        (CommunitySummaryModel c) =>
+            c.relayUrl.toLowerCase() == preview.canonicalWssUrl.toLowerCase(),
+      );
+      if (existingIdx >= 0) {
+        _communities[existingIdx] = _communities[existingIdx].copyWith(
+          isJoined: true,
+        );
+        _activeCommunityId = _communities[existingIdx].id;
+      } else {
+        _communities.add(
+          CommunitySummaryModel(
+            id: commId,
+            name: preview.directoryCard.name,
+            shortName: preview.directoryCard.name,
+            relayUrl: preview.canonicalWssUrl,
+            lnurlDomain: preview.lnurlDomain,
+            addressRailMode: preview.addressRailMode,
+            isMockupFallbackDomain: false,
+            approxMemberCount: preview.directoryCard.approxMemberCount,
+            verifiedMerchantCount: preview.directoryCard.verifiedMerchantCount,
+            weatherCode: 'sunny',
+            cityTemperatureCelsius: 24,
+            localCurrency: preview.directoryCard.localCurrency,
+            welcomeSummary: preview.directoryCard.welcomeSummary,
+            isJoined: true,
+          ),
+        );
+        _activeCommunityId = commId;
+      }
+
+      _syncStatus = _syncStatus.copyWith(
+        connectivity: SyncConnectivityState.online,
+        activeRelayUrl: preview.canonicalWssUrl,
+        activeBlossomUrl: preview.blossomUrl,
+        lastSyncUnix: nowUnix,
+        revokedOrClosed: false,
+        clearLastErrorCode: true,
+      );
+
+      return JoinCommunityLiveResultDto(
+        communityId: _activeCommunityId,
+        communityName: preview.directoryCard.name,
+        relayUrl: preview.canonicalWssUrl,
+        blossomUrl: preview.blossomUrl,
+        admittedLive: true,
+        syncedEventCount: 3,
+        role: 'neighbor',
+        directoryCard: preview.directoryCard,
+      );
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(inviteCodeUtf8);
+    }
+  }
+
+  @override
+  Future<SyncActiveCommunityResultDto> syncActiveCommunity({
+    bool includePublicInternational = true,
+    bool flushOutboxFirst = true,
+  }) async {
+    syncCallCount++;
+    if (syncOverride != null) {
+      final SyncActiveCommunityResultDto out = await syncOverride!(
+        includePublicInternational: includePublicInternational,
+        flushOutboxFirst: flushOutboxFirst,
+      );
+      _syncStatus = out.status;
+      return out;
+    }
+    final int flushed = flushOutboxFirst ? _syncStatus.pendingOutboxCount : 0;
+    _syncStatus = _syncStatus.copyWith(
+      connectivity: SyncConnectivityState.online,
+      lastSyncUnix: nowUnix,
+      pendingOutboxCount:
+          flushOutboxFirst ? 0 : _syncStatus.pendingOutboxCount,
+      clearLastErrorCode: true,
+    );
+    return SyncActiveCommunityResultDto(
+      status: _syncStatus,
+      pulledCommunityEvents: 1,
+      pulledPublicEvents: includePublicInternational ? 1 : 0,
+      flushedOutboxCount: flushed,
+    );
+  }
+
+  @override
+  Future<FlushOutboxResultDto> flushOutbox() async {
+    flushOutboxCallCount++;
+    final int flushed = _syncStatus.pendingOutboxCount;
+    _syncStatus = _syncStatus.copyWith(
+      pendingOutboxCount: 0,
+      connectivity: SyncConnectivityState.online,
+      clearLastErrorCode: true,
+    );
+    return FlushOutboxResultDto(
+      flushedCount: flushed,
+      remainingCount: 0,
+      droppedRejectedCount: 0,
+    );
+  }
+
+  @override
+  Future<SyncStatusDto> querySyncStatus() =>
+      Future<SyncStatusDto>.value(_syncStatus);
+
+  @override
+  Future<BlossomUploadResultDto> uploadBlossomImageFile({
+    required String stagedFilePath,
+    required String mime,
+    String storageClass = 'B-1',
+  }) async {
+    final String cleanMime = mime.trim().toLowerCase();
+    if (cleanMime != 'image/jpeg' &&
+        cleanMime != 'image/png' &&
+        cleanMime != 'image/webp') {
+      throw RuntimeCommandException(
+        errorCode: 'BLOSSOM_MIME_REJECTED',
+        message: 'Unsupported image format.',
+        traceId: _nextTrace('blossom-mime'),
+      );
+    }
+    if (storageClass != 'A' && storageClass != 'B-1') {
+      throw RuntimeCommandException(
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Invalid media storage class.',
+        traceId: _nextTrace('blossom-class'),
+      );
+    }
+    if (stagedFilePath.trim().isEmpty || stagedFilePath.contains('..')) {
+      throw RuntimeCommandException(
+        errorCode: 'BLOSSOM_SSRF_BLOCKED',
+        message: 'Invalid media staging file path.',
+        traceId: _nextTrace('blossom-path'),
+      );
+    }
+    final String digest = sha256Hex(Uint8List.fromList(utf8.encode(stagedFilePath)));
+    final String origin = _syncStatus.activeBlossomUrl;
+    return BlossomUploadResultDto(
+      sha256: digest,
+      blossomUrl: origin,
+      fullUrl: '$origin/blossom/$digest',
+      mime: cleanMime,
+      sizeBytes: 128,
+      storageClass: storageClass,
+      scanStatus: 'CLEAN',
+    );
+  }
+
+  @override
+  Future<BlossomFetchResultDto> fetchBlossomImageFile({
+    required String sha256,
+    String storageClass = 'B-1',
+    String? blossomUrl,
+  }) async {
+    final String cleanHash = sha256.trim().toLowerCase();
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(cleanHash)) {
+      throw RuntimeCommandException(
+        errorCode: 'BLOSSOM_HASH_MISMATCH',
+        message: 'Invalid media hash.',
+        traceId: _nextTrace('blossom-hash'),
+      );
+    }
+    if (storageClass == 'B-1' &&
+        blossomUrl != null &&
+        blossomUrl.trim().isNotEmpty) {
+      throw RuntimeCommandException(
+        errorCode: 'BLOSSOM_SSRF_BLOCKED',
+        message: 'Private community media cannot override the pinned media host.',
+        traceId: _nextTrace('blossom-b1-pin'),
+      );
+    }
+    return BlossomFetchResultDto(
+      sha256: cleanHash,
+      cachedFilePath: 'media_cache/${storageClass == 'A' ? 'a' : 'b1'}/$cleanHash',
+      mime: 'image/png',
+      sizeBytes: 128,
+      storageClass: storageClass,
+    );
+  }
+
+  @override
+  Future<void> disposeAndDrain() async {
+    disposedAndDrained = true;
+    dispose();
   }
 }

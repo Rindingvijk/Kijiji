@@ -4,12 +4,25 @@
 //! callers can NEVER spoof Spend PIN or rate-freshness timestamps.
 
 pub mod ffi_cabi;
+pub mod network;
+pub mod outbox;
 pub mod queries;
 pub mod security;
 
 pub use adapter_merchant_delegation::ActiveDelegationSnapshot;
+pub use network::{
+    FetchBlossomImageResponseDto, FlushOutboxResponseDto, JoinCommunityLiveResponseDto,
+    LiveNetworkTransport, Nip11PreviewResponseDto, RedactedInviteCode,
+    SyncActiveCommunityResponseDto, SyncConnectivity, SyncStatusDto,
+    UploadBlossomImageResponseDto,
+};
 use adapter_admission::AdmissionAdapter;
+use adapter_blossom_security::strip_image_metadata_strict;
 use adapter_merchant_delegation::{MerchantDelegationAdapter, MerchantOperation};
+use adapter_relay_sync::http_client::{
+    detect_image_magic_mime, sha256_hex, validate_blossom_origin_for_https,
+    validate_http_header_value_strict, validate_relay_origin_for_https,
+};
 use adapter_wallet_spark::lnurl_http::{
     fetch_lnurl_callback_invoice, fetch_lnurl_pay_metadata, PinnedLnurlHttpsClient,
 };
@@ -34,9 +47,10 @@ use core_protocol_engine::{
         is_timestamp_within_72h_or_future, validate_market_listing_30402, MerchantPayoutPinRecord,
         PayoutPinDecision, PayoutTargetClass, StoredPayoutPinState, NS_MERCHANT_PAYOUT_PINS,
     },
-    directory_and_gps::enforce_zero_gps_on_event,
+    directory_and_gps::{enforce_zero_gps_on_event, parse_and_validate_bare_https_origin},
     handles_and_profiles::{
-        has_forbidden_control_or_bidi, is_canonical_hex64, validate_profile_metadata,
+        has_forbidden_control_or_bidi, is_canonical_hex64, resolve_effective_lnurl_domain,
+        validate_profile_metadata,
     },
     moderation_and_blossom::assert_reporter_blind_wire_json,
     nip42::canonicalize_wss_relay_url,
@@ -51,13 +65,26 @@ use core_protocol_engine::{
 };
 use core_redaction::contains_gps_pattern;
 use core_types::{
-    CommunityLnurlMode, CommunityRole, DomainError, ErrorCode, LightningAddressState,
-    NostrEventEnvelope, NostrProfileMetadata, PaymentStatus, ProfileSlot, RelayScope,
-    ReportCategory, WalletBackupState, DEFAULT_FALLBACK_LNURL_DOMAIN,
+    CommunityLnurlMode, CommunityRole, DirectoryCard7Fields, DomainError, ErrorCode,
+    LightningAddressState, MediaClass, NostrEventEnvelope, NostrProfileMetadata, PaymentStatus,
+    ProfileSlot, RelayScope, ReportCategory, WalletBackupState, DEFAULT_FALLBACK_LNURL_DOMAIN,
     MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS, PAYMENT_DUPLICATE_WINDOW_SECONDS,
     WALLET_BACKUP_QUIZ_WORDS,
 };
 use k256::schnorr::SigningKey;
+#[cfg(feature = "live-network")]
+use network::RustlsLiveNetworkTransport;
+use network::{
+    purge_private_media_b1_and_staging, read_bounded_staged_file, validate_staged_file_path,
+    write_cached_media_atomic, DisabledLiveNetworkTransport, Nip42SignerFn,
+    StagingFileCleanupGuard,
+};
+use outbox::{
+    compute_clamped_next_cursor, validate_inbound_synced_event, validate_public_relay_list,
+    OutboxEntry, OutboxStore, PersistedOutboxQueue, PersistedPublicRelays, PersistedSyncCursors,
+    APP_STATE_KEY_OUTBOX_QUEUE, APP_STATE_KEY_PUBLIC_RELAYS, APP_STATE_KEY_SYNC_CURSORS,
+    MAX_FEED_EVENTS_IN_RAM,
+};
 use queries::{
     build_home_snapshot, build_wallet_snapshot, CityWeatherCode, CommunityStateDto,
     HomeSnapshotDto, MarketListingDto, PrivateDmRecordDto, ProfileSlotSnapshotDto,
@@ -71,6 +98,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -549,6 +577,36 @@ pub enum RuntimeCommand {
         category: String,
         target_ref: String,
     },
+    FetchCommunityNip11Preview {
+        relay_url: String,
+    },
+    JoinCommunityLive {
+        relay_url: String,
+        #[serde(default)]
+        invite_code: Option<RedactedInviteCode>,
+        #[serde(default)]
+        expected_blossom_url: Option<String>,
+    },
+    SyncActiveCommunity {
+        #[serde(default)]
+        include_public_international: bool,
+        #[serde(default)]
+        flush_outbox_first: bool,
+    },
+    FlushOutbox,
+    QuerySyncStatus,
+    UploadBlossomImageFile {
+        staged_file_path: String,
+        mime: String,
+        #[serde(default)]
+        storage_class: Option<MediaClass>,
+    },
+    FetchBlossomImageFile {
+        sha256: String,
+        storage_class: MediaClass,
+        #[serde(default)]
+        blossom_url: Option<String>,
+    },
     LockAndWipeSession,
 }
 
@@ -752,6 +810,50 @@ impl fmt::Debug for RuntimeCommand {
                 .field("category", category)
                 .field("target_ref", &"<REDACTED_TARGET_REF>")
                 .finish(),
+            Self::FetchCommunityNip11Preview { .. } => f
+                .debug_struct("FetchCommunityNip11Preview")
+                .field("relay_url", &"<REDACTED_RELAY_URL>")
+                .finish(),
+            Self::JoinCommunityLive {
+                invite_code,
+                expected_blossom_url,
+                ..
+            } => f
+                .debug_struct("JoinCommunityLive")
+                .field("relay_url", &"<REDACTED_RELAY_URL>")
+                .field("has_invite_code", &invite_code.is_some())
+                .field("has_expected_blossom_url", &expected_blossom_url.is_some())
+                .finish(),
+            Self::SyncActiveCommunity {
+                include_public_international,
+                flush_outbox_first,
+            } => f
+                .debug_struct("SyncActiveCommunity")
+                .field("include_public_international", include_public_international)
+                .field("flush_outbox_first", flush_outbox_first)
+                .finish(),
+            Self::FlushOutbox => f.write_str("FlushOutbox"),
+            Self::QuerySyncStatus => f.write_str("QuerySyncStatus"),
+            Self::UploadBlossomImageFile {
+                mime,
+                storage_class,
+                ..
+            } => f
+                .debug_struct("UploadBlossomImageFile")
+                .field("staged_file_path", &"<REDACTED_PATH>")
+                .field("mime", mime)
+                .field("storage_class", storage_class)
+                .finish(),
+            Self::FetchBlossomImageFile {
+                sha256,
+                storage_class,
+                blossom_url,
+            } => f
+                .debug_struct("FetchBlossomImageFile")
+                .field("sha256", sha256)
+                .field("storage_class", storage_class)
+                .field("has_blossom_url", &blossom_url.is_some())
+                .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
     }
@@ -864,17 +966,70 @@ struct PersistedProfilesState {
     by_slot: BTreeMap<ProfileSlot, (NostrProfileMetadata, Option<NostrEventEnvelope>)>,
 }
 
+struct SyncRuntimeTracker {
+    connectivity: SyncConnectivity,
+    last_sync_unix: Option<i64>,
+    revoked_or_closed: bool,
+    last_error_code: Option<String>,
+}
+
+impl Default for SyncRuntimeTracker {
+    fn default() -> Self {
+        Self {
+            connectivity: SyncConnectivity::Offline,
+            last_sync_unix: None,
+            revoked_or_closed: false,
+            last_error_code: None,
+        }
+    }
+}
+
+fn build_network_tokio_runtime() -> tokio::runtime::Runtime {
+    match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .thread_name("pca-net-worker")
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => std::process::abort(),
+    }
+}
+
+fn default_live_network_transport() -> Arc<dyn LiveNetworkTransport> {
+    #[cfg(feature = "live-network")]
+    {
+        match RustlsLiveNetworkTransport::new() {
+            Ok(t) => Arc::new(t),
+            Err(_) => Arc::new(DisabledLiveNetworkTransport),
+        }
+    }
+    #[cfg(not(feature = "live-network"))]
+    {
+        Arc::new(DisabledLiveNetworkTransport)
+    }
+}
+
 /// Single runtime entrypoint instantiated by Flutter (Mobile/Desktop/Web) and headless parity tests.
 pub struct AppRuntime {
-    security: RuntimeSecurityBoundary,
+    security: Arc<RuntimeSecurityBoundary>,
     wallet: SparkWalletAdapter,
     shop_wallet: SparkWalletAdapter,
     admission: AdmissionAdapter,
     merchant_delegation: MerchantDelegationAdapter,
     persistence: RwLock<Arc<dyn LocalPersistencePort>>,
     vault_store: RwLock<Option<Arc<SqlitePersistenceStore>>>,
+    storage_root_dir: RwLock<Option<PathBuf>>,
     storage_configured: AtomicBool,
     storage_op_lock: Mutex<()>,
+    session_epoch: AtomicU64,
+    cancel_tx: tokio::sync::watch::Sender<u64>,
+    async_rt: Option<tokio::runtime::Runtime>,
+    network: Arc<dyn LiveNetworkTransport>,
+    outbox: Mutex<OutboxStore>,
+    sync_cursors: Mutex<PersistedSyncCursors>,
+    public_relays: Mutex<PersistedPublicRelays>,
+    sync_tracker: Mutex<SyncRuntimeTracker>,
     lnurl_client: Arc<dyn LnurlHttpClientPort>,
     pending_payout_confirmations: Mutex<BTreeMap<(Option<String>, String), i64>>,
     recent_zap_attempts: Mutex<Vec<RecentZapAttempt>>,
@@ -891,6 +1046,13 @@ pub struct AppRuntime {
 impl Drop for AppRuntime {
     fn drop(&mut self) {
         self.wipe_all_volatile_state();
+        if let Some(rt) = self.async_rt.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                drop(rt);
+            }
+        }
     }
 }
 
@@ -963,16 +1125,26 @@ impl AppRuntime {
             "seed-kilifi-demo-inv",
         );
 
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(1u64);
         Self {
-            security: RuntimeSecurityBoundary::new(is_web_surface, clock),
+            security: Arc::new(RuntimeSecurityBoundary::new(is_web_surface, clock)),
             wallet: SparkWalletAdapter::new(0),
             shop_wallet: SparkWalletAdapter::new(0),
             admission,
             merchant_delegation: MerchantDelegationAdapter::new(entropy.clone()),
             persistence: RwLock::new(effective_persistence),
             vault_store: RwLock::new(None),
+            storage_root_dir: RwLock::new(None),
             storage_configured: AtomicBool::new(false),
             storage_op_lock: Mutex::new(()),
+            session_epoch: AtomicU64::new(1),
+            cancel_tx,
+            async_rt: Some(build_network_tokio_runtime()),
+            network: default_live_network_transport(),
+            outbox: Mutex::new(OutboxStore::new()),
+            sync_cursors: Mutex::new(PersistedSyncCursors::default()),
+            public_relays: Mutex::new(PersistedPublicRelays::default()),
+            sync_tracker: Mutex::new(SyncRuntimeTracker::default()),
             lnurl_client,
             pending_payout_confirmations: Mutex::new(BTreeMap::new()),
             recent_zap_attempts: Mutex::new(Vec::new()),
@@ -985,6 +1157,216 @@ impl AppRuntime {
             entropy,
             rate_fetched_at_unix,
         }
+    }
+
+    /// Replaces the hexagonal [`LiveNetworkTransport`] seam (used by offline loopback integration tests).
+    #[must_use]
+    pub fn with_network_transport(mut self, transport: Arc<dyn LiveNetworkTransport>) -> Self {
+        self.network = transport;
+        self
+    }
+
+    /// Returns the monotonic session epoch incremented on every `LockAndWipeSession` (`SEC-M22-SPEC-04`).
+    #[must_use]
+    pub fn session_epoch(&self) -> u64 {
+        self.session_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Returns a copy of persisted/active clamped sync cursors (`relay_url -> since_unix`).
+    #[must_use]
+    pub fn query_sync_cursors(&self) -> BTreeMap<String, i64> {
+        self.sync_cursors
+            .lock()
+            .map(|g| g.cursors_by_relay.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns configured International `NIP-65` public relay URLs.
+    #[must_use]
+    pub fn query_public_relays(&self) -> Vec<String> {
+        self.public_relays
+            .lock()
+            .map(|g| g.relay_urls.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns a read-only snapshot of queued offline outbox entries.
+    #[must_use]
+    pub fn query_outbox_snapshot(&self) -> PersistedOutboxQueue {
+        self.outbox
+            .lock()
+            .map(|g| g.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Validates and configures International `NIP-65` public relay URLs (persisted encrypted in `"public_relays_v1"`).
+    pub fn configure_public_relays(
+        &self,
+        relays: Vec<String>,
+        trace_id: &str,
+    ) -> Result<Vec<String>, DomainError> {
+        let known_private = self.known_private_origins_snapshot();
+        let priv_refs: Vec<&str> = known_private.iter().map(String::as_str).collect();
+        let validated = validate_public_relay_list(&relays, &priv_refs, trace_id)?;
+        {
+            let mut g = self.public_relays.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            g.relay_urls = validated.clone();
+        }
+        self.persist_public_relays_if_configured(trace_id)?;
+        Ok(validated)
+    }
+
+    /// Validates and enqueues an already-signed event into the partitioned encrypted offline outbox (`SEC-M22-05`).
+    pub fn enqueue_signed_event_to_outbox(
+        &self,
+        origin_scope: RelayScope,
+        origin_relay_url: &str,
+        event: NostrEventEnvelope,
+        trace_id: &str,
+    ) -> Result<bool, DomainError> {
+        let known_private = self.known_private_origins_snapshot();
+        let priv_refs: Vec<&str> = known_private.iter().map(String::as_str).collect();
+        let entry = OutboxEntry {
+            origin_scope,
+            origin_relay_url: origin_relay_url.to_string(),
+            event,
+            enqueued_at_unix: self.security.now_unix(),
+        };
+        let inserted = {
+            let mut ob = self.outbox.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            ob.enqueue(entry, &priv_refs, trace_id)?
+        };
+        if inserted {
+            self.persist_outbox_state_if_configured(trace_id)?;
+        }
+        Ok(inserted)
+    }
+
+    fn known_private_origins_snapshot(&self) -> Vec<String> {
+        self.communities
+            .lock()
+            .map(|g| g.known_private_origins())
+            .unwrap_or_default()
+    }
+
+    fn storage_root_dir_opt(&self) -> Option<PathBuf> {
+        let guard = self
+            .storage_root_dir
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clone()
+    }
+
+    fn purge_private_media_if_configured(&self) {
+        if let Some(root) = self.storage_root_dir_opt() {
+            purge_private_media_b1_and_staging(&root);
+        }
+    }
+
+    fn persist_outbox_state_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let persisted = {
+            let g = self.outbox.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            g.snapshot()
+        };
+        let bytes = serde_json::to_vec(&persisted).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode persisted outbox_queue_v1")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_OUTBOX_QUEUE, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    fn persist_sync_cursors_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let persisted = {
+            let g = self.sync_cursors.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            g.clone()
+        };
+        let bytes = serde_json::to_vec(&persisted).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode persisted sync_cursors_v1")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_SYNC_CURSORS, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    fn persist_public_relays_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let persisted = {
+            let g = self.public_relays.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            g.clone()
+        };
+        let bytes = serde_json::to_vec(&persisted).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode persisted public_relays_v1")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_PUBLIC_RELAYS, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    fn run_async<F, T>(&self, trace_id: &str, fut: F) -> Result<T, DomainError>
+    where
+        F: std::future::Future<Output = Result<T, DomainError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let Some(ref rt) = self.async_rt else {
+            return Err(
+                DomainError::new(ErrorCode::RelayUnreachable, "app-runtime::network", trace_id)
+                    .with_detail("network runtime is shut down"),
+            );
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.spawn(async move {
+            let res = fut.await;
+            let _ = tx.send(res);
+        });
+        rx.recv().map_err(|_| {
+            DomainError::new(ErrorCode::RelayUnreachable, "app-runtime::network", trace_id)
+                .with_detail("network worker closed before returning response")
+        })?
+    }
+
+    fn push_feed_event_bounded(
+        &self,
+        scope: RelayScope,
+        envelope: NostrEventEnvelope,
+        trace_id: &str,
+    ) -> Result<bool, DomainError> {
+        let mut feed = self.townsquare_feed.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })?;
+        if feed
+            .iter()
+            .any(|(sc, ev)| *sc == scope && ev.id == envelope.id)
+        {
+            return Ok(false);
+        }
+        feed.push((scope, envelope));
+        while feed.len() > MAX_FEED_EVENTS_IN_RAM {
+            let (_, mut evicted) = feed.remove(0);
+            zeroize_envelope(&mut evicted);
+        }
+        Ok(true)
     }
 
     fn persistence_port(&self) -> Arc<dyn LocalPersistencePort> {
@@ -1232,6 +1614,56 @@ impl AppRuntime {
             None => None,
         };
 
+        let hydrated_outbox = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_OUTBOX_QUEUE)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedOutboxQueue =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted outbox_queue_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        let hydrated_cursors = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_SYNC_CURSORS)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedSyncCursors =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted sync_cursors_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        let hydrated_public_relays = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_PUBLIC_RELAYS)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedPublicRelays =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted public_relays_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        let canon_root = std::fs::canonicalize(storage_root_dir).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to canonicalize storage root directory")
+        })?;
+
         // Authenticate every persisted merchant_payout_pins AEAD envelope on boot (wrong MSK fails closed!)
         let pin_keys = store
             .list_keys(NS_MERCHANT_PAYOUT_PINS)
@@ -1281,6 +1713,40 @@ impl AppRuntime {
             p_guard.by_slot = prof_state.by_slot;
         }
 
+        if let Some(ob_state) = hydrated_outbox {
+            let mut ob_guard = self.outbox.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            ob_guard.hydrate(ob_state, trace_id)?;
+        }
+
+        if let Some(cur_state) = hydrated_cursors {
+            let mut cur_guard = self.sync_cursors.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            *cur_guard = cur_state;
+        }
+
+        if let Some(pub_state) = hydrated_public_relays {
+            let known_priv = self.known_private_origins_snapshot();
+            let priv_refs: Vec<&str> = known_priv.iter().map(String::as_str).collect();
+            let clean_relays =
+                validate_public_relay_list(&pub_state.relay_urls, &priv_refs, trace_id)?;
+            let mut pub_guard = self.public_relays.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            pub_guard.relay_urls = clean_relays;
+        }
+
+        // SEC-M22-SPEC-03: Unconditionally purge Class B-1 private cache & staging leftovers on cold start!
+        purge_private_media_b1_and_staging(&canon_root);
+        {
+            let mut r_write = self.storage_root_dir.write().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            *r_write = Some(canon_root);
+        }
+
         {
             let mut p_write = self.persistence.write().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -1309,6 +1775,16 @@ impl AppRuntime {
     /// zero-PII `merchant_payout_pins` in `self.persistence` so locking/wiping a session can
     /// NEVER erase customer-side merchant anti-swap pins!
     pub fn wipe_all_volatile_state(&self) {
+        // SEC-M22-SPEC-04: Bump session_epoch & broadcast cooperative cancellation immediately (< 100 ms socket abort!)
+        let next_epoch = self
+            .session_epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let _ = self.cancel_tx.send(next_epoch);
+
+        // SEC-M22-SPEC-03: Unconditionally purge `<root>/media_cache/b1/` & `<root>/media_staging/` on lock/wipe!
+        self.purge_private_media_if_configured();
+
         self.security.lock_and_wipe_session();
         self.wallet.wipe_session_state();
         self.shop_wallet.wipe_session_state();
@@ -1319,6 +1795,36 @@ impl AppRuntime {
         self.wipe_townsquare_feed();
         self.wipe_market_listings();
         self.wipe_profiles_and_dms();
+
+        // Wipe volatile RAM outbox/cursors/public_relays/sync status while keeping encrypted SQLite rows safe on disk!
+        {
+            let mut ob = self
+                .outbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ob.zeroize_and_clear();
+        }
+        {
+            let mut cur = self
+                .sync_cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cur.cursors_by_relay.clear();
+        }
+        {
+            let mut pub_r = self
+                .public_relays
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pub_r.relay_urls.clear();
+        }
+        {
+            let mut tr = self
+                .sync_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *tr = SyncRuntimeTracker::default();
+        }
     }
 
     fn wipe_pending_payout_confirmations(&self) {
@@ -1399,7 +1905,7 @@ impl AppRuntime {
 
     #[must_use]
     pub fn security(&self) -> &RuntimeSecurityBoundary {
-        &self.security
+        self.security.as_ref()
     }
 
     /// Read-only delegation snapshot for `(shop_pubkey, staff_pubkey)` (`SEC-P4S4-02`).
@@ -1523,7 +2029,7 @@ impl AppRuntime {
     }
 
     #[must_use]
-    pub const fn is_web_surface(&self) -> bool {
+    pub fn is_web_surface(&self) -> bool {
         self.security.is_web_surface()
     }
 
@@ -2404,6 +2910,49 @@ impl AppRuntime {
                 target_ref.zeroize();
                 outcome
             }
+            RuntimeCommand::FetchCommunityNip11Preview { relay_url } => {
+                self.fetch_community_nip11_preview_inner(&relay_url, trace_id)
+            }
+            RuntimeCommand::JoinCommunityLive {
+                relay_url,
+                invite_code,
+                expected_blossom_url,
+            } => self.join_community_live_inner(
+                &relay_url,
+                invite_code.as_ref(),
+                expected_blossom_url.as_deref(),
+                trace_id,
+            ),
+            RuntimeCommand::SyncActiveCommunity {
+                include_public_international,
+                flush_outbox_first,
+            } => self.sync_active_community_inner(
+                include_public_international,
+                flush_outbox_first,
+                trace_id,
+            ),
+            RuntimeCommand::FlushOutbox => self.flush_outbox_inner(trace_id),
+            RuntimeCommand::QuerySyncStatus => self.query_sync_status_inner(trace_id),
+            RuntimeCommand::UploadBlossomImageFile {
+                staged_file_path,
+                mime,
+                storage_class,
+            } => self.upload_blossom_image_file_inner(
+                &staged_file_path,
+                &mime,
+                storage_class,
+                trace_id,
+            ),
+            RuntimeCommand::FetchBlossomImageFile {
+                sha256,
+                storage_class,
+                blossom_url,
+            } => self.fetch_blossom_image_file_inner(
+                &sha256,
+                storage_class,
+                blossom_url.as_deref(),
+                trace_id,
+            ),
             RuntimeCommand::LockAndWipeSession => {
                 self.wipe_all_volatile_state();
                 Ok("session-wiped".to_string())
@@ -2524,12 +3073,38 @@ impl AppRuntime {
             trace_id,
         )?;
 
-        {
-            let mut feed = self.townsquare_feed.lock().map_err(|_| {
-                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-            })?;
-            feed.push((scope, envelope.clone()));
+        // Enqueue signed event into partitioned encrypted offline outbox (`SEC-M22-05`)
+        match scope {
+            RelayScope::LocalCommunity => {
+                let active_relay_url = self
+                    .communities
+                    .lock()
+                    .map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    })?
+                    .active()
+                    .relay_url;
+                let _ = self.enqueue_signed_event_to_outbox(
+                    RelayScope::LocalCommunity,
+                    &active_relay_url,
+                    envelope.clone(),
+                    trace_id,
+                )?;
+            }
+            RelayScope::PublicInternational => {
+                let pub_relays = self.query_public_relays();
+                if let Some(first_pub) = pub_relays.first() {
+                    let _ = self.enqueue_signed_event_to_outbox(
+                        RelayScope::PublicInternational,
+                        first_pub,
+                        envelope.clone(),
+                        trace_id,
+                    )?;
+                }
+            }
         }
+
+        let _ = self.push_feed_event_bounded(scope, envelope.clone(), trace_id)?;
 
         serde_json::to_string(&envelope).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -2863,6 +3438,7 @@ impl AppRuntime {
             trace_id,
         )?;
 
+        let active_relay_url = active_comm.relay_url.clone();
         let dto = MarketListingDto {
             id: envelope.id.clone(),
             listing_id: resolved_listing_id,
@@ -2879,8 +3455,15 @@ impl AppRuntime {
             discount_label: norm_discount,
             image_ref: norm_image,
             created_at_unix: envelope.created_at,
-            event: envelope,
+            event: envelope.clone(),
         };
+
+        let _ = self.enqueue_signed_event_to_outbox(
+            RelayScope::LocalCommunity,
+            &active_relay_url,
+            envelope,
+            trace_id,
+        )?;
 
         {
             let mut guard = self.market_listings.lock().map_err(|_| {
@@ -3027,6 +3610,12 @@ impl AppRuntime {
                 .by_slot
                 .insert(slot, (meta, Some(envelope.clone())));
         }
+        let _ = self.enqueue_signed_event_to_outbox(
+            RelayScope::LocalCommunity,
+            &active_comm.relay_url,
+            envelope.clone(),
+            trace_id,
+        )?;
         self.persist_profiles_state_if_configured(trace_id)?;
 
         serde_json::to_string(&envelope).map_err(|_| {
@@ -3093,6 +3682,11 @@ impl AppRuntime {
             c_guard.active_community_id = dto.community_id.clone();
             dto
         };
+        self.purge_private_media_if_configured();
+        if let Ok(mut tr) = self.sync_tracker.lock() {
+            tr.revoked_or_closed = false;
+            tr.last_error_code = None;
+        }
         self.persist_communities_state_if_configured(trace_id)?;
 
         serde_json::to_string(&dto).map_err(|_| {
@@ -3125,6 +3719,12 @@ impl AppRuntime {
             c_guard.active_community_id = found.community_id.clone();
             found
         };
+        // SEC-M22-SPEC-03: Unconditionally purge Class B-1 private media cache on community switch!
+        self.purge_private_media_if_configured();
+        if let Ok(mut tr) = self.sync_tracker.lock() {
+            tr.revoked_or_closed = false;
+            tr.last_error_code = None;
+        }
         self.persist_communities_state_if_configured(trace_id)?;
         serde_json::to_string(&found).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -3191,6 +3791,19 @@ impl AppRuntime {
                 vec!["p".to_string(), recipient_pubkey.to_string()],
             ],
             wrapped_cipher_stub,
+            trace_id,
+        )?;
+
+        let active_relay_url = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active()
+            .relay_url;
+        let _ = self.enqueue_signed_event_to_outbox(
+            RelayScope::LocalCommunity,
+            &active_relay_url,
+            gift_wrap.clone(),
             trace_id,
         )?;
 
@@ -3303,6 +3916,1133 @@ impl AppRuntime {
         // SEC-P2-002 Vector A invariant: reporter_real_pk appears 0 times!
         assert_reporter_blind_wire_json(&wire_json, &reporter_real_pk, trace_id)?;
         Ok(wire_json)
+    }
+
+    // =========================================================================
+    // Milestone 2 · Slice M2.2 Live Relay, NIP-11, Outbox & Blossom Commands
+    // (`ARCH-M2S2-001` §1–§2, `SEC-M22-01`..`SEC-M22-08`)
+    // =========================================================================
+
+    fn sign_nip98_http_auth_json(
+        &self,
+        method: &str,
+        full_url: &str,
+        payload_sha256: Option<&str>,
+        include_x_tag: bool,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let mut tags = vec![
+            vec!["method".to_string(), method.to_string()],
+            vec!["u".to_string(), full_url.to_string()],
+        ];
+        if let Some(sha) = payload_sha256 {
+            tags.push(vec!["payload".to_string(), sha.to_string()]);
+            if include_x_tag {
+                tags.push(vec!["x".to_string(), sha.to_string()]);
+            }
+        }
+        let auth_ev = self.security.sign_and_validate_egress_event(
+            RelayScope::LocalCommunity,
+            RelayScope::LocalCommunity,
+            &[],
+            27235,
+            tags,
+            String::new(),
+            self.entropy.as_ref(),
+            trace_id,
+        )?;
+        let compact = serde_json::to_string(&auth_ev).map_err(|_| {
+            DomainError::new(ErrorCode::RelayAuthChallengeFailed, "app-runtime", trace_id)
+                .with_detail("failed serializing NIP-98 X-Nostr-Auth JSON")
+        })?;
+        // SEC-M22-SPEC-02: Reject any CR/LF/NUL/CTL in serialized header value fail-closed!
+        validate_http_header_value_strict(
+            &compact,
+            ErrorCode::RelayAuthChallengeFailed,
+            trace_id,
+        )?;
+        Ok(compact)
+    }
+
+    fn make_nip42_signer(&self, trace_id: &str) -> Nip42SignerFn {
+        let sec = Arc::clone(&self.security);
+        let tid = trace_id.to_string();
+        Box::new(move |conn, decl, chal| sec.sign_nip42_auth(conn, decl, chal, &tid))
+    }
+
+    fn ensure_epoch_unchanged(&self, expected_epoch: u64, trace_id: &str) -> Result<(), DomainError> {
+        if self.session_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Err(
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    .with_detail("session was locked or wiped while network operation was in flight"),
+            );
+        }
+        Ok(())
+    }
+
+    fn build_sync_status_dto(&self) -> SyncStatusDto {
+        let active_comm = self
+            .communities
+            .lock()
+            .map(|g| g.active())
+            .unwrap_or_else(|_| CommunityRegistryState::seeded().active());
+        let pending_outbox_count = self
+            .outbox
+            .lock()
+            .map(|g| u32::try_from(g.len()).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+        let tracker = self
+            .sync_tracker
+            .lock()
+            .map(|g| {
+                (
+                    g.connectivity,
+                    g.last_sync_unix,
+                    g.revoked_or_closed,
+                    g.last_error_code.clone(),
+                )
+            })
+            .unwrap_or((SyncConnectivity::Offline, None, false, None));
+        SyncStatusDto {
+            connectivity: tracker.0,
+            active_relay_url: active_comm.relay_url,
+            active_blossom_url: active_comm.blossom_url,
+            last_sync_unix: tracker.1,
+            pending_outbox_count,
+            revoked_or_closed: tracker.2,
+            last_error_code: tracker.3,
+            is_live_network_enabled: self.network.is_live_enabled(),
+        }
+    }
+
+    fn query_sync_status_inner(&self, trace_id: &str) -> Result<String, DomainError> {
+        let dto = self.build_sync_status_dto();
+        serde_json::to_string(&dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode SyncStatusDto JSON")
+        })
+    }
+
+    fn fetch_community_nip11_preview_inner(
+        &self,
+        relay_url: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let url_owned = relay_url.to_string();
+        let tid = trace_id.to_string();
+
+        let fetched = self.run_async(trace_id, async move {
+            net.fetch_nip11(&url_owned, cancel_rx, &tid).await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        let (address_rail_mode, lnurl_domain) = resolve_effective_lnurl_domain(&fetched.doc);
+        let dto = Nip11PreviewResponseDto {
+            canonical_wss_url: fetched.canonical_wss_url,
+            blossom_url: fetched.canonical_blossom_url,
+            supported_nips: fetched.doc.supported_nips,
+            auth_required: fetched.doc.limitation.auth_required,
+            restricted_writes: fetched.doc.limitation.restricted_writes,
+            pubkey: fetched.pubkey,
+            lnurl_domain,
+            address_rail_mode,
+            directory_card: fetched.doc.circular_economy_profile.directory_card,
+        };
+        serde_json::to_string(&dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode Nip11PreviewResponseDto JSON")
+        })
+    }
+
+    fn join_community_live_inner(
+        &self,
+        relay_url: &str,
+        invite_code: Option<&RedactedInviteCode>,
+        expected_blossom_url: Option<&str>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let claimant_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let (canonical_wss, relay_host) = validate_relay_origin_for_https(relay_url, trace_id)?;
+
+        // Preserve RFC 2606 `.example` offline AdmissionAdapter flow strictly when live network is disabled (`ARCH-M2S2-001` §1.2)
+        if !self.network.is_live_enabled() && relay_host.ends_with(".example") {
+            let now = self.security.now_unix();
+            let role = if let Some(code_wrap) = invite_code {
+                let trimmed = code_wrap.as_str().trim();
+                if trimmed.is_empty() {
+                    CommunityRole::Neighbor
+                } else {
+                    self.admission
+                        .redeem_invite(&canonical_wss, &claimant_pk, trimmed, now)
+                        .map_err(|e| stamp_trace(e, trace_id))?
+                        .role
+                }
+            } else {
+                CommunityRole::Neighbor
+            };
+
+            let (dto, card) = {
+                let mut c_guard = self.communities.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                let mut comm = c_guard
+                    .catalog_by_relay
+                    .get(&canonical_wss)
+                    .cloned()
+                    .unwrap_or_else(|| CommunityStateDto {
+                        community_id: relay_host.replace('.', "-"),
+                        name: relay_host.clone(),
+                        relay_url: canonical_wss.clone(),
+                        blossom_url: format!("https://media.{relay_host}"),
+                        lnurl_domain: DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(),
+                        address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
+                        authoritative_lnurl_nostr_pubkey: None,
+                        fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
+                        city_weather_code: CityWeatherCode::Sunny,
+                        role,
+                    });
+                if let Some(exp_raw) = expected_blossom_url.map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let exp_host = parse_and_validate_bare_https_origin(exp_raw, trace_id)?;
+                    if format!("https://{exp_host}") != comm.blossom_url {
+                        return Err(DomainError::new(
+                            ErrorCode::BlossomOriginInsecure,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail("expected_blossom_url disagrees with community blossom_url"));
+                    }
+                }
+                comm.role = role;
+                if let Some(existing) = c_guard
+                    .joined
+                    .iter_mut()
+                    .find(|c| c.community_id == comm.community_id)
+                {
+                    *existing = comm.clone();
+                } else {
+                    c_guard.joined.push(comm.clone());
+                }
+                c_guard.active_community_id = comm.community_id.clone();
+                let card = DirectoryCard7Fields {
+                    name: comm.name.clone(),
+                    welcome_summary: "Offline RFC 2606 example community.".to_string(),
+                    approx_member_count: 1,
+                    verified_merchant_count: 0,
+                    supported_languages: vec!["en".to_string()],
+                    local_currency: comm.fiat_currency.clone(),
+                    public_classroom_preview_refs: vec![],
+                };
+                (comm, card)
+            };
+            self.purge_private_media_if_configured();
+            self.persist_communities_state_if_configured(trace_id)?;
+            let resp = JoinCommunityLiveResponseDto {
+                community_id: dto.community_id,
+                community_name: dto.name,
+                relay_url: dto.relay_url,
+                blossom_url: dto.blossom_url,
+                admitted_live: false,
+                synced_event_count: 0,
+                role: dto.role,
+                directory_card: card,
+            };
+            return serde_json::to_string(&resp).map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            });
+        }
+
+        // Step 1: Live NIP-11 fetch & strict validation (`SEC-M22-02`)
+        let cancel_rx_1 = self.cancel_tx.subscribe();
+        let net_1 = Arc::clone(&self.network);
+        let url_1 = canonical_wss.clone();
+        let tid_1 = trace_id.to_string();
+        let fetched = self.run_async(trace_id, async move {
+            net_1.fetch_nip11(&url_1, cancel_rx_1, &tid_1).await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        // Enforce pinned expected_blossom_url when previewed (`SEC-M22-SPEC-02`)
+        if let Some(raw_exp) = expected_blossom_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let exp_host = parse_and_validate_bare_https_origin(raw_exp, trace_id)?;
+            let exp_canonical = format!("https://{exp_host}");
+            if exp_canonical != fetched.canonical_blossom_url {
+                return Err(
+                    DomainError::new(ErrorCode::BlossomOriginInsecure, "app-runtime", trace_id)
+                        .with_detail("expected_blossom_url mismatches fetched NIP-11 blossom_url"),
+                );
+            }
+        }
+
+        // Enforce zero cross-community blossom_url collisions (`SEC-M22-SPEC-02`)
+        {
+            let c_guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let collides = c_guard.joined.iter().any(|existing| {
+                existing.relay_url != fetched.canonical_wss_url
+                    && existing
+                        .blossom_url
+                        .eq_ignore_ascii_case(&fetched.canonical_blossom_url)
+            });
+            if collides {
+                return Err(
+                    DomainError::new(ErrorCode::BlossomOriginInsecure, "app-runtime", trace_id)
+                        .with_detail("community blossom_url collides with another joined community"),
+                );
+            }
+        }
+
+        // Step 2: Optional invite redemption (`POST https://<relay_host>/api/v1/admission/redeem`)
+        let mut admitted_role = CommunityRole::Neighbor;
+        if let Some(code_wrap) = invite_code {
+            let trimmed_code = code_wrap.as_str().trim();
+            if !trimmed_code.is_empty() {
+                let body_json =
+                    Zeroizing::new(serde_json::json!({ "invite_code": trimmed_code }).to_string());
+                let payload_sha = sha256_hex(body_json.as_bytes());
+                let redeem_url = format!("https://{}/api/v1/admission/redeem", fetched.relay_host);
+                let auth_json = self.sign_nip98_http_auth_json(
+                    "POST",
+                    &redeem_url,
+                    Some(&payload_sha),
+                    false,
+                    trace_id,
+                )?;
+                let cancel_rx_2 = self.cancel_tx.subscribe();
+                let net_2 = Arc::clone(&self.network);
+                let url_2 = fetched.canonical_wss_url.clone();
+                let code_owned = Zeroizing::new(trimmed_code.to_string());
+                let tid_2 = trace_id.to_string();
+                let redeem_res = self.run_async(trace_id, async move {
+                    net_2
+                        .redeem_admission_invite(
+                            &url_2,
+                            code_owned.as_str(),
+                            &auth_json,
+                            cancel_rx_2,
+                            &tid_2,
+                        )
+                        .await
+                })?;
+                self.ensure_epoch_unchanged(epoch, trace_id)?;
+                admitted_role = redeem_res.role;
+            }
+        }
+
+        // Step 3: Live `wss://` NIP-42 AUTH + initial backfill sync (`SEC-M22-03`)
+        let cancel_rx_3 = self.cancel_tx.subscribe();
+        let net_3 = Arc::clone(&self.network);
+        let url_3 = fetched.canonical_wss_url.clone();
+        let signer = self.make_nip42_signer(trace_id);
+        let tid_3 = trace_id.to_string();
+        let batch = self.run_async(trace_id, async move {
+            net_3
+                .sync_community_relay(&url_3, None, signer, cancel_rx_3, &tid_3)
+                .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        if batch.revoked_or_closed {
+            self.purge_private_media_if_configured();
+            return Err(
+                DomainError::new(ErrorCode::RelayMembershipDenied, "app-runtime", trace_id)
+                    .with_detail("community relay rejected or closed subscription during join"),
+            );
+        }
+
+        // Validate every inbound event & compute clamped sync watermark BEFORE committing state!
+        let now_unix = self.security.now_unix();
+        let mut valid_events = Vec::new();
+        let mut valid_timestamps = Vec::new();
+        for ev in batch.events {
+            if validate_inbound_synced_event(RelayScope::LocalCommunity, &ev, now_unix, trace_id)
+                .is_ok()
+            {
+                valid_timestamps.push(ev.created_at);
+                valid_events.push(ev);
+            }
+        }
+
+        // Re-check session_epoch immediately before mutating any state (`SEC-M22-SPEC-04`)
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        let mut synced_event_count: u32 = 0;
+        for ev in valid_events {
+            if self.push_feed_event_bounded(RelayScope::LocalCommunity, ev, trace_id)? {
+                synced_event_count = synced_event_count.saturating_add(1);
+            }
+        }
+
+        let (address_rail_mode, lnurl_domain) = resolve_effective_lnurl_domain(&fetched.doc);
+        let card = fetched.doc.circular_economy_profile.directory_card;
+        let authoritative_pk = fetched
+            .doc
+            .circular_economy_profile
+            .lnurl_profile
+            .as_ref()
+            .map(|lp| lp.authoritative_lnurl_nostr_pubkey.clone());
+        let comm_id = fetched.relay_host.replace('.', "-");
+        let comm_dto = CommunityStateDto {
+            community_id: comm_id.clone(),
+            name: card.name.clone(),
+            relay_url: fetched.canonical_wss_url.clone(),
+            blossom_url: fetched.canonical_blossom_url.clone(),
+            lnurl_domain,
+            address_rail_mode,
+            authoritative_lnurl_nostr_pubkey: authoritative_pk,
+            fiat_currency: card.local_currency.clone(),
+            city_weather_code: CityWeatherCode::Sunny,
+            role: admitted_role,
+        };
+
+        {
+            let mut c_guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            c_guard
+                .catalog_by_relay
+                .insert(comm_dto.relay_url.clone(), comm_dto.clone());
+            if let Some(existing) = c_guard
+                .joined
+                .iter_mut()
+                .find(|c| c.relay_url == comm_dto.relay_url)
+            {
+                *existing = comm_dto.clone();
+            } else {
+                c_guard.joined.push(comm_dto.clone());
+            }
+            c_guard.active_community_id = comm_dto.community_id.clone();
+        }
+        {
+            let mut cur_guard = self.sync_cursors.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let current = cur_guard
+                .cursors_by_relay
+                .get(&fetched.canonical_wss_url)
+                .copied();
+            if let Some(next_since) =
+                compute_clamped_next_cursor(current, &valid_timestamps, now_unix)
+            {
+                cur_guard
+                    .cursors_by_relay
+                    .insert(fetched.canonical_wss_url.clone(), next_since);
+            }
+        }
+        {
+            let mut tr = self.sync_tracker.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            tr.connectivity = SyncConnectivity::Online;
+            tr.last_sync_unix = Some(now_unix);
+            tr.revoked_or_closed = false;
+            tr.last_error_code = None;
+        }
+
+        // Purge prior community's Class B-1 private cache on community join/switch (`SEC-M22-SPEC-03`)
+        self.purge_private_media_if_configured();
+        self.persist_communities_state_if_configured(trace_id)?;
+        self.persist_sync_cursors_if_configured(trace_id)?;
+
+        let resp = JoinCommunityLiveResponseDto {
+            community_id: comm_dto.community_id,
+            community_name: comm_dto.name,
+            relay_url: comm_dto.relay_url,
+            blossom_url: comm_dto.blossom_url,
+            admitted_live: true,
+            synced_event_count,
+            role: comm_dto.role,
+            directory_card: card,
+        };
+        serde_json::to_string(&resp).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode JoinCommunityLiveResponseDto JSON")
+        })
+    }
+
+    fn flush_outbox_inner(&self, trace_id: &str) -> Result<String, DomainError> {
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let res = self.flush_outbox_with_epoch(epoch, trace_id)?;
+        serde_json::to_string(&res).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode FlushOutboxResponseDto JSON")
+        })
+    }
+
+    fn flush_outbox_with_epoch(
+        &self,
+        epoch: u64,
+        trace_id: &str,
+    ) -> Result<FlushOutboxResponseDto, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        let (active_comm, joined_relays, known_private) = {
+            let c_guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let joined_relays: Vec<String> =
+                c_guard.joined.iter().map(|c| c.relay_url.clone()).collect();
+            (c_guard.active(), joined_relays, c_guard.known_private_origins())
+        };
+        let priv_refs: Vec<&str> = known_private.iter().map(String::as_str).collect();
+        let public_relays_list = self.query_public_relays();
+        let is_revoked = self
+            .sync_tracker
+            .lock()
+            .map(|g| g.revoked_or_closed)
+            .unwrap_or(false);
+        let snapshot_entries = self.query_outbox_snapshot().entries;
+
+        if is_revoked
+            && snapshot_entries.iter().any(|e| {
+                e.origin_scope == RelayScope::LocalCommunity
+                    && e.origin_relay_url == active_comm.relay_url
+            })
+        {
+            return Err(
+                DomainError::new(ErrorCode::RelayMembershipDenied, "app-runtime", trace_id)
+                    .with_detail(
+                        "local outbox flush paused after relay revocation/CLOSED (NEVER rerouted to International relays)",
+                    ),
+            );
+        }
+
+        let mut flushed_count: u32 = 0;
+        let mut dropped_rejected_count: u32 = 0;
+
+        for entry in snapshot_entries {
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+            match entry.origin_scope {
+                RelayScope::LocalCommunity => {
+                    if entry.origin_relay_url != active_comm.relay_url {
+                        // Park legitimate entries belonging to another joined community safely!
+                        if joined_relays.contains(&entry.origin_relay_url) {
+                            continue;
+                        }
+                        // Unknown/cross-scope origin_relay_url -> verify fails closed (`NEG-01`), drop with 0 frames sent!
+                        let _ = OutboxStore::verify_entry_before_flush(
+                            &entry,
+                            RelayScope::LocalCommunity,
+                            &active_comm.relay_url,
+                            &priv_refs,
+                            trace_id,
+                        );
+                        if let Ok(mut ob) = self.outbox.lock() {
+                            ob.remove_by_event_id(&entry.event.id);
+                        }
+                        dropped_rejected_count = dropped_rejected_count.saturating_add(1);
+                        continue;
+                    }
+
+                    if let Err(err) = OutboxStore::verify_entry_before_flush(
+                        &entry,
+                        RelayScope::LocalCommunity,
+                        &active_comm.relay_url,
+                        &priv_refs,
+                        trace_id,
+                    ) {
+                        if let Ok(mut ob) = self.outbox.lock() {
+                            ob.remove_by_event_id(&entry.event.id);
+                        }
+                        if let Ok(mut tr) = self.sync_tracker.lock() {
+                            tr.last_error_code = Some(err.code.as_str().to_string());
+                        }
+                        dropped_rejected_count = dropped_rejected_count.saturating_add(1);
+                        continue;
+                    }
+
+                    let cancel_rx = self.cancel_tx.subscribe();
+                    let net = Arc::clone(&self.network);
+                    let relay_url = active_comm.relay_url.clone();
+                    let ev_clone = entry.event.clone();
+                    let signer = self.make_nip42_signer(trace_id);
+                    let tid = trace_id.to_string();
+                    let pub_res = self.run_async(trace_id, async move {
+                        net.publish_community_event(&relay_url, &ev_clone, signer, cancel_rx, &tid)
+                            .await
+                    });
+                    self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+                    match pub_res {
+                        Ok(res) if res.revoked_or_closed => {
+                            self.purge_private_media_if_configured();
+                            if let Ok(mut tr) = self.sync_tracker.lock() {
+                                tr.revoked_or_closed = true;
+                                tr.connectivity = SyncConnectivity::Disconnected;
+                                tr.last_error_code =
+                                    Some(ErrorCode::RelayMembershipDenied.as_str().to_string());
+                            }
+                            self.persist_outbox_state_if_configured(trace_id)?;
+                            return Err(DomainError::new(
+                                ErrorCode::RelayMembershipDenied,
+                                "app-runtime",
+                                trace_id,
+                            )
+                            .with_detail("community relay revoked membership during outbox flush"));
+                        }
+                        Ok(res) if res.accepted || res.message.to_ascii_lowercase().contains("duplicate") => {
+                            if let Ok(mut ob) = self.outbox.lock() {
+                                ob.remove_by_event_id(&entry.event.id);
+                            }
+                            flushed_count = flushed_count.saturating_add(1);
+                        }
+                        Ok(_) => {
+                            if let Ok(mut ob) = self.outbox.lock() {
+                                ob.remove_by_event_id(&entry.event.id);
+                            }
+                            dropped_rejected_count = dropped_rejected_count.saturating_add(1);
+                        }
+                        Err(err) => {
+                            if matches!(
+                                err.code,
+                                ErrorCode::RelayMembershipDenied | ErrorCode::RelayChannelAclDenied
+                            ) {
+                                self.purge_private_media_if_configured();
+                                if let Ok(mut tr) = self.sync_tracker.lock() {
+                                    tr.revoked_or_closed = true;
+                                    tr.connectivity = SyncConnectivity::Disconnected;
+                                    tr.last_error_code = Some(err.code.as_str().to_string());
+                                }
+                            } else if let Ok(mut tr) = self.sync_tracker.lock() {
+                                tr.connectivity = SyncConnectivity::Offline;
+                                tr.last_error_code = Some(err.code.as_str().to_string());
+                            }
+                            self.persist_outbox_state_if_configured(trace_id)?;
+                            return Err(err);
+                        }
+                    }
+                }
+                RelayScope::PublicInternational => {
+                    if let Err(err) = OutboxStore::verify_entry_before_flush(
+                        &entry,
+                        RelayScope::PublicInternational,
+                        &entry.origin_relay_url,
+                        &priv_refs,
+                        trace_id,
+                    ) {
+                        if let Ok(mut ob) = self.outbox.lock() {
+                            ob.remove_by_event_id(&entry.event.id);
+                        }
+                        if let Ok(mut tr) = self.sync_tracker.lock() {
+                            tr.last_error_code = Some(err.code.as_str().to_string());
+                        }
+                        dropped_rejected_count = dropped_rejected_count.saturating_add(1);
+                        continue;
+                    }
+                    if !public_relays_list.contains(&entry.origin_relay_url) {
+                        continue;
+                    }
+
+                    let cancel_rx = self.cancel_tx.subscribe();
+                    let net = Arc::clone(&self.network);
+                    let target_pub = entry.origin_relay_url.clone();
+                    let ev_clone = entry.event.clone();
+                    let known_priv_owned = known_private.clone();
+                    let tid = trace_id.to_string();
+                    let pub_res = self.run_async(trace_id, async move {
+                        net.publish_public_event(
+                            &target_pub,
+                            &ev_clone,
+                            &known_priv_owned,
+                            cancel_rx,
+                            &tid,
+                        )
+                        .await
+                    });
+                    self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+                    match pub_res {
+                        Ok((accepted, msg)) => {
+                            if let Ok(mut ob) = self.outbox.lock() {
+                                ob.remove_by_event_id(&entry.event.id);
+                            }
+                            if accepted || msg.to_ascii_lowercase().contains("duplicate") {
+                                flushed_count = flushed_count.saturating_add(1);
+                            } else {
+                                dropped_rejected_count = dropped_rejected_count.saturating_add(1);
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut tr) = self.sync_tracker.lock() {
+                                tr.last_error_code = Some(err.code.as_str().to_string());
+                            }
+                            self.persist_outbox_state_if_configured(trace_id)?;
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+        self.persist_outbox_state_if_configured(trace_id)?;
+        let remaining_count = self
+            .outbox
+            .lock()
+            .map(|g| u32::try_from(g.len()).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+        Ok(FlushOutboxResponseDto {
+            flushed_count,
+            remaining_count,
+            dropped_rejected_count,
+        })
+    }
+
+    fn sync_active_community_inner(
+        &self,
+        include_public_international: bool,
+        flush_outbox_first: bool,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+
+        if let Ok(mut tr) = self.sync_tracker.lock() {
+            tr.connectivity = SyncConnectivity::Syncing;
+        }
+
+        let mut flushed_outbox_count: u32 = 0;
+        if flush_outbox_first {
+            let flush_res = self.flush_outbox_with_epoch(epoch, trace_id)?;
+            flushed_outbox_count = flush_res.flushed_count;
+        }
+
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        let since_comm = self
+            .sync_cursors
+            .lock()
+            .ok()
+            .and_then(|g| g.cursors_by_relay.get(&active_comm.relay_url).copied());
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let relay_url = active_comm.relay_url.clone();
+        let signer = self.make_nip42_signer(trace_id);
+        let tid = trace_id.to_string();
+        let comm_batch = match self.run_async(trace_id, async move {
+            net.sync_community_relay(&relay_url, since_comm, signer, cancel_rx, &tid)
+                .await
+        }) {
+            Ok(b) => b,
+            Err(err) => {
+                if self.session_epoch.load(Ordering::SeqCst) == epoch {
+                    if matches!(
+                        err.code,
+                        ErrorCode::RelayMembershipDenied | ErrorCode::RelayChannelAclDenied
+                    ) {
+                        self.purge_private_media_if_configured();
+                        if let Ok(mut tr) = self.sync_tracker.lock() {
+                            tr.revoked_or_closed = true;
+                            tr.connectivity = SyncConnectivity::Disconnected;
+                            tr.last_error_code = Some(err.code.as_str().to_string());
+                        }
+                    } else if let Ok(mut tr) = self.sync_tracker.lock() {
+                        tr.connectivity = SyncConnectivity::Offline;
+                        tr.last_error_code = Some(err.code.as_str().to_string());
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+        if comm_batch.revoked_or_closed {
+            // SEC-M22-SPEC-03 / NEG-13: Immediate teardown + B-1 cache purge + pause local outbox!
+            self.purge_private_media_if_configured();
+            if let Ok(mut tr) = self.sync_tracker.lock() {
+                tr.revoked_or_closed = true;
+                tr.connectivity = SyncConnectivity::Disconnected;
+                tr.last_error_code = Some(ErrorCode::RelayChannelAclDenied.as_str().to_string());
+            }
+            return Err(
+                DomainError::new(ErrorCode::RelayChannelAclDenied, "app-runtime", trace_id)
+                    .with_detail("community relay issued CLOSED; session disconnected and B-1 cache purged"),
+            );
+        }
+
+        let now_unix = self.security.now_unix();
+        let mut valid_comm_events = Vec::new();
+        let mut valid_comm_timestamps = Vec::new();
+        for ev in comm_batch.events {
+            if validate_inbound_synced_event(RelayScope::LocalCommunity, &ev, now_unix, trace_id)
+                .is_ok()
+            {
+                valid_comm_timestamps.push(ev.created_at);
+                valid_comm_events.push(ev);
+            }
+        }
+
+        // Optional International NIP-65 pull (strictly isolated from LocalCommunity!)
+        let mut valid_pub_batches: Vec<(String, Vec<NostrEventEnvelope>, Vec<i64>)> = Vec::new();
+        if include_public_international {
+            let known_priv = self.known_private_origins_snapshot();
+            let priv_refs: Vec<&str> = known_priv.iter().map(String::as_str).collect();
+            let pub_relays =
+                validate_public_relay_list(&self.query_public_relays(), &priv_refs, trace_id)?;
+            for pub_url in pub_relays {
+                self.ensure_epoch_unchanged(epoch, trace_id)?;
+                let pub_since = self
+                    .sync_cursors
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.cursors_by_relay.get(&pub_url).copied());
+                let c_rx = self.cancel_tx.subscribe();
+                let n = Arc::clone(&self.network);
+                let p_url = pub_url.clone();
+                let p_tid = trace_id.to_string();
+                if let Ok(raw_pub_events) = self.run_async(trace_id, async move {
+                    n.sync_public_relay(&p_url, pub_since, c_rx, &p_tid).await
+                }) {
+                    let mut p_valid = Vec::new();
+                    let mut p_ts = Vec::new();
+                    for ev in raw_pub_events {
+                        if validate_inbound_synced_event(
+                            RelayScope::PublicInternational,
+                            &ev,
+                            now_unix,
+                            trace_id,
+                        )
+                        .is_ok()
+                        {
+                            p_ts.push(ev.created_at);
+                            p_valid.push(ev);
+                        }
+                    }
+                    valid_pub_batches.push((pub_url, p_valid, p_ts));
+                }
+            }
+        }
+
+        // SEC-M22-SPEC-04: Re-verify session_epoch strictly BEFORE committing pulled events or cursors!
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        let mut pulled_community_events: u32 = 0;
+        for ev in valid_comm_events {
+            if self.push_feed_event_bounded(RelayScope::LocalCommunity, ev, trace_id)? {
+                pulled_community_events = pulled_community_events.saturating_add(1);
+            }
+        }
+        let mut pulled_public_events: u32 = 0;
+        for (pub_url, p_events, p_ts) in valid_pub_batches {
+            for ev in p_events {
+                if self.push_feed_event_bounded(RelayScope::PublicInternational, ev, trace_id)? {
+                    pulled_public_events = pulled_public_events.saturating_add(1);
+                }
+            }
+            if let Ok(mut cur_guard) = self.sync_cursors.lock() {
+                let current = cur_guard.cursors_by_relay.get(&pub_url).copied();
+                if let Some(next_since) = compute_clamped_next_cursor(current, &p_ts, now_unix) {
+                    cur_guard.cursors_by_relay.insert(pub_url, next_since);
+                }
+            }
+        }
+
+        if let Ok(mut cur_guard) = self.sync_cursors.lock() {
+            let current = cur_guard
+                .cursors_by_relay
+                .get(&active_comm.relay_url)
+                .copied();
+            if let Some(next_since) =
+                compute_clamped_next_cursor(current, &valid_comm_timestamps, now_unix)
+            {
+                cur_guard
+                    .cursors_by_relay
+                    .insert(active_comm.relay_url.clone(), next_since);
+            }
+        }
+        if let Ok(mut tr) = self.sync_tracker.lock() {
+            tr.connectivity = SyncConnectivity::Online;
+            tr.last_sync_unix = Some(now_unix);
+            tr.revoked_or_closed = false;
+            tr.last_error_code = None;
+        }
+        self.persist_sync_cursors_if_configured(trace_id)?;
+
+        let resp = SyncActiveCommunityResponseDto {
+            status: self.build_sync_status_dto(),
+            pulled_community_events,
+            pulled_public_events,
+            flushed_outbox_count,
+        };
+        serde_json::to_string(&resp).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode SyncActiveCommunityResponseDto JSON")
+        })
+    }
+
+    fn upload_blossom_image_file_inner(
+        &self,
+        staged_file_path: &str,
+        mime: &str,
+        storage_class: Option<MediaClass>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        if self.security.is_web_surface() {
+            return Err(
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    .with_detail("Web Companion forbids native staged media uploads"),
+            );
+        }
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let root = self.storage_root_dir_opt().ok_or_else(|| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("native storage must be configured before Blossom media operations")
+        })?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+
+        let effective_class = storage_class.unwrap_or(MediaClass::ClassB1);
+        if effective_class == MediaClass::ClassB2 {
+            return Err(
+                DomainError::new(ErrorCode::BlossomMimeRejected, "app-runtime", trace_id)
+                    .with_detail("Class B-2 is not permitted on plaintext Blossom image upload"),
+            );
+        }
+
+        // SEC-M22-04: Validate staged path strictly inside `<root>/media_staging/` & wrap immediately in RAII unlink guard!
+        let validated_path = validate_staged_file_path(&root, staged_file_path, trace_id)?;
+        let _cleanup_guard = StagingFileCleanupGuard::new(validated_path.clone());
+
+        let raw_bytes = read_bounded_staged_file(&validated_path, trace_id)?;
+        let norm_mime = mime.trim().to_ascii_lowercase();
+        if !matches!(norm_mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
+            return Err(
+                DomainError::new(ErrorCode::BlossomMimeRejected, "app-runtime", trace_id)
+                    .with_detail("Blossom image upload accepts only image/jpeg, image/png, or image/webp"),
+            );
+        }
+
+        // Structural EXIF/GPS/XMP/IPTC/comment/trailing-polyglot strip strictly BEFORE hashing!
+        let stripped = strip_image_metadata_strict(&raw_bytes, &norm_mime, trace_id)?;
+        let sha256 = sha256_hex(&stripped.bytes);
+
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        let blossom_host = validate_blossom_origin_for_https(
+            &active_comm.blossom_url,
+            ErrorCode::BlossomOriginInsecure,
+            trace_id,
+        )?;
+        let canonical_blossom_origin = format!("https://{blossom_host}");
+
+        // OPS-M22-03: Sign X-Nostr-Auth (kind:27235) strictly AFTER strip + hash so created_at stays within ±60s!
+        let upload_u_url = format!("{canonical_blossom_origin}/blossom/upload");
+        let auth_json = self.sign_nip98_http_auth_json(
+            "PUT",
+            &upload_u_url,
+            Some(&sha256),
+            true,
+            trace_id,
+        )?;
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let origin_owned = canonical_blossom_origin.clone();
+        let mime_owned = norm_mime.clone();
+        let bytes_owned = stripped.bytes;
+        let sha_owned = sha256.clone();
+        let tid = trace_id.to_string();
+
+        let wire = self.run_async(trace_id, async move {
+            net.upload_blossom(
+                &origin_owned,
+                effective_class,
+                &mime_owned,
+                &bytes_owned,
+                &sha_owned,
+                &auth_json,
+                cancel_rx,
+                &tid,
+            )
+            .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        if wire.sha256 != sha256 {
+            return Err(
+                DomainError::new(ErrorCode::BlossomHashMismatch, "app-runtime", trace_id)
+                    .with_detail("Blossom server returned mismatched SHA-256"),
+            );
+        }
+
+        let resp = UploadBlossomImageResponseDto {
+            full_url: format!("{canonical_blossom_origin}/blossom/{sha256}"),
+            sha256: wire.sha256,
+            blossom_url: canonical_blossom_origin,
+            mime: wire.mime,
+            size_bytes: wire.size_bytes,
+            storage_class: wire.storage_class,
+            scan_status: wire.scan_status,
+        };
+        serde_json::to_string(&resp).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode UploadBlossomImageResponseDto JSON")
+        })
+    }
+
+    fn fetch_blossom_image_file_inner(
+        &self,
+        sha256: &str,
+        storage_class: MediaClass,
+        blossom_url: Option<&str>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        if self.security.is_web_surface() {
+            return Err(
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    .with_detail("Web Companion forbids native media cache writes"),
+            );
+        }
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let root = self.storage_root_dir_opt().ok_or_else(|| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("native storage must be configured before Blossom media operations")
+        })?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+
+        if !is_canonical_hex64(sha256) {
+            return Err(
+                DomainError::new(ErrorCode::BlossomHashMismatch, "app-runtime", trace_id)
+                    .with_detail("Blossom sha256 must be canonical 64-char lowercase hex"),
+            );
+        }
+
+        let (active_comm, joined_blossom_origins) = {
+            let c_guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let origins: Vec<String> = c_guard
+                .joined
+                .iter()
+                .map(|c| c.blossom_url.clone())
+                .collect();
+            (c_guard.active(), origins)
+        };
+        let active_host = validate_blossom_origin_for_https(
+            &active_comm.blossom_url,
+            ErrorCode::BlossomSsrfBlocked,
+            trace_id,
+        )?;
+        let active_origin = format!("https://{active_host}");
+
+        let (target_origin, auth_json_opt) = match storage_class {
+            MediaClass::ClassB1 => {
+                // SEC-M22-SPEC-02: FORBID arbitrary blossom_url overrides on Class B-1!
+                if let Some(raw_ov) = blossom_url.map(str::trim).filter(|s| !s.is_empty()) {
+                    let ov_host = validate_blossom_origin_for_https(
+                        raw_ov,
+                        ErrorCode::BlossomSsrfBlocked,
+                        trace_id,
+                    )?;
+                    let ov_origin = format!("https://{ov_host}");
+                    if ov_origin != active_origin {
+                        return Err(DomainError::new(
+                            ErrorCode::BlossomSsrfBlocked,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail(
+                            "Class B-1 Blossom download strictly forbids overriding active community blossom_url",
+                        ));
+                    }
+                }
+                let get_u_url = format!("{active_origin}/blossom/{sha256}");
+                let auth_json =
+                    self.sign_nip98_http_auth_json("GET", &get_u_url, None, false, trace_id)?;
+                (active_origin, Some(auth_json))
+            }
+            MediaClass::ClassA => {
+                // SEC-M22-SPEC-02: Restrict unauth Class A strictly to verified joined-community Blossom origins!
+                let target = match blossom_url.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw_ov) => {
+                        let ov_host = validate_blossom_origin_for_https(
+                            raw_ov,
+                            ErrorCode::BlossomSsrfBlocked,
+                            trace_id,
+                        )?;
+                        format!("https://{ov_host}")
+                    }
+                    None => active_origin,
+                };
+                if !joined_blossom_origins
+                    .iter()
+                    .any(|o| o.eq_ignore_ascii_case(&target))
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::BlossomSsrfBlocked,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail(
+                        "Class A Blossom download restricted strictly to verified joined-community Blossom origins",
+                    ));
+                }
+                (target, None)
+            }
+            MediaClass::ClassB2 => {
+                return Err(
+                    DomainError::new(ErrorCode::BlossomMimeRejected, "app-runtime", trace_id)
+                        .with_detail("Class B-2 is not permitted on plaintext Blossom image download"),
+                );
+            }
+        };
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let origin_owned = target_origin.clone();
+        let sha_owned = sha256.to_string();
+        let tid = trace_id.to_string();
+        let fetched = self.run_async(trace_id, async move {
+            net.fetch_blossom(
+                &origin_owned,
+                &sha_owned,
+                storage_class,
+                auth_json_opt.as_deref(),
+                cancel_rx,
+                &tid,
+            )
+            .await
+        })?;
+
+        // Defense-in-depth SHA-256 + image magic-byte check BEFORE atomic 0600 cache write!
+        if sha256_hex(&fetched.bytes) != sha256 {
+            return Err(
+                DomainError::new(ErrorCode::BlossomHashMismatch, "app-runtime", trace_id)
+                    .with_detail("downloaded Blossom bytes failed SHA-256 integrity check"),
+            );
+        }
+        let verified_mime = detect_image_magic_mime(&fetched.bytes, trace_id)?;
+
+        // SEC-M22-SPEC-04: Re-verify session_epoch BEFORE writing to disk cache!
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        let cached_path =
+            write_cached_media_atomic(&root, storage_class, sha256, &fetched.bytes, trace_id)?;
+
+        let resp = FetchBlossomImageResponseDto {
+            sha256: sha256.to_string(),
+            cached_file_path: cached_path.to_string_lossy().to_string(),
+            mime: verified_mime.to_string(),
+            size_bytes: fetched.bytes.len() as u64,
+            storage_class,
+        };
+        serde_json::to_string(&resp).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode FetchBlossomImageResponseDto JSON")
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

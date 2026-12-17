@@ -32,6 +32,7 @@ class SettingsTabBody extends StatelessWidget {
     this.activeCommunity,
     this.isWebSurface = false,
     this.onLockAndWipeWebSession,
+    this.onLockAppRequested,
   });
 
   final HomeSnapshot snapshot;
@@ -49,6 +50,7 @@ class SettingsTabBody extends StatelessWidget {
   final CommunitySummaryModel? activeCommunity;
   final bool isWebSurface;
   final VoidCallback? onLockAndWipeWebSession;
+  final VoidCallback? onLockAppRequested;
 
   @override
   Widget build(BuildContext context) {
@@ -361,6 +363,80 @@ class SettingsTabBody extends StatelessWidget {
             snapshot: snapshot,
             isWebSurface: isWebSurface,
             onStateChanged: onStateChanged,
+          ),
+        ],
+
+        // Native In-App Lock & Session Wipe Card (`ARCH-M2S2-001` §3, `CR-M21-N4(b)`)
+        if (!isWebSurface && onLockAppRequested != null) ...<Widget>[
+          const SizedBox(height: 12),
+          BorderlessCard(
+            key: const Key('settings_native_lock_card'),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.statusDangerTint,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Icon(
+                        Icons.lock_outline,
+                        size: 20,
+                        color: KijijiTokens.statusDanger,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            'Lock App',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.inkPrimary,
+                            ),
+                          ),
+                          SizedBox(height: 3),
+                          Text(
+                            'Clear active keys from memory now. Reopen anytime with your Spend PIN.',
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 1.35,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.tonalIcon(
+                    key: const Key('settings_lock_app_btn'),
+                    onPressed: onLockAppRequested,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: KijijiTokens.statusDangerTint,
+                      foregroundColor: KijijiTokens.statusDanger,
+                      minimumSize: const Size(double.infinity, 48),
+                    ),
+                    icon: const Icon(Icons.lock_outline, size: 18),
+                    label: const Text(
+                      'Lock App',
+                      style: TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ],
 

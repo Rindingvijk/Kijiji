@@ -1,7 +1,7 @@
 # Milestone 2 · Slice M2.2 — Live Relay, Blossom, NIP-11 & First-Launch Onboarding Contract
 
 - **Contract ID:** `ARCH-M2S2-001` (Round 2 — Pre-Code Security/QA/Ops Hardened)
-- **Status:** Proposed (Pre-Code Architecture Gate — pending Round 2 sign-off)
+- **Status:** Implemented (4/4 Independent Gates PASS)
 - **Date:** 2026-12-17 | **Baseline:** Commit `8a3622a` (Slice M2.1 + Milestone 1B `c953f88`)
 - **Author:** `architect` | **Governing ADRs:** `ADR-0002`, `ADR-0003`, `ADR-0004`, `ADR-0005`, `ADR-0006` (`Accepted`)
 
@@ -84,7 +84,7 @@ Reuses the exact pure-Rust `httparse` + `tokio-rustls`/`ring`/`webpki-roots` + p
 | `fetch_blossom_image_file` | `sha256: String`, `storage_class: "A" \| "B-1"`, `blossom_url: String?` (forbidden override on `"B-1"`) | `{ "sha256": String, "cached_file_path": String, "mime": String, "size_bytes": u64, "storage_class": "A" \| "B-1" }` | `BLOSSOM_HASH_MISMATCH`, `BLOSSOM_HASH_DENYLISTED`, `BLOSSOM_MIME_REJECTED`, `BLOSSOM_SSRF_BLOCKED`, `MODERATION_SCAN_QUARANTINED`, `RELAY_AUTH_CHALLENGE_FAILED` |
 
 - **Worker Isolate, Full Barrier & Zero-String Secret Transfer (`SEC-M22-SPEC-04`, `QA-M22-03`):**
-  - Preserve ALL existing synchronous `AppRuntimeFacade` signatures (`lockAndWipeWebSession()`, synchronous `dispose()`, etc.) for `101/101` existing Flutter test compatibility; add `WalletOperationResult provisionNativeAccount(String pin)` plus `Future`-based M2.2 methods (`fetchCommunityNip11Preview`, `joinCommunityLive`, `syncActiveCommunity`, `flushOutbox`, `querySyncStatus`, `uploadBlossomImageFile`, `fetchBlossomImageFile`, `Future<void> disposeAndDrain()` — backed by zero-sleep `Future.value(...)` doubles in `FakeAppRuntimeFacade`).
+  - Preserve ALL existing synchronous `AppRuntimeFacade` signatures (`lockAndWipeWebSession()`, synchronous `dispose()`, and existing `RustFfiRuntimeFacade.provisionNativeAccount` for `101/101` backward compatibility); add `WalletOperationResult provisionSovereignAccount(String spendPin)` plus `Future`-based M2.2 methods (`fetchCommunityNip11Preview`, `joinCommunityLive`, `syncActiveCommunity`, `flushOutbox`, `querySyncStatus`, `uploadBlossomImageFile`, `fetchBlossomImageFile`, `Future<void> disposeAndDrain()` — backed by zero-sleep `Future.value(...)` doubles in `FakeAppRuntimeFacade`).
   - `RustFfiRuntimeFacade` executes M2.2 network commands off the UI thread on a single serialized worker `Isolate` (`@visibleForTesting` inline-executor option for headless host tests). `_inFlightFfiOps` + `_disposing` barrier MUST guard **BOTH** synchronous AND worker-Isolate FFI calls so `disposeAndDrain()` awaits `_inFlightFfiOps == 0` before calling `pca_runtime_drop(_handle)` (zero UAF!).
   - **Zero-String Secret Transport:** Secret-bearing commands (`join_community_live` with `invite_code`, plus PIN/passphrase/MSK) MUST NEVER cross `SendPort` as immutable Dart `String`s — encode into a mutable `Uint8List`, transfer via zero-copy `TransferableTypedData`, dispatch via `dispatchUtf8Bytes`, and zeroize `Uint8List.fillRange(0, len, 0)` in `finally`!
 
@@ -94,7 +94,7 @@ Reuses the exact pure-Rust `httparse` + `tokio-rustls`/`ring`/`webpki-roots` + p
 
 - **Strict Backward Compatibility:** Web (`isWeb == true`) and desktop/test hosts (`facadeOverride != null` or `!bootstrapResult.isNativeAndroidRuntime`) keep existing boot behavior verbatim (`101/101` existing Flutter tests pass with `0` regressions).
 - **Native Android First-Launch Onboarding (`!hasPersonalVault`):** Aligns 1:1 with `docs/design/MILESTONE_2_KIJIJI_UX_SPEC.md` Surface 1 exact widget keys (`kijiji_onboard_welcome`, `kijiji_onboard_spend_pin_input`, `kijiji_onboard_spend_pin_confirm_input`, `kijiji_onboard_spend_pin_confirm_btn`, `kijiji_onboard_create_btn`, `kijiji_onboard_scan_qr_btn`, `kijiji_onboard_enter_code_btn`, `kijiji_onboard_invite_error_banner`, `kijiji_onboard_preview_card`, `kijiji_backup_words_grid`, `kijiji_backup_quiz_step`, `kijiji_backup_flag_secure_badge`) and maps `DirectoryCard7Fields` directly onto the 7-field preview card (`name`, `welcome_summary`, `approx_member_count`, `verified_merchant_count`, `supported_languages`, `local_currency`, `public_classroom_preview_refs`).
-  1. **Welcome + Mandatory User-Chosen Spend PIN (`SEC-M22-07`):** Recommends 6 digits in copy; enforces `4..=12` ASCII digits (`core-custody`, `0` defaults) + confirmation match -> `provisionNativeAccount(pin)`.
+  1. **Welcome + Mandatory User-Chosen Spend PIN (`SEC-M22-07`):** Recommends 6 digits in copy; enforces `4..=12` ASCII digits (`core-custody`, `0` defaults) + confirmation match -> `provisionSovereignAccount(spendPin)`.
   2. **Join Community (`NEG-19`, `SEC-M22-SPEC-06`):** Empty Relay URL input (RFC 2606 `.example` placeholder only — zero hardcoded pilot URLs!). `nostr+community://` URI parser rejects non-`wss://`/`https://` schemes & userinfo, extracts `invite=` into a zeroized buffer, and clears the invite `TextEditingController` immediately on submit/dispose. Preview (`fetchCommunityNip11Preview`) -> verify 7-field card -> `joinCommunityLive(..., expectedBlossomUrl: preview.blossomUrl)`.
   3. **Decision A2 Backup Offer:** Complete 3-word quiz (`ACTIVE`) or skip to browse (`LOCKED_UNBACKED`) -> `SovereignCommunityApp`.
 - **Live Sync UX & In-App Lock/Re-Unlock (`CR-M21-N4(b)`, `QA-M22-03`):**

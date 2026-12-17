@@ -102,10 +102,16 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "nip42_sig",
             "nip98_auth",
             "auth_challenge",
+            "blossom_auth",
+            "x-nostr-auth",
+            "x_nostr_auth",
             "kind_22242",
             "kind_27235",
+            "kind_24242",
         ],
-    ) {
+    ) || k == "challenge"
+        || k.ends_with("_challenge")
+    {
         return Some(RedactionClass::Nip42OrNip98Auth);
     }
     if matches_any(
@@ -295,19 +301,31 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         push_unique(&mut matched, RedactionClass::SparkKeyShareOrRecoveryBundle);
     }
 
-    // Class 4: NIP-42 / NIP-98 raw auth envelopes & HTTP NIP-98 Authorization headers
+    // Class 4: NIP-42 / NIP-98 / Blossom BUD-11 raw auth envelopes, headers & challenges (`SEC-M22-08`)
     if contains_json_kind(&lower, "22242")
         || contains_json_kind(&lower, "27235")
+        || contains_json_kind(&lower, "24242")
+        || contains_kind_label(&lower, "22242")
+        || contains_kind_label(&lower, "27235")
+        || contains_kind_label(&lower, "24242")
         || lower.contains("authorization: nostr ")
         || lower.contains("authorization:nostr ")
+        || contains_key_value_marker(&lower, "x-nostr-auth")
+        || contains_key_value_marker(&lower, "x_nostr_auth")
+        || contains_key_value_marker(&lower, "blossom_auth")
+        || contains_key_value_marker(&lower, "nip42_challenge")
+        || contains_key_value_marker(&lower, "challenge")
     {
         push_unique(&mut matched, RedactionClass::Nip42OrNip98Auth);
     }
 
-    // Class 7: Invite / POS pairing URIs & raw pair_/del_/inv_/xfer_/pos_ tokens (`SEC-P4S4-03`, `SEC-P4S5-06`, `SEC-P4S6-SPEC-10`)
+    // Class 7: Invite / POS pairing URIs & raw pair_/del_/inv_/xfer_/pos_ tokens (`SEC-P4S4-03`, `SEC-P4S5-06`, `SEC-P4S6-SPEC-10`, `SEC-M22-08`)
     if (lower.contains("nostr+community://") && lower.contains("invite="))
         || lower.contains("pos_pair:")
         || lower.contains("invite_code=")
+        || contains_key_value_marker(&lower, "invite_code")
+        || contains_key_value_marker(&lower, "pairing_code")
+        || contains_key_value_marker(&lower, "delegation_token")
         || contains_hex_prefixed_token(&lower, "pair_", 16)
         || contains_hex_prefixed_token(&lower, "del_", 16)
         || contains_hex_prefixed_token(&lower, "inv_", 16)
@@ -416,6 +434,29 @@ fn contains_json_kind(lower: &str, kind_digits: &str) -> bool {
                 .get(after_idx)
                 .is_none_or(|b| !b.is_ascii_digit());
             if boundary_ok {
+                return true;
+            }
+            start = after_idx;
+        }
+    }
+    false
+}
+
+fn contains_kind_label(lower: &str, kind_digits: &str) -> bool {
+    let colon = format!("kind:{kind_digits}");
+    let colon_space = format!("kind: {kind_digits}");
+    let equals = format!("kind={kind_digits}");
+    for pat in [&colon, &colon_space, &equals] {
+        let mut start = 0usize;
+        while let Some(pos) = lower[start..].find(pat.as_str()) {
+            let abs = start + pos;
+            let before_ok = abs == 0 || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
+            let after_idx = abs + pat.len();
+            let after_ok = lower
+                .as_bytes()
+                .get(after_idx)
+                .is_none_or(|b| !b.is_ascii_digit());
+            if before_ok && after_ok {
                 return true;
             }
             start = after_idx;
@@ -1071,6 +1112,103 @@ mod tests {
             assert!(
                 !outcome.had_leak(),
                 "false positive on {benign:?}: {:?}",
+                outcome.matched_classes
+            );
+            assert_eq!(outcome.scrubbed, benign);
+        }
+    }
+
+    #[test]
+    fn slice_m22_sec_m22_08_redacts_json_nostr_auth_blossom_auth_json_invite_kind24242_and_challenge()
+    {
+        for (key, expected_class) in [
+            ("x-nostr-auth", RedactionClass::Nip42OrNip98Auth),
+            ("X-Nostr-Auth", RedactionClass::Nip42OrNip98Auth),
+            ("x_nostr_auth", RedactionClass::Nip42OrNip98Auth),
+            ("blossom_auth", RedactionClass::Nip42OrNip98Auth),
+            ("kind_24242", RedactionClass::Nip42OrNip98Auth),
+            ("challenge", RedactionClass::Nip42OrNip98Auth),
+            ("nip42_challenge", RedactionClass::Nip42OrNip98Auth),
+        ] {
+            assert_eq!(
+                classify_forbidden_key(key),
+                Some(expected_class),
+                "expected {expected_class:?} for key {key}"
+            );
+            let gate = RedactionGate::new();
+            let err = gate.emit(sample_record(key, "opaque")).unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+            assert!(gate.assert_zero_deny_list_leaks().is_ok());
+        }
+
+        let auth_decoys = [
+            r#"X-Nostr-Auth: {"id":"0123456789abcdef","pubkey":"deadbeef","created_at":1700000000,"kind":27235,"tags":[["method","PUT"]],"content":"","sig":"cafe1234"}"#,
+            r#"x-nostr-auth={"id":"abc","sig":"def"}"#,
+            r#"x_nostr_auth: {"id":"abc","sig":"def"}"#,
+            r#"blossom_auth={"id":"abc","kind":24242}"#,
+            r#"{"blossom_auth": "opaque-token"}"#,
+            r#"Authorization: Nostr eyJpZCI6ImFiYyJ9"#,
+            r#"{"kind":24242,"tags":[["t","upload"]]}"#,
+            r#"{"kind": 24242,"content":""}"#,
+            "signed event kind:24242 rejected",
+            "signed event kind:27235 rejected",
+            "signed event kind:22242 rejected",
+            "challenge=abcdef0123456789abcdef0123456789",
+            r#"{"challenge": "abcdef0123456789"}"#,
+            "nip42_challenge=abcdef0123456789abcdef0123456789",
+        ];
+        for decoy in auth_decoys {
+            let outcome = scrub_text_value(decoy);
+            assert!(outcome.had_leak(), "expected leak detection for {decoy}");
+            assert_eq!(outcome.scrubbed, REDACTED_TOKEN);
+            assert!(
+                outcome
+                    .matched_classes
+                    .contains(&RedactionClass::Nip42OrNip98Auth),
+                "expected Nip42OrNip98Auth for {decoy}, got {:?}",
+                outcome.matched_classes
+            );
+            let gate = RedactionGate::new();
+            let err = gate.emit(sample_record("detail", decoy)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+            assert!(gate.assert_zero_deny_list_leaks().is_ok());
+        }
+
+        let invite_decoys = [
+            r#"{"invite_code": "MY-CUSTOM-INVITE-99"}"#,
+            r#"{"invite_code":"inv_0123456789abcdef0123456789abcdef"}"#,
+            r#"POST /api/v1/admission/redeem body={"invite_code":"SECRET-CODE"}"#,
+            r#"{"pairing_code": "POS-998877"}"#,
+        ];
+        for decoy in invite_decoys {
+            let outcome = scrub_text_value(decoy);
+            assert!(outcome.had_leak(), "expected invite leak detection for {decoy}");
+            assert_eq!(outcome.scrubbed, REDACTED_TOKEN);
+            assert!(
+                outcome
+                    .matched_classes
+                    .contains(&RedactionClass::InviteOrPosPairingCode),
+                "expected InviteOrPosPairingCode for {decoy}, got {:?}",
+                outcome.matched_classes
+            );
+        }
+
+        // Benign sync/relay telemetry must avoid false positives
+        for benign in [
+            "relay_auth_challenge_failed",
+            "challenge_count=0",
+            "invite_code_status=rejected",
+            "blossom_status=clean",
+            "event kind:1 synced",
+            "event kind:30402 synced",
+            "connectivity=online pending_outbox_count=2",
+        ] {
+            let outcome = scrub_text_value(benign);
+            assert!(
+                !outcome.had_leak(),
+                "false positive on benign input {benign:?}: {:?}",
                 outcome.matched_classes
             );
             assert_eq!(outcome.scrubbed, benign);

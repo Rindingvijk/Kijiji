@@ -1,0 +1,412 @@
+//! Tier-1 Encrypted Offline Outbox, Sync Watermarks & Inbound Event Firewall (`ARCH-M2S2-001` §1.2, §1.4).
+//!
+//! Persists strictly inside the M2.1 encrypted SQLite `"app_state"` namespace (`0` new migrations,
+//! `0` plaintext on disk) under keys:
+//! - `"outbox_queue_v1"` (`<= 128` signed publishable events partitioned by `(origin_scope, origin_relay_url)`)
+//! - `"sync_cursors_v1"` (per-relay clamped `since` watermarks: `min(max_valid_created_at, clock.now_unix())`)
+//! - `"public_relays_v1"` (configured International `NIP-65` public relay URLs, validated port-443 public FQDNs)
+//!
+//! Enforces `SEC-M22-05`, `SEC-M22-SPEC-05`, and `NEG-01`:
+//! - Hard cap `MAX_OUTBOX_EVENTS = 128` (`ErrorCode::RelayRateLimited`).
+//! - Idempotent dedup by `event.id`.
+//! - Strict publishable kind allowlist (unconditionally bans `22242`, `27235`, `24242`, `4`, and all secret/auth kinds).
+//! - Pre-flush re-verification of `origin_scope == target_scope`, `origin_relay_url == target_relay_url`,
+//!   `validate_outbound_scope`, `PublicRelayGuard`, Zero-GPS, and BIP-340 signature.
+//! - Inbound validation of kind allowlist, `NIP-70` symmetry, Zero-GPS, BIP-340 signature, `<= 256` tags,
+//!   and future-skew drop (`created_at > clock.now_unix() + 600`).
+
+use adapter_relay_sync::{
+    extract_canonical_wss_host_port, PublicRelayGuard, MAX_INBOUND_EVENT_TAGS,
+};
+use core_custody::verify_nostr_event_signature;
+use core_protocol_engine::{
+    directory_and_gps::enforce_zero_gps_on_event, scope_firewall::validate_outbound_scope,
+};
+use core_types::{DomainError, ErrorCode, NostrEventEnvelope, RelayScope};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use zeroize::Zeroize;
+
+const MODULE_BOUNDARY: &str = "app-runtime::outbox";
+
+/// Encrypted `"app_state"` key storing queued signed outbound Nostr events (`SEC-M22-05`).
+pub const APP_STATE_KEY_OUTBOX_QUEUE: &str = "outbox_queue_v1";
+/// Encrypted `"app_state"` key storing per-relay clamped sync cursors (`SEC-M22-SPEC-05`).
+pub const APP_STATE_KEY_SYNC_CURSORS: &str = "sync_cursors_v1";
+/// Encrypted `"app_state"` key storing configured International `NIP-65` public relays.
+pub const APP_STATE_KEY_PUBLIC_RELAYS: &str = "public_relays_v1";
+
+/// Maximum queued offline outbox events before fail-closed `RelayRateLimited` (`SEC-M22-05`).
+pub const MAX_OUTBOX_EVENTS: usize = 128;
+/// Maximum accepted future clock skew for inbound event timestamps & sync watermarks (`600 s`).
+pub const MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS: i64 = 600;
+/// Hard LRU cap on feed events held in volatile session RAM (`SEC-M22-SPEC-05`).
+pub const MAX_FEED_EVENTS_IN_RAM: usize = 500;
+/// Maximum configured public International `NIP-65` relays.
+pub const MAX_PUBLIC_RELAYS: usize = 8;
+
+/// Strict allowlist of publishable & syncable Nostr event kinds per scope (`SEC-M22-05`, `SEC-M22-SPEC-05`).
+/// Explicitly bans ephemeral/auth kinds (`22242`, `27235`, `24242`) and legacy `NIP-04` (`kind:4`) everywhere!
+#[must_use]
+pub const fn is_allowed_sync_or_outbox_kind(scope: RelayScope, kind: u16) -> bool {
+    if matches!(kind, 4 | 22242 | 27235 | 24242) {
+        return false;
+    }
+    match scope {
+        RelayScope::LocalCommunity => matches!(
+            kind,
+            0 | 1 | 7 | 1059 | 9735 | 30023 | 30402 | 31922 | 31923
+        ),
+        RelayScope::PublicInternational => matches!(kind, 0 | 1 | 7 | 9735),
+    }
+}
+
+/// Validates an inbound event pulled from a live relay before admitting it into RAM feed or advancing cursors
+/// (`SEC-M22-SPEC-05`):
+/// 1. Hard-bans `kind:4` (`RelayNip04Forbidden`) and non-allowlisted kinds (`RelayKindUnsupported`).
+/// 2. Enforces `<= 256` tags (`RelayRateLimited`).
+/// 3. Enforces `NIP-70` / scope symmetry (`PublicInternational` forbids `["-"]`; `LocalCommunity` requires `["-"]` on non-`9735`).
+/// 4. Enforces Zero-GPS (`ZeroGpsViolation`).
+/// 5. Verifies real BIP-340 Schnorr signature (`verify_nostr_event_signature`).
+/// 6. Drops future-skewed events with `created_at > now_unix + 600` (`RelayRateLimited`).
+pub fn validate_inbound_synced_event(
+    scope: RelayScope,
+    event: &NostrEventEnvelope,
+    now_unix: i64,
+    trace_id: &str,
+) -> Result<(), DomainError> {
+    if event.kind == 4 {
+        return Err(
+            DomainError::new(ErrorCode::RelayNip04Forbidden, MODULE_BOUNDARY, trace_id)
+                .with_detail("inbound legacy NIP-04 kind:4 is unconditionally forbidden"),
+        );
+    }
+    if !is_allowed_sync_or_outbox_kind(scope, event.kind) {
+        return Err(
+            DomainError::new(ErrorCode::RelayKindUnsupported, MODULE_BOUNDARY, trace_id)
+                .with_detail("inbound event kind is not allowlisted for target scope"),
+        );
+    }
+    if event.tags.len() > MAX_INBOUND_EVENT_TAGS {
+        return Err(
+            DomainError::new(ErrorCode::RelayRateLimited, MODULE_BOUNDARY, trace_id)
+                .with_detail("inbound event exceeded 256-tag cap"),
+        );
+    }
+
+    let has_any_dash_tag = event
+        .tags
+        .iter()
+        .any(|t| t.first().map(String::as_str) == Some("-"));
+    match scope {
+        RelayScope::PublicInternational => {
+            if has_any_dash_tag || event.first_tag_value("h").is_some() {
+                return Err(DomainError::new(
+                    ErrorCode::RelayScopeLeakBlocked,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("NIP-70 or community channel tag forbidden on PublicInternational"));
+            }
+        }
+        RelayScope::LocalCommunity => {
+            if event.kind != 9735 && !event.has_nip70_protected_tag() {
+                return Err(DomainError::new(
+                    ErrorCode::RelayScopeLeakBlocked,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("LocalCommunity non-zap event missing mandatory NIP-70 ['-'] tag"));
+            }
+        }
+    }
+
+    enforce_zero_gps_on_event(event, trace_id)?;
+    verify_nostr_event_signature(event, trace_id)?;
+
+    if event.created_at > now_unix.saturating_add(MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS) {
+        return Err(
+            DomainError::new(ErrorCode::RelayRateLimited, MODULE_BOUNDARY, trace_id)
+                .with_detail("inbound event created_at exceeded now + 600s future-skew bound"),
+        );
+    }
+
+    Ok(())
+}
+
+/// Partitioned signed outbound event persisted inside encrypted `"app_state"/"outbox_queue_v1"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboxEntry {
+    pub origin_scope: RelayScope,
+    pub origin_relay_url: String,
+    pub event: NostrEventEnvelope,
+    pub enqueued_at_unix: i64,
+}
+
+impl OutboxEntry {
+    pub fn zeroize_fields(&mut self) {
+        self.origin_relay_url.zeroize();
+        self.enqueued_at_unix = 0;
+        self.event.id.zeroize();
+        self.event.pubkey.zeroize();
+        self.event.created_at = 0;
+        self.event.kind = 0;
+        for tag in &mut self.event.tags {
+            for item in tag.iter_mut() {
+                item.zeroize();
+            }
+        }
+        self.event.tags.clear();
+        self.event.content.zeroize();
+        self.event.sig.zeroize();
+    }
+}
+
+/// Durable encrypted `"outbox_queue_v1"` container.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedOutboxQueue {
+    pub entries: Vec<OutboxEntry>,
+}
+
+/// Durable encrypted `"sync_cursors_v1"` container (`canonical_relay_url -> clamped since unix`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedSyncCursors {
+    pub cursors_by_relay: BTreeMap<String, i64>,
+}
+
+/// Durable encrypted `"public_relays_v1"` container (`NIP-65` International relay URLs).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedPublicRelays {
+    pub relay_urls: Vec<String>,
+}
+
+/// In-memory synchronized view of the encrypted offline outbox queue (`SEC-M22-05`).
+#[derive(Debug, Default)]
+pub struct OutboxStore {
+    entries: Vec<OutboxEntry>,
+}
+
+impl OutboxStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> PersistedOutboxQueue {
+        PersistedOutboxQueue {
+            entries: self.entries.clone(),
+        }
+    }
+
+    /// Hydrates an encrypted `"outbox_queue_v1"` payload validating bounded size (`<= 128`).
+    pub fn hydrate(
+        &mut self,
+        persisted: PersistedOutboxQueue,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        if persisted.entries.len() > MAX_OUTBOX_EVENTS {
+            return Err(
+                DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("persisted outbox_queue_v1 exceeded 128-event ceiling"),
+            );
+        }
+        self.zeroize_and_clear();
+        self.entries = persisted.entries;
+        Ok(())
+    }
+
+    /// Enqueues a signed publishable event partitioned by `(origin_scope, origin_relay_url)`:
+    /// - Rejects `kind:4` (`RelayNip04Forbidden`), auth kinds `22242`/`27235`/`24242` and non-allowlisted kinds (`RelayKindUnsupported`).
+    /// - Enforces scope firewall, Zero-GPS, and BIP-340 Schnorr signature.
+    /// - Deduplicates idempotently by `event.id` (`Ok(false)` when already queued).
+    /// - Enforces hard cap `MAX_OUTBOX_EVENTS = 128` (`ErrorCode::RelayRateLimited`).
+    pub fn enqueue(
+        &mut self,
+        entry: OutboxEntry,
+        known_private_origins: &[&str],
+        trace_id: &str,
+    ) -> Result<bool, DomainError> {
+        Self::verify_entry_before_flush(
+            &entry,
+            entry.origin_scope,
+            &entry.origin_relay_url,
+            known_private_origins,
+            trace_id,
+        )?;
+
+        if self.entries.iter().any(|e| e.event.id == entry.event.id) {
+            return Ok(false);
+        }
+        if self.entries.len() >= MAX_OUTBOX_EVENTS {
+            return Err(
+                DomainError::new(ErrorCode::RelayRateLimited, MODULE_BOUNDARY, trace_id)
+                    .with_detail("offline outbox cap of 128 events reached"),
+            );
+        }
+        self.entries.push(entry);
+        Ok(true)
+    }
+
+    /// Re-verifies EVERY security invariant immediately before transmitting an outbox item (`SEC-M22-05`, `NEG-01`):
+    /// - Exact `origin_scope == target_scope` & `origin_relay_url == target_relay_url`
+    /// - Strict kind allowlist (`4`/`22242`/`27235`/`24242` banned)
+    /// - `validate_outbound_scope` + `PublicRelayGuard` (for `PublicInternational`)
+    /// - Zero-GPS & BIP-340 Schnorr signature verification
+    pub fn verify_entry_before_flush(
+        entry: &OutboxEntry,
+        target_scope: RelayScope,
+        target_relay_url: &str,
+        known_private_origins: &[&str],
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        if entry.event.kind == 4 {
+            return Err(
+                DomainError::new(ErrorCode::RelayNip04Forbidden, MODULE_BOUNDARY, trace_id)
+                    .with_detail("legacy NIP-04 kind:4 forbidden in outbox"),
+            );
+        }
+        if !is_allowed_sync_or_outbox_kind(target_scope, entry.event.kind) {
+            return Err(
+                DomainError::new(ErrorCode::RelayKindUnsupported, MODULE_BOUNDARY, trace_id)
+                    .with_detail("event kind is forbidden in outbox (ephemeral/auth/unsupported)"),
+            );
+        }
+        if entry.origin_scope != target_scope || entry.origin_relay_url != target_relay_url {
+            return Err(DomainError::new(
+                ErrorCode::RelayScopeLeakBlocked,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("outbox entry origin_scope or origin_relay_url mismatches target relay"));
+        }
+
+        let _ = extract_canonical_wss_host_port(target_relay_url, trace_id)?;
+        validate_outbound_scope(
+            &entry.event,
+            entry.origin_scope,
+            target_scope,
+            known_private_origins,
+            trace_id,
+        )?;
+        if target_scope == RelayScope::PublicInternational {
+            PublicRelayGuard::validate_before_public_publish(
+                &entry.event,
+                entry.origin_scope,
+                known_private_origins,
+                target_relay_url,
+                trace_id,
+            )?;
+        }
+        enforce_zero_gps_on_event(&entry.event, trace_id)?;
+        verify_nostr_event_signature(&entry.event, trace_id)?;
+        Ok(())
+    }
+
+    /// Removes a flushed or rejected event from RAM outbox by `event_id` (zeroizing its memory).
+    pub fn remove_by_event_id(&mut self, event_id: &str) -> bool {
+        if let Some(pos) = self.entries.iter().position(|e| e.event.id == event_id) {
+            let mut removed = self.entries.remove(pos);
+            removed.zeroize_fields();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Zeroizes and clears volatile RAM outbox entries (used on `LockAndWipeSession` while encrypted
+    /// `"app_state"/"outbox_queue_v1"` remains preserved on disk).
+    pub fn zeroize_and_clear(&mut self) {
+        for entry in &mut self.entries {
+            entry.zeroize_fields();
+        }
+        self.entries.clear();
+    }
+}
+
+/// Computes the clamped next `since` watermark for a relay (`SEC-M22-SPEC-05`):
+/// - Ignores any timestamp `> now_unix + 600` (future-timestamp cursor-poisoning defense!).
+/// - Clamps result strictly to `min(max_valid_created_at, now_unix)` and never regresses backward.
+#[must_use]
+pub fn compute_clamped_next_cursor(
+    current_since: Option<i64>,
+    event_timestamps: &[i64],
+    now_unix: i64,
+) -> Option<i64> {
+    let max_allowed = now_unix.saturating_add(MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS);
+    let max_valid = event_timestamps
+        .iter()
+        .copied()
+        .filter(|&ts| ts <= max_allowed)
+        .max();
+    match (current_since, max_valid) {
+        (Some(cur), Some(ts)) => Some(cur.max(ts.min(now_unix))),
+        (None, Some(ts)) => Some(ts.min(now_unix)),
+        (cur, None) => cur,
+    }
+}
+
+/// Validates a persisted or configured `PersistedPublicRelays` list (`port == 443`, public FQDNs,
+/// zero private community relay collisions, `<= MAX_PUBLIC_RELAYS`).
+pub fn validate_public_relay_list(
+    relays: &[String],
+    known_private_origins: &[&str],
+    trace_id: &str,
+) -> Result<Vec<String>, DomainError> {
+    if relays.len() > MAX_PUBLIC_RELAYS {
+        return Err(
+            DomainError::new(ErrorCode::RelayRateLimited, MODULE_BOUNDARY, trace_id)
+                .with_detail("configured public_relays_v1 exceeds maximum of 8 relays"),
+        );
+    }
+    let private_hosts: Vec<String> = known_private_origins
+        .iter()
+        .filter_map(|u| {
+            let trimmed = u.trim();
+            if trimmed.starts_with("wss://") {
+                extract_canonical_wss_host_port(trimmed, trace_id)
+                    .ok()
+                    .map(|(h, _)| h)
+            } else if let Some(rest) = trimmed.strip_prefix("https://") {
+                rest.split('/')
+                    .next()
+                    .map(|h| h.split(':').next().unwrap_or(h).to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut clean = Vec::with_capacity(relays.len());
+    for raw in relays {
+        let (canonical, host, _port) = adapter_relay_sync::validate_public_wss_url(raw, trace_id)?;
+        if private_hosts.iter().any(|ph| ph == &host) {
+            return Err(DomainError::new(
+                ErrorCode::RelayScopeLeakBlocked,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("private community host forbidden inside public_relays_v1"));
+        }
+        if !clean.contains(&canonical) {
+            clean.push(canonical);
+        }
+    }
+    Ok(clean)
+}

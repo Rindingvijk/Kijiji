@@ -12,18 +12,23 @@
 //! - `publish_local_event` enforces an absolute deadline so continuous `NOTICE`/`EVENT` frames cannot stall it,
 //!   and inbound `EVENT` frames undergo real BIP-340 Schnorr signature verification!
 
+pub mod http_client;
+
 use core_custody::{verify_nostr_event_signature, SeparatedKeyVault};
 use core_protocol_engine::{
-    nip42::canonicalize_wss_relay_url, scope_firewall::validate_outbound_scope,
+    handles_and_profiles::has_forbidden_control_or_bidi,
+    nip42::canonicalize_wss_relay_url,
+    scope_firewall::validate_outbound_scope,
+    ssrf::{is_valid_public_fqdn, validate_resolved_dial_ips_with_code, REQUIRED_HTTPS_PORT},
 };
 use core_types::{DomainError, ErrorCode, NostrEventEnvelope, RelayScope};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::net::TcpStream;
-#[cfg(not(feature = "live-relay-tls"))]
-use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::{
+    connect_async_with_config,
     tungstenite::{protocol::WebSocketConfig, Message as WsMessage},
     MaybeTlsStream, WebSocketStream,
 };
@@ -31,6 +36,15 @@ use tokio_tungstenite::{
 const MAX_CLIENT_WS_MESSAGE_BYTES: usize = 512 * 1024;
 const MAX_CLIENT_WS_FRAME_BYTES: usize = 64 * 1024;
 const MIN_NIP42_CHALLENGE_LEN: usize = 16;
+
+/// Maximum NIP-01 `REQ` filter `limit` requested from any relay (`SEC-M22-SPEC-05`).
+pub const MAX_REQ_LIMIT: usize = 200;
+/// Hard client-side cap on inbound events drained per sync call (`SEC-M22-SPEC-05`).
+pub const MAX_EVENTS_PER_SYNC: usize = 200;
+/// Maximum serialized byte length of a single inbound `EVENT` frame (`64 KiB`, `SEC-M22-SPEC-05`).
+pub const MAX_INBOUND_EVENT_BYTES: usize = 64 * 1024;
+/// Maximum tag count permitted on any single inbound Nostr event (`SEC-M22-SPEC-05`).
+pub const MAX_INBOUND_EVENT_TAGS: usize = 256;
 
 /// Indicates whether opt-in live `wss://` TLS transport (`live-relay-tls`) is compiled in.
 /// Always `false` under default offline R3 CI builds (`PHASE_4_SLICE_6_LIVE_BOUNDARIES_AND_R3_CONTRACT.md` §3.5).
@@ -66,14 +80,18 @@ pub enum RelayInboundFrame {
     },
 }
 
-/// Strictly extracts canonical `(bare_lowercase_host, port)` from a raw `wss://` relay URL
-/// (`SEC-P4S2-07`, `CR-P4S2-03`, `SEC-P5S3-SPEC-02`, `CR-P5S3A-01`, `SEC-P5S3A-CODE-02`).
-/// Rejects leading/trailing whitespace (NO silent `.trim()`), control chars, `\`, `#` fragments,
-/// `?` query smuggling, `%` percent-encoding, `..` path/label traversal, `@` anywhere in URL,
-/// empty DNS labels (leading `.`), raw IPv4/IPv6 literals, non-`wss://` schemes, signed ports,
-/// or port `0` / non-numeric ports.
-fn extract_canonical_wss_host_port(url: &str, trace_id: &str) -> Result<(String, u16), DomainError> {
+/// Strictly extracts canonical `(bare_lowercase_host, 443)` from a raw `wss://` relay URL
+/// (`SEC-P4S2-07`, `CR-P4S2-03`, `SEC-P5S3-SPEC-02`, `SEC-M22-SPEC-01`):
+/// - Enforces strict port `443` (non-443 ports rejected fail-closed in production).
+/// - Enforces canonical public lowercase FQDN via `core_protocol_engine::ssrf::is_valid_public_fqdn`
+///   (rejects IP literals, `.localhost`, `.local`, `.internal`, `.onion`, `xn--`, single-label, numeric TLDs).
+/// - Rejects leading/trailing whitespace, control/BiDi chars, `\`, `#`, `?`, `%`, `..`, and `@`.
+pub fn extract_canonical_wss_host_port(
+    url: &str,
+    trace_id: &str,
+) -> Result<(String, u16), DomainError> {
     if url != url.trim()
+        || has_forbidden_control_or_bidi(url, false)
         || url
             .bytes()
             .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
@@ -83,7 +101,7 @@ fn extract_canonical_wss_host_port(url: &str, trace_id: &str) -> Result<(String,
             "adapter-relay-sync::url",
             trace_id,
         )
-        .with_detail("control chars, whitespace, or backslash forbidden in relay URL"));
+        .with_detail("control chars, BiDi, whitespace, or backslash forbidden in relay URL"));
     }
     if url.contains('#')
         || url.contains('?')
@@ -101,8 +119,8 @@ fn extract_canonical_wss_host_port(url: &str, trace_id: &str) -> Result<(String,
         ));
     }
     let Some(rest) = url
-        .strip_prefix("wss://")
-        .or_else(|| url.strip_prefix("WSS://"))
+        .get(6..)
+        .filter(|_| url.len() > 6 && url[..6].eq_ignore_ascii_case("wss://"))
     else {
         return Err(DomainError::new(
             ErrorCode::RelayFailClosedMisconfigured,
@@ -151,17 +169,17 @@ fn extract_canonical_wss_host_port(url: &str, trace_id: &str) -> Result<(String,
             )
             .with_detail("invalid numeric port in relay URL")
         })?;
-        if parsed_port == 0 {
+        if parsed_port != REQUIRED_HTTPS_PORT {
             return Err(DomainError::new(
                 ErrorCode::RelayFailClosedMisconfigured,
                 "adapter-relay-sync::url",
                 trace_id,
             )
-            .with_detail("port 0 forbidden in relay URL"));
+            .with_detail("only WSS port 443 is permitted in production"));
         }
         (h, parsed_port)
     } else {
-        (authority, 443u16)
+        (authority, REQUIRED_HTTPS_PORT)
     };
     if host_raw.is_empty() || host_raw.starts_with('.') {
         return Err(DomainError::new(
@@ -174,36 +192,13 @@ fn extract_canonical_wss_host_port(url: &str, trace_id: &str) -> Result<(String,
     // Permit at most a single FQDN root trailing dot (e.g. `relay.example.`) while rejecting `..`.
     let bare_raw = host_raw.strip_suffix('.').unwrap_or(host_raw);
     let host = bare_raw.to_ascii_lowercase();
-    if host.is_empty()
-        || host.len() > 253
-        || !host.contains('.')
-        || host.parse::<std::net::IpAddr>().is_ok()
-    {
+    if !is_valid_public_fqdn(&host) {
         return Err(DomainError::new(
             ErrorCode::RelayFailClosedMisconfigured,
             "adapter-relay-sync::url",
             trace_id,
         )
-        .with_detail("relay host must be a valid DNS FQDN (IP literals forbidden)"));
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    let valid_labels = labels.iter().all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && label.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            && label.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
-    });
-    let tld_all_digits = labels
-        .last()
-        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()));
-    if !valid_labels || tld_all_digits {
-        return Err(DomainError::new(
-            ErrorCode::RelayFailClosedMisconfigured,
-            "adapter-relay-sync::url",
-            trace_id,
-        )
-        .with_detail("relay host must be a valid DNS FQDN"));
+        .with_detail("relay host must be a valid public DNS FQDN (IP/private/xn-- forbidden)"));
     }
     #[cfg(feature = "live-relay-tls")]
     if rustls_pki_types::DnsName::try_from(host.clone()).is_err() {
@@ -217,9 +212,11 @@ fn extract_canonical_wss_host_port(url: &str, trace_id: &str) -> Result<(String,
     Ok((host, port))
 }
 
-/// Validates a raw `wss://` relay dial URL BEFORE calling `canonicalize_wss_relay_url`
-/// (`SEC-P5S3-SPEC-02`, `CR-P5S3A-04`), preserving `ErrorCode::SignerRelayUrlMismatch` on explicit plaintext `ws://`.
-fn validate_raw_wss_relay_url(raw_url: &str, trace_id: &str) -> Result<String, DomainError> {
+/// Validates a raw community `wss://` relay origin BEFORE dialing (`SEC-P5S3-SPEC-02`, `SEC-M22-SPEC-01`):
+/// - Plaintext `ws://` maps deterministically to `ErrorCode::SignerRelayUrlMismatch`.
+/// - Enforces strict port `443`, public lowercase FQDN, zero smuggling chars, and root-only path
+///   (empty or `"/"` — non-root paths on community origins fail closed!).
+pub fn validate_raw_wss_relay_url(raw_url: &str, trace_id: &str) -> Result<String, DomainError> {
     if raw_url.len() >= 5 && raw_url[..5].eq_ignore_ascii_case("ws://") {
         return Err(DomainError::new(
             ErrorCode::SignerRelayUrlMismatch,
@@ -228,8 +225,71 @@ fn validate_raw_wss_relay_url(raw_url: &str, trace_id: &str) -> Result<String, D
         )
         .with_detail("relay URL must use tls wss://"));
     }
-    let _ = extract_canonical_wss_host_port(raw_url, trace_id)?;
-    canonicalize_wss_relay_url(raw_url, trace_id)
+    let (host, _port) = extract_canonical_wss_host_port(raw_url, trace_id)?;
+    let rest = &raw_url[6..];
+    if let Some(slash_idx) = rest.find('/') {
+        let path = &rest[slash_idx..];
+        if path != "/" {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "adapter-relay-sync::url",
+                trace_id,
+            )
+            .with_detail("non-root path forbidden on community relay wss origin"));
+        }
+    }
+    canonicalize_wss_relay_url(&format!("wss://{host}"), trace_id)
+}
+
+/// Validates a raw International `NIP-65` `wss://` relay URL (`SEC-M22-SPEC-01`), enforcing
+/// strict port `443` and public lowercase FQDN and returning `(canonical_url, host, 443)`.
+pub fn validate_public_wss_url(
+    raw_url: &str,
+    trace_id: &str,
+) -> Result<(String, String, u16), DomainError> {
+    if raw_url.len() >= 5 && raw_url[..5].eq_ignore_ascii_case("ws://") {
+        return Err(DomainError::new(
+            ErrorCode::SignerRelayUrlMismatch,
+            "adapter-relay-sync::public_client",
+            trace_id,
+        )
+        .with_detail("public relay URL must use tls wss://"));
+    }
+    let (host, port) = extract_canonical_wss_host_port(raw_url, trace_id)?;
+    let rest = &raw_url[6..];
+    let path_suffix = match rest.find('/') {
+        Some(idx) => {
+            let trimmed = rest[idx..].trim_end_matches('/');
+            if trimmed.is_empty() { "" } else { trimmed }
+        }
+        None => "",
+    };
+    let canonical = format!("wss://{host}{path_suffix}");
+    Ok((canonical, host, port))
+}
+
+/// Post-DNS SSRF IP-pinning guard shared by BOTH Community AND Public International `wss://` dials (`SEC-M22-SPEC-01`).
+pub fn select_pinned_wss_dial_addr(
+    host: &str,
+    port: u16,
+    resolved_ips: &[IpAddr],
+    trace_id: &str,
+) -> Result<SocketAddr, DomainError> {
+    if port != REQUIRED_HTTPS_PORT || !is_valid_public_fqdn(host) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "adapter-relay-sync::ws_ssrf",
+            trace_id,
+        )
+        .with_detail("WSS dial target must be a public FQDN on port 443"));
+    }
+    let validated_ip = validate_resolved_dial_ips_with_code(
+        resolved_ips,
+        ErrorCode::RelayFailClosedMisconfigured,
+        "adapter-relay-sync::ws_ssrf",
+        trace_id,
+    )?;
+    Ok(SocketAddr::new(validated_ip, port))
 }
 
 #[cfg(feature = "live-relay-tls")]
@@ -387,6 +447,76 @@ impl CommunityRelayClient {
             .await
     }
 
+    /// Injectable post-DNS IP-pinning dial seam (`SEC-M22-SPEC-01`) enabling deterministic offline
+    /// `NEG-M22-01` DNS-rebind verification without network I/O.
+    pub async fn dial_with_resolved_ips<F>(
+        canonical_relay_url: &str,
+        resolved_ips: &[IpAddr],
+        sign_nip42: F,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Self, DomainError>
+    where
+        F: FnOnce(&str, &str, &str) -> Result<NostrEventEnvelope, DomainError>,
+    {
+        let canonical = validate_raw_wss_relay_url(canonical_relay_url, trace_id)?;
+        let (host, port) = extract_canonical_wss_host_port(&canonical, trace_id)?;
+        let pinned_addr = select_pinned_wss_dial_addr(&host, port, resolved_ips, trace_id)?;
+
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (pinned_addr, sign_nip42, io_timeout);
+            Err(DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "adapter-relay-sync::ws",
+                trace_id,
+            )
+            .with_detail("live-relay-tls feature not enabled"))
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let tls_cfg = build_relay_rustls_config(trace_id)?;
+            let deadline = tokio::time::Instant::now() + io_timeout;
+            tokio::time::timeout_at(deadline, async {
+                let tcp = TcpStream::connect(pinned_addr).await.map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "adapter-relay-sync::ws",
+                        trace_id,
+                    )
+                    .with_detail("relay pinned tcp connect failed")
+                })?;
+                let _ = tcp.set_nodelay(true);
+                let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+                    &canonical,
+                    tcp,
+                    Some(bounded_ws_config()),
+                    Some(tokio_tungstenite::Connector::Rustls(tls_cfg)),
+                )
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "adapter-relay-sync::ws",
+                        trace_id,
+                    )
+                    .with_detail("relay tls or websocket handshake failed")
+                })?;
+                Self::complete_nip42_auth_until(ws, &canonical, sign_nip42, deadline, trace_id)
+                    .await
+            })
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "adapter-relay-sync::ws",
+                    trace_id,
+                )
+                .with_detail("relay connection or authentication timed out")
+            })?
+        }
+    }
+
     /// Loopback-only connector using a custom NIP-42 signer callback (`ws://127.0.0.1:` / `ws://[::1]:` only).
     pub async fn connect_and_authenticate_loopback_with_signer<F>(
         loopback_ws_url: &str,
@@ -528,45 +658,77 @@ impl CommunityRelayClient {
             .with_detail("live-relay-tls feature not enabled"));
         }
 
-        // SEC-P5S3-SPEC-02: Single end-to-end deadline enclosing TCP + TLS + WS upgrade + NIP-42 AUTH!
+        // SEC-P5S3-SPEC-02 & SEC-M22-SPEC-01: Single end-to-end deadline enclosing DNS + SSRF IP filter
+        // + pinned TCP + TLS + WS upgrade + NIP-42 AUTH!
         let deadline = tokio::time::Instant::now() + io_timeout;
 
-        #[cfg(feature = "live-relay-tls")]
-        let connector = if dial_url.starts_with("wss://") {
-            tokio_tungstenite::Connector::Rustls(build_relay_rustls_config(trace_id)?)
-        } else {
-            tokio_tungstenite::Connector::Plain
-        };
-
         tokio::time::timeout_at(deadline, async {
-            #[cfg(feature = "live-relay-tls")]
-            let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
-                dial_url,
-                Some(bounded_ws_config()),
-                false,
-                Some(connector),
-            )
-            .await
-            .map_err(|_| {
-                DomainError::new(
-                    ErrorCode::RelayUnreachable,
-                    "adapter-relay-sync::ws",
-                    trace_id,
-                )
-                .with_detail("relay tls or websocket handshake failed")
-            })?;
-
-            #[cfg(not(feature = "live-relay-tls"))]
-            let (ws, _) = connect_async_with_config(dial_url, Some(bounded_ws_config()), false)
-                .await
-                .map_err(|_| {
-                    DomainError::new(
+            let ws = if dial_url.starts_with("wss://") {
+                #[cfg(feature = "live-relay-tls")]
+                {
+                    let (host, port) = extract_canonical_wss_host_port(dial_url, trace_id)?;
+                    let ips: Vec<IpAddr> = tokio::net::lookup_host((host.as_str(), port))
+                        .await
+                        .map_err(|_| {
+                            DomainError::new(
+                                ErrorCode::RelayUnreachable,
+                                "adapter-relay-sync::ws",
+                                trace_id,
+                            )
+                            .with_detail("relay DNS resolution failed")
+                        })?
+                        .map(|sa| sa.ip())
+                        .collect();
+                    let pinned_addr = select_pinned_wss_dial_addr(&host, port, &ips, trace_id)?;
+                    let tls_cfg = build_relay_rustls_config(trace_id)?;
+                    let tcp = TcpStream::connect(pinned_addr).await.map_err(|_| {
+                        DomainError::new(
+                            ErrorCode::RelayUnreachable,
+                            "adapter-relay-sync::ws",
+                            trace_id,
+                        )
+                        .with_detail("relay pinned tcp connect failed")
+                    })?;
+                    let _ = tcp.set_nodelay(true);
+                    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+                        dial_url,
+                        tcp,
+                        Some(bounded_ws_config()),
+                        Some(tokio_tungstenite::Connector::Rustls(tls_cfg)),
+                    )
+                    .await
+                    .map_err(|_| {
+                        DomainError::new(
+                            ErrorCode::RelayUnreachable,
+                            "adapter-relay-sync::ws",
+                            trace_id,
+                        )
+                        .with_detail("relay tls or websocket handshake failed")
+                    })?;
+                    ws
+                }
+                #[cfg(not(feature = "live-relay-tls"))]
+                {
+                    return Err(DomainError::new(
                         ErrorCode::RelayUnreachable,
                         "adapter-relay-sync::ws",
                         trace_id,
                     )
-                    .with_detail("relay websocket handshake failed")
-                })?;
+                    .with_detail("live-relay-tls feature not enabled"));
+                }
+            } else {
+                let (ws, _) = connect_async_with_config(dial_url, Some(bounded_ws_config()), false)
+                    .await
+                    .map_err(|_| {
+                        DomainError::new(
+                            ErrorCode::RelayUnreachable,
+                            "adapter-relay-sync::ws",
+                            trace_id,
+                        )
+                        .with_detail("relay websocket handshake failed")
+                    })?;
+                ws
+            };
 
             Self::complete_nip42_auth_until(
                 ws,
@@ -812,8 +974,9 @@ impl CommunityRelayClient {
         let _ = self.ws.close(None).await;
     }
 
-    /// Sends a custom NIP-01 `REQ` filter JSON object and drains all BIP-340-verified backfill
-    /// `EVENT` frames until `EOSE` (failing closed with `RelayChannelAclDenied` on `CLOSED`).
+    /// Sends a custom NIP-01 `REQ` filter JSON object (clamped to `limit <= 200`, `SEC-M22-SPEC-05`)
+    /// and drains up to `MAX_EVENTS_PER_SYNC` (`200`) BIP-340-verified backfill `EVENT` frames until
+    /// `EOSE` (failing closed with `RelayChannelAclDenied` on `CLOSED`).
     pub async fn fetch_events_until_eose(
         &mut self,
         sub_id: &str,
@@ -822,7 +985,8 @@ impl CommunityRelayClient {
         trace_id: &str,
     ) -> Result<Vec<NostrEventEnvelope>, DomainError> {
         let deadline = tokio::time::Instant::now() + io_timeout;
-        let req_frame = serde_json::json!(["REQ", sub_id, filter]).to_string();
+        let bounded_filter = clamp_req_filter_limit(filter);
+        let req_frame = serde_json::json!(["REQ", sub_id, bounded_filter]).to_string();
         self.send_text_until(req_frame, deadline, trace_id).await?;
 
         let mut events = Vec::new();
@@ -840,7 +1004,15 @@ impl CommunityRelayClient {
                 RelayInboundFrame::Event {
                     sub_id: ev_sub,
                     event,
-                } if ev_sub == sub_id => events.push(*event),
+                } if ev_sub == sub_id => {
+                    if events.len() < MAX_EVENTS_PER_SYNC {
+                        events.push(*event);
+                    }
+                    if events.len() >= MAX_EVENTS_PER_SYNC {
+                        let _ = self.close_subscription(sub_id, remaining, trace_id).await;
+                        return Ok(events);
+                    }
+                }
                 RelayInboundFrame::Eose { sub_id: eose_sub } if eose_sub == sub_id => {
                     let _ = self.close_subscription(sub_id, remaining, trace_id).await;
                     return Ok(events);
@@ -920,6 +1092,15 @@ fn parse_inbound_frame(raw: &str, trace_id: &str) -> Result<RelayInboundFrame, D
             Ok(RelayInboundFrame::Auth { challenge })
         }
         "EVENT" => {
+            // SEC-M22-SPEC-05: Enforce <= 64 KiB per inbound EVENT frame & <= 256 tags BEFORE signature check!
+            if raw.len() > MAX_INBOUND_EVENT_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayRateLimited,
+                    "adapter-relay-sync::parse",
+                    trace_id,
+                )
+                .with_detail("inbound EVENT frame exceeded 64 KiB cap"));
+            }
             let sub_id = arr
                 .get(1)
                 .and_then(Value::as_str)
@@ -945,6 +1126,14 @@ fn parse_inbound_frame(raw: &str, trace_id: &str) -> Result<RelayInboundFrame, D
                     trace_id,
                 )
             })?;
+            if event.tags.len() > MAX_INBOUND_EVENT_TAGS {
+                return Err(DomainError::new(
+                    ErrorCode::RelayRateLimited,
+                    "adapter-relay-sync::parse",
+                    trace_id,
+                )
+                .with_detail("inbound EVENT exceeded 256 tags cap"));
+            }
             // SEC-P4S2-10: Never trust unverified inbound EVENT payloads from a relay; verify BIP-340 signature!
             verify_nostr_event_signature(&event, trace_id)?;
             Ok(RelayInboundFrame::Event {
@@ -1121,6 +1310,415 @@ impl AppRuntimeRelaySyncBridge {
     /// Gracefully closes the underlying WebSocket bridge.
     pub async fn close(self) {
         self.client.close().await;
+    }
+}
+
+/// Clamps any NIP-01 `REQ` filter JSON object so `limit` is strictly present and `1..=MAX_REQ_LIMIT` (`200`, `SEC-M22-SPEC-05`).
+pub fn clamp_req_filter_limit(mut filter: Value) -> Value {
+    if let Some(obj) = filter.as_object_mut() {
+        let clamped = obj
+            .get("limit")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .map_or(MAX_REQ_LIMIT as u64, |v| v.min(MAX_REQ_LIMIT as u64));
+        obj.insert("limit".to_string(), Value::from(clamped));
+    }
+    filter
+}
+
+/// SSRF-pinned WebSocket client for Public International `NIP-65` relays (`ARCH-M2S2-001` §1.2, `NEG-01`).
+/// Uses the exact same port-443 `is_valid_public_fqdn` + post-DNS IP-pinning + `ring`/`webpki-roots`
+/// TLS 1.3/1.2 transport as `CommunityRelayClient`, and runs `PublicRelayGuard` before EVERY publish!
+pub struct PublicInternationalRelayClient {
+    canonical_relay_url: String,
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+impl PublicInternationalRelayClient {
+    /// Production connector for a public International `wss://` relay (`port == 443`, post-DNS IP-pinned).
+    pub async fn connect(
+        raw_relay_url: &str,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Self, DomainError> {
+        let (canonical, host, port) = validate_public_wss_url(raw_relay_url, trace_id)?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (canonical, host, port, io_timeout);
+            Err(DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "adapter-relay-sync::public_client",
+                trace_id,
+            )
+            .with_detail("live-relay-tls feature not enabled"))
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let deadline = tokio::time::Instant::now() + io_timeout;
+            tokio::time::timeout_at(deadline, async {
+                let ips: Vec<IpAddr> = tokio::net::lookup_host((host.as_str(), port))
+                    .await
+                    .map_err(|_| {
+                        DomainError::new(
+                            ErrorCode::RelayUnreachable,
+                            "adapter-relay-sync::public_client",
+                            trace_id,
+                        )
+                        .with_detail("public relay DNS resolution failed")
+                    })?
+                    .map(|sa| sa.ip())
+                    .collect();
+                let pinned_addr = select_pinned_wss_dial_addr(&host, port, &ips, trace_id)?;
+                let tls_cfg = build_relay_rustls_config(trace_id)?;
+                let tcp = TcpStream::connect(pinned_addr).await.map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "adapter-relay-sync::public_client",
+                        trace_id,
+                    )
+                    .with_detail("public relay pinned tcp connect failed")
+                })?;
+                let _ = tcp.set_nodelay(true);
+                let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+                    &canonical,
+                    tcp,
+                    Some(bounded_ws_config()),
+                    Some(tokio_tungstenite::Connector::Rustls(tls_cfg)),
+                )
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "adapter-relay-sync::public_client",
+                        trace_id,
+                    )
+                    .with_detail("public relay tls or websocket handshake failed")
+                })?;
+                Ok(Self {
+                    canonical_relay_url: canonical,
+                    ws,
+                })
+            })
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "adapter-relay-sync::public_client",
+                    trace_id,
+                )
+                .with_detail("public relay connection timed out")
+            })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline `NEG-M22-01` International DNS-rebind tests.
+    pub async fn dial_with_resolved_ips(
+        raw_relay_url: &str,
+        resolved_ips: &[IpAddr],
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Self, DomainError> {
+        let (canonical, host, port) = validate_public_wss_url(raw_relay_url, trace_id)?;
+        let pinned_addr = select_pinned_wss_dial_addr(&host, port, resolved_ips, trace_id)?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (canonical, pinned_addr, io_timeout);
+            Err(DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "adapter-relay-sync::public_client",
+                trace_id,
+            )
+            .with_detail("live-relay-tls feature not enabled"))
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let tls_cfg = build_relay_rustls_config(trace_id)?;
+            let deadline = tokio::time::Instant::now() + io_timeout;
+            tokio::time::timeout_at(deadline, async {
+                let tcp = TcpStream::connect(pinned_addr).await.map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "adapter-relay-sync::public_client",
+                        trace_id,
+                    )
+                    .with_detail("public relay pinned tcp connect failed")
+                })?;
+                let _ = tcp.set_nodelay(true);
+                let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+                    &canonical,
+                    tcp,
+                    Some(bounded_ws_config()),
+                    Some(tokio_tungstenite::Connector::Rustls(tls_cfg)),
+                )
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "adapter-relay-sync::public_client",
+                        trace_id,
+                    )
+                    .with_detail("public relay tls or websocket handshake failed")
+                })?;
+                Ok(Self {
+                    canonical_relay_url: canonical,
+                    ws,
+                })
+            })
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "adapter-relay-sync::public_client",
+                    trace_id,
+                )
+                .with_detail("public relay connection timed out")
+            })?
+        }
+    }
+
+    /// Loopback-only offline test connector strictly permitting `ws://127.0.0.1:` / `ws://[::1]:`.
+    pub async fn connect_loopback(
+        loopback_ws_url: &str,
+        canonical_public_wss: &str,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Self, DomainError> {
+        let is_strict_loopback = loopback_ws_url.starts_with("ws://127.0.0.1:")
+            || loopback_ws_url.starts_with("ws://[::1]:");
+        if !is_strict_loopback
+            || loopback_ws_url
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7f || b == b'@' || b == b'\\')
+        {
+            return Err(DomainError::new(
+                ErrorCode::SignerRelayUrlMismatch,
+                "adapter-relay-sync::public_client",
+                trace_id,
+            )
+            .with_detail("plaintext ws:// is strictly forbidden outside 127.0.0.1 / [::1] loopback"));
+        }
+        let (canonical, _, _) = validate_public_wss_url(canonical_public_wss, trace_id)?;
+        let deadline = tokio::time::Instant::now() + io_timeout;
+        let (ws, _) = tokio::time::timeout_at(
+            deadline,
+            connect_async_with_config(loopback_ws_url, Some(bounded_ws_config()), false),
+        )
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "adapter-relay-sync::public_client",
+                trace_id,
+            )
+        })?
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "adapter-relay-sync::public_client",
+                trace_id,
+            )
+        })?;
+        Ok(Self {
+            canonical_relay_url: canonical,
+            ws,
+        })
+    }
+
+    /// Publishes an event to the public International relay strictly AFTER `PublicRelayGuard` passes (`NEG-01`).
+    pub async fn publish_public_event(
+        &mut self,
+        event: &NostrEventEnvelope,
+        origin_scope: RelayScope,
+        known_private_community_relays: &[&str],
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<(bool, String), DomainError> {
+        PublicRelayGuard::validate_before_public_publish(
+            event,
+            origin_scope,
+            known_private_community_relays,
+            &self.canonical_relay_url,
+            trace_id,
+        )?;
+        let deadline = tokio::time::Instant::now() + io_timeout;
+        let frame = serde_json::json!(["EVENT", event]).to_string();
+        self.send_text_until(frame, deadline, trace_id).await?;
+
+        loop {
+            let now_inst = tokio::time::Instant::now();
+            if now_inst >= deadline {
+                return Err(DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "adapter-relay-sync::public_client",
+                    trace_id,
+                ));
+            }
+            match self.next_frame_until(deadline, trace_id).await? {
+                RelayInboundFrame::Ok {
+                    event_id,
+                    accepted,
+                    message,
+                } if event_id == event.id => return Ok((accepted, message)),
+                RelayInboundFrame::Event { .. } | RelayInboundFrame::Notice { .. } => continue,
+                _ => {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "adapter-relay-sync::public_client",
+                        trace_id,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Fetches up to `MAX_EVENTS_PER_SYNC` (`200`) BIP-340-verified events until `EOSE` (`SEC-M22-SPEC-05`).
+    pub async fn fetch_events_until_eose(
+        &mut self,
+        sub_id: &str,
+        filter: Value,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Vec<NostrEventEnvelope>, DomainError> {
+        let deadline = tokio::time::Instant::now() + io_timeout;
+        let bounded_filter = clamp_req_filter_limit(filter);
+        let req_frame = serde_json::json!(["REQ", sub_id, bounded_filter]).to_string();
+        self.send_text_until(req_frame, deadline, trace_id).await?;
+
+        let mut events = Vec::new();
+        loop {
+            let now_inst = tokio::time::Instant::now();
+            if now_inst >= deadline {
+                return Err(DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "adapter-relay-sync::public_client",
+                    trace_id,
+                ));
+            }
+            match self.next_frame_until(deadline, trace_id).await? {
+                RelayInboundFrame::Event {
+                    sub_id: ev_sub,
+                    event,
+                } if ev_sub == sub_id => {
+                    if events.len() < MAX_EVENTS_PER_SYNC {
+                        events.push(*event);
+                    }
+                    if events.len() >= MAX_EVENTS_PER_SYNC {
+                        let _ = self
+                            .send_text_until(
+                                serde_json::json!(["CLOSE", sub_id]).to_string(),
+                                deadline,
+                                trace_id,
+                            )
+                            .await;
+                        return Ok(events);
+                    }
+                }
+                RelayInboundFrame::Eose { sub_id: eose_sub } if eose_sub == sub_id => {
+                    let _ = self
+                        .send_text_until(
+                            serde_json::json!(["CLOSE", sub_id]).to_string(),
+                            deadline,
+                            trace_id,
+                        )
+                        .await;
+                    return Ok(events);
+                }
+                RelayInboundFrame::Closed {
+                    sub_id: closed_sub,
+                    ..
+                } if closed_sub == sub_id => {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayChannelAclDenied,
+                        "adapter-relay-sync::public_client",
+                        trace_id,
+                    ));
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    pub async fn close(mut self) {
+        let _ = self.ws.close(None).await;
+    }
+
+    async fn send_text_until(
+        &mut self,
+        frame: String,
+        deadline: tokio::time::Instant,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        tokio::time::timeout_at(deadline, self.ws.send(WsMessage::Text(frame.into())))
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "adapter-relay-sync::public_client",
+                    trace_id,
+                )
+            })?
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "adapter-relay-sync::public_client",
+                    trace_id,
+                )
+            })
+    }
+
+    async fn next_frame_until(
+        &mut self,
+        deadline: tokio::time::Instant,
+        trace_id: &str,
+    ) -> Result<RelayInboundFrame, DomainError> {
+        loop {
+            let now_inst = tokio::time::Instant::now();
+            if now_inst >= deadline {
+                return Err(DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "adapter-relay-sync::public_client",
+                    trace_id,
+                ));
+            }
+            let raw = tokio::time::timeout_at(deadline, self.ws.next())
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "adapter-relay-sync::public_client",
+                        trace_id,
+                    )
+                })?
+                .ok_or_else(|| {
+                    DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "adapter-relay-sync::public_client",
+                        trace_id,
+                    )
+                })?
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "adapter-relay-sync::public_client",
+                        trace_id,
+                    )
+                })?;
+            match raw {
+                WsMessage::Text(text) => return parse_inbound_frame(&text, trace_id),
+                WsMessage::Ping(payload) => {
+                    let _ = tokio::time::timeout_at(deadline, self.ws.send(WsMessage::Pong(payload)))
+                        .await;
+                }
+                WsMessage::Close(_) => {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "adapter-relay-sync::public_client",
+                        trace_id,
+                    ));
+                }
+                _ => continue,
+            }
+        }
     }
 }
 
@@ -1349,6 +1947,25 @@ mod tests {
             );
         }
 
+        // Non-443 port (`:8443`), `.onion`, `.local`, `.internal`, Punycode, and BiDi are strictly rejected (`SEC-M22-SPEC-01`)!
+        for extra_bad in [
+            "wss://relay.test.example:8443/",
+            "wss://relay.test.example:8443",
+            "wss://hidden.onion",
+            "wss://printer.local",
+            "wss://api.internal",
+            "wss://xn--bcher-kva.example",
+            "wss://relay.test\u{202E}.example",
+        ] {
+            assert_eq!(
+                extract_canonical_wss_host_port(extra_bad, "t-m22-bad")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayFailClosedMisconfigured,
+                "expected RelayFailClosedMisconfigured for {extra_bad:?}"
+            );
+        }
+
         // Mixed-case plaintext `ws://` schemes map deterministically to SignerRelayUrlMismatch.
         assert_eq!(
             validate_raw_wss_relay_url("Ws://evil.relay.example/ws", "t-ws-mixed")
@@ -1357,15 +1974,66 @@ mod tests {
             ErrorCode::SignerRelayUrlMismatch
         );
 
-        // Valid canonical FQDNs & single trailing root dot still succeed.
+        // Non-root path `/ws` is rejected on community origins (`SEC-M22-SPEC-01`), while root `/` succeeds.
+        assert_eq!(
+            validate_raw_wss_relay_url("wss://relay.test.example/ws", "t-non-root")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        assert_eq!(
+            validate_raw_wss_relay_url("wss://RELAY.TEST.EXAMPLE.:443/", "t-root-ok").unwrap(),
+            "wss://relay.test.example"
+        );
+
+        // Valid canonical FQDNs on port 443 & single trailing root dot succeed.
         assert_eq!(
             extract_canonical_wss_host_port("wss://relay.test.example/ws", "t-ok").unwrap(),
             ("relay.test.example".to_string(), 443)
         );
         assert_eq!(
-            extract_canonical_wss_host_port("wss://RELAY.TEST.EXAMPLE.:8443/", "t-ok2").unwrap(),
-            ("relay.test.example".to_string(), 8443)
+            extract_canonical_wss_host_port("wss://RELAY.TEST.EXAMPLE.:443/", "t-ok2").unwrap(),
+            ("relay.test.example".to_string(), 443)
         );
+    }
+
+    #[tokio::test]
+    async fn neg_m22_01_wss_dial_with_resolved_ips_blocks_dns_rebind_for_community_and_international()
+    {
+        for bad_ips in [
+            vec!["127.0.0.1".parse::<IpAddr>().unwrap()],
+            vec!["169.254.169.254".parse::<IpAddr>().unwrap()],
+            vec!["10.0.0.1".parse::<IpAddr>().unwrap()],
+            vec!["fc00::1".parse::<IpAddr>().unwrap()],
+            vec![
+                "93.184.216.34".parse::<IpAddr>().unwrap(),
+                "192.168.1.5".parse::<IpAddr>().unwrap(),
+            ],
+            vec![],
+        ] {
+            let err_comm = CommunityRelayClient::dial_with_resolved_ips(
+                "wss://relay.test.example",
+                &bad_ips,
+                |_, _, _| unreachable!("must fail before signing"),
+                Duration::from_secs(2),
+                "t-rebind-comm",
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(err_comm.code, ErrorCode::RelayFailClosedMisconfigured);
+
+            let err_pub = PublicInternationalRelayClient::dial_with_resolved_ips(
+                "wss://public.relay.example",
+                &bad_ips,
+                Duration::from_secs(2),
+                "t-rebind-pub",
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(err_pub.code, ErrorCode::RelayFailClosedMisconfigured);
+        }
     }
 
     #[cfg(not(feature = "live-relay-tls"))]
@@ -1474,7 +2142,7 @@ mod tests {
             let mother =
                 SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-tls-mom").unwrap();
 
-            let canonical_wss = "wss://relay.test.example";
+            let canonical_wss = "wss://other.test.example";
             let cfg = RelayServerConfig {
                 community_slug: "tls-offline-community".to_string(),
                 boot: RelayBootConfig {
@@ -1552,11 +2220,11 @@ mod tests {
             let now = clock.now_unix();
             let timeout = Duration::from_secs(5);
 
-            // Verify strict NIP-42 URL binding: dialing `/ws` against a relay booted with
-            // `canonical_wss_url = "wss://relay.test.example"` (no `/ws` suffix) fails closed.
+            // Verify strict NIP-42 URL binding: dialing `wss://relay.test.example` against a relay booted with
+            // `canonical_wss_url = "wss://other.test.example"` fails closed.
             let mut owner_client = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
                 tls_addr,
-                "wss://relay.test.example/ws",
+                "wss://relay.test.example",
                 roots.clone(),
                 |conn_url, decl_url, ch| {
                     owner.sign_nip42_auth_with_trace(conn_url, decl_url, ch, now, "t-tls-own-sign")
@@ -1567,8 +2235,8 @@ mod tests {
             .await;
             assert!(owner_client.is_err());
 
-            // Boot a second relay whose `canonical_wss_url` matches the dialed path `wss://relay.test.example/ws`.
-            let canonical_ws_path = "wss://relay.test.example/ws";
+            // Boot a second relay whose `canonical_wss_url` matches the bare origin `wss://relay.test.example`.
+            let canonical_ws_path = "wss://relay.test.example";
             let cfg2 = RelayServerConfig {
                 community_slug: "tls-offline-community-2".to_string(),
                 boot: RelayBootConfig {
@@ -1789,7 +2457,7 @@ mod tests {
             // 1. Wrong SAN hostname -> rejected fail-closed during TLS handshake (0 AUTH frames!)
             let err_san = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
                 valid_tls_addr,
-                "wss://spoof.test.example/ws",
+                "wss://spoof.test.example",
                 roots_a.clone(),
                 move |c, d, ch| {
                     sc1.fetch_add(1, Ordering::SeqCst);
@@ -1813,7 +2481,7 @@ mod tests {
             for bad_roots in [roots_b, roots_webpki] {
                 let err_ca = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
                     valid_tls_addr,
-                    "wss://relay.test.example/ws",
+                    "wss://relay.test.example",
                     bad_roots,
                     |c, d, ch| vault2.sign_nip42_auth_with_trace(c, d, ch, now, "t-ca"),
                     Duration::from_secs(3),
@@ -1840,7 +2508,7 @@ mod tests {
             .await;
             let err_exp = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
                 expired_tls_addr,
-                "wss://relay.test.example/ws",
+                "wss://relay.test.example",
                 roots_a.clone(),
                 |c, d, ch| vault2.sign_nip42_auth_with_trace(c, d, ch, now, "t-exp"),
                 Duration::from_secs(3),
@@ -1881,7 +2549,7 @@ mod tests {
             });
             let err_302 = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
                 redir_addr,
-                "wss://relay.test.example/ws",
+                "wss://relay.test.example",
                 roots_a.clone(),
                 |c, d, ch| vault2.sign_nip42_auth_with_trace(c, d, ch, now, "t-302"),
                 Duration::from_secs(3),
@@ -1914,7 +2582,7 @@ mod tests {
             let started = tokio::time::Instant::now();
             let err_slow = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
                 slow_addr,
-                "wss://relay.test.example/ws",
+                "wss://relay.test.example",
                 roots_a.clone(),
                 |c, d, ch| vault2.sign_nip42_auth_with_trace(c, d, ch, now, "t-slow"),
                 Duration::from_millis(120),
@@ -1957,7 +2625,7 @@ mod tests {
             let started_post = tokio::time::Instant::now();
             let err_post_stall = CommunityRelayClient::connect_and_authenticate_tls_with_connector(
                 post_upgrade_addr,
-                "wss://relay.test.example/ws",
+                "wss://relay.test.example",
                 roots_a,
                 |c, d, ch| vault2.sign_nip42_auth_with_trace(c, d, ch, now, "t-post-stall"),
                 Duration::from_millis(150),

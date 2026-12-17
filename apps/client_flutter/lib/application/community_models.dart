@@ -3,6 +3,7 @@
 /// Pure Dart data models shared between `AppRuntimeFacade` and Tier-3 Presentation.
 /// Zero Flutter UI imports and zero Tier-1 crypto/FFI imports.
 
+import 'dart:convert' show utf8;
 import 'dart:typed_data';
 
 enum TownsquarePostKind { note, discount, event, article }
@@ -828,4 +829,539 @@ class ReportOperationResult {
   final String? rawEventJson;
   final String? errorCode;
   final String? traceId;
+}
+
+/// Canonical 7-field Non-PII Community Directory Card (`ARCH-M2S2-001` §1.1, §2).
+class DirectoryCard7Fields {
+  const DirectoryCard7Fields({
+    required this.name,
+    required this.welcomeSummary,
+    required this.approxMemberCount,
+    required this.verifiedMerchantCount,
+    required this.supportedLanguages,
+    required this.localCurrency,
+    this.hasPublicClassroomPreview = false,
+    this.publicClassroomPreviewRefs = const <String>[],
+  });
+
+  factory DirectoryCard7Fields.fromJson(Map<String, dynamic> json) {
+    final List<String> langs =
+        ((json['supported_languages'] as List<dynamic>?) ?? <dynamic>[])
+            .map((dynamic v) => v.toString())
+            .toList(growable: false);
+    final List<String> refs =
+        ((json['public_classroom_preview_refs'] as List<dynamic>?) ??
+                <dynamic>[])
+            .map((dynamic v) => v.toString())
+            .toList(growable: false);
+    final bool hasPreview =
+        (json['has_public_classroom_preview'] as bool?) ?? refs.isNotEmpty;
+    return DirectoryCard7Fields(
+      name: (json['name'] ?? '').toString(),
+      welcomeSummary: (json['welcome_summary'] ?? '').toString(),
+      approxMemberCount: (json['approx_member_count'] as num?)?.toInt() ?? 0,
+      verifiedMerchantCount:
+          (json['verified_merchant_count'] as num?)?.toInt() ?? 0,
+      supportedLanguages: List<String>.unmodifiable(langs),
+      localCurrency: (json['local_currency'] ?? '').toString(),
+      hasPublicClassroomPreview: hasPreview,
+      publicClassroomPreviewRefs: List<String>.unmodifiable(refs),
+    );
+  }
+
+  final String name;
+  final String welcomeSummary;
+  final int approxMemberCount;
+  final int verifiedMerchantCount;
+  final List<String> supportedLanguages;
+  final String localCurrency;
+  final bool hasPublicClassroomPreview;
+  final List<String> publicClassroomPreviewRefs;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'name': name,
+        'welcome_summary': welcomeSummary,
+        'approx_member_count': approxMemberCount,
+        'verified_merchant_count': verifiedMerchantCount,
+        'supported_languages': supportedLanguages,
+        'local_currency': localCurrency,
+        'public_classroom_preview_refs': publicClassroomPreviewRefs,
+      };
+}
+
+/// Typed exception surfaced by async M2.2 runtime commands (`ARCH-M2S2-001` §2).
+///
+/// Carries only canonical error codes and redacted safe details — ZERO raw keys,
+/// invite codes, PINs, or filesystem paths.
+class RuntimeCommandException implements Exception {
+  const RuntimeCommandException({
+    required this.errorCode,
+    required this.message,
+    this.traceId,
+  });
+
+  final String errorCode;
+  final String message;
+  final String? traceId;
+
+  @override
+  String toString() => traceId != null
+      ? 'RuntimeCommandException($errorCode, trace_id=$traceId): $message'
+      : 'RuntimeCommandException($errorCode): $message';
+}
+
+/// Verified NIP-11 Community Preview DTO (`fetch_community_nip11_preview`, `ARCH-M2S2-001` §2).
+class Nip11CommunityPreviewDto {
+  const Nip11CommunityPreviewDto({
+    required this.canonicalWssUrl,
+    required this.blossomUrl,
+    required this.supportedNips,
+    required this.authRequired,
+    required this.restrictedWrites,
+    this.pubkey,
+    required this.lnurlDomain,
+    required this.addressRailMode,
+    required this.directoryCard,
+  });
+
+  factory Nip11CommunityPreviewDto.fromJson(Map<String, dynamic> json) {
+    final List<int> nips =
+        ((json['supported_nips'] as List<dynamic>?) ?? <dynamic>[])
+            .whereType<num>()
+            .map((num n) => n.toInt())
+            .toList(growable: false);
+    final Object? rawCard = json['directory_card'];
+    final Map<String, dynamic> cardMap = rawCard is Map<Object?, Object?>
+        ? Map<String, dynamic>.from(rawCard)
+        : const <String, dynamic>{};
+    final String? pk = (json['pubkey'] as String?)?.trim();
+    return Nip11CommunityPreviewDto(
+      canonicalWssUrl: (json['canonical_wss_url'] ?? '').toString(),
+      blossomUrl: (json['blossom_url'] ?? '').toString(),
+      supportedNips: List<int>.unmodifiable(nips),
+      authRequired: json['auth_required'] == true,
+      restrictedWrites: json['restricted_writes'] == true,
+      pubkey: (pk != null && pk.isNotEmpty) ? pk : null,
+      lnurlDomain: (json['lnurl_domain'] ?? '').toString(),
+      addressRailMode: (json['address_rail_mode'] ?? '').toString(),
+      directoryCard: DirectoryCard7Fields.fromJson(cardMap),
+    );
+  }
+
+  final String canonicalWssUrl;
+  final String blossomUrl;
+  final List<int> supportedNips;
+  final bool authRequired;
+  final bool restrictedWrites;
+  final String? pubkey;
+  final String lnurlDomain;
+  final String addressRailMode;
+  final DirectoryCard7Fields directoryCard;
+}
+
+/// Live community join result DTO (`join_community_live`, `ARCH-M2S2-001` §2).
+class JoinCommunityLiveResultDto {
+  const JoinCommunityLiveResultDto({
+    required this.communityId,
+    required this.communityName,
+    required this.relayUrl,
+    required this.blossomUrl,
+    required this.admittedLive,
+    required this.syncedEventCount,
+    required this.role,
+    required this.directoryCard,
+  });
+
+  factory JoinCommunityLiveResultDto.fromJson(Map<String, dynamic> json) {
+    final Object? rawCard = json['directory_card'];
+    final Map<String, dynamic> cardMap = rawCard is Map<Object?, Object?>
+        ? Map<String, dynamic>.from(rawCard)
+        : const <String, dynamic>{};
+    return JoinCommunityLiveResultDto(
+      communityId: (json['community_id'] ?? '').toString(),
+      communityName: (json['community_name'] ?? '').toString(),
+      relayUrl: (json['relay_url'] ?? '').toString(),
+      blossomUrl: (json['blossom_url'] ?? '').toString(),
+      admittedLive: json['admitted_live'] == true,
+      syncedEventCount: (json['synced_event_count'] as num?)?.toInt() ?? 0,
+      role: (json['role'] ?? 'neighbor').toString(),
+      directoryCard: DirectoryCard7Fields.fromJson(cardMap),
+    );
+  }
+
+  final String communityId;
+  final String communityName;
+  final String relayUrl;
+  final String blossomUrl;
+  final bool admittedLive;
+  final int syncedEventCount;
+  final String role;
+  final DirectoryCard7Fields directoryCard;
+}
+
+/// Canonical live sync connectivity state (`ARCH-M2S2-001` §2 `query_sync_status`).
+enum SyncConnectivityState { online, syncing, offline, disconnected }
+
+SyncConnectivityState parseSyncConnectivityState(Object? raw) {
+  switch ((raw ?? '').toString().trim().toLowerCase()) {
+    case 'online':
+      return SyncConnectivityState.online;
+    case 'syncing':
+      return SyncConnectivityState.syncing;
+    case 'offline':
+      return SyncConnectivityState.offline;
+    case 'disconnected':
+    default:
+      return SyncConnectivityState.disconnected;
+  }
+}
+
+/// Live sync & offline outbox status DTO (`query_sync_status`, `ARCH-M2S2-001` §2).
+class SyncStatusDto {
+  const SyncStatusDto({
+    required this.connectivity,
+    required this.activeRelayUrl,
+    required this.activeBlossomUrl,
+    this.lastSyncUnix,
+    required this.pendingOutboxCount,
+    required this.revokedOrClosed,
+    this.lastErrorCode,
+    required this.isLiveNetworkEnabled,
+  });
+
+  factory SyncStatusDto.fromJson(Map<String, dynamic> json) {
+    final String? errCode = (json['last_error_code'] as String?)?.trim();
+    return SyncStatusDto(
+      connectivity: parseSyncConnectivityState(json['connectivity']),
+      activeRelayUrl: (json['active_relay_url'] ?? '').toString(),
+      activeBlossomUrl: (json['active_blossom_url'] ?? '').toString(),
+      lastSyncUnix: (json['last_sync_unix'] as num?)?.toInt(),
+      pendingOutboxCount: (json['pending_outbox_count'] as num?)?.toInt() ?? 0,
+      revokedOrClosed: json['revoked_or_closed'] == true,
+      lastErrorCode: (errCode != null && errCode.isNotEmpty) ? errCode : null,
+      isLiveNetworkEnabled: json['is_live_network_enabled'] == true,
+    );
+  }
+
+  final SyncConnectivityState connectivity;
+  final String activeRelayUrl;
+  final String activeBlossomUrl;
+  final int? lastSyncUnix;
+  final int pendingOutboxCount;
+  final bool revokedOrClosed;
+  final String? lastErrorCode;
+  final bool isLiveNetworkEnabled;
+
+  SyncStatusDto copyWith({
+    SyncConnectivityState? connectivity,
+    String? activeRelayUrl,
+    String? activeBlossomUrl,
+    int? lastSyncUnix,
+    int? pendingOutboxCount,
+    bool? revokedOrClosed,
+    String? lastErrorCode,
+    bool clearLastErrorCode = false,
+    bool? isLiveNetworkEnabled,
+  }) {
+    return SyncStatusDto(
+      connectivity: connectivity ?? this.connectivity,
+      activeRelayUrl: activeRelayUrl ?? this.activeRelayUrl,
+      activeBlossomUrl: activeBlossomUrl ?? this.activeBlossomUrl,
+      lastSyncUnix: lastSyncUnix ?? this.lastSyncUnix,
+      pendingOutboxCount: pendingOutboxCount ?? this.pendingOutboxCount,
+      revokedOrClosed: revokedOrClosed ?? this.revokedOrClosed,
+      lastErrorCode: clearLastErrorCode
+          ? null
+          : (lastErrorCode ?? this.lastErrorCode),
+      isLiveNetworkEnabled: isLiveNetworkEnabled ?? this.isLiveNetworkEnabled,
+    );
+  }
+}
+
+/// Active community sync result DTO (`sync_active_community`, `ARCH-M2S2-001` §2).
+class SyncActiveCommunityResultDto {
+  const SyncActiveCommunityResultDto({
+    required this.status,
+    required this.pulledCommunityEvents,
+    required this.pulledPublicEvents,
+    required this.flushedOutboxCount,
+  });
+
+  factory SyncActiveCommunityResultDto.fromJson(Map<String, dynamic> json) {
+    final Object? rawStatus = json['status'];
+    final Map<String, dynamic> statusMap = rawStatus is Map<Object?, Object?>
+        ? Map<String, dynamic>.from(rawStatus)
+        : const <String, dynamic>{};
+    return SyncActiveCommunityResultDto(
+      status: SyncStatusDto.fromJson(statusMap),
+      pulledCommunityEvents:
+          (json['pulled_community_events'] as num?)?.toInt() ?? 0,
+      pulledPublicEvents:
+          (json['pulled_public_events'] as num?)?.toInt() ?? 0,
+      flushedOutboxCount:
+          (json['flushed_outbox_count'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  final SyncStatusDto status;
+  final int pulledCommunityEvents;
+  final int pulledPublicEvents;
+  final int flushedOutboxCount;
+}
+
+/// Encrypted SQLite outbox flush result DTO (`flush_outbox`, `ARCH-M2S2-001` §2).
+class FlushOutboxResultDto {
+  const FlushOutboxResultDto({
+    required this.flushedCount,
+    required this.remainingCount,
+    required this.droppedRejectedCount,
+  });
+
+  factory FlushOutboxResultDto.fromJson(Map<String, dynamic> json) {
+    return FlushOutboxResultDto(
+      flushedCount: (json['flushed_count'] as num?)?.toInt() ?? 0,
+      remainingCount: (json['remaining_count'] as num?)?.toInt() ?? 0,
+      droppedRejectedCount:
+          (json['dropped_rejected_count'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  final int flushedCount;
+  final int remainingCount;
+  final int droppedRejectedCount;
+}
+
+/// Blossom EXIF-stripped upload result DTO (`upload_blossom_image_file`, `ARCH-M2S2-001` §2).
+class BlossomUploadResultDto {
+  const BlossomUploadResultDto({
+    required this.sha256,
+    required this.blossomUrl,
+    required this.fullUrl,
+    required this.mime,
+    required this.sizeBytes,
+    required this.storageClass,
+    required this.scanStatus,
+  });
+
+  factory BlossomUploadResultDto.fromJson(Map<String, dynamic> json) {
+    return BlossomUploadResultDto(
+      sha256: (json['sha256'] ?? '').toString(),
+      blossomUrl: (json['blossom_url'] ?? '').toString(),
+      fullUrl: (json['full_url'] ?? '').toString(),
+      mime: (json['mime'] ?? '').toString(),
+      sizeBytes: (json['size_bytes'] as num?)?.toInt() ?? 0,
+      storageClass: (json['storage_class'] ?? 'B-1').toString(),
+      scanStatus: (json['scan_status'] ?? 'CLEAN').toString(),
+    );
+  }
+
+  final String sha256;
+  final String blossomUrl;
+  final String fullUrl;
+  final String mime;
+  final int sizeBytes;
+  final String storageClass;
+  final String scanStatus;
+}
+
+/// Blossom SHA-256 + magic-byte verified fetch result DTO (`fetch_blossom_image_file`, `ARCH-M2S2-001` §2).
+class BlossomFetchResultDto {
+  const BlossomFetchResultDto({
+    required this.sha256,
+    required this.cachedFilePath,
+    required this.mime,
+    required this.sizeBytes,
+    required this.storageClass,
+  });
+
+  factory BlossomFetchResultDto.fromJson(Map<String, dynamic> json) {
+    return BlossomFetchResultDto(
+      sha256: (json['sha256'] ?? '').toString(),
+      cachedFilePath: (json['cached_file_path'] ?? '').toString(),
+      mime: (json['mime'] ?? '').toString(),
+      sizeBytes: (json['size_bytes'] as num?)?.toInt() ?? 0,
+      storageClass: (json['storage_class'] ?? 'B-1').toString(),
+    );
+  }
+
+  final String sha256;
+  final String cachedFilePath;
+  final String mime;
+  final int sizeBytes;
+  final String storageClass;
+}
+
+/// Validates a user-chosen Spend PIN strictly as `4..=12` ASCII digits (`SEC-M22-07`, `SEC-M2UX-01`).
+final RegExp spendPinDigitsPattern = RegExp(r'^[0-9]{4,12}$');
+
+bool isValidSpendPinFormat(String rawPin) =>
+    spendPinDigitsPattern.hasMatch(rawPin);
+
+/// Parsed result of a `nostr+community://`, `wss://`, or `https://` community link
+/// (`ARCH-M2S2-001` §3, `SEC-M22-SPEC-06`).
+///
+/// Callers MUST invoke [wipeInviteBytes] in `finally` whenever [inviteCodeUtf8] is non-null.
+class ParsedCommunityInviteUri {
+  ParsedCommunityInviteUri({
+    required this.canonicalWssUrl,
+    this.inviteCodeUtf8,
+  });
+
+  final String canonicalWssUrl;
+  final Uint8List? inviteCodeUtf8;
+
+  void wipeInviteBytes() {
+    final Uint8List? bytes = inviteCodeUtf8;
+    if (bytes != null) {
+      bytes.fillRange(0, bytes.length, 0);
+    }
+  }
+
+  @override
+  String toString() =>
+      'ParsedCommunityInviteUri(canonicalWssUrl: $canonicalWssUrl, '
+      'hasInviteCode: ${inviteCodeUtf8 != null && inviteCodeUtf8!.isNotEmpty})';
+}
+
+final RegExp _forbiddenUriCtlOrBidiPattern = RegExp(
+  r'[\u0000-\u0020\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069\\]',
+);
+final RegExp _validPublicFqdnLabelPattern = RegExp(
+  r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$',
+);
+final RegExp _ipv4LiteralPattern = RegExp(r'^\d{1,3}(?:\.\d{1,3}){3}$');
+
+bool _isSafeCommunityHost(String host) {
+  final String clean = host.trim().toLowerCase().replaceAll(RegExp(r'\.+$'), '');
+  if (clean.isEmpty ||
+      clean.length > 253 ||
+      !clean.contains('.') ||
+      clean.contains(':') ||
+      _ipv4LiteralPattern.hasMatch(clean)) {
+    return false;
+  }
+  if (clean == 'localhost' ||
+      clean.endsWith('.localhost') ||
+      clean.endsWith('.local') ||
+      clean.endsWith('.internal') ||
+      clean.endsWith('.onion')) {
+    return false;
+  }
+  final List<String> labels = clean.split('.');
+  if (labels.length < 2) return false;
+  for (final String label in labels) {
+    if (label.isEmpty ||
+        label.startsWith('xn--') ||
+        !_validPublicFqdnLabelPattern.hasMatch(label)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+String? _canonicalizeSecureCommunityOrigin(String rawOrigin) {
+  final String trimmed = rawOrigin.trim();
+  if (trimmed.isEmpty || _forbiddenUriCtlOrBidiPattern.hasMatch(trimmed)) {
+    return null;
+  }
+  final Uri? uri = Uri.tryParse(trimmed);
+  if (uri == null ||
+      !uri.hasScheme ||
+      !uri.hasAuthority ||
+      uri.userInfo.isNotEmpty ||
+      uri.authority.contains('@') ||
+      uri.hasQuery ||
+      uri.hasFragment) {
+    return null;
+  }
+  final String scheme = uri.scheme.toLowerCase();
+  if (scheme != 'wss' && scheme != 'https') {
+    return null;
+  }
+  if (uri.hasPort && uri.port != 443) {
+    return null;
+  }
+  if (uri.path.isNotEmpty && uri.path != '/') {
+    return null;
+  }
+  final String host = uri.host.toLowerCase().replaceAll(RegExp(r'\.+$'), '');
+  if (!_isSafeCommunityHost(host)) {
+    return null;
+  }
+  return 'wss://$host';
+}
+
+/// Strictly parses `nostr+community://`, `wss://`, or `https://` community address / invite URI.
+///
+/// Security invariants (`ARCH-M2S2-001` §3, `SEC-M22-SPEC-06`):
+/// - Rejects `http://`, `ws://`, `javascript:`, `file:`, embedded userinfo (`@`),
+///   non-443 ports, IP literals, `.localhost`/`.local`/`.internal`/`.onion`,
+///   and control/BiDi characters.
+/// - Extracts optional `invite=` query parameter directly into a mutable [Uint8List]
+///   so callers can zeroize it inside `finally`.
+ParsedCommunityInviteUri? parseCommunityInviteUri(String rawInput) {
+  final String trimmed = rawInput.trim();
+  if (trimmed.isEmpty || _forbiddenUriCtlOrBidiPattern.hasMatch(trimmed)) {
+    return null;
+  }
+  final Uri? uri = Uri.tryParse(trimmed);
+  if (uri == null || !uri.hasScheme || !uri.hasAuthority) {
+    return null;
+  }
+  if (uri.userInfo.isNotEmpty || uri.authority.contains('@')) {
+    return null;
+  }
+  final String scheme = uri.scheme.toLowerCase();
+  if (scheme == 'wss' || scheme == 'https') {
+    if (uri.hasFragment) return null;
+    if (uri.hasPort && uri.port != 443) return null;
+    if (uri.path.isNotEmpty && uri.path != '/') return null;
+    final String host = uri.host.toLowerCase().replaceAll(RegExp(r'\.+$'), '');
+    if (!_isSafeCommunityHost(host)) return null;
+    Uint8List? inviteBytes;
+    if (uri.hasQuery) {
+      // Only allow optional `invite` query param if present; reject arbitrary unknown params.
+      for (final String k in uri.queryParameters.keys) {
+        if (k != 'invite') return null;
+      }
+      final String rawInvite = (uri.queryParameters['invite'] ?? '').trim();
+      if (rawInvite.isNotEmpty) {
+        if (_forbiddenUriCtlOrBidiPattern.hasMatch(rawInvite)) return null;
+        inviteBytes = Uint8List.fromList(utf8.encode(rawInvite));
+      }
+    }
+    return ParsedCommunityInviteUri(
+      canonicalWssUrl: 'wss://$host',
+      inviteCodeUtf8: inviteBytes,
+    );
+  }
+
+  if (scheme == 'nostr+community') {
+    if (uri.hasFragment) return null;
+    if (uri.hasPort && uri.port != 443) return null;
+    final String? relayParam = uri.queryParameters['relay']?.trim();
+    final String? canonicalWss;
+    if (relayParam != null && relayParam.isNotEmpty) {
+      canonicalWss = _canonicalizeSecureCommunityOrigin(relayParam);
+    } else {
+      final String host =
+          uri.host.toLowerCase().replaceAll(RegExp(r'\.+$'), '');
+      canonicalWss = _isSafeCommunityHost(host) ? 'wss://$host' : null;
+    }
+    if (canonicalWss == null) {
+      return null;
+    }
+    Uint8List? inviteBytes;
+    final String rawInvite = (uri.queryParameters['invite'] ?? '').trim();
+    if (rawInvite.isNotEmpty) {
+      if (_forbiddenUriCtlOrBidiPattern.hasMatch(rawInvite)) return null;
+      inviteBytes = Uint8List.fromList(utf8.encode(rawInvite));
+    }
+    return ParsedCommunityInviteUri(
+      canonicalWssUrl: canonicalWss,
+      inviteCodeUtf8: inviteBytes,
+    );
+  }
+
+  return null;
 }

@@ -64,7 +64,7 @@ cat > "$GRADLE_TMP/init.d/00-offline.gradle" <<'EOF'
 gradle.startParameter.setOffline(true)
 EOF
 
-# 3. Cross-compile Rust `crates/app-runtime` (default production features ONLY — zero test-ffi-harness!).
+# 3. Cross-compile Rust `crates/app-runtime` (production `live-network` features ONLY — zero test-ffi-harness!).
 export CARGO_HOME=/opt/pca-cache/cargo-home
 export CARGO_TARGET_DIR="${WORK_DIR}/target"
 export CARGO_BUILD_JOBS=2
@@ -85,11 +85,11 @@ export CFLAGS_aarch64_linux_android="-ffile-prefix-map=${WORK_DIR}=/pca-src -ffi
 export CFLAGS_armv7_linux_androideabi="${CFLAGS_aarch64_linux_android}"
 export RUSTFLAGS="--remap-path-prefix=${WORK_DIR}=/pca-src --remap-path-prefix=/opt/pca-cache/cargo-home=/pca-cargo --remap-path-prefix=/opt/android-sdk=/pca-ndk --remap-path-prefix=/usr/local/rustup=/pca-rustup --remap-path-prefix=/usr/local/cargo=/pca-cargo-sys -C symbol-mangling-version=v0 -C link-arg=-Wl,--build-id=none"
 
-echo "--- [1/4] Cross-compiling Rust app-runtime (arm64-v8a & armeabi-v7a, offline/frozen/locked) ---"
+echo "--- [1/4] Cross-compiling Rust app-runtime (--features live-network, arm64-v8a & armeabi-v7a, offline/frozen/locked) ---"
 (
   cd "$WORK_DIR"
-  cargo build -p app-runtime --release --offline --frozen --locked --target aarch64-linux-android
-  cargo build -p app-runtime --release --offline --frozen --locked --target armv7-linux-androideabi
+  cargo build -p app-runtime --features live-network --release --offline --frozen --locked --target aarch64-linux-android
+  cargo build -p app-runtime --features live-network --release --offline --frozen --locked --target armv7-linux-androideabi
 )
 
 JNILIBS_DIR="${WORK_DIR}/apps/client_flutter/android/app/src/main/jniLibs"

@@ -65,6 +65,13 @@ pub struct PcaRuntimeHandle {
     virtual_clock: Option<Arc<VirtualClockCell>>,
 }
 
+// SEC-M22-SPEC-04: Compile-time proof that `PcaRuntimeHandle` is safely shareable across
+// the main UI isolate and the serialized background Dart worker isolate (`0` new C-ABI exports!).
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PcaRuntimeHandle>();
+};
+
 /// Borrowed serialization wrapper for 12-word recovery display (zero intermediate `serde_json::Value` copies — `SEC-P4S2-06`).
 #[derive(Serialize)]
 struct BackupWordsJson<'a> {

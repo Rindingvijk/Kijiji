@@ -128,14 +128,16 @@ class NativeStorageInitResult {
   }
 }
 
-/// Outcome of runtime bootstrap for `main.dart` (`ARCH-M2S1-001` §4 #1).
+/// Outcome of runtime bootstrap for `main.dart` (`ARCH-M2S1-001` §4 #1, `ARCH-M2S2-001` §3).
 class RuntimeBootstrapResult {
   const RuntimeBootstrapResult.ready({
     required AppRuntimeFacade this.facade,
     this.isNativeAndroidRuntime = false,
     this.strongBoxBacked = false,
     this.storageInit,
-  })  : errorCode = null,
+    bool? hasPersonalVaultOverride,
+  })  : _hasPersonalVaultOverride = hasPersonalVaultOverride,
+        errorCode = null,
         safeMessage = null;
 
   const RuntimeBootstrapResult.failure({
@@ -144,7 +146,8 @@ class RuntimeBootstrapResult {
   })  : facade = null,
         isNativeAndroidRuntime = true,
         strongBoxBacked = false,
-        storageInit = null;
+        storageInit = null,
+        _hasPersonalVaultOverride = false;
 
   final AppRuntimeFacade? facade;
   final String? errorCode;
@@ -152,8 +155,15 @@ class RuntimeBootstrapResult {
   final bool isNativeAndroidRuntime;
   final bool strongBoxBacked;
   final NativeStorageInitResult? storageInit;
+  final bool? _hasPersonalVaultOverride;
 
   bool get isReady => facade != null && errorCode == null;
+
+  /// True when a personal sovereign vault already exists on encrypted native storage.
+  /// On native Android first launch (`isNativeAndroidRuntime && !hasPersonalVault`),
+  /// `main.dart` routes to [KijijiOnboardingFlow] (`ARCH-M2S2-001` §3).
+  bool get hasPersonalVault =>
+      _hasPersonalVaultOverride ?? (storageInit?.hasPersonalVault ?? false);
 }
 
 typedef KeystoreBootstrapLoader = Future<KeystoreBootstrapPayload> Function();

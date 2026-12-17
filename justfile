@@ -22,13 +22,15 @@ lint-rust:
 check-zero-lopdf:
     node -e "const cp=require('child_process');const out=cp.execFileSync('cargo',['tree','--offline','-p','relay-server'],{encoding:'utf8'});if(/\blopdf\b/i.test(out)){console.error('FATAL: lopdf found in relay-server');process.exit(1);}console.log('PASS: 0 lopdf deps in services/relay-server (SEC-P3-03)');"
 
-# Verify opt-in PR 5.3a live-tls & live-relay-tls offline (Clippy, 0 banned crates, default isolation, loopback TLS 1.3 tests)
+# Verify opt-in PR 5.3a + Slice M2.2 live-tls, live-relay-tls & app-runtime live-network offline (Clippy, 0 banned crates, default isolation, loopback TLS 1.3 tests)
 check-live-tls-offline:
     cargo clippy -p adapter-wallet-spark --features live-tls --all-targets --offline -- -D warnings
     cargo clippy -p adapter-relay-sync --features live-relay-tls --all-targets --offline -- -D warnings
-    node -e "const cp=require('child_process');const banned=/\b(aws_lc_rs|aws-lc-rs|aws-lc-sys|openssl-sys|reqwest|lopdf)\b/i;for(const args of [['tree','--offline','-e','features','-p','adapter-wallet-spark','--features','live-tls'],['tree','--offline','-e','features','-p','adapter-relay-sync','--features','live-relay-tls']]){const out=cp.execFileSync('cargo',args,{encoding:'utf8'});const m=out.match(banned);if(m){console.error('FATAL: forbidden crate/feature '+m[0]+' in cargo '+args.join(' '));process.exit(1);}}const defTls=/\b(tokio-rustls|rustls|webpki-roots)\b/i;for(const args of [['tree','--offline','-p','adapter-wallet-spark'],['tree','--offline','-e','normal','-p','adapter-wallet-spark'],['tree','--offline','-e','normal','-p','adapter-relay-sync']]){const out=cp.execFileSync('cargo',args,{encoding:'utf8'});const m=out.match(defTls);if(m){console.error('FATAL: live-TLS crate '+m[0]+' leaked into default build: cargo '+args.join(' '));process.exit(1);}}const relayAll=cp.execFileSync('cargo',['tree','--offline','-p','adapter-relay-sync'],{encoding:'utf8'});if(/\btokio-rustls\b/i.test(relayAll)){console.error('FATAL: tokio-rustls leaked into default adapter-relay-sync graph');process.exit(1);}console.log('PASS: 0 aws-lc/openssl/reqwest/lopdf under live-tls/live-relay-tls & 0 TLS leak into default R3 builds');"
+    cargo clippy -p app-runtime --features live-network --all-targets --offline -- -D warnings
+    node -e "const cp=require('child_process');const banned=/\b(aws_lc_rs|aws-lc-rs|aws-lc-sys|openssl-sys|reqwest|lopdf)\b/i;for(const args of [['tree','--offline','-e','features','-p','adapter-wallet-spark','--features','live-tls'],['tree','--offline','-e','features','-p','adapter-relay-sync','--features','live-relay-tls'],['tree','--offline','-e','features','-p','app-runtime','--features','live-network']]){const out=cp.execFileSync('cargo',args,{encoding:'utf8'});const m=out.match(banned);if(m){console.error('FATAL: forbidden crate/feature '+m[0]+' in cargo '+args.join(' '));process.exit(1);}}const defTls=/\b(tokio-rustls|rustls|webpki-roots)\b/i;for(const args of [['tree','--offline','-p','adapter-wallet-spark'],['tree','--offline','-e','normal','-p','adapter-wallet-spark'],['tree','--offline','-e','normal','-p','adapter-relay-sync'],['tree','--offline','-e','normal','-p','app-runtime']]){const out=cp.execFileSync('cargo',args,{encoding:'utf8'});const m=out.match(defTls);if(m){console.error('FATAL: live-TLS crate '+m[0]+' leaked into default build: cargo '+args.join(' '));process.exit(1);}}for(const pkg of ['adapter-relay-sync','app-runtime']){const allOut=cp.execFileSync('cargo',['tree','--offline','-p',pkg],{encoding:'utf8'});if(/\btokio-rustls\b/i.test(allOut)){console.error('FATAL: tokio-rustls leaked into default '+pkg+' graph');process.exit(1);}}console.log('PASS: 0 aws-lc/openssl/reqwest/lopdf under live-tls/live-relay-tls/live-network & 0 TLS leak into default R3 builds');"
     cargo test -p adapter-wallet-spark --features live-tls --offline
     cargo test -p adapter-relay-sync --features live-relay-tls --offline
+    cargo test -p app-runtime --features live-network --offline
 
 # Verify opt-in PR 5.3b live-spark-sdk Bitcoin-only 4-gate audit, Clippy, offline unit tests, and Mainnet gate tests (requires protoc)
 check-spark-bitcoin-only:
@@ -38,11 +40,13 @@ check-spark-bitcoin-only:
     cargo test -p adapter-wallet-spark --features live-spark-sdk --offline
     cargo test -p adapter-wallet-spark --features live-spark-mainnet --offline -- live_spark::tests
 
-# Assert SEC-P4S3-01/SEC-P4S3-10 + QA-FT2-06 genuine PE/ELF/Mach-O export-table hygiene (17 prod / 0 test)
+# Assert SEC-P4S3-01/SEC-P4S3-10 + QA-FT2-06 + OPS-M22-02 genuine PE/ELF/Mach-O export-table hygiene (17 prod / 0 test on BOTH default & live-network)
 check-prod-ffi-exports:
     node --test scripts/check_prod_ffi_exports.test.mjs
     cargo build -p app-runtime --offline --target-dir target/prod-verify
     node scripts/check_prod_ffi_exports.mjs --dir target/prod-verify/debug
+    cargo build -p app-runtime --features live-network --offline --target-dir target/prod-verify-live-net
+    node scripts/check_prod_ffi_exports.mjs --dir target/prod-verify-live-net/debug
 
 # Run Antigravity lifecycle hook guard self-tests
 test-hooks:

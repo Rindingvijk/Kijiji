@@ -1,0 +1,1346 @@
+/// Tier-3 Neutral Kijiji First-Launch Onboarding Flow (`ARCH-M2S2-001` §3, `MILESTONE_2_KIJIJI_UX_SPEC.md` Surface 1).
+///
+/// 4-Step Real-Phone Flow:
+/// 1. Neutral Welcome (`kijiji_onboard_welcome`, `kijiji_onboard_create_btn`)
+/// 2. Mandatory User-Chosen Spend PIN (`4..=12` ASCII digits, `0` defaults) -> `provisionSovereignAccount`
+/// 3. Join Community (Scan QR or Enter Invite Code / Community Address -> 7-Field NIP-11 Preview -> `joinCommunityLive`)
+/// 4. Decision A2 12-Word Backup Offer & 3-Word Quiz (or Skip to explore in `LOCKED_UNBACKED`)
+///
+/// Security & Layer Invariants:
+/// - Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi`, `dart:io`, or `lib/core/security/**` imports.
+/// - Strictly Neutral (`NEG-19`): ZERO pilot strings; Community Address starts EMPTY with RFC 2606 `.example` hint.
+/// - Zero banned jargon (`Spark`, `L1`, `NIP-42`, `nsec`, `npub`, `BIP-39`, `StrongBox`, `relay`) in primary UI copy.
+/// - Enforces Android `FLAG_SECURE` via Tier-2 `ScreenSecurityController` across Spend PIN and 12-word reveal/quiz.
+/// - Extracts invite code directly into a mutable `Uint8List` zeroized in `finally`, and clears PIN/invite inputs immediately.
+
+import 'dart:convert' show utf8;
+import 'dart:typed_data' show Uint8List;
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../application/app_runtime_facade.dart';
+import '../../application/screen_security_controller.dart';
+import '../theme.dart';
+
+/// Optional QR scanner hook returning a raw `nostr+community://` or `wss://` URI string.
+typedef OnboardingQrScanner = Future<String?> Function();
+
+class KijijiOnboardingFlow extends StatefulWidget {
+  const KijijiOnboardingFlow({
+    super.key,
+    required this.facade,
+    required this.onOnboardingComplete,
+    this.screenSecurity,
+    this.onScanQrUri,
+  });
+
+  final AppRuntimeFacade facade;
+  final VoidCallback onOnboardingComplete;
+  final ScreenSecurityController? screenSecurity;
+  final OnboardingQrScanner? onScanQrUri;
+
+  @override
+  State<KijijiOnboardingFlow> createState() => _KijijiOnboardingFlowState();
+}
+
+class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
+  // 0 = Welcome, 1 = Create & Confirm Spend PIN, 2 = Join Community & 7-Field Preview, 3 = 12-Word Backup Offer / Quiz
+  int _step = 0;
+
+  final TextEditingController _pinController = TextEditingController();
+  final TextEditingController _pinConfirmController = TextEditingController();
+  final TextEditingController _communityAddressController =
+      TextEditingController();
+  final TextEditingController _inviteCodeController = TextEditingController();
+  final List<TextEditingController> _quizControllers = <TextEditingController>[
+    TextEditingController(),
+    TextEditingController(),
+    TextEditingController(),
+  ];
+
+  ScreenSecurityController? _activeScreenSecurity;
+  bool _showManualJoinFields = false;
+  bool _isBusy = false;
+  String? _pinError;
+  String? _joinError;
+  bool _joinErrorIsOffline = false;
+  Nip11CommunityPreviewDto? _preview;
+  Uint8List? _pendingQrInviteUtf8;
+
+  // Step 4 Backup Offer & Quiz
+  BackupWordsResult? _backupWords;
+  bool _inQuizSubstep = false;
+  List<int> _quizIndices = const <int>[0, 5, 11];
+  String? _backupError;
+
+  @override
+  void initState() {
+    super.initState();
+    _activeScreenSecurity =
+        widget.screenSecurity ??
+        ScreenSecurityScope.readOf(context) ??
+        ScreenSecurityController.shared;
+    _activeScreenSecurity!.acquireSensitiveLock().ignore();
+  }
+
+  @override
+  void dispose() {
+    _activeScreenSecurity?.releaseSensitiveLock().ignore();
+    _activeScreenSecurity = null;
+    _wipePendingQrInvite();
+    _pinController.clear();
+    _pinController.dispose();
+    _pinConfirmController.clear();
+    _pinConfirmController.dispose();
+    _communityAddressController.clear();
+    _communityAddressController.dispose();
+    _inviteCodeController.clear();
+    _inviteCodeController.dispose();
+    for (final TextEditingController ctrl in _quizControllers) {
+      ctrl.clear();
+      ctrl.dispose();
+    }
+    _backupWords = null;
+    super.dispose();
+  }
+
+  void _wipePendingQrInvite() {
+    AppRuntimeFacade.zeroizeByteBuffer(_pendingQrInviteUtf8);
+    _pendingQrInviteUtf8 = null;
+  }
+
+  void _submitSpendPin() {
+    if (_isBusy) return;
+    final String pin = _pinController.text.trim();
+    final String confirm = _pinConfirmController.text.trim();
+
+    if (!isValidSpendPinFormat(pin) || pin != confirm) {
+      _pinConfirmController.clear();
+      setState(() {
+        _pinError = "PINs don't match — enter 4 to 12 digits";
+      });
+      return;
+    }
+
+    setState(() {
+      _isBusy = true;
+      _pinError = null;
+    });
+
+    final WalletOperationResult res =
+        widget.facade.provisionSovereignAccount(pin);
+    _pinController.clear();
+    _pinConfirmController.clear();
+
+    if (!mounted) return;
+    if (!res.success) {
+      setState(() {
+        _isBusy = false;
+        _pinError = res.message.isNotEmpty
+            ? res.message
+            : 'Unable to create your account right now. Please try again.';
+      });
+      return;
+    }
+
+    setState(() {
+      _isBusy = false;
+      _pinError = null;
+      _step = 2;
+    });
+  }
+
+  Future<void> _handleScanQrTap() async {
+    if (_isBusy) return;
+    final OnboardingQrScanner? scanner = widget.onScanQrUri;
+    if (scanner == null) {
+      setState(() {
+        _showManualJoinFields = true;
+        _joinError = null;
+        _joinErrorIsOffline = false;
+      });
+      return;
+    }
+    final String? scanned = await scanner();
+    if (!mounted) return;
+    if (scanned == null || scanned.trim().isEmpty) {
+      setState(() {
+        _showManualJoinFields = true;
+        _joinError = null;
+        _joinErrorIsOffline = false;
+      });
+      return;
+    }
+    final ParsedCommunityInviteUri? parsed = parseCommunityInviteUri(scanned);
+    if (parsed == null) {
+      setState(() {
+        _showManualJoinFields = true;
+        _joinError =
+            "That invite couldn't be used. Ask for a fresh one and try again.";
+        _joinErrorIsOffline = false;
+      });
+      return;
+    }
+    _wipePendingQrInvite();
+    _communityAddressController.text = parsed.canonicalWssUrl;
+    _pendingQrInviteUtf8 = parsed.inviteCodeUtf8;
+    setState(() {
+      _showManualJoinFields = true;
+      _joinError = null;
+      _joinErrorIsOffline = false;
+    });
+    await _checkCommunityPreview();
+  }
+
+  Future<void> _checkCommunityPreview() async {
+    if (_isBusy) return;
+    final String rawInput = _communityAddressController.text.trim();
+    final ParsedCommunityInviteUri? parsed = parseCommunityInviteUri(rawInput);
+    if (parsed == null) {
+      setState(() {
+        _preview = null;
+        _joinError =
+            'Enter a valid encrypted community address (for example wss://community.example).';
+        _joinErrorIsOffline = false;
+      });
+      return;
+    }
+
+    if (parsed.inviteCodeUtf8 != null && parsed.inviteCodeUtf8!.isNotEmpty) {
+      _wipePendingQrInvite();
+      _pendingQrInviteUtf8 = parsed.inviteCodeUtf8;
+      // Strip `?invite=...` immediately from the visible TextEditingController (`CR-M22-N2`).
+      _communityAddressController.text = parsed.canonicalWssUrl;
+    }
+
+    setState(() {
+      _isBusy = true;
+      _joinError = null;
+      _joinErrorIsOffline = false;
+    });
+
+    try {
+      final Nip11CommunityPreviewDto preview =
+          await widget.facade.fetchCommunityNip11Preview(parsed.canonicalWssUrl);
+      if (!mounted) return;
+      setState(() {
+        _isBusy = false;
+        _preview = preview;
+        _joinError = null;
+        _joinErrorIsOffline = false;
+      });
+    } on RuntimeCommandException catch (err) {
+      if (!mounted) return;
+      final bool offline = err.errorCode == 'RELAY_UNREACHABLE';
+      setState(() {
+        _isBusy = false;
+        _preview = null;
+        _joinErrorIsOffline = offline;
+        _joinError = offline
+            ? "You're offline. Connect to the internet to join your community."
+            : "That community couldn't be verified right now. Check the address and try again.";
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _isBusy = false;
+        _preview = null;
+        _joinErrorIsOffline = true;
+        _joinError =
+            "You're offline. Connect to the internet to join your community.";
+      });
+    }
+  }
+
+  Future<void> _confirmJoinCommunity() async {
+    final Nip11CommunityPreviewDto? preview = _preview;
+    if (_isBusy || preview == null) return;
+
+    Uint8List? inviteBytes;
+    final String typedInvite = _inviteCodeController.text.trim();
+    if (typedInvite.isNotEmpty) {
+      inviteBytes = Uint8List.fromList(utf8.encode(typedInvite));
+      _inviteCodeController.clear();
+      _wipePendingQrInvite();
+    } else if (_pendingQrInviteUtf8 != null) {
+      inviteBytes = _pendingQrInviteUtf8;
+      _pendingQrInviteUtf8 = null;
+    }
+
+    setState(() {
+      _isBusy = true;
+      _joinError = null;
+      _joinErrorIsOffline = false;
+    });
+
+    try {
+      await widget.facade.joinCommunityLive(
+        relayUrl: preview.canonicalWssUrl,
+        inviteCodeUtf8: inviteBytes,
+        expectedBlossomUrl: preview.blossomUrl,
+      );
+      if (!mounted) return;
+      _enterBackupStep();
+    } on RuntimeCommandException catch (err) {
+      if (!mounted) return;
+      final String friendly;
+      bool offline = false;
+      if (err.errorCode == 'ADMISSION_RATE_LIMITED') {
+        friendly = 'Too many attempts. Please wait a few minutes.';
+      } else if (err.errorCode == 'RELAY_UNREACHABLE') {
+        offline = true;
+        friendly =
+            "You're offline. Connect to the internet to join your community.";
+      } else {
+        friendly =
+            "That invite couldn't be used. Ask for a fresh one and try again.";
+      }
+      setState(() {
+        _isBusy = false;
+        _joinError = friendly;
+        _joinErrorIsOffline = offline;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _isBusy = false;
+        _joinError =
+            "That invite couldn't be used. Ask for a fresh one and try again.";
+        _joinErrorIsOffline = false;
+      });
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(inviteBytes);
+    }
+  }
+
+  void _enterBackupStep() {
+    _wipePendingQrInvite();
+    _inviteCodeController.clear();
+    final BackupWordsResult words = widget.facade.fetchBackupWords();
+    setState(() {
+      _isBusy = false;
+      _backupWords = words;
+      _inQuizSubstep = false;
+      _backupError = null;
+      _step = 3;
+    });
+  }
+
+  void _startBackupQuiz() {
+    try {
+      final List<int> indices = widget.facade.generateBackupQuizIndices();
+      for (final TextEditingController ctrl in _quizControllers) {
+        ctrl.clear();
+      }
+      setState(() {
+        _quizIndices = indices;
+        _inQuizSubstep = true;
+        _backupError = null;
+      });
+    } on Object {
+      setState(() {
+        _backupError = 'Unable to prepare your backup check. Please try again.';
+      });
+    }
+  }
+
+  void _submitBackupQuiz() {
+    final List<String> answers = _quizControllers
+        .map((TextEditingController c) => c.text.trim().toLowerCase())
+        .toList(growable: false);
+    final WalletOperationResult res =
+        widget.facade.submitBackupQuiz(_quizIndices, answers);
+    if (res.success) {
+      for (final TextEditingController ctrl in _quizControllers) {
+        ctrl.clear();
+      }
+      _backupWords = null;
+      widget.onOnboardingComplete();
+      return;
+    }
+    setState(() {
+      _backupError =
+          'One or more words did not match. Check your paper copy and try again.';
+    });
+  }
+
+  void _skipBackupAndEnterApp() {
+    for (final TextEditingController ctrl in _quizControllers) {
+      ctrl.clear();
+    }
+    _backupWords = null;
+    widget.onOnboardingComplete();
+  }
+
+  Widget _buildFlagSecureBadge() {
+    return Container(
+      key: const Key('kijiji_backup_flag_secure_badge'),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: KijijiTokens.statusPositiveTint,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: const Row(
+        children: <Widget>[
+          Icon(
+            Icons.shield_outlined,
+            size: 18,
+            color: KijijiTokens.statusPositive,
+          ),
+          SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Screenshots paused for your privacy',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.inkPrimary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStepIndicator() {
+    return Row(
+      children: <Widget>[
+        Text(
+          'Step ${_step + 1} of 4',
+          style: const TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w700,
+            color: KijijiTokens.inkOnEspressoMuted,
+            fontFeatures: KijijiTokens.tabularFigures,
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Row(
+            children: List<Widget>.generate(4, (int idx) {
+              final bool active = idx <= _step;
+              return Expanded(
+                child: Container(
+                  height: 5,
+                  margin: EdgeInsetsDirectional.only(end: idx < 3 ? 6 : 0),
+                  decoration: BoxDecoration(
+                    color: active
+                        ? KijijiTokens.accentBitcoin
+                        : KijijiTokens.surfaceEspressoElevated,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              );
+            }),
+          ),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final Widget stepBody = switch (_step) {
+      0 => _buildStepWelcome(),
+      1 => _buildStepSpendPin(),
+      2 => _buildStepJoinCommunity(),
+      _ => _buildStepBackupOffer(),
+    };
+
+    return Scaffold(
+      backgroundColor: KijijiTokens.surfaceEspresso,
+      resizeToAvoidBottomInset: true,
+      body: Column(
+        children: <Widget>[
+          SafeArea(
+            bottom: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Text(
+                    'Kijiji',
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFFFFFFFF),
+                      letterSpacing: -0.3,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  _buildStepIndicator(),
+                ],
+              ),
+            ),
+          ),
+          Expanded(
+            child: ClipRRect(
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(KijijiTokens.sheetTopRadius),
+              ),
+              child: ColoredBox(
+                color: KijijiTokens.surfacePaper,
+                child: AnimatedSwitcher(
+                  duration: disableAnimations
+                      ? Duration.zero
+                      : const Duration(milliseconds: 180),
+                  child: SingleChildScrollView(
+                    key: ValueKey<int>(_step),
+                    padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
+                    child: stepBody,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStepWelcome() {
+    return Column(
+      key: const Key('kijiji_onboard_welcome'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Center(
+          child: Image.asset(
+            'assets/stickers/welcome_village.png',
+            width: 148,
+            height: 148,
+            fit: BoxFit.contain,
+            semanticLabel: 'Kijiji community village illustration',
+          ),
+        ),
+        const SizedBox(height: 16),
+        const Text(
+          'Welcome to Kijiji',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 24,
+            fontWeight: FontWeight.w800,
+            color: KijijiTokens.inkPrimary,
+          ),
+        ),
+        const SizedBox(height: 10),
+        const Text(
+          'Your local community and personal Bitcoin wallet in one place.',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 15,
+            height: 1.45,
+            color: KijijiTokens.inkSecondary,
+          ),
+        ),
+        const SizedBox(height: 20),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: KijijiTokens.surfaceCardWhite,
+            borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+            boxShadow: KijijiTokens.cardShadow,
+          ),
+          child: const Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              _WelcomeFeatureRow(
+                icon: Icons.verified_user_outlined,
+                text: 'Keys stay strictly on your phone — never on our servers.',
+              ),
+              SizedBox(height: 10),
+              _WelcomeFeatureRow(
+                icon: Icons.location_off_outlined,
+                text: 'Private by design — zero location tracking.',
+              ),
+              SizedBox(height: 10),
+              _WelcomeFeatureRow(
+                icon: Icons.storefront_outlined,
+                text: 'Trade locally with neighbors, shops, and learning circles.',
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 24),
+        FilledButton(
+          key: const Key('kijiji_onboard_create_btn'),
+          style: FilledButton.styleFrom(
+            backgroundColor: KijijiTokens.accentBitcoin,
+            foregroundColor: KijijiTokens.inkPrimary,
+            minimumSize: const Size(double.infinity, 52),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(999),
+            ),
+          ),
+          onPressed: () => setState(() => _step = 1),
+          child: const Text(
+            'Create My Account',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildStepSpendPin() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildFlagSecureBadge(),
+        const SizedBox(height: 16),
+        const Text(
+          'Create your Spend PIN to unlock payments',
+          style: TextStyle(
+            fontSize: 20,
+            fontWeight: FontWeight.w800,
+            color: KijijiTokens.inkPrimary,
+          ),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Choose 4 to 12 digits (6 digits recommended). You will enter this PIN before sending Bitcoin or unlocking your account.',
+          style: TextStyle(
+            fontSize: 13.5,
+            height: 1.45,
+            color: KijijiTokens.inkSecondary,
+          ),
+        ),
+        const SizedBox(height: 16),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: KijijiTokens.surfaceCardWhite,
+            borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+            boxShadow: KijijiTokens.cardShadow,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: TextField(
+                  key: const Key('kijiji_onboard_spend_pin_input'),
+                  controller: _pinController,
+                  obscureText: true,
+                  keyboardType: TextInputType.number,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  decoration: InputDecoration(
+                    labelText: 'Spend PIN (4–12 digits)',
+                    filled: true,
+                    fillColor: KijijiTokens.surfaceEditorialTint,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: TextField(
+                  key: const Key('kijiji_onboard_spend_pin_confirm_input'),
+                  controller: _pinConfirmController,
+                  obscureText: true,
+                  keyboardType: TextInputType.number,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  onSubmitted: (_) => _submitSpendPin(),
+                  decoration: InputDecoration(
+                    labelText: 'Confirm Spend PIN',
+                    filled: true,
+                    fillColor: KijijiTokens.surfaceEditorialTint,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
+              if (_pinError != null) ...<Widget>[
+                const SizedBox(height: 12),
+                Container(
+                  key: const Key('kijiji_onboard_pin_error_banner'),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.statusDangerTint,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      const Icon(
+                        Icons.error_outline,
+                        size: 18,
+                        color: KijijiTokens.statusDanger,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _pinError!,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        FilledButton(
+          key: const Key('kijiji_onboard_spend_pin_confirm_btn'),
+          style: FilledButton.styleFrom(
+            backgroundColor: KijijiTokens.accentBitcoin,
+            foregroundColor: KijijiTokens.inkPrimary,
+            minimumSize: const Size(double.infinity, 52),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(999),
+            ),
+          ),
+          onPressed: _isBusy ? null : _submitSpendPin,
+          child: Text(
+            _isBusy ? 'Creating account...' : 'Confirm Spend PIN',
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+          ),
+        ),
+        const SizedBox(height: 10),
+        TextButton(
+          style: TextButton.styleFrom(
+            foregroundColor: KijijiTokens.inkSecondary,
+            minimumSize: const Size(double.infinity, 48),
+          ),
+          onPressed: _isBusy ? null : () => setState(() => _step = 0),
+          child: const Text('Back'),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildStepJoinCommunity() {
+    final Nip11CommunityPreviewDto? preview = _preview;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        const Text(
+          'Join Your Local Community',
+          style: TextStyle(
+            fontSize: 20,
+            fontWeight: FontWeight.w800,
+            color: KijijiTokens.inkPrimary,
+          ),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Scan an in-person community QR code or enter your community address and invite code.',
+          style: TextStyle(
+            fontSize: 13.5,
+            height: 1.45,
+            color: KijijiTokens.inkSecondary,
+          ),
+        ),
+        const SizedBox(height: 16),
+        FilledButton.icon(
+          key: const Key('kijiji_onboard_scan_qr_btn'),
+          style: FilledButton.styleFrom(
+            backgroundColor: KijijiTokens.accentBitcoin,
+            foregroundColor: KijijiTokens.inkPrimary,
+            minimumSize: const Size(double.infinity, 50),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(999),
+            ),
+          ),
+          onPressed: _isBusy ? null : () => _handleScanQrTap().ignore(),
+          icon: const Icon(Icons.qr_code_scanner_outlined, size: 20),
+          label: const Text(
+            'Scan In-Person QR',
+            style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
+          ),
+        ),
+        const SizedBox(height: 10),
+        FilledButton.tonalIcon(
+          key: const Key('kijiji_onboard_enter_code_btn'),
+          style: FilledButton.styleFrom(
+            backgroundColor: KijijiTokens.surfaceCappuccino,
+            foregroundColor: KijijiTokens.inkPrimary,
+            minimumSize: const Size(double.infinity, 50),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(999),
+            ),
+          ),
+          onPressed: _isBusy
+              ? null
+              : () => setState(() {
+                    _showManualJoinFields = true;
+                    _joinError = null;
+                  }),
+          icon: const Icon(Icons.vpn_key_outlined, size: 19),
+          label: const Text(
+            'Enter Invite Code',
+            style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
+          ),
+        ),
+        if (_showManualJoinFields) ...<Widget>[
+          const SizedBox(height: 16),
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: KijijiTokens.surfaceCardWhite,
+              borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+              boxShadow: KijijiTokens.cardShadow,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: TextField(
+                    key: const Key('kijiji_onboard_community_address_input'),
+                    controller: _communityAddressController,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    keyboardType: TextInputType.url,
+                    decoration: InputDecoration(
+                      labelText: 'Community Address',
+                      hintText: 'wss://community.example',
+                      filled: true,
+                      fillColor: KijijiTokens.surfaceEditorialTint,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: TextField(
+                    key: const Key('kijiji_onboard_invite_code_input'),
+                    controller: _inviteCodeController,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    decoration: InputDecoration(
+                      labelText: 'Invite Code (optional if already admitted)',
+                      hintText: 'Enter invite code',
+                      filled: true,
+                      fillColor: KijijiTokens.surfaceEditorialTint,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                FilledButton(
+                  key: const Key('kijiji_onboard_check_community_btn'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: KijijiTokens.surfaceEspresso,
+                    foregroundColor: const Color(0xFFFFFFFF),
+                    minimumSize: const Size(double.infinity, 48),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                  onPressed:
+                      _isBusy ? null : () => _checkCommunityPreview().ignore(),
+                  child: Text(
+                    _isBusy ? 'Checking community...' : 'Preview Community',
+                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (_joinError != null) ...<Widget>[
+          const SizedBox(height: 12),
+          Container(
+            key: const Key('kijiji_onboard_invite_error_banner'),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: _joinErrorIsOffline
+                  ? KijijiTokens.statusCautionTint
+                  : KijijiTokens.statusDangerTint,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: <Widget>[
+                Icon(
+                  _joinErrorIsOffline
+                      ? Icons.wifi_off_outlined
+                      : Icons.error_outline,
+                  size: 18,
+                  color: _joinErrorIsOffline
+                      ? KijijiTokens.statusCaution
+                      : KijijiTokens.statusDanger,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _joinError!,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (preview != null) ...<Widget>[
+          const SizedBox(height: 16),
+          _buildCommunityPreviewCard(preview),
+        ],
+        const SizedBox(height: 16),
+        TextButton(
+          key: const Key('kijiji_onboard_skip_join_btn'),
+          style: TextButton.styleFrom(
+            foregroundColor: KijijiTokens.inkSecondary,
+            minimumSize: const Size(double.infinity, 48),
+          ),
+          onPressed: _isBusy ? null : _enterBackupStep,
+          child: const Text('Continue to Backup Setup'),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildCommunityPreviewCard(Nip11CommunityPreviewDto preview) {
+    final DirectoryCard7Fields card = preview.directoryCard;
+    final String hostDisplay =
+        preview.lnurlDomain.isNotEmpty ? preview.lnurlDomain : preview.canonicalWssUrl;
+
+    return Container(
+      key: const Key('kijiji_onboard_preview_card'),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfaceCardWhite,
+        borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+        boxShadow: KijijiTokens.cardShadow,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfaceSunGold,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: const Icon(
+                  Icons.groups_outlined,
+                  size: 22,
+                  color: KijijiTokens.inkPrimary,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      card.name,
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: Text(
+                        hostDisplay,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text(
+            card.welcomeSummary,
+            style: const TextStyle(
+              fontSize: 13.5,
+              height: 1.4,
+              color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              _PreviewMetaChip(
+                icon: Icons.people_outline,
+                label: '${formatGroupedInt(card.approxMemberCount)} members',
+              ),
+              _PreviewMetaChip(
+                icon: Icons.storefront_outlined,
+                label: '${formatGroupedInt(card.verifiedMerchantCount)} shops',
+              ),
+              _PreviewMetaChip(
+                icon: Icons.payments_outlined,
+                label: card.localCurrency,
+              ),
+              if (card.supportedLanguages.isNotEmpty)
+                _PreviewMetaChip(
+                  icon: Icons.translate_outlined,
+                  label: card.supportedLanguages.join(', ').toUpperCase(),
+                ),
+              if (card.hasPublicClassroomPreview ||
+                  card.publicClassroomPreviewRefs.isNotEmpty)
+                const _PreviewMetaChip(
+                  icon: Icons.school_outlined,
+                  label: 'Public lessons available',
+                ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          FilledButton(
+            key: const Key('kijiji_onboard_join_confirm_btn'),
+            style: FilledButton.styleFrom(
+              backgroundColor: KijijiTokens.accentBitcoin,
+              foregroundColor: KijijiTokens.inkPrimary,
+              minimumSize: const Size(double.infinity, 50),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(999),
+              ),
+            ),
+            onPressed:
+                _isBusy ? null : () => _confirmJoinCommunity().ignore(),
+            child: Text(
+              _isBusy ? 'Joining...' : 'Join ${card.name}',
+              maxLines: 2,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
+            ),
+          ),
+          const SizedBox(height: 8),
+          FilledButton.tonal(
+            key: const Key('kijiji_onboard_choose_another_btn'),
+            style: FilledButton.styleFrom(
+              backgroundColor: KijijiTokens.surfaceCappuccino,
+              foregroundColor: KijijiTokens.inkPrimary,
+              minimumSize: const Size(double.infinity, 48),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(999),
+              ),
+            ),
+            onPressed: _isBusy
+                ? null
+                : () => setState(() {
+                      _preview = null;
+                      _joinError = null;
+                    }),
+            child: const Text(
+              'Choose Another',
+              style: TextStyle(fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStepBackupOffer() {
+    final BackupWordsResult? res = _backupWords;
+    final List<String> words = (res != null && res.success)
+        ? res.words
+        : const <String>[];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildFlagSecureBadge(),
+        const SizedBox(height: 14),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: KijijiTokens.surfaceSunGold,
+            borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+          ),
+          child: const Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                'Save Your 12 Recovery Words',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                  color: KijijiTokens.inkPrimary,
+                ),
+              ),
+              SizedBox(height: 6),
+              Text(
+                'Save your 12 recovery words on paper so you can always restore your wallet if this phone is lost. You can explore now and unlock payments anytime.',
+                style: TextStyle(
+                  fontSize: 13.5,
+                  height: 1.4,
+                  color: KijijiTokens.inkPrimary,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        if (!_inQuizSubstep) ...<Widget>[
+          if (words.length >= 12)
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: Container(
+                key: const Key('kijiji_backup_words_grid'),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfaceCardWhite,
+                  borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+                  boxShadow: KijijiTokens.cardShadow,
+                ),
+                child: LayoutBuilder(
+                  builder: (BuildContext context, BoxConstraints constraints) {
+                    const double gap = 8.0;
+                    final double itemW = (constraints.maxWidth - gap) / 2;
+                    return Wrap(
+                      spacing: gap,
+                      runSpacing: gap,
+                      children: List<Widget>.generate(12, (int idx) {
+                        return Container(
+                          key: Key('onboard_backup_word_$idx'),
+                          width: itemW,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 9,
+                          ),
+                          decoration: BoxDecoration(
+                            color: KijijiTokens.surfacePaper,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            '${idx + 1}. ${words[idx]}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              fontFamily: 'monospace',
+                              color: KijijiTokens.inkPrimary,
+                              fontFeatures: KijijiTokens.tabularFigures,
+                            ),
+                          ),
+                        );
+                      }),
+                    );
+                  },
+                ),
+              ),
+            ),
+          const SizedBox(height: 16),
+          if (words.length >= 12)
+            FilledButton(
+              key: const Key('kijiji_onboard_start_quiz_btn'),
+              style: FilledButton.styleFrom(
+                backgroundColor: KijijiTokens.accentBitcoin,
+                foregroundColor: KijijiTokens.inkPrimary,
+                minimumSize: const Size(double.infinity, 50),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+              onPressed: _startBackupQuiz,
+              child: const Text(
+                'I Wrote All 12 Words · Start Check',
+                maxLines: 2,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+              ),
+            ),
+        ] else ...<Widget>[
+          Container(
+            key: const Key('kijiji_backup_quiz_step'),
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: KijijiTokens.surfaceCardWhite,
+              borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+              boxShadow: KijijiTokens.cardShadow,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                const Text(
+                  'Confirm 3 words from your paper backup',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                for (int i = 0; i < 3; i++) ...<Widget>[
+                  Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: TextField(
+                      key: Key('onboard_backup_quiz_input_$i'),
+                      controller: _quizControllers[i],
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      decoration: InputDecoration(
+                        labelText: 'Word #${_quizIndices[i] + 1}',
+                        filled: true,
+                        fillColor: KijijiTokens.surfaceEditorialTint,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                if (_backupError != null) ...<Widget>[
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: KijijiTokens.statusDangerTint,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      _backupError!,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                FilledButton(
+                  key: const Key('kijiji_onboard_verify_quiz_btn'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: KijijiTokens.accentBitcoin,
+                    foregroundColor: KijijiTokens.inkPrimary,
+                    minimumSize: const Size(double.infinity, 50),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                  onPressed: _submitBackupQuiz,
+                  child: const Text(
+                    'Verify & Activate Wallet',
+                    style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 10),
+        FilledButton.tonal(
+          key: const Key('kijiji_onboard_skip_backup_btn'),
+          style: FilledButton.styleFrom(
+            backgroundColor: KijijiTokens.surfaceCappuccino,
+            foregroundColor: KijijiTokens.inkPrimary,
+            minimumSize: const Size(double.infinity, 48),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(999),
+            ),
+          ),
+          onPressed: _skipBackupAndEnterApp,
+          child: const Text(
+            'Explore Now, Back Up Later',
+            style: TextStyle(fontWeight: FontWeight.w700),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _WelcomeFeatureRow extends StatelessWidget {
+  const _WelcomeFeatureRow({required this.icon, required this.text});
+
+  final IconData icon;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Icon(icon, size: 20, color: KijijiTokens.accentBitcoin),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            text,
+            style: const TextStyle(
+              fontSize: 13.5,
+              height: 1.35,
+              color: KijijiTokens.inkPrimary,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _PreviewMetaChip extends StatelessWidget {
+  const _PreviewMetaChip({required this.icon, required this.label});
+
+  final IconData icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfacePaper,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(icon, size: 15, color: KijijiTokens.inkSecondary),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.inkPrimary,
+                fontFeatures: KijijiTokens.tabularFigures,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
