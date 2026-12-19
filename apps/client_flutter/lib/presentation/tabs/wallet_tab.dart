@@ -15,6 +15,7 @@ import '../../application/app_runtime_facade.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/stift_icon.dart';
 
 class WalletTabBody extends StatelessWidget {
   const WalletTabBody({
@@ -66,8 +67,8 @@ class WalletTabBody extends StatelessWidget {
               children: <Widget>[
                 Row(
                   children: <Widget>[
-                    const Icon(
-                      Icons.lock_outline,
+                    const KijijiStiftIcon(
+                      StiftIconId.padlock,
                       color: KijijiTokens.surfaceEspresso,
                       size: 20,
                     ),
@@ -189,8 +190,8 @@ class WalletTabBody extends StatelessWidget {
                         color: KijijiTokens.surfacePaper,
                         borderRadius: BorderRadius.circular(12),
                       ),
-                      child: const Icon(
-                        Icons.bolt_outlined,
+                      child: const KijijiStiftIcon(
+                        StiftIconId.bolt,
                         size: 19,
                         color: KijijiTokens.accentBitcoin,
                       ),
@@ -239,8 +240,8 @@ class WalletTabBody extends StatelessWidget {
                         ],
                       ),
                     ),
-                    const Icon(
-                      Icons.chevron_right,
+                    const KijijiStiftIcon(
+                      StiftIconId.chevronRight,
                       size: 18,
                       color: KijijiTokens.inkMuted,
                     ),
@@ -271,8 +272,8 @@ class WalletTabBody extends StatelessWidget {
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: <Widget>[
-                            Icon(
-                              Icons.contacts_outlined,
+                            KijijiStiftIcon(
+                              StiftIconId.contacts,
                               size: 18,
                               color: KijijiTokens.surfaceEspresso,
                             ),
@@ -314,8 +315,8 @@ class WalletTabBody extends StatelessWidget {
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: <Widget>[
-                            Icon(
-                              Icons.point_of_sale_outlined,
+                            KijijiStiftIcon(
+                              StiftIconId.pos,
                               size: 18,
                               color: KijijiTokens.surfaceEspresso,
                             ),
@@ -375,7 +376,7 @@ class WalletTabBody extends StatelessWidget {
           ...activities.map((WalletActivityItem tx) {
             final ({
               String label,
-              IconData icon,
+              StiftIconId icon,
               Color fg,
               Color bg,
               bool isSettled,
@@ -387,9 +388,11 @@ class WalletTabBody extends StatelessWidget {
                 : (tx.isIncoming
                     ? KijijiTokens.statusPositiveTint
                     : KijijiTokens.surfacePaper);
-            final IconData leadingIcon = !badge.isSettled
+            final StiftIconId leadingIcon = !badge.isSettled
                 ? badge.icon
-                : (tx.isIncoming ? Icons.arrow_downward : Icons.arrow_upward);
+                : (tx.isIncoming
+                    ? StiftIconId.arrowDown
+                    : StiftIconId.arrowUp);
             final Color leadingFg = !badge.isSettled
                 ? badge.fg
                 : (tx.isIncoming
@@ -418,7 +421,7 @@ class WalletTabBody extends StatelessWidget {
                         color: leadingBg,
                         borderRadius: BorderRadius.circular(12),
                       ),
-                      child: Icon(
+                      child: KijijiStiftIcon(
                         leadingIcon,
                         size: 18,
                         color: leadingFg,
@@ -462,7 +465,11 @@ class WalletTabBody extends StatelessWidget {
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: <Widget>[
-                                Icon(badge.icon, size: 12, color: badge.fg),
+                                KijijiStiftIcon(
+                                  badge.icon,
+                                  size: 12,
+                                  color: badge.fg,
+                                ),
                                 const SizedBox(width: 4),
                                 Flexible(
                                   child: Text(
@@ -510,7 +517,7 @@ class WalletTabBody extends StatelessWidget {
 
   static ({
     String label,
-    IconData icon,
+    StiftIconId icon,
     Color fg,
     Color bg,
     bool isSettled,
@@ -522,7 +529,7 @@ class WalletTabBody extends StatelessWidget {
       case 'CONFIRMED':
         return (
           label: 'Settled',
-          icon: Icons.check_circle_outline,
+          icon: StiftIconId.checkCircle,
           fg: KijijiTokens.statusPositive,
           bg: KijijiTokens.statusPositiveTint,
           isSettled: true,
@@ -532,7 +539,7 @@ class WalletTabBody extends StatelessWidget {
       case 'FAILED':
         return (
           label: 'Failed',
-          icon: Icons.error_outline,
+          icon: StiftIconId.alertCircle,
           fg: KijijiTokens.statusDanger,
           bg: KijijiTokens.statusDangerTint,
           isSettled: false,
@@ -542,7 +549,7 @@ class WalletTabBody extends StatelessWidget {
       default:
         return (
           label: 'Pending Verification',
-          icon: Icons.schedule_outlined,
+          icon: StiftIconId.clock,
           fg: KijijiTokens.statusCaution,
           bg: KijijiTokens.statusCautionTint,
           isSettled: false,

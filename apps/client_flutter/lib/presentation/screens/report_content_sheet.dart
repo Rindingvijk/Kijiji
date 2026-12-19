@@ -13,6 +13,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
+import '../widgets/stift_icon.dart';
 
 Future<void> showReportContentSheet({
   required BuildContext context,
@@ -102,8 +103,8 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
           color: KijijiTokens.surfaceEspresso,
           borderRadius: BorderRadius.circular(12),
         ),
-        child: const Icon(
-          Icons.flag_outlined,
+        child: const KijijiStiftIcon(
+          StiftIconId.flag,
           size: 19,
           color: KijijiTokens.accentBitcoin,
         ),
@@ -126,8 +127,8 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
             ),
             child: const Row(
               children: <Widget>[
-                Icon(
-                  Icons.verified_user_outlined,
+                KijijiStiftIcon(
+                  StiftIconId.userShield,
                   size: 18,
                   color: KijijiTokens.statusPositive,
                 ),
@@ -235,10 +236,10 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
                         ),
                         child: Row(
                           children: <Widget>[
-                            Icon(
+                            KijijiStiftIcon(
                               selected
-                                  ? Icons.radio_button_checked
-                                  : Icons.radio_button_off,
+                                  ? StiftIconId.radioChecked
+                                  : StiftIconId.radioOff,
                               size: 18,
                               color: KijijiTokens.surfaceEspresso,
                             ),

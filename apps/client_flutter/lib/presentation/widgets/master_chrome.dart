@@ -10,40 +10,42 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
-import 'handsaw_icon.dart';
-import 'rain_cloud_icon.dart';
+import 'stift_icon.dart';
+
+/// Canonical Workshop tab icon (`docs/design/DESIGN.md` §1.B #5).
+/// Isolated as a single constant so Workshop icon refinements require a 1-line edit.
+const StiftIconId kWorkshopTabStiftIcon = StiftIconId.wrench;
 
 final RegExp _weatherCodeDelimiterPattern = RegExp(r'[\s_-]+');
 
 String _normalizeWeatherCode(String raw) =>
     raw.trim().toLowerCase().replaceAll(_weatherCodeDelimiterPattern, '_');
 
-/// Maps Zero-GPS community-level weather codes (`SEC-P1-002`) to clean vector `IconData`
-/// across the 5 canonical conditions (note: [buildWeatherIconWidget] renders custom
-/// [RainCloudIcon] for rainy conditions).
-IconData weatherIconForCode(String cityWeatherCode) {
+/// Maps Zero-GPS community-level weather codes (`SEC-P1-002`) to canonical
+/// Kijiji hand-drawn stift icons across the 5 canonical conditions.
+StiftIconId weatherStiftIconForCode(String cityWeatherCode) {
   switch (_normalizeWeatherCode(cityWeatherCode)) {
     case 'sunny':
     case 'clear':
-      return Icons.wb_sunny_outlined;
+      return StiftIconId.sun;
     case 'cloudy':
     case 'partly_cloudy':
     case 'overcast':
     case 'windy':
-      return Icons.cloud_outlined;
+      return StiftIconId.cloud;
     case 'clear_night':
     case 'night':
     case 'moon':
-      return Icons.nights_stay_outlined;
+      return StiftIconId.moon;
     case 'storm':
     case 'stormy':
     case 'thunderstorm':
-      return Icons.thunderstorm_outlined;
+      return StiftIconId.storm;
     case 'rainy':
     case 'rain':
     case 'showers':
     default:
-      return Icons.cloudy_snowing;
+      return StiftIconId.rain;
   }
 }
 
@@ -74,61 +76,19 @@ String weatherConditionLabel(String cityWeatherCode) {
   }
 }
 
-/// Builds the exact 5-condition weather vector widget (`#F7931A`, open-line weight),
-/// rendering custom [RainCloudIcon] (cloud + 3 angled raindrops) for rainy conditions.
+/// Builds the exact 5-condition weather hand-drawn stift icon widget (`#F7931A`).
 Widget buildWeatherIconWidget(
   String cityWeatherCode, {
   Key? key,
   Color color = KijijiTokens.accentBitcoin,
-  double size = 20.0,
+  double size = 21.0,
 }) {
-  switch (_normalizeWeatherCode(cityWeatherCode)) {
-    case 'sunny':
-    case 'clear':
-      return Icon(
-        Icons.wb_sunny_outlined,
-        key: key,
-        size: size,
-        color: color,
-      );
-    case 'cloudy':
-    case 'partly_cloudy':
-    case 'overcast':
-    case 'windy':
-      return Icon(
-        Icons.cloud_outlined,
-        key: key,
-        size: size,
-        color: color,
-      );
-    case 'clear_night':
-    case 'night':
-    case 'moon':
-      return Icon(
-        Icons.nights_stay_outlined,
-        key: key,
-        size: size,
-        color: color,
-      );
-    case 'storm':
-    case 'stormy':
-    case 'thunderstorm':
-      return Icon(
-        Icons.thunderstorm_outlined,
-        key: key,
-        size: size,
-        color: color,
-      );
-    case 'rainy':
-    case 'rain':
-    case 'showers':
-    default:
-      return RainCloudIcon(
-        key: key,
-        size: size,
-        color: color,
-      );
-  }
+  return KijijiStiftIcon(
+    weatherStiftIconForCode(cityWeatherCode),
+    key: key,
+    size: size,
+    color: color,
+  );
 }
 
 /// Interactive fixed-width (`48×44px`) weather slot that cross-fades strictly in place
@@ -257,32 +217,37 @@ class _InteractiveHeaderWeatherSlotState
   }
 }
 
-/// Builds the strictly OUTLINED icon widget for any of the 7 canonical tabs.
+/// Returns the canonical hand-drawn stift icon for any of the 7 tabs (`docs/design/DESIGN.md` §1.B).
+StiftIconId tabStiftIconFor(AppTab tab) {
+  switch (tab) {
+    case AppTab.home:
+      return StiftIconId.house;
+    case AppTab.market:
+      return StiftIconId.marketStall;
+    case AppTab.classroom:
+      return StiftIconId.graduationCap;
+    case AppTab.townsquare:
+      return StiftIconId.megaphone;
+    case AppTab.workshop:
+      return kWorkshopTabStiftIcon;
+    case AppTab.wallet:
+      return StiftIconId.bitcoin;
+    case AppTab.settings:
+      return StiftIconId.gear;
+  }
+}
+
+/// Builds the canonical hand-drawn stift icon widget for any of the 7 tabs.
 Widget buildTabOutlinedIcon({
   required AppTab tab,
   required Color color,
   required double size,
 }) {
-  switch (tab) {
-    case AppTab.home:
-      return Icon(Icons.home_outlined, size: size, color: color);
-    case AppTab.market:
-      return Icon(Icons.storefront_outlined, size: size, color: color);
-    case AppTab.classroom:
-      return Icon(Icons.school_outlined, size: size, color: color);
-    case AppTab.townsquare:
-      return Icon(Icons.campaign_outlined, size: size, color: color);
-    case AppTab.workshop:
-      return HandsawIcon(size: size, color: color);
-    case AppTab.wallet:
-      return Icon(
-        Icons.account_balance_wallet_outlined,
-        size: size,
-        color: color,
-      );
-    case AppTab.settings:
-      return Icon(Icons.settings_outlined, size: size, color: color);
-  }
+  return KijijiStiftIcon(
+    tabStiftIconFor(tab),
+    size: size,
+    color: color,
+  );
 }
 
 /// Uniform Adaptive Deep Espresso Header (`#1E1512`) shared identically across all 7 tabs.
@@ -377,9 +342,9 @@ class EspressoMasterHeader extends StatelessWidget {
                           minWidth: 44,
                           minHeight: 44,
                         ),
-                        icon: const Icon(
-                          Icons.notifications_outlined,
-                          size: 22,
+                        icon: const KijijiStiftIcon(
+                          StiftIconId.bell,
+                          size: 23,
                           color: Color(0xFFFFFFFF),
                         ),
                         onPressed: onNotificationsPressed,
@@ -462,8 +427,12 @@ class FloatingCappuccinoDock extends StatelessWidget {
                   final bool selected = activeTab == tab;
                   final String label = AppStrings.tabLabel(language, tab.name);
                   final double iconSize = selected
-                      ? (isNarrow ? 21.0 : 23.0)
-                      : 21.0;
+                      ? (showLabels
+                          ? (isNarrow ? 20.0 : 22.0)
+                          : (isNarrow ? 24.0 : 26.0))
+                      : (showLabels
+                          ? (isNarrow ? 21.0 : 22.0)
+                          : (isNarrow ? 22.0 : 24.0));
 
                   return Expanded(
                     child: Semantics(
@@ -652,8 +621,9 @@ class DesktopMasterSidebar extends StatelessWidget {
             ListTile(
               key: const Key('desktop_workshop_reserved_slot'),
               enabled: true,
-              leading: const HandsawIcon(
-                size: 20,
+              leading: const KijijiStiftIcon(
+                kWorkshopTabStiftIcon,
+                size: 21,
                 color: KijijiTokens.inkSecondary,
               ),
               title: const Text(
@@ -686,29 +656,29 @@ class KijijiSyncStatusPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final IconData icon;
+    final StiftIconId icon;
     final Color accentColor;
     final String label;
 
     switch (status.connectivity) {
       case SyncConnectivityState.online:
-        icon = Icons.check_circle_outline;
+        icon = StiftIconId.checkCircle;
         accentColor = KijijiTokens.statusPositive;
         label = status.pendingOutboxCount > 0
             ? 'Online · ${status.pendingOutboxCount} queued'
             : 'Online';
       case SyncConnectivityState.syncing:
-        icon = Icons.sync;
+        icon = StiftIconId.sync;
         accentColor = KijijiTokens.accentBitcoin;
         label = 'Syncing…';
       case SyncConnectivityState.offline:
-        icon = Icons.wifi_off_outlined;
+        icon = StiftIconId.wifiOff;
         accentColor = KijijiTokens.surfaceSunGold;
         label = status.pendingOutboxCount > 0
             ? 'Offline · ${status.pendingOutboxCount} queued'
             : 'Offline';
       case SyncConnectivityState.disconnected:
-        icon = Icons.cloud_off_outlined;
+        icon = StiftIconId.cloudOff;
         accentColor = KijijiTokens.statusDanger;
         label = status.revokedOrClosed
             ? 'Disconnected · Access closed'
@@ -731,7 +701,7 @@ class KijijiSyncStatusPill extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                Icon(icon, size: 13.5, color: accentColor),
+                KijijiStiftIcon(icon, size: 14, color: accentColor),
                 const SizedBox(width: 5),
                 Flexible(
                   child: Text(
@@ -777,7 +747,7 @@ class EspressoActionPill extends StatelessWidget {
     this.isPrimary = false,
   });
 
-  final IconData icon;
+  final StiftIconId icon;
   final String label;
   final VoidCallback onPressed;
   final bool isPrimary;
@@ -803,7 +773,7 @@ class EspressoActionPill extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             mainAxisAlignment: MainAxisAlignment.center,
             children: <Widget>[
-              Icon(icon, size: 16, color: fg),
+              KijijiStiftIcon(icon, size: 17, color: fg),
               const SizedBox(width: 5),
               Flexible(
                 child: Text(

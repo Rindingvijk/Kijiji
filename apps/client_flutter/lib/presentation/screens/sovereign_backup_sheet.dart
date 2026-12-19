@@ -10,6 +10,7 @@ import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
+import '../widgets/stift_icon.dart';
 
 Future<void> showSovereignBackupSheet({
   required BuildContext context,
@@ -240,8 +241,8 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
               : KijijiTokens.surfaceSunGold,
           borderRadius: BorderRadius.circular(12),
         ),
-        child: Icon(
-          _isUnlocked ? Icons.verified_user_outlined : Icons.vpn_key_outlined,
+        child: KijijiStiftIcon(
+          _isUnlocked ? StiftIconId.userShield : StiftIconId.key,
           size: 19,
           color: _isUnlocked
               ? KijijiTokens.statusPositive
@@ -319,8 +320,8 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
           ),
           child: const Row(
             children: <Widget>[
-              Icon(
-                Icons.shield_outlined,
+              KijijiStiftIcon(
+                StiftIconId.shield,
                 size: 18,
                 color: KijijiTokens.statusCaution,
               ),
@@ -522,8 +523,8 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
           ),
           child: const Row(
             children: <Widget>[
-              Icon(
-                Icons.check_circle_outline,
+              KijijiStiftIcon(
+                StiftIconId.checkCircle,
                 color: KijijiTokens.statusPositive,
                 size: 20,
               ),
@@ -666,7 +667,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                           .ignore();
                       setState(() => _copiedNip49 = true);
                     },
-                    icon: const Icon(Icons.copy_outlined, size: 16),
+                    icon: const KijijiStiftIcon(StiftIconId.copy, size: 16),
                     label: Text(_copiedNip49 ? 'Copied' : 'Copy Recovery Code'),
                   ),
                 ),

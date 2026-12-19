@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/stift_icon.dart';
 
 class MarketTabBody extends StatelessWidget {
   const MarketTabBody({
@@ -127,14 +128,14 @@ class MarketTabBody extends StatelessWidget {
                                   Object error,
                                   StackTrace? stackTrace,
                                 ) =>
-                                    const Icon(
-                                  Icons.storefront_outlined,
+                                    const KijijiStiftIcon(
+                                  StiftIconId.marketStall,
                                   size: 26,
                                   color: KijijiTokens.accentBitcoin,
                                 ),
                               )
-                            : const Icon(
-                                Icons.storefront_outlined,
+                            : const KijijiStiftIcon(
+                                StiftIconId.marketStall,
                                 size: 26,
                                 color: KijijiTokens.accentBitcoin,
                               ),
@@ -236,8 +237,8 @@ class MarketTabBody extends StatelessWidget {
                                     if (item.merchantPubkey != null &&
                                         onOpenProfile != null) ...<Widget>[
                                       const SizedBox(width: 2),
-                                      const Icon(
-                                        Icons.chevron_right,
+                                      const KijijiStiftIcon(
+                                        StiftIconId.chevronRight,
                                         size: 14,
                                         color: KijijiTokens.inkMuted,
                                       ),
@@ -401,8 +402,8 @@ class MarketTabBody extends StatelessWidget {
                     children: <Widget>[
                       const CircleAvatar(
                         backgroundColor: KijijiTokens.surfacePaper,
-                        child: Icon(
-                          Icons.verified_outlined,
+                        child: KijijiStiftIcon(
+                          StiftIconId.verified,
                           color: KijijiTokens.statusPositive,
                         ),
                       ),
@@ -442,8 +443,8 @@ class MarketTabBody extends StatelessWidget {
                         ),
                       ),
                       if (m.merchantPubkey != null && onOpenProfile != null)
-                        const Icon(
-                          Icons.chevron_right,
+                        const KijijiStiftIcon(
+                          StiftIconId.chevronRight,
                           size: 18,
                           color: KijijiTokens.inkMuted,
                         ),
@@ -478,8 +479,8 @@ class MarketTabBody extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          Icon(
-            verified ? Icons.verified_outlined : Icons.local_offer_outlined,
+          KijijiStiftIcon(
+            verified ? StiftIconId.verified : StiftIconId.tag,
             size: 12,
             color: verified
                 ? KijijiTokens.inkPrimary

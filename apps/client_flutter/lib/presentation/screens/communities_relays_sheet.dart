@@ -16,6 +16,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/stift_icon.dart';
 
 /// Opens the full-screen [CommunityRelaysPage] via `Navigator.push`.
 Future<void> openCommunityRelaysPage({
@@ -488,8 +489,8 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                     child: IconButton(
                       key: const Key('communities_sheet_close_btn'),
                       tooltip: 'Back',
-                      icon: const Icon(
-                        Icons.arrow_back,
+                      icon: const KijijiStiftIcon(
+                        StiftIconId.arrowLeft,
                         color: Color(0xFFFFFFFF),
                       ),
                       onPressed: () => Navigator.of(context).pop(),
@@ -809,10 +810,10 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                         ),
                       ),
                     ),
-                    Icon(
+                    KijijiStiftIcon(
                       _showCustomServerAddress
-                          ? Icons.expand_less
-                          : Icons.expand_more,
+                          ? StiftIconId.chevronUp
+                          : StiftIconId.chevronDown,
                       size: 18,
                       color: KijijiTokens.inkSecondary,
                     ),
@@ -1141,8 +1142,8 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             ),
             child: Row(
               children: <Widget>[
-                const Icon(
-                  Icons.lock_outline,
+                const KijijiStiftIcon(
+                  StiftIconId.padlock,
                   size: 18,
                   color: KijijiTokens.statusPositive,
                 ),
@@ -1218,7 +1219,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
               style: OutlinedButton.styleFrom(
                 minimumSize: const Size(double.infinity, 48),
               ),
-              icon: const Icon(Icons.sync, size: 17),
+              icon: const KijijiStiftIcon(StiftIconId.sync, size: 17),
               label: Text(_syncingNow ? 'Syncing…' : 'Sync Community Now'),
             ),
           ),
@@ -1261,8 +1262,8 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                   ),
                   child: Row(
                     children: <Widget>[
-                      const Icon(
-                        Icons.public_outlined,
+                      const KijijiStiftIcon(
+                        StiftIconId.globe,
                         size: 16,
                         color: KijijiTokens.inkSecondary,
                       ),
@@ -1288,8 +1289,8 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                         child: IconButton(
                           key: Key('remove_public_relay_${entry.key}'),
                           tooltip: 'Remove relay',
-                          icon: const Icon(
-                            Icons.delete_outline,
+                          icon: const KijijiStiftIcon(
+                            StiftIconId.trash,
                             size: 18,
                             color: KijijiTokens.inkMuted,
                           ),

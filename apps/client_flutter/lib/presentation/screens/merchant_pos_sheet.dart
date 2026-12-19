@@ -14,6 +14,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
+import '../widgets/stift_icon.dart';
 import 'customer_pos_display_screen.dart';
 
 /// Opens the clipped rounded Shop Management sheet (`MODAL-CLIP-01`).
@@ -222,8 +223,8 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
           color: KijijiTokens.surfaceSunGold,
           borderRadius: BorderRadius.circular(12),
         ),
-        child: const Icon(
-          Icons.storefront_outlined,
+        child: const KijijiStiftIcon(
+          StiftIconId.marketStall,
           size: 20,
           color: KijijiTokens.surfaceEspresso,
         ),
@@ -270,7 +271,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                       Navigator.of(context).pop();
                       widget.onEditShopProfile!();
                     },
-                    icon: const Icon(Icons.edit_outlined, size: 17),
+                    icon: const KijijiStiftIcon(StiftIconId.edit, size: 17),
                     label: const Text('Edit Shop Profile'),
                   ),
                 ],
@@ -292,8 +293,8 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
               children: <Widget>[
                 const Row(
                   children: <Widget>[
-                    Icon(
-                      Icons.tv_outlined,
+                    KijijiStiftIcon(
+                      StiftIconId.tv,
                       size: 19,
                       color: KijijiTokens.surfaceEspresso,
                     ),
@@ -354,10 +355,10 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                           minimumSize: const Size(44, 42),
                           padding: const EdgeInsets.symmetric(horizontal: 10),
                         ),
-                        icon: Icon(
+                        icon: KijijiStiftIcon(
                           _copiedDisplayLink
-                              ? Icons.check
-                              : Icons.link_outlined,
+                              ? StiftIconId.check
+                              : StiftIconId.link,
                           size: 16,
                         ),
                         label: Text(
@@ -376,7 +377,10 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                           minimumSize: const Size(44, 42),
                           padding: const EdgeInsets.symmetric(horizontal: 10),
                         ),
-                        icon: const Icon(Icons.open_in_full_outlined, size: 16),
+                        icon: const KijijiStiftIcon(
+                          StiftIconId.expand,
+                          size: 16,
+                        ),
                         label: const Text(
                           'Preview Screen',
                           maxLines: 1,
@@ -391,7 +395,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                   child: TextButton.icon(
                     key: const Key('shop_mgmt_rotate_display_link_btn'),
                     onPressed: _rotateDisplayLink,
-                    icon: const Icon(Icons.refresh, size: 15),
+                    icon: const KijijiStiftIcon(StiftIconId.refresh, size: 15),
                     label: const Text('Reset Display Link'),
                   ),
                 ),
@@ -434,7 +438,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                   child: FilledButton.icon(
                     key: const Key('pos_issue_staff_code_btn'),
                     onPressed: _issueCashierCode,
-                    icon: const Icon(Icons.qr_code_scanner_outlined, size: 18),
+                    icon: const KijijiStiftIcon(StiftIconId.qrScan, size: 18),
                     label: const Text('Issue 5-Min Cashier Code'),
                   ),
                 ),

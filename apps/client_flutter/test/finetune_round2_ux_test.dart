@@ -39,6 +39,7 @@ import 'package:project_communty_app/presentation/tabs/settings_tab.dart';
 import 'package:project_communty_app/presentation/theme.dart';
 import 'package:project_communty_app/presentation/widgets/qr_code_encoder.dart';
 import 'package:project_communty_app/presentation/widgets/qr_code_view.dart';
+import 'package:project_communty_app/presentation/widgets/stift_icon.dart';
 
 /// Builds a valid minimal 1×1 PNG with an embedded `eXIf` chunk so image sanitizer
 /// exercises real EXIF-stripping + header validation.
@@ -2033,10 +2034,10 @@ void main() {
         Exception('invalid image'),
         null,
       );
-      expect(fallbackWidget, isA<Icon>());
+      expect(fallbackWidget, isA<KijijiStiftIcon>());
       expect(
-        (fallbackWidget as Icon).icon,
-        equals(Icons.storefront_outlined),
+        (fallbackWidget as KijijiStiftIcon).icon,
+        equals(StiftIconId.marketStall),
       );
 
       // CR-FT2-01: Render V17 QrCodeView at size=152 and 156 cleanly with CustomPaint and zero exceptions

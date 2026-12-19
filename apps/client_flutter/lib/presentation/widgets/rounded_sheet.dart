@@ -9,6 +9,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../theme.dart';
+import 'stift_icon.dart';
 
 /// Canonical modal bottom-sheet launcher enforcing `MODAL-CLIP-01` anti-aliased
 /// `28px` top corner clipping and `isScrollControlled: true`.
@@ -238,8 +239,8 @@ class RoundedSheetFrame extends StatelessWidget {
                           child: IconButton(
                             key: closeButtonKey,
                             tooltip: 'Close',
-                            icon: const Icon(
-                              Icons.close,
+                            icon: const KijijiStiftIcon(
+                              StiftIconId.close,
                               size: 20,
                               color: KijijiTokens.inkPrimary,
                             ),

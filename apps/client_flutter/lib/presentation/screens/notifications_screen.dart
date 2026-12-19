@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/stift_icon.dart';
 
 class NotificationsScreen extends StatelessWidget {
   const NotificationsScreen({
@@ -39,8 +40,8 @@ class NotificationsScreen extends StatelessWidget {
                     IconButton(
                       key: const Key('notifications_back_btn'),
                       tooltip: 'Back',
-                      icon: const Icon(
-                        Icons.arrow_back,
+                      icon: const KijijiStiftIcon(
+                        StiftIconId.arrowLeft,
                         color: Color(0xFFFFFFFF),
                       ),
                       onPressed: () => Navigator.of(context).pop(),

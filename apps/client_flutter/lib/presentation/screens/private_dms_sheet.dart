@@ -17,6 +17,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
+import '../widgets/stift_icon.dart';
 import 'bitcoin_amount_sheet.dart';
 
 Future<void> showPrivateDmsSheet({
@@ -193,8 +194,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
           color: KijijiTokens.surfaceEspresso,
           borderRadius: BorderRadius.circular(12),
         ),
-        child: const Icon(
-          Icons.lock_outline,
+        child: const KijijiStiftIcon(
+          StiftIconId.padlock,
           size: 19,
           color: KijijiTokens.accentBitcoin,
         ),
@@ -230,7 +231,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
               minimumSize: const Size(44, 44),
               padding: const EdgeInsets.symmetric(horizontal: 14),
             ),
-            child: const Icon(Icons.send_outlined, size: 18),
+            child: const KijijiStiftIcon(StiftIconId.send, size: 18),
           ),
         ],
       ),
@@ -249,8 +250,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
             child: const Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                Icon(
-                  Icons.verified_user_outlined,
+                KijijiStiftIcon(
+                  StiftIconId.userShield,
                   size: 14,
                   color: KijijiTokens.statusPositive,
                 ),
@@ -528,8 +529,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
             children: <Widget>[
               const Row(
                 children: <Widget>[
-                  Icon(
-                    Icons.bolt_outlined,
+                  KijijiStiftIcon(
+                    StiftIconId.bolt,
                     size: 16,
                     color: KijijiTokens.accentBitcoin,
                   ),
@@ -609,8 +610,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                         KijijiTokens.surfaceEspressoElevated,
                     minimumSize: const Size(double.infinity, 44),
                   ),
-                  icon: Icon(
-                    isCopied ? Icons.check : Icons.copy_outlined,
+                  icon: KijijiStiftIcon(
+                    isCopied ? StiftIconId.check : StiftIconId.copy,
                     size: 16,
                   ),
                   label: Text(isCopied ? 'Copied' : 'Copy Request'),
@@ -666,8 +667,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                       children: <Widget>[
                         const Row(
                           children: <Widget>[
-                            Icon(
-                              Icons.bolt_outlined,
+                            KijijiStiftIcon(
+                              StiftIconId.bolt,
                               size: 16,
                               color: KijijiTokens.accentBitcoin,
                             ),
@@ -702,8 +703,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                               child: const Row(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: <Widget>[
-                                  Icon(
-                                    Icons.warning_amber_outlined,
+                                  KijijiStiftIcon(
+                                    StiftIconId.warning,
                                     size: 16,
                                     color: KijijiTokens.statusCaution,
                                   ),
@@ -754,8 +755,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                                 const SizedBox(height: 3),
                                 Row(
                                   children: <Widget>[
-                                    const Icon(
-                                      Icons.verified_outlined,
+                                    const KijijiStiftIcon(
+                                      StiftIconId.verified,
                                       size: 13,
                                       color: KijijiTokens.statusPositive,
                                     ),
@@ -813,8 +814,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                             child: const Row(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: <Widget>[
-                                Icon(
-                                  Icons.check_circle_outline,
+                                KijijiStiftIcon(
+                                  StiftIconId.checkCircle,
                                   size: 16,
                                   color: KijijiTokens.statusPositive,
                                 ),

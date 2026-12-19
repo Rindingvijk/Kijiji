@@ -17,6 +17,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/stift_icon.dart';
 
 /// Opens the full-screen [EditProfilePage] via `Navigator.push`.
 Future<void> openEditProfilePage({
@@ -333,7 +334,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
     }
   }
 
-  ({String label, Color bg, Color fg, IconData icon}) _addressStatusMeta() {
+  ({String label, Color bg, Color fg, StiftIconId icon}) _addressStatusMeta() {
     switch (_activeProfile.lud16State) {
       case Lud16States.activeSparkBound:
       case Lud16States.activeByoOverride:
@@ -341,21 +342,21 @@ class _EditProfilePageState extends State<EditProfilePage> {
           label: 'Ready to receive',
           bg: KijijiTokens.statusPositiveTint,
           fg: KijijiTokens.statusPositive,
-          icon: Icons.check_circle_outline,
+          icon: StiftIconId.checkCircle,
         );
       case Lud16States.reservedPendingBackup:
         return (
           label: 'Complete backup to activate',
           bg: KijijiTokens.statusCautionTint,
           fg: KijijiTokens.statusCaution,
-          icon: Icons.lock_clock_outlined,
+          icon: StiftIconId.lockPending,
         );
       default:
         return (
           label: 'Not set yet',
           bg: KijijiTokens.surfacePaper,
           fg: KijijiTokens.inkSecondary,
-          icon: Icons.alternate_email,
+          icon: StiftIconId.atSign,
         );
     }
   }
@@ -365,7 +366,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
     final HomeSnapshot snapshot = widget.facade.loadHomeSnapshot();
     final bool showMerchantToggle =
         snapshot.isMerchantOrStaff || widget.initialShopTab;
-    final ({String label, Color bg, Color fg, IconData icon}) statusMeta =
+    final ({String label, Color bg, Color fg, StiftIconId icon}) statusMeta =
         _addressStatusMeta();
 
     return Scaffold(
@@ -387,8 +388,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
                     child: IconButton(
                       key: const Key('profiles_sheet_close_btn'),
                       tooltip: 'Back',
-                      icon: const Icon(
-                        Icons.arrow_back,
+                      icon: const KijijiStiftIcon(
+                        StiftIconId.arrowLeft,
                         color: Color(0xFFFFFFFF),
                       ),
                       onPressed: () => Navigator.of(context).pop(),
@@ -515,8 +516,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
                                 child: const Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: <Widget>[
-                                    Icon(
-                                      Icons.verified_outlined,
+                                    KijijiStiftIcon(
+                                      StiftIconId.verified,
                                       size: 14,
                                       color: KijijiTokens.accentBitcoin,
                                     ),
@@ -741,7 +742,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                       vertical: 10,
                     ),
                   ),
-                  icon: const Icon(Icons.person_outline, size: 16),
+                  icon: const KijijiStiftIcon(StiftIconId.person, size: 16),
                   label: const Text(
                     'Upload Profile',
                     maxLines: 1,
@@ -767,7 +768,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                       vertical: 10,
                     ),
                   ),
-                  icon: const Icon(Icons.photo_outlined, size: 16),
+                  icon: const KijijiStiftIcon(StiftIconId.image, size: 16),
                   label: const Text(
                     'Upload Cover',
                     maxLines: 1,
@@ -817,8 +818,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
             key: Key('profile_exif_badge'),
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Icon(
-                Icons.shield_outlined,
+              KijijiStiftIcon(
+                StiftIconId.shield,
                 size: 15,
                 color: KijijiTokens.statusPositive,
               ),
@@ -912,7 +913,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
 
   Widget _buildLightningAddressCard({
     required HomeSnapshot snapshot,
-    required ({String label, Color bg, Color fg, IconData icon}) statusMeta,
+    required ({String label, Color bg, Color fg, StiftIconId icon}) statusMeta,
   }) {
     final bool hasAddress =
         _activeProfile.lud16 != null && _activeProfile.lud16!.isNotEmpty;
@@ -925,8 +926,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
         children: <Widget>[
           const Row(
             children: <Widget>[
-              Icon(
-                Icons.bolt_outlined,
+              KijijiStiftIcon(
+                StiftIconId.bolt,
                 size: 18,
                 color: KijijiTokens.accentBitcoin,
               ),
@@ -988,8 +989,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
                       key: const Key('profile_copy_lud16_btn'),
                       tooltip: 'Copy Lightning Address',
                       padding: EdgeInsets.zero,
-                      icon: Icon(
-                        _copiedLud16 ? Icons.check : Icons.copy_outlined,
+                      icon: KijijiStiftIcon(
+                        _copiedLud16 ? StiftIconId.check : StiftIconId.copy,
                         size: 18,
                         color: _copiedLud16
                             ? KijijiTokens.statusPositive
@@ -1024,7 +1025,11 @@ class _EditProfilePageState extends State<EditProfilePage> {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
-                    Icon(statusMeta.icon, size: 14, color: statusMeta.fg),
+                    KijijiStiftIcon(
+                      statusMeta.icon,
+                      size: 14,
+                      color: statusMeta.fg,
+                    ),
                     const SizedBox(width: 5),
                     Flexible(
                       child: Text(
@@ -1076,8 +1081,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
               child: const Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  Icon(
-                    Icons.verified_user_outlined,
+                  KijijiStiftIcon(
+                    StiftIconId.userShield,
                     size: 16,
                     color: KijijiTokens.statusCaution,
                   ),
@@ -1185,8 +1190,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  const Icon(
-                    Icons.open_in_new_outlined,
+                  const KijijiStiftIcon(
+                    StiftIconId.externalLink,
                     size: 16,
                     color: KijijiTokens.statusCaution,
                   ),

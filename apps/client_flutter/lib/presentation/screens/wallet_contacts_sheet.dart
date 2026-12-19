@@ -14,6 +14,7 @@ import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/rounded_sheet.dart';
+import '../widgets/stift_icon.dart';
 
 Future<void> showWalletContactsSheet({
   required BuildContext context,
@@ -176,8 +177,8 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
               color: KijijiTokens.surfaceSunGold,
               borderRadius: BorderRadius.circular(12),
             ),
-            child: const Icon(
-              Icons.contacts_outlined,
+            child: const KijijiStiftIcon(
+              StiftIconId.contacts,
               size: 19,
               color: KijijiTokens.surfaceEspresso,
             ),

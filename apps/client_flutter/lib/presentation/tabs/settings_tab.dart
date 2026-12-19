@@ -13,6 +13,7 @@ import '../../application/app_runtime_facade.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/stift_icon.dart';
 
 class SettingsTabBody extends StatelessWidget {
   const SettingsTabBody({
@@ -204,8 +205,8 @@ class SettingsTabBody extends StatelessWidget {
                   leading: const CircleAvatar(
                     radius: 18,
                     backgroundColor: KijijiTokens.surfacePaper,
-                    child: Icon(
-                      Icons.badge_outlined,
+                    child: KijijiStiftIcon(
+                      StiftIconId.idCard,
                       size: 18,
                       color: KijijiTokens.surfaceEspresso,
                     ),
@@ -229,8 +230,8 @@ class SettingsTabBody extends StatelessWidget {
                       color: KijijiTokens.inkSecondary,
                     ),
                   ),
-                  trailing: const Icon(
-                    Icons.chevron_right,
+                  trailing: const KijijiStiftIcon(
+                    StiftIconId.chevronRight,
                     color: KijijiTokens.inkMuted,
                   ),
                   onTap: onOpenProfiles,
@@ -243,8 +244,8 @@ class SettingsTabBody extends StatelessWidget {
                   leading: const CircleAvatar(
                     radius: 18,
                     backgroundColor: KijijiTokens.surfacePaper,
-                    child: Icon(
-                      Icons.hub_outlined,
+                    child: KijijiStiftIcon(
+                      StiftIconId.relay,
                       size: 18,
                       color: KijijiTokens.surfaceEspresso,
                     ),
@@ -270,8 +271,8 @@ class SettingsTabBody extends StatelessWidget {
                       color: KijijiTokens.inkSecondary,
                     ),
                   ),
-                  trailing: const Icon(
-                    Icons.chevron_right,
+                  trailing: const KijijiStiftIcon(
+                    StiftIconId.chevronRight,
                     color: KijijiTokens.inkMuted,
                   ),
                   onTap: onOpenCommunitiesRelays,
@@ -284,8 +285,8 @@ class SettingsTabBody extends StatelessWidget {
                   leading: const CircleAvatar(
                     radius: 18,
                     backgroundColor: KijijiTokens.surfaceSunGold,
-                    child: Icon(
-                      Icons.storefront_outlined,
+                    child: KijijiStiftIcon(
+                      StiftIconId.marketStall,
                       size: 18,
                       color: KijijiTokens.surfaceEspresso,
                     ),
@@ -309,8 +310,8 @@ class SettingsTabBody extends StatelessWidget {
                       color: KijijiTokens.inkSecondary,
                     ),
                   ),
-                  trailing: const Icon(
-                    Icons.chevron_right,
+                  trailing: const KijijiStiftIcon(
+                    StiftIconId.chevronRight,
                     color: KijijiTokens.inkMuted,
                   ),
                   onTap: onOpenMerchantPos,
@@ -384,8 +385,8 @@ class SettingsTabBody extends StatelessWidget {
                         color: KijijiTokens.statusDangerTint,
                         borderRadius: BorderRadius.circular(12),
                       ),
-                      child: const Icon(
-                        Icons.lock_outline,
+                      child: const KijijiStiftIcon(
+                        StiftIconId.padlock,
                         size: 20,
                         color: KijijiTokens.statusDanger,
                       ),
@@ -428,7 +429,7 @@ class SettingsTabBody extends StatelessWidget {
                       foregroundColor: KijijiTokens.statusDanger,
                       minimumSize: const Size(double.infinity, 48),
                     ),
-                    icon: const Icon(Icons.lock_outline, size: 18),
+                    icon: const KijijiStiftIcon(StiftIconId.padlock, size: 18),
                     label: const Text(
                       'Lock App',
                       style: TextStyle(fontWeight: FontWeight.w800),
@@ -458,8 +459,8 @@ class SettingsTabBody extends StatelessWidget {
                         color: KijijiTokens.statusDangerTint,
                         borderRadius: BorderRadius.circular(12),
                       ),
-                      child: const Icon(
-                        Icons.lock_outline,
+                      child: const KijijiStiftIcon(
+                        StiftIconId.padlock,
                         size: 20,
                         color: KijijiTokens.statusDanger,
                       ),
@@ -504,7 +505,7 @@ class SettingsTabBody extends StatelessWidget {
                       ),
                       minimumSize: const Size(double.infinity, 44),
                     ),
-                    icon: const Icon(Icons.lock_outline, size: 17),
+                    icon: const KijijiStiftIcon(StiftIconId.padlock, size: 17),
                     label: const Text('Lock & Wipe Session'),
                   ),
                 ),
@@ -518,8 +519,8 @@ class SettingsTabBody extends StatelessWidget {
         BorderlessCard(
           child: Row(
             children: <Widget>[
-              const Icon(
-                Icons.location_off_outlined,
+              const KijijiStiftIcon(
+                StiftIconId.locationOff,
                 color: KijijiTokens.accentBitcoin,
               ),
               const SizedBox(width: 12),
@@ -802,8 +803,8 @@ class _AdvancedWalletSettingsCardState
                     const CircleAvatar(
                       radius: 18,
                       backgroundColor: KijijiTokens.surfacePaper,
-                      child: Icon(
-                        Icons.tune_outlined,
+                      child: KijijiStiftIcon(
+                        StiftIconId.filter,
                         size: 18,
                         color: KijijiTokens.surfaceEspresso,
                       ),
@@ -844,8 +845,10 @@ class _AdvancedWalletSettingsCardState
                       ),
                     ),
                     const SizedBox(width: 6),
-                    Icon(
-                      _expanded ? Icons.expand_less : Icons.expand_more,
+                    KijijiStiftIcon(
+                      _expanded
+                          ? StiftIconId.chevronUp
+                          : StiftIconId.chevronDown,
                       color: KijijiTokens.inkMuted,
                     ),
                   ],
@@ -874,8 +877,8 @@ class _AdvancedWalletSettingsCardState
                       child: const Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
-                          Icon(
-                            Icons.warning_amber_outlined,
+                          KijijiStiftIcon(
+                            StiftIconId.warning,
                             size: 18,
                             color: KijijiTokens.statusCaution,
                           ),
@@ -920,8 +923,8 @@ class _AdvancedWalletSettingsCardState
                       child: const Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
-                          Icon(
-                            Icons.phone_android_outlined,
+                          KijijiStiftIcon(
+                            StiftIconId.phone,
                             size: 16,
                             color: KijijiTokens.inkSecondary,
                           ),

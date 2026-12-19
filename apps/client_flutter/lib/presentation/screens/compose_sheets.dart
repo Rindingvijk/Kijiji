@@ -11,6 +11,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
+import '../widgets/stift_icon.dart';
 
 Future<void> showTownsquareComposeSheet({
   required BuildContext context,
@@ -119,10 +120,8 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Icon(
-                    isInternational
-                        ? Icons.public_outlined
-                        : Icons.shield_outlined,
+                  KijijiStiftIcon(
+                    isInternational ? StiftIconId.globe : StiftIconId.shield,
                     size: 15,
                     color: isInternational
                         ? KijijiTokens.statusCaution
@@ -646,8 +645,8 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                const Icon(
-                  Icons.storefront_outlined,
+                const KijijiStiftIcon(
+                  StiftIconId.marketStall,
                   size: 15,
                   color: KijijiTokens.accentBitcoin,
                 ),
@@ -691,8 +690,8 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                         fit: BoxFit.cover,
                         gaplessPlayback: true,
                       )
-                    : const Icon(
-                        Icons.storefront_outlined,
+                    : const KijijiStiftIcon(
+                        StiftIconId.marketStall,
                         size: 26,
                         color: KijijiTokens.accentBitcoin,
                       ),
@@ -714,7 +713,10 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                           vertical: 10,
                         ),
                       ),
-                      icon: const Icon(Icons.add_a_photo_outlined, size: 17),
+                      icon: const KijijiStiftIcon(
+                        StiftIconId.addPhoto,
+                        size: 17,
+                      ),
                       label: const Text('Upload Photo'),
                     ),
                     if (_pickedPhotoBytes != null)
@@ -737,8 +739,8 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
             key: Key('market_photo_privacy_note'),
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Icon(
-                Icons.shield_outlined,
+              KijijiStiftIcon(
+                StiftIconId.shield,
                 size: 14,
                 color: KijijiTokens.statusPositive,
               ),
@@ -813,7 +815,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                     vertical: 10,
                   ),
                 ),
-                icon: const Icon(Icons.swap_horiz, size: 17),
+                icon: const KijijiStiftIcon(StiftIconId.swapHoriz, size: 17),
                 label: Text(
                   unitLabel,
                   maxLines: 1,

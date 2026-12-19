@@ -22,6 +22,7 @@ import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/qr_code_view.dart';
 import '../widgets/rounded_sheet.dart';
+import '../widgets/stift_icon.dart';
 import 'customer_pos_display_screen.dart';
 
 enum BitcoinAmountSheetMode { send, receive, marketPay, profileZap, shopPos }
@@ -969,8 +970,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                                       ),
                                     ),
                                     const SizedBox(width: 8),
-                                    const Icon(
-                                      Icons.send_outlined,
+                                    const KijijiStiftIcon(
+                                      StiftIconId.send,
                                       size: 18,
                                       color:
                                           KijijiTokens.surfaceEspresso,
@@ -1057,31 +1058,31 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     final Color bg = isShopPos
         ? KijijiTokens.surfaceSunGold
         : KijijiTokens.surfacePaper;
-    final IconData icon;
+    final StiftIconId icon;
     final String label;
     if (widget.lockAmountToInvoice) {
-      icon = Icons.bolt_outlined;
+      icon = StiftIconId.bolt;
       label = 'Pay $_effectiveRecipientDisplay';
     } else {
       switch (widget.mode) {
         case BitcoinAmountSheetMode.send:
-          icon = Icons.arrow_upward;
+          icon = StiftIconId.arrowUp;
           label = 'Send Bitcoin';
           break;
         case BitcoinAmountSheetMode.receive:
-          icon = Icons.arrow_downward;
+          icon = StiftIconId.arrowDown;
           label = 'Receive Bitcoin';
           break;
         case BitcoinAmountSheetMode.marketPay:
-          icon = Icons.storefront_outlined;
+          icon = StiftIconId.marketStall;
           label = 'Pay $_effectiveRecipientDisplay';
           break;
         case BitcoinAmountSheetMode.profileZap:
-          icon = Icons.bolt_outlined;
+          icon = StiftIconId.bolt;
           label = 'Pay $_effectiveRecipientDisplay';
           break;
         case BitcoinAmountSheetMode.shopPos:
-          icon = Icons.point_of_sale_outlined;
+          icon = StiftIconId.pos;
           label = 'Charge Customer · ${widget.snapshot.shopName}';
           break;
       }
@@ -1099,7 +1100,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Icon(
+            KijijiStiftIcon(
               icon,
               size: 16,
               color: KijijiTokens.surfaceEspresso,
@@ -1179,7 +1180,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     ),
                     foregroundColor: KijijiTokens.inkPrimary,
                   ),
-                  icon: const Icon(Icons.arrow_back, size: 17),
+                  icon: const KijijiStiftIcon(StiftIconId.arrowLeft, size: 17),
                   label: const Text(
                     'Back to Lightning Address',
                     style: TextStyle(
@@ -1367,8 +1368,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
-                        const Icon(
-                          Icons.bolt_outlined,
+                        const KijijiStiftIcon(
+                          StiftIconId.bolt,
                           size: 32,
                           color: KijijiTokens.accentBitcoin,
                         ),
@@ -1421,8 +1422,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             ),
             child: Row(
               children: <Widget>[
-                const Icon(
-                  Icons.bolt_outlined,
+                const KijijiStiftIcon(
+                  StiftIconId.bolt,
                   size: 18,
                   color: KijijiTokens.accentBitcoin,
                 ),
@@ -1489,8 +1490,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   padding: const EdgeInsets.symmetric(horizontal: 10),
                   shape: const StadiumBorder(),
                 ),
-                icon: Icon(
-                  _copiedLud16 ? Icons.check : Icons.copy_outlined,
+                icon: KijijiStiftIcon(
+                  _copiedLud16 ? StiftIconId.check : StiftIconId.copy,
                   size: 17,
                 ),
                 label: Text(
@@ -1522,7 +1523,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     fontWeight: FontWeight.w800,
                   ),
                 ),
-                icon: const Icon(Icons.dialpad_outlined, size: 17),
+                icon: const KijijiStiftIcon(StiftIconId.dialpad, size: 17),
                 label: const Text(
                   'Set Amount',
                   maxLines: 1,
@@ -1612,8 +1613,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           style: FilledButton.styleFrom(
             minimumSize: const Size(double.infinity, 48),
           ),
-          icon: Icon(
-            _copiedPrimary ? Icons.check : Icons.copy_outlined,
+          icon: KijijiStiftIcon(
+            _copiedPrimary ? StiftIconId.check : StiftIconId.copy,
             size: 18,
           ),
           label: Text(
@@ -1644,8 +1645,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             child: const Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Icon(
-                  Icons.verified_user_outlined,
+                KijijiStiftIcon(
+                  StiftIconId.userShield,
                   size: 16,
                   color: KijijiTokens.statusCaution,
                 ),
@@ -1677,8 +1678,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             ),
             child: Row(
               children: <Widget>[
-                const Icon(
-                  Icons.verified_outlined,
+                const KijijiStiftIcon(
+                  StiftIconId.verified,
                   size: 16,
                   color: KijijiTokens.statusPositive,
                 ),
@@ -1769,8 +1770,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                         child: SizedBox(
                           width: 44,
                           height: 44,
-                          child: Icon(
-                            Icons.swap_vert,
+                          child: KijijiStiftIcon(
+                            StiftIconId.swap,
                             size: 20,
                             color: _isSatsOnlyLocked
                                 ? KijijiTokens.inkMuted
@@ -1853,8 +1854,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 const Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Icon(
-                      Icons.gpp_maybe_outlined,
+                    KijijiStiftIcon(
+                      StiftIconId.shieldAlert,
                       size: 18,
                       color: KijijiTokens.statusCaution,
                     ),
@@ -2088,8 +2089,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 key: const Key('amount_sheet_recipient_chip'),
                 backgroundColor: KijijiTokens.surfacePaper,
                 side: BorderSide.none,
-                avatar: const Icon(
-                  Icons.person_outline,
+                avatar: const KijijiStiftIcon(
+                  StiftIconId.person,
                   size: 16,
                   color: KijijiTokens.surfaceEspresso,
                 ),
@@ -2119,8 +2120,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 backgroundColor: KijijiTokens.surfacePaper,
                 side: BorderSide.none,
                 materialTapTargetSize: MaterialTapTargetSize.padded,
-                avatar: const Icon(
-                  Icons.edit_note_outlined,
+                avatar: const KijijiStiftIcon(
+                  StiftIconId.compose,
                   size: 16,
                   color: KijijiTokens.inkSecondary,
                 ),
@@ -2286,8 +2287,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     child: SizedBox(
                       height: keyHeight,
                       child: const Center(
-                        child: Icon(
-                          Icons.backspace_outlined,
+                        child: KijijiStiftIcon(
+                          StiftIconId.backspace,
                           size: 20,
                           color: KijijiTokens.inkPrimary,
                         ),
@@ -2371,8 +2372,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               color: KijijiTokens.statusPaidCelebration,
               shape: BoxShape.circle,
             ),
-            child: const Icon(
-              Icons.check,
+            child: const KijijiStiftIcon(
+              StiftIconId.check,
               size: 36,
               color: Color(0xFFFFFFFF),
             ),
@@ -2665,7 +2666,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 fontWeight: FontWeight.w800,
               ),
             ),
-            icon: const Icon(Icons.send_outlined, size: 17),
+            icon: const KijijiStiftIcon(StiftIconId.send, size: 17),
             label: const Text('Send Request via DM'),
           ),
         ),
@@ -2680,8 +2681,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             ),
             child: Row(
               children: <Widget>[
-                const Icon(
-                  Icons.check_circle_outline,
+                const KijijiStiftIcon(
+                  StiftIconId.checkCircle,
                   size: 18,
                   color: KijijiTokens.statusPositive,
                 ),
@@ -2769,8 +2770,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   minimumSize: const Size(44, 44),
                   padding: const EdgeInsets.symmetric(horizontal: 10),
                 ),
-                icon: Icon(
-                  _copiedPrimary ? Icons.check : Icons.copy_outlined,
+                icon: KijijiStiftIcon(
+                  _copiedPrimary ? StiftIconId.check : StiftIconId.copy,
                   size: 16,
                 ),
                 label: Text(
@@ -2882,8 +2883,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   Clipboard.setData(ClipboardData(text: invoice)).ignore();
                   setState(() => _copiedPrimary = true);
                 },
-                icon: Icon(
-                  _copiedPrimary ? Icons.check : Icons.copy_outlined,
+                icon: KijijiStiftIcon(
+                  _copiedPrimary ? StiftIconId.check : StiftIconId.copy,
                   size: 16,
                 ),
                 label: Text(_copiedPrimary ? 'Invoice Copied' : 'Copy Invoice'),
@@ -2917,8 +2918,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         children: <Widget>[
           const Row(
             children: <Widget>[
-              Icon(
-                Icons.tv_outlined,
+              KijijiStiftIcon(
+                StiftIconId.tv,
                 size: 18,
                 color: KijijiTokens.surfaceEspresso,
               ),
@@ -2958,8 +2959,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     minimumSize: const Size(44, 42),
                     padding: const EdgeInsets.symmetric(horizontal: 10),
                   ),
-                  icon: Icon(
-                    _copiedDisplayLink ? Icons.check : Icons.link_outlined,
+                  icon: KijijiStiftIcon(
+                    _copiedDisplayLink ? StiftIconId.check : StiftIconId.link,
                     size: 16,
                   ),
                   label: Text(
@@ -2978,7 +2979,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     minimumSize: const Size(44, 42),
                     padding: const EdgeInsets.symmetric(horizontal: 10),
                   ),
-                  icon: const Icon(Icons.open_in_full_outlined, size: 16),
+                  icon: const KijijiStiftIcon(StiftIconId.expand, size: 16),
                   label: const Text(
                     'Open Customer Screen',
                     maxLines: 1,
