@@ -19,6 +19,7 @@ import 'package:flutter/services.dart'
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../application/screen_security_controller.dart';
 import '../theme.dart';
 import '../widgets/qr_code_view.dart';
 import '../widgets/rounded_sheet.dart';
@@ -45,8 +46,12 @@ Future<WalletOperationResult?> showBitcoinAmountSheet({
   String? itemTitle,
   int? initialAmountSats,
   bool initialOnChainTab = false,
+  bool startInReceiveAmountKeypad = false,
+  String? directDmRequestPeerPubkey,
+  String? directDmRequestPeerName,
   bool payoutTargetChangedRecently = false,
   bool lockAmountToInvoice = false,
+  ScreenSecurityController? screenSecurity,
   VoidCallback? onStateChanged,
   VoidCallback? onOpenBackupKit,
   VoidCallback? onOpenProfiles,
@@ -72,8 +77,12 @@ Future<WalletOperationResult?> showBitcoinAmountSheet({
         itemTitle: itemTitle,
         initialAmountSats: initialAmountSats,
         initialOnChainTab: initialOnChainTab,
+        startInReceiveAmountKeypad: startInReceiveAmountKeypad,
+        directDmRequestPeerPubkey: directDmRequestPeerPubkey,
+        directDmRequestPeerName: directDmRequestPeerName,
         payoutTargetChangedRecently: payoutTargetChangedRecently,
         lockAmountToInvoice: lockAmountToInvoice,
+        screenSecurity: screenSecurity,
         onStateChanged: onStateChanged,
         onOpenBackupKit: onOpenBackupKit,
         onOpenProfiles: onOpenProfiles,
@@ -102,8 +111,12 @@ class BitcoinAmountSheet extends StatefulWidget {
     this.itemTitle,
     this.initialAmountSats,
     this.initialOnChainTab = false,
+    this.startInReceiveAmountKeypad = false,
+    this.directDmRequestPeerPubkey,
+    this.directDmRequestPeerName,
     this.payoutTargetChangedRecently = false,
     this.lockAmountToInvoice = false,
+    this.screenSecurity,
     this.onStateChanged,
     this.onOpenBackupKit,
     this.onOpenProfiles,
@@ -126,8 +139,12 @@ class BitcoinAmountSheet extends StatefulWidget {
   final String? itemTitle;
   final int? initialAmountSats;
   final bool initialOnChainTab;
+  final bool startInReceiveAmountKeypad;
+  final String? directDmRequestPeerPubkey;
+  final String? directDmRequestPeerName;
   final bool payoutTargetChangedRecently;
   final bool lockAmountToInvoice;
+  final ScreenSecurityController? screenSecurity;
   final VoidCallback? onStateChanged;
   final VoidCallback? onOpenBackupKit;
   final VoidCallback? onOpenProfiles;
@@ -162,6 +179,12 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   late final TextEditingController _memoController;
   final FocusNode _sheetFocus = FocusNode();
   final FocusNode _recipientFocus = FocusNode();
+  final TextEditingController _spendPinController = TextEditingController();
+  final FocusNode _spendPinFocus = FocusNode();
+
+  bool _awaitingPin = false;
+  bool _hasPinSensitiveLock = false;
+  ScreenSecurityController? _pinSecurityController;
 
   bool _showRecipientEditor = false;
   bool _hideSwitchCard = false;
@@ -203,7 +226,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     _isSatsPrimary = _isSatsOnlyLocked;
     _receiveOnChainTab = widget.mode == BitcoinAmountSheetMode.receive &&
         widget.initialOnChainTab;
-    _receiveAmountKeypadActive = false;
+    _receiveAmountKeypadActive = widget.mode == BitcoinAmountSheetMode.receive &&
+        widget.startInReceiveAmountKeypad;
     _recipientController =
         TextEditingController(text: widget.recipientTarget?.trim() ?? '');
     _memoController =
@@ -214,6 +238,15 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   @override
   void didUpdateWidget(covariant BitcoinAmountSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (_hasPinSensitiveLock &&
+        !identical(oldWidget.screenSecurity, widget.screenSecurity)) {
+      _pinSecurityController?.releaseSensitiveLock().ignore();
+      _pinSecurityController =
+          widget.screenSecurity ??
+          ScreenSecurityScope.readOf(context) ??
+          ScreenSecurityController.shared;
+      _pinSecurityController!.acquireSensitiveLock().ignore();
+    }
     if (oldWidget.recipientTarget != widget.recipientTarget ||
         oldWidget.recipientPubkey != widget.recipientPubkey ||
         oldWidget.mode != widget.mode ||
@@ -234,9 +267,30 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     _confirmedTargetSha256 = null;
   }
 
+  void _acquirePinSensitiveLock() {
+    if (_hasPinSensitiveLock) return;
+    _pinSecurityController =
+        widget.screenSecurity ??
+        ScreenSecurityScope.readOf(context) ??
+        ScreenSecurityController.shared;
+    _hasPinSensitiveLock = true;
+    _pinSecurityController!.acquireSensitiveLock().ignore();
+  }
+
+  void _releasePinSensitiveLock() {
+    if (!_hasPinSensitiveLock) return;
+    _hasPinSensitiveLock = false;
+    _pinSecurityController?.releaseSensitiveLock().ignore();
+    _pinSecurityController = null;
+  }
+
   @override
   void dispose() {
+    _releasePinSensitiveLock();
     _clearPendingPayoutConfirmation();
+    _spendPinController.clear();
+    _spendPinController.dispose();
+    _spendPinFocus.dispose();
     _recipientController.dispose();
     _memoController.dispose();
     _sheetFocus.dispose();
@@ -446,7 +500,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
 
   KeyEventResult _handleHardwareKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
-    if (_recipientFocus.hasFocus) {
+    if (_recipientFocus.hasFocus || _spendPinFocus.hasFocus || _awaitingPin) {
       return KeyEventResult.ignored;
     }
     if (_completedResult != null || _receiveOnChainTab) {
@@ -532,6 +586,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       case BitcoinAmountSheetMode.profileZap:
         return sats > 0 ? 'Pay $amountLabel' : 'Pay Bitcoin';
       case BitcoinAmountSheetMode.receive:
+        if (widget.directDmRequestPeerPubkey != null) {
+          return sats > 0 ? 'Send Request · $amountLabel' : 'Send Request';
+        }
         return sats > 0 ? 'Create Request · $amountLabel' : 'Create Request';
       case BitcoinAmountSheetMode.shopPos:
         return sats > 0 ? 'Charge $amountLabel' : 'Charge Customer';
@@ -647,6 +704,17 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     }
 
     if (!res.success) {
+      if (res.errorCode == 'PIN_LOCKED_COOLDOWN') {
+        _acquirePinSensitiveLock();
+        _spendPinController.clear();
+        setState(() {
+          _awaitingPin = true;
+          _pendingConfirmTargetSha256 = null;
+          _errorMessage = null;
+          _errorTraceId = res.traceId;
+        });
+        return;
+      }
       if (res.requiresPayoutTargetChangeConfirmation) {
         setState(() {
           _pendingConfirmTargetSha256 = res.pendingConfirmTargetSha256;
@@ -663,8 +731,42 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       return;
     }
 
+    if (widget.mode == BitcoinAmountSheetMode.receive &&
+        widget.directDmRequestPeerPubkey != null &&
+        res.invoiceOrReceipt != null) {
+      final String? fiatAmountDisplay =
+          (!_isSatsOnlyLocked && fiatMinor != null && fiatMinor > 0)
+              ? '${_formatFiatMinorForDisplay(fiatMinor)} ${widget.snapshot.fiatCurrency}'
+              : null;
+      final String dmPayload = formatDmPaymentRequest(
+        amountSats: sats,
+        bolt11Invoice: res.invoiceOrReceipt!,
+        fiatAmountDisplay: fiatAmountDisplay,
+        note: memo,
+      );
+      final DmOperationResult dmRes = widget.facade.sendPrivateDm(
+        recipientPubkey: widget.directDmRequestPeerPubkey!,
+        content: dmPayload,
+        protocol: 'nip17',
+      );
+      if (!dmRes.success) {
+        setState(() {
+          _errorMessage = dmRes.message;
+          _errorTraceId = dmRes.traceId;
+        });
+        return;
+      }
+      widget.onStateChanged?.call();
+      if (mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop<WalletOperationResult>(res);
+      }
+      return;
+    }
+
+    _releasePinSensitiveLock();
     widget.onStateChanged?.call();
     setState(() {
+      _awaitingPin = false;
       _completedResult = res;
       _completedSats = sats;
       _completedFiatMinor = fiatMinor;
@@ -680,6 +782,152 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       _dmRequestError = null;
       _dmRequestErrorTraceId = null;
     });
+  }
+
+  void _cancelSpendPin() {
+    _spendPinController.clear();
+    _releasePinSensitiveLock();
+    setState(() {
+      _awaitingPin = false;
+      _errorMessage = null;
+      _errorTraceId = null;
+    });
+  }
+
+  void _submitSpendPin() {
+    final String enteredPin = _spendPinController.text.trim();
+    if (enteredPin.isEmpty) {
+      setState(() {
+        _errorMessage = 'Enter your Spend PIN to unlock sending.';
+        _errorTraceId = null;
+      });
+      return;
+    }
+    late final WalletOperationResult unlockRes;
+    try {
+      unlockRes = widget.facade.unlockSpendPin(enteredPin);
+    } finally {
+      _spendPinController.clear();
+    }
+    if (!unlockRes.success) {
+      setState(() {
+        _errorMessage = _friendlyErrorMessage(unlockRes);
+        _errorTraceId = unlockRes.traceId;
+      });
+      return;
+    }
+    _releasePinSensitiveLock();
+    setState(() {
+      _awaitingPin = false;
+      _errorMessage = null;
+      _errorTraceId = null;
+    });
+    _submitAction();
+  }
+
+  Widget _buildSpendPinUnlockCard() {
+    return Container(
+      key: const Key('amount_sheet_spend_pin_card'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfacePaper,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          const Row(
+            children: <Widget>[
+              KijijiStiftIcon(
+                StiftIconId.padlock,
+                size: 16,
+                color: KijijiTokens.surfaceEspresso,
+              ),
+              SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Enter Spend PIN',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Confirm your Spend PIN to unlock this payment.',
+            style: TextStyle(
+              fontSize: 12,
+              color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            key: const Key('amount_sheet_spend_pin_input'),
+            controller: _spendPinController,
+            focusNode: _spendPinFocus,
+            obscureText: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => _submitSpendPin(),
+            decoration: InputDecoration(
+              hintText: 'Spend PIN',
+              isDense: true,
+              filled: true,
+              fillColor: KijijiTokens.surfaceCardWhite,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: OutlinedButton(
+                  key: const Key('amount_sheet_spend_pin_cancel_btn'),
+                  onPressed: _cancelSpendPin,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  child: const Text(
+                    'Cancel',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: FilledButton(
+                  key: const Key('amount_sheet_spend_pin_submit_btn'),
+                  onPressed: _submitSpendPin,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: KijijiTokens.accentBitcoin,
+                    foregroundColor: KijijiTokens.surfaceEspresso,
+                    minimumSize: const Size(44, 44),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  child: const Text(
+                    'Unlock & Pay',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   String _friendlyErrorMessage(WalletOperationResult res) {
@@ -1070,8 +1318,13 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           label = 'Send Bitcoin';
           break;
         case BitcoinAmountSheetMode.receive:
-          icon = StiftIconId.arrowDown;
-          label = 'Receive Bitcoin';
+          icon = widget.directDmRequestPeerPubkey != null
+              ? StiftIconId.bolt
+              : StiftIconId.arrowDown;
+          label = widget.directDmRequestPeerName != null &&
+                  widget.directDmRequestPeerName!.trim().isNotEmpty
+              ? 'Request from ${widget.directDmRequestPeerName!.trim()}'
+              : 'Receive Bitcoin';
           break;
         case BitcoinAmountSheetMode.marketPay:
           icon = StiftIconId.marketStall;
@@ -1142,18 +1395,20 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     }
 
     final bool isReceive = widget.mode == BitcoinAmountSheetMode.receive;
+    final bool isDirectDmRequest =
+        isReceive && widget.directDmRequestPeerPubkey != null;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        if (isReceive) ...<Widget>[
+        if (isReceive && !isDirectDmRequest) ...<Widget>[
           _buildReceiveModeToggle(),
           const SizedBox(height: 12),
         ],
-        if (isReceive && _receiveOnChainTab)
+        if (isReceive && !isDirectDmRequest && _receiveOnChainTab)
           _buildOnChainAddressView()
-        else if (isReceive && !_receiveAmountKeypadActive)
+        else if (isReceive && !isDirectDmRequest && !_receiveAmountKeypadActive)
           _buildStaticLightningAddressView(context)
         else if (isReceive)
           Column(
@@ -1161,36 +1416,38 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: TextButton.icon(
-                  key: const Key('receive_back_to_static_btn'),
-                  onPressed: () {
-                    setState(() {
-                      _receiveAmountKeypadActive = false;
-                      _errorMessage = null;
-                      _errorTraceId = null;
-                    });
-                  },
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(44, 44),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 8,
+              if (!isDirectDmRequest) ...<Widget>[
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: TextButton.icon(
+                    key: const Key('receive_back_to_static_btn'),
+                    onPressed: () {
+                      setState(() {
+                        _receiveAmountKeypadActive = false;
+                        _errorMessage = null;
+                        _errorTraceId = null;
+                      });
+                    },
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 44),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 8,
+                      ),
+                      foregroundColor: KijijiTokens.inkPrimary,
                     ),
-                    foregroundColor: KijijiTokens.inkPrimary,
-                  ),
-                  icon: const KijijiStiftIcon(StiftIconId.arrowLeft, size: 17),
-                  label: const Text(
-                    'Back to Lightning Address',
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w800,
+                    icon: const KijijiStiftIcon(StiftIconId.arrowLeft, size: 17),
+                    label: const Text(
+                      'Back to Lightning Address',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 4),
+                const SizedBox(height: 4),
+              ],
               _buildKeypadInputFlow(context),
             ],
           )
@@ -1938,6 +2195,12 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               ],
             ),
           ),
+        ],
+
+        // Inline Spend PIN Unlock Card (protected by per-screen FLAG_SECURE!)
+        if (_awaitingPin) ...<Widget>[
+          const SizedBox(height: 10),
+          _buildSpendPinUnlockCard(),
         ],
 
         // Inline error banner (never clears entered amount!)

@@ -50,7 +50,7 @@ use core_protocol_engine::{
     directory_and_gps::{enforce_zero_gps_on_event, parse_and_validate_bare_https_origin},
     handles_and_profiles::{
         has_forbidden_control_or_bidi, is_canonical_hex64, resolve_effective_lnurl_domain,
-        validate_profile_metadata,
+        validate_lud16_format, validate_profile_metadata, validate_public_https_url,
     },
     moderation_and_blossom::assert_reporter_blind_wire_json,
     nip42::canonicalize_wss_relay_url,
@@ -88,7 +88,7 @@ use outbox::{
 use queries::{
     build_home_snapshot, build_wallet_snapshot, CityWeatherCode, CommunityStateDto,
     HomeSnapshotDto, MarketListingDto, PrivateDmRecordDto, ProfileSlotSnapshotDto,
-    ProfileStateSnapshotDto, WalletSnapshotDto,
+    ProfileStateSnapshotDto, SyncedProfileSnapshotDto, WalletSnapshotDto,
 };
 use security::{
     RuntimeSecurityBoundary, RuntimeWebAuthMode, SqlitePersistenceStore, NS_APP_STATE,
@@ -131,6 +131,10 @@ const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 const MAX_PENDING_PAYOUT_CONFIRMATIONS: usize = 64;
 const PENDING_PAYOUT_CONFIRMATION_TTL_SECONDS: i64 = 120;
 const MAX_RECENT_ZAP_ATTEMPTS: usize = 256;
+const KIND_METADATA: u16 = 0;
+const KIND_GIFT_WRAP: u16 = 1059;
+const MAX_SYNCED_PROFILES_IN_RAM: usize = 512;
+const MAX_SYNCED_PROFILE_JSON_BYTES: usize = 16_384;
 const APP_STATE_KEY_COMMUNITIES: &str = "communities_v1";
 const APP_STATE_KEY_PROFILES: &str = "profiles_v1";
 
@@ -1016,9 +1020,157 @@ impl CommunityRegistryState {
     }
 }
 
+#[derive(Clone)]
+struct SyncedProfileRecord {
+    name: String,
+    display_name: String,
+    about: String,
+    picture: Option<String>,
+    banner: Option<String>,
+    lud16: Option<String>,
+    nip05: Option<String>,
+    updated_at_unix: i64,
+}
+
+impl SyncedProfileRecord {
+    fn zeroize_fields(&mut self) {
+        self.name.zeroize();
+        self.display_name.zeroize();
+        self.about.zeroize();
+        if let Some(ref mut v) = self.picture {
+            v.zeroize();
+        }
+        if let Some(ref mut v) = self.banner {
+            v.zeroize();
+        }
+        if let Some(ref mut v) = self.lud16 {
+            v.zeroize();
+        }
+        if let Some(ref mut v) = self.nip05 {
+            v.zeroize();
+        }
+        self.updated_at_unix = 0;
+    }
+}
+
 #[derive(Default)]
 struct VolatileProfileStore {
     by_slot: BTreeMap<ProfileSlot, (NostrProfileMetadata, Option<NostrEventEnvelope>)>,
+    synced_by_pubkey: BTreeMap<String, SyncedProfileRecord>,
+}
+
+/// Strict Townsquare feed kind allowlist: ONLY real feed kinds may enter `townsquare_feed`
+/// (`kind:0` metadata, `kind:1059` gift wraps, plain `30402` listings without `["t","discount"]`,
+/// reactions, zaps, governance, and draft kinds MUST NEVER pollute Townsquare).
+#[must_use]
+fn is_townsquare_feed_event(ev: &NostrEventEnvelope) -> bool {
+    match ev.kind {
+        1 | 11 | 1111 | 30023 | 31922 | 31923 => true,
+        30402 => ev.tags.iter().any(|t| {
+            t.len() >= 2 && t[0] == "t" && t[1].eq_ignore_ascii_case("discount")
+        }),
+        _ => false,
+    }
+}
+
+/// Fail-closed Blossom image URL validator (`SEC-B1-02` / `BLOCKING-02`):
+/// requires `https://`, optional `:443` only, exact lowercase host match against
+/// the active community's verified `blossom_url` origin, zero userinfo/query/fragment/
+/// whitespace/control/BiDi/backslash characters, and exact `/blossom/<sha256_hex64>` path.
+fn validate_pinned_community_blossom_url(
+    raw_url: &str,
+    active_blossom_origin: &str,
+    trace_id: &str,
+) -> Option<String> {
+    let trimmed_origin = active_blossom_origin.trim();
+    if trimmed_origin.is_empty() {
+        return None;
+    }
+    let expected_host = validate_blossom_origin_for_https(
+        trimmed_origin,
+        ErrorCode::BlossomOriginInsecure,
+        trace_id,
+    )
+    .ok()?;
+
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.contains('\\')
+        || trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || has_forbidden_control_or_bidi(trimmed, false)
+    {
+        return None;
+    }
+
+    let (parsed_host, clean_url) = validate_public_https_url(trimmed, trace_id).ok()?;
+    if !parsed_host.eq_ignore_ascii_case(&expected_host) {
+        return None;
+    }
+
+    let without_scheme = clean_url
+        .strip_prefix("https://")
+        .or_else(|| clean_url.strip_prefix("HTTPS://"))?;
+    let slash_idx = without_scheme.find('/')?;
+    let authority = &without_scheme[..slash_idx];
+    let path = &without_scheme[slash_idx..];
+
+    let authority_host = if let Some((h, port)) = authority.split_once(':') {
+        if port != "443" {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+    if !authority_host.eq_ignore_ascii_case(&expected_host) {
+        return None;
+    }
+
+    let digest = path.strip_prefix("/blossom/")?;
+    if !is_canonical_hex64(digest) {
+        return None;
+    }
+
+    Some(format!("https://{expected_host}/blossom/{digest}"))
+}
+
+/// Strips ASCII control characters and Unicode BiDi/zero-width overrides from untrusted
+/// synced `kind:0` text fields, rejects raw HTML/script fail-closed, and caps length.
+#[must_use]
+fn sanitize_inbound_profile_text(
+    raw: &str,
+    max_chars: usize,
+    allow_newline: bool,
+    trace_id: &str,
+) -> String {
+    let stripped: String = raw
+        .chars()
+        .filter(|&ch| {
+            let cp = ch as u32;
+            if cp <= 0x1F {
+                allow_newline && ch == '\n'
+            } else {
+                cp != 0x7F
+                    && !matches!(
+                        ch,
+                        '\u{202A}'..='\u{202E}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{200B}'..='\u{200F}'
+                            | '\u{FEFF}'
+                    )
+            }
+        })
+        .take(max_chars)
+        .collect();
+    let trimmed = stripped.trim().to_string();
+    if trimmed.is_empty() || reject_raw_html_or_script(&trimmed, trace_id).is_err() {
+        return String::new();
+    }
+    trimmed
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1350,10 +1502,23 @@ impl AppRuntime {
         guard.clone()
     }
 
+    fn clear_synced_profiles_in_ram(&self) {
+        let mut guard = self
+            .profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for rec in guard.synced_by_pubkey.values_mut() {
+            rec.zeroize_fields();
+        }
+        guard.synced_by_pubkey.clear();
+    }
+
     fn purge_private_media_if_configured(&self) {
         if let Some(root) = self.storage_root_dir_opt() {
             purge_private_media_b1_and_staging(&root);
         }
+        // COND-01: Never retain prior community's synced neighbor profiles across switch/join/revocation/wipe!
+        self.clear_synced_profiles_in_ram();
     }
 
     fn persist_outbox_state_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
@@ -1438,9 +1603,13 @@ impl AppRuntime {
     fn push_feed_event_bounded(
         &self,
         scope: RelayScope,
-        envelope: NostrEventEnvelope,
+        mut envelope: NostrEventEnvelope,
         trace_id: &str,
     ) -> Result<bool, DomainError> {
+        if !is_townsquare_feed_event(&envelope) {
+            zeroize_envelope(&mut envelope);
+            return Ok(false);
+        }
         let mut feed = self.townsquare_feed.lock().map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
         })?;
@@ -1448,6 +1617,7 @@ impl AppRuntime {
             .iter()
             .any(|(sc, ev)| *sc == scope && ev.id == envelope.id)
         {
+            zeroize_envelope(&mut envelope);
             return Ok(false);
         }
         feed.push((scope, envelope));
@@ -1456,6 +1626,224 @@ impl AppRuntime {
             zeroize_envelope(&mut evicted);
         }
         Ok(true)
+    }
+
+    fn ingest_synced_profile_metadata_kind0(
+        &self,
+        scope: RelayScope,
+        ev: &NostrEventEnvelope,
+        trace_id: &str,
+    ) -> Result<bool, DomainError> {
+        // SEC-B1-02 / BLOCKING-03: Isolate synced_by_pubkey and own local by_slot strictly
+        // to RelayScope::LocalCommunity so PublicInternational kind:0 events can NEVER inject
+        // external tracking-pixel URLs or overwrite local Blossom picture/banner & ["-"] envelopes!
+        if scope != RelayScope::LocalCommunity {
+            return Ok(false);
+        }
+        if !is_canonical_hex64(&ev.pubkey)
+            || ev.content.is_empty()
+            || ev.content.len() > MAX_SYNCED_PROFILE_JSON_BYTES
+        {
+            return Ok(false);
+        }
+        let Ok(parsed_val) = serde_json::from_str::<serde_json::Value>(&ev.content) else {
+            return Ok(false);
+        };
+        let Some(obj) = parsed_val.as_object() else {
+            return Ok(false);
+        };
+
+        let active_blossom_origin = {
+            let c_guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            c_guard.active().blossom_url
+        };
+
+        let raw_str = |key: &str| -> Option<&str> { obj.get(key).and_then(|v| v.as_str()) };
+        let name = raw_str("name")
+            .map(|s| sanitize_inbound_profile_text(s, 64, false, trace_id))
+            .unwrap_or_default();
+        let display_name_raw = raw_str("display_name")
+            .map(|s| sanitize_inbound_profile_text(s, 64, false, trace_id))
+            .unwrap_or_default();
+        let display_name = if display_name_raw.is_empty() {
+            name.clone()
+        } else {
+            display_name_raw
+        };
+        let about = raw_str("about")
+            .map(|s| sanitize_inbound_profile_text(s, 500, true, trace_id))
+            .unwrap_or_default();
+        let picture = raw_str("picture").and_then(|s| {
+            validate_pinned_community_blossom_url(s, &active_blossom_origin, trace_id)
+        });
+        let banner = raw_str("banner").and_then(|s| {
+            validate_pinned_community_blossom_url(s, &active_blossom_origin, trace_id)
+        });
+        let lud16 = raw_str("lud16").and_then(|s| validate_lud16_format(s, trace_id).ok());
+        let nip05 = raw_str("nip05").and_then(|s| validate_lud16_format(s, trace_id).ok());
+        let website = raw_str("website")
+            .and_then(|s| validate_public_https_url(s, trace_id).ok())
+            .map(|(_, clean)| clean);
+        let neighborhood_label = if scope == RelayScope::LocalCommunity {
+            raw_str("neighborhood_label")
+                .or_else(|| raw_str("neighborhood"))
+                .map(|s| sanitize_inbound_profile_text(s, 64, false, trace_id))
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let linked_shop_pubkey = raw_str("linked_shop_pubkey")
+            .map(str::trim)
+            .filter(|s| is_canonical_hex64(s))
+            .map(ToString::to_string);
+        let linked_owner_pubkey = raw_str("linked_owner_pubkey")
+            .map(str::trim)
+            .filter(|s| is_canonical_hex64(s))
+            .map(ToString::to_string);
+
+        let own_personal_pk = self.security.loaded_vault_pubkey(trace_id).ok();
+        let own_shop_pk = self.security.loaded_shop_vault_pubkey();
+        let matched_own_slot = if own_personal_pk.as_deref() == Some(ev.pubkey.as_str()) {
+            Some(ProfileSlot::Personal)
+        } else if own_shop_pk.as_deref() == Some(ev.pubkey.as_str()) {
+            Some(ProfileSlot::Shop)
+        } else {
+            None
+        };
+
+        let mut accepted = false;
+        let mut own_slot_updated = false;
+        {
+            let mut p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+
+            // 1. Upsert into bounded synced neighbor profiles map with NIP-01 latest-created_at anti-replay
+            let should_upsert_synced = match p_guard.synced_by_pubkey.get(&ev.pubkey) {
+                Some(existing) => ev.created_at > existing.updated_at_unix,
+                None => true,
+            };
+            if should_upsert_synced {
+                if !p_guard.synced_by_pubkey.contains_key(&ev.pubkey)
+                    && p_guard.synced_by_pubkey.len() >= MAX_SYNCED_PROFILES_IN_RAM
+                {
+                    if let Some(oldest_key) = p_guard
+                        .synced_by_pubkey
+                        .iter()
+                        .min_by_key(|(_, rec)| rec.updated_at_unix)
+                        .map(|(k, _)| k.clone())
+                    {
+                        if let Some(mut evicted) = p_guard.synced_by_pubkey.remove(&oldest_key) {
+                            evicted.zeroize_fields();
+                        }
+                    }
+                }
+                p_guard.synced_by_pubkey.insert(
+                    ev.pubkey.clone(),
+                    SyncedProfileRecord {
+                        name: name.clone(),
+                        display_name: display_name.clone(),
+                        about: about.clone(),
+                        picture: picture.clone(),
+                        banner: banner.clone(),
+                        lud16: lud16.clone(),
+                        nip05: nip05.clone(),
+                        updated_at_unix: ev.created_at,
+                    },
+                );
+                accepted = true;
+            }
+
+            // 2. If event pubkey matches own Personal or Shop slot, apply NIP-01 latest-created_at anti-replay
+            if let Some(slot) = matched_own_slot {
+                let existing_entry = p_guard.by_slot.get(&slot).cloned();
+                let allow_own_update = match existing_entry
+                    .as_ref()
+                    .and_then(|(_, existing_ev)| existing_ev.as_ref())
+                {
+                    Some(existing_ev) => ev.created_at > existing_ev.created_at,
+                    None => true,
+                };
+                if allow_own_update {
+                    let prev_meta = existing_entry.map(|(m, _)| m).unwrap_or_default();
+                    let next_meta = NostrProfileMetadata {
+                        name: if name.is_empty() {
+                            if prev_meta.name.is_empty() {
+                                format!("member_{}", &ev.pubkey[..8])
+                            } else {
+                                prev_meta.name
+                            }
+                        } else {
+                            name
+                        },
+                        display_name: if display_name.is_empty() {
+                            prev_meta.display_name
+                        } else {
+                            display_name
+                        },
+                        about,
+                        picture,
+                        banner,
+                        lud16: lud16.or(prev_meta.lud16),
+                        nip05: nip05.or(prev_meta.nip05),
+                        website: website.or(prev_meta.website),
+                        neighborhood_label: neighborhood_label.or(prev_meta.neighborhood_label),
+                        linked_shop_pubkey: if slot == ProfileSlot::Personal {
+                            linked_shop_pubkey.or(prev_meta.linked_shop_pubkey)
+                        } else {
+                            None
+                        },
+                        linked_owner_pubkey: if slot == ProfileSlot::Shop {
+                            linked_owner_pubkey.or(prev_meta.linked_owner_pubkey)
+                        } else {
+                            None
+                        },
+                    };
+                    p_guard
+                        .by_slot
+                        .insert(slot, (next_meta, Some(ev.clone())));
+                    accepted = true;
+                    own_slot_updated = true;
+                }
+            }
+        }
+
+        if own_slot_updated {
+            self.persist_profiles_state_if_configured(trace_id)?;
+        }
+        Ok(accepted)
+    }
+
+    /// Kind-router for inbound validated relay events (`join_community_live_inner` & `sync_active_community_inner`):
+    /// - `kind == 0`: sanitizes and upserts into `self.profiles` (own slot + neighbor map), NEVER Townsquare.
+    /// - `kind == 1059`: NEVER leaks encrypted DM gift-wraps into Townsquare.
+    /// - Townsquare allowlist (`1`, `11`, `1111`, `30023`, `31922`, `31923`, or `30402` with `["t","discount"]`):
+    ///   admitted into bounded `self.townsquare_feed`.
+    /// - All other kinds (`7`, `9734`, `9735`, plain `30402`, governance/draft kinds): ignored for Townsquare.
+    fn ingest_synced_event_bounded(
+        &self,
+        scope: RelayScope,
+        mut ev: NostrEventEnvelope,
+        trace_id: &str,
+    ) -> Result<bool, DomainError> {
+        match ev.kind {
+            KIND_METADATA => {
+                let res = self.ingest_synced_profile_metadata_kind0(scope, &ev, trace_id);
+                zeroize_envelope(&mut ev);
+                res
+            }
+            KIND_GIFT_WRAP => {
+                zeroize_envelope(&mut ev);
+                Ok(false)
+            }
+            _ if is_townsquare_feed_event(&ev) => self.push_feed_event_bounded(scope, ev, trace_id),
+            _ => {
+                zeroize_envelope(&mut ev);
+                Ok(false)
+            }
+        }
     }
 
     fn persistence_port(&self) -> Arc<dyn LocalPersistencePort> {
@@ -2009,6 +2397,10 @@ impl AppRuntime {
                 zeroize_envelope(ev);
             }
         }
+        for (mut pk, mut rec) in std::mem::take(&mut p_guard.synced_by_pubkey) {
+            pk.zeroize();
+            rec.zeroize_fields();
+        }
         let mut dm_guard = self
             .private_dms
             .lock()
@@ -2069,7 +2461,8 @@ impl AppRuntime {
             .map_err(|err| stamp_trace(err, trace_id))
     }
 
-    /// Returns signed Townsquare events strictly isolated to `scope` in chronological order.
+    /// Returns signed Townsquare events strictly isolated to `scope` and allowlisted
+    /// Townsquare feed kinds in chronological order.
     #[must_use]
     pub fn query_townsquare_feed(&self, scope: RelayScope) -> Vec<NostrEventEnvelope> {
         self.townsquare_feed
@@ -2077,7 +2470,7 @@ impl AppRuntime {
             .map(|guard| {
                 guard
                     .iter()
-                    .filter(|(ev_scope, _)| *ev_scope == scope)
+                    .filter(|(ev_scope, ev)| *ev_scope == scope && is_townsquare_feed_event(ev))
                     .map(|(_, ev)| ev.clone())
                     .collect()
             })
@@ -2365,12 +2758,33 @@ impl AppRuntime {
         );
         let shop_profile =
             self.build_profile_slot_snapshot(ProfileSlot::Shop, &active_community, now);
+        let synced_profiles: Vec<SyncedProfileSnapshotDto> = self
+            .profiles
+            .lock()
+            .map(|g| {
+                g.synced_by_pubkey
+                    .iter()
+                    .map(|(pubkey, rec)| SyncedProfileSnapshotDto {
+                        pubkey: pubkey.clone(),
+                        name: rec.name.clone(),
+                        display_name: rec.display_name.clone(),
+                        about: rec.about.clone(),
+                        picture: rec.picture.clone(),
+                        banner: rec.banner.clone(),
+                        lud16: rec.lud16.clone(),
+                        nip05: rec.nip05.clone(),
+                        updated_at_unix: rec.updated_at_unix,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         ProfileStateSnapshotDto {
             personal_profile,
             shop_profile,
             active_community,
             communities,
+            synced_profiles,
         }
     }
 
@@ -4415,13 +4829,6 @@ impl AppRuntime {
         // Re-check session_epoch immediately before mutating any state (`SEC-M22-SPEC-04`)
         self.ensure_epoch_unchanged(epoch, trace_id)?;
 
-        let mut synced_event_count: u32 = 0;
-        for ev in valid_events {
-            if self.push_feed_event_bounded(RelayScope::LocalCommunity, ev, trace_id)? {
-                synced_event_count = synced_event_count.saturating_add(1);
-            }
-        }
-
         let (address_rail_mode, lnurl_domain) = resolve_effective_lnurl_domain(&fetched.doc);
         let card = fetched.doc.circular_economy_profile.directory_card;
         let authoritative_pk = fetched
@@ -4465,6 +4872,17 @@ impl AppRuntime {
             }
             c_guard.active_community_id = comm_dto.community_id.clone();
         }
+
+        // Purge prior community's Class B-1 private cache & synced neighbor profiles BEFORE
+        // ingesting the newly joined community's events (`SEC-M22-SPEC-03` / `COND-01` / `SEC-B1-02`).
+        self.purge_private_media_if_configured();
+
+        let mut synced_event_count: u32 = 0;
+        for ev in valid_events {
+            if self.ingest_synced_event_bounded(RelayScope::LocalCommunity, ev, trace_id)? {
+                synced_event_count = synced_event_count.saturating_add(1);
+            }
+        }
         {
             let mut cur_guard = self.sync_cursors.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -4491,8 +4909,6 @@ impl AppRuntime {
             tr.last_error_code = None;
         }
 
-        // Purge prior community's Class B-1 private cache on community join/switch (`SEC-M22-SPEC-03`)
-        self.purge_private_media_if_configured();
         self.persist_communities_state_if_configured(trace_id)?;
         self.persist_sync_cursors_if_configured(trace_id)?;
 
@@ -4888,14 +5304,18 @@ impl AppRuntime {
 
         let mut pulled_community_events: u32 = 0;
         for ev in valid_comm_events {
-            if self.push_feed_event_bounded(RelayScope::LocalCommunity, ev, trace_id)? {
+            if self.ingest_synced_event_bounded(RelayScope::LocalCommunity, ev, trace_id)? {
                 pulled_community_events = pulled_community_events.saturating_add(1);
             }
         }
         let mut pulled_public_events: u32 = 0;
         for (pub_url, p_events, p_ts) in valid_pub_batches {
             for ev in p_events {
-                if self.push_feed_event_bounded(RelayScope::PublicInternational, ev, trace_id)? {
+                if self.ingest_synced_event_bounded(
+                    RelayScope::PublicInternational,
+                    ev,
+                    trace_id,
+                )? {
                     pulled_public_events = pulled_public_events.saturating_add(1);
                 }
             }
@@ -6782,5 +7202,680 @@ mod tests {
             assert!(prof_re.communities.is_empty());
             assert_eq!(prof_re.active_community.community_id, "");
         }
+    }
+
+    fn sign_deterministic_test_event(
+        sk_seed_byte: u8,
+        created_at: i64,
+        kind: u16,
+        tags: Vec<Vec<String>>,
+        content: String,
+    ) -> NostrEventEnvelope {
+        let mut sk_bytes = [sk_seed_byte; 32];
+        if sk_bytes.iter().all(|&b| b == 0) {
+            sk_bytes[31] = 1;
+        }
+        let sk = SigningKey::from_bytes(&sk_bytes).expect("valid test secp256k1 key");
+        let pubkey = hex::encode(sk.verifying_key().to_bytes());
+        let serialized = serde_json::json!([0, pubkey, created_at, kind, tags, content]).to_string();
+        let id_bytes: [u8; 32] = Sha256::digest(serialized.as_bytes()).into();
+        let id = hex::encode(id_bytes);
+        let aux = [0x42u8; 32];
+        let sig = sk
+            .sign_prehash_with_aux_rand(&id_bytes, &aux)
+            .expect("schnorr sign");
+        NostrEventEnvelope {
+            id,
+            pubkey,
+            created_at,
+            kind,
+            tags,
+            content,
+            sig: hex::encode(sig.to_bytes()),
+        }
+    }
+
+    struct MockKindRouterSyncTransport {
+        inner: MockLiveEnabledTransport,
+        batches: Mutex<std::collections::VecDeque<Vec<NostrEventEnvelope>>>,
+    }
+
+    impl LiveNetworkTransport for MockKindRouterSyncTransport {
+        fn is_live_enabled(&self) -> bool {
+            true
+        }
+
+        fn fetch_nip11<'a>(
+            &'a self,
+            relay_url: &'a str,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument>
+        {
+            self.inner.fetch_nip11(relay_url, cancel_rx, trace_id)
+        }
+
+        fn redeem_admission_invite<'a>(
+            &'a self,
+            relay_url: &'a str,
+            invite_code: &'a str,
+            x_nostr_auth_json: &'a str,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::AdmissionRedeemWireResult>
+        {
+            DisabledLiveNetworkTransport.redeem_admission_invite(
+                relay_url,
+                invite_code,
+                x_nostr_auth_json,
+                cancel_rx,
+                trace_id,
+            )
+        }
+
+        fn sync_community_relay<'a>(
+            &'a self,
+            _canonical_relay_url: &'a str,
+            _since_unix: Option<i64>,
+            _sign_nip42: Nip42SignerFn,
+            _cancel_rx: tokio::sync::watch::Receiver<u64>,
+            _trace_id: &'a str,
+        ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+            let events = self
+                .batches
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or_default();
+            Box::pin(async move {
+                Ok(network::RelaySyncBatchResult {
+                    events,
+                    revoked_or_closed: false,
+                })
+            })
+        }
+
+        fn publish_community_event<'a>(
+            &'a self,
+            canonical_relay_url: &'a str,
+            event: &'a NostrEventEnvelope,
+            sign_nip42: Nip42SignerFn,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+            DisabledLiveNetworkTransport.publish_community_event(
+                canonical_relay_url,
+                event,
+                sign_nip42,
+                cancel_rx,
+                trace_id,
+            )
+        }
+
+        fn sync_public_relay<'a>(
+            &'a self,
+            public_relay_url: &'a str,
+            since_unix: Option<i64>,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+            DisabledLiveNetworkTransport.sync_public_relay(
+                public_relay_url,
+                since_unix,
+                cancel_rx,
+                trace_id,
+            )
+        }
+
+        fn publish_public_event<'a>(
+            &'a self,
+            public_relay_url: &'a str,
+            event: &'a NostrEventEnvelope,
+            known_private_origins: &'a [String],
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, (bool, String)> {
+            DisabledLiveNetworkTransport.publish_public_event(
+                public_relay_url,
+                event,
+                known_private_origins,
+                cancel_rx,
+                trace_id,
+            )
+        }
+
+        fn upload_blossom<'a>(
+            &'a self,
+            blossom_origin: &'a str,
+            storage_class: MediaClass,
+            mime: &'a str,
+            stripped_bytes: &'a [u8],
+            expected_sha256: &'a str,
+            x_nostr_auth_json: &'a str,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomUploadWireResult>
+        {
+            DisabledLiveNetworkTransport.upload_blossom(
+                blossom_origin,
+                storage_class,
+                mime,
+                stripped_bytes,
+                expected_sha256,
+                x_nostr_auth_json,
+                cancel_rx,
+                trace_id,
+            )
+        }
+
+        fn fetch_blossom<'a>(
+            &'a self,
+            blossom_origin: &'a str,
+            sha256: &'a str,
+            storage_class: MediaClass,
+            x_nostr_auth_json: Option<&'a str>,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult>
+        {
+            DisabledLiveNetworkTransport.fetch_blossom(
+                blossom_origin,
+                sha256,
+                storage_class,
+                x_nostr_auth_json,
+                cancel_rx,
+                trace_id,
+            )
+        }
+    }
+
+    #[test]
+    fn inbound_kind_router_routes_kind0_blocks_kind1059_and_filters_townsquare_feed() {
+        let now = 1_700_990_000i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(9910));
+
+        // Batch 1 (join_community_live): [kind:0, kind:1, kind:1059, plain 30402, discount 30402, kind:9735]
+        let ev_kind0 = sign_deterministic_test_event(
+            0x11,
+            now - 20,
+            0,
+            vec![vec!["-".to_string()]],
+            serde_json::json!({
+                "name": "samira",
+                "display_name": "Samira\u{202E} Ochieng",
+                "about": "Local honey & produce\u{0007}\nOpen Sat",
+                "picture": "https://media.relay-live.org/blossom/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "banner": "https://media.relay-live.org/blossom/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "lud16": "samira@relay-live.org",
+                "nip05": "samira@relay-live.org"
+            })
+            .to_string(),
+        );
+        let neighbor_pk = ev_kind0.pubkey.clone();
+        let ev_kind1 = sign_deterministic_test_event(
+            0x11,
+            now - 10,
+            1,
+            vec![vec!["-".to_string()], vec!["h".to_string(), "general".to_string()]],
+            "Fresh harvest at the town square!".to_string(),
+        );
+        let ev_kind1059 = sign_deterministic_test_event(
+            0x22,
+            now - 5,
+            1059,
+            vec![vec!["-".to_string()], vec!["p".to_string(), neighbor_pk.clone()]],
+            "nip44_ciphertext_blob_never_in_townsquare".to_string(),
+        );
+        let ev_plain_30402 = sign_deterministic_test_event(
+            0x11,
+            now - 4,
+            30402,
+            vec![vec!["-".to_string()], vec!["d".to_string(), "item-1".to_string()]],
+            "Plain marketplace item must not pollute Townsquare".to_string(),
+        );
+        let ev_discount_30402 = sign_deterministic_test_event(
+            0x11,
+            now - 3,
+            30402,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "deal-1".to_string()],
+                vec!["t".to_string(), "discount".to_string()],
+            ],
+            "15% off today with sats!".to_string(),
+        );
+        let ev_zap_9735 = sign_deterministic_test_event(
+            0x33,
+            now - 2,
+            9735,
+            vec![vec!["p".to_string(), neighbor_pk.clone()]],
+            String::new(),
+        );
+
+        // Batch 2 (sync_active_community): older kind:0 replay MUST NOT overwrite newer profile,
+        // and another neighbor's unsafe kind:0 picture/banner URLs MUST be dropped fail-closed!
+        let ev_kind0_older_replay = sign_deterministic_test_event(
+            0x11,
+            now - 100,
+            0,
+            vec![vec!["-".to_string()]],
+            serde_json::json!({
+                "name": "spoofed_old",
+                "display_name": "Stale Replay Name",
+                "about": "Should never overwrite",
+                "picture": "https://media.relay-live.org/blossom/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            })
+            .to_string(),
+        );
+        let ev_kind0_unsafe_urls = sign_deterministic_test_event(
+            0x44,
+            now - 1,
+            0,
+            vec![vec!["-".to_string()]],
+            serde_json::json!({
+                "name": "bob",
+                "display_name": "Bob Builder",
+                "about": "Safe bio",
+                "picture": "javascript:alert(1)",
+                "banner": "http://insecure.relay-live.org/banner.jpg",
+                "lud16": "not a valid lud16"
+            })
+            .to_string(),
+        );
+        let bob_pk = ev_kind0_unsafe_urls.pubkey.clone();
+        let ev_kind0_private_ip = sign_deterministic_test_event(
+            0x55,
+            now - 1,
+            0,
+            vec![vec!["-".to_string()]],
+            serde_json::json!({
+                "name": "carol",
+                "display_name": "Carol",
+                "picture": "https://127.0.0.1/internal.png",
+                "banner": "file:///etc/passwd"
+            })
+            .to_string(),
+        );
+        let carol_pk = ev_kind0_private_ip.pubkey.clone();
+
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(vec![
+            ev_kind0.clone(),
+            ev_kind1.clone(),
+            ev_kind1059.clone(),
+            ev_plain_30402,
+            ev_discount_30402.clone(),
+            ev_zap_9735,
+        ]);
+        queue.push_back(vec![
+            ev_kind0_older_replay,
+            ev_kind0_unsafe_urls,
+            ev_kind0_private_ip,
+        ]);
+
+        let transport = Arc::new(MockKindRouterSyncTransport {
+            inner: MockLiveEnabledTransport {
+                allow_live_join_for_host: Some("relay-live.org".to_string()),
+            },
+            batches: Mutex::new(queue),
+        });
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(transport);
+        let _ = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-kr-prov")
+            .unwrap();
+
+        // 1. JoinCommunityLive routes Batch 1 through kind-router
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::JoinCommunityLive {
+                    relay_url: "wss://relay-live.org".to_string(),
+                    invite_code: None,
+                    expected_blossom_url: None,
+                },
+                "t-kr-join"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        let feed_after_join = rt.query_townsquare_feed(RelayScope::LocalCommunity);
+        assert_eq!(feed_after_join.len(), 2);
+        assert_eq!(feed_after_join[0].id, ev_kind1.id);
+        assert_eq!(feed_after_join[0].kind, 1);
+        assert_eq!(feed_after_join[1].id, ev_discount_30402.id);
+        assert_eq!(feed_after_join[1].kind, 30402);
+        assert!(feed_after_join.iter().all(|e| e.kind != 0 && e.kind != 1059 && e.kind != 9735));
+
+        let prof_after_join = rt.query_profile_state();
+        let samira = prof_after_join
+            .synced_profiles
+            .iter()
+            .find(|p| p.pubkey == neighbor_pk)
+            .expect("Samira kind:0 must populate synced_profiles");
+        assert_eq!(samira.display_name, "Samira Ochieng");
+        assert_eq!(samira.about, "Local honey & produce\nOpen Sat");
+        assert_eq!(
+            samira.picture.as_deref(),
+            Some("https://media.relay-live.org/blossom/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            samira.banner.as_deref(),
+            Some("https://media.relay-live.org/blossom/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(samira.lud16.as_deref(), Some("samira@relay-live.org"));
+        assert_eq!(samira.updated_at_unix, now - 20);
+
+        // 2. SyncActiveCommunity routes Batch 2: NIP-01 anti-replay + fail-closed unsafe URL drop!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: false,
+                    flush_outbox_first: false,
+                },
+                "t-kr-sync"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // Feed still contains ONLY the 2 valid Townsquare posts (0 kind:0 / 1059 leakage!)
+        let feed_after_sync = rt.query_townsquare_feed(RelayScope::LocalCommunity);
+        assert_eq!(feed_after_sync.len(), 2);
+
+        let prof_after_sync = rt.query_profile_state();
+        let samira_after = prof_after_sync
+            .synced_profiles
+            .iter()
+            .find(|p| p.pubkey == neighbor_pk)
+            .expect("Samira profile retained");
+        assert_eq!(
+            samira_after.display_name, "Samira Ochieng",
+            "Older kind:0 replay MUST NOT overwrite newer profile"
+        );
+        assert_eq!(samira_after.updated_at_unix, now - 20);
+
+        let bob = prof_after_sync
+            .synced_profiles
+            .iter()
+            .find(|p| p.pubkey == bob_pk)
+            .expect("Bob profile parsed with unsafe URLs dropped");
+        assert_eq!(bob.display_name, "Bob Builder");
+        assert!(bob.picture.is_none(), "javascript: picture URL must be dropped fail-closed");
+        assert!(bob.banner.is_none(), "http:// banner URL must be dropped fail-closed");
+        assert!(bob.lud16.is_none(), "invalid lud16 must be dropped fail-closed");
+
+        let carol = prof_after_sync
+            .synced_profiles
+            .iter()
+            .find(|p| p.pubkey == carol_pk)
+            .expect("Carol profile parsed with private IP / file:// URLs dropped");
+        assert!(carol.picture.is_none(), "private IP picture URL must be dropped fail-closed");
+        assert!(carol.banner.is_none(), "file:// banner URL must be dropped fail-closed");
+
+        // 3. Defensive read filter in query_townsquare_feed drops non-feed kinds even if injected directly
+        {
+            let mut raw_feed = rt.townsquare_feed.lock().unwrap();
+            raw_feed.push((RelayScope::LocalCommunity, ev_kind0));
+            raw_feed.push((RelayScope::LocalCommunity, ev_kind1059));
+        }
+        let filtered_feed = rt.query_townsquare_feed(RelayScope::LocalCommunity);
+        assert_eq!(filtered_feed.len(), 2);
+        assert!(filtered_feed.iter().all(|e| e.kind != 0 && e.kind != 1059));
+    }
+
+    #[test]
+    fn inbound_kind_router_pins_blossom_origin_isolates_public_scope_and_purges_on_switch() {
+        let now = 1_700_995_000i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(9922));
+
+        let valid_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let ev_off_origin = sign_deterministic_test_event(
+            0x41,
+            now - 15,
+            0,
+            vec![vec!["-".to_string()]],
+            serde_json::json!({
+                "name": "tracker",
+                "display_name": "Off Origin",
+                "picture": format!("https://attacker.example/blossom/{valid_sha}"),
+                "banner": "https://media.relay-live.org/not-a-sha256"
+            })
+            .to_string(),
+        );
+        let off_origin_pk = ev_off_origin.pubkey.clone();
+
+        let ev_bad_port_query = sign_deterministic_test_event(
+            0x42,
+            now - 14,
+            0,
+            vec![vec!["-".to_string()]],
+            serde_json::json!({
+                "name": "qport",
+                "display_name": "Query Port",
+                "picture": format!("https://media.relay-live.org/blossom/{valid_sha}?pixel=1"),
+                "banner": format!("https://media.relay-live.org:8443/blossom/{valid_sha}")
+            })
+            .to_string(),
+        );
+        let bad_port_pk = ev_bad_port_query.pubkey.clone();
+
+        let ev_good_pinned = sign_deterministic_test_event(
+            0x43,
+            now - 13,
+            0,
+            vec![vec!["-".to_string()]],
+            serde_json::json!({
+                "name": "pinned",
+                "display_name": "Pinned Neighbor",
+                "picture": format!("https://media.relay-live.org/blossom/{valid_sha}"),
+                "banner": format!("https://media.relay-live.org:443/blossom/{valid_sha}")
+            })
+            .to_string(),
+        );
+        let good_pinned_pk = ev_good_pinned.pubkey.clone();
+
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(vec![ev_off_origin, ev_bad_port_query, ev_good_pinned]);
+
+        let transport = Arc::new(MockKindRouterSyncTransport {
+            inner: MockLiveEnabledTransport {
+                allow_live_join_for_host: Some("relay-live.org".to_string()),
+            },
+            batches: Mutex::new(queue),
+        });
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(transport);
+        let own_pubkey = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-pin-prov")
+            .unwrap();
+
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::JoinCommunityLive {
+                    relay_url: "wss://relay-live.org".to_string(),
+                    invite_code: None,
+                    expected_blossom_url: None,
+                },
+                "t-pin-join"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // 1. SEC-B1-02 / BLOCKING-02: Strict Blossom origin + `/blossom/<64hex>` pinning
+        let state = rt.query_profile_state();
+        let off = state
+            .synced_profiles
+            .iter()
+            .find(|p| p.pubkey == off_origin_pk)
+            .expect("off-origin neighbor present");
+        assert!(off.picture.is_none(), "off-origin tracker picture MUST be coerced to None");
+        assert!(off.banner.is_none(), "non-SHA256 blossom path MUST be coerced to None");
+
+        let qp = state
+            .synced_profiles
+            .iter()
+            .find(|p| p.pubkey == bad_port_pk)
+            .expect("query/port neighbor present");
+        assert!(qp.picture.is_none(), "query string tracking URL MUST be coerced to None");
+        assert!(qp.banner.is_none(), "non-443 port URL MUST be coerced to None");
+
+        let good = state
+            .synced_profiles
+            .iter()
+            .find(|p| p.pubkey == good_pinned_pk)
+            .expect("pinned neighbor present");
+        assert_eq!(
+            good.picture.as_deref(),
+            Some(format!("https://media.relay-live.org/blossom/{valid_sha}").as_str())
+        );
+        assert_eq!(
+            good.banner.as_deref(),
+            Some(format!("https://media.relay-live.org/blossom/{valid_sha}").as_str())
+        );
+
+        // 2. BLOCKING-03: Publish own LocalCommunity kind:0 with Blossom picture & ["-"], then
+        // verify a newer PublicInternational kind:0 for own pubkey CANNOT overwrite local by_slot!
+        let own_blossom_pic = format!("https://media.relay-live.org/blossom/{valid_sha}");
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::PublishProfileMetadata {
+                    slot: ProfileSlot::Personal,
+                    display_name: "Local Me".to_string(),
+                    about: "Local bio".to_string(),
+                    picture_url: Some(own_blossom_pic.clone()),
+                    banner_url: None,
+                    website: None,
+                    neighborhood_label: Some("Market Square".to_string()),
+                    linked_shop_pubkey: None,
+                    linked_owner_pubkey: None,
+                },
+                "t-pin-own-pub"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        let spoofed_public_own_kind0 = NostrEventEnvelope {
+            id: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string(),
+            pubkey: own_pubkey.clone(),
+            created_at: now + 500,
+            kind: 0,
+            tags: vec![], // no ["-"] tag!
+            content: serde_json::json!({
+                "name": "public_me",
+                "display_name": "Public Hijack",
+                "about": "External bio",
+                "picture": "https://tracker.external.example/pixel.png"
+            })
+            .to_string(),
+            sig: "00".repeat(64),
+        };
+        let accepted_public_own = rt
+            .ingest_synced_event_bounded(
+                RelayScope::PublicInternational,
+                spoofed_public_own_kind0,
+                "t-pin-pub-own",
+            )
+            .unwrap();
+        assert!(!accepted_public_own, "PublicInternational kind:0 MUST NOT overwrite own local slot");
+
+        let state_after_public = rt.query_profile_state();
+        assert_eq!(state_after_public.personal_profile.display_name, "Local Me");
+        assert_eq!(
+            state_after_public.personal_profile.picture_url.as_deref(),
+            Some(own_blossom_pic.as_str())
+        );
+        {
+            let p_guard = rt.profiles.lock().unwrap();
+            let (_, own_ev_opt) = p_guard
+                .by_slot
+                .get(&ProfileSlot::Personal)
+                .expect("own local personal slot retained");
+            let own_ev = own_ev_opt.as_ref().expect("own local envelope retained");
+            assert!(
+                own_ev.tags.iter().any(|t| t.first().map(String::as_str) == Some("-")),
+                "LocalCommunity ['-'] envelope MUST remain intact after PublicInternational kind:0"
+            );
+        }
+
+        // Also ensure foreign PublicInternational kind:0 never pollutes local synced_by_pubkey
+        let ev_public_foreign = sign_deterministic_test_event(
+            0x44,
+            now + 600,
+            0,
+            vec![],
+            serde_json::json!({
+                "name": "stranger",
+                "display_name": "Global Stranger",
+                "picture": "https://stranger.example/track.png"
+            })
+            .to_string(),
+        );
+        let foreign_pk = ev_public_foreign.pubkey.clone();
+        assert!(!rt
+            .ingest_synced_event_bounded(
+                RelayScope::PublicInternational,
+                ev_public_foreign,
+                "t-pin-pub-foreign"
+            )
+            .unwrap());
+        assert!(
+            rt.query_profile_state()
+                .synced_profiles
+                .iter()
+                .all(|p| p.pubkey != foreign_pk),
+            "PublicInternational kind:0 MUST NOT pollute synced_profiles"
+        );
+
+        // 3. COND-01: Joining/switching to a different community clears & zeroizes synced_by_pubkey!
+        assert!(!rt.query_profile_state().synced_profiles.is_empty());
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::JoinCommunityWithInvite {
+                    relay_url: KILIFI_COMMUNITY_RELAY_URL.to_string(),
+                    invite_code: DEMO_KILIFI_INVITE_CODE.to_string(),
+                },
+                "t-pin-switch-join"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(
+            rt.query_profile_state().synced_profiles.is_empty(),
+            "Community join MUST clear & zeroize prior community's synced_profiles"
+        );
+
+        // Re-seed synced_profiles on active community and verify SwitchActiveCommunity ALSO clears it
+        let ev_kilifi_neighbor = sign_deterministic_test_event(
+            0x45,
+            now + 700,
+            0,
+            vec![vec!["-".to_string()]],
+            serde_json::json!({
+                "name": "kilifi_user",
+                "display_name": "Kilifi Neighbor"
+            })
+            .to_string(),
+        );
+        assert!(rt
+            .ingest_synced_event_bounded(
+                RelayScope::LocalCommunity,
+                ev_kilifi_neighbor,
+                "t-pin-kilifi-k0"
+            )
+            .unwrap());
+        assert_eq!(rt.query_profile_state().synced_profiles.len(), 1);
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SwitchActiveCommunity {
+                    community_id: "relay-live-org".to_string(),
+                },
+                "t-pin-switch-back"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(
+            rt.query_profile_state().synced_profiles.is_empty(),
+            "SwitchActiveCommunity MUST clear & zeroize prior community's synced_profiles"
+        );
     }
 }

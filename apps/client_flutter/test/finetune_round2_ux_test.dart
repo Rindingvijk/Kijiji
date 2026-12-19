@@ -1359,7 +1359,7 @@ void main() {
           .dy;
       expect(yIntl2, lessThan(yIntl1));
 
-      // Tap standalone DM button -> ALL feed filter chips vanish, inbox bar appears
+      // Tap standalone DM button -> ALL feed filter chips & legacy Back to Feed bar vanish
       await tester.tap(find.byKey(const Key('townsquare_dms_btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('townsquare_community_filters')), findsNothing);
@@ -1367,18 +1367,23 @@ void main() {
         find.byKey(const Key('townsquare_international_filters')),
         findsNothing,
       );
-      expect(find.byKey(const Key('townsquare_dms_inbox_bar')), findsOneWidget);
+      expect(find.byKey(const Key('townsquare_dms_inbox_bar')), findsNothing);
+      expect(
+        find.byKey(const Key('townsquare_dms_back_to_feed_btn')),
+        findsNothing,
+      );
 
-      // Tapping `+` FAB while in DMs opens PrivateDmsSheet (New Chat), NEVER TownsquareComposeSheet!
+      // Tapping `+` FAB while in DMs opens PrivateDmsSheet (New Chat contact picker), NEVER TownsquareComposeSheet!
       await tester.tap(find.byKey(const Key('primary_add_fab')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('private_dms_sheet')), findsOneWidget);
+      expect(find.byKey(const Key('dm_contact_picker_view')), findsOneWidget);
       expect(find.byKey(const Key('townsquare_compose_sheet')), findsNothing);
       await tester.tap(find.byKey(const Key('private_dms_close_btn')));
       await tester.pumpAndSettle();
 
-      // Back to Feed returns to previous feed scope (International!)
-      await tester.tap(find.byKey(const Key('townsquare_dms_back_to_feed_btn')));
+      // Tapping International pill directly above returns to International feed!
+      await tester.tap(find.byKey(const Key('townsquare_scope_international')));
       await tester.pumpAndSettle();
       expect(
         find.byKey(const Key('townsquare_international_filters')),

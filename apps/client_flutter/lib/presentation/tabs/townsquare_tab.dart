@@ -23,6 +23,7 @@ class TownsquareTabBody extends StatelessWidget {
     required this.savedPostIds,
     required this.rsvpEventIds,
     required this.onZapPost,
+    this.onLongPressZapPost,
     required this.onToggleSave,
     required this.onToggleRsvp,
     required this.onClaimDeal,
@@ -34,6 +35,7 @@ class TownsquareTabBody extends StatelessWidget {
     this.onOpenProfile,
     this.onReportPost,
     this.onOpenPrivateDm,
+    this.activeBlossomOriginUrl,
   });
 
   final TownsquareScope scope;
@@ -44,6 +46,7 @@ class TownsquareTabBody extends StatelessWidget {
   final Set<String> savedPostIds;
   final Set<String> rsvpEventIds;
   final ValueChanged<String> onZapPost;
+  final ValueChanged<TownsquarePostItem>? onLongPressZapPost;
   final ValueChanged<String> onToggleSave;
   final ValueChanged<String> onToggleRsvp;
   final ValueChanged<TownsquarePostItem> onClaimDeal;
@@ -55,9 +58,40 @@ class TownsquareTabBody extends StatelessWidget {
   final ValueChanged<String>? onOpenProfile;
   final ValueChanged<TownsquarePostItem>? onReportPost;
   final ValueChanged<String?>? onOpenPrivateDm;
+  final String? activeBlossomOriginUrl;
+
+  String? get _allowedBlossomOrigin =>
+      scope == TownsquareScope.international ? null : activeBlossomOriginUrl;
 
   static int _engagementScore(TownsquarePostItem p) =>
       p.zapsSats + (p.repostsCount * 100) + (p.repliesCount * 50);
+
+  static String _initialsForName(String name) {
+    final List<String> parts = name
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((String p) => p.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return '?';
+    if (parts.length == 1) {
+      final String word = parts.first;
+      return word.length >= 2
+          ? word.substring(0, 2).toUpperCase()
+          : word.toUpperCase();
+    }
+    return '${parts.first[0]}${parts[1][0]}'.toUpperCase();
+  }
+
+  static String _cleanDmInboxTime(PrivateDmMessage msg) {
+    if (msg.createdAtUnix != null && msg.createdAtUnix! > 0) {
+      return formatDmClockTime(msg.createdAtUnix!);
+    }
+    final String fallback = msg.timestampLabel.trim();
+    if (fallback.isEmpty || fallback.startsWith('Unix ')) {
+      return '';
+    }
+    return fallback;
+  }
 
   List<TownsquarePostItem> _applyFilter() {
     if (scope == TownsquareScope.international) {
@@ -152,29 +186,15 @@ class TownsquareTabBody extends StatelessWidget {
   Widget _buildFeedBody() {
     if (scope == TownsquareScope.dms) {
       if (privateDms.isEmpty) {
-        return Center(
+        return const Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.only(bottom: 100),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                EmptyStateStickerView(
-                  key: const Key('townsquare_dms_empty'),
-                  assetPath: 'assets/stickers/direct_messages_empty.png',
-                  title: 'No direct messages yet',
-                  subtitle:
-                      'Private chats with neighbors and merchants stay end-to-end encrypted on your device.',
-                  ctaLabel: 'Back to Community',
-                  onCtaPressed: onBackToCommunity,
-                ),
-                if (onOpenPrivateDm != null)
-                  OutlinedButton.icon(
-                    key: const Key('townsquare_new_dm_btn'),
-                    onPressed: () => onOpenPrivateDm!(null),
-                    icon: const KijijiStiftIcon(StiftIconId.mail, size: 17),
-                    label: const Text('New Chat'),
-                  ),
-              ],
+            padding: EdgeInsets.only(bottom: 100),
+            child: EmptyStateStickerView(
+              key: Key('townsquare_dms_empty'),
+              assetPath: 'assets/stickers/direct_messages_empty.png',
+              title: 'No direct messages yet',
+              subtitle:
+                  'Tap + to start a private conversation with neighbors or merchants.',
             ),
           ),
         );
@@ -192,21 +212,16 @@ class TownsquareTabBody extends StatelessWidget {
       return ListView(
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 116),
         children: <Widget>[
-          if (onOpenPrivateDm != null) ...<Widget>[
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                key: const Key('townsquare_new_dm_btn'),
-                onPressed: () => onOpenPrivateDm!(null),
-                icon: const KijijiStiftIcon(StiftIconId.padlock, size: 17),
-                label: const Text('New Chat'),
-              ),
-            ),
-            const SizedBox(height: 12),
-          ],
           ...threads.map((PrivateDmMessage latest) {
             final ParsedDmPaymentRequest? parsedPayment =
                 parseDmPaymentRequest(latest.body);
+            final String cleanTime = _cleanDmInboxTime(latest);
+            final String initials = _initialsForName(latest.peerName);
+            final String? pinnedPeerPictureUrl =
+                AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+              latest.peerPictureUrl,
+              allowedBlossomOriginUrl: _allowedBlossomOrigin,
+            );
             return Padding(
               padding: const EdgeInsets.only(bottom: 10),
               child: BorderlessCard(
@@ -220,31 +235,83 @@ class TownsquareTabBody extends StatelessWidget {
                     padding: const EdgeInsets.all(14),
                     child: Row(
                       children: <Widget>[
-                        const CircleAvatar(
+                        CircleAvatar(
                           radius: 20,
                           backgroundColor: KijijiTokens.surfacePaper,
-                          child: KijijiStiftIcon(
-                            StiftIconId.padlock,
-                            size: 18,
-                            color: KijijiTokens.statusPositive,
-                          ),
+                          child: pinnedPeerPictureUrl != null
+                              ? ClipOval(
+                                  child: Image.network(
+                                    pinnedPeerPictureUrl,
+                                    key: Key(
+                                      'dm_thread_avatar_${latest.peerPubkey}',
+                                    ),
+                                    width: 40,
+                                    height: 40,
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (
+                                      BuildContext context,
+                                      Object error,
+                                      StackTrace? stackTrace,
+                                    ) =>
+                                        Text(
+                                      initials,
+                                      style: const TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w800,
+                                        color: KijijiTokens.inkPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                )
+                              : Text(
+                                  initials,
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.inkPrimary,
+                                  ),
+                                ),
                         ),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
-                              Text(
-                                latest.peerName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w800,
-                                  color: KijijiTokens.inkPrimary,
-                                ),
+                              Row(
+                                children: <Widget>[
+                                  Expanded(
+                                    child: Text(
+                                      latest.peerName,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w800,
+                                        color: KijijiTokens.inkPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  if (cleanTime.isNotEmpty) ...<Widget>[
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      cleanTime,
+                                      key: Key(
+                                        'dm_thread_time_${latest.peerPubkey}',
+                                      ),
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      style: const TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: KijijiTokens.inkMuted,
+                                        fontFeatures:
+                                            KijijiTokens.tabularFigures,
+                                      ),
+                                    ),
+                                  ],
+                                ],
                               ),
-                              const SizedBox(height: 2),
+                              const SizedBox(height: 3),
                               if (parsedPayment != null)
                                 Row(
                                   children: <Widget>[
@@ -264,10 +331,9 @@ class TownsquareTabBody extends StatelessWidget {
                                           style: const TextStyle(
                                             fontSize: 12.5,
                                             fontWeight: FontWeight.w700,
-                                            color:
-                                                KijijiTokens.inkPrimary,
-                                            fontFeatures: KijijiTokens
-                                                .tabularFigures,
+                                            color: KijijiTokens.inkPrimary,
+                                            fontFeatures:
+                                                KijijiTokens.tabularFigures,
                                           ),
                                         ),
                                       ),
@@ -284,18 +350,10 @@ class TownsquareTabBody extends StatelessWidget {
                                     color: KijijiTokens.inkSecondary,
                                   ),
                                 ),
-                              const SizedBox(height: 3),
-                              Text(
-                                '${latest.timestampLabel} · ${latest.protocolLabel}',
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w700,
-                                  color: KijijiTokens.statusPositive,
-                                ),
-                              ),
                             ],
                           ),
                         ),
+                        const SizedBox(width: 4),
                         const KijijiStiftIcon(
                           StiftIconId.chevronRight,
                           size: 18,
@@ -369,17 +427,51 @@ class TownsquareTabBody extends StatelessWidget {
                   borderRadius: BorderRadius.circular(12),
                   child: Row(
                     children: <Widget>[
-                      CircleAvatar(
-                        radius: 19,
-                        backgroundColor: KijijiTokens.surfacePaper,
-                        child: Text(
-                          post.authorInitials,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w800,
-                            color: KijijiTokens.inkPrimary,
-                          ),
-                        ),
+                      Builder(
+                        builder: (BuildContext context) {
+                          final String? pinnedAuthorPictureUrl =
+                              AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+                            post.authorPictureUrl,
+                            allowedBlossomOriginUrl: post.isInternational
+                                ? null
+                                : _allowedBlossomOrigin,
+                          );
+                          return CircleAvatar(
+                            radius: 19,
+                            backgroundColor: KijijiTokens.surfacePaper,
+                            child: pinnedAuthorPictureUrl != null
+                                ? ClipOval(
+                                    child: Image.network(
+                                      pinnedAuthorPictureUrl,
+                                      key: Key('post_author_avatar_${post.id}'),
+                                      width: 38,
+                                      height: 38,
+                                      fit: BoxFit.cover,
+                                      errorBuilder: (
+                                        BuildContext context,
+                                        Object error,
+                                        StackTrace? stackTrace,
+                                      ) =>
+                                          Text(
+                                        post.authorInitials,
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w800,
+                                          color: KijijiTokens.inkPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                  )
+                                : Text(
+                                    post.authorInitials,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w800,
+                                      color: KijijiTokens.inkPrimary,
+                                    ),
+                                  ),
+                          );
+                        },
                       ),
                       const SizedBox(width: 10),
                       Expanded(
@@ -642,6 +734,9 @@ class TownsquareTabBody extends StatelessWidget {
                       iconColor: KijijiTokens.accentBitcoin,
                       label: formatGroupedInt(post.zapsSats),
                       onTap: () => onZapPost(post.id),
+                      onLongPress: onLongPressZapPost != null
+                          ? () => onLongPressZapPost!(post)
+                          : null,
                     ),
                   ],
                 ),
@@ -716,18 +811,21 @@ class _PostActionChip extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
+    this.onLongPress,
     this.iconColor = KijijiTokens.inkSecondary,
   });
 
   final StiftIconId icon;
   final String label;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
   final Color iconColor;
 
   @override
   Widget build(BuildContext context) {
     return InkWell(
       onTap: onTap,
+      onLongPress: onLongPress,
       borderRadius: BorderRadius.circular(999),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),

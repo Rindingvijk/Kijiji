@@ -252,10 +252,10 @@ Widget buildTabOutlinedIcon({
 
 /// Uniform Adaptive Deep Espresso Header (`#1E1512`) shared identically across all 7 tabs.
 ///
-/// Top row strictly contains ONLY 3 elements (`FINETUNE_ROUND_1_UX_SPEC.md` §1):
+/// Top row strictly contains ONLY the uniform header elements:
 /// 1. Left: Fixed-width `InteractiveHeaderWeatherSlot` (icon <-> 5s `°C` reveal)
 /// 2. Middle: `Expanded` Community/Tab title
-/// 3. Right: Outlined white Notification bell
+/// 3. Right: Optional compact `KijijiSyncStatusPill` (ONLY when Offline/Syncing/Disconnected/Queued; hidden when Online!) + Outlined white Notification bell
 class EspressoMasterHeader extends StatelessWidget {
   const EspressoMasterHeader({
     super.key,
@@ -268,6 +268,7 @@ class EspressoMasterHeader extends StatelessWidget {
     this.onLockAndWipeWebSession,
     this.adaptiveContent,
     this.syncStatus,
+    this.onTapSyncStatus,
     this.onSyncPressed,
   });
 
@@ -286,6 +287,9 @@ class EspressoMasterHeader extends StatelessWidget {
   final VoidCallback? onLockAndWipeWebSession;
   final Widget? adaptiveContent;
   final SyncStatusDto? syncStatus;
+  final VoidCallback? onTapSyncStatus;
+
+  /// Backward-compatible alias for [onTapSyncStatus].
   final VoidCallback? onSyncPressed;
 
   @override
@@ -293,6 +297,7 @@ class EspressoMasterHeader extends StatelessWidget {
     final String headerTitle = activeTab == AppTab.home
         ? snapshot.communityName
         : AppStrings.tabLabel(language, activeTab.name);
+    final VoidCallback? effectiveSyncTap = onTapSyncStatus ?? onSyncPressed;
 
     return ColoredBox(
       key: const Key('espresso_master_header'),
@@ -305,7 +310,7 @@ class EspressoMasterHeader extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              // Fixed 3-Element Top Row (100% uniform position across all 7 tabs)
+              // Uniform Top Row across all 7 tabs (zero separate sync sub-row!)
               Row(
                 children: <Widget>[
                   InteractiveHeaderWeatherSlot(
@@ -329,6 +334,11 @@ class EspressoMasterHeader extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 4),
+                  if (syncStatus != null)
+                    KijijiSyncStatusPill(
+                      status: syncStatus!,
+                      onTap: effectiveSyncTap,
+                    ),
                   SizedBox(
                     width: 44,
                     height: 44,
@@ -353,13 +363,6 @@ class EspressoMasterHeader extends StatelessWidget {
                   ),
                 ],
               ),
-              if (syncStatus != null) ...<Widget>[
-                const SizedBox(height: 6),
-                KijijiSyncStatusPill(
-                  status: syncStatus!,
-                  onTap: onSyncPressed,
-                ),
-              ],
               if (adaptiveContent != null) ...<Widget>[
                 const SizedBox(height: 12),
                 adaptiveContent!,
@@ -643,7 +646,10 @@ class DesktopMasterSidebar extends StatelessWidget {
   }
 }
 
-/// Compact live sync & offline outbox status pill (`ARCH-M2S2-001` §3).
+/// Compact live sync & offline outbox status pill placed beside the notification bell.
+///
+/// Renders `SizedBox.shrink()` when `Online` with `0` pending outbox items so
+/// normal connected sessions show ZERO `"Online"` clutter across all 7 tabs.
 class KijijiSyncStatusPill extends StatelessWidget {
   const KijijiSyncStatusPill({
     super.key,
@@ -656,79 +662,92 @@ class KijijiSyncStatusPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (status.connectivity == SyncConnectivityState.online &&
+        status.pendingOutboxCount == 0) {
+      return const SizedBox.shrink();
+    }
+
     final StiftIconId icon;
     final Color accentColor;
     final String label;
+    final String semanticDescription;
 
     switch (status.connectivity) {
       case SyncConnectivityState.online:
-        icon = StiftIconId.checkCircle;
-        accentColor = KijijiTokens.statusPositive;
-        label = status.pendingOutboxCount > 0
-            ? 'Online · ${status.pendingOutboxCount} queued'
-            : 'Online';
+        icon = StiftIconId.sync;
+        accentColor = KijijiTokens.accentBitcoin;
+        label = '${status.pendingOutboxCount}';
+        semanticDescription = 'Syncing ${status.pendingOutboxCount} queued';
       case SyncConnectivityState.syncing:
         icon = StiftIconId.sync;
         accentColor = KijijiTokens.accentBitcoin;
-        label = 'Syncing…';
+        label = status.pendingOutboxCount > 0
+            ? 'Syncing · ${status.pendingOutboxCount}'
+            : 'Syncing';
+        semanticDescription = label;
       case SyncConnectivityState.offline:
         icon = StiftIconId.wifiOff;
         accentColor = KijijiTokens.surfaceSunGold;
         label = status.pendingOutboxCount > 0
-            ? 'Offline · ${status.pendingOutboxCount} queued'
+            ? 'Offline · ${status.pendingOutboxCount}'
+            : 'Offline';
+        semanticDescription = status.pendingOutboxCount > 0
+            ? 'Offline, ${status.pendingOutboxCount} queued'
             : 'Offline';
       case SyncConnectivityState.disconnected:
         icon = StiftIconId.cloudOff;
         accentColor = KijijiTokens.statusDanger;
-        label = status.revokedOrClosed
-            ? 'Disconnected · Access closed'
+        label = 'Disconnected';
+        semanticDescription = status.revokedOrClosed
+            ? 'Disconnected, access closed'
             : 'Disconnected';
     }
 
-    return Semantics(
-      button: onTap != null,
-      liveRegion: true,
-      label: 'Sync status: $label',
-      child: Material(
-        color: KijijiTokens.surfaceEspressoElevated,
-        borderRadius: BorderRadius.circular(999),
-        child: InkWell(
-          key: const Key('kijiji_sync_status_pill'),
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(999),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                KijijiStiftIcon(icon, size: 14, color: accentColor),
-                const SizedBox(width: 5),
-                Flexible(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: KijijiTokens.inkOnEspresso,
-                      fontFeatures: KijijiTokens.tabularFigures,
-                    ),
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(end: 2),
+      child: Tooltip(
+        message: semanticDescription,
+        child: Semantics(
+          button: onTap != null,
+          liveRegion: true,
+          label: 'Sync status: $semanticDescription',
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 112),
+            child: Material(
+              color: KijijiTokens.surfaceEspressoElevated,
+              borderRadius: BorderRadius.circular(999),
+              child: InkWell(
+                key: const Key('kijiji_sync_status_pill'),
+                onTap: onTap,
+                borderRadius: BorderRadius.circular(999),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      KijijiStiftIcon(icon, size: 14, color: accentColor),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: KijijiTokens.inkOnEspresso,
+                            fontFeatures: KijijiTokens.tabularFigures,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                if (status.pendingOutboxCount > 0 && onTap != null) ...<Widget>[
-                  const SizedBox(width: 6),
-                  const Text(
-                    'Retry',
-                    key: Key('kijiji_sync_retry_label'),
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                      color: KijijiTokens.accentBitcoin,
-                    ),
-                  ),
-                ],
-              ],
+              ),
             ),
           ),
         ),

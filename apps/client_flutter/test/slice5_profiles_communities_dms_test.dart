@@ -255,12 +255,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Following'), findsOneWidget);
 
-    // Tap Message -> opens PrivateDmsSheet locked to Amina O. and sends NIP-17 DM!
+    // Tap Message -> opens decluttered PrivateDmsSheet locked to Amina O. and sends NIP-17 DM!
     await tester.tap(find.byKey(const Key('public_profile_message_btn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('private_dms_sheet')), findsOneWidget);
-    expect(find.byKey(const Key('dm_nip17_badge')), findsOneWidget);
-    expect(find.byKey(const Key('dm_selected_peer_card')), findsOneWidget);
+    expect(find.byKey(const Key('dm_header_peer_tap')), findsOneWidget);
+    expect(find.byKey(const Key('dm_nip17_badge')), findsNothing);
+    expect(find.byKey(const Key('dm_selected_peer_card')), findsNothing);
 
     await tester.enterText(
       find.byKey(const Key('dm_message_input')),
@@ -588,10 +589,11 @@ void main() {
 
     await tester.tap(find.byKey(const Key('townsquare_dms_btn')));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.byKey(const Key('townsquare_new_dm_btn')));
-    await tester.tap(find.byKey(const Key('townsquare_new_dm_btn')));
+    expect(find.byKey(const Key('townsquare_new_dm_btn')), findsNothing);
+    await tester.tap(find.byKey(const Key('primary_add_fab')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('private_dms_sheet')), findsOneWidget);
+    expect(find.byKey(const Key('dm_contact_picker_view')), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.tap(find.byKey(const Key('private_dms_close_btn')));
     await tester.pumpAndSettle();

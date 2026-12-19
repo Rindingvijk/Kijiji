@@ -1,47 +1,57 @@
-/// Interactive End-to-End Encrypted Private DMs Bottom Sheet (`FINETUNE_ROUND_2_UX_SPEC.md` §6.C).
+/// Interactive Private Direct Messages Expandable Sheet.
 ///
 /// Features:
-/// - Prominent `Private · End-to-End Encrypted` badge (zero protocol jargon)
-/// - Peer selector (or locked/pre-selected to target peer when opened from `PublicProfileSheet`)
-/// - Anti-spoofed interactive Payment Request Cards (`parseDmPaymentRequest`, `SEC-FT2-01`):
-///   - Unconditional BIP-173 Bech32 polymod verification (0 test bypasses)
-///   - Mandatory spoof-mismatch warning banner (`dm_payment_request_mismatch_warning_<id>`)
-///   - `Pay Now` routing through `BitcoinAmountSheet(lockAmountToInvoice: true)` -> `Paid` badge
-///   - Outgoing read-only Deep Espresso card with `Copy Request` (no self-pay CTA)
+/// - Slide-to-full-screen `DraggableScrollableSheet` (`0.82 -> 1.0`, smooth `28px -> 0px` top corner radius)
+/// - Per-screen `FLAG_SECURE` via `ScreenSecurityController` (`acquireSensitiveLock` on open, `releaseSensitiveLock` on dispose)
+/// - Clean 2-stage flow: searchable `New Chat` contact picker -> decluttered peer chat header with tappable peer profile
+/// - Tight dynamic message bubbles, clean clock times only, and centered calendar-day dividers
+/// - Composer bar with compact `⚡` Payment Request button (`dm_payment_request_btn`) opening direct invoice request flow
+/// - Full anti-spoofing `ParsedDmPaymentRequest` cards (`SEC-FT2-01`: verified BOLT11 HRP sats + mismatch warning + locked Pay Now)
 ///
-/// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi`, `lib/core/security/`, or `rust_ffi_runtime_facade.dart`.
+/// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi`, `dart:io`, `lib/core/security/`,
+/// or `rust_ffi_runtime_facade.dart` imports.
 
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'dart:math' as math;
+import 'dart:typed_data';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../application/screen_security_controller.dart';
 import '../theme.dart';
+import '../widgets/empty_state_sticker.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 import 'bitcoin_amount_sheet.dart';
 
+typedef DmPaymentRequestHandler = Future<WalletOperationResult?> Function({
+  required String invoice,
+  required int verifiedAmountSats,
+  required String peerDisplayName,
+  String? note,
+});
+
 Future<void> showPrivateDmsSheet({
   required BuildContext context,
   required AppRuntimeFacade facade,
-  required VoidCallback onMessageSent,
   String? initialPeerPubkey,
-  Future<WalletOperationResult?> Function({
-    required String invoice,
-    required int verifiedAmountSats,
-    required String peerDisplayName,
-    String? note,
-  })? onPayPaymentRequest,
+  required VoidCallback onMessageSent,
   VoidCallback? onOpenBackupKit,
+  DmPaymentRequestHandler? onPayPaymentRequest,
+  ValueChanged<String>? onOpenPeerProfile,
+  ScreenSecurityController? screenSecurity,
 }) {
-  return showRoundedCommunitySheet<void>(
+  return showExpandableCommunitySheet<void>(
     context: context,
     builder: (BuildContext sheetContext) {
       return PrivateDmsSheet(
         facade: facade,
-        onMessageSent: onMessageSent,
         initialPeerPubkey: initialPeerPubkey,
-        onPayPaymentRequest: onPayPaymentRequest,
+        onMessageSent: onMessageSent,
         onOpenBackupKit: onOpenBackupKit,
+        onPayPaymentRequest: onPayPaymentRequest,
+        onOpenPeerProfile: onOpenPeerProfile,
+        screenSecurity: screenSecurity,
       );
     },
   );
@@ -51,478 +61,1062 @@ class PrivateDmsSheet extends StatefulWidget {
   const PrivateDmsSheet({
     super.key,
     required this.facade,
-    required this.onMessageSent,
     this.initialPeerPubkey,
-    this.onPayPaymentRequest,
+    required this.onMessageSent,
     this.onOpenBackupKit,
+    this.onPayPaymentRequest,
+    this.onOpenPeerProfile,
+    this.screenSecurity,
   });
 
   final AppRuntimeFacade facade;
-  final VoidCallback onMessageSent;
   final String? initialPeerPubkey;
-  final Future<WalletOperationResult?> Function({
-    required String invoice,
-    required int verifiedAmountSats,
-    required String peerDisplayName,
-    String? note,
-  })? onPayPaymentRequest;
+  final VoidCallback onMessageSent;
   final VoidCallback? onOpenBackupKit;
+  final DmPaymentRequestHandler? onPayPaymentRequest;
+  final ValueChanged<String>? onOpenPeerProfile;
+  final ScreenSecurityController? screenSecurity;
 
   @override
   State<PrivateDmsSheet> createState() => _PrivateDmsSheetState();
 }
 
 class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
+  static const double _kInitialExtent = 0.82;
+  static const double _kMinExtent = 0.50;
+  static const double _kMaxExtent = 1.0;
+
+  final DraggableScrollableController _sheetController =
+      DraggableScrollableController();
   final TextEditingController _messageController = TextEditingController();
-  final Set<String> _paidRequestIds = <String>{};
-  final Set<String> _copiedRequestIds = <String>{};
+  final TextEditingController _contactSearchController =
+      TextEditingController();
+
+  double _sheetExtent = _kInitialExtent;
   String? _selectedPeerPubkey;
-  String? _error;
+  late bool _openedViaPicker;
+  String _contactQuery = '';
+  String? _errorMessage;
   String? _errorTraceId;
+  String? _payingMessageId;
+  final Set<String> _paidMessageIds = <String>{};
+  ScreenSecurityController? _activeScreenSecurity;
 
   @override
   void initState() {
     super.initState();
-    _selectedPeerPubkey = widget.initialPeerPubkey;
-    if (_selectedPeerPubkey == null) {
-      final List<UserProfileModel> peers = _availablePeers();
-      if (peers.isNotEmpty) {
-        _selectedPeerPubkey = peers.first.pubkey;
-      }
+    final String? initial = widget.initialPeerPubkey?.trim();
+    _selectedPeerPubkey =
+        (initial != null && initial.isNotEmpty) ? initial : null;
+    _openedViaPicker = _selectedPeerPubkey == null;
+    _sheetController.addListener(_onSheetExtentChanged);
+    _activeScreenSecurity =
+        widget.screenSecurity ??
+        ScreenSecurityScope.readOf(context) ??
+        ScreenSecurityController.shared;
+    _activeScreenSecurity!.acquireSensitiveLock().ignore();
+  }
+
+  @override
+  void didUpdateWidget(covariant PrivateDmsSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.screenSecurity, widget.screenSecurity)) {
+      _activeScreenSecurity?.releaseSensitiveLock().ignore();
+      _activeScreenSecurity =
+          widget.screenSecurity ??
+          ScreenSecurityScope.readOf(context) ??
+          ScreenSecurityController.shared;
+      _activeScreenSecurity!.acquireSensitiveLock().ignore();
+    }
+  }
+
+  void _onSheetExtentChanged() {
+    if (!mounted || !_sheetController.isAttached) return;
+    final double next = _sheetController.size.clamp(_kMinExtent, _kMaxExtent);
+    if ((next - _sheetExtent).abs() > 0.004) {
+      setState(() => _sheetExtent = next);
     }
   }
 
   @override
   void dispose() {
+    _sheetController.removeListener(_onSheetExtentChanged);
+    _sheetController.dispose();
+    _activeScreenSecurity?.releaseSensitiveLock().ignore();
+    _activeScreenSecurity = null;
     _messageController.dispose();
+    _contactSearchController.dispose();
     super.dispose();
   }
 
-  List<UserProfileModel> _availablePeers() {
-    final UserProfileModel ownPersonal =
-        widget.facade.loadOwnProfile(isShop: false);
-    return widget.facade
-        .loadKnownProfiles()
-        .where((UserProfileModel p) => p.pubkey != ownPersonal.pubkey)
+  static String _initialsForName(String name) {
+    final List<String> parts = name
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((String p) => p.isNotEmpty)
         .toList();
+    if (parts.isEmpty) return 'KJ';
+    if (parts.length == 1) {
+      final String word = parts.first;
+      return word.length >= 2
+          ? word.substring(0, 2).toUpperCase()
+          : word.toUpperCase();
+    }
+    return '${parts.first[0]}${parts[1][0]}'.toUpperCase();
+  }
+
+  static String? _cleanRoleSubtitle(UserProfileModel peer) {
+    final String role = peer.roleBadge.trim();
+    if (role.isEmpty) return null;
+    final String lower = role.toLowerCase();
+    if (lower.contains('encrypted') || lower.contains('nip-17')) {
+      return null;
+    }
+    return role;
+  }
+
+  static String _cleanDmTimeLabel(PrivateDmMessage msg) {
+    if (msg.createdAtUnix != null && msg.createdAtUnix! > 0) {
+      return formatDmClockTime(msg.createdAtUnix!);
+    }
+    final String raw = msg.timestampLabel.trim();
+    if (raw.startsWith('Unix ')) {
+      final int? parsed = int.tryParse(raw.substring(5).trim());
+      if (parsed != null && parsed > 0) {
+        return formatDmClockTime(parsed);
+      }
+      return 'Now';
+    }
+    return raw.isEmpty ? 'Now' : raw;
+  }
+
+  static String? _calendarDayKey(int? createdAtUnix) {
+    if (createdAtUnix == null || createdAtUnix <= 0) return null;
+    final DateTime dt =
+        DateTime.fromMillisecondsSinceEpoch(createdAtUnix * 1000);
+    return '${dt.year}-${dt.month}-${dt.day}';
+  }
+
+  List<UserProfileModel> _loadSelectablePeers() {
+    final Set<String> ownPubkeys = <String>{};
+    try {
+      final String personalPk =
+          widget.facade.loadOwnProfile(isShop: false).pubkey.trim();
+      if (personalPk.isNotEmpty) ownPubkeys.add(personalPk);
+    } on StateError {
+      // Unauthenticated web surface fallback.
+    }
+    try {
+      final String shopPk =
+          widget.facade.loadOwnProfile(isShop: true).pubkey.trim();
+      if (shopPk.isNotEmpty) ownPubkeys.add(shopPk);
+    } on StateError {
+      // No shop profile.
+    }
+
+    final Map<String, UserProfileModel> byPubkey = <String, UserProfileModel>{};
+    for (final UserProfileModel p in widget.facade.loadKnownProfiles()) {
+      final String pk = p.pubkey.trim();
+      if (pk.isEmpty || ownPubkeys.contains(pk)) continue;
+      byPubkey[pk] = p;
+    }
+    for (final PrivateDmMessage dm in widget.facade.loadPrivateDms()) {
+      final String pk = dm.peerPubkey.trim();
+      if (pk.isEmpty || ownPubkeys.contains(pk) || byPubkey.containsKey(pk)) {
+        continue;
+      }
+      byPubkey[pk] = UserProfileModel(
+        pubkey: pk,
+        isShopProfile: false,
+        displayName: dm.peerName,
+        pictureUrl: dm.peerPictureUrl,
+      );
+    }
+    return byPubkey.values.toList();
+  }
+
+  UserProfileModel? _resolveSelectedPeer(List<UserProfileModel> peers) {
+    final String? targetPk = _selectedPeerPubkey;
+    if (targetPk == null || targetPk.isEmpty) return null;
+    for (final UserProfileModel p in peers) {
+      if (p.pubkey == targetPk) return p;
+    }
+    final UserProfileModel? fetched = widget.facade.loadPublicProfile(targetPk);
+    if (fetched != null) return fetched;
+    final List<PrivateDmMessage> thread =
+        widget.facade.loadPrivateDms(peerPubkey: targetPk);
+    if (thread.isNotEmpty) {
+      return UserProfileModel(
+        pubkey: targetPk,
+        isShopProfile: false,
+        displayName: thread.last.peerName,
+        pictureUrl: thread.last.peerPictureUrl,
+      );
+    }
+    return UserProfileModel(
+      pubkey: targetPk,
+      isShopProfile: false,
+      displayName: targetPk.length > 12 ? '${targetPk.substring(0, 12)}…' : targetPk,
+    );
+  }
+
+  void _handleClose() {
+    final NavigatorState nav = Navigator.of(context);
+    if (nav.canPop()) {
+      nav.pop();
+    }
+  }
+
+  void _handleOpenPeerProfile(String peerPubkey) {
+    final ValueChanged<String>? callback = widget.onOpenPeerProfile;
+    if (callback == null) return;
+    final NavigatorState nav = Navigator.of(context);
+    if (nav.canPop()) {
+      nav.pop();
+    }
+    callback(peerPubkey);
   }
 
   void _sendMessage() {
-    final String? peerKey = _selectedPeerPubkey;
-    if (peerKey == null || peerKey.isEmpty) {
+    final String? peer = _selectedPeerPubkey;
+    if (peer == null || peer.isEmpty) {
       setState(() {
-        _error = 'Select a community neighbor or merchant first.';
+        _errorMessage = 'Choose a recipient first.';
         _errorTraceId = null;
       });
       return;
     }
     final DmOperationResult res = widget.facade.sendPrivateDm(
-      recipientPubkey: peerKey,
+      recipientPubkey: peer,
       content: _messageController.text,
       protocol: 'nip17',
     );
+    setState(() {
+      if (res.success) {
+        _messageController.clear();
+        _errorMessage = null;
+        _errorTraceId = null;
+      } else {
+        _errorMessage = res.errorCode != null
+            ? '${res.message} (${res.errorCode})'
+            : res.message;
+        _errorTraceId = res.traceId;
+      }
+    });
     if (res.success) {
-      _messageController.clear();
+      widget.onMessageSent();
+    }
+  }
+
+  Future<void> _openPaymentRequestComposer(UserProfileModel peer) async {
+    final WalletOperationResult? result = await showBitcoinAmountSheet(
+      context: context,
+      mode: BitcoinAmountSheetMode.receive,
+      facade: widget.facade,
+      snapshot: widget.facade.loadHomeSnapshot(),
+      startInReceiveAmountKeypad: true,
+      directDmRequestPeerPubkey: peer.pubkey,
+      directDmRequestPeerName: peer.displayName,
+      screenSecurity: widget.screenSecurity,
+      onStateChanged: () {
+        if (!mounted) return;
+        setState(() {});
+        widget.onMessageSent();
+      },
+      onOpenBackupKit: widget.onOpenBackupKit,
+    );
+    if (!mounted) return;
+    if (result != null && result.success) {
       setState(() {
-        _error = null;
+        _errorMessage = null;
         _errorTraceId = null;
       });
-      widget.onMessageSent();
-      return;
     }
+  }
+
+  Future<void> _handlePayRequest({
+    required PrivateDmMessage msg,
+    required ParsedDmPaymentRequest request,
+    required String peerDisplayName,
+  }) async {
+    if (_payingMessageId != null) return;
     setState(() {
-      _error = res.errorCode != null
-          ? '${res.message} (${res.errorCode})'
-          : res.message;
-      _errorTraceId = res.traceId;
+      _payingMessageId = msg.id;
+      _errorMessage = null;
+      _errorTraceId = null;
     });
+
+    try {
+      WalletOperationResult? result;
+      if (widget.onPayPaymentRequest != null) {
+        result = await widget.onPayPaymentRequest!(
+          invoice: request.normalizedInvoice,
+          verifiedAmountSats: request.verifiedAmountSats,
+          peerDisplayName: peerDisplayName,
+          note: request.sanitizedNote,
+        );
+      } else {
+        result = await showBitcoinAmountSheet(
+          context: context,
+          mode: BitcoinAmountSheetMode.send,
+          facade: widget.facade,
+          snapshot: widget.facade.loadHomeSnapshot(),
+          recipientTarget: request.normalizedInvoice,
+          recipientDisplayName: peerDisplayName,
+          itemTitle: request.sanitizedNote,
+          initialAmountSats: request.verifiedAmountSats,
+          lockAmountToInvoice: true,
+          screenSecurity: widget.screenSecurity,
+          onStateChanged: widget.onMessageSent,
+          onOpenBackupKit: widget.onOpenBackupKit,
+        );
+      }
+
+      if (!mounted) return;
+      if (result != null && result.success) {
+        setState(() {
+          _paidMessageIds.add(msg.id);
+          _errorMessage = null;
+          _errorTraceId = null;
+        });
+        widget.onMessageSent();
+      } else if (result != null && !result.success) {
+        setState(() {
+          _errorMessage = result!.message;
+          _errorTraceId = result.traceId;
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _payingMessageId = null);
+      }
+    }
   }
 
-  Future<void> _payIncomingRequest(
-    PrivateDmMessage msg,
-    ParsedDmPaymentRequest parsed,
-  ) async {
-    final WalletOperationResult? res;
-    if (widget.onPayPaymentRequest != null) {
-      res = await widget.onPayPaymentRequest!(
-        invoice: parsed.normalizedInvoice,
-        verifiedAmountSats: parsed.verifiedAmountSats,
-        peerDisplayName: msg.peerName,
-        note: parsed.sanitizedNote,
-      );
-    } else {
-      res = await showBitcoinAmountSheet(
-        context: context,
-        mode: BitcoinAmountSheetMode.send,
-        facade: widget.facade,
-        snapshot: widget.facade.loadHomeSnapshot(),
-        recipientTarget: parsed.normalizedInvoice,
-        recipientDisplayName: msg.peerName,
-        itemTitle: parsed.sanitizedNote,
-        initialAmountSats: parsed.verifiedAmountSats,
-        lockAmountToInvoice: true,
-        onStateChanged: widget.onMessageSent,
-        onOpenBackupKit: widget.onOpenBackupKit,
-      );
-    }
-    if (!mounted) return;
-    if (res != null && res.success) {
-      setState(() {
-        _paidRequestIds.add(msg.id);
-      });
-      widget.onMessageSent();
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final HomeSnapshot snapshot = widget.facade.loadHomeSnapshot();
-    final List<UserProfileModel> peers = _availablePeers();
-    final UserProfileModel? selectedPeer = _selectedPeerPubkey != null
-        ? widget.facade.loadPublicProfile(_selectedPeerPubkey!)
-        : null;
-    final List<PrivateDmMessage> messages = _selectedPeerPubkey != null
-        ? widget.facade.loadPrivateDms(peerPubkey: _selectedPeerPubkey)
-        : const <PrivateDmMessage>[];
-
-    return RoundedSheetFrame(
-      key: const Key('private_dms_sheet'),
-      leading: Container(
-        width: 36,
-        height: 36,
-        decoration: BoxDecoration(
-          color: KijijiTokens.surfaceEspresso,
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: const KijijiStiftIcon(
-          StiftIconId.padlock,
-          size: 19,
-          color: KijijiTokens.accentBitcoin,
+  Widget _buildPeerAvatar({
+    required String displayName,
+    Uint8List? pictureBytes,
+    String? pictureUrl,
+    double size = 38,
+  }) {
+    final Widget fallback = Center(
+      child: Text(
+        _initialsForName(displayName),
+        style: TextStyle(
+          fontSize: size * 0.36,
+          fontWeight: FontWeight.w800,
+          color: KijijiTokens.inkPrimary,
         ),
       ),
-      title: 'Private Messages',
-      subtitle: 'End-to-end encrypted on your device',
-      closeButtonKey: const Key('private_dms_close_btn'),
-      footer: Row(
-        children: <Widget>[
-          Expanded(
-            child: TextField(
-              key: const Key('dm_message_input'),
-              controller: _messageController,
-              textInputAction: TextInputAction.send,
-              onSubmitted: (_) => _sendMessage(),
-              decoration: InputDecoration(
-                hintText: 'Write a private message…',
-                isDense: true,
-                filled: true,
-                fillColor: KijijiTokens.surfacePaper,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide.none,
+    );
+
+    final String? pinnedPictureUrl =
+        AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+      pictureUrl,
+      allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+    );
+    Widget content = fallback;
+    if (pictureBytes != null && pictureBytes.isNotEmpty) {
+      content = Image.memory(
+        pictureBytes,
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) => fallback,
+      );
+    } else if (pinnedPictureUrl != null) {
+      content = Image.network(
+        pinnedPictureUrl,
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => fallback,
+      );
+    }
+
+    return Container(
+      width: size,
+      height: size,
+      decoration: const BoxDecoration(
+        color: KijijiTokens.surfacePaper,
+        shape: BoxShape.circle,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: content,
+    );
+  }
+
+  Widget _buildDragHandle(double topSafePadding) {
+    return GestureDetector(
+      key: const Key('private_dms_drag_handle'),
+      behavior: HitTestBehavior.opaque,
+      onVerticalDragUpdate: (DragUpdateDetails details) {
+        if (!_sheetController.isAttached) return;
+        final double screenH = MediaQuery.sizeOf(context).height;
+        if (screenH <= 0) return;
+        final double deltaFraction = -(details.primaryDelta ?? 0.0) / screenH;
+        final double next =
+            (_sheetController.size + deltaFraction).clamp(0.25, _kMaxExtent);
+        _sheetController.jumpTo(next);
+      },
+      onVerticalDragEnd: (DragEndDetails details) {
+        if (!_sheetController.isAttached) return;
+        final double velocity = details.primaryVelocity ?? 0.0;
+        if (velocity > 700 || _sheetController.size < 0.56) {
+          final NavigatorState nav = Navigator.of(context);
+          if (nav.canPop()) {
+            nav.pop();
+          } else {
+            _sheetController.animateTo(
+              _kInitialExtent,
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+            );
+          }
+          return;
+        }
+        final double target = (velocity < -500 || _sheetController.size > 0.91)
+            ? _kMaxExtent
+            : _kInitialExtent;
+        _sheetController.animateTo(
+          target,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+        );
+      },
+      child: Padding(
+        padding: EdgeInsets.only(
+          top: topSafePadding + 8,
+          bottom: 4,
+        ),
+        child: Center(
+          child: Container(
+            width: 40,
+            height: 4,
+            decoration: BoxDecoration(
+              color: KijijiTokens.surfaceCappuccino,
+              borderRadius: BorderRadius.circular(999),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildContactPickerView({
+    required BuildContext context,
+    required ScrollController scrollController,
+    required List<UserProfileModel> peers,
+    required double topSafePadding,
+  }) {
+    final String query = _contactQuery.trim().toLowerCase();
+    final List<UserProfileModel> filteredPeers = query.isEmpty
+        ? peers
+        : peers.where((UserProfileModel peer) {
+            final bool matchesName =
+                peer.displayName.toLowerCase().contains(query);
+            final bool matchesHandle =
+                (peer.handle ?? '').toLowerCase().contains(query);
+            return matchesName || matchesHandle;
+          }).toList();
+    final double bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+
+    return Column(
+      key: const Key('dm_contact_picker_view'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildDragHandle(topSafePadding),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 8, 8),
+          child: Row(
+            children: <Widget>[
+              const Expanded(
+                child: Text(
+                  'New Chat',
+                  key: Key('dm_picker_title'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.inkPrimary,
+                  ),
                 ),
+              ),
+              SizedBox(
+                width: 44,
+                height: 44,
+                child: IconButton(
+                  key: const Key('private_dms_close_btn'),
+                  tooltip: 'Close',
+                  onPressed: _handleClose,
+                  icon: const KijijiStiftIcon(
+                    StiftIconId.close,
+                    size: 20,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          child: TextField(
+            key: const Key('dm_contact_search_input'),
+            controller: _contactSearchController,
+            onChanged: (String value) => setState(() => _contactQuery = value),
+            decoration: InputDecoration(
+              hintText: 'Search contacts…',
+              prefixIcon: const Padding(
+                padding: EdgeInsets.all(12),
+                child: KijijiStiftIcon(
+                  StiftIconId.search,
+                  size: 18,
+                  color: KijijiTokens.inkMuted,
+                ),
+              ),
+              isDense: true,
+              filled: true,
+              fillColor: KijijiTokens.surfacePaper,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(16),
+                borderSide: BorderSide.none,
               ),
             ),
           ),
-          const SizedBox(width: 8),
-          FilledButton(
-            key: const Key('dm_send_btn'),
-            onPressed: _sendMessage,
-            style: FilledButton.styleFrom(
-              minimumSize: const Size(44, 44),
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-            ),
-            child: const KijijiStiftIcon(StiftIconId.send, size: 18),
-          ),
-        ],
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          // Private Encryption Pill
-          Container(
-            key: const Key('dm_nip17_badge'),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: KijijiTokens.statusPositiveTint,
-              borderRadius: BorderRadius.circular(999),
-            ),
-            child: const Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                KijijiStiftIcon(
-                  StiftIconId.userShield,
-                  size: 14,
-                  color: KijijiTokens.statusPositive,
+        ),
+        const Divider(height: 1, color: KijijiTokens.surfacePaper),
+        Expanded(
+          child: filteredPeers.isEmpty
+              ? ListView(
+                  controller: scrollController,
+                  padding: EdgeInsets.fromLTRB(
+                    16,
+                    24,
+                    16,
+                    bottomInset + bottomSafe + 24,
+                  ),
+                  children: const <Widget>[
+                    EmptyStateStickerView(
+                      assetPath: 'assets/stickers/direct_messages_empty.png',
+                      title: 'No matching contacts',
+                      subtitle:
+                          'Try a different name or browse Townsquare to meet community members.',
+                      imageSize: 96,
+                    ),
+                  ],
+                )
+              : ListView.separated(
+                  controller: scrollController,
+                  padding: EdgeInsets.fromLTRB(
+                    12,
+                    8,
+                    12,
+                    bottomInset + bottomSafe + 16,
+                  ),
+                  itemCount: filteredPeers.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 2),
+                  itemBuilder: (BuildContext itemContext, int index) {
+                    final UserProfileModel peer = filteredPeers[index];
+                    final String? roleSubtitle = _cleanRoleSubtitle(peer);
+                    return Material(
+                      color: Colors.transparent,
+                      borderRadius: BorderRadius.circular(16),
+                      child: InkWell(
+                        key: Key('dm_contact_item_${peer.pubkey}'),
+                        borderRadius: BorderRadius.circular(16),
+                        onTap: () {
+                          setState(() {
+                            _selectedPeerPubkey = peer.pubkey;
+                            _errorMessage = null;
+                            _errorTraceId = null;
+                          });
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 10,
+                          ),
+                          child: Row(
+                            children: <Widget>[
+                              _buildPeerAvatar(
+                                displayName: peer.displayName,
+                                pictureBytes: peer.pictureBytes,
+                                pictureUrl: peer.pictureUrl,
+                                size: 42,
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Text(
+                                      peer.displayName,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w800,
+                                        color: KijijiTokens.inkPrimary,
+                                      ),
+                                    ),
+                                    if (roleSubtitle != null) ...<Widget>[
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        roleSubtitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          color: KijijiTokens.inkSecondary,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                              const KijijiStiftIcon(
+                                StiftIconId.chevronRight,
+                                size: 18,
+                                color: KijijiTokens.inkMuted,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  },
                 ),
-                SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    'Private · End-to-End Encrypted',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                      color: KijijiTokens.statusPositive,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildActiveChatView({
+    required BuildContext context,
+    required ScrollController scrollController,
+    required UserProfileModel selectedPeer,
+    required List<PrivateDmMessage> messages,
+    required HomeSnapshot snapshot,
+    required double topSafePadding,
+  }) {
+    final String? roleSubtitle = _cleanRoleSubtitle(selectedPeer);
+    final double bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+    final double maxBubbleWidth =
+        math.min(260.0, MediaQuery.sizeOf(context).width * 0.76);
+
+    final List<Widget> threadChildren = <Widget>[];
+    String? lastDayKey;
+    for (final PrivateDmMessage msg in messages) {
+      final String? dayKey = _calendarDayKey(msg.createdAtUnix);
+      if (dayKey != null && dayKey != lastDayKey) {
+        lastDayKey = dayKey;
+        threadChildren.add(
+          _buildDateDivider(
+            key: Key('dm_date_divider_${msg.id}'),
+            label: formatDmDateDivider(msg.createdAtUnix!),
+          ),
+        );
+      }
+      final ParsedDmPaymentRequest? parsedRequest =
+          parseDmPaymentRequest(msg.body);
+      if (parsedRequest != null) {
+        threadChildren.add(
+          _buildPaymentRequestBubble(
+            msg: msg,
+            parsed: parsedRequest,
+            peerDisplayName: selectedPeer.displayName,
+            snapshot: snapshot,
+          ),
+        );
+      } else {
+        threadChildren.add(
+          _buildTextMessageBubble(
+            msg: msg,
+            maxWidth: maxBubbleWidth,
+          ),
+        );
+      }
+    }
+
+    return Column(
+      key: const Key('dm_active_chat_view'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildDragHandle(topSafePadding),
+
+        // Clean single compact peer header row (NO "Private Messages", NO encryption subtitle!)
+        Padding(
+          padding: EdgeInsets.fromLTRB(_openedViaPicker ? 4 : 14, 2, 8, 8),
+          child: Row(
+            children: <Widget>[
+              if (_openedViaPicker)
+                SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: IconButton(
+                    key: const Key('dm_header_back_btn'),
+                    tooltip: 'Back to contacts',
+                    onPressed: () {
+                      setState(() {
+                        _selectedPeerPubkey = null;
+                        _errorMessage = null;
+                        _errorTraceId = null;
+                      });
+                    },
+                    icon: const KijijiStiftIcon(
+                      StiftIconId.arrowLeft,
+                      size: 20,
+                      color: KijijiTokens.inkPrimary,
                     ),
                   ),
                 ),
+              Expanded(
+                child: Material(
+                  color: Colors.transparent,
+                  borderRadius: BorderRadius.circular(14),
+                  child: InkWell(
+                    key: const Key('dm_header_peer_tap'),
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: widget.onOpenPeerProfile == null
+                        ? null
+                        : () => _handleOpenPeerProfile(selectedPeer.pubkey),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 4,
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          _buildPeerAvatar(
+                            displayName: selectedPeer.displayName,
+                            pictureBytes: selectedPeer.pictureBytes,
+                            pictureUrl: selectedPeer.pictureUrl,
+                            size: 38,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Text(
+                                  selectedPeer.displayName,
+                                  key: const Key('dm_header_peer_name'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 15.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.inkPrimary,
+                                  ),
+                                ),
+                                if (roleSubtitle != null) ...<Widget>[
+                                  const SizedBox(height: 1),
+                                  Text(
+                                    roleSubtitle,
+                                    key: const Key('dm_header_peer_role'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: KijijiTokens.inkSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 44,
+                height: 44,
+                child: IconButton(
+                  key: const Key('private_dms_close_btn'),
+                  tooltip: 'Close',
+                  onPressed: _handleClose,
+                  icon: const KijijiStiftIcon(
+                    StiftIconId.close,
+                    size: 20,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1, color: KijijiTokens.surfacePaper),
+
+        // Scrollable Message History
+        Expanded(
+          child: messages.isEmpty
+              ? ListView(
+                  controller: scrollController,
+                  padding: const EdgeInsets.fromLTRB(16, 28, 16, 24),
+                  children: <Widget>[
+                    EmptyStateStickerView(
+                      assetPath: 'assets/stickers/direct_messages_empty.png',
+                      title: 'Start a conversation',
+                      subtitle:
+                          'Say hello to ${selectedPeer.displayName} or send a Lightning payment request.',
+                      imageSize: 96,
+                    ),
+                  ],
+                )
+              : ListView(
+                  controller: scrollController,
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                  children: threadChildren,
+                ),
+        ),
+
+        // Inline Error Banner (if any)
+        if (_errorMessage != null)
+          Container(
+            key: const Key('dm_error_banner'),
+            margin: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: KijijiTokens.statusDangerTint,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  _errorMessage!,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: KijijiTokens.statusDanger,
+                  ),
+                ),
+                if (_errorTraceId != null)
+                  Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Text(
+                      'trace_id: $_errorTraceId',
+                      key: const Key('dm_error_trace_id'),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                        color: KijijiTokens.inkSecondary,
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
-          const SizedBox(height: 12),
 
-          // Peer Header (locked when opened from a specific profile) or Peer Picker
-          if (widget.initialPeerPubkey != null)
-            Container(
-              key: const Key('dm_selected_peer_card'),
-              width: double.infinity,
-              padding: const EdgeInsets.all(11),
-              decoration: BoxDecoration(
-                color: KijijiTokens.surfacePaper,
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Row(
-                children: <Widget>[
-                  CircleAvatar(
-                    radius: 17,
-                    backgroundColor: KijijiTokens.surfaceSunGold,
-                    child: Text(
-                      selectedPeer?.initials ?? 'NB',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w800,
-                        color: KijijiTokens.surfaceEspresso,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Text(
-                          selectedPeer?.displayName ?? 'Community Member',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w800,
-                            color: KijijiTokens.inkPrimary,
-                          ),
-                        ),
-                        if (selectedPeer?.roleBadge != null)
-                          Text(
-                            selectedPeer!.roleBadge,
-                            style: const TextStyle(
-                              fontSize: 11,
-                              color: KijijiTokens.inkSecondary,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            )
-          else ...<Widget>[
-            const Text(
-              'RECIPIENT',
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 0.7,
-                color: KijijiTokens.inkMuted,
-              ),
+        // Pinned Composer Bar with compact ⚡ Payment Request button
+        Container(
+          decoration: const BoxDecoration(
+            color: KijijiTokens.surfaceCardWhite,
+            border: Border(
+              top: BorderSide(color: KijijiTokens.surfacePaper, width: 1),
             ),
-            const SizedBox(height: 6),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: peers.map((UserProfileModel peer) {
-                  final bool selected = peer.pubkey == _selectedPeerPubkey;
-                  return Padding(
-                    padding: const EdgeInsetsDirectional.only(end: 6),
-                    child: ChoiceChip(
-                      key: Key('dm_peer_chip_${peer.pubkey}'),
-                      label: Text(
-                        peer.displayName,
-                        style: const TextStyle(fontSize: 11.5),
-                      ),
-                      selected: selected,
-                      selectedColor: KijijiTokens.surfaceSunGold,
-                      backgroundColor: KijijiTokens.surfacePaper,
-                      side: BorderSide.none,
-                      onSelected: (_) => setState(() {
-                        _selectedPeerPubkey = peer.pubkey;
-                        _error = null;
-                        _errorTraceId = null;
-                      }),
-                    ),
-                  );
-                }).toList(),
-              ),
-            ),
-          ],
-          const SizedBox(height: 12),
-
-          // Message Thread Container
-          Container(
-            key: const Key('dm_message_list'),
-            width: double.infinity,
-            constraints: const BoxConstraints(minHeight: 110),
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: KijijiTokens.surfaceEditorialTint,
-              borderRadius: BorderRadius.circular(18),
-            ),
-            child: messages.isEmpty
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      child: Text(
-                        'Start a private encrypted chat with ${selectedPeer?.displayName ?? 'this neighbor'}.',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          color: KijijiTokens.inkSecondary,
-                        ),
-                      ),
-                    ),
-                  )
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: messages.map((PrivateDmMessage msg) {
-                      final ParsedDmPaymentRequest? parsed =
-                          parseDmPaymentRequest(msg.body);
-                      if (parsed != null) {
-                        return _buildPaymentRequestCard(
-                          msg: msg,
-                          parsed: parsed,
-                          snapshot: snapshot,
-                        );
-                      }
-                      return _buildPlainTextBubble(msg);
-                    }).toList(),
-                  ),
           ),
-
-          if (_error != null) ...<Widget>[
-            const SizedBox(height: 10),
-            Container(
-              key: const Key('dm_error_banner'),
-              width: double.infinity,
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: KijijiTokens.statusDangerTint,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    _error!,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: KijijiTokens.statusDanger,
-                    ),
-                  ),
-                  if (_errorTraceId != null &&
-                      _errorTraceId!.isNotEmpty) ...<Widget>[
-                    const SizedBox(height: 4),
-                    Directionality(
-                      textDirection: TextDirection.ltr,
-                      child: Text(
-                        'trace_id: ${_errorTraceId!}',
-                        key: const Key('dm_error_trace_id'),
-                        style: const TextStyle(
-                          fontSize: 11,
-                          fontFamily: 'monospace',
-                          color: KijijiTokens.inkSecondary,
+          padding: EdgeInsets.fromLTRB(
+            12,
+            8,
+            12,
+            bottomInset + bottomSafe + 10,
+          ),
+          child: Row(
+            children: <Widget>[
+              Tooltip(
+                message: 'Send payment request',
+                child: Material(
+                  color: KijijiTokens.surfacePaper,
+                  shape: const CircleBorder(),
+                  child: InkWell(
+                    key: const Key('dm_payment_request_btn'),
+                    customBorder: const CircleBorder(),
+                    onTap: () => _openPaymentRequestComposer(selectedPeer),
+                    child: const SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Center(
+                        child: KijijiStiftIcon(
+                          StiftIconId.bolt,
+                          size: 20,
+                          color: KijijiTokens.accentBitcoin,
                         ),
                       ),
                     ),
-                  ],
-                ],
+                  ),
+                ),
               ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  key: const Key('dm_message_input'),
+                  controller: _messageController,
+                  minLines: 1,
+                  maxLines: 3,
+                  textInputAction: TextInputAction.send,
+                  onSubmitted: (_) => _sendMessage(),
+                  decoration: InputDecoration(
+                    hintText: 'Message…',
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 11,
+                    ),
+                    filled: true,
+                    fillColor: KijijiTokens.surfacePaper,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(20),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              SizedBox(
+                width: 44,
+                height: 44,
+                child: IconButton.filled(
+                  key: const Key('dm_send_btn'),
+                  tooltip: 'Send message',
+                  style: IconButton.styleFrom(
+                    backgroundColor: KijijiTokens.accentBitcoin,
+                    foregroundColor: KijijiTokens.surfaceEspresso,
+                  ),
+                  icon: const KijijiStiftIcon(
+                    StiftIconId.send,
+                    size: 19,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                  onPressed: _sendMessage,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDateDivider({required Key key, required String label}) {
+    return Padding(
+      key: key,
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Center(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          decoration: BoxDecoration(
+            color: KijijiTokens.surfacePaper,
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Text(
+            label,
+            style: const TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              color: KijijiTokens.inkSecondary,
             ),
-          ],
-        ],
+          ),
+        ),
       ),
     );
   }
 
-  Widget _buildPlainTextBubble(PrivateDmMessage msg) {
+  Widget _buildTextMessageBubble({
+    required PrivateDmMessage msg,
+    required double maxWidth,
+  }) {
+    final String timeLabel = _cleanDmTimeLabel(msg);
     return Align(
-      alignment: msg.isOutgoing
-          ? AlignmentDirectional.centerEnd
-          : AlignmentDirectional.centerStart,
-      child: Container(
-        key: Key('dm_bubble_${msg.id}'),
-        margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-        constraints: const BoxConstraints(maxWidth: 260),
-        decoration: BoxDecoration(
-          color: msg.isOutgoing
-              ? KijijiTokens.surfaceEspresso
-              : KijijiTokens.surfacePaper,
-          borderRadius: BorderRadius.circular(16),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text(
-              msg.body,
-              style: TextStyle(
-                fontSize: 13,
-                color: msg.isOutgoing
-                    ? const Color(0xFFFFFFFF)
-                    : KijijiTokens.inkPrimary,
-              ),
+      alignment: msg.isOutgoing ? Alignment.centerRight : Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxWidth),
+        child: Container(
+          key: Key('dm_msg_bubble_${msg.id}'),
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+          decoration: BoxDecoration(
+            color: msg.isOutgoing
+                ? KijijiTokens.surfaceEspresso
+                : KijijiTokens.surfacePaper,
+            borderRadius: BorderRadius.only(
+              topLeft: const Radius.circular(18),
+              topRight: const Radius.circular(18),
+              bottomLeft: Radius.circular(msg.isOutgoing ? 18 : 6),
+              bottomRight: Radius.circular(msg.isOutgoing ? 6 : 18),
             ),
-            const SizedBox(height: 4),
-            Text(
-              '${msg.timestampLabel} · ${msg.protocolLabel}',
-              style: TextStyle(
-                fontSize: 10,
-                color: msg.isOutgoing
-                    ? KijijiTokens.inkOnEspressoMuted
-                    : KijijiTokens.inkMuted,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: <Widget>[
+              Text(
+                msg.body,
+                style: TextStyle(
+                  fontSize: 14,
+                  height: 1.35,
+                  color: msg.isOutgoing
+                      ? const Color(0xFFFFFFFF)
+                      : KijijiTokens.inkPrimary,
+                ),
               ),
-            ),
-          ],
+              const SizedBox(height: 3),
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: Text(
+                  timeLabel,
+                  key: Key('dm_msg_time_${msg.id}'),
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontFeatures: KijijiTokens.tabularFigures,
+                    color: msg.isOutgoing
+                        ? KijijiTokens.inkOnEspressoMuted
+                        : KijijiTokens.inkMuted,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildPaymentRequestCard({
+  Widget _buildPaymentRequestBubble({
     required PrivateDmMessage msg,
     required ParsedDmPaymentRequest parsed,
+    required String peerDisplayName,
     required HomeSnapshot snapshot,
   }) {
     final int? fiatMajor = snapshot.fiatMajorForSats(parsed.verifiedAmountSats);
-    final String satsGrouped = formatGroupedInt(parsed.verifiedAmountSats);
-    final String? fiatLabel = fiatMajor != null
+    final String verifiedFiatLabel = fiatMajor != null
         ? '${formatGroupedInt(fiatMajor)} ${snapshot.fiatCurrency}'
-        : null;
-    final bool isPaid = _paidRequestIds.contains(msg.id);
-    final bool isCopied = _copiedRequestIds.contains(msg.id);
+        : '${formatGroupedInt(parsed.verifiedAmountSats)} sats';
+    final bool isPaid = _paidMessageIds.contains(msg.id);
+    final String timeLabel = _cleanDmTimeLabel(msg);
 
     if (msg.isOutgoing) {
-      // Outgoing read-only Deep Espresso card (NO self-pay CTA!)
       return Align(
-        alignment: AlignmentDirectional.centerEnd,
+        alignment: Alignment.centerRight,
         child: Container(
           key: Key('dm_payment_request_card_${msg.id}'),
           margin: const EdgeInsets.only(bottom: 10),
-          constraints: const BoxConstraints(maxWidth: 272),
           padding: const EdgeInsets.all(14),
+          constraints: const BoxConstraints(maxWidth: 280),
           decoration: BoxDecoration(
             color: KijijiTokens.surfaceEspresso,
-            borderRadius: BorderRadius.circular(18),
+            borderRadius: BorderRadius.circular(20),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -534,7 +1128,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                     size: 16,
                     color: KijijiTokens.accentBitcoin,
                   ),
-                  SizedBox(width: 5),
+                  SizedBox(width: 6),
                   Expanded(
                     child: Text(
                       'Payment Request Sent',
@@ -543,7 +1137,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w800,
-                        color: KijijiTokens.inkOnEspresso,
+                        color: KijijiTokens.accentBitcoin,
                       ),
                     ),
                   ),
@@ -552,78 +1146,71 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
               const SizedBox(height: 8),
               Directionality(
                 textDirection: TextDirection.ltr,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      fiatLabel ?? '$satsGrouped sats',
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
-                        color: Color(0xFFFFFFFF),
-                        fontFeatures: KijijiTokens.tabularFigures,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '$satsGrouped sats · Verified from invoice',
-                      key: Key('dm_payment_request_verified_sats_${msg.id}'),
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                        color: KijijiTokens.inkOnEspressoMuted,
-                        fontFeatures: KijijiTokens.tabularFigures,
-                      ),
-                    ),
-                  ],
+                child: Text(
+                  verifiedFiatLabel,
+                  style: const TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFFFFFFFF),
+                    fontFeatures: KijijiTokens.tabularFigures,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 2),
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: Text(
+                  '${formatGroupedInt(parsed.verifiedAmountSats)} sats · Verified from invoice',
+                  key: Key('dm_payment_request_verified_sats_${msg.id}'),
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: KijijiTokens.inkOnEspressoMuted,
+                    fontFeatures: KijijiTokens.tabularFigures,
+                  ),
                 ),
               ),
               if (parsed.sanitizedNote != null &&
                   parsed.sanitizedNote!.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 6),
                 Text(
-                  '"${parsed.sanitizedNote!}"',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+                  'Note: ${parsed.sanitizedNote!}',
                   style: const TextStyle(
-                    fontSize: 12,
-                    color: KijijiTokens.inkOnEspressoMuted,
+                    fontSize: 12.5,
+                    color: KijijiTokens.inkOnEspresso,
                   ),
                 ),
               ],
-              const SizedBox(height: 10),
-              SizedBox(
-                width: double.infinity,
-                child: OutlinedButton.icon(
-                  onPressed: () {
-                    Clipboard.setData(
-                      ClipboardData(text: 'lightning:${parsed.normalizedInvoice}'),
-                    ).ignore();
-                    setState(() => _copiedRequestIds.add(msg.id));
-                  },
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: const Color(0xFFFFFFFF),
-                    side: const BorderSide(
-                      color: KijijiTokens.surfaceEspressoElevated,
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: <Widget>[
+                  const Flexible(
+                    child: Text(
+                      'Awaiting payment',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: KijijiTokens.inkOnEspressoMuted,
+                      ),
                     ),
-                    backgroundColor:
-                        KijijiTokens.surfaceEspressoElevated,
-                    minimumSize: const Size(double.infinity, 44),
                   ),
-                  icon: KijijiStiftIcon(
-                    isCopied ? StiftIconId.check : StiftIconId.copy,
-                    size: 16,
+                  const SizedBox(width: 8),
+                  Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Text(
+                      timeLabel,
+                      key: Key('dm_msg_time_${msg.id}'),
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        fontFeatures: KijijiTokens.tabularFigures,
+                        color: KijijiTokens.inkOnEspressoMuted,
+                      ),
+                    ),
                   ),
-                  label: Text(isCopied ? 'Copied' : 'Copy Request'),
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '${msg.timestampLabel} · ${msg.protocolLabel}',
-                style: const TextStyle(
-                  fontSize: 10,
-                  color: KijijiTokens.inkOnEspressoMuted,
-                ),
+                ],
               ),
             ],
           ),
@@ -631,243 +1218,295 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
       );
     }
 
-    // Incoming verified Payment Request Card with anti-spoofing warning & Pay Now CTA
-    final String semanticSummary =
-        'Payment request from ${msg.peerName}, verified invoice amount $satsGrouped sats'
-        '${fiatLabel != null ? ', approximately $fiatLabel' : ''}';
-
+    // Incoming Payment Request Card (SEC-FT2-01 verified sats + mismatch warning + locked Pay Now)
     return Align(
-      alignment: AlignmentDirectional.centerStart,
-      child: Semantics(
-        container: true,
-        label: semanticSummary,
-        child: Container(
-          key: Key('dm_payment_request_card_${msg.id}'),
-          margin: const EdgeInsets.only(bottom: 10),
-          constraints: const BoxConstraints(maxWidth: 272),
-          decoration: BoxDecoration(
-            color: KijijiTokens.surfaceCardWhite,
-            borderRadius: BorderRadius.circular(18),
-            boxShadow: KijijiTokens.cardShadow,
+      alignment: Alignment.centerLeft,
+      child: Container(
+        key: Key('dm_payment_request_card_${msg.id}'),
+        margin: const EdgeInsets.only(bottom: 10),
+        padding: const EdgeInsets.all(14),
+        constraints: const BoxConstraints(maxWidth: 290),
+        decoration: BoxDecoration(
+          color: KijijiTokens.surfaceCardWhite,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(
+            color: parsed.hasAmountMismatchWarning
+                ? KijijiTokens.statusDanger
+                : KijijiTokens.surfaceCappuccino,
+            width: parsed.hasAmountMismatchWarning ? 1.5 : 1,
           ),
-          clipBehavior: Clip.antiAlias,
-          child: IntrinsicHeight(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+          boxShadow: KijijiTokens.cardShadow,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
               children: <Widget>[
-                const SizedBox(
-                  width: 3,
-                  child: ColoredBox(color: KijijiTokens.accentBitcoin),
+                Container(
+                  width: 30,
+                  height: 30,
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.surfaceSunGold,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const KijijiStiftIcon(
+                    StiftIconId.bolt,
+                    size: 16,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
                 ),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.all(13),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        const Row(
-                          children: <Widget>[
-                            KijijiStiftIcon(
-                              StiftIconId.bolt,
-                              size: 16,
-                              color: KijijiTokens.accentBitcoin,
-                            ),
-                            SizedBox(width: 5),
-                            Expanded(
-                              child: Text(
-                                'Payment Request',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w800,
-                                  color: KijijiTokens.inkPrimary,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        if (parsed.hasAmountMismatchWarning) ...<Widget>[
-                          const SizedBox(height: 8),
-                          Semantics(
-                            liveRegion: true,
-                            child: Container(
-                              key: Key(
-                                'dm_payment_request_mismatch_warning_${msg.id}',
-                              ),
-                              padding: const EdgeInsets.all(9),
-                              decoration: BoxDecoration(
-                                color: KijijiTokens.statusCautionTint,
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: const Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  KijijiStiftIcon(
-                                    StiftIconId.warning,
-                                    size: 16,
-                                    color: KijijiTokens.statusCaution,
-                                  ),
-                                  SizedBox(width: 6),
-                                  Expanded(
-                                    child: Text(
-                                      'Message text disagrees with the invoice amount. Only the invoice-verified amount below will be paid.',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        height: 1.32,
-                                        fontWeight: FontWeight.w700,
-                                        color:
-                                            KijijiTokens.statusCaution,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
-                        const SizedBox(height: 8),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 10,
-                          ),
-                          decoration: BoxDecoration(
-                            color: KijijiTokens.surfacePaper,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Directionality(
-                            textDirection: TextDirection.ltr,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: <Widget>[
-                                Text(
-                                  fiatLabel ?? '$satsGrouped sats',
-                                  style: const TextStyle(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.w800,
-                                    color: KijijiTokens.inkPrimary,
-                                    fontFeatures:
-                                        KijijiTokens.tabularFigures,
-                                  ),
-                                ),
-                                const SizedBox(height: 3),
-                                Row(
-                                  children: <Widget>[
-                                    const KijijiStiftIcon(
-                                      StiftIconId.verified,
-                                      size: 13,
-                                      color: KijijiTokens.statusPositive,
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Expanded(
-                                      child: Text(
-                                        '$satsGrouped sats · Verified from invoice',
-                                        key: Key(
-                                          'dm_payment_request_verified_sats_${msg.id}',
-                                        ),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontSize: 11.5,
-                                          fontWeight: FontWeight.w700,
-                                          color: KijijiTokens
-                                              .statusPositive,
-                                          fontFeatures: KijijiTokens
-                                              .tabularFigures,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        if (parsed.sanitizedNote != null &&
-                            parsed.sanitizedNote!.isNotEmpty) ...<Widget>[
-                          const SizedBox(height: 7),
-                          Text(
-                            '"${parsed.sanitizedNote!}"',
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 12.5,
-                              color: KijijiTokens.inkSecondary,
-                            ),
-                          ),
-                        ],
-                        const SizedBox(height: 10),
-                        if (isPaid)
-                          Container(
-                            key: Key('dm_payment_request_paid_badge_${msg.id}'),
-                            width: double.infinity,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
-                            decoration: BoxDecoration(
-                              color: KijijiTokens.statusPositiveTint,
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: const Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: <Widget>[
-                                KijijiStiftIcon(
-                                  StiftIconId.checkCircle,
-                                  size: 16,
-                                  color: KijijiTokens.statusPositive,
-                                ),
-                                SizedBox(width: 6),
-                                Text(
-                                  'Paid',
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w800,
-                                    color: KijijiTokens.statusPositive,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          )
-                        else
-                          SizedBox(
-                            width: double.infinity,
-                            child: FilledButton(
-                              key: Key('dm_pay_request_btn_${msg.id}'),
-                              onPressed: () => _payIncomingRequest(msg, parsed),
-                              style: FilledButton.styleFrom(
-                                backgroundColor:
-                                    KijijiTokens.accentBitcoin,
-                                foregroundColor:
-                                    KijijiTokens.surfaceEspresso,
-                                minimumSize: const Size(double.infinity, 44),
-                                textStyle: const TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w800,
-                                ),
-                              ),
-                              child: const Text('Pay Now'),
-                            ),
-                          ),
-                        const SizedBox(height: 6),
-                        Text(
-                          '${msg.timestampLabel} · ${msg.protocolLabel}',
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: KijijiTokens.inkMuted,
-                          ),
-                        ),
-                      ],
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'Payment Request',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ),
+                ),
+                Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: Text(
+                    timeLabel,
+                    key: Key('dm_msg_time_${msg.id}'),
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      fontFeatures: KijijiTokens.tabularFigures,
+                      color: KijijiTokens.inkMuted,
                     ),
                   ),
                 ),
               ],
             ),
-          ),
+
+            // Mandatory SEC-FT2-01 anti-spoofing warning when message text disagrees with invoice!
+            if (parsed.hasAmountMismatchWarning) ...<Widget>[
+              const SizedBox(height: 10),
+              Container(
+                key: Key('dm_payment_request_mismatch_warning_${msg.id}'),
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.statusDangerTint,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    const KijijiStiftIcon(
+                      StiftIconId.warning,
+                      size: 16,
+                      color: KijijiTokens.statusDanger,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'Amount mismatch: message text differs from the verified invoice amount (${formatGroupedInt(parsed.verifiedAmountSats)} sats). Verify before paying.',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          height: 1.35,
+                          fontWeight: FontWeight.w700,
+                          color: KijijiTokens.statusDanger,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: Text(
+                verifiedFiatLabel,
+                style: const TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w800,
+                  color: KijijiTokens.inkPrimary,
+                  fontFeatures: KijijiTokens.tabularFigures,
+                ),
+              ),
+            ),
+            const SizedBox(height: 2),
+            Row(
+              children: <Widget>[
+                const KijijiStiftIcon(
+                  StiftIconId.verified,
+                  size: 14,
+                  color: KijijiTokens.statusPositive,
+                ),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Text(
+                      '${formatGroupedInt(parsed.verifiedAmountSats)} sats · Verified from invoice',
+                      key: Key('dm_payment_request_verified_sats_${msg.id}'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: KijijiTokens.statusPositive,
+                        fontFeatures: KijijiTokens.tabularFigures,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+
+            if (parsed.sanitizedNote != null &&
+                parsed.sanitizedNote!.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfacePaper,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  'Note: ${parsed.sanitizedNote!}',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: KijijiTokens.inkSecondary,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+
+            if (isPaid)
+              Container(
+                key: Key('dm_payment_request_paid_badge_${msg.id}'),
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 9,
+                ),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.statusPositiveTint,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: const Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: <Widget>[
+                    KijijiStiftIcon(
+                      StiftIconId.checkCircle,
+                      size: 16,
+                      color: KijijiTokens.statusPositive,
+                    ),
+                    SizedBox(width: 6),
+                    Text(
+                      'Paid',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.statusPositive,
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            else
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  key: Key('dm_pay_request_btn_${msg.id}'),
+                  onPressed: _payingMessageId == msg.id
+                      ? null
+                      : () => _handlePayRequest(
+                            msg: msg,
+                            request: parsed,
+                            peerDisplayName: peerDisplayName,
+                          ),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: KijijiTokens.accentBitcoin,
+                    foregroundColor: KijijiTokens.surfaceEspresso,
+                    minimumSize: const Size(double.infinity, 44),
+                    shape: const StadiumBorder(),
+                  ),
+                  icon: const KijijiStiftIcon(
+                    StiftIconId.bolt,
+                    size: 17,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                  label: Text(
+                    'Pay Now · ${formatGroupedInt(parsed.verifiedAmountSats)} sats',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      fontFeatures: KijijiTokens.tabularFigures,
+                    ),
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final List<UserProfileModel> peers = _loadSelectablePeers();
+    final UserProfileModel? selectedPeer = _resolveSelectedPeer(peers);
+    final List<PrivateDmMessage> messages = selectedPeer == null
+        ? const <PrivateDmMessage>[]
+        : widget.facade.loadPrivateDms(peerPubkey: selectedPeer.pubkey);
+    final HomeSnapshot snapshot = widget.facade.loadHomeSnapshot();
+
+    // Smooth 28px -> 0px top corner interpolation as sheet slides from 0.92 -> 1.0
+    final double cornerT = ((_sheetExtent - 0.92) / 0.08).clamp(0.0, 1.0);
+    final double topRadius = KijijiTokens.sheetTopRadius * (1.0 - cornerT);
+    final double mediaTopSafe = MediaQuery.paddingOf(context).top;
+    final double effectiveTopSafe = mediaTopSafe * cornerT;
+
+    return DraggableScrollableSheet(
+      controller: _sheetController,
+      initialChildSize: _kInitialExtent,
+      minChildSize: _kMinExtent,
+      maxChildSize: _kMaxExtent,
+      snap: true,
+      snapSizes: const <double>[_kInitialExtent, _kMaxExtent],
+      expand: false,
+      builder: (BuildContext sheetContext, ScrollController scrollController) {
+        return ClipRRect(
+          borderRadius: BorderRadius.vertical(
+            top: Radius.circular(topRadius),
+          ),
+          child: Material(
+            key: const Key('private_dms_sheet'),
+            color: KijijiTokens.surfaceCardWhite,
+            child: selectedPeer == null
+                ? _buildContactPickerView(
+                    context: sheetContext,
+                    scrollController: scrollController,
+                    peers: peers,
+                    topSafePadding: effectiveTopSafe,
+                  )
+                : _buildActiveChatView(
+                    context: sheetContext,
+                    scrollController: scrollController,
+                    selectedPeer: selectedPeer,
+                    messages: messages,
+                    snapshot: snapshot,
+                    topSafePadding: effectiveTopSafe,
+                  ),
+          ),
+        );
+      },
     );
   }
 }

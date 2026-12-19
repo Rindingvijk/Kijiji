@@ -9,6 +9,7 @@ import 'presentation/screens/customer_pos_display_screen.dart';
 import 'presentation/screens/locked_session_screen.dart';
 import 'presentation/screens/onboarding_flow_screen.dart';
 import 'presentation/theme.dart';
+import 'presentation/widgets/stift_icon.dart';
 
 /// Calm Frame-1 Kijiji Yellow splash surface displayed while native Android
 /// Keystore/StrongBox + Rust FFI storage bootstrap runs off the main frame.
@@ -105,10 +106,12 @@ class KijijiRuntimeErrorApp extends StatelessWidget {
                             color: KijijiTokens.statusDangerTint,
                             borderRadius: BorderRadius.circular(18),
                           ),
-                          child: const Icon(
-                            Icons.lock_outline,
-                            size: 28,
-                            color: KijijiTokens.statusDanger,
+                          child: const Center(
+                            child: KijijiStiftIcon(
+                              StiftIconId.padlock,
+                              size: 28,
+                              color: KijijiTokens.statusDanger,
+                            ),
                           ),
                         ),
                       ),
@@ -301,6 +304,59 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
   bool _hasCompletedOnboarding = false;
   bool _isSessionLocked = false;
   bool _retrying = false;
+  bool _bootOrTeardownLockHeld = false;
+
+  bool _isUnlockedNormalShellReady() {
+    final RuntimeBootstrapResult? res = _result;
+    if (_booting || _isSessionLocked || res == null) {
+      return false;
+    }
+    if (!res.isReady || res.facade == null) {
+      return false;
+    }
+    if (res.isNativeAndroidRuntime &&
+        !res.hasPersonalVault &&
+        !_hasCompletedOnboarding) {
+      return false;
+    }
+    return true;
+  }
+
+  Future<void> _acquireBootOrTeardownLock() async {
+    if (widget.isWeb || _bootOrTeardownLockHeld) {
+      return;
+    }
+    _bootOrTeardownLockHeld = true;
+    await widget.screenSecurityController.acquireSensitiveLock();
+  }
+
+  void _acquireBootOrTeardownLockSync() {
+    if (widget.isWeb || _bootOrTeardownLockHeld) {
+      return;
+    }
+    _bootOrTeardownLockHeld = true;
+    widget.screenSecurityController.acquireSensitiveLock().ignore();
+  }
+
+  Future<void> _releaseBootOrTeardownLockIfUnlocked() async {
+    if (widget.isWeb || !_bootOrTeardownLockHeld) {
+      return;
+    }
+    if (!mounted || !_isUnlockedNormalShellReady()) {
+      return;
+    }
+    _bootOrTeardownLockHeld = false;
+    await widget.screenSecurityController.releaseSensitiveLock();
+  }
+
+  void _scheduleReleaseBootLockIfUnlocked() {
+    if (widget.isWeb || !_bootOrTeardownLockHeld || !_isUnlockedNormalShellReady()) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _releaseBootOrTeardownLockIfUnlocked().ignore();
+    });
+  }
 
   @override
   void initState() {
@@ -311,8 +367,20 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
       _booting = false;
       _hasCompletedOnboarding =
           !initial.isNativeAndroidRuntime || initial.hasPersonalVault;
+      if (!_isUnlockedNormalShellReady()) {
+        _acquireBootOrTeardownLockSync();
+      } else if (!widget.isWeb) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _isUnlockedNormalShellReady()) {
+            widget.screenSecurityController.ensureDefaultProtection().ignore();
+          }
+        });
+      }
     } else {
       _booting = true;
+      // SEC-B1-01 #1: Hold explicit ref-counted FLAG_SECURE lock throughout
+      // cold-start splash, async bootstrap, error app, and onboarding/locked flows.
+      _acquireBootOrTeardownLockSync();
       _runInitialBootstrap().ignore();
     }
   }
@@ -329,9 +397,6 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
   Future<void> _runInitialBootstrap() async {
     RuntimeBootstrapResult res;
     try {
-      if (!widget.isWeb) {
-        await widget.screenSecurityController.ensureDefaultProtection();
-      }
       res = await _loadBootstrap();
     } on Object {
       res = const RuntimeBootstrapResult.failure(
@@ -350,10 +415,15 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
       _hasCompletedOnboarding =
           !res.isNativeAndroidRuntime || res.hasPersonalVault;
     });
+    if (_isUnlockedNormalShellReady()) {
+      _scheduleReleaseBootLockIfUnlocked();
+    }
   }
 
   Future<void> _retryBootstrap() async {
     if (_retrying) return;
+    await _acquireBootOrTeardownLock();
+    if (!mounted) return;
     setState(() => _retrying = true);
     RuntimeBootstrapResult next;
     try {
@@ -381,9 +451,15 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
     if (previousFacade != null && !identical(previousFacade, next.facade)) {
       await previousFacade.disposeAndDrain();
     }
+    if (_isUnlockedNormalShellReady()) {
+      _scheduleReleaseBootLockIfUnlocked();
+    }
   }
 
   Future<void> _handleLockRequested() async {
+    // SEC-B1-01 #1: Re-assert FLAG_SECURE BEFORE async wipe & disposeAndDrain
+    // so no sensitive frame can be captured during lock teardown!
+    await _acquireBootOrTeardownLock();
     final AppRuntimeFacade? current = _result?.facade;
     if (current != null) {
       try {
@@ -438,11 +514,16 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
       _hasCompletedOnboarding = true;
       _isSessionLocked = false;
     });
+    _scheduleReleaseBootLockIfUnlocked();
     return pinRes;
   }
 
   @override
   void dispose() {
+    if (_bootOrTeardownLockHeld) {
+      _bootOrTeardownLockHeld = false;
+      widget.screenSecurityController.releaseSensitiveLock().ignore();
+    }
     _result?.facade?.disposeAndDrain().ignore();
     super.dispose();
   }
@@ -462,8 +543,10 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
       bootstrapResult: resolved,
       screenSecurityController: widget.screenSecurityController,
       onRetryBootstrap: _retrying ? null : () => _retryBootstrap().ignore(),
-      onOnboardingComplete: () =>
-          setState(() => _hasCompletedOnboarding = true),
+      onOnboardingComplete: () {
+        setState(() => _hasCompletedOnboarding = true);
+        _scheduleReleaseBootLockIfUnlocked();
+      },
       onLockRequested: resolved.isNativeAndroidRuntime
           ? _handleLockRequested
           : null,
@@ -500,7 +583,7 @@ void main() {
     );
   };
   final ScreenSecurityController screenSecurity = ScreenSecurityController(
-    defaultSecure: true,
+    defaultSecure: false,
   );
   runApp(
     KijijiRootBootstrapHost(

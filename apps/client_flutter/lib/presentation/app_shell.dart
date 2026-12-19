@@ -15,6 +15,7 @@ import 'package:flutter_localizations/flutter_localizations.dart'
 import 'package:material_ui/material_ui.dart';
 
 import '../application/app_runtime_facade.dart';
+import '../application/screen_security_controller.dart';
 import '../l10n/app_strings.dart';
 import 'screens/bitcoin_amount_sheet.dart';
 import 'screens/classroom_lesson_sheet.dart';
@@ -28,6 +29,7 @@ import 'screens/public_profile_sheet.dart';
 import 'screens/report_content_sheet.dart';
 import 'screens/sovereign_backup_sheet.dart';
 import 'screens/wallet_contacts_sheet.dart';
+import 'screens/zap_sheet.dart';
 import 'theme.dart';
 import 'widgets/empty_state_sticker.dart';
 import 'widgets/master_chrome.dart';
@@ -58,7 +60,6 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   late AppLanguage _language = widget.initialLanguage;
   AppTab _activeTab = AppTab.home;
   TownsquareScope _townsquareScope = TownsquareScope.community;
-  TownsquareScope _lastFeedScope = TownsquareScope.community;
   TownsquareFilter _townsquareFilter = TownsquareFilter.all;
   InternationalFilter _internationalFilter = InternationalFilter.all;
   MarketSection _marketSection = MarketSection.products;
@@ -73,10 +74,50 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   final Set<String> _savedPostIds = <String>{};
   final Set<String> _rsvpEventIds = <String>{};
   final TextEditingController _marketSearchController = TextEditingController();
+  bool _sensitiveTabLockHeld = false;
+  ScreenSecurityController? _tabSecurityController;
+
+  bool get _isSensitiveTabActive =>
+      !(widget.facade.isWebSurface &&
+          widget.facade.webAuthMode == WebAuthMode.unauthenticatedGate) &&
+      (_activeTab == AppTab.wallet ||
+          (_activeTab == AppTab.townsquare &&
+              _townsquareScope == TownsquareScope.dms));
+
+  void _syncSensitiveTabSecurityLock() {
+    final bool shouldLock = _isSensitiveTabActive;
+    if (shouldLock && !_sensitiveTabLockHeld) {
+      _tabSecurityController =
+          ScreenSecurityScope.readOf(context) ?? ScreenSecurityController.shared;
+      _sensitiveTabLockHeld = true;
+      _tabSecurityController!.acquireSensitiveLock().ignore();
+    } else if (!shouldLock && _sensitiveTabLockHeld) {
+      _releaseSensitiveTabSecurityLock();
+    }
+  }
+
+  void _releaseSensitiveTabSecurityLock() {
+    if (!_sensitiveTabLockHeld) return;
+    _sensitiveTabLockHeld = false;
+    final ScreenSecurityController? controller = _tabSecurityController;
+    _tabSecurityController = null;
+    controller?.releaseSensitiveLock().ignore();
+  }
+
+  void _selectTab(AppTab tab) {
+    setState(() => _activeTab = tab);
+    _syncSensitiveTabSecurityLock();
+  }
+
+  void _selectTownsquareScope(TownsquareScope scope) {
+    setState(() => _townsquareScope = scope);
+    _syncSensitiveTabSecurityLock();
+  }
 
   @override
   void initState() {
     super.initState();
+    _syncSensitiveTabSecurityLock();
     _loadInitialSyncStatus().ignore();
   }
 
@@ -86,6 +127,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     if (!identical(oldWidget.facade, widget.facade)) {
       _loadInitialSyncStatus().ignore();
     }
+    _syncSensitiveTabSecurityLock();
   }
 
   Future<void> _loadInitialSyncStatus() async {
@@ -206,6 +248,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
 
   @override
   void dispose() {
+    _releaseSensitiveTabSecurityLock();
     _marketSearchController.dispose();
     super.dispose();
   }
@@ -261,7 +304,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 snapshot: snapshot,
                 language: _language,
                 syncStatus: _effectiveSyncStatus(),
-                onSyncPressed: () => _handleSyncRefresh().ignore(),
+                onTapSyncStatus: () {
+                  _handleSyncRefresh().ignore();
+                  _openCommunitiesRelaysSheet(context);
+                },
                 onNotificationsPressed: () =>
                     _openNotificationsScreen(context, snapshot),
                 adaptiveContent: _buildAdaptiveHeaderContent(context, snapshot),
@@ -291,8 +337,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                       activeTab: _activeTab,
                       language: _language,
                       communityShortName: snapshot.communityShortName,
-                      onSelectTab: (AppTab tab) =>
-                          setState(() => _activeTab = tab),
+                      onSelectTab: _selectTab,
                     ),
                     Expanded(child: mainColumn),
                   ],
@@ -330,7 +375,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   activeTab: _activeTab,
                   language: _language,
                   showLabels: _showDockLabels,
-                  onSelectTab: (AppTab tab) => setState(() => _activeTab = tab),
+                  onSelectTab: _selectTab,
                 ),
         );
       },
@@ -343,11 +388,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         builder: (BuildContext routeContext) => NotificationsScreen(
           language: _language,
           communityShortName: snapshot.communityShortName,
-          onExploreTownsquare: () {
-            setState(() {
-              _activeTab = AppTab.townsquare;
-            });
-          },
+          onExploreTownsquare: () => _selectTab(AppTab.townsquare),
         ),
       ),
     );
@@ -666,10 +707,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                       selected: _townsquareScope == TownsquareScope.community,
                       fontSize: compact ? 11.5 : 12.0,
                       minHeight: 38,
-                      onTap: () => setState(() {
-                        _townsquareScope = TownsquareScope.community;
-                        _lastFeedScope = TownsquareScope.community;
-                      }),
+                      onTap: () =>
+                          _selectTownsquareScope(TownsquareScope.community),
                     ),
                     _buildDarkSegmentPill(
                       key: const Key('townsquare_scope_international'),
@@ -678,10 +717,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                           _townsquareScope == TownsquareScope.international,
                       fontSize: compact ? 11.5 : 12.0,
                       minHeight: 38,
-                      onTap: () => setState(() {
-                        _townsquareScope = TownsquareScope.international;
-                        _lastFeedScope = TownsquareScope.international;
-                      }),
+                      onTap: () =>
+                          _selectTownsquareScope(TownsquareScope.international),
                     ),
                   ],
                 ),
@@ -703,14 +740,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   borderRadius: BorderRadius.circular(999),
                   child: InkWell(
                     key: const Key('townsquare_dms_btn'),
-                    onTap: () {
-                      setState(() {
-                        if (_townsquareScope != TownsquareScope.dms) {
-                          _lastFeedScope = _townsquareScope;
-                        }
-                        _townsquareScope = TownsquareScope.dms;
-                      });
-                    },
+                    onTap: () => _selectTownsquareScope(TownsquareScope.dms),
                     borderRadius: BorderRadius.circular(999),
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(
@@ -785,7 +815,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             ),
           ],
         ),
-        const SizedBox(height: 10),
+        if (_townsquareScope != TownsquareScope.dms) const SizedBox(height: 10),
         if (_townsquareScope == TownsquareScope.community)
           SingleChildScrollView(
             key: const Key('townsquare_community_filters'),
@@ -851,76 +881,6 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 ),
               ],
             ),
-          )
-        else
-          Row(
-            key: const Key('townsquare_dms_inbox_bar'),
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: <Widget>[
-              Material(
-                color: KijijiTokens.surfaceEspressoElevated,
-                borderRadius: BorderRadius.circular(999),
-                child: InkWell(
-                  key: const Key('townsquare_dms_back_to_feed_btn'),
-                  onTap: () => setState(() => _townsquareScope = _lastFeedScope),
-                  borderRadius: BorderRadius.circular(999),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 44),
-                    child: const Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          KijijiStiftIcon(
-                            StiftIconId.arrowLeft,
-                            size: 15,
-                            color: KijijiTokens.inkOnEspresso,
-                          ),
-                          SizedBox(width: 5),
-                          Text(
-                            'Back to Feed',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w800,
-                              color: KijijiTokens.inkOnEspresso,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              const Flexible(
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    KijijiStiftIcon(
-                      StiftIconId.padlock,
-                      size: 14,
-                      color: KijijiTokens.accentBitcoin,
-                    ),
-                    SizedBox(width: 5),
-                    Flexible(
-                      child: Text(
-                        'Private Inbox',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: KijijiTokens.inkOnEspressoMuted,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
           ),
       ],
     );
@@ -1192,6 +1152,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         ? ownPersonal.displayName
         : snapshot.memberDisplayName;
     final String initials = _initialsForName(displayName);
+    final String? pinnedOwnPictureUrl = ownPersonal.pictureBytes == null
+        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            ownPersonal.pictureUrl,
+            allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+          )
+        : null;
     return Row(
       children: <Widget>[
         CircleAvatar(
@@ -1209,15 +1175,39 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                     gaplessPlayback: true,
                   ),
                 )
-              : Text(
-                  initials,
-                  key: const Key('settings_header_initials'),
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w800,
-                    color: KijijiTokens.surfaceEspresso,
-                  ),
-                ),
+              : (pinnedOwnPictureUrl != null
+                  ? ClipOval(
+                      child: Image.network(
+                        pinnedOwnPictureUrl,
+                        key: const Key('settings_header_avatar_network_image'),
+                        width: 40,
+                        height: 40,
+                        fit: BoxFit.cover,
+                        errorBuilder: (
+                          BuildContext context,
+                          Object error,
+                          StackTrace? stackTrace,
+                        ) =>
+                            Text(
+                          initials,
+                          key: const Key('settings_header_initials'),
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w800,
+                            color: KijijiTokens.surfaceEspresso,
+                          ),
+                        ),
+                      ),
+                    )
+                  : Text(
+                      initials,
+                      key: const Key('settings_header_initials'),
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                    )),
         ),
         const SizedBox(width: 10),
         Expanded(
@@ -1410,7 +1400,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               final List<ClassroomTrackItem> tracks =
                   widget.facade.loadClassroomTracks();
               if (tracks.isEmpty) {
-                setState(() => _activeTab = AppTab.classroom);
+                _selectTab(AppTab.classroom);
                 return;
               }
               final ClassroomTrackItem target = tracks.firstWhere(
@@ -1419,8 +1409,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               );
               _openClassroomLessonSheet(context, target);
             },
-            onOpenTownsquare: () =>
-                setState(() => _activeTab = AppTab.townsquare),
+            onOpenTownsquare: () => _selectTab(AppTab.townsquare),
           ),
         );
       case AppTab.market:
@@ -1577,6 +1566,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             onZapPost: (String postId) {
               _handleTownsquarePostZap(context, postId).ignore();
             },
+            onLongPressZapPost: (TownsquarePostItem post) {
+              _openTownsquarePostZapSheet(context, snapshot, post).ignore();
+            },
             onToggleSave: (String postId) {
               setState(() {
                 if (!_savedPostIds.add(postId)) {
@@ -1616,6 +1608,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 _townsquareScope = TownsquareScope.community;
                 _townsquareFilter = TownsquareFilter.all;
               });
+              _syncSensitiveTabSecurityLock();
             },
             onOpenProfile: (String pubkey) {
               final String activeScopeWire =
@@ -1636,6 +1629,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             ),
             onOpenPrivateDm: (String? peerPubkey) =>
                 _openPrivateDmsSheet(context, initialPeerPubkey: peerPubkey),
+            activeBlossomOriginUrl:
+                _townsquareScope == TownsquareScope.international
+                    ? null
+                    : widget.facade.activeBlossomOriginUrl,
           ),
         );
       case AppTab.workshop:
@@ -1692,11 +1689,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                     _marketSearchController.clear();
                     _activeTab = AppTab.home;
                     _townsquareScope = TownsquareScope.community;
-                    _lastFeedScope = TownsquareScope.community;
                     _townsquareFilter = TownsquareFilter.all;
                     _internationalFilter = InternationalFilter.all;
                     _hideBalance = false;
                   });
+                  _syncSensitiveTabSecurityLock();
                 }
               : null,
           onToggleDockLabels: (bool v) => setState(() => _showDockLabels = v),
@@ -1745,10 +1742,42 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     ).ignore();
   }
 
+  Future<void> _openTownsquarePostZapSheet(
+    BuildContext context,
+    HomeSnapshot snapshot,
+    TownsquarePostItem post,
+  ) async {
+    final UserProfileModel? authorProfile = post.authorPubkey != null
+        ? widget.facade.loadPublicProfile(post.authorPubkey!)
+        : null;
+    final ({int amountSats, String comment})? picked = await showNip57ZapSheet(
+      context: context,
+      snapshot: snapshot,
+      recipientName: authorProfile?.displayName ?? post.authorName,
+      recipientInitials: post.authorInitials,
+      recipientPictureBytes: authorProfile?.pictureBytes,
+      recipientPictureUrl: authorProfile?.pictureUrl ?? post.authorPictureUrl,
+      allowedBlossomOriginUrl:
+          post.isInternational ? null : widget.facade.activeBlossomOriginUrl,
+      targetPreview: post.body,
+      channelScope: post.channelScope,
+    );
+    if (!mounted || picked == null) {
+      return;
+    }
+    await _handleTownsquarePostZap(
+      context,
+      post.id,
+      amountSats: picked.amountSats,
+      comment: picked.comment,
+    );
+  }
+
   Future<void> _handleTownsquarePostZap(
     BuildContext context,
     String postId, {
     int amountSats = 21,
+    String comment = '',
   }) async {
     final List<TownsquarePostItem> feed =
         widget.facade.loadTownsquareFeed(scope: _townsquareScope);
@@ -1773,6 +1802,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         recipientPubkey: post.authorPubkey!,
         recipientLud16: authorProfile.lud16!,
         amountSats: amountSats,
+        comment: comment,
         scope: postScope,
         originScope: postScope,
         targetEventId: post.id,
@@ -1856,6 +1886,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               recipientPubkey: post.authorPubkey!,
               recipientLud16: authorProfile.lud16!,
               amountSats: amountSats,
+              comment: comment,
               scope: postScope,
               originScope: postScope,
               targetEventId: post.id,
@@ -2028,6 +2059,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       context: context,
       facade: widget.facade,
       initialPeerPubkey: initialPeerPubkey,
+      onOpenPeerProfile: (String peerPubkey) =>
+          _openPublicProfileSheet(context, peerPubkey),
       onMessageSent: () {
         if (!mounted) return;
         setState(() {});
@@ -2215,6 +2248,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             _townsquareScope = targetScope;
             _townsquareFilter = TownsquareFilter.all;
           });
+          _syncSensitiveTabSecurityLock();
           _triggerPostPublishSync();
         }
         return res;

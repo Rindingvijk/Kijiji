@@ -185,6 +185,24 @@ pub struct ProfileSlotSnapshotDto {
     pub signed_event: Option<NostrEventEnvelope>,
 }
 
+/// Read-only snapshot of a synced neighbor's `kind: 0` profile metadata (`NIP-01` replaceable).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedProfileSnapshotDto {
+    pub pubkey: String,
+    pub name: String,
+    pub display_name: String,
+    pub about: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lud16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nip05: Option<String>,
+    pub updated_at_unix: i64,
+}
+
 /// Full read-only Profile & Multi-Community state snapshot returned over C-ABI FFI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileStateSnapshotDto {
@@ -192,6 +210,8 @@ pub struct ProfileStateSnapshotDto {
     pub shop_profile: ProfileSlotSnapshotDto,
     pub active_community: CommunityStateDto,
     pub communities: Vec<CommunityStateDto>,
+    #[serde(default)]
+    pub synced_profiles: Vec<SyncedProfileSnapshotDto>,
 }
 
 /// Volatile NIP-17 (`kind: 14` + `kind: 1059` gift wrap) DM record projected by `pca_runtime_query_private_dms_json`.

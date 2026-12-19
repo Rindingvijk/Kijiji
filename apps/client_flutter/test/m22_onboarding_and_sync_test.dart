@@ -564,15 +564,18 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('kijiji_sync_status_pill')), findsOneWidget);
-      expect(find.text('Offline · 2 queued'), findsOneWidget);
-      expect(find.byKey(const Key('kijiji_sync_retry_label')), findsOneWidget);
+      expect(find.text('Offline · 2'), findsOneWidget);
 
-      // Tap pill -> triggers syncActiveCommunity -> transitions cleanly to Online (0 queued)
+      // Tap compact pill -> retries syncActiveCommunity & opens Communities & Relays;
+      // when back on Home online with 0 queued, pill disappears completely (ZERO 'Online' badge!)
       await tester.tap(find.byKey(const Key('kijiji_sync_status_pill')));
       await tester.pumpAndSettle();
       expect(facade.syncCallCount, equals(1));
-      expect(find.text('Online'), findsOneWidget);
-      expect(find.byKey(const Key('kijiji_sync_retry_label')), findsNothing);
+      expect(find.byKey(const Key('community_relays_page')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('communities_sheet_close_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kijiji_sync_status_pill')), findsNothing);
+      expect(find.text('Online'), findsNothing);
 
       // Pull-to-Refresh on Home triggers syncActiveCommunity again
       expect(find.byKey(const Key('kijiji_pull_to_refresh')), findsOneWidget);

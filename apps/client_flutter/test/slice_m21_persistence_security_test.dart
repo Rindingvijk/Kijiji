@@ -15,15 +15,51 @@ import 'package:project_communty_app/application/screen_security_controller.dart
 import 'package:project_communty_app/core/security/native_security_channels.dart';
 import 'package:project_communty_app/main.dart';
 import 'package:project_communty_app/presentation/app_shell.dart';
+import 'package:project_communty_app/presentation/screens/locked_session_screen.dart';
 import 'package:project_communty_app/presentation/screens/onboarding_flow_screen.dart';
 import 'package:project_communty_app/presentation/screens/sovereign_backup_sheet.dart';
 
 class _RecordingScreenSecurityTransport implements ScreenSecurityTransport {
+  _RecordingScreenSecurityTransport({this.eventLog});
+
   final List<bool> calls = <bool>[];
+  final List<String>? eventLog;
 
   @override
   Future<void> setFlagSecure(bool enabled) async {
     calls.add(enabled);
+    eventLog?.add('flag_secure_$enabled');
+  }
+}
+
+class _SlowDrainTrackingFacade extends FakeAppRuntimeFacade {
+  _SlowDrainTrackingFacade({
+    required this.drainGate,
+    required this.eventLog,
+  }) : super(
+          isWebSurface: false,
+          walletBackupState: WalletBackupState.active,
+        );
+
+  final Completer<void> drainGate;
+  final List<String> eventLog;
+  bool drainStarted = false;
+  bool drainFinished = false;
+
+  @override
+  void lockAndWipeWebSession() {
+    eventLog.add('lock_and_wipe');
+    super.lockAndWipeWebSession();
+  }
+
+  @override
+  Future<void> disposeAndDrain() async {
+    drainStarted = true;
+    eventLog.add('dispose_and_drain_start');
+    await drainGate.future;
+    drainFinished = true;
+    eventLog.add('dispose_and_drain_end');
+    await super.disposeAndDrain();
   }
 }
 
@@ -746,6 +782,240 @@ void main() {
       );
       expect(find.byType(SovereignCommunityApp), findsNothing);
       expect(transport.calls.contains(false), isFalse);
+      expect(tester.takeException(), isNull);
+    });
+
+    test(
+        'Per-screen FLAG_SECURE (defaultSecure: false): ensureDefaultProtection clears when unlocked, preserves when locked, and ref-counts nested locks cleanly',
+        () async {
+      final _RecordingScreenSecurityTransport transport =
+          _RecordingScreenSecurityTransport();
+      final ScreenSecurityController controller = ScreenSecurityController(
+        transport: transport,
+        defaultSecure: false,
+      );
+      addTearDown(controller.dispose);
+
+      expect(controller.defaultSecure, isFalse);
+      expect(controller.isFlagSecureExpected, isFalse);
+
+      // Startup reconciliation clears cold-start FLAG_SECURE on normal screens
+      await controller.ensureDefaultProtection();
+      expect(transport.calls, equals(<bool>[false]));
+
+      // Sensitive screens (PIN / Backup / NIP-49) acquire ref-counted locks
+      await controller.acquireSensitiveLock();
+      expect(controller.activeSensitiveLocks, equals(1));
+      expect(controller.isFlagSecureExpected, isTrue);
+      expect(transport.calls.last, isTrue);
+
+      // Re-running ensureDefaultProtection while locked NEVER drops FLAG_SECURE
+      await controller.ensureDefaultProtection();
+      expect(transport.calls.last, isTrue);
+
+      // Nested lock stays protected until ALL sensitive surfaces dispose
+      await controller.acquireSensitiveLock();
+      expect(controller.activeSensitiveLocks, equals(2));
+      await controller.releaseSensitiveLock();
+      expect(controller.activeSensitiveLocks, equals(1));
+      expect(controller.isFlagSecureExpected, isTrue);
+      expect(transport.calls.last, isTrue);
+
+      // Final release clears FLAG_SECURE cleanly
+      await controller.releaseSensitiveLock();
+      expect(controller.activeSensitiveLocks, equals(0));
+      expect(controller.isFlagSecureExpected, isFalse);
+      expect(transport.calls.last, isFalse);
+
+      // Verify cold-start MainActivity.onCreate still applies FLAG_SECURE by default
+      // while main.dart opts into per-screen FLAG_SECURE (`defaultSecure: false`).
+      final String mainActivitySrc = File(
+        'android/app/src/main/kotlin/org/kijiji/community/MainActivity.kt',
+      ).readAsStringSync();
+      expect(
+        mainActivitySrc,
+        contains('ScreenSecurityGuard.applyDefaultProtection(window)'),
+      );
+      expect(mainActivitySrc, contains('MediaPickerBridge'));
+      final String mainDartSrc = File('lib/main.dart').readAsStringSync();
+      expect(mainDartSrc, contains('defaultSecure: false'));
+    });
+
+    testWidgets(
+        'SEC-B1-01 / BLOCKING-01: KijijiRootBootstrapHost (defaultSecure: false) holds FLAG_SECURE across cold-start splash, error, and onboarding, releasing ONLY once unlocked SovereignCommunityApp renders',
+        (WidgetTester tester) async {
+      final _RecordingScreenSecurityTransport transport =
+          _RecordingScreenSecurityTransport();
+      final ScreenSecurityController controller = ScreenSecurityController(
+        transport: transport,
+        defaultSecure: false,
+      );
+      addTearDown(controller.dispose);
+
+      int attempt = 0;
+      final Completer<RuntimeBootstrapResult> firstBoot =
+          Completer<RuntimeBootstrapResult>();
+      final Completer<RuntimeBootstrapResult> secondBoot =
+          Completer<RuntimeBootstrapResult>();
+      final FakeAppRuntimeFacade unlockedFacade = FakeAppRuntimeFacade(
+        isWebSurface: false,
+        walletBackupState: WalletBackupState.active,
+      );
+
+      await tester.pumpWidget(
+        KijijiRootBootstrapHost(
+          baseUri: Uri.parse('https://kijiji.example/'),
+          isWeb: false,
+          screenSecurityController: controller,
+          bootstrapLoader: () {
+            attempt++;
+            return attempt == 1 ? firstBoot.future : secondBoot.future;
+          },
+        ),
+      );
+      await tester.pump();
+
+      // 1. Cold-start _booting splash MUST hold FLAG_SECURE = true (zero fail-open window)
+      expect(
+        find.byKey(const Key('kijiji_launch_splash_screen')),
+        findsOneWidget,
+      );
+      expect(controller.activeSensitiveLocks, equals(1));
+      expect(controller.isFlagSecureExpected, isTrue);
+      expect(transport.calls, contains(true));
+      expect(transport.calls.contains(false), isFalse);
+
+      // 2. Bootstrap failure -> KijijiRuntimeErrorApp MUST keep FLAG_SECURE = true
+      firstBoot.complete(
+        const RuntimeBootstrapResult.failure(
+          errorCode: 'KEYSTORE_UNAVAILABLE',
+          safeMessage: 'Secure device storage unavailable.',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(KijijiRuntimeErrorApp), findsOneWidget);
+      expect(controller.activeSensitiveLocks, equals(1));
+      expect(controller.isFlagSecureExpected, isTrue);
+      expect(
+        transport.calls.contains(false),
+        isFalse,
+        reason: 'FLAG_SECURE must never drop while KijijiRuntimeErrorApp is shown',
+      );
+
+      // 3. Tap Retry -> Retry button disables while KijijiRuntimeErrorApp stays
+      // visible AND FLAG_SECURE stays true until unlocked shell renders
+      await tester.tap(find.byKey(const Key('runtime_bootstrap_retry_btn')));
+      await tester.pump();
+      expect(find.byType(KijijiRuntimeErrorApp), findsOneWidget);
+      final FilledButton retryBtn = tester.widget<FilledButton>(
+        find.byKey(const Key('runtime_bootstrap_retry_btn')),
+      );
+      expect(retryBtn.onPressed, isNull);
+      expect(controller.activeSensitiveLocks, equals(1));
+      expect(controller.isFlagSecureExpected, isTrue);
+      expect(transport.calls.contains(false), isFalse);
+
+      // 4. Resolve to unlocked SovereignCommunityApp -> releases boot lock cleanly post-frame
+      secondBoot.complete(
+        RuntimeBootstrapResult.ready(
+          facade: unlockedFacade,
+          isNativeAndroidRuntime: true,
+          hasPersonalVaultOverride: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SovereignCommunityApp), findsOneWidget);
+      expect(controller.activeSensitiveLocks, equals(0));
+      expect(controller.isFlagSecureExpected, isFalse);
+      expect(transport.calls.last, isFalse);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'SEC-B1-01 / BLOCKING-01: Settings Lock App acquires FLAG_SECURE = true BEFORE async disposeAndDrain completes and keeps it across KijijiLockedSessionScreen',
+        (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final List<String> eventLog = <String>[];
+      final _RecordingScreenSecurityTransport transport =
+          _RecordingScreenSecurityTransport(eventLog: eventLog);
+      final ScreenSecurityController controller = ScreenSecurityController(
+        transport: transport,
+        defaultSecure: false,
+      );
+      addTearDown(controller.dispose);
+
+      final Completer<void> drainGate = Completer<void>();
+      final _SlowDrainTrackingFacade session1 = _SlowDrainTrackingFacade(
+        drainGate: drainGate,
+        eventLog: eventLog,
+      );
+
+      await tester.pumpWidget(
+        KijijiRootBootstrapHost(
+          baseUri: Uri.parse('https://kijiji.example/'),
+          isWeb: false,
+          screenSecurityController: controller,
+          bootstrapLoader: () async => RuntimeBootstrapResult.ready(
+            facade: session1,
+            isNativeAndroidRuntime: true,
+            hasPersonalVaultOverride: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Normal unlocked shell has cleared FLAG_SECURE
+      expect(find.byType(SovereignCommunityApp), findsOneWidget);
+      expect(controller.activeSensitiveLocks, equals(0));
+      expect(transport.calls.last, isFalse);
+      eventLog.clear();
+
+      // Navigate to Settings -> scroll to Lock App -> tap Lock App
+      await tester.tap(find.byKey(const Key('dock_tab_settings')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_lock_app_btn')),
+        180,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('settings_lock_app_btn')));
+      // Flush microtasks so _handleLockRequested acquires FLAG_SECURE and hits drainGate
+      await tester.pump();
+      await tester.pump();
+
+      // While disposeAndDrain is STILL blocked on drainGate, FLAG_SECURE MUST already be true!
+      expect(session1.drainStarted, isTrue);
+      expect(session1.drainFinished, isFalse);
+      expect(controller.isFlagSecureExpected, isTrue);
+      expect(controller.activeSensitiveLocks, greaterThanOrEqualTo(1));
+      expect(transport.calls.last, isTrue);
+      expect(
+        eventLog.indexOf('flag_secure_true'),
+        lessThan(eventLog.indexOf('dispose_and_drain_start')),
+        reason: 'FLAG_SECURE must be acquired BEFORE async disposeAndDrain starts',
+      );
+
+      // Complete async drain -> KijijiLockedSessionScreen mounts without ever dropping FLAG_SECURE
+      final int callsBeforeComplete = transport.calls.length;
+      drainGate.complete();
+      await tester.pumpAndSettle();
+
+      expect(session1.drainFinished, isTrue);
+      expect(find.byType(KijijiLockedSessionScreen), findsOneWidget);
+      expect(controller.isFlagSecureExpected, isTrue);
+      expect(
+        transport.calls.sublist(callsBeforeComplete).contains(false),
+        isFalse,
+        reason: 'FLAG_SECURE must never flicker false between drain completion and locked screen mount',
+      );
       expect(tester.takeException(), isNull);
     });
   });

@@ -20,7 +20,8 @@
 import 'dart:typed_data';
 
 import 'image_picker_stub.dart'
-    if (dart.library.js_interop) 'image_picker_web.dart' as platform_picker;
+    if (dart.library.js_interop) 'image_picker_web.dart'
+    if (dart.library.io) 'image_picker_io.dart' as platform_picker;
 
 /// Maximum accepted image size (2 MiB).
 const int maxProfileImageBytes = 2 * 1024 * 1024;
@@ -70,7 +71,11 @@ class ProfileImagePicker {
       return sanitizePickedImageBytes(rawBytes);
     } finally {
       if (fromDevice && rawBytes.isNotEmpty) {
-        rawBytes.fillRange(0, rawBytes.length, 0);
+        try {
+          rawBytes.fillRange(0, rawBytes.length, 0);
+        } on UnsupportedError {
+          // Ignore unmodifiable platform views defensively.
+        }
       }
     }
   }

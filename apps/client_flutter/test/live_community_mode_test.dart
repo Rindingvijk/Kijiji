@@ -1,9 +1,11 @@
 // Zero-Mockup Live Community Mode, Live Settings Join, Onboarding UX Polish &
 // Auto-Sync Regression Tests (Option A — Flutter Side).
 
-import 'dart:convert' show utf8;
+import 'dart:convert' show jsonDecode, jsonEncode, utf8;
+import 'dart:io' show Directory, File;
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart' show MethodCall, MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:project_communty_app/application/app_runtime_facade.dart';
@@ -707,12 +709,14 @@ void main() {
       await _scrollAndTap(tester, const Key('market_publish_product_btn'));
       expect(facade.syncCallCount, equals(3));
 
-      // 4. Send Private DM -> triggers post-publish sync
+      // 4. Send Private DM -> pick contact in 2-stage picker -> triggers post-publish sync
       await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('townsquare_dms_btn')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('primary_add_fab')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(Key('dm_contact_item_${livePeer.pubkey}')));
       await tester.pumpAndSettle();
       await _scrollAndEnterText(
         tester,
@@ -765,6 +769,546 @@ void main() {
 
       expect(facade.syncCallCount, equals(0));
       expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Batch 1: Timestamps, Native Photo Picker Channel & Blossom Profile Upload', () {
+    Uint8List buildMinimalValidPng() {
+      // Valid 1x1 PNG (IHDR=13 + IDAT + IEND) accepted by both Dart and Rust strippers
+      return Uint8List.fromList(<int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+        0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+        0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+        0x44, 0xAE, 0x42, 0x60, 0x82,
+      ]);
+    }
+
+    test('Zero-dep human timestamp formatters never emit raw Unix labels', () {
+      // 2026-10-14 14:32:00 UTC
+      final int nowUnix =
+          DateTime.utc(2026, 10, 14, 14, 32).millisecondsSinceEpoch ~/ 1000;
+
+      expect(formatDmClockTime(nowUnix, useUtc: true), equals('14:32'));
+      expect(
+        formatDmClockTime(
+          DateTime.utc(2026, 10, 14, 9, 5).millisecondsSinceEpoch ~/ 1000,
+          useUtc: true,
+        ),
+        equals('09:05'),
+      );
+      expect(formatDmClockTime(0, useUtc: true), equals('Now'));
+
+      expect(
+        formatDmDateDivider(nowUnix - 120, nowUnix: nowUnix, useUtc: true),
+        equals('Today'),
+      );
+      expect(
+        formatDmDateDivider(
+          DateTime.utc(2026, 10, 13, 21, 0).millisecondsSinceEpoch ~/ 1000,
+          nowUnix: nowUnix,
+          useUtc: true,
+        ),
+        equals('Yesterday'),
+      );
+      expect(
+        formatDmDateDivider(
+          DateTime.utc(2026, 9, 5, 10, 0).millisecondsSinceEpoch ~/ 1000,
+          nowUnix: nowUnix,
+          useUtc: true,
+        ),
+        equals('Sep 5'),
+      );
+      expect(
+        formatDmDateDivider(
+          DateTime.utc(2025, 11, 14, 10, 0).millisecondsSinceEpoch ~/ 1000,
+          nowUnix: nowUnix,
+          useUtc: true,
+        ),
+        equals('Nov 14, 2025'),
+      );
+
+      expect(
+        formatFeedTimestamp(nowUnix - 15, nowUnix: nowUnix, useUtc: true),
+        equals('Just now'),
+      );
+      expect(
+        formatFeedTimestamp(nowUnix - 240, nowUnix: nowUnix, useUtc: true),
+        equals('4m ago'),
+      );
+      expect(
+        formatFeedTimestamp(nowUnix - 7200, nowUnix: nowUnix, useUtc: true),
+        equals('2h ago'),
+      );
+      expect(
+        formatFeedTimestamp(nowUnix - 3 * 86400, nowUnix: nowUnix, useUtc: true),
+        equals('3d ago'),
+      );
+      expect(
+        formatFeedTimestamp(
+          DateTime.utc(2026, 9, 1, 10, 0).millisecondsSinceEpoch ~/ 1000,
+          nowUnix: nowUnix,
+          useUtc: true,
+        ),
+        equals('Sep 1'),
+      );
+      expect(
+        formatFeedTimestamp(
+          DateTime.utc(2024, 2, 20, 10, 0).millisecondsSinceEpoch ~/ 1000,
+          nowUnix: nowUnix,
+          useUtc: true,
+        ),
+        equals('Feb 20, 2024'),
+      );
+    });
+
+    testWidgets(
+        'image_picker_io routes ProfileImagePicker.pickImage over org.kijiji.community/media_picker',
+        (WidgetTester tester) async {
+      const MethodChannel channel =
+          MethodChannel('org.kijiji.community/media_picker');
+      final Uint8List validPng = buildMinimalValidPng();
+
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (MethodCall call) async {
+          expect(call.method, equals('pickImage'));
+          return validPng;
+        },
+      );
+      addTearDown(() {
+        ProfileImagePicker.testPickerOverride = null;
+        tester.binding.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      ProfileImagePicker.testPickerOverride = null;
+      final PickedProfileImage? picked = await ProfileImagePicker.pickImage();
+      expect(picked, isNotNull);
+      expect(picked!.mimeType, equals('image/png'));
+      expect(picked.metadataStripped, isTrue);
+      expect(picked.bytes.length, equals(validPng.length));
+
+      // Cancel returns null cleanly
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (MethodCall call) async => null,
+      );
+      expect(await ProfileImagePicker.pickImage(), isNull);
+    });
+
+    test(
+        'FakeAppRuntimeFacade.uploadAndSaveOwnProfilePhoto stores bytes and pinned community Blossom URL',
+        () async {
+      final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade();
+      addTearDown(facade.dispose);
+      expect(
+        facade.activeBlossomOriginUrl,
+        equals('https://media.kijiji.example'),
+      );
+      final PickedProfileImage img = sanitizePickedImageBytes(
+        buildMinimalValidPng(),
+      );
+
+      final ProfileOperationResult avatarRes =
+          await facade.uploadAndSaveOwnProfilePhoto(
+        isShop: false,
+        image: img,
+        isBanner: false,
+      );
+      expect(avatarRes.success, isTrue);
+      expect(avatarRes.profile?.pictureBytes, isNotNull);
+      expect(
+        avatarRes.profile?.pictureUrl,
+        startsWith('https://media.kijiji.example/blossom/'),
+      );
+      expect(
+        AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+          avatarRes.profile?.pictureUrl,
+          allowedBlossomOriginUrl: facade.activeBlossomOriginUrl,
+        ),
+        equals(avatarRes.profile?.pictureUrl),
+      );
+
+      final ProfileOperationResult bannerRes =
+          await facade.uploadAndSaveOwnProfilePhoto(
+        isShop: false,
+        image: img,
+        isBanner: true,
+      );
+      expect(bannerRes.success, isTrue);
+      expect(bannerRes.profile?.bannerBytes, isNotNull);
+      expect(
+        bannerRes.profile?.bannerUrl,
+        startsWith('https://media.kijiji.example/blossom/'),
+      );
+    });
+
+    test(
+        'SEC-B1-02 / COND-02: sanitizePinnedBlossomImageUrl enforces strict origin + /blossom/<64hex> pinning and isPermanentPlatformLnurlAddress matches permanent domains',
+        () {
+      const String origin = 'https://media.kijiji.example';
+      final String validDigest = List<String>.filled(64, 'a').join();
+      final String validUrl = '$origin/blossom/$validDigest';
+
+      expect(
+        AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+          validUrl,
+          allowedBlossomOriginUrl: origin,
+        ),
+        equals(validUrl),
+      );
+      // Explicit :443 port and trailing slash on origin canonicalize cleanly
+      expect(
+        AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+          'https://MEDIA.KIJIJI.EXAMPLE:443/blossom/$validDigest',
+          allowedBlossomOriginUrl: 'https://media.kijiji.example/',
+        ),
+        equals(validUrl),
+      );
+
+      // Fail-closed rejections: off-origin, non-443, query/fragment/userinfo, non-HTTPS, IP, non-SHA256, control/BiDi
+      final List<String> rejectedUrls = <String>[
+        'https://attacker.example/blossom/$validDigest',
+        'https://media.kijiji.example:8443/blossom/$validDigest',
+        'http://media.kijiji.example/blossom/$validDigest',
+        'https://user@media.kijiji.example/blossom/$validDigest',
+        'https://media.kijiji.example/blossom/$validDigest?track=1',
+        'https://media.kijiji.example/blossom/$validDigest#frag',
+        'https://media.kijiji.example/blossom/not-sha256.png',
+        'https://media.kijiji.example/blossom/${'A' * 64}',
+        'https://media.kijiji.example/blossom/%61${'a' * 63}',
+        'https://media.kijiji.example/other/$validDigest',
+        r'https://media.kijiji.example\blossom\' + validDigest,
+        'https://media.kijiji.example/blossom/$validDigest\u202E',
+        'https://127.0.0.1/blossom/$validDigest',
+        'javascript:alert(1)',
+        'file:///etc/passwd',
+      ];
+      for (final String bad in rejectedUrls) {
+        expect(
+          AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            bad,
+            allowedBlossomOriginUrl: origin,
+          ),
+          isNull,
+          reason: 'Expected fail-closed null for $bad',
+        );
+      }
+      // Invalid or missing allowedBlossomOriginUrl always fails closed
+      expect(
+        AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+          validUrl,
+          allowedBlossomOriginUrl: null,
+        ),
+        isNull,
+      );
+      expect(
+        AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+          validUrl,
+          allowedBlossomOriginUrl: 'http://media.kijiji.example',
+        ),
+        isNull,
+      );
+      expect(
+        AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+          'https://127.0.0.1/blossom/$validDigest',
+          allowedBlossomOriginUrl: 'https://127.0.0.1',
+        ),
+        isNull,
+      );
+
+      // COND-02 permanent platform LNURL domain matching
+      expect(
+        AppRuntimeFacade.canonicalPlatformLnurlDomain,
+        equals('rindingvijk.com'),
+      );
+      expect(
+        AppRuntimeFacade.isPermanentPlatformLnurlAddress(
+          'grace@rindingvijk.com',
+        ),
+        isTrue,
+      );
+      expect(
+        AppRuntimeFacade.isPermanentPlatformLnurlAddress('GRACE@KIJIJI.APP'),
+        isTrue,
+      );
+      expect(
+        AppRuntimeFacade.isPermanentPlatformLnurlAddress(
+          'shop_01@joinkijiji.com',
+        ),
+        isTrue,
+      );
+      expect(
+        AppRuntimeFacade.isPermanentPlatformLnurlAddress(
+          'grace@kilifi.circular.example',
+        ),
+        isFalse,
+      );
+      expect(
+        AppRuntimeFacade.isPermanentPlatformLnurlAddress(
+          'grace@evil-rindingvijk.com',
+        ),
+        isFalse,
+      );
+      expect(AppRuntimeFacade.isPermanentPlatformLnurlAddress(null), isFalse);
+      expect(
+        AppRuntimeFacade.isPermanentPlatformLnurlAddress('not-an-address'),
+        isFalse,
+      );
+    });
+
+    test(
+        'RustFfiRuntimeFacade emits zero Unix timestamps and stages/cleans up Blossom profile photo uploads',
+        () async {
+      final Directory tmpDir =
+          Directory.systemTemp.createTempSync('kijiji_batch1_live_');
+      addTearDown(() {
+        if (tmpDir.existsSync()) {
+          tmpDir.deleteSync(recursive: true);
+        }
+      });
+
+      final RustFfiRuntimeFacade facade =
+          RustFfiRuntimeFacade.openVirtualForTest(
+        initialUnix: 1700500000,
+        executeNetworkInline: true,
+      );
+      addTearDown(() async => facade.disposeAndDrain());
+
+      final Uint8List msk = Uint8List.fromList(
+        List<int>.generate(32, (int i) => (i * 7 + 13) & 0xFF),
+      );
+      final NativeStorageInitResult storageRes = facade.configureNativeStorage(
+        storageRootDir: tmpDir.path,
+        dbPath: '${tmpDir.path}/vault.db',
+        masterStorageKeyBytes: msk,
+      );
+      expect(storageRes.success, isTrue);
+      expect(facade.provisionSovereignAccount('246810').success, isTrue);
+      final List<String> words = facade.fetchBackupWords().words;
+      final List<int> quizIdx = facade.generateBackupQuizIndices();
+      expect(
+        facade
+            .submitBackupQuiz(
+              quizIdx,
+              <String>[words[quizIdx[0]], words[quizIdx[1]], words[quizIdx[2]]],
+            )
+            .success,
+        isTrue,
+      );
+
+      // 1. Wallet activity timestamp uses human formatting (zero `Unix ...`)
+      expect(
+        facade.creditSettledReceiveForTest(
+          idempotencyKey: 'batch1-credit-1',
+          label: 'Market Sale',
+          amountSats: 2500,
+        )['status'],
+        equals('ok'),
+      );
+      facade.advanceVirtualClockForTest(180); // +3m
+      final List<WalletActivityItem> activities = facade.loadWalletActivities();
+      expect(activities, isNotEmpty);
+      expect(activities.first.timestampLabel, equals('3m ago'));
+      expect(activities.first.timestampLabel, isNot(startsWith('Unix ')));
+
+      // 2. Private DM timestamp uses HH:mm clock time + populated createdAtUnix (zero `Unix ...`)
+      final String peerPk = List<String>.filled(64, 'a').join();
+      final DmOperationResult dmRes = facade.sendPrivateDm(
+        recipientPubkey: peerPk,
+        content: 'Hello from Batch 1 live test!',
+      );
+      expect(dmRes.success, isTrue);
+      final List<PrivateDmMessage> dms =
+          facade.loadPrivateDms(peerPubkey: peerPk);
+      expect(dms, isNotEmpty);
+      expect(dms.first.createdAtUnix, isNotNull);
+      expect(dms.first.timestampLabel, matches(RegExp(r'^\d{2}:\d{2}$')));
+      expect(dms.first.timestampLabel, isNot(startsWith('Unix ')));
+
+      // 3. Live Blossom profile photo upload stages under media_staging, updates kind:0, and cleans up
+      facade.setLiveNetworkEnabledForTest(true);
+      final PickedProfileImage picked = sanitizePickedImageBytes(
+        buildMinimalValidPng(),
+      );
+      final String digest = sha256Hex(picked.bytes);
+      final String expectedBlossomUrl =
+          'https://media.kijiji.example/blossom/$digest';
+      String? observedStagedPath;
+      facade.workerHookForTest =
+          (Uint8List cmdUtf8, String traceId) async {
+        final Map<String, dynamic> cmd =
+            jsonDecode(utf8.decode(cmdUtf8)) as Map<String, dynamic>;
+        expect(cmd['command'], equals('upload_blossom_image_file'));
+        expect(cmd['storage_class'], equals('B-1'));
+        expect(cmd['mime'], equals('image/png'));
+        observedStagedPath = cmd['staged_file_path'] as String?;
+        expect(observedStagedPath, isNotNull);
+        expect(observedStagedPath, contains('media_staging'));
+        return <String, dynamic>{
+          'status': 'ok',
+          'message': jsonEncode(<String, dynamic>{
+            'sha256': digest,
+            'full_url': expectedBlossomUrl,
+            'mime': 'image/png',
+            'size_bytes': picked.bytes.length,
+            'storage_class': 'B-1',
+          }),
+          'trace_id': traceId,
+        };
+      };
+
+      final ProfileOperationResult uploadRes =
+          await facade.uploadAndSaveOwnProfilePhoto(
+        isShop: false,
+        image: picked,
+        isBanner: false,
+      );
+      expect(uploadRes.success, isTrue, reason: uploadRes.message);
+      expect(observedStagedPath, isNotNull);
+      expect(uploadRes.profile?.pictureUrl, equals(expectedBlossomUrl));
+      expect(uploadRes.profile?.pictureBytes, isNotNull);
+
+      // Staging directory must have ZERO leftover staged files after upload completes
+      final Directory stagingDir = Directory('${tmpDir.path}/media_staging');
+      if (stagingDir.existsSync()) {
+        expect(stagingDir.listSync(), isEmpty);
+      }
+    });
+
+    test(
+        'QA-B1-03 / SEC-B1-04: RustFfiRuntimeFacade.uploadAndSaveOwnProfilePhoto fails closed on off-origin, plaintext http://, or non-SHA256 upload responses, preserves local preview, and cleans up staged file',
+        () async {
+      final Directory tmpDir =
+          Directory.systemTemp.createTempSync('kijiji_qab103_neg_');
+      addTearDown(() {
+        if (tmpDir.existsSync()) {
+          tmpDir.deleteSync(recursive: true);
+        }
+      });
+
+      final RustFfiRuntimeFacade facade =
+          RustFfiRuntimeFacade.openVirtualForTest(
+        initialUnix: 1700501000,
+        executeNetworkInline: true,
+      );
+      addTearDown(() async => facade.disposeAndDrain());
+
+      final Uint8List msk = Uint8List.fromList(
+        List<int>.generate(32, (int i) => (i * 11 + 5) & 0xFF),
+      );
+      expect(
+        facade
+            .configureNativeStorage(
+              storageRootDir: tmpDir.path,
+              dbPath: '${tmpDir.path}/vault.db',
+              masterStorageKeyBytes: msk,
+            )
+            .success,
+        isTrue,
+      );
+      expect(facade.provisionSovereignAccount('246810').success, isTrue);
+      final List<String> words = facade.fetchBackupWords().words;
+      final List<int> quizIdx = facade.generateBackupQuizIndices();
+      expect(
+        facade
+            .submitBackupQuiz(
+              quizIdx,
+              <String>[words[quizIdx[0]], words[quizIdx[1]], words[quizIdx[2]]],
+            )
+            .success,
+        isTrue,
+      );
+
+      // Hydrate active community Blossom origin from Rust before live upload tests
+      expect(
+        facade.activeBlossomOriginUrl,
+        equals('https://media.kijiji.example'),
+      );
+      facade.setLiveNetworkEnabledForTest(true);
+
+      final PickedProfileImage picked = sanitizePickedImageBytes(
+        buildMinimalValidPng(),
+      );
+      final String digest = sha256Hex(picked.bytes);
+      final Directory stagingDir = Directory('${tmpDir.path}/media_staging');
+
+      final List<String> maliciousResponses = <String>[
+        'https://attacker.example/blossom/$digest',
+        'http://media.kijiji.example/blossom/$digest',
+        'https://media.kijiji.example/blossom/not-a-sha256.png',
+        'https://media.kijiji.example:8443/blossom/$digest',
+      ];
+
+      for (final String badUrl in maliciousResponses) {
+        String? stagedPathSeen;
+        facade.workerHookForTest =
+            (Uint8List cmdUtf8, String traceId) async {
+          final Map<String, dynamic> cmd =
+              jsonDecode(utf8.decode(cmdUtf8)) as Map<String, dynamic>;
+          stagedPathSeen = cmd['staged_file_path'] as String?;
+          expect(stagedPathSeen, isNotNull);
+          expect(File(stagedPathSeen!).existsSync(), isTrue);
+          return <String, dynamic>{
+            'status': 'ok',
+            'message': jsonEncode(<String, dynamic>{
+              'sha256': digest,
+              'full_url': badUrl,
+              'mime': 'image/png',
+              'size_bytes': picked.bytes.length,
+              'storage_class': 'B-1',
+            }),
+            'trace_id': traceId,
+          };
+        };
+
+        final ProfileOperationResult negRes =
+            await facade.uploadAndSaveOwnProfilePhoto(
+          isShop: false,
+          image: picked,
+          isBanner: false,
+        );
+        expect(
+          negRes.success,
+          isFalse,
+          reason: 'Expected fail-closed rejection for $badUrl',
+        );
+        expect(negRes.errorCode, equals('MEDIA_UPLOAD_FAILED'));
+        // Local EXIF-stripped RAM preview remains safely preserved
+        expect(negRes.profile?.pictureBytes, isNotNull);
+        // Malicious URL NEVER persisted into own profile
+        expect(facade.loadOwnProfile(isShop: false).pictureUrl, isNull);
+        // Staged file MUST be unlinked in finally even on rejection
+        expect(stagedPathSeen, isNotNull);
+        expect(File(stagedPathSeen!).existsSync(), isFalse);
+        if (stagingDir.existsSync()) {
+          expect(stagingDir.listSync(), isEmpty);
+        }
+      }
+
+      // Switching community updates activeBlossomOriginUrl and wipes cached synced state cleanly on lock
+      facade.setLiveNetworkEnabledForTest(false);
+      final CommunityOperationResult joinKilifi =
+          facade.joinCommunityWithInvite(
+        relayUrl: 'wss://kilifi.circular.example',
+        inviteCode: 'KIJIJI-KILIFI-2026',
+      );
+      expect(joinKilifi.success, isTrue, reason: joinKilifi.message);
+      final CommunityOperationResult switchRes =
+          facade.switchActiveCommunity('kilifi-coast');
+      expect(switchRes.success, isTrue, reason: switchRes.message);
+      expect(
+        facade.activeBlossomOriginUrl,
+        equals('https://media.kilifi.circular.example'),
+      );
+
+      facade.lockAndWipeWebSession();
+      expect(facade.slice5CacheEntryCountForTest, equals(0));
     });
   });
 }

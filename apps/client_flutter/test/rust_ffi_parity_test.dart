@@ -1675,7 +1675,8 @@ void main() {
         content: 'Kimbo morning produce update',
       );
       expect(postRes.success, isTrue);
-      expect(postRes.post?.timestampLabel, equals('Verified'));
+      expect(postRes.post?.timestampLabel, equals('Just now'));
+      expect(postRes.post?.timestampLabel, isNot(startsWith('Unix ')));
 
       final StaffPairingResult staffRes = facade1.issueStaffPairing(
         shopPubkey: facade1.activeShopPubkey,

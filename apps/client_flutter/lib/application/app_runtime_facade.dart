@@ -170,6 +170,144 @@ abstract class AppRuntimeFacade {
   /// Whether this runtime is operating in zero-mockup Live Community Mode.
   bool get isLiveCommunityMode => false;
 
+  /// Active community's verified HTTPS Blossom media origin (for example
+  /// `https://media.community.example`), or `null` when no community is active.
+  ///
+  /// Used by both Tier-2 facade parsing and Tier-3 presentation widgets with
+  /// [sanitizePinnedBlossomImageUrl] so remote avatars/banners are strictly
+  /// origin-pinned (`SEC-B1-02`, `SEC-B1-04`).
+  String? get activeBlossomOriginUrl => null;
+
+  /// Canonical interim platform LNURL domain (`constants.rs`, `COND-02`).
+  static const String canonicalPlatformLnurlDomain = 'rindingvijk.com';
+
+  /// Returns `true` when [lud16] uses a permanent platform LNURL domain
+  /// (`rindingvijk.com`, `kijiji.app`, or `joinkijiji.com`) case-insensitively
+  /// (`COND-02`).
+  static bool isPermanentPlatformLnurlAddress(String? lud16) {
+    if (lud16 == null) return false;
+    final String? canonical = validateLud16FormatStrict(lud16);
+    if (canonical == null) return false;
+    final int atIdx = canonical.indexOf('@');
+    if (atIdx <= 0 || atIdx != canonical.lastIndexOf('@')) return false;
+    final String domain = canonical.substring(atIdx + 1);
+    return domain == canonicalPlatformLnurlDomain ||
+        domain == 'kijiji.app' ||
+        domain == 'joinkijiji.com';
+  }
+
+  static final RegExp _forbiddenBlossomUrlChars = RegExp(
+    r'[\s\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]',
+  );
+  static final RegExp _canonicalBlossomSha256Path = RegExp(
+    r'^/blossom/[0-9a-f]{64}$',
+  );
+
+  static String? _parsePinnedHttpsOriginHost(String? rawOrigin) {
+    if (rawOrigin == null) return null;
+    final String trimmed = rawOrigin.trim();
+    if (trimmed.isEmpty ||
+        trimmed.length > 2048 ||
+        !trimmed.toLowerCase().startsWith('https://') ||
+        trimmed.contains(r'\') ||
+        trimmed.contains('@') ||
+        trimmed.contains('?') ||
+        trimmed.contains('#') ||
+        trimmed.contains('%') ||
+        _forbiddenBlossomUrlChars.hasMatch(trimmed)) {
+      return null;
+    }
+    final Uri? uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        uri.scheme.toLowerCase() != 'https' ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.hasPort && uri.port != 443) ||
+        (uri.path.isNotEmpty && uri.path != '/')) {
+      return null;
+    }
+    final String host = uri.host.toLowerCase();
+    if (!isValidPublicFqdn(host)) {
+      return null;
+    }
+    final String withoutScheme = trimmed.substring('https://'.length);
+    final String rawAuthority = withoutScheme.endsWith('/')
+        ? withoutScheme.substring(0, withoutScheme.length - 1)
+        : withoutScheme;
+    if (rawAuthority.contains('/')) {
+      return null;
+    }
+    final String rawAuthorityLower = rawAuthority.toLowerCase();
+    if (rawAuthorityLower != host && rawAuthorityLower != '$host:443') {
+      return null;
+    }
+    return host;
+  }
+
+  /// Fail-closed Blossom image URL validator (`SEC-B1-02`, `SEC-B1-04`).
+  ///
+  /// Parity with Rust `validate_pinned_community_blossom_url`:
+  /// - Rejects null/empty, whitespace/control/BiDi/backslash/percent chars,
+  ///   `userInfo`, query/fragment, non-`https` scheme, explicit ports other than
+  ///   `443`, IP literals, and non-public FQDNs.
+  /// - Validates [allowedBlossomOriginUrl] with the identical HTTPS + public FQDN
+  ///   + port-443 checks and requires exact lowercase host equality.
+  /// - Requires path strictly matching `^/blossom/[0-9a-f]{64}$`.
+  /// - Returns canonical `https://<allowedHost>/blossom/<64hex>` or `null`.
+  static String? sanitizePinnedBlossomImageUrl(
+    String? rawUrl, {
+    required String? allowedBlossomOriginUrl,
+  }) {
+    final String? allowedHost =
+        _parsePinnedHttpsOriginHost(allowedBlossomOriginUrl);
+    if (allowedHost == null || rawUrl == null) {
+      return null;
+    }
+    final String trimmed = rawUrl.trim();
+    if (trimmed.isEmpty ||
+        trimmed.length > 2048 ||
+        !trimmed.toLowerCase().startsWith('https://') ||
+        trimmed.contains(r'\') ||
+        trimmed.contains('@') ||
+        trimmed.contains('?') ||
+        trimmed.contains('#') ||
+        trimmed.contains('%') ||
+        _forbiddenBlossomUrlChars.hasMatch(trimmed)) {
+      return null;
+    }
+    final Uri? uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        uri.scheme.toLowerCase() != 'https' ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.hasPort && uri.port != 443)) {
+      return null;
+    }
+    final String host = uri.host.toLowerCase();
+    if (!isValidPublicFqdn(host) || host != allowedHost) {
+      return null;
+    }
+    final String withoutScheme = trimmed.substring('https://'.length);
+    final int slashIdx = withoutScheme.indexOf('/');
+    if (slashIdx <= 0) {
+      return null;
+    }
+    final String rawAuthority =
+        withoutScheme.substring(0, slashIdx).toLowerCase();
+    final String rawPath = withoutScheme.substring(slashIdx);
+    if (rawAuthority != allowedHost && rawAuthority != '$allowedHost:443') {
+      return null;
+    }
+    if (!_canonicalBlossomSha256Path.hasMatch(rawPath)) {
+      return null;
+    }
+    return 'https://$allowedHost$rawPath';
+  }
+
   /// Returns `true` when [relayUrl] is empty or targets a reserved RFC 2606
   /// placeholder domain (`.example`, `.invalid`, `.test`) rather than a live
   /// community relay.
@@ -875,6 +1013,16 @@ abstract class AppRuntimeFacade {
     Uint8List? bannerBytes,
     bool clearPicture = false,
     bool clearBanner = false,
+  });
+
+  /// Updates the local volatile RAM preview AND, when connected in Live Community Mode
+  /// with native storage configured, stages the EXIF-stripped photo inside the app's
+  /// private `media_staging/` directory, uploads it to Blossom (`B-1`), and publishes
+  /// the updated `kind: 0` profile with the resulting HTTPS Blossom URL.
+  Future<ProfileOperationResult> uploadAndSaveOwnProfilePhoto({
+    required bool isShop,
+    required PickedProfileImage image,
+    required bool isBanner,
   });
   List<CommunitySummaryModel> loadJoinedCommunities();
   CommunitySummaryModel loadActiveCommunity();
@@ -1649,6 +1797,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         timestampLabel: timestampLabel,
         isOutgoing: false,
         protocolLabel: 'Private · End-to-End Encrypted',
+        createdAtUnix: nowUnix,
+        peerPictureUrl: known?.pictureUrl,
       ),
     );
   }
@@ -4200,11 +4350,36 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     }
 
     final UserProfileModel current = isShop ? _shopProfile : _personalProfile;
+    final String? pinnedOrigin = activeBlossomOriginUrl;
+    final String? sanitizedPicUrl = pictureAssetPath != null
+        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            pictureAssetPath,
+            allowedBlossomOriginUrl: pinnedOrigin,
+          )
+        : null;
+    final String? sanitizedBannerUrl = bannerAssetPath != null
+        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            bannerAssetPath,
+            allowedBlossomOriginUrl: pinnedOrigin,
+          )
+        : null;
+    final String? nextPicAsset = (pictureAssetPath != null &&
+            pictureAssetPath.trim().startsWith('assets/'))
+        ? pictureAssetPath.trim()
+        : (sanitizedPicUrl ?? current.pictureAssetPath);
+    final String? nextBannerAsset = (bannerAssetPath != null &&
+            bannerAssetPath.trim().startsWith('assets/'))
+        ? bannerAssetPath.trim()
+        : (sanitizedBannerUrl ?? current.bannerAssetPath);
+    final String? nextPicUrl = sanitizedPicUrl ?? current.pictureUrl;
+    final String? nextBannerUrl = sanitizedBannerUrl ?? current.bannerUrl;
     final UserProfileModel updated = current.copyWith(
       displayName: cleanName,
       about: cleanAbout,
-      pictureAssetPath: pictureAssetPath ?? current.pictureAssetPath,
-      bannerAssetPath: bannerAssetPath ?? current.bannerAssetPath,
+      pictureAssetPath: nextPicAsset,
+      pictureUrl: nextPicUrl,
+      bannerAssetPath: nextBannerAsset,
+      bannerUrl: nextBannerUrl,
       website: cleanWebsite,
       clearWebsite: cleanWebsite == null,
       neighborhoodLabel: cleanNeighborhood,
@@ -4225,6 +4400,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         'name': updated.displayName,
         'about': updated.about,
         'lud16': updated.lud16,
+        'picture': updated.pictureUrl,
+        'banner': updated.bannerUrl,
         'website': updated.website,
         'neighborhood': updated.neighborhoodLabel,
       }),
@@ -4305,6 +4482,60 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
+  Future<ProfileOperationResult> uploadAndSaveOwnProfilePhoto({
+    required bool isShop,
+    required PickedProfileImage image,
+    required bool isBanner,
+  }) async {
+    final ProfileOperationResult localRes = updateOwnProfileImageBytes(
+      isShop: isShop,
+      pictureBytes: isBanner ? null : image.bytes,
+      bannerBytes: isBanner ? image.bytes : null,
+    );
+    if (!localRes.success || localRes.profile == null) {
+      return localRes;
+    }
+    final UserProfileModel current = localRes.profile!;
+    final Uint8List cleanBytes =
+        (isBanner ? current.bannerBytes : current.pictureBytes) ?? image.bytes;
+    final String digest = sha256Hex(cleanBytes);
+    final String? pinnedOrigin = activeBlossomOriginUrl;
+    final String? previewUrl = pinnedOrigin == null
+        ? null
+        : AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            '$pinnedOrigin/blossom/$digest',
+            allowedBlossomOriginUrl: pinnedOrigin,
+          );
+    final UserProfileModel updated = current.copyWith(
+      pictureAssetPath: isBanner
+          ? current.pictureAssetPath
+          : (previewUrl ?? current.pictureAssetPath),
+      pictureUrl:
+          isBanner ? current.pictureUrl : (previewUrl ?? current.pictureUrl),
+      bannerAssetPath: isBanner
+          ? (previewUrl ?? current.bannerAssetPath)
+          : current.bannerAssetPath,
+      bannerUrl:
+          isBanner ? (previewUrl ?? current.bannerUrl) : current.bannerUrl,
+    );
+    if (isShop) {
+      _shopProfile = updated;
+    } else {
+      _personalProfile = updated;
+    }
+    return ProfileOperationResult(
+      success: true,
+      profile: updated,
+      lud16: updated.lud16,
+      lud16State: updated.lud16State,
+      message: isBanner
+          ? 'Cover photo updated with location metadata removed.'
+          : 'Profile photo updated with location metadata removed.',
+      traceId: localRes.traceId,
+    );
+  }
+
+  @override
   List<CommunitySummaryModel> loadJoinedCommunities() =>
       List<CommunitySummaryModel>.unmodifiable(
         _communities.where((CommunitySummaryModel c) => c.isJoined),
@@ -4328,6 +4559,38 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         'Join a community to connect with neighbors and local merchants.',
     isJoined: false,
   );
+
+  static String? _deriveFakeBlossomOriginForCommunity(
+    CommunitySummaryModel community,
+  ) {
+    if (community.id == 'kijiji-local') {
+      return 'https://media.kijiji.example';
+    }
+    final String relay = community.relayUrl.trim();
+    if (relay.isEmpty) {
+      return null;
+    }
+    final Uri? uri = Uri.tryParse(relay);
+    final String host = uri?.host.toLowerCase() ?? '';
+    if (host.isEmpty || !AppRuntimeFacade.isValidPublicFqdn(host)) {
+      return null;
+    }
+    return 'https://media.$host';
+  }
+
+  @override
+  String? get activeBlossomOriginUrl {
+    final String synced = _syncStatus.activeBlossomUrl.trim();
+    if (synced.isNotEmpty &&
+        AppRuntimeFacade._parsePinnedHttpsOriginHost(synced) != null) {
+      return synced;
+    }
+    final CommunitySummaryModel active = loadActiveCommunity();
+    if (!active.isJoined) {
+      return null;
+    }
+    return _deriveFakeBlossomOriginForCommunity(active);
+  }
 
   @override
   CommunitySummaryModel loadActiveCommunity() {
@@ -4459,6 +4722,11 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     communityShortName = target.shortName;
     cityWeatherCode = target.weatherCode;
     cityTemperatureCelsius = target.cityTemperatureCelsius;
+    final String? nextBlossom = _deriveFakeBlossomOriginForCommunity(target);
+    _syncStatus = _syncStatus.copyWith(
+      activeRelayUrl: target.relayUrl,
+      activeBlossomUrl: nextBlossom ?? '',
+    );
     // Update community-managed handles to active community domain (preserving BYO override!)
     if (_personalProfile.lud16State != Lud16States.activeByoOverride &&
         _personalProfile.handle != null) {
@@ -4614,9 +4882,11 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       peerPubkey: cleanPeer,
       peerName: peerName,
       body: cleanBody,
-      timestampLabel: 'Just now',
+      timestampLabel: formatDmClockTime(nowUnix),
       isOutgoing: true,
       protocolLabel: 'Private · End-to-End Encrypted',
+      createdAtUnix: nowUnix,
+      peerPictureUrl: peer?.pictureUrl,
     );
     _privateDms.add(dm);
     return DmOperationResult(

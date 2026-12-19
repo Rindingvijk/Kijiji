@@ -15,6 +15,7 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../application/screen_security_controller.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/stift_icon.dart';
@@ -25,6 +26,7 @@ Future<void> openEditProfilePage({
   required AppRuntimeFacade facade,
   required VoidCallback onStateChanged,
   bool initialShopTab = false,
+  ScreenSecurityController? screenSecurity,
 }) {
   return Navigator.of(context).push<void>(
     MaterialPageRoute<void>(
@@ -32,6 +34,7 @@ Future<void> openEditProfilePage({
         facade: facade,
         onStateChanged: onStateChanged,
         initialShopTab: initialShopTab,
+        screenSecurity: screenSecurity,
       ),
     ),
   );
@@ -43,12 +46,14 @@ Future<void> showProfilesSettingsSheet({
   required AppRuntimeFacade facade,
   required VoidCallback onStateChanged,
   bool initialShopTab = false,
+  ScreenSecurityController? screenSecurity,
 }) =>
     openEditProfilePage(
       context: context,
       facade: facade,
       onStateChanged: onStateChanged,
       initialShopTab: initialShopTab,
+      screenSecurity: screenSecurity,
     );
 
 /// Backward-compatible class alias pointing to [EditProfilePage].
@@ -60,11 +65,13 @@ class EditProfilePage extends StatefulWidget {
     required this.facade,
     required this.onStateChanged,
     this.initialShopTab = false,
+    this.screenSecurity,
   });
 
   final AppRuntimeFacade facade;
   final VoidCallback onStateChanged;
   final bool initialShopTab;
+  final ScreenSecurityController? screenSecurity;
 
   @override
   State<EditProfilePage> createState() => _EditProfilePageState();
@@ -94,6 +101,11 @@ class _EditProfilePageState extends State<EditProfilePage> {
 
   bool _copiedLud16 = false;
   bool _isUploadingPhoto = false;
+  bool _uploadingBanner = false;
+  final Set<bool> _clearedAvatarSlots = <bool>{};
+  final Set<bool> _clearedCoverSlots = <bool>{};
+  bool _hasShopPinSensitiveLock = false;
+  ScreenSecurityController? _pinSecurityController;
   String? _statusMessage;
   String? _statusTraceId;
   bool _statusIsError = false;
@@ -104,6 +116,49 @@ class _EditProfilePageState extends State<EditProfilePage> {
     _loadCurrentSlot();
     for (final FocusNode node in _allFocusNodes) {
       node.addListener(() => _ensureFocusedFieldVisible(node));
+    }
+    _shopPinFocus.addListener(_syncShopPinSensitiveLock);
+    _shopPinController.addListener(_syncShopPinSensitiveLock);
+  }
+
+  @override
+  void didUpdateWidget(covariant EditProfilePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.screenSecurity, widget.screenSecurity) &&
+        _hasShopPinSensitiveLock) {
+      _pinSecurityController?.releaseSensitiveLock().ignore();
+      _pinSecurityController = _resolveScreenSecurity();
+      _pinSecurityController!.acquireSensitiveLock().ignore();
+    }
+  }
+
+  ScreenSecurityController _resolveScreenSecurity() =>
+      widget.screenSecurity ??
+      ScreenSecurityScope.readOf(context) ??
+      ScreenSecurityController.shared;
+
+  void _acquireShopPinSensitiveLock() {
+    if (_hasShopPinSensitiveLock) return;
+    _pinSecurityController = _resolveScreenSecurity();
+    _hasShopPinSensitiveLock = true;
+    _pinSecurityController!.acquireSensitiveLock().ignore();
+  }
+
+  void _releaseShopPinSensitiveLock() {
+    if (!_hasShopPinSensitiveLock) return;
+    _hasShopPinSensitiveLock = false;
+    final ScreenSecurityController? controller = _pinSecurityController;
+    _pinSecurityController = null;
+    controller?.releaseSensitiveLock().ignore();
+  }
+
+  void _syncShopPinSensitiveLock() {
+    if (!mounted) return;
+    if (_isShop &&
+        (_shopPinFocus.hasFocus || _shopPinController.text.isNotEmpty)) {
+      _acquireShopPinSensitiveLock();
+    } else {
+      _releaseShopPinSensitiveLock();
     }
   }
 
@@ -135,6 +190,9 @@ class _EditProfilePageState extends State<EditProfilePage> {
 
   @override
   void dispose() {
+    _shopPinFocus.removeListener(_syncShopPinSensitiveLock);
+    _shopPinController.removeListener(_syncShopPinSensitiveLock);
+    _releaseShopPinSensitiveLock();
     _nameController.dispose();
     _aboutController.dispose();
     _neighborhoodController.dispose();
@@ -160,6 +218,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
 
   void _switchSlot(bool isShop) {
     if (_isShop == isShop) return;
+    _releaseShopPinSensitiveLock();
     _shopPinController.clear();
     setState(() {
       _isShop = isShop;
@@ -173,7 +232,10 @@ class _EditProfilePageState extends State<EditProfilePage> {
 
   Future<void> _pickAndUploadImage({required bool isBanner}) async {
     if (_isUploadingPhoto) return;
-    setState(() => _isUploadingPhoto = true);
+    setState(() {
+      _isUploadingPhoto = true;
+      _uploadingBanner = isBanner;
+    });
     PickedProfileImage? picked;
     try {
       picked = await ProfileImagePicker.pickImage();
@@ -183,14 +245,20 @@ class _EditProfilePageState extends State<EditProfilePage> {
         return;
       }
       final ProfileOperationResult res =
-          widget.facade.updateOwnProfileImageBytes(
+          await widget.facade.uploadAndSaveOwnProfilePhoto(
         isShop: _isShop,
-        pictureBytes: isBanner ? null : picked.bytes,
-        bannerBytes: isBanner ? picked.bytes : null,
+        image: picked,
+        isBanner: isBanner,
       );
+      if (!mounted) return;
       setState(() {
         _isUploadingPhoto = false;
         if (res.success) {
+          if (isBanner) {
+            _clearedCoverSlots.remove(_isShop);
+          } else {
+            _clearedAvatarSlots.remove(_isShop);
+          }
           _loadCurrentSlot();
           _statusMessage = res.message;
           _statusTraceId = null;
@@ -222,6 +290,14 @@ class _EditProfilePageState extends State<EditProfilePage> {
         _statusTraceId = 'img-guard-format';
         _statusIsError = true;
       });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _isUploadingPhoto = false;
+        _statusMessage = 'Unable to upload photo right now. Please try again.';
+        _statusTraceId = 'profile-img-upload-error';
+        _statusIsError = true;
+      });
     } finally {
       AppRuntimeFacade.zeroizeByteBuffer(picked?.bytes);
       if (mounted && _isUploadingPhoto) {
@@ -238,6 +314,11 @@ class _EditProfilePageState extends State<EditProfilePage> {
     );
     setState(() {
       if (res.success) {
+        if (isBanner) {
+          _clearedCoverSlots.add(_isShop);
+        } else {
+          _clearedAvatarSlots.add(_isShop);
+        }
         _loadCurrentSlot();
         _statusMessage = isBanner ? 'Cover photo removed.' : 'Photo removed.';
         _statusTraceId = null;
@@ -292,6 +373,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
     final WalletOperationResult pinRes =
         widget.facade.unlockShopSpendPin(enteredPin);
     _shopPinController.clear();
+    _shopPinFocus.unfocus();
+    _syncShopPinSensitiveLock();
     if (!pinRes.success) {
       setState(() {
         _statusMessage = pinRes.errorCode != null
@@ -305,14 +388,28 @@ class _EditProfilePageState extends State<EditProfilePage> {
     return true;
   }
 
-  void _reserveHandle() {
+  Future<void> _reserveHandle() async {
     if (!_unlockShopPinIfEntered()) {
       return;
     }
-    final ProfileOperationResult res = widget.facade.reserveLightningHandle(
+    ProfileOperationResult res = widget.facade.reserveLightningHandle(
       isShop: _isShop,
       handle: _handleController.text,
     );
+    if (!res.success &&
+        _isShop &&
+        res.errorCode == 'PIN_LOCKED_COOLDOWN' &&
+        mounted) {
+      final bool unlocked = await _promptShopPinDialog();
+      if (!mounted) return;
+      if (unlocked) {
+        res = widget.facade.reserveLightningHandle(
+          isShop: _isShop,
+          handle: _handleController.text,
+        );
+      }
+    }
+    if (!mounted) return;
     setState(() {
       if (res.success) {
         _loadCurrentSlot();
@@ -331,6 +428,35 @@ class _EditProfilePageState extends State<EditProfilePage> {
     });
     if (res.success) {
       widget.onStateChanged();
+    }
+  }
+
+  Future<bool> _promptShopPinDialog() async {
+    final ScreenSecurityController security = _resolveScreenSecurity();
+    await security.acquireSensitiveLock();
+    try {
+      if (!mounted) return false;
+      final String? enteredPin = await showDialog<String>(
+        context: context,
+        builder: (BuildContext dialogContext) => const _ShopPinDialog(),
+      );
+      if (enteredPin == null || enteredPin.isEmpty) {
+        return false;
+      }
+      final WalletOperationResult pinRes =
+          widget.facade.unlockShopSpendPin(enteredPin);
+      if (!pinRes.success && mounted) {
+        setState(() {
+          _statusMessage = pinRes.errorCode != null
+              ? '${pinRes.message} (${pinRes.errorCode})'
+              : pinRes.message;
+          _statusTraceId = pinRes.traceId;
+          _statusIsError = true;
+        });
+      }
+      return pinRes.success;
+    } finally {
+      await security.releaseSensitiveLock();
     }
   }
 
@@ -645,8 +771,25 @@ class _EditProfilePageState extends State<EditProfilePage> {
   }
 
   Widget _buildCoverAndPhotoCard() {
+    final String? allowedBlossomOrigin = widget.facade.activeBlossomOriginUrl;
+    final String? pinnedCoverUrl = !_clearedCoverSlots.contains(_isShop)
+        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            _activeProfile.bannerUrl,
+            allowedBlossomOriginUrl: allowedBlossomOrigin,
+          )
+        : null;
+    final String? pinnedAvatarUrl = !_clearedAvatarSlots.contains(_isShop)
+        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            _activeProfile.pictureUrl,
+            allowedBlossomOriginUrl: allowedBlossomOrigin,
+          )
+        : null;
     final bool hasCoverBytes = _activeProfile.bannerBytes != null;
+    final bool hasCoverUrl = !hasCoverBytes && pinnedCoverUrl != null;
     final bool hasAvatarBytes = _activeProfile.pictureBytes != null;
+    final bool hasAvatarUrl = !hasAvatarBytes && pinnedAvatarUrl != null;
+    final bool hasAnyCover = hasCoverBytes || hasCoverUrl;
+    final bool hasAnyAvatar = hasAvatarBytes || hasAvatarUrl;
 
     return BorderlessCard(
       key: _isShop ? null : const Key('profile_header_personal'),
@@ -679,7 +822,19 @@ class _EditProfilePageState extends State<EditProfilePage> {
                         fit: BoxFit.cover,
                         gaplessPlayback: true,
                       )
-                    : null,
+                    : (hasCoverUrl
+                        ? Image.network(
+                            pinnedCoverUrl,
+                            key: const Key('profile_cover_network_image'),
+                            fit: BoxFit.cover,
+                            errorBuilder: (
+                              BuildContext context,
+                              Object error,
+                              StackTrace? stackTrace,
+                            ) =>
+                                const SizedBox.shrink(),
+                          )
+                        : null),
               ),
               PositionedDirectional(
                 start: 16,
@@ -710,14 +865,37 @@ class _EditProfilePageState extends State<EditProfilePage> {
                               fit: BoxFit.cover,
                               gaplessPlayback: true,
                             )
-                          : Text(
-                              _activeProfile.initials,
-                              style: const TextStyle(
-                                fontSize: 22,
-                                fontWeight: FontWeight.w800,
-                                color: KijijiTokens.inkPrimary,
-                              ),
-                            ),
+                          : (hasAvatarUrl
+                              ? Image.network(
+                                  pinnedAvatarUrl,
+                                  key: const Key(
+                                    'profile_avatar_network_image',
+                                  ),
+                                  width: 70,
+                                  height: 70,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (
+                                    BuildContext context,
+                                    Object error,
+                                    StackTrace? stackTrace,
+                                  ) =>
+                                      Text(
+                                    _activeProfile.initials,
+                                    style: const TextStyle(
+                                      fontSize: 22,
+                                      fontWeight: FontWeight.w800,
+                                      color: KijijiTokens.inkPrimary,
+                                    ),
+                                  ),
+                                )
+                              : Text(
+                                  _activeProfile.initials,
+                                  style: const TextStyle(
+                                    fontSize: 22,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.inkPrimary,
+                                  ),
+                                )),
                     ),
                   ),
                 ),
@@ -742,7 +920,16 @@ class _EditProfilePageState extends State<EditProfilePage> {
                       vertical: 10,
                     ),
                   ),
-                  icon: const KijijiStiftIcon(StiftIconId.person, size: 16),
+                  icon: (_isUploadingPhoto && !_uploadingBanner)
+                      ? const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: KijijiTokens.accentBitcoin,
+                          ),
+                        )
+                      : const KijijiStiftIcon(StiftIconId.person, size: 16),
                   label: const Text(
                     'Upload Profile',
                     maxLines: 1,
@@ -768,7 +955,16 @@ class _EditProfilePageState extends State<EditProfilePage> {
                       vertical: 10,
                     ),
                   ),
-                  icon: const KijijiStiftIcon(StiftIconId.image, size: 16),
+                  icon: (_isUploadingPhoto && _uploadingBanner)
+                      ? const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: KijijiTokens.accentBitcoin,
+                          ),
+                        )
+                      : const KijijiStiftIcon(StiftIconId.image, size: 16),
                   label: const Text(
                     'Upload Cover',
                     maxLines: 1,
@@ -783,13 +979,13 @@ class _EditProfilePageState extends State<EditProfilePage> {
             ],
           ),
 
-          if (hasAvatarBytes || hasCoverBytes) ...<Widget>[
+          if (hasAnyAvatar || hasAnyCover) ...<Widget>[
             const SizedBox(height: 4),
             Wrap(
               spacing: 12,
               runSpacing: 2,
               children: <Widget>[
-                if (hasAvatarBytes)
+                if (hasAnyAvatar)
                   TextButton(
                     key: const Key('profile_remove_avatar_btn'),
                     onPressed: () => _clearImage(isBanner: false),
@@ -799,7 +995,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                     ),
                     child: const Text('Remove Profile'),
                   ),
-                if (hasCoverBytes)
+                if (hasAnyCover)
                   TextButton(
                     key: const Key('profile_remove_cover_btn'),
                     onPressed: () => _clearImage(isBanner: true),
@@ -911,12 +1107,27 @@ class _EditProfilePageState extends State<EditProfilePage> {
     );
   }
 
+  String? _addressRailLabel() {
+    final String? address = _activeProfile.lud16?.trim();
+    if (address == null || address.isEmpty) {
+      return null;
+    }
+    if (_activeProfile.lud16State == Lud16States.activeByoOverride) {
+      return 'External Address';
+    }
+    if (AppRuntimeFacade.isPermanentPlatformLnurlAddress(address)) {
+      return 'Permanent Kijiji Address (always yours)';
+    }
+    return 'Community Alias';
+  }
+
   Widget _buildLightningAddressCard({
     required HomeSnapshot snapshot,
     required ({String label, Color bg, Color fg, StiftIconId icon}) statusMeta,
   }) {
     final bool hasAddress =
         _activeProfile.lud16 != null && _activeProfile.lud16!.isNotEmpty;
+    final String? railLabel = _addressRailLabel();
 
     return BorderlessCard(
       key: const Key('profile_lud16_section'),
@@ -1046,6 +1257,26 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   ],
                 ),
               ),
+              if (railLabel != null)
+                Container(
+                  key: const Key('profile_lud16_rail_badge'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.surfacePaper,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    railLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                ),
               if (_activeCommunity.isMockupFallbackDomain)
                 Container(
                   key: const Key('profile_domain_label'),
@@ -1168,6 +1399,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
               controller: _shopPinController,
               focusNode: _shopPinFocus,
               obscureText: true,
+              autocorrect: false,
+              enableSuggestions: false,
               keyboardType: TextInputType.number,
               scrollPadding: _keyboardSafeScrollPadding,
               decoration: _softInputDecoration(
@@ -1270,6 +1503,96 @@ class _EditProfilePageState extends State<EditProfilePage> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _ShopPinDialog extends StatefulWidget {
+  const _ShopPinDialog();
+
+  @override
+  State<_ShopPinDialog> createState() => _ShopPinDialogState();
+}
+
+class _ShopPinDialogState extends State<_ShopPinDialog> {
+  final TextEditingController _pinController = TextEditingController();
+
+  @override
+  void dispose() {
+    _pinController.clear();
+    _pinController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      key: const Key('profile_shop_pin_dialog'),
+      backgroundColor: KijijiTokens.surfaceCardWhite,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(22),
+      ),
+      title: const Text(
+        'Enter Shop PIN',
+        style: TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.w800,
+          color: KijijiTokens.inkPrimary,
+        ),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const Text(
+            'Confirm your Shop PIN to update your shop payment address.',
+            style: TextStyle(
+              fontSize: 13,
+              height: 1.35,
+              color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const Key('profile_shop_pin_dialog_input'),
+            controller: _pinController,
+            obscureText: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            keyboardType: TextInputType.number,
+            autofocus: true,
+            decoration: InputDecoration(
+              labelText: 'Shop PIN',
+              isDense: true,
+              filled: true,
+              fillColor: KijijiTokens.surfacePaper,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
+        ],
+      ),
+      actions: <Widget>[
+        TextButton(
+          key: const Key('profile_shop_pin_dialog_cancel_btn'),
+          style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          key: const Key('profile_shop_pin_dialog_confirm_btn'),
+          style: FilledButton.styleFrom(
+            backgroundColor: KijijiTokens.accentBitcoin,
+            foregroundColor: KijijiTokens.surfaceEspresso,
+            minimumSize: const Size(44, 44),
+          ),
+          onPressed: () =>
+              Navigator.of(context).pop(_pinController.text.trim()),
+          child: const Text('Unlock'),
+        ),
+      ],
     );
   }
 }

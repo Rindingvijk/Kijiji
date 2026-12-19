@@ -22,6 +22,7 @@ import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 import 'bitcoin_amount_sheet.dart';
+import 'zap_sheet.dart';
 
 enum _ProfileOverflowAction {
   copyProfileId,
@@ -367,6 +368,10 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
       widget.onPayProfile!(profile);
       return;
     }
+    if (!profile.isShopProfile) {
+      _runCompactProfileZap(rootContext, profile).ignore();
+      return;
+    }
     showBitcoinAmountSheet(
       context: rootContext,
       mode: BitcoinAmountSheetMode.profileZap,
@@ -383,6 +388,150 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
       onStateChanged: widget.onFollowChanged,
     ).ignore();
   }
+
+  void _openCompactProfileZapFromSheet(
+    BuildContext context,
+    UserProfileModel profile,
+  ) {
+    final NavigatorState nav = Navigator.of(context);
+    final BuildContext rootContext = nav.context;
+    if (nav.canPop()) {
+      nav.pop();
+    }
+    _runCompactProfileZap(rootContext, profile).ignore();
+  }
+
+  Future<void> _runCompactProfileZap(
+    BuildContext rootContext,
+    UserProfileModel profile,
+  ) async {
+    final ({int amountSats, String comment})? picked = await showNip57ZapSheet(
+      context: rootContext,
+      snapshot: widget.facade.loadHomeSnapshot(),
+      recipientName: profile.displayName,
+      recipientInitials: profile.initials,
+      recipientPictureBytes: profile.pictureBytes,
+      recipientPictureUrl: profile.pictureUrl,
+      allowedBlossomOriginUrl: _allowedBlossomOrigin,
+      targetPreview: profile.lud16 ?? profile.handle,
+      isRestrictedPrivateChannel: false,
+    );
+    if (picked == null) {
+      return;
+    }
+    final String effectiveOrigin = widget.zapOriginScope ?? widget.zapScope;
+    WalletOperationResult res = widget.facade.sendNip57Zap(
+      recipientPubkey: profile.pubkey,
+      recipientLud16: profile.lud16 ?? profile.displayName,
+      amountSats: picked.amountSats,
+      comment: picked.comment,
+      scope: widget.zapScope,
+      originScope: effectiveOrigin,
+      relayPayoutTargetUpdatedAtUnix: profile.payoutTargetUpdatedAtUnix,
+    );
+    if (!res.success &&
+        res.requiresPayoutTargetChangeConfirmation &&
+        res.pendingConfirmTargetSha256 != null &&
+        rootContext.mounted) {
+      final String pendingHash = res.pendingConfirmTargetSha256!;
+      final bool? confirmed = await showDialog<bool>(
+        context: rootContext,
+        builder: (BuildContext dialogContext) {
+          return AlertDialog(
+            key: const Key('profile_zap_payout_change_dialog'),
+            backgroundColor: KijijiTokens.surfaceCardWhite,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(22),
+            ),
+            title: const Text(
+              'Payment address changed recently',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                color: KijijiTokens.inkPrimary,
+              ),
+            ),
+            content: Text(
+              'The payment address for ${profile.displayName} changed within the last 72 hours. Verify directly with them before sending ${formatGroupedInt(picked.amountSats)} sats.',
+              style: const TextStyle(
+                fontSize: 13.5,
+                height: 1.4,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+            actions: <Widget>[
+              TextButton(
+                key: const Key('profile_zap_payout_change_cancel_btn'),
+                style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                key: const Key('profile_zap_payout_change_confirm_btn'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: KijijiTokens.statusCaution,
+                  foregroundColor: const Color(0xFFFFFFFF),
+                  minimumSize: const Size(44, 44),
+                ),
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('Confirm & Zap'),
+              ),
+            ],
+          );
+        },
+      );
+      if (confirmed != true) {
+        return;
+      }
+      res = widget.facade.sendNip57Zap(
+        recipientPubkey: profile.pubkey,
+        recipientLud16: profile.lud16 ?? profile.displayName,
+        amountSats: picked.amountSats,
+        comment: picked.comment,
+        scope: widget.zapScope,
+        originScope: effectiveOrigin,
+        relayPayoutTargetUpdatedAtUnix: profile.payoutTargetUpdatedAtUnix,
+        confirmedTargetSha256: pendingHash,
+      );
+    }
+    if (!rootContext.mounted) {
+      return;
+    }
+    if (res.success) {
+      widget.onFollowChanged();
+    }
+    final ScaffoldMessengerState? messenger =
+        ScaffoldMessenger.maybeOf(rootContext);
+    if (messenger != null) {
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            key: Key(
+              res.success
+                  ? 'profile_zap_success_snackbar'
+                  : 'profile_zap_error_snackbar',
+            ),
+            content: Text(
+              res.success
+                  ? 'Zapped ${formatGroupedInt(picked.amountSats)} sats to ${profile.displayName}'
+                  : res.message,
+            ),
+          ),
+        );
+    }
+  }
+
+  String? get _allowedBlossomOrigin =>
+      widget.zapScope == 'PUBLIC_INTERNATIONAL'
+          ? null
+          : widget.facade.activeBlossomOriginUrl;
+
+  String? _pinnedBlossomUrl(String? rawUrl) =>
+      AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+        rawUrl,
+        allowedBlossomOriginUrl: _allowedBlossomOrigin,
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -424,6 +573,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             ? KijijiTokens.surfaceEspresso
             : Color(profile.bannerColorHex));
     final bool hasCustomBannerImage = profile.bannerBytes != null ||
+        _pinnedBlossomUrl(profile.bannerUrl) != null ||
         (profile.bannerAssetPath != null &&
             profile.bannerAssetPath!.startsWith('assets/'));
     final bool isLightCover = profile.isShopProfile && !hasCustomBannerImage;
@@ -797,6 +947,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
   }) {
     final double transitionBandHeight = largeText ? (avatarSize - 24.0) : 48.0;
     final double totalHeaderHeight = coverHeight + transitionBandHeight;
+    final String? pinnedBannerUrl = _pinnedBlossomUrl(profile.bannerUrl);
+    final String? pinnedAvatarUrl = _pinnedBlossomUrl(profile.pictureUrl);
 
     return SizedBox(
       height: totalHeaderHeight,
@@ -822,16 +974,31 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                               fit: BoxFit.cover,
                               gaplessPlayback: true,
                             )
-                          : (profile.bannerAssetPath != null &&
-                                  profile.bannerAssetPath!.startsWith('assets/')
-                              ? Opacity(
-                                  opacity: 0.25,
-                                  child: Image.asset(
-                                    profile.bannerAssetPath!,
-                                    fit: BoxFit.cover,
+                          : (pinnedBannerUrl != null
+                              ? Image.network(
+                                  pinnedBannerUrl,
+                                  key: const Key(
+                                    'public_profile_banner_network_image',
                                   ),
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (
+                                    BuildContext context,
+                                    Object error,
+                                    StackTrace? stackTrace,
+                                  ) =>
+                                      const SizedBox.shrink(),
                                 )
-                              : const SizedBox.shrink()),
+                              : (profile.bannerAssetPath != null &&
+                                      profile.bannerAssetPath!
+                                          .startsWith('assets/')
+                                  ? Opacity(
+                                      opacity: 0.25,
+                                      child: Image.asset(
+                                        profile.bannerAssetPath!,
+                                        fit: BoxFit.cover,
+                                      ),
+                                    )
+                                  : const SizedBox.shrink())),
                     ),
                     if (!isLightCover)
                       Positioned(
@@ -888,22 +1055,46 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                           fit: BoxFit.cover,
                           gaplessPlayback: true,
                         )
-                      : (profile.pictureAssetPath != null &&
-                              profile.pictureAssetPath!.startsWith('assets/')
-                          ? Image.asset(
-                              profile.pictureAssetPath!,
+                      : (pinnedAvatarUrl != null
+                          ? Image.network(
+                              pinnedAvatarUrl,
+                              key: const Key(
+                                'public_profile_avatar_network_image',
+                              ),
                               fit: BoxFit.cover,
-                            )
-                          : Center(
-                              child: Text(
-                                profile.initials,
-                                style: const TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w800,
-                                  color: KijijiTokens.inkPrimary,
+                              errorBuilder: (
+                                BuildContext context,
+                                Object error,
+                                StackTrace? stackTrace,
+                              ) =>
+                                  Center(
+                                child: Text(
+                                  profile.initials,
+                                  style: const TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.inkPrimary,
+                                  ),
                                 ),
                               ),
-                            )),
+                            )
+                          : (profile.pictureAssetPath != null &&
+                                  profile.pictureAssetPath!
+                                      .startsWith('assets/')
+                              ? Image.asset(
+                                  profile.pictureAssetPath!,
+                                  fit: BoxFit.cover,
+                                )
+                              : Center(
+                                  child: Text(
+                                    profile.initials,
+                                    style: const TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w800,
+                                      color: KijijiTokens.inkPrimary,
+                                    ),
+                                  ),
+                                ))),
                 ),
               ),
             ),
@@ -1101,6 +1292,9 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           key: const Key('public_profile_pay_btn'),
           borderRadius: BorderRadius.circular(999),
           onTap: () => _openProfilePayOrZap(context, profile),
+          onLongPress: !profile.isShopProfile
+              ? () => _openCompactProfileZapFromSheet(context, profile)
+              : null,
           child: SizedBox(
             height: 44.0,
             child: Center(

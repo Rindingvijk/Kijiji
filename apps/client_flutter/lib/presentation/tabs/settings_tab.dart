@@ -10,6 +10,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../application/screen_security_controller.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
@@ -573,6 +574,8 @@ class _AdvancedWalletSettingsCardState
   bool _expanded = false;
   bool _isShopSlot = false;
   bool _externalSwitchOn = false;
+  bool _shopPinSecurityLockHeld = false;
+  ScreenSecurityController? _pinSecurityController;
   String? _statusMessage;
   String? _statusTraceId;
   bool _statusIsError = false;
@@ -589,11 +592,33 @@ class _AdvancedWalletSettingsCardState
     if (oldWidget.facade != widget.facade) {
       _shopPinController.clear();
       _syncSlotState();
+      _syncShopPinSecurityLock();
     }
+  }
+
+  void _syncShopPinSecurityLock() {
+    final bool shouldHold = _expanded && _isShopSlot;
+    if (shouldHold && !_shopPinSecurityLockHeld) {
+      _pinSecurityController =
+          ScreenSecurityScope.readOf(context) ?? ScreenSecurityController.shared;
+      _shopPinSecurityLockHeld = true;
+      _pinSecurityController!.acquireSensitiveLock().ignore();
+    } else if (!shouldHold && _shopPinSecurityLockHeld) {
+      _releaseShopPinSecurityLock();
+    }
+  }
+
+  void _releaseShopPinSecurityLock() {
+    if (!_shopPinSecurityLockHeld) return;
+    _shopPinSecurityLockHeld = false;
+    final ScreenSecurityController? controller = _pinSecurityController;
+    _pinSecurityController = null;
+    controller?.releaseSensitiveLock().ignore();
   }
 
   @override
   void dispose() {
+    _releaseShopPinSecurityLock();
     _shopPinController.clear();
     _shopPinController.dispose();
     _externalAddressController.dispose();
@@ -626,6 +651,7 @@ class _AdvancedWalletSettingsCardState
       _statusIsError = false;
       _syncSlotState();
     });
+    _syncShopPinSecurityLock();
   }
 
   bool _verifyAndUnlockShopPinIfNeeded() {
@@ -784,12 +810,17 @@ class _AdvancedWalletSettingsCardState
         children: <Widget>[
           InkWell(
             key: const Key('settings_advanced_wallet_toggle'),
-            onTap: () => setState(() {
-              _expanded = !_expanded;
-              if (_expanded) {
-                _syncSlotState();
-              }
-            }),
+            onTap: () {
+              setState(() {
+                _expanded = !_expanded;
+                if (_expanded) {
+                  _syncSlotState();
+                } else {
+                  _shopPinController.clear();
+                }
+              });
+              _syncShopPinSecurityLock();
+            },
             borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
             child: ConstrainedBox(
               constraints: const BoxConstraints(minHeight: 52),
@@ -1025,6 +1056,8 @@ class _AdvancedWalletSettingsCardState
                       controller: _shopPinController,
                       enabled: !widget.isWebSurface,
                       obscureText: true,
+                      autocorrect: false,
+                      enableSuggestions: false,
                       keyboardType: TextInputType.number,
                       decoration: InputDecoration(
                         labelText: 'Shop Spend PIN (required)',

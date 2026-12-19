@@ -289,6 +289,7 @@ class TownsquarePostItem {
     required this.repostsCount,
     required this.zapsSats,
     this.authorPubkey,
+    this.authorPictureUrl,
     this.hasPhoto = false,
     this.photoAssetPath,
     this.discountBadge,
@@ -308,6 +309,7 @@ class TownsquarePostItem {
   final String authorName;
   final String authorInitials;
   final String? authorPubkey;
+  final String? authorPictureUrl;
   final String timestampLabel;
   final String body;
   final int repliesCount;
@@ -329,6 +331,7 @@ class TownsquarePostItem {
   TownsquarePostItem copyWith({
     int? zapsSats,
     String? authorPubkey,
+    String? authorPictureUrl,
     int? createdAtUnix,
     String? channelScope,
   }) {
@@ -338,6 +341,7 @@ class TownsquarePostItem {
       authorName: authorName,
       authorInitials: authorInitials,
       authorPubkey: authorPubkey ?? this.authorPubkey,
+      authorPictureUrl: authorPictureUrl ?? this.authorPictureUrl,
       timestampLabel: timestampLabel,
       body: body,
       repliesCount: repliesCount,
@@ -507,9 +511,11 @@ class UserProfileModel {
     this.nip05,
     this.about = '',
     this.pictureAssetPath,
+    this.pictureUrl,
     this.pictureBytes,
     this.bannerColorHex = 0xFF33251F,
     this.bannerAssetPath,
+    this.bannerUrl,
     this.bannerBytes,
     this.website,
     this.neighborhoodLabel,
@@ -532,10 +538,16 @@ class UserProfileModel {
   final String about;
   final String? pictureAssetPath;
 
+  /// Validated remote `https://` profile avatar URL from Nostr `kind: 0` (if any).
+  final String? pictureUrl;
+
   /// Volatile RAM-only EXIF-stripped profile photo bytes (wiped on lock/dispose).
   final Uint8List? pictureBytes;
   final int bannerColorHex;
   final String? bannerAssetPath;
+
+  /// Validated remote `https://` cover banner URL from Nostr `kind: 0` (if any).
+  final String? bannerUrl;
 
   /// Volatile RAM-only EXIF-stripped cover banner photo bytes (wiped on lock/dispose).
   final Uint8List? bannerBytes;
@@ -592,11 +604,15 @@ class UserProfileModel {
     String? about,
     String? pictureAssetPath,
     bool clearPictureAssetPath = false,
+    String? pictureUrl,
+    bool clearPictureUrl = false,
     Uint8List? pictureBytes,
     bool clearPictureBytes = false,
     int? bannerColorHex,
     String? bannerAssetPath,
     bool clearBannerAssetPath = false,
+    String? bannerUrl,
+    bool clearBannerUrl = false,
     Uint8List? bannerBytes,
     bool clearBannerBytes = false,
     String? website,
@@ -624,12 +640,14 @@ class UserProfileModel {
       pictureAssetPath: clearPictureAssetPath
           ? null
           : (pictureAssetPath ?? this.pictureAssetPath),
+      pictureUrl: clearPictureUrl ? null : (pictureUrl ?? this.pictureUrl),
       pictureBytes:
           clearPictureBytes ? null : (pictureBytes ?? this.pictureBytes),
       bannerColorHex: bannerColorHex ?? this.bannerColorHex,
       bannerAssetPath: clearBannerAssetPath
           ? null
           : (bannerAssetPath ?? this.bannerAssetPath),
+      bannerUrl: clearBannerUrl ? null : (bannerUrl ?? this.bannerUrl),
       bannerBytes: clearBannerBytes ? null : (bannerBytes ?? this.bannerBytes),
       website: clearWebsite ? null : (website ?? this.website),
       neighborhoodLabel: clearNeighborhoodLabel
@@ -725,6 +743,8 @@ class PrivateDmMessage {
     required this.timestampLabel,
     required this.isOutgoing,
     this.protocolLabel = 'Private · End-to-End Encrypted',
+    this.createdAtUnix,
+    this.peerPictureUrl,
   });
 
   final String id;
@@ -734,6 +754,8 @@ class PrivateDmMessage {
   final String timestampLabel;
   final bool isOutgoing;
   final String protocolLabel;
+  final int? createdAtUnix;
+  final String? peerPictureUrl;
 }
 
 /// Wallet contact book entry (neighbor or verified community merchant).
@@ -1364,4 +1386,102 @@ ParsedCommunityInviteUri? parseCommunityInviteUri(String rawInput) {
   }
 
   return null;
+}
+
+const List<String> _shortMonthLabels = <String>[
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+DateTime _unixSecondsToDateTime(int unixSec, {bool useUtc = false}) {
+  final DateTime utc =
+      DateTime.fromMillisecondsSinceEpoch(unixSec * 1000, isUtc: true);
+  return useUtc ? utc : utc.toLocal();
+}
+
+/// Zero-dependency 24-hour clock formatter (`HH:mm`, e.g. `14:32`) for DM bubbles.
+/// Never emits raw Unix epoch strings.
+String formatDmClockTime(int unixSec, {bool useUtc = false}) {
+  if (unixSec <= 0) {
+    return 'Now';
+  }
+  final DateTime dt = _unixSecondsToDateTime(unixSec, useUtc: useUtc);
+  final String hh = dt.hour.toString().padLeft(2, '0');
+  final String mm = dt.minute.toString().padLeft(2, '0');
+  return '$hh:$mm';
+}
+
+/// Zero-dependency chat date-divider label (`Today`, `Yesterday`, `Oct 14`, or `Oct 14, 2025`).
+/// Never emits raw Unix epoch strings.
+String formatDmDateDivider(
+  int unixSec, {
+  int? nowUnix,
+  bool useUtc = false,
+}) {
+  if (unixSec <= 0) {
+    return 'Today';
+  }
+  final DateTime dt = _unixSecondsToDateTime(unixSec, useUtc: useUtc);
+  final DateTime now = nowUnix != null
+      ? _unixSecondsToDateTime(nowUnix, useUtc: useUtc)
+      : (useUtc ? DateTime.now().toUtc() : DateTime.now());
+  final DateTime dayStart = DateTime.utc(dt.year, dt.month, dt.day);
+  final DateTime nowDayStart = DateTime.utc(now.year, now.month, now.day);
+  final int dayDiff = nowDayStart.difference(dayStart).inDays;
+  if (dayDiff == 0) {
+    return 'Today';
+  }
+  if (dayDiff == 1) {
+    return 'Yesterday';
+  }
+  final String month = _shortMonthLabels[dt.month - 1];
+  if (dt.year == now.year) {
+    return '$month ${dt.day}';
+  }
+  return '$month ${dt.day}, ${dt.year}';
+}
+
+/// Zero-dependency human timestamp for Townsquare posts and Wallet activities
+/// (`Just now`, `4m ago`, `2h ago`, `3d ago`, `Oct 14`, or `Oct 14, 2025`).
+/// Never emits raw Unix epoch strings.
+String formatFeedTimestamp(
+  int unixSec, {
+  int? nowUnix,
+  bool useUtc = false,
+}) {
+  if (unixSec <= 0) {
+    return 'Just now';
+  }
+  final int effectiveNowUnix =
+      nowUnix ?? (DateTime.now().millisecondsSinceEpoch ~/ 1000);
+  final int diffSec = effectiveNowUnix - unixSec;
+  if (diffSec >= -300 && diffSec < 60) {
+    return 'Just now';
+  }
+  if (diffSec >= 60 && diffSec < 3600) {
+    return '${diffSec ~/ 60}m ago';
+  }
+  if (diffSec >= 3600 && diffSec < 86400) {
+    return '${diffSec ~/ 3600}h ago';
+  }
+  if (diffSec >= 86400 && diffSec < 7 * 86400) {
+    return '${diffSec ~/ 86400}d ago';
+  }
+  final DateTime dt = _unixSecondsToDateTime(unixSec, useUtc: useUtc);
+  final DateTime now = _unixSecondsToDateTime(effectiveNowUnix, useUtc: useUtc);
+  final String month = _shortMonthLabels[dt.month - 1];
+  if (dt.year == now.year) {
+    return '$month ${dt.day}';
+  }
+  return '$month ${dt.day}, ${dt.year}';
 }

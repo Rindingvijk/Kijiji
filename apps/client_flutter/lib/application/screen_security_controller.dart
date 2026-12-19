@@ -4,10 +4,15 @@
 /// and `NIP-49` reveal surfaces) from Tier-1 `lib/core/security/native_security_channels.dart`
 /// so Presentation retains ZERO direct Tier-1 security imports (`DAG-03`).
 ///
-/// Security invariant (`SEC-M21-06` / `QA-M21-05`): when [defaultSecure] is `true`
-/// (the unconditional production default matching `MainActivity.onCreate`),
-/// [releaseSensitiveLock] NEVER calls `setFlagSecure(false)` — app-wide
-/// `FLAG_SECURE` protection stays permanently enabled.
+/// Security invariant (`SEC-M21-06` / `QA-M21-05` / Human-approved per-screen `FLAG_SECURE`):
+/// - `MainActivity.onCreate` starts fail-closed with `FLAG_SECURE = true` on cold launch.
+/// - [ScreenSecurityController] defaults to `defaultSecure = true` for standalone/unit-test
+///   safety (never emitting `setFlagSecure(false)` when `defaultSecure` is `true`).
+/// - Production `main()` configures `defaultSecure: false` with explicit ref-counted locks
+///   across cold-start bootstrap, error app, lock teardown, `KijijiLockedSessionScreen`,
+///   `KijijiOnboardingFlow`, `SovereignBackupSheet`, `PrivateDmsSheet`, DM Inbox, `Wallet`
+///   tab, Spend PIN, and Shop PIN surfaces so screenshots remain blocked on every sensitive
+///   surface while normal public/community tabs allow screenshots cleanly.
 
 import 'dart:async' show scheduleMicrotask;
 
@@ -43,7 +48,9 @@ class ScreenSecurityController extends ChangeNotifier {
 
   final ScreenSecurityTransport _transport;
 
-  /// App-wide baseline protection. When `true`, `FLAG_SECURE` is never cleared.
+  /// App-wide baseline protection. When `true` (default for standalone/unit tests),
+  /// `FLAG_SECURE` is never cleared; when `false` (production per-screen mode),
+  /// `FLAG_SECURE` is enforced whenever `_sensitiveLocks > 0`.
   final bool defaultSecure;
 
   int _sensitiveLocks = 0;
@@ -69,11 +76,11 @@ class ScreenSecurityController extends ChangeNotifier {
     });
   }
 
-  /// Asserts baseline app-wide `FLAG_SECURE` protection during startup.
+  /// Reconciles window `FLAG_SECURE` with [defaultSecure] and active sensitive locks
+  /// during startup (keeping `FLAG_SECURE` active whenever `defaultSecure` is `true`
+  /// or any sensitive surface currently holds a lock).
   Future<void> ensureDefaultProtection() async {
-    if (defaultSecure) {
-      await _transport.setFlagSecure(true);
-    }
+    await _transport.setFlagSecure(defaultSecure || _sensitiveLocks > 0);
   }
 
   /// Acquires a ref-counted sensitive-screen lock and enforces `setFlagSecure(true)`.
@@ -86,6 +93,8 @@ class ScreenSecurityController extends ChangeNotifier {
   /// Releases one sensitive-screen lock (clamped at `0`).
   ///
   /// When [defaultSecure] is `true`, NEVER emits `setFlagSecure(false)` (`SEC-M21-06`).
+  /// When [defaultSecure] is `false`, clears `FLAG_SECURE` only once all ref-counted
+  /// sensitive locks have been released (`_sensitiveLocks == 0`).
   Future<void> releaseSensitiveLock() async {
     if (_sensitiveLocks <= 0) {
       _sensitiveLocks = 0;

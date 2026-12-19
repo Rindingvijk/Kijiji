@@ -13,7 +13,7 @@
 
 use crate::queries::{
     CommunityStateDto, MarketListingDto, PrivateDmRecordDto, ProfileSlotSnapshotDto,
-    WalletSnapshotDto,
+    SyncedProfileSnapshotDto, WalletSnapshotDto,
 };
 use crate::{
     parse_relay_scope_compat, AppRuntime, OsCsprngEntropy, RuntimeCommand, RuntimeCommandResponse,
@@ -108,6 +108,7 @@ struct ProfileStateResponseJson {
     shop_profile: ProfileSlotSnapshotDto,
     active_community: CommunityStateDto,
     communities: Vec<CommunityStateDto>,
+    synced_profiles: Vec<SyncedProfileSnapshotDto>,
 }
 
 /// Read-only serialization wrapper for volatile NIP-17 private DMs query.
@@ -738,6 +739,7 @@ pub unsafe extern "C" fn pca_runtime_query_profile_state_json(
             shop_profile: snap.shop_profile,
             active_community: snap.active_community,
             communities: snap.communities,
+            synced_profiles: snap.synced_profiles,
         }) {
             Ok(payload) => json_to_cstr(payload),
             Err(_) => err_response_json(
