@@ -14,6 +14,7 @@ import '../../application/app_runtime_facade.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/stift_icon.dart';
 
 class HomeTabBody extends StatelessWidget {
   const HomeTabBody({
@@ -54,8 +55,8 @@ class HomeTabBody extends StatelessWidget {
                   ),
                   child: Row(
                     children: <Widget>[
-                      const Icon(
-                        Icons.wifi_off_outlined,
+                      const KijijiStiftIcon(
+                        StiftIconId.wifiOff,
                         size: 18,
                         color: KijijiTokens.statusCaution,
                       ),
@@ -462,8 +463,8 @@ class HomeTabBody extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 4),
-                const Icon(
-                  Icons.chevron_right,
+                const KijijiStiftIcon(
+                  StiftIconId.chevronRight,
                   size: 18,
                   color: KijijiTokens.inkMuted,
                 ),
@@ -555,8 +556,8 @@ class HomeTabBody extends StatelessWidget {
                 shape: BoxShape.circle,
               ),
               alignment: Alignment.center,
-              child: const Icon(
-                Icons.arrow_forward,
+              child: const KijijiStiftIcon(
+                StiftIconId.arrowRight,
                 size: 18,
                 color: Color(0xFFFFFFFF),
               ),

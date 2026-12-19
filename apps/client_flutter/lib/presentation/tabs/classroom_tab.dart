@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/stift_icon.dart';
 
 class ClassroomTabBody extends StatelessWidget {
   const ClassroomTabBody({
@@ -105,8 +106,8 @@ class ClassroomTabBody extends StatelessWidget {
                     shape: BoxShape.circle,
                   ),
                   alignment: Alignment.center,
-                  child: const Icon(
-                    Icons.arrow_forward,
+                  child: const KijijiStiftIcon(
+                    StiftIconId.arrowRight,
                     size: 16,
                     color: Color(0xFFFFFFFF),
                   ),
@@ -142,12 +143,12 @@ class ClassroomTabBody extends StatelessWidget {
                                   : KijijiTokens.statusCautionTint,
                           borderRadius: BorderRadius.circular(12),
                         ),
-                        child: Icon(
+                        child: KijijiStiftIcon(
                           lesson.isCompleted
-                              ? Icons.check_circle_outline
+                              ? StiftIconId.checkCircle
                               : lesson.isDripLocked
-                                  ? Icons.schedule_outlined
-                                  : Icons.play_circle_outline,
+                                  ? StiftIconId.clock
+                                  : StiftIconId.play,
                           size: 21,
                           color: lesson.isCompleted
                               ? KijijiTokens.statusPositive
@@ -211,8 +212,8 @@ class ClassroomTabBody extends StatelessWidget {
                       const SizedBox(width: 4),
                       const Padding(
                         padding: EdgeInsets.only(top: 8),
-                        child: Icon(
-                          Icons.chevron_right,
+                        child: KijijiStiftIcon(
+                          StiftIconId.chevronRight,
                           size: 18,
                           color: KijijiTokens.inkMuted,
                         ),

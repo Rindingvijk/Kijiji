@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../theme.dart';
 import 'qr_code_encoder.dart';
+import 'stift_icon.dart';
 
 class QrCodeView extends StatelessWidget {
   const QrCodeView({
@@ -104,8 +105,8 @@ class QrCodeView extends StatelessWidget {
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: <Widget>[
-              Icon(
-                Icons.copy_all_outlined,
+              KijijiStiftIcon(
+                StiftIconId.copy,
                 size: 32,
                 color: foregroundColor,
               ),

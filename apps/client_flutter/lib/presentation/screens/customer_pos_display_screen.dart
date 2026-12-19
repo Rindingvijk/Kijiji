@@ -23,6 +23,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/qr_code_view.dart';
+import '../widgets/stift_icon.dart';
 
 /// Maximum satoshis accepted for a Customer POS Display invoice (`1 BTC`).
 const int maxPosDisplaySats = maxBolt11AmountSats;
@@ -473,8 +474,8 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                                   child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: <Widget>[
-                                      Icon(
-                                        Icons.arrow_back,
+                                      KijijiStiftIcon(
+                                        StiftIconId.arrowLeft,
                                         size: 16,
                                         color: primaryInk,
                                       ),
@@ -508,8 +509,8 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: <Widget>[
-                                  const Icon(
-                                    Icons.tv_outlined,
+                                  const KijijiStiftIcon(
+                                    StiftIconId.tv,
                                     size: 15,
                                     color: KijijiTokens.accentBitcoin,
                                   ),
@@ -546,8 +547,8 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          const Icon(
-                            Icons.tv_outlined,
+                          const KijijiStiftIcon(
+                            StiftIconId.tv,
                             size: 14,
                             color: KijijiTokens.accentBitcoin,
                           ),
@@ -577,10 +578,8 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                         minWidth: 44,
                         minHeight: 44,
                       ),
-                      icon: Icon(
-                        _isDaylightMode
-                            ? Icons.dark_mode_outlined
-                            : Icons.wb_sunny_outlined,
+                      icon: KijijiStiftIcon(
+                        _isDaylightMode ? StiftIconId.moon : StiftIconId.sun,
                         size: 20,
                         color: KijijiTokens.accentBitcoin,
                       ),
@@ -630,8 +629,8 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
               child: const Column(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Icon(
-                    Icons.link_off_outlined,
+                  KijijiStiftIcon(
+                    StiftIconId.linkOff,
                     size: 44,
                     color: KijijiTokens.accentBitcoin,
                   ),
@@ -874,8 +873,8 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: <Widget>[
-                const Icon(
-                  Icons.qr_code_scanner_outlined,
+                const KijijiStiftIcon(
+                  StiftIconId.qrScan,
                   size: 19,
                   color: KijijiTokens.accentBitcoin,
                 ),
@@ -910,7 +909,10 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                         foregroundColor: const Color(0xFFFFFFFF),
                         minimumSize: const Size(48, 44),
                       ),
-                      icon: const Icon(Icons.check_circle_outline, size: 18),
+                      icon: const KijijiStiftIcon(
+                        StiftIconId.checkCircle,
+                        size: 18,
+                      ),
                       label: const Text('Simulate Payment Received'),
                     ),
                   if (widget.isPreviewMode)
@@ -974,8 +976,8 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
                   builder: (BuildContext ctx, double scale, Widget? child) {
                     return Transform.scale(scale: scale, child: child);
                   },
-                  child: const Icon(
-                    Icons.check_circle_outline,
+                  child: const KijijiStiftIcon(
+                    StiftIconId.checkCircle,
                     size: 72,
                     color: Color(0xFFFFFFFF),
                   ),

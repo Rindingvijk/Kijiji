@@ -31,6 +31,7 @@ import 'screens/wallet_contacts_sheet.dart';
 import 'theme.dart';
 import 'widgets/empty_state_sticker.dart';
 import 'widgets/master_chrome.dart';
+import 'widgets/stift_icon.dart';
 import 'widgets/tab_views.dart';
 
 class SovereignCommunityApp extends StatefulWidget {
@@ -320,7 +321,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                       }
                     }
                   },
-                  child: const Icon(Icons.add, size: 26),
+                  child: const KijijiStiftIcon(StiftIconId.plus, size: 26),
                 )
               : null,
           bottomNavigationBar: isDesktop
@@ -402,8 +403,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                           ),
                           child: Row(
                             children: <Widget>[
-                              const Icon(
-                                Icons.lock_outline,
+                              const KijijiStiftIcon(
+                                StiftIconId.padlock,
                                 size: 18,
                                 color: KijijiTokens.accentBitcoin,
                               ),
@@ -418,8 +419,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                                   ),
                                 ),
                               ),
-                              const Icon(
-                                Icons.chevron_right,
+                              const KijijiStiftIcon(
+                                StiftIconId.chevronRight,
                                 size: 18,
                                 color: KijijiTokens.inkOnEspressoMuted,
                               ),
@@ -469,10 +470,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             IconButton(
               key: const Key('hide_balance_toggle'),
               tooltip: 'Toggle Hide Balance',
-              icon: Icon(
-                _hideBalance
-                    ? Icons.visibility_off_outlined
-                    : Icons.visibility_outlined,
+              icon: KijijiStiftIcon(
+                _hideBalance ? StiftIconId.eyeOff : StiftIconId.eye,
                 color: KijijiTokens.inkOnEspresso,
                 size: 21,
               ),
@@ -486,7 +485,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             Expanded(
               child: EspressoActionPill(
                 key: const Key('home_header_send_btn'),
-                icon: Icons.arrow_upward,
+                icon: StiftIconId.arrowUp,
                 label: 'Send',
                 isPrimary: true,
                 onPressed: () => _openAmountSheet(
@@ -500,7 +499,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             Expanded(
               child: EspressoActionPill(
                 key: const Key('home_header_receive_btn'),
-                icon: Icons.arrow_downward,
+                icon: StiftIconId.arrowDown,
                 label: 'Receive',
                 onPressed: () => _openAmountSheet(
                   context,
@@ -528,8 +527,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           ),
           child: Row(
             children: <Widget>[
-              const Icon(
-                Icons.search,
+              const KijijiStiftIcon(
+                StiftIconId.search,
                 size: 18,
                 color: KijijiTokens.inkOnEspressoMuted,
               ),
@@ -726,8 +725,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
-                            Icon(
-                              Icons.chat_bubble_outline,
+                            KijijiStiftIcon(
+                              StiftIconId.chatBubble,
                               size: compact ? 18 : 17,
                               color: isDmsActive
                                   ? KijijiTokens.surfaceEspresso
@@ -875,8 +874,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          Icon(
-                            Icons.arrow_back,
+                          KijijiStiftIcon(
+                            StiftIconId.arrowLeft,
                             size: 15,
                             color: KijijiTokens.inkOnEspresso,
                           ),
@@ -900,8 +899,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
-                    Icon(
-                      Icons.lock_outline,
+                    KijijiStiftIcon(
+                      StiftIconId.padlock,
                       size: 14,
                       color: KijijiTokens.accentBitcoin,
                     ),
@@ -999,8 +998,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           ),
           child: const Row(
             children: <Widget>[
-              Icon(
-                Icons.auto_awesome_outlined,
+              KijijiStiftIcon(
+                StiftIconId.sparkle,
                 size: 16,
                 color: KijijiTokens.accentBitcoin,
               ),
@@ -1100,10 +1099,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               tooltip: _hideBalance ? 'Show balance' : 'Hide balance',
               constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
               padding: EdgeInsets.zero,
-              icon: Icon(
-                _hideBalance
-                    ? Icons.visibility_off_outlined
-                    : Icons.visibility_outlined,
+              icon: KijijiStiftIcon(
+                _hideBalance ? StiftIconId.eyeOff : StiftIconId.eye,
                 color: KijijiTokens.inkOnEspresso,
                 size: 21,
               ),
@@ -1132,7 +1129,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             Expanded(
               child: EspressoActionPill(
                 key: const Key('wallet_action_send_btn'),
-                icon: Icons.arrow_upward,
+                icon: StiftIconId.arrowUp,
                 label: 'Send',
                 isPrimary: true,
                 onPressed: () => _openAmountSheet(
@@ -1146,7 +1143,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             Expanded(
               child: EspressoActionPill(
                 key: const Key('wallet_action_receive_btn'),
-                icon: Icons.arrow_downward,
+                icon: StiftIconId.arrowDown,
                 label: 'Receive',
                 onPressed: () => _openAmountSheet(
                   context,
@@ -1158,7 +1155,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             const SizedBox(width: 8),
             EspressoActionPill(
               key: const Key('wallet_action_qr_btn'),
-              icon: Icons.qr_code_2_outlined,
+              icon: StiftIconId.qrCode,
               label: 'QR',
               onPressed: () => _openAmountSheet(
                 context,
@@ -2295,8 +2292,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               padding: const EdgeInsets.fromLTRB(16, 12, 12, 16),
               child: Row(
                 children: <Widget>[
-                  const Icon(
-                    Icons.shield_outlined,
+                  const KijijiStiftIcon(
+                    StiftIconId.shield,
                     size: 20,
                     color: KijijiTokens.accentBitcoin,
                   ),
@@ -2366,13 +2363,19 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                         Chip(
                           backgroundColor: KijijiTokens.surfaceCardWhite,
                           side: BorderSide.none,
-                          avatar: Icon(Icons.location_off_outlined, size: 16),
+                          avatar: KijijiStiftIcon(
+                            StiftIconId.locationOff,
+                            size: 16,
+                          ),
                           label: Text('Location Never Tracked'),
                         ),
                         Chip(
                           backgroundColor: KijijiTokens.surfaceCardWhite,
                           side: BorderSide.none,
-                          avatar: Icon(Icons.shield_outlined, size: 16),
+                          avatar: KijijiStiftIcon(
+                            StiftIconId.shield,
+                            size: 16,
+                          ),
                           label: Text('Zero Browser Wallet Seeds'),
                         ),
                       ],

@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
+import '../widgets/stift_icon.dart';
 
 Future<void> showClassroomLessonSheet({
   required BuildContext context,
@@ -210,10 +211,10 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                                 ),
                                 child: Row(
                                   children: <Widget>[
-                                    Icon(
+                                    KijijiStiftIcon(
                                       _selectedChoice == i
-                                          ? Icons.radio_button_checked
-                                          : Icons.radio_button_off,
+                                          ? StiftIconId.radioChecked
+                                          : StiftIconId.radioOff,
                                       size: 18,
                                       color: KijijiTokens.surfaceEspresso,
                                     ),

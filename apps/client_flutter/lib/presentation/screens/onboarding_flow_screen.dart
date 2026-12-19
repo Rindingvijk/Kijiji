@@ -21,6 +21,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../theme.dart';
+import '../widgets/stift_icon.dart';
 
 /// Optional QR scanner hook returning a raw `nostr+community://` or `wss://` URI string.
 typedef OnboardingQrScanner = Future<String?> Function();
@@ -382,8 +383,8 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
       ),
       child: const Row(
         children: <Widget>[
-          Icon(
-            Icons.shield_outlined,
+          KijijiStiftIcon(
+            StiftIconId.shield,
             size: 18,
             color: KijijiTokens.statusPositive,
           ),
@@ -547,17 +548,17 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               _WelcomeFeatureRow(
-                icon: Icons.verified_user_outlined,
+                icon: StiftIconId.userShield,
                 text: 'Keys stay strictly on your phone — never on our servers.',
               ),
               SizedBox(height: 10),
               _WelcomeFeatureRow(
-                icon: Icons.location_off_outlined,
+                icon: StiftIconId.locationOff,
                 text: 'Private by design — zero location tracking.',
               ),
               SizedBox(height: 10),
               _WelcomeFeatureRow(
-                icon: Icons.storefront_outlined,
+                icon: StiftIconId.marketStall,
                 text: 'Trade locally with neighbors, shops, and learning circles.',
               ),
             ],
@@ -671,8 +672,8 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                   ),
                   child: Row(
                     children: <Widget>[
-                      const Icon(
-                        Icons.error_outline,
+                      const KijijiStiftIcon(
+                        StiftIconId.alertCircle,
                         size: 18,
                         color: KijijiTokens.statusDanger,
                       ),
@@ -759,7 +760,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
             ),
           ),
           onPressed: _isBusy ? null : () => _handleScanQrTap().ignore(),
-          icon: const Icon(Icons.qr_code_scanner_outlined, size: 20),
+          icon: const KijijiStiftIcon(StiftIconId.qrScan, size: 20),
           label: const Text(
             'Scan In-Person QR',
             style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
@@ -782,7 +783,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                     _showManualJoinFields = true;
                     _joinError = null;
                   }),
-          icon: const Icon(Icons.vpn_key_outlined, size: 19),
+          icon: const KijijiStiftIcon(StiftIconId.key, size: 19),
           label: const Text(
             'Enter Invite Code',
             style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
@@ -896,10 +897,10 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
       ),
       child: Row(
         children: <Widget>[
-          Icon(
+          KijijiStiftIcon(
             _joinErrorIsOffline
-                ? Icons.wifi_off_outlined
-                : Icons.error_outline,
+                ? StiftIconId.wifiOff
+                : StiftIconId.alertCircle,
             size: 18,
             color: _joinErrorIsOffline
                 ? KijijiTokens.statusCaution
@@ -946,8 +947,8 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                   color: KijijiTokens.surfaceSunGold,
                   borderRadius: BorderRadius.circular(14),
                 ),
-                child: const Icon(
-                  Icons.groups_outlined,
+                child: const KijijiStiftIcon(
+                  StiftIconId.people,
                   size: 22,
                   color: KijijiTokens.inkPrimary,
                 ),
@@ -999,26 +1000,26 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
             runSpacing: 8,
             children: <Widget>[
               _PreviewMetaChip(
-                icon: Icons.people_outline,
+                icon: StiftIconId.people,
                 label: '${formatGroupedInt(card.approxMemberCount)} members',
               ),
               _PreviewMetaChip(
-                icon: Icons.storefront_outlined,
+                icon: StiftIconId.marketStall,
                 label: '${formatGroupedInt(card.verifiedMerchantCount)} shops',
               ),
               _PreviewMetaChip(
-                icon: Icons.payments_outlined,
+                icon: StiftIconId.banknote,
                 label: card.localCurrency,
               ),
               if (card.supportedLanguages.isNotEmpty)
                 _PreviewMetaChip(
-                  icon: Icons.translate_outlined,
+                  icon: StiftIconId.translate,
                   label: card.supportedLanguages.join(', ').toUpperCase(),
                 ),
               if (card.hasPublicClassroomPreview ||
                   card.publicClassroomPreviewRefs.isNotEmpty)
                 const _PreviewMetaChip(
-                  icon: Icons.school_outlined,
+                  icon: StiftIconId.graduationCap,
                   label: 'Public lessons available',
                 ),
             ],
@@ -1290,7 +1291,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
 class _WelcomeFeatureRow extends StatelessWidget {
   const _WelcomeFeatureRow({required this.icon, required this.text});
 
-  final IconData icon;
+  final StiftIconId icon;
   final String text;
 
   @override
@@ -1298,7 +1299,7 @@ class _WelcomeFeatureRow extends StatelessWidget {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Icon(icon, size: 20, color: KijijiTokens.accentBitcoin),
+        KijijiStiftIcon(icon, size: 20, color: KijijiTokens.accentBitcoin),
         const SizedBox(width: 10),
         Expanded(
           child: Text(
@@ -1318,7 +1319,7 @@ class _WelcomeFeatureRow extends StatelessWidget {
 class _PreviewMetaChip extends StatelessWidget {
   const _PreviewMetaChip({required this.icon, required this.label});
 
-  final IconData icon;
+  final StiftIconId icon;
   final String label;
 
   @override
@@ -1332,7 +1333,7 @@ class _PreviewMetaChip extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          Icon(icon, size: 15, color: KijijiTokens.inkSecondary),
+          KijijiStiftIcon(icon, size: 15, color: KijijiTokens.inkSecondary),
           const SizedBox(width: 5),
           Flexible(
             child: Text(

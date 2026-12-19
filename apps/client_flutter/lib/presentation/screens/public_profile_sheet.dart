@@ -20,6 +20,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
+import '../widgets/stift_icon.dart';
 import 'bitcoin_amount_sheet.dart';
 
 enum _ProfileOverflowAction {
@@ -659,7 +660,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
               alignment: AlignmentDirectional.centerStart,
               child: _buildOverlayCircleButton(
                 key: const Key('public_profile_back_btn'),
-                icon: Icons.arrow_back,
+                icon: StiftIconId.arrowLeft,
                 tooltip: backLabel,
                 semanticLabel: backLabel,
                 onPressed: () => _handleBackPressed(context),
@@ -704,8 +705,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 _buildOverlayCircleButton(
                   key: const Key('public_profile_expand_btn'),
                   icon: isFullScreen
-                      ? Icons.close_fullscreen_outlined
-                      : Icons.open_in_full_outlined,
+                      ? StiftIconId.collapse
+                      : StiftIconId.expand,
                   tooltip: expandLabel,
                   semanticLabel: expandLabel,
                   onPressed: () => _toggleFullScreen(context),
@@ -714,7 +715,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                   const SizedBox(width: 4),
                   _buildOverlayCircleButton(
                     key: const Key('public_profile_close_btn'),
-                    icon: Icons.close,
+                    icon: StiftIconId.close,
                     iconSize: 19.0,
                     tooltip: 'Close',
                     semanticLabel: 'Close',
@@ -736,7 +737,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
 
   Widget _buildOverlayCircleButton({
     required Key key,
-    required IconData icon,
+    required StiftIconId icon,
     required String tooltip,
     required String semanticLabel,
     required VoidCallback onPressed,
@@ -767,7 +768,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                     shape: BoxShape.circle,
                     boxShadow: KijijiTokens.cardShadow,
                   ),
-                  child: Icon(
+                  child: KijijiStiftIcon(
                     icon,
                     size: iconSize,
                     color: KijijiTokens.surfaceEspresso,
@@ -993,8 +994,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
                     if (!compact && isFollowing) ...<Widget>[
-                      const Icon(
-                        Icons.check,
+                      const KijijiStiftIcon(
+                        StiftIconId.check,
                         size: 13,
                         color: KijijiTokens.statusPositive,
                       ),
@@ -1066,8 +1067,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                       width: 1.0,
                     ),
                   ),
-                  child: Icon(
-                    Icons.mail_outline,
+                  child: KijijiStiftIcon(
+                    StiftIconId.mail,
                     size: compact ? 17.0 : 18.0,
                     color: KijijiTokens.surfaceEspresso,
                   ),
@@ -1121,8 +1122,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      Icon(
-                        Icons.bolt,
+                      KijijiStiftIcon(
+                        StiftIconId.bolt,
                         size: compact ? 14.0 : 15.0,
                         color: KijijiTokens.surfaceEspresso,
                       ),
@@ -1183,8 +1184,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                Icon(
-                  Icons.copy_outlined,
+                KijijiStiftIcon(
+                  StiftIconId.copy,
                   size: 18,
                   color: KijijiTokens.inkPrimary,
                 ),
@@ -1211,8 +1212,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                Icon(
-                  Icons.flag_outlined,
+                KijijiStiftIcon(
+                  StiftIconId.flag,
                   size: 18,
                   color: KijijiTokens.statusDanger,
                 ),
@@ -1248,8 +1249,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                   width: 1.0,
                 ),
               ),
-              child: const Icon(
-                Icons.more_horiz,
+              child: const KijijiStiftIcon(
+                StiftIconId.more,
                 size: 18,
                 color: KijijiTokens.surfaceEspresso,
               ),
@@ -1289,8 +1290,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               if (profile.isShopProfile) ...<Widget>[
-                const Icon(
-                  Icons.verified_outlined,
+                const KijijiStiftIcon(
+                  StiftIconId.verified,
                   size: 13,
                   color: KijijiTokens.surfaceEspresso,
                 ),
@@ -1342,8 +1343,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              const Icon(
-                Icons.location_city_outlined,
+              const KijijiStiftIcon(
+                StiftIconId.city,
                 size: 13,
                 color: KijijiTokens.inkMuted,
               ),
@@ -1400,8 +1401,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
-                            const Icon(
-                              Icons.bolt,
+                            const KijijiStiftIcon(
+                              StiftIconId.bolt,
                               size: 13,
                               color: KijijiTokens.accentBitcoin,
                             ),
@@ -1421,10 +1422,10 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                               ),
                             ),
                             const SizedBox(width: 4),
-                            Icon(
+                            KijijiStiftIcon(
                               _copiedLud16
-                                  ? Icons.check_circle_outline
-                                  : Icons.copy_outlined,
+                                  ? StiftIconId.checkCircle
+                                  : StiftIconId.copy,
                               size: 12,
                               color: _copiedLud16
                                   ? KijijiTokens.statusPositive
@@ -1456,8 +1457,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         ),
         child: const Row(
           children: <Widget>[
-            Icon(
-              Icons.gpp_maybe_outlined,
+            KijijiStiftIcon(
+              StiftIconId.shieldAlert,
               size: 16,
               color: KijijiTokens.statusCaution,
             ),
@@ -1491,8 +1492,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         ),
         child: Row(
           children: <Widget>[
-            const Icon(
-              Icons.error_outline,
+            const KijijiStiftIcon(
+              StiftIconId.alertCircle,
               size: 16,
               color: KijijiTokens.statusDanger,
             ),
@@ -1551,8 +1552,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         ),
         child: const Row(
           children: <Widget>[
-            Icon(
-              Icons.hourglass_empty_outlined,
+            KijijiStiftIcon(
+              StiftIconId.hourglass,
               size: 16,
               color: KijijiTokens.statusCaution,
             ),
@@ -1596,10 +1597,10 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             ),
             child: Row(
               children: <Widget>[
-                Icon(
+                KijijiStiftIcon(
                   linkedProfile.isShopProfile
-                      ? Icons.storefront_outlined
-                      : Icons.person_outline,
+                      ? StiftIconId.marketStall
+                      : StiftIconId.person,
                   size: 17,
                   color: KijijiTokens.surfaceEspresso,
                 ),
@@ -1631,8 +1632,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                   ),
                 ),
                 const SizedBox(width: 4),
-                const Icon(
-                  Icons.chevron_right,
+                const KijijiStiftIcon(
+                  StiftIconId.chevronRight,
                   size: 18,
                   color: KijijiTokens.surfaceEspresso,
                 ),

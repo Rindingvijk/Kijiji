@@ -29,7 +29,7 @@ import 'package:project_communty_app/presentation/app_shell.dart';
 import 'package:project_communty_app/presentation/screens/public_profile_sheet.dart';
 import 'package:project_communty_app/presentation/theme.dart';
 import 'package:project_communty_app/presentation/widgets/master_chrome.dart';
-import 'package:project_communty_app/presentation/widgets/rain_cloud_icon.dart';
+import 'package:project_communty_app/presentation/widgets/stift_icon.dart';
 
 void main() {
   group('Finetune Round 3 — Calm Public Profile & Slide-to-Full-Screen', () {
@@ -660,9 +660,9 @@ void main() {
         'partly_cloudy',
       ]) {
         expect(
-          weatherIconForCode(code),
-          equals(Icons.cloud_outlined),
-          reason: 'weatherIconForCode("$code") must map to cloud_outlined',
+          weatherStiftIconForCode(code),
+          equals(StiftIconId.cloud),
+          reason: 'weatherStiftIconForCode("$code") must map to cloud',
         );
         expect(
           weatherConditionLabel(code),
@@ -670,8 +670,8 @@ void main() {
           reason: 'weatherConditionLabel("$code") must map to Cloudy',
         );
         final Widget w = buildWeatherIconWidget(code);
-        expect(w, isA<Icon>());
-        expect((w as Icon).icon, equals(Icons.cloud_outlined));
+        expect(w, isA<KijijiStiftIcon>());
+        expect((w as KijijiStiftIcon).icon, equals(StiftIconId.cloud));
       }
 
       // Clear-night delimiter variants
@@ -682,9 +682,9 @@ void main() {
         'clear_night',
       ]) {
         expect(
-          weatherIconForCode(code),
-          equals(Icons.nights_stay_outlined),
-          reason: 'weatherIconForCode("$code") must map to nights_stay_outlined',
+          weatherStiftIconForCode(code),
+          equals(StiftIconId.moon),
+          reason: 'weatherStiftIconForCode("$code") must map to moon',
         );
         expect(
           weatherConditionLabel(code),
@@ -692,16 +692,18 @@ void main() {
           reason: 'weatherConditionLabel("$code") must map to Clear night',
         );
         final Widget w = buildWeatherIconWidget(code);
-        expect(w, isA<Icon>());
-        expect((w as Icon).icon, equals(Icons.nights_stay_outlined));
+        expect(w, isA<KijijiStiftIcon>());
+        expect((w as KijijiStiftIcon).icon, equals(StiftIconId.moon));
       }
 
       // Canonical weather codes remain intact
-      expect(weatherIconForCode('sunny'), equals(Icons.wb_sunny_outlined));
+      expect(weatherStiftIconForCode('sunny'), equals(StiftIconId.sun));
       expect(weatherConditionLabel('clear'), equals('Sunny'));
-      expect(weatherIconForCode('storm'), equals(Icons.thunderstorm_outlined));
+      expect(weatherStiftIconForCode('storm'), equals(StiftIconId.storm));
       expect(weatherConditionLabel('thunderstorm'), equals('Stormy'));
-      expect(buildWeatherIconWidget('rainy'), isA<RainCloudIcon>());
+      final Widget rainWidget = buildWeatherIconWidget('rainy');
+      expect(rainWidget, isA<KijijiStiftIcon>());
+      expect((rainWidget as KijijiStiftIcon).icon, equals(StiftIconId.rain));
       expect(weatherConditionLabel('showers'), equals('Rainy'));
     });
 

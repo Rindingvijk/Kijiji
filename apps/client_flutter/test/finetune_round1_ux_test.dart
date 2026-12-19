@@ -9,8 +9,8 @@ import 'package:project_communty_app/presentation/screens/bitcoin_amount_sheet.d
 import 'package:project_communty_app/presentation/screens/customer_pos_display_screen.dart';
 import 'package:project_communty_app/presentation/theme.dart';
 import 'package:project_communty_app/presentation/widgets/master_chrome.dart';
-import 'package:project_communty_app/presentation/widgets/rain_cloud_icon.dart';
 import 'package:project_communty_app/presentation/widgets/rounded_sheet.dart';
+import 'package:project_communty_app/presentation/widgets/stift_icon.dart';
 
 Uint8List _u32Be(int v) {
   final Uint8List out = Uint8List(4);
@@ -196,7 +196,7 @@ void main() {
   });
 
   testWidgets(
-      '2. All 5 weather icons (rainy uses RainCloudIcon, never water_drop_outlined) + 5s temperature reveal & auto-revert',
+      '2. All 5 weather stift icons (rainy uses StiftIconId.rain, never water_drop_outlined) + 5s temperature reveal & auto-revert',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
@@ -205,21 +205,24 @@ void main() {
 
     // Verify all 5 canonical weather vector widgets
     expect(
-      (buildWeatherIconWidget('sunny') as Icon).icon,
-      Icons.wb_sunny_outlined,
+      (buildWeatherIconWidget('sunny') as KijijiStiftIcon).icon,
+      StiftIconId.sun,
     );
     expect(
-      (buildWeatherIconWidget('cloudy') as Icon).icon,
-      Icons.cloud_outlined,
-    );
-    expect(buildWeatherIconWidget('rainy'), isA<RainCloudIcon>());
-    expect(
-      (buildWeatherIconWidget('clear_night') as Icon).icon,
-      Icons.nights_stay_outlined,
+      (buildWeatherIconWidget('cloudy') as KijijiStiftIcon).icon,
+      StiftIconId.cloud,
     );
     expect(
-      (buildWeatherIconWidget('storm') as Icon).icon,
-      Icons.thunderstorm_outlined,
+      (buildWeatherIconWidget('rainy') as KijijiStiftIcon).icon,
+      StiftIconId.rain,
+    );
+    expect(
+      (buildWeatherIconWidget('clear_night') as KijijiStiftIcon).icon,
+      StiftIconId.moon,
+    );
+    expect(
+      (buildWeatherIconWidget('storm') as KijijiStiftIcon).icon,
+      StiftIconId.storm,
     );
 
     final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
@@ -229,8 +232,13 @@ void main() {
     await tester.pumpWidget(SovereignCommunityApp(facade: facade));
     await tester.pumpAndSettle();
 
-    // Default rainy shows RainCloudIcon (never water_drop_outlined)
-    expect(find.byType(RainCloudIcon), findsOneWidget);
+    // Default rainy shows StiftIconId.rain (never water_drop_outlined)
+    expect(
+      tester
+          .widget<KijijiStiftIcon>(find.byKey(const Key('header_weather_icon')))
+          .icon,
+      StiftIconId.rain,
+    );
     expect(find.byIcon(Icons.water_drop_outlined), findsNothing);
     expect(find.byKey(const Key('header_weather_temp')), findsNothing);
 
@@ -245,11 +253,16 @@ void main() {
     );
     expect(tempDir.textDirection, TextDirection.ltr);
 
-    // Automatically reverts to RainCloudIcon after 5 seconds!
+    // Automatically reverts to StiftIconId.rain after 5 seconds!
     await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('header_weather_temp')), findsNothing);
-    expect(find.byType(RainCloudIcon), findsOneWidget);
+    expect(
+      tester
+          .widget<KijijiStiftIcon>(find.byKey(const Key('header_weather_icon')))
+          .icon,
+      StiftIconId.rain,
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -1392,7 +1405,10 @@ void main() {
     expect(
       find.descendant(
         of: find.byKey(const Key('bookmark_post_ts_discount_1')),
-        matching: find.byIcon(Icons.bookmark),
+        matching: find.byWidgetPredicate(
+          (Widget w) =>
+              w is KijijiStiftIcon && w.icon == StiftIconId.bookmarkCheck,
+        ),
       ),
       findsOneWidget,
     );
@@ -1460,7 +1476,9 @@ void main() {
     expect(
       find.descendant(
         of: find.byKey(const Key('bookmark_post_ts_discount_1')),
-        matching: find.byIcon(Icons.bookmark_border),
+        matching: find.byWidgetPredicate(
+          (Widget w) => w is KijijiStiftIcon && w.icon == StiftIconId.bookmark,
+        ),
       ),
       findsOneWidget,
     );

@@ -3,9 +3,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:project_communty_app/application/app_runtime_facade.dart';
 import 'package:project_communty_app/presentation/app_shell.dart';
 import 'package:project_communty_app/presentation/theme.dart';
-import 'package:project_communty_app/presentation/widgets/handsaw_icon.dart';
 import 'package:project_communty_app/presentation/widgets/master_chrome.dart';
-import 'package:project_communty_app/presentation/widgets/rain_cloud_icon.dart';
+import 'package:project_communty_app/presentation/widgets/stift_icon.dart';
 
 void main() {
   const List<String> allSevenTabs = <String>[
@@ -97,9 +96,10 @@ void main() {
       );
       expect(headerBox.color, KijijiTokens.surfaceEspresso);
 
-      final RainCloudIcon weatherIcon = tester.widget<RainCloudIcon>(
+      final KijijiStiftIcon weatherIcon = tester.widget<KijijiStiftIcon>(
         find.byKey(const Key('header_weather_icon')),
       );
+      expect(weatherIcon.icon, StiftIconId.rain);
       expect(weatherIcon.color, KijijiTokens.accentBitcoin);
 
       expect(find.byKey(const Key('header_notifications_btn')), findsOneWidget);
@@ -130,7 +130,7 @@ void main() {
   });
 
   testWidgets(
-      'Active dock medallion renders #1E1512 dark espresso outlined icon on #F7931A (never white) & Workshop uses HandsawIcon CustomPaint',
+      'Active dock medallion renders #1E1512 dark espresso stift icon on #F7931A (never white) & Workshop uses canonical KijijiStiftIcon CustomPaint',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
@@ -152,39 +152,50 @@ void main() {
     expect(homeDec.color, KijijiTokens.accentBitcoin);
     expect(homeDec.shape, BoxShape.circle);
 
-    final Icon homeActiveIcon = tester.widget<Icon>(
-      find.descendant(of: homeMedallionFinder, matching: find.byType(Icon)),
+    final KijijiStiftIcon homeActiveIcon = tester.widget<KijijiStiftIcon>(
+      find.descendant(
+        of: homeMedallionFinder,
+        matching: find.byType(KijijiStiftIcon),
+      ),
     );
+    expect(homeActiveIcon.icon, StiftIconId.house);
     expect(homeActiveIcon.color, KijijiTokens.surfaceEspresso);
     expect(homeActiveIcon.color, isNot(Colors.white));
 
-    // Verify Workshop dock tab uses custom HandsawIcon + CustomPaint
+    // Verify Workshop dock tab uses canonical KijijiStiftIcon + CustomPaint
     final Finder workshopTabFinder = find.byKey(const Key('dock_tab_workshop'));
+    final Finder workshopIconFinder = find.descendant(
+      of: workshopTabFinder,
+      matching: find.byType(KijijiStiftIcon),
+    );
+    expect(workshopIconFinder, findsOneWidget);
     expect(
-      find.descendant(of: workshopTabFinder, matching: find.byType(HandsawIcon)),
-      findsOneWidget,
+      tester.widget<KijijiStiftIcon>(workshopIconFinder).icon,
+      kWorkshopTabStiftIcon,
     );
     expect(
       find.descendant(
-        of: find.byType(HandsawIcon),
+        of: workshopIconFinder,
         matching: find.byType(CustomPaint),
       ),
       findsOneWidget,
     );
 
-    // Activate Workshop and assert active medallion uses #1E1512 HandsawIcon on #F7931A
+    // Activate Workshop and assert active medallion uses #1E1512 KijijiStiftIcon on #F7931A
     await tester.tap(workshopTabFinder);
     await tester.pumpAndSettle();
     final Finder workshopMedallionFinder =
         find.byKey(const Key('dock_active_medallion_workshop'));
     expect(workshopMedallionFinder, findsOneWidget);
-    final HandsawIcon activeSaw = tester.widget<HandsawIcon>(
+    final KijijiStiftIcon activeWorkshopIcon = tester.widget<KijijiStiftIcon>(
       find.descendant(
         of: workshopMedallionFinder,
-        matching: find.byType(HandsawIcon),
+        matching: find.byType(KijijiStiftIcon),
       ),
     );
-    expect(activeSaw.color, KijijiTokens.surfaceEspresso);
+    expect(activeWorkshopIcon.icon, kWorkshopTabStiftIcon);
+    expect(activeWorkshopIcon.color, KijijiTokens.surfaceEspresso);
+    expect(activeWorkshopIcon.color, isNot(Colors.white));
 
     // Quick prompt in Workshop header populates SEC-EXP-03 plain-text AI answer
     await tester.tap(find.byKey(const Key('workshop_prompt_How do sats work?')));
@@ -222,8 +233,13 @@ void main() {
       findsOneWidget,
     );
 
-    // Vector Icons.bolt_outlined present; ZERO emoji lightning bolts
-    expect(find.byIcon(Icons.bolt_outlined), findsWidgets);
+    // Vector KijijiStiftIcon(StiftIconId.bolt) present; ZERO emoji lightning bolts
+    expect(
+      find.byWidgetPredicate(
+        (Widget w) => w is KijijiStiftIcon && w.icon == StiftIconId.bolt,
+      ),
+      findsWidgets,
+    );
     expect(find.textContaining('⚡'), findsNothing);
 
     // Scroll to verify Event & Article cards
@@ -405,16 +421,18 @@ void main() {
     );
   });
 
-  test('weatherIconForCode & buildWeatherIconWidget map all 5 canonical weather conditions cleanly', () {
-    expect(weatherIconForCode('sunny'), Icons.wb_sunny_outlined);
-    expect(weatherIconForCode('partly_cloudy'), Icons.cloud_outlined);
-    expect(weatherIconForCode('cloudy'), Icons.cloud_outlined);
-    expect(weatherIconForCode('overcast'), Icons.cloud_outlined);
-    expect(weatherIconForCode('cloudy'), isNot(Icons.cloudy_snowing));
-    expect(weatherIconForCode('rainy'), isNot(Icons.water_drop_outlined));
-    expect(buildWeatherIconWidget('rainy'), isA<RainCloudIcon>());
-    expect(weatherIconForCode('storm'), Icons.thunderstorm_outlined);
-    expect(weatherIconForCode('clear_night'), Icons.nights_stay_outlined);
+  test('weatherStiftIconForCode & buildWeatherIconWidget map all 5 canonical weather conditions cleanly', () {
+    expect(weatherStiftIconForCode('sunny'), StiftIconId.sun);
+    expect(weatherStiftIconForCode('partly_cloudy'), StiftIconId.cloud);
+    expect(weatherStiftIconForCode('cloudy'), StiftIconId.cloud);
+    expect(weatherStiftIconForCode('overcast'), StiftIconId.cloud);
+    expect(weatherStiftIconForCode('cloudy'), isNot(StiftIconId.rain));
+    expect(weatherStiftIconForCode('rainy'), StiftIconId.rain);
+    final Widget rainWidget = buildWeatherIconWidget('rainy');
+    expect(rainWidget, isA<KijijiStiftIcon>());
+    expect((rainWidget as KijijiStiftIcon).icon, StiftIconId.rain);
+    expect(weatherStiftIconForCode('storm'), StiftIconId.storm);
+    expect(weatherStiftIconForCode('clear_night'), StiftIconId.moon);
   });
 
   test('FakeAppRuntimeFacade emits canonical ErrorCodes for malformed invoice & insufficient balance', () {

@@ -2,7 +2,8 @@
 
 > **Status:** Living Master-Shell Design Standard (v2.1 — Neutral Kijiji Platform + Milestone 2 Surfaces)  
 > **Platform Identity:** **Kijiji** (`org.kijiji.community` — Neutral, multi-community circular-economy platform via Nostr Relays; *Bitcoin Babies · Kimbo, Ruiru* is Community #1)  
-> **Logo Asset:** `moodboard/Logo/kijiji_combined_v2.jpeg` (Stitch asset `kijiji_combined_v2.jpeg`)  
+> **Logo Asset (canonical, only):** `moodboard/Logo/kijiji_combined_v2.jpeg` — hand-lettered lowercase "kijiji" wordmark with doodle crown (sprout, house with chimney smoke, smiley, Bitcoin coin, graduation cap) in bold `#1E1512` marker ink on a white die-cut sticker, on Kijiji Mustard (`#E5B22D`). Never redraw, recolor, or replace it with a generic emblem.  
+> **Icon Set (canonical):** Hand-drawn **"stift" (marker) icons** — `moodboard/icons/svg-stift/*.svg` (filled vector shapes, variable stroke ~2.6–4.6 on a 48×48 grid, tapered ends, slight hand wobble). `svg-lijn/` is a fallback only.  
 > **Core Principle:** Every screen shares **one exact App Shell** (Adaptive Espresso Header + Borderless Card Grammar + 7-Tab Outlined Cappuccino Dock). Zero per-screen style drift, zero black card outlines, zero emoji action bars, zero AI-slop. *(Note: Typography and custom icon refinements are actively explored in Stitch before syncing back to `apps/client_flutter`.)*
 
 ---
@@ -27,17 +28,19 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
 
 ### B. Unified 7-Tab Floating Cappuccino Dock (`#E2D2BE`)
 - **Container:** Detached rounded pill capsule (`h-16`, `rounded-full`, `bg-[#E2D2BE]`), **ZERO black outline**, soft warm shadow (`0 8px 24px rgba(30,21,18,0.14)`), inset `12px` left/right and `18px` bottom (`366px` wide inside `390px` viewport; scales cleanly down to `320×640` with `0px` horizontal overflow).
-- **Fixed 7-Tab Order & Outlined Icons (`Material Symbols Outlined`, `FILL 0`, `wght 450` — uniform open-line weight):**
-  1. **Home** — `home`
-  2. **Market** — `storefront`
-  3. **Classroom** — `school`
-  4. **Townsquare** — `campaign` *(open outlined megaphone)*
-  5. **Workshop** — `carpenter` / custom open 24px handsaw SVG *(open outlined hand saw with clear teeth & D-handle)*
-  6. **Wallet** — `account_balance_wallet` *(sovereign non-custodial wallet for **all** members)*
-  7. **Settings** — `settings`
+- **Fixed 7-Tab Order & Hand-Drawn Stift Icons (`moodboard/icons/svg-stift/`, `fill="currentColor"`):**
+  1. **Home** — `house.svg`
+  2. **Market** — `market-stall.svg`
+  3. **Classroom** — `graduation-cap.svg`
+  4. **Townsquare** — `megaphone.svg`
+  5. **Workshop** — `wrench.svg`
+  6. **Wallet** — `bitcoin.svg` *(sovereign non-custodial wallet for **all** members)*
+  7. **Settings** — `gear.svg`
+  - **Utility glyphs:** Notifications → `bell.svg`, QR scan / photo → `camera.svg`, Backup / security / locked states → `padlock.svg`.
+  - **Gap list (to draw in the same stift style before code sync):** wallet, send/receive arrows, chat bubble, repost, zap/bolt, bookmark, search, plus/add, back arrow, close, weather (sun/rain/storm), compass, key, QR code. Until drawn, Material Symbols Outlined (`wght 600`, rounded) is the stopgap.
 - **Strict Icon Color Invariant:**
-  - **Inactive tabs:** `#261A16` outlined (`21px`).
-  - **Active tab:** Circular `#F7931A` Bitcoin-Orange medallion (`48×48px`, rising `-16px` above the top rim with subtle drop shadow) containing a **`#1E1512` Deep Espresso OUTLINED (`FILL 0`) icon (`23px`)**. **NEVER white on orange, NEVER solid filled!**
+  - **Inactive tabs:** `#261A16` stift icon (`24px`).
+  - **Active tab:** Circular `#F7931A` Bitcoin-Orange medallion (`48×48px`, rising `-16px` above the top rim with subtle drop shadow) containing a **`#1E1512` Deep Espresso stift icon (`26px`)**. **NEVER white on orange!**
 
 ### C. Consistent Creation FAB (`+`)
 - On tabs where members publish (**Market** → Add Product, **Townsquare** → New Note/Event/Discount), show the exact same circular `#F7931A` Floating Action Button (`52×52px`, `#1E1512` outlined `add` icon, soft shadow, `bottom-[96px] right-4`, zero black border).
@@ -54,6 +57,7 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
 | `surfaceEspressoElevated` | `#33251F` | Secondary buttons & inputs inside Espresso headers |
 | `surfacePaper` | `#F7F1E8` | Main app canvas (Warm Daylight Paper) & `inkOnEspresso` |
 | `surfaceCardWhite` | `#FFFFFF` | All standard rounded cards & QR quiet zone (`>= 16px` padding, `#1E1512` modules) |
+| `brandMustard` | `#E5B22D` | **Kijiji brand canvas** sampled from the logo & sticker moodboard — landing page hero/feature bands, logo backdrop, splash screen. `#1E1512` ink only (~9:1 AAA). |
 | `surfaceSunGold` | `#F9C53D` | Accent tiles (`My Shop · POS`, `Backup`, `Visitor` banner, `Paid` celebration, `Builder` stamps) + **Landing Page Hero/Highlight canvas** |
 | `surfaceEditorialTint` | `#FDFBF7` | Subtle matte backgrounds behind editorial thumbnails & long-form excerpts |
 | `surfaceCappuccino` | `#E2D2BE` | Floating 7-tab navigation capsule & secondary/provenance pills (`View only`) |
@@ -81,7 +85,7 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
 ## 4. Illustration, Die-Cut Sticker & Web Marketing System
 
 - **Die-Cut Vinyl Stickers (`moodboard/style/` → `apps/client_flutter/assets/stickers/`):**
-  - **Style:** Confident bold `#1E1512` black-ink linework, pure `#FFFFFF` & `#F9C53D` sun-gold fills, wrapped in a crisp `#FFFFFF` die-cut sticker outline with transparent outer background and soft warm shadow (`drop-shadow(0 12px 20px rgba(30,21,18,0.12))`).
+  - **Style:** Loose, confident hand-drawn `#1E1512` marker linework (slightly wobbly, sketchbook feel), `#FFFFFF` and mustard/gold (`#E5B22D` → `#F9C53D`) fills with light hatching and dashed stitch details, doodle sparkles and motion lines, wrapped in a thick `#FFFFFF` die-cut sticker margin with a soft offset shadow.
   - **App Empty-State Mapping:**
     - *Notifications Empty* → `Gemini_Generated_Image11` | *DMs Empty* → `Gemini_Generated_Image4`
     - *Nostr Relays / Offline Sync* → `Gemini_Generated_Image15` | *Wallet Empty* → `Gemini_Generated_Image5`
@@ -89,5 +93,6 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
     - *Townsquare Empty* → `Image1` | *Events Empty* → `Image8` | *Discounts Empty* → `Image16`
     - *Classroom Empty* → `Image3` | *Workshop Empty* → `Image2` | *Contacts Empty* → `Image10`
     - *Settings* → `Image12` | *Future Spaces* → `Image6` (Garden), `Image7` (Kitchen Café), `Image9` (Tool Library)
-- **Web / Landing Page Visual Direction:** Energetic, scroll-driven modern layout anchored by **vibrant `#F9C53D` Sun Gold** hero/feature bands, `#1E1512` Espresso contrast sections, `#F7F1E8` Warm Paper breathing room, `#F7931A` Bitcoin Orange CTAs (`#1E1512` ink), and floating die-cut stickers alongside live app mockups.
+- **Sticker Labels & Badges:** Labels, callouts, and section eyebrows are mini die-cut stickers — `#FFFFFF` fill, `#1E1512` hand-drawn marker outline, thick white sticker margin, slight rotation (±2–4°), and a hard offset shadow (`3px 4px 0 rgba(120,80,0,.35)`). Never glassmorphism, gradients, neon, or 3D renders.
+- **Web / Landing Page Visual Direction:** Bold, scroll-driven, poster-like layout anchored by **full-bleed `#E5B22D` Kijiji Mustard** bands (matching the logo/sticker backgrounds), `#1E1512` Espresso contrast sections, `#F7F1E8` Warm Paper breathing room, `#F7931A` Bitcoin Orange CTAs (`#1E1512` ink). Every section is triggered by a large hand-drawn die-cut sticker illustration (from `moodboard/style/`), hand-drawn stift icons, sticker labels, and doodle accents (sparkles, motion lines, chimney smoke swirls), alongside real app mockups.
 - **Typography:** `Public Sans` baseline with mandatory `tabular-nums` on all sats, fiat amounts, timers, and numbered recovery words; all pill CTA labels `whitespace-nowrap` on wide phones (`<= 2` lines on `320×640`).

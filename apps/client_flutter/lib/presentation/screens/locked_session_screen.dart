@@ -15,6 +15,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../theme.dart';
+import '../widgets/stift_icon.dart';
 
 /// Callback invoked when the user submits their Spend PIN to unlock the wiped session.
 typedef SpendPinUnlockCallback = Future<WalletOperationResult> Function(
@@ -149,8 +150,8 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
                         ),
                         child: const Row(
                           children: <Widget>[
-                            Icon(
-                              Icons.shield_outlined,
+                            KijijiStiftIcon(
+                              StiftIconId.shield,
                               size: 18,
                               color: KijijiTokens.statusPositive,
                             ),
@@ -177,8 +178,8 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
                             color: KijijiTokens.surfaceSunGold,
                             borderRadius: BorderRadius.circular(20),
                           ),
-                          child: const Icon(
-                            Icons.lock_outline,
+                          child: const KijijiStiftIcon(
+                            StiftIconId.padlock,
                             size: 28,
                             color: KijijiTokens.inkPrimary,
                           ),
@@ -248,8 +249,8 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
                                 ),
                                 child: Row(
                                   children: <Widget>[
-                                    const Icon(
-                                      Icons.error_outline,
+                                    const KijijiStiftIcon(
+                                      StiftIconId.alertCircle,
                                       size: 18,
                                       color: KijijiTokens.statusDanger,
                                     ),

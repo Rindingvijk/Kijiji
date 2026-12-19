@@ -4,6 +4,7 @@ import 'package:project_communty_app/application/app_runtime_facade.dart';
 import 'package:project_communty_app/presentation/app_shell.dart';
 import 'package:project_communty_app/presentation/screens/compose_sheets.dart';
 import 'package:project_communty_app/presentation/theme.dart';
+import 'package:project_communty_app/presentation/widgets/stift_icon.dart';
 
 void main() {
   testWidgets(
@@ -190,16 +191,27 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('441'), findsOneWidget);
 
-    // Interactive Bookmark toggles border -> filled bookmark
+    // Interactive Bookmark toggles unsaved -> saved stift icon
     final Finder bmFinder = find.byKey(const Key('bookmark_post_ts_discount_1'));
     expect(
-      find.descendant(of: bmFinder, matching: find.byIcon(Icons.bookmark_border)),
+      find.descendant(
+        of: bmFinder,
+        matching: find.byWidgetPredicate(
+          (Widget w) => w is KijijiStiftIcon && w.icon == StiftIconId.bookmark,
+        ),
+      ),
       findsOneWidget,
     );
     await tester.tap(bmFinder);
     await tester.pumpAndSettle();
     expect(
-      find.descendant(of: bmFinder, matching: find.byIcon(Icons.bookmark)),
+      find.descendant(
+        of: bmFinder,
+        matching: find.byWidgetPredicate(
+          (Widget w) =>
+              w is KijijiStiftIcon && w.icon == StiftIconId.bookmarkCheck,
+        ),
+      ),
       findsOneWidget,
     );
 

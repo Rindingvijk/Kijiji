@@ -10,6 +10,7 @@ import '../../application/app_runtime_facade.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/stift_icon.dart';
 
 class TownsquareTabBody extends StatelessWidget {
   const TownsquareTabBody({
@@ -124,8 +125,8 @@ class TownsquareTabBody extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             child: Row(
               children: <Widget>[
-                const Icon(
-                  Icons.public_outlined,
+                const KijijiStiftIcon(
+                  StiftIconId.globe,
                   size: 18,
                   color: KijijiTokens.statusCaution,
                 ),
@@ -170,7 +171,7 @@ class TownsquareTabBody extends StatelessWidget {
                   OutlinedButton.icon(
                     key: const Key('townsquare_new_dm_btn'),
                     onPressed: () => onOpenPrivateDm!(null),
-                    icon: const Icon(Icons.mail_outline, size: 17),
+                    icon: const KijijiStiftIcon(StiftIconId.mail, size: 17),
                     label: const Text('New Chat'),
                   ),
               ],
@@ -197,7 +198,7 @@ class TownsquareTabBody extends StatelessWidget {
               child: FilledButton.icon(
                 key: const Key('townsquare_new_dm_btn'),
                 onPressed: () => onOpenPrivateDm!(null),
-                icon: const Icon(Icons.lock_outline, size: 17),
+                icon: const KijijiStiftIcon(StiftIconId.padlock, size: 17),
                 label: const Text('New Chat'),
               ),
             ),
@@ -222,8 +223,8 @@ class TownsquareTabBody extends StatelessWidget {
                         const CircleAvatar(
                           radius: 20,
                           backgroundColor: KijijiTokens.surfacePaper,
-                          child: Icon(
-                            Icons.lock_outline,
+                          child: KijijiStiftIcon(
+                            StiftIconId.padlock,
                             size: 18,
                             color: KijijiTokens.statusPositive,
                           ),
@@ -247,8 +248,8 @@ class TownsquareTabBody extends StatelessWidget {
                               if (parsedPayment != null)
                                 Row(
                                   children: <Widget>[
-                                    const Icon(
-                                      Icons.bolt_outlined,
+                                    const KijijiStiftIcon(
+                                      StiftIconId.bolt,
                                       size: 14,
                                       color: KijijiTokens.accentBitcoin,
                                     ),
@@ -295,8 +296,8 @@ class TownsquareTabBody extends StatelessWidget {
                             ],
                           ),
                         ),
-                        const Icon(
-                          Icons.chevron_right,
+                        const KijijiStiftIcon(
+                          StiftIconId.chevronRight,
                           size: 18,
                           color: KijijiTokens.inkMuted,
                         ),
@@ -626,18 +627,18 @@ class TownsquareTabBody extends StatelessWidget {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: <Widget>[
                     _PostActionChip(
-                      icon: Icons.chat_bubble_outline,
+                      icon: StiftIconId.chatBubble,
                       label: '${post.repliesCount}',
                       onTap: () {},
                     ),
                     _PostActionChip(
-                      icon: Icons.repeat,
+                      icon: StiftIconId.repost,
                       label: '${post.repostsCount}',
                       onTap: () {},
                     ),
                     _PostActionChip(
                       key: Key('zap_post_${post.id}'),
-                      icon: Icons.bolt_outlined,
+                      icon: StiftIconId.bolt,
                       iconColor: KijijiTokens.accentBitcoin,
                       label: formatGroupedInt(post.zapsSats),
                       onTap: () => onZapPost(post.id),
@@ -653,8 +654,8 @@ class TownsquareTabBody extends StatelessWidget {
                   borderRadius: BorderRadius.circular(999),
                   child: const Padding(
                     padding: EdgeInsets.all(6),
-                    child: Icon(
-                      Icons.flag_outlined,
+                    child: KijijiStiftIcon(
+                      StiftIconId.flag,
                       size: 18,
                       color: KijijiTokens.inkMuted,
                     ),
@@ -666,8 +667,8 @@ class TownsquareTabBody extends StatelessWidget {
                 borderRadius: BorderRadius.circular(999),
                 child: Padding(
                   padding: const EdgeInsets.all(6),
-                  child: Icon(
-                    isSaved ? Icons.bookmark : Icons.bookmark_border,
+                  child: KijijiStiftIcon(
+                    isSaved ? StiftIconId.bookmarkCheck : StiftIconId.bookmark,
                     size: 19,
                     color: isSaved
                         ? KijijiTokens.accentBitcoin
@@ -718,7 +719,7 @@ class _PostActionChip extends StatelessWidget {
     this.iconColor = KijijiTokens.inkSecondary,
   });
 
-  final IconData icon;
+  final StiftIconId icon;
   final String label;
   final VoidCallback onTap;
   final Color iconColor;
@@ -733,7 +734,7 @@ class _PostActionChip extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Icon(icon, size: 18, color: iconColor),
+            KijijiStiftIcon(icon, size: 18, color: iconColor),
             const SizedBox(width: 4),
             Text(
               label,
