@@ -13,6 +13,7 @@
    - `error` (recoverable messaging with retry path, never raw stack traces)
    - `permission-denied` (clear role/probation explanation without leaking hidden resources)
    - `rate-limited` (clear cooldown guidance without enabling evasion hints)
+3. **Canonical Icon Single Source of Truth:** All client and web surfaces MUST source UI iconography from one canonical hand-drawn "stift" vector set (`moodboard/icons/svg-stift/*.svg`) with zero ad-hoc platform icon-font drift or emoji action bars. Concrete platform codegen, component usage, and automated test guards are defined in [`DESIGN.md`](DESIGN.md) §1.B.
 
 ---
 

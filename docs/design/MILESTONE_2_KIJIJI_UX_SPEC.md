@@ -2,7 +2,7 @@
 
 - **Document Status:** `Implementation-Ready Milestone 2 UX Spec — Round 2 Security & QA Remediated (SEC-M2UX-01, SEC-M2UX-02, QA-M2UX-01 Closed; Closes M2 design gate in KIJIJI_PILOT_ROADMAP_AND_ALIGNMENT.md:154)`
 - **Owner Role:** `design` *(Exclusive Write Path: `docs/design/**`; `author != verifier` enforced)*
-- **Visual & Technical Baselines:** [`DESIGN.md`](DESIGN.md) v2 (Master-Shell v2), [`DESIGN_AND_SAFETY_PRINCIPLES.md`](DESIGN_AND_SAFETY_PRINCIPLES.md), [`ADR-0006`](../adr/ADR-0006-kijiji-neutral-platform-presence-admin-and-classroom.md) (`Accepted`), [`theme.dart`](../../apps/client_flutter/lib/presentation/theme.dart) (`KijijiTokens`)
+- **Visual & Technical Baselines:** [`DESIGN.md`](DESIGN.md) v2.1 (Master-Shell v2), [`DESIGN_AND_SAFETY_PRINCIPLES.md`](DESIGN_AND_SAFETY_PRINCIPLES.md), [`ADR-0006`](../adr/ADR-0006-kijiji-neutral-platform-presence-admin-and-classroom.md) (`Accepted`), [`theme.dart`](../../apps/client_flutter/lib/presentation/theme.dart) (`KijijiTokens`)
 - **Scope Boundary:** Covers the **5 Milestone 2 client/POS UX surfaces** on `320×640` emerging-market Android screens and read-only countertop Web/tablet displays. *(Milestone 3 `/admin/` web dashboard UX is scoped separately prior to Milestone 3.)*
 
 ---
@@ -11,7 +11,7 @@
 
 **Strict Borderless Surface Grammar (Zero Drift, Zero AI-Slop):**
 - **Zero hard black borders** on any card, tile, sheet, banner, or floating dock. Hierarchy relies exclusively on surface contrast, `22px` card radius, `28px` top sheet radius (`KijijiTokens`), warm shadows, and generous whitespace.
-- **Iconography & Type:** Outlined vector glyphs (`Material Symbols Outlined`, `FILL 0`, `wght 450`; zero emoji action bars), `Public Sans` with mandatory **`tabular-nums`** on all amounts, timers, day counts, and numbered recovery words. Pill CTA labels use `whitespace-nowrap` on wide phones and wrap cleanly to `<= 2` lines without clipping on `320×640`.
+- **Iconography & Type:** Canonical hand-drawn **"stift" vector glyphs** sourced exclusively from `moodboard/icons/svg-stift/*.svg` (rendered via `KijijiStiftIcon` in Flutter per [`DESIGN.md`](DESIGN.md) §1.B — zero `Icons.*`, `CupertinoIcons.*`, or emoji action bars), paired with `Public Sans` and mandatory **`tabular-nums`** on all amounts, timers, day counts, and numbered recovery words. Pill CTA labels use `whitespace-nowrap` on wide phones and wrap cleanly to `<= 2` lines without clipping on `320×640`.
 - **Touch Targets & Viewport Safety (`320×640`):** Every primary/secondary button, dismiss control, chip, quiz answer, and toggle MUST enforce **`>= 48×48px`** minimum hit area with `>= 8px` separation (superseding `44px` button defaults on Milestone 2 surfaces) and `0px` horizontal overflow at `1.3×` system font scale.
 - **Accessibility, Focus & Motion:** Logical keyboard/TalkBack traversal, modal focus trapping with return to trigger on dismiss, semantic landmarks/live announcements (`SemanticsService.announce`), non-color-only cues (icon + label on every warning/error/countdown), LTR isolation (`Directionality.ltr`) for amounts, invite codes, and numbered words inside RTL (`ur`), and full respect for **`MediaQuery.disableAnimationsOf(context)`** (instant swaps, stepped `1 s` timers, zero bounce/confetti).
 - **Zero-GPS & Anti-Abuse Preservation:** Zero location/BT-scan permission prompts ever; zero removal of `90 s` QR expiry, `14 d` cooldown, user-chosen Spend PIN (`0` hardcoded defaults), Android `FLAG_SECURE` (enforced across **Spend PIN creation/entry, 12-word backup reveal/confirm, and `NIP-49` key export reveal**), uniform `ADMISSION_INVITE_INVALID`, or `Tourist` read-only walls.
@@ -57,7 +57,7 @@
 | **Loading** | Inline spinner inside active button (button disabled, label preserved e.g. `"Checking community..."`); skeleton `22px` card for 7-field preview; `0` layout jump. |
 | **Empty** | First launch shows welcome sticker + `Create My Account`; Spend PIN `< 4` digits or empty invite-code field keeps primary confirm disabled (`#E2D2BE`) with plain helper copy. |
 | **Error *(incl. Permission & Rate-Limit)*** | PIN mismatch or length outside `4–12` digits shows inline `#FDECEC` hint (`"PINs don't match — enter 4 to 12 digits"`) and clears confirm input. Invalid/expired/replayed QR or code shows uniform `#FDECEC` banner (`#C62828` icon + `#1E1512` copy): `"That invite couldn't be used. Ask for a fresh one and try again."` (`ADMISSION_INVITE_INVALID`, zero oracle). Throttle (`5 / 900 s`) shows `"Too many attempts. Please wait a few minutes."` (`ADMISSION_RATE_LIMITED`). Camera denied offers 1-tap fallback to `Enter Invite Code`. |
-| **Offline** | Local Spend PIN setup, account creation, and 12-word backup succeed 100% offline! Join step shows `#FFF6E5` banner (`wifi_off` icon): `"You're offline. Connect to the internet to join your community"` + `Try Again` (`>= 48px`). |
+| **Offline** | Local Spend PIN setup, account creation, and 12-word backup succeed 100% offline! Join step shows `#FFF6E5` banner (`wifi-off.svg` stift icon): `"You're offline. Connect to the internet to join your community"` + `Try Again` (`>= 48px`). |
 | **Reduced-Motion / RTL** | `disableAnimationsOf == true` swaps steps instantaneously (`Duration.zero`). In RTL (`ur`), stepper/headers mirror cleanly while numeric Spend PIN keypad/dots, invite codes, host domain, and `1..12` word indices stay `LTR`-isolated. |
 
 ---
@@ -66,12 +66,12 @@
 
 **Visual & Trust-Safety Contract (`28px` Bottom Sheet on `#F7F1E8` + `#FFFFFF` Cards):**
 - **Ephemeral QR Card (`22px` `#FFFFFF`, `0` black border):** Pure **`#FFFFFF` quiet zone (`>= 16px` all sides)** + **`#1E1512` modules (`17.9:1` AAA)**. Caption: *"Show this code in person. It expires in 90 seconds and works once."*
-- **Live `90 s` Countdown Bar:** Full-width `8px` rounded track (`#E2D2BE`) filled with `#F7931A` + `tabular-nums` label `"1:30 left"` (announced politely at `90 s`, `30 s`, `15 s`, `0 s`). At `<= 15 s`, bar and icon shift to `#C62828` + `schedule` warning icon.
+- **Live `90 s` Countdown Bar:** Full-width `8px` rounded track (`#E2D2BE`) filled with `#F7931A` + `tabular-nums` label `"1:30 left"` (announced politely at `90 s`, `30 s`, `15 s`, `0 s`). At `<= 15 s`, bar and icon shift to `#C62828` + `clock.svg` / `warning.svg` stift icon.
 - **Immediate Auto-Clear:** At `0 s` OR upon live redemption confirmation, the QR widget unmounts completely (zero lingering expired QR bitmap), transitioning to `"Invite expired"` (with **`Show New Code`** `>= 48px` pill) or `"Neighbor welcomed!"` (`#EEFBF9` confirmation card). Issuing a new code transparently replaces any prior unconsumed code (`max 1` active nonce per inviter).
 - **Eligibility & `14 d` Cooldown Guardrails (`ADR-0006` §4.2):**
-  - Inside `14 d` newcomer cooldown (`ProbationMember` / `< 14 d` tenure): shows calm `#FFF6E5` card (`hourglass_top` `#B45309` icon + `#1E1512` ink): **"You can welcome neighbors in person after 14 days in the community"** + `"<N> days remaining"` (`tabular-nums`).
+  - Inside `14 d` newcomer cooldown (`ProbationMember` / `< 14 d` tenure): shows calm `#FFF6E5` card (`hourglass.svg` `#B45309` stift icon + `#1E1512` ink): **"You can welcome neighbors in person after 14 days in the community"** + `"<N> days remaining"` (`tabular-nums`).
   - `30 d` accountability pause or daily/monthly quota (`3/day`, `15/month` default) reached: calm cooldown notice with reset window; zero leak of moderation details. `Tourist` sees no QR-issue button (direct route shows `"Only community members can invite neighbors"`).
-- **`NIP-58` Community Builder Stamps Card (`22px` `#FFFFFF`):** Warm circular `#F9C53D` medallions (`#1E1512` line icons, `11.2:1` AAA) for earned milestones (*First Neighbor*, *Warm Host*, *Village Builder*) with horizontal `#F7931A` progress bar and plain note: *"Stamps unlock after each neighbor settles in for 14 days."* **Strictly non-monetary** (zero sats/bounty copy).
+- **`NIP-58` Community Builder Stamps Card (`22px` `#FFFFFF`):** Warm circular `#F9C53D` medallions (`#1E1512` stift icons, `11.2:1` AAA) for earned milestones (*First Neighbor*, *Warm Host*, *Village Builder*) with horizontal `#F7931A` progress bar and plain note: *"Stamps unlock after each neighbor settles in for 14 days."* **Strictly non-monetary** (zero sats/bounty copy).
 
 | State | Observable UI & Accessibility Behavior (`qa-strategist` Contract) |
 | :--- | :--- |
@@ -79,7 +79,7 @@
 | **Loading** | Centered spinner inside `220×220px` `#FFFFFF` QR slot with `"Preparing fresh invite..."` (`Semantics(liveRegion: true)`); buttons disabled to prevent double nonce issue. |
 | **Empty** | `0` matured invites shows warm outlined empty stamp slots (`#E2D2BE` dashed ring, `0` black border) + `"Welcome your first neighbor in person to earn your first stamp."` |
 | **Error *(incl. Permission & Rate-Limit)*** | `< 14 d` cooldown shows `"You can welcome neighbors in person after 14 days in the community"`. Quota reached / `30 d` pause shows `#FFF6E5` notice with next eligible date. Server error clears QR slot and offers `Try Again` (`>= 48px`). |
-| **Offline** | QR cannot be issued without server `ClockPort` nonce: shows `#FFF6E5` banner (`wifi_off`) `"Connect to your community to create a 90-second invite"`; earned Builder Stamps remain visible from local cache. |
+| **Offline** | QR cannot be issued without server `ClockPort` nonce: shows `#FFF6E5` banner (`wifi-off.svg`) `"Connect to your community to create a 90-second invite"`; earned Builder Stamps remain visible from local cache. |
 | **Reduced-Motion / RTL** | `disableAnimationsOf == true` steps progress bar once per second with `Duration.zero` (no smooth sweep/pulse). RTL mirrors stamp row and header while keeping `1:30` countdown `LTR`-formatted. |
 
 ---
@@ -94,7 +94,7 @@
   2. **Secondary / Deliberate (`#E2D2BE` fill, `#1E1512` ink, `12.1:1` AAA):** **`Move to This Community`** — Opens deliberate step requiring a **`90 s` in-person QR scan** or **Admin Invite Code**, paired with a `#FFF6E5` warning card (`#B45309` icon + `#1E1512` ink): *"Moving pauses your Home Community while you're away. Your profile, shop, and lessons stay saved until you return."*
   3. **Dismiss (`Not now`, `>= 48px`):** Closes sheet; zero relay changes.
 - **Persistent Calm Visitor Banner & Settings 1-Tap Return:**
-  - While `Tourist` is active, a borderless **`#F9C53D` `surfaceSunGold` banner (`#1E1512` ink, `11.2:1` AAA, `22px` radius)** sits at the top of the `#F7F1E8` body sheet (preserving the clean 3-element `EspressoMasterHeader`): `explore` icon + `"Visiting <Community> · <N>d left"` (`tabular-nums`) + compact `#1E1512` pill (`#FFFFFF` ink, `>= 48px` tap target) **`Return Home`**.
+  - While `Tourist` is active, a borderless **`#F9C53D` `surfaceSunGold` banner (`#1E1512` ink, `11.2:1` AAA, `22px` radius)** sits at the top of the `#F7F1E8` body sheet (preserving the clean 3-element `EspressoMasterHeader`): `compass.svg` / `tourist.svg` stift icon + `"Visiting <Community> · <N>d left"` (`tabular-nums`) + compact `#1E1512` pill (`#FFFFFF` ink, `>= 48px` tap target) **`Return Home`**.
   - **Settings -> Community** always displays a `#FFFFFF` card with a full-width primary pill **`Return to <Home Community>`** (`>= 48px`) that closes the visited relay, clears visited RAM cache, and restores Home in 1 tap.
 
 | State | Observable UI & Accessibility Behavior (`qa-strategist` Contract) |
@@ -117,7 +117,7 @@
 - **Paid Celebratory State (`pos_display_paid_kijiji_yellow` — replaces legacy `#15803D` green):**
   1. Immediately clears QR & invoice (`invoice: null`) on `status == "paid"` (zero stale QR ever visible).
   2. Full-bleed **Kijiji-yellow (`#F9C53D` `surfaceSunGold`) canvas** with **dark espresso ink (`#1E1512` `inkPrimary`, `11.2:1` WCAG AAA — STRICTLY NEVER white text on yellow!)**.
-  3. Outlined/ink check medallion + bold **`"Thank you!"`** (`#1E1512`) + settled amount (`KES 450 · 3,500 sats`, `#1E1512` / `#5D4B43` `5.1:1` AA, `tabular-nums`) + **bundled local Kijiji warm line-art illustration** (`#1E1512` ink on `#FFFFFF` die-cut sticker fill, `0` network calls).
+  3. Stift check medallion (`check-circle.svg`) + bold **`"Thank you!"`** (`#1E1512`) + settled amount (`KES 450 · 3,500 sats`, `#1E1512` / `#5D4B43` `5.1:1` AA, `tabular-nums`) + **bundled local Kijiji warm line-art illustration** (`#1E1512` ink on `#FFFFFF` die-cut sticker fill, `0` network calls).
   4. **Optional `Print Receipt` Pill (`SEC-M2UX-02` — Native Android Merchant POS ONLY):** Rendered **strictly on the native Android Merchant POS Paid screen** (`#1E1512` fill, `#FFFFFF` text `17.9:1` AAA, `>= 48px`) — **NEVER** on the customer-facing read-only Web `?pos_display=pos_<32hex>` countertop display! Visible on the merchant's Android device ONLY when the merchant enabled an OS-paired Classic Bluetooth SPP/RFCOMM printer in Settings (`FF_RECEIPT_PRINTER_ENABLED = true`, `0` scan/location permissions). **Strictly non-blocking:** printer offline / Bluetooth off / out-of-paper / timeout shows a compact dismissible inline notice (`#FFF6E5` / `#FDECEC` with `Retry` pill) and NEVER blocks or rolls back the settled payment.
   5. **Deterministic `5 s` Auto-Reset (`pos_display_paid_countdown`):** Displays `"Next customer in 5 s"` (`tabular-nums`, `1 s` ticks) returning cleanly to Idle via deterministic fake-async timer (`0` real sleeps in tests).
 
@@ -127,7 +127,7 @@
 | **Loading** | Subtle progress indicator on initial session handshake (`"Connecting countertop screen..."`); merchant avatar fades/swaps in without shifting QR or price geometry. |
 | **Empty** | `Idle` awaiting merchant charge displays Shop Name + subtle branding (or clean monogram if no avatar/cover uploaded) + `"Ready for Bitcoin payment"`. |
 | **Error *(incl. Permission & Rate-Limit)*** | Invalid/expired/revoked `?pos_display=` token (`404`) or malformed BOLT11 clears any QR immediately and shows neutral `#FDECEC` card `"Display session ended. Reopen from Shop POS."` (zero enumeration leak). On native Android Merchant POS only, printer faults (`BluetoothDisabled`, `PrinterDisconnected`, `PaperOut`, `WriteTimeout`) show non-blocking inline warning `"Receipt couldn't print — payment is complete"` + `Retry` (`>= 48px`). |
-| **Offline** | Stale Pending QR MUST clear/mask deterministically on **`>= 2` consecutive poll errors (`6 s` at `3 s` poll interval) OR `now >= expiresAtUnix`** (`QA-M2UX-01`), showing `#FFF6E5` banner (`wifi_off`) `"Reconnecting to shop..."` so customers never pay an expired invoice. |
+| **Offline** | Stale Pending QR MUST clear/mask deterministically on **`>= 2` consecutive poll errors (`6 s` at `3 s` poll interval) OR `now >= expiresAtUnix`** (`QA-M2UX-01`), showing `#FFF6E5` banner (`wifi-off.svg`) `"Reconnecting to shop..."` so customers never pay an expired invoice. |
 | **Reduced-Motion / RTL** | `disableAnimationsOf == true` transitions Idle -> Pending -> Paid instantaneously (zero pulse/confetti; discrete `1 s` text countdown `5 s -> 0 s`). RTL mirrors header/copy while keeping `KES`, `sats`, and QR quiet zone strictly `LTR`. |
 
 ---
@@ -136,10 +136,10 @@
 
 **Card, Provenance & Privacy Contract (`ADR-0006` §4.4 — Zero Raw HTML, Local Blossom Only):**
 - **Borderless Course Card (`22px` `#FFFFFF` on `#F7F1E8`, `0` black border):** Optional editorial thumbnail on `#FDFBF7` (`surfaceEditorialTint`), course title (`#1E1512`), lesson/quiz completion count (`tabular-nums`), and **one explicit plain-language attribution pill** (zero technical Nostr/fork jargon):
-  - **1:1 Live Mirror (`live_mirror`):** `#E2D2BE` (`surfaceCappuccino`) pill + `#1E1512` ink (`12.1:1` AAA) + outlined `visibility` icon -> **`View only · Author: <Origin>`** *(detail note: "Shared directly from <Origin>. Files load privately from your own community.")*
-  - **Local Fork / Translation (`fork_adapt`):** `#F9C53D` (`surfaceSunGold`) pill + `#1E1512` ink (`11.2:1` AAA) + outlined `edit_note` icon -> **`Original author: <Origin> · Edited by <Local>`**
+  - **1:1 Live Mirror (`live_mirror`):** `#E2D2BE` (`surfaceCappuccino`) pill + `#1E1512` ink (`12.1:1` AAA) + `eye.svg` stift icon -> **`View only · Author: <Origin>`** *(detail note: "Shared directly from <Origin>. Files load privately from your own community.")*
+  - **Local Fork / Translation (`fork_adapt`):** `#F9C53D` (`surfaceSunGold`) pill + `#1E1512` ink (`11.2:1` AAA) + `edit.svg` / `compose.svg` stift icon -> **`Original author: <Origin> · Edited by <Local>`**
   - **Local Original Course:** Subtle `#F7F1E8` pill (`#1E1512` ink, `16.0:1` AAA) -> **`Local course · <Local>`**
-- **Local-Only Privacy Reassurance Badge:** Displayed cleanly on Course Overview and Quiz/Homework submit footer inside a borderless `14px` **`#EEFBF9` (`statusPositiveTint`)** banner with `#0F9F8F` outlined `lock` icon (`3.1:1` non-text) and **`#1E1512` (`inkPrimary`, `16.9:1` AAA)** exact copy:
+- **Local-Only Privacy Reassurance Badge:** Displayed cleanly on Course Overview and Quiz/Homework submit footer inside a borderless `14px` **`#EEFBF9` (`statusPositiveTint`)** banner with `#0F9F8F` `padlock.svg` stift icon (`3.1:1` non-text) and **`#1E1512` (`inkPrimary`, `16.9:1` AAA)** exact copy:
   - **`Your quiz scores & homework stay encrypted with your local community teachers only`**
 - **Attachments & Offline Quiz Ergonomics (`320×640`):** Sanitized PDF (`<= 15 MB`) and audio attachments show file size (`tabular-nums`), `"Saved on phone"` status chip once cached from local Blossom (never fetching Origin Community X), and `>= 48px` full-width quiz option cards with clear selected checkmark + `#F7931A` accent bar (non-color-only state).
 
