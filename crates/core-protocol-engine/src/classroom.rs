@@ -3,8 +3,9 @@
 //! and Multi-Educator Homework Recipient Verification (`OQ-EXP-03`, `NEG-04A`, `NEG-10`, `NEG-13`).
 
 use core_types::{
-    DomainError, ErrorCode, NostrEventEnvelope, QuizEvaluationResult, QuizQuestionResult,
-    QuizSchemaV1, MAX_COURSE_EDUCATORS_FANOUT, SECONDS_PER_WEEK,
+    ClassroomRewardStatus, CommunityRole, DomainError, ErrorCode, NostrEventEnvelope,
+    QuizEvaluationResult, QuizQuestionResult, QuizSchemaV1, MAX_COURSE_EDUCATORS_FANOUT,
+    SECONDS_PER_WEEK,
 };
 use std::collections::BTreeMap;
 
@@ -12,7 +13,8 @@ pub const KIND_CLASSROOM_LESSON: u16 = 30023;
 pub const KIND_CLASSROOM_DRAFT: u16 = 30024;
 pub const KIND_CLASSROOM_SYLLABUS: u16 = 30004;
 
-/// Rejects raw HTML, SVG, or script injection inside Classroom lessons, news, or quizzes (`NEG-04A`, `NEG-13`).
+/// Rejects raw HTML, SVG, dangerous `data:` URIs, or inline script/event-handler injection inside
+/// Classroom lessons, news, profiles, or quizzes (`NEG-04A`, `NEG-13`, `SEC-T3-06`).
 pub fn reject_raw_html_or_script(text: &str, trace_id: &str) -> Result<(), DomainError> {
     let lower = text.to_ascii_lowercase();
     let forbidden = [
@@ -23,13 +25,31 @@ pub fn reject_raw_html_or_script(text: &str, trace_id: &str) -> Result<(), Domai
         "<object",
         "<embed",
         "<img",
+        "<video",
+        "<audio",
+        "<style",
+        "<form",
+        "<meta",
+        "<link",
+        "<base",
+        "<math",
+        "<a ",
+        "<a\t",
+        "<a\n",
+        "<a\r",
+        "<a/",
         "<html",
         "<body",
         "javascript:",
+        "vbscript:",
+        "data:text/html",
         "onerror=",
         "onload=",
     ];
-    if forbidden.iter().any(|p| lower.contains(p)) {
+    if forbidden.iter().any(|p| lower.contains(p))
+        || has_dangerous_data_uri(&lower)
+        || has_inline_js_event_handler(&lower)
+    {
         return Err(DomainError::new(
             ErrorCode::ClassroomRawHtmlRejected,
             "core-protocol-engine::classroom",
@@ -38,6 +58,60 @@ pub fn reject_raw_html_or_script(text: &str, trace_id: &str) -> Result<(), Domai
         .with_detail("raw HTML/SVG/JS payload rejected in Classroom/News content"));
     }
     Ok(())
+}
+
+/// Detects dangerous `data:` URI prefixes (ignoring ASCII whitespace immediately after `data:`)
+/// while allowing benign prose like `"Data: 2026 summary"`.
+fn has_dangerous_data_uri(lower: &str) -> bool {
+    const DANGEROUS_PREFIXES: &[&str] = &[
+        "text/",
+        "image/",
+        "application/",
+        "audio/",
+        "video/",
+        ",",
+        ";",
+        "base64",
+    ];
+    let mut rest = lower;
+    while let Some(idx) = rest.find("data:") {
+        let after = &rest[idx + 5..];
+        let trimmed = after.trim_start_matches([' ', '\t', '\n', '\r']);
+        if DANGEROUS_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Detects inline HTML/JS event handlers matching `\bon[a-z]+\s*=` in linear time.
+fn has_inline_js_event_handler(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 3 < len {
+        if bytes[i] == b'o'
+            && bytes[i + 1] == b'n'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 2;
+            while j < len && bytes[j].is_ascii_lowercase() {
+                j += 1;
+            }
+            if j > i + 2 {
+                let mut k = j;
+                while k < len && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < len && bytes[k] == b'=' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Validates an incoming Classroom lesson/syllabus/draft against the Board-allowlisted Educator list,
@@ -264,4 +338,398 @@ pub fn validate_homework_recipients(
         }
     }
     Ok(())
+}
+
+/// Validates that `video_id` is strictly an 11-character ASCII YouTube video ID (`[A-Za-z0-9_-]{11}`).
+#[must_use]
+pub fn is_valid_youtube_video_id(video_id: &str) -> bool {
+    video_id.len() == 11
+        && video_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Extracts and validates an 11-character YouTube video ID from a strict allowlist of `https://` URLs
+/// (`ADR-0006` §9.2, `CR-TAB3-NB-04`, unified with Dart `lesson_markdown_parser.dart`):
+/// - `https://youtu.be[:443]/<11-char-id>` (optional clean query params)
+/// - `https://{www.,m.}youtube.com[:443]/watch?v=<11-char-id>`
+/// - `https://www.youtube-nocookie.com[:443]/embed/<11-char-id>`
+///
+/// Fails closed on `http://`, bare `youtube.com`, non-443 ports, `javascript:`, `data:`,
+/// lookalike hosts, credentials (`@`), `%`-encoding, length `> 512`, path traversal (`..`),
+/// extra path segments, HTML chars, whitespace, or invalid ID length.
+#[must_use]
+pub fn extract_youtube_video_id(raw_url: &str) -> Option<String> {
+    if raw_url.is_empty()
+        || raw_url.len() > 512
+        || raw_url.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '<' | '>' | '"' | '\'' | '`' | '\\' | '@' | '#' | '%')
+        })
+    {
+        return None;
+    }
+
+    let after_scheme = raw_url.strip_prefix("https://")?;
+    let slash_idx = after_scheme.find('/')?;
+    let host_port = &after_scheme[..slash_idx];
+    let rest = &after_scheme[slash_idx..];
+
+    let (path_part, query_opt) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+
+    if path_part.contains("..") {
+        return None;
+    }
+    if let Some(q) = query_opt {
+        if q.contains('?')
+            || !q.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'=' | b'&' | b'_' | b'-' | b'.' | b'+')
+            })
+        {
+            return None;
+        }
+    }
+
+    let host_port_lower = host_port.to_ascii_lowercase();
+    let host_lower = host_port_lower
+        .strip_suffix(":443")
+        .unwrap_or(host_port_lower.as_str());
+    let candidate = match host_lower {
+        "youtu.be" => {
+            let trimmed = path_part.strip_prefix('/')?;
+            let id = trimmed.strip_suffix('/').unwrap_or(trimmed);
+            if id.contains('/') {
+                return None;
+            }
+            id
+        }
+        "www.youtube.com" | "m.youtube.com" => {
+            if path_part != "/watch" {
+                return None;
+            }
+            let query = query_opt?;
+            let mut found_v: Option<&str> = None;
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "v" {
+                        if found_v.is_some() {
+                            return None;
+                        }
+                        found_v = Some(v);
+                    }
+                }
+            }
+            found_v?
+        }
+        "www.youtube-nocookie.com" => {
+            let trimmed = path_part.strip_prefix("/embed/")?;
+            let id = trimmed.strip_suffix('/').unwrap_or(trimmed);
+            if id.contains('/') {
+                return None;
+            }
+            id
+        }
+        _ => return None,
+    };
+
+    if is_valid_youtube_video_id(candidate) {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+/// Builds the canonical privacy-enhanced `youtube-nocookie.com` embed URL strictly for a validated 11-char ID.
+#[must_use]
+pub fn canonical_youtube_nocookie_embed_url(video_id: &str) -> Option<String> {
+    if !is_valid_youtube_video_id(video_id) {
+        return None;
+    }
+    Some(format!(
+        "https://www.youtube-nocookie.com/embed/{video_id}?rel=0&modestbranding=1"
+    ))
+}
+
+/// Fail-closed per-course role access gate (`ADR-0006` §9.1).
+/// Returns `false` if either `allowed_roles` or `caller_roles` is empty, and `true` strictly on intersection.
+#[must_use]
+pub fn can_learner_access_course(
+    allowed_roles: &[CommunityRole],
+    caller_roles: &[CommunityRole],
+) -> bool {
+    if allowed_roles.is_empty() || caller_roles.is_empty() {
+        return false;
+    }
+    caller_roles.iter().any(|r| allowed_roles.contains(r))
+}
+
+/// Parses `["role", "<snake_case>"]` tags on a `kind:30004` course syllabus into deduplicated `Vec<CommunityRole>`
+/// (fail-closed: ignores non-syllabus events and unknown/empty role values).
+#[must_use]
+pub fn parse_course_allowed_roles(event: &NostrEventEnvelope) -> Vec<CommunityRole> {
+    if event.kind != KIND_CLASSROOM_SYLLABUS {
+        return Vec::new();
+    }
+    let mut roles = Vec::new();
+    for raw in event.tag_values("role") {
+        if let Some(role) = CommunityRole::from_tag_str(raw) {
+            if !roles.contains(&role) {
+                roles.push(role);
+            }
+        }
+    }
+    roles
+}
+
+/// Deterministically computes a learner's capped Learn-and-Earn course reward status (`ADR-0006` §9.3).
+#[must_use]
+pub const fn compute_course_reward_status(
+    reward_sats: u64,
+    reward_max_spots: u32,
+    reward_spots_claimed: u32,
+    course_completed: bool,
+    learner_already_paid: bool,
+) -> ClassroomRewardStatus {
+    if reward_sats == 0 || reward_max_spots == 0 {
+        return ClassroomRewardStatus::None;
+    }
+    if learner_already_paid {
+        return ClassroomRewardStatus::Paid;
+    }
+    if reward_spots_claimed >= reward_max_spots {
+        return ClassroomRewardStatus::SpotsFilled;
+    }
+    if course_completed {
+        return ClassroomRewardStatus::PendingEducatorApproval;
+    }
+    ClassroomRewardStatus::None
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn mk_syllabus(tags: Vec<Vec<&str>>) -> NostrEventEnvelope {
+        NostrEventEnvelope {
+            id: "a".repeat(64),
+            pubkey: "b".repeat(64),
+            created_at: 1_700_000_000,
+            kind: KIND_CLASSROOM_SYLLABUS,
+            tags: tags
+                .into_iter()
+                .map(|row| row.into_iter().map(ToString::to_string).collect())
+                .collect(),
+            content: "Course syllabus".to_string(),
+            sig: "c".repeat(128),
+        }
+    }
+
+    #[test]
+    fn reject_raw_html_blocks_media_and_script_schemes() {
+        for bad in [
+            "<video src=x>",
+            "<AUDIO src=x>",
+            "<style>body{display:none}</style>",
+            "<form action=https://evil.example>",
+            "<meta http-equiv=refresh content=0>",
+            "<link rel=stylesheet href=x>",
+            "<base href=https://evil.example/>",
+            "<math><mtext></mtext></math>",
+            "<a href=https://evil.example>click</a>",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "DATA:  text/plain,hello",
+            "data:image/svg+xml,<svg/>",
+            "data:application/javascript,alert(1)",
+            "data:audio/mp3,AAAA",
+            "data:video/mp4,AAAA",
+            "data:,inline",
+            "data:;base64,SGVsbG8=",
+            "data:base64,SGVsbG8=",
+            "onclick=alert(1)",
+            "onmouseover = steal()",
+            "onfocus=x",
+            "<iframe src=\"https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ\"></iframe>",
+            "<script>alert(1)</script>",
+        ] {
+            assert_eq!(
+                reject_raw_html_or_script(bad, "t-html").unwrap_err().code,
+                ErrorCode::ClassroomRawHtmlRejected,
+                "Expected rejection for {bad}"
+            );
+        }
+        assert!(reject_raw_html_or_script(
+            "# Lesson 1\nWatch: https://youtu.be/dQw4w9WgXcQ\nData: 2026 summary\naction=save&option=1",
+            "t-clean"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn youtube_video_id_extraction_accepts_strict_allowlist_and_blocks_bypasses() {
+        let valid_cases = [
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://youtu.be:443/dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ/",
+            "https://youtu.be/dQw4w9WgXcQ?si=abc_123&t=42",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com:443/watch?t=15&v=dQw4w9WgXcQ&list=PL_123",
+            "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+            "https://www.youtube-nocookie.com:443/embed/dQw4w9WgXcQ?rel=0&modestbranding=1",
+            "https://youtu.be/A1_b-C2dE3f",
+        ];
+        for url in valid_cases {
+            let extracted = extract_youtube_video_id(url);
+            assert!(extracted.is_some(), "Expected valid extraction for {url}");
+            let id = extracted.unwrap();
+            assert!(is_valid_youtube_video_id(&id));
+            assert_eq!(
+                canonical_youtube_nocookie_embed_url(&id).as_deref(),
+                Some(
+                    format!("https://www.youtube-nocookie.com/embed/{id}?rel=0&modestbranding=1")
+                        .as_str()
+                )
+            );
+        }
+        assert_eq!(
+            extract_youtube_video_id("https://youtu.be/dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+
+        let overlong_url = format!("https://youtu.be/dQw4w9WgXcQ?si={}", "a".repeat(500));
+        let malicious_cases = [
+            "http://youtu.be/dQw4w9WgXcQ",
+            "http://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://youtube.com/watch?v=dQw4w9WgXcQ",
+            "javascript:alert(1)//youtu.be/dQw4w9WgXcQ",
+            "data:text/html,https://youtu.be/dQw4w9WgXcQ",
+            "https://evil-youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ",
+            "https://youtu.be.evil.com/dQw4w9WgXcQ",
+            "https://user@youtu.be/dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ/extra",
+            "https://youtu.be/../dQw4w9WgXcQ",
+            "https://www.youtube-nocookie.com/embed/../dQw4w9WgXcQ",
+            "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ/extra",
+            "https://www.youtube.com/embed/dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&v=12345678901",
+            "https://youtu.be/short123",
+            "https://youtu.be/toolong123456",
+            "https://youtu.be/dQw4w9WgXc<",
+            "https://youtu.be/dQw4w9WgXc\"",
+            "https://youtu.be/dQw4w9WgXc'",
+            " https://youtu.be/dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ ",
+            "https://youtu.be/dQw4w9WgXcQ?q=<script>",
+            "https://youtu.be/dQw4w9WgXcQ?si=%3Cscript%3E",
+            "https://youtu.be/dQw4w9WgXcQ#frag",
+            "https://youtu.be:8443/dQw4w9WgXcQ",
+            "https://youtu.be:80/dQw4w9WgXcQ",
+            overlong_url.as_str(),
+        ];
+        for bad in malicious_cases {
+            assert_eq!(
+                extract_youtube_video_id(bad),
+                None,
+                "Expected rejection for {bad}"
+            );
+        }
+        assert_eq!(canonical_youtube_nocookie_embed_url("short"), None);
+        assert_eq!(canonical_youtube_nocookie_embed_url("bad<script>"), None);
+    }
+
+    #[test]
+    fn course_role_gating_is_fail_closed_and_supports_opt_in_tourist_tour() {
+        let tour_syllabus = mk_syllabus(vec![
+            vec!["d", "community-tour"],
+            vec!["role", "tourist"],
+            vec!["role", "neighbor"],
+            vec!["role", "tourist"],
+            vec!["role", "unknown_role"],
+            vec!["role", ""],
+        ]);
+        let tour_roles = parse_course_allowed_roles(&tour_syllabus);
+        assert_eq!(
+            tour_roles,
+            vec![CommunityRole::Tourist, CommunityRole::Neighbor]
+        );
+        assert!(can_learner_access_course(
+            &tour_roles,
+            &[CommunityRole::Tourist]
+        ));
+        assert!(can_learner_access_course(
+            &tour_roles,
+            &[CommunityRole::Neighbor]
+        ));
+        assert!(!can_learner_access_course(
+            &tour_roles,
+            &[CommunityRole::ProgramMember]
+        ));
+
+        let cohort_syllabus = mk_syllabus(vec![
+            vec!["d", "mothers-cohort"],
+            vec!["role", "program_member"],
+            vec!["role", "verified_merchant"],
+        ]);
+        let cohort_roles = parse_course_allowed_roles(&cohort_syllabus);
+        assert!(!can_learner_access_course(
+            &cohort_roles,
+            &[CommunityRole::Tourist]
+        ));
+        assert!(!can_learner_access_course(
+            &cohort_roles,
+            &[CommunityRole::Neighbor]
+        ));
+        assert!(can_learner_access_course(
+            &cohort_roles,
+            &[CommunityRole::ProgramMember]
+        ));
+        assert!(can_learner_access_course(
+            &cohort_roles,
+            &[CommunityRole::VerifiedMerchant]
+        ));
+
+        // Fail-closed on empty allowed_roles or empty caller_roles
+        assert!(!can_learner_access_course(&[], &[CommunityRole::Owner]));
+        assert!(!can_learner_access_course(&tour_roles, &[]));
+    }
+
+    #[test]
+    fn compute_course_reward_status_covers_all_transitions() {
+        assert_eq!(
+            compute_course_reward_status(0, 10, 0, true, false),
+            ClassroomRewardStatus::None
+        );
+        assert_eq!(
+            compute_course_reward_status(1000, 0, 0, true, false),
+            ClassroomRewardStatus::None
+        );
+        assert_eq!(
+            compute_course_reward_status(1000, 10, 10, true, true),
+            ClassroomRewardStatus::Paid
+        );
+        assert_eq!(
+            compute_course_reward_status(1000, 10, 10, true, false),
+            ClassroomRewardStatus::SpotsFilled
+        );
+        assert_eq!(
+            compute_course_reward_status(1000, 10, 12, false, false),
+            ClassroomRewardStatus::SpotsFilled
+        );
+        assert_eq!(
+            compute_course_reward_status(1000, 10, 3, true, false),
+            ClassroomRewardStatus::PendingEducatorApproval
+        );
+        assert_eq!(
+            compute_course_reward_status(1000, 10, 3, false, false),
+            ClassroomRewardStatus::None
+        );
+    }
 }

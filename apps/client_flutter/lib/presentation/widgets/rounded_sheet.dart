@@ -179,7 +179,9 @@ class RoundedSheetFrame extends StatelessWidget {
                     height: 4,
                     margin: const EdgeInsets.only(top: 12, bottom: 8),
                     decoration: BoxDecoration(
-                      color: KijijiTokens.surfaceCappuccino,
+                      color: backgroundColor == KijijiTokens.surfaceSunGold
+                          ? KijijiTokens.surfaceEspresso.withValues(alpha: 0.35)
+                          : KijijiTokens.surfaceCappuccino,
                       borderRadius: BorderRadius.circular(999),
                     ),
                   ),

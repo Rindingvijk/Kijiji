@@ -18,6 +18,8 @@ import '../application/app_runtime_facade.dart';
 import '../application/screen_security_controller.dart';
 import '../l10n/app_strings.dart';
 import 'screens/bitcoin_amount_sheet.dart';
+import 'screens/classroom_certificate_sheet.dart';
+import 'screens/classroom_course_detail_sheet.dart';
 import 'screens/classroom_lesson_sheet.dart';
 import 'screens/communities_relays_sheet.dart';
 import 'screens/compose_sheets.dart';
@@ -640,11 +642,27 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   }
 
   Widget _buildClassroomHeaderContent(HomeSnapshot snapshot) {
+    final List<ClassroomCourseModel> courses =
+        widget.facade.loadClassroomCourses();
+    final int completedCount = courses.fold<int>(
+      0,
+      (int acc, ClassroomCourseModel c) => acc + c.completedLessonsCount,
+    );
+    final int totalCount = courses.fold<int>(
+      0,
+      (int acc, ClassroomCourseModel c) => acc + c.totalLessonsCount,
+    );
+    final double progress =
+        totalCount <= 0 ? 0.0 : (completedCount / totalCount).clamp(0.0, 1.0);
+    final int pct = (progress * 100).round();
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         Text(
-          '${snapshot.communityShortName} · Offline Lessons',
+          courses.isEmpty
+              ? '${snapshot.communityShortName} · Classroom'
+              : '${snapshot.communityShortName} · ${courses.length} ${courses.length == 1 ? 'Course' : 'Courses'}',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(
@@ -655,9 +673,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         ),
         const SizedBox(height: 4),
         Text(
-          (widget.facade.isLiveCommunityMode && snapshot.totalLessons == 0)
-              ? 'No lessons published yet'
-              : '${snapshot.completedLessons} of ${snapshot.totalLessons} lessons completed · ${snapshot.classroomProgressPercent}%',
+          totalCount == 0
+              ? 'No courses published yet'
+              : '$completedCount of $totalCount lessons completed · $pct%',
           key: const Key('classroom_progress_label'),
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
@@ -674,7 +692,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           child: LinearProgressIndicator(
             key: const Key('classroom_progress_bar'),
             minHeight: 8,
-            value: snapshot.classroomProgress,
+            value: progress,
             backgroundColor: KijijiTokens.surfaceEspressoElevated,
             valueColor: const AlwaysStoppedAnimation<Color>(
               KijijiTokens.accentBitcoin,
@@ -1568,30 +1586,34 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               mode: BitcoinAmountSheetMode.shopPos,
             ),
             onOpenClassroomLesson: (String lessonId) {
-              final List<ClassroomTrackItem> tracks =
-                  widget.facade.loadClassroomTracks();
-              if (tracks.isEmpty) {
-                _selectTab(AppTab.classroom);
+              final ({
+                ClassroomCourseModel course,
+                ClassroomLessonModel lesson,
+              })? resolved = _findCourseAndLessonById(lessonId);
+              if (resolved != null) {
+                _openRichClassroomLessonSheet(
+                  context,
+                  course: resolved.course,
+                  lesson: resolved.lesson,
+                );
                 return;
               }
-              final ClassroomTrackItem target = tracks.firstWhere(
-                (ClassroomTrackItem t) => t.id == lessonId,
-                orElse: () => tracks.first,
-              );
-              _openClassroomLessonSheet(context, target);
+              _selectTab(AppTab.classroom);
             },
             onOpenClassroom: () {
-              final List<ClassroomTrackItem> tracks =
-                  widget.facade.loadClassroomTracks();
-              if (tracks.isEmpty) {
-                _selectTab(AppTab.classroom);
+              final ({
+                ClassroomCourseModel course,
+                ClassroomLessonModel lesson,
+              })? next = _findFirstActiveCourseLesson();
+              if (next != null) {
+                _openRichClassroomLessonSheet(
+                  context,
+                  course: next.course,
+                  lesson: next.lesson,
+                );
                 return;
               }
-              final ClassroomTrackItem target = tracks.firstWhere(
-                (ClassroomTrackItem t) => !t.isCompleted && !t.isDripLocked,
-                orElse: () => tracks.first,
-              );
-              _openClassroomLessonSheet(context, target);
+              _selectTab(AppTab.classroom);
             },
             onOpenTownsquare: () => _selectTab(AppTab.townsquare),
           ),
@@ -1691,34 +1713,33 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           ),
         );
       case AppTab.classroom:
-        final List<ClassroomTrackItem> classroomTracks =
-            widget.facade.loadClassroomTracks();
-        if (classroomTracks.isEmpty && widget.facade.isLiveCommunityMode) {
-          return RefreshIndicator(
-            key: const Key('kijiji_pull_to_refresh'),
-            color: KijijiTokens.accentBitcoin,
-            onRefresh: _handleSyncRefresh,
-            child: ListView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(16, 24, 16, 116),
-              children: <Widget>[
-                EmptyStateStickerView(
-                  key: const Key('classroom_live_empty_state'),
-                  assetPath: 'assets/stickers/townsquare_empty.png',
-                  title: 'No lessons published yet',
-                  subtitle:
-                      'Community lessons will appear here as soon as your educators publish them.',
-                  ctaLabel: 'Refresh',
-                  onCtaPressed: () => _handleSyncRefresh().ignore(),
-                ),
-              ],
+        final List<ClassroomCourseModel> courses =
+            widget.facade.loadClassroomCourses();
+        final List<ClassroomCertificateModel> certificates =
+            widget.facade.loadClassroomCertificates();
+        return RefreshIndicator(
+          key: const Key('kijiji_pull_to_refresh'),
+          color: KijijiTokens.accentBitcoin,
+          onRefresh: _handleSyncRefresh,
+          child: ClassroomTabBody(
+            courses: courses,
+            certificatesCount: certificates.length,
+            allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+            onRefresh: () => _handleSyncRefresh().ignore(),
+            onOpenCourse: (ClassroomCourseModel course) =>
+                _openClassroomCourseDetailSheet(context, course),
+            onContinueLesson: (
+              ClassroomCourseModel course,
+              ClassroomLessonModel lesson,
+            ) =>
+                _openRichClassroomLessonSheet(
+              context,
+              course: course,
+              lesson: lesson,
             ),
-          );
-        }
-        return ClassroomTabBody(
-          tracks: classroomTracks,
-          onOpenTrack: (ClassroomTrackItem lesson) =>
-              _openClassroomLessonSheet(context, lesson),
+            onOpenCertificates: () =>
+                _openClassroomCertificatesSheet(context),
+          ),
         );
       case AppTab.townsquare:
         return RefreshIndicator(
@@ -2684,19 +2705,232 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     ).ignore();
   }
 
-  void _openClassroomLessonSheet(
+  ({ClassroomCourseModel course, ClassroomLessonModel lesson})?
+      _findCourseAndLessonById(String lessonId) {
+    final List<ClassroomCourseModel> courses =
+        widget.facade.loadClassroomCourses();
+    for (final ClassroomCourseModel course in courses) {
+      for (final ClassroomLessonModel lesson in course.lessons) {
+        if (lesson.id == lessonId) {
+          return (course: course, lesson: lesson);
+        }
+      }
+    }
+    return null;
+  }
+
+  ({ClassroomCourseModel course, ClassroomLessonModel lesson})?
+      _findFirstActiveCourseLesson() {
+    final List<ClassroomCourseModel> courses =
+        widget.facade.loadClassroomCourses();
+    for (final ClassroomCourseModel course in courses) {
+      final ClassroomLessonModel? active = course.nextActiveLesson;
+      if (active != null) {
+        return (course: course, lesson: active);
+      }
+    }
+    for (final ClassroomCourseModel course in courses) {
+      if (course.lessons.isNotEmpty) {
+        return (course: course, lesson: course.lessons.first);
+      }
+    }
+    return null;
+  }
+
+  ClassroomCourseModel? _findLatestCourseById(String courseId) {
+    for (final ClassroomCourseModel course
+        in widget.facade.loadClassroomCourses()) {
+      if (course.id == courseId) {
+        return course;
+      }
+    }
+    return null;
+  }
+
+  ClassroomCertificateModel? _findCertificateForCourse(String courseId) {
+    for (final ClassroomCertificateModel cert
+        in widget.facade.loadClassroomCertificates()) {
+      if (cert.courseId == courseId) {
+        return cert;
+      }
+    }
+    return null;
+  }
+
+  void _openClassroomCourseDetailSheet(
     BuildContext context,
-    ClassroomTrackItem lesson,
+    ClassroomCourseModel course,
   ) {
-    showClassroomLessonSheet(
+    showClassroomCourseDetailSheet(
       context: context,
-      lesson: lesson,
-      onLessonCompleted: (String lessonId) {
-        setState(() {
-          widget.facade.markClassroomLessonCompleted(lessonId);
-        });
+      initialCourse: course,
+      loadLatestCourse: _findLatestCourseById,
+      allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+      onToggleSaveOffline: (String courseId, bool savedOffline) {
+        final bool ok = widget.facade.toggleCourseOfflineSaved(
+          courseId: courseId,
+          savedOffline: savedOffline,
+        );
+        if (ok) {
+          setState(() {});
+        }
+        return ok;
+      },
+      onOpenLesson: (
+        ClassroomCourseModel latestCourse,
+        ClassroomLessonModel lesson,
+      ) {
+        _openRichClassroomLessonSheet(
+          context,
+          course: latestCourse,
+          lesson: lesson,
+        );
+      },
+      onViewCertificate: () {
+        final ClassroomCertificateModel? cert =
+            _findCertificateForCourse(course.id);
+        if (cert != null) {
+          _openClassroomCelebrationSheet(context, cert);
+        }
       },
     ).ignore();
+  }
+
+  void _openRichClassroomLessonSheet(
+    BuildContext context, {
+    required ClassroomCourseModel course,
+    required ClassroomLessonModel lesson,
+  }) {
+    showClassroomLessonSheet(
+      context: context,
+      course: course,
+      richLesson: lesson,
+      allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+      onCompleteLesson: (
+        String courseId,
+        String lessonId,
+        Map<String, String> quizAnswers,
+      ) {
+        final ClassroomLessonCompletionResult result =
+            widget.facade.completeClassroomLesson(
+          courseId: courseId,
+          lessonId: lessonId,
+          quizAnswers: quizAnswers,
+        );
+        if (result.completed) {
+          setState(() {});
+          _triggerPostPublishSync();
+        }
+        return result;
+      },
+      onSubmitHomework: (
+        String courseId,
+        String lessonId,
+        String messagePlainText,
+        String? attachmentSha256,
+      ) {
+        final ClassroomHomeworkResult result =
+            widget.facade.submitClassroomHomework(
+          courseId: courseId,
+          lessonId: lessonId,
+          messagePlainText: messagePlainText,
+          attachmentSha256: attachmentSha256,
+        );
+        if (result.success) {
+          setState(() {});
+          _triggerPostPublishSync();
+        }
+        return result;
+      },
+      onOpenNextLesson: (ClassroomLessonModel nextLesson) {
+        final ClassroomCourseModel updatedCourse =
+            _findLatestCourseById(course.id) ?? course;
+        _openRichClassroomLessonSheet(
+          context,
+          course: updatedCourse,
+          lesson: nextLesson,
+        );
+      },
+      onOpenCertificate: (ClassroomCertificateModel cert) {
+        _openClassroomCelebrationSheet(context, cert);
+      },
+    ).ignore();
+  }
+
+  void _openClassroomCelebrationSheet(
+    BuildContext context,
+    ClassroomCertificateModel certificate,
+  ) {
+    showClassroomCompletionCelebrationSheet(
+      context: context,
+      certificate: certificate,
+      onToggleShowOnProfile: (String certificateId, bool showOnProfile) {
+        final bool ok = widget.facade.toggleCertificateOnProfile(
+          certificateId: certificateId,
+          showOnProfile: showOnProfile,
+        );
+        if (ok) {
+          setState(() {});
+          _triggerPostPublishSync();
+        }
+        return ok;
+      },
+      onShareToTownsquare: (ClassroomCertificateModel cert) =>
+          _shareCertificateToTownsquare(context, cert),
+    ).ignore();
+  }
+
+  void _openClassroomCertificatesSheet(BuildContext context) {
+    showClassroomCertificatesGallerySheet(
+      context: context,
+      loadCertificates: widget.facade.loadClassroomCertificates,
+      onToggleShowOnProfile: (String certificateId, bool showOnProfile) {
+        final bool ok = widget.facade.toggleCertificateOnProfile(
+          certificateId: certificateId,
+          showOnProfile: showOnProfile,
+        );
+        if (ok) {
+          setState(() {});
+          _triggerPostPublishSync();
+        }
+        return ok;
+      },
+      onShareToTownsquare: (ClassroomCertificateModel cert) =>
+          _shareCertificateToTownsquare(context, cert),
+    ).ignore();
+  }
+
+  void _shareCertificateToTownsquare(
+    BuildContext context,
+    ClassroomCertificateModel cert,
+  ) {
+    final TownsquarePublishResult res = widget.facade.publishTownsquarePost(
+      scope: TownsquareScope.community,
+      originScope: TownsquareScope.community,
+      content:
+          'Completed "${cert.courseTitle}" in ${cert.communityName} Classroom!',
+    );
+    if (res.success) {
+      setState(() {});
+      _triggerPostPublishSync();
+    }
+    final ScaffoldMessengerState? messenger =
+        ScaffoldMessenger.maybeOf(context);
+    if (messenger != null) {
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            key: const Key('certificate_shared_snackbar'),
+            content: Text(
+              res.success
+                  ? 'Shared your certificate in Townsquare!'
+                  : res.message,
+            ),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+    }
   }
 
   Widget _buildWebOnboardingGate() {

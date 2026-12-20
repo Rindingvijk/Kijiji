@@ -8,10 +8,11 @@ use core_protocol_engine::commerce::{
     classify_rate_freshness, convert_sats_to_fiat_minor, default_market_listing_categories,
 };
 use core_types::{
-    ActiveLightningAddressSource, BitcoinNetwork, CommunityLnurlMode, CommunityRole, DomainError,
-    LightningAddressState, ListingType, MarketFulfillmentMode, MarketListingStatus,
-    MarketPaymentPreference, MarketStockMode, NostrEventEnvelope, NostrProfileMetadata,
-    ProfileSlot, RateFreshnessBand, WalletBackupState, DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+    ActiveLightningAddressSource, BitcoinNetwork, ClassroomRewardStatus, CommunityLnurlMode,
+    CommunityRole, CourseProvenanceMode, DomainError, LightningAddressState, ListingType,
+    MarketFulfillmentMode, MarketListingStatus, MarketPaymentPreference, MarketStockMode,
+    NostrEventEnvelope, NostrProfileMetadata, ProfileSlot, QuizEvaluationResult, QuizSchemaV1,
+    RateFreshnessBand, WalletBackupState, DEFAULT_MARKET_P2P_EXPIRY_DAYS,
     DEFAULT_PLATFORM_LNURL_DOMAIN, DEFAULT_QUICK_ZAP_SATS,
 };
 use serde::{Deserialize, Serialize};
@@ -487,4 +488,117 @@ pub struct MarketListingDto {
     pub expires_at_unix: Option<i64>,
     pub created_at_unix: i64,
     pub event: NostrEventEnvelope,
+}
+
+/// Federated Classroom lesson projection DTO (`ADR-0006` §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassroomLessonDto {
+    pub id: String,
+    pub course_id: String,
+    pub title: String,
+    pub summary: String,
+    pub duration_label: String,
+    pub format_label: String,
+    pub markdown_body: String,
+    pub is_completed: bool,
+    pub is_drip_locked: bool,
+    pub drip_unlock_days_remaining: u32,
+    pub has_assignment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_duration_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_size_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blossom_video_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiz: Option<QuizSchemaV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_quiz_score_pct: Option<u8>,
+}
+
+/// Federated Classroom course syllabus projection DTO (`ADR-0006` §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassroomCourseDto {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_image_url: Option<String>,
+    #[serde(default)]
+    pub allowed_roles: Vec<CommunityRole>,
+    #[serde(default)]
+    pub provenance_mode: CourseProvenanceMode,
+    pub origin_community: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_by_community: Option<String>,
+    #[serde(default)]
+    pub educator_pubkeys: Vec<String>,
+    #[serde(default)]
+    pub saved_offline: bool,
+    #[serde(default)]
+    pub reward_sats: u64,
+    #[serde(default)]
+    pub reward_max_spots: u32,
+    #[serde(default)]
+    pub reward_spots_claimed: u32,
+    #[serde(default)]
+    pub reward_status: ClassroomRewardStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_id: Option<String>,
+    #[serde(default)]
+    pub certificate_show_on_profile: bool,
+    #[serde(default)]
+    pub lessons: Vec<ClassroomLessonDto>,
+}
+
+/// Earned `NIP-58` Classroom completion certificate DTO (`ADR-0006` §9.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassroomCertificateDto {
+    pub certificate_id: String,
+    pub course_id: String,
+    pub course_title: String,
+    pub community_name: String,
+    pub educator_name: String,
+    pub issued_at_unix: i64,
+    pub show_on_profile: bool,
+    pub reward_sats: u64,
+    pub reward_status: ClassroomRewardStatus,
+}
+
+/// Read-only Classroom overview returned by `RuntimeCommand::QueryClassroomOverview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassroomOverviewDto {
+    pub courses: Vec<ClassroomCourseDto>,
+    pub certificates: Vec<ClassroomCertificateDto>,
+    pub educator_progress_receipts_queued: u32,
+}
+
+/// Result DTO returned by `RuntimeCommand::CompleteClassroomLesson`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassroomLessonCompletionResultDto {
+    pub course_id: String,
+    pub lesson_id: String,
+    pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiz_result: Option<QuizEvaluationResult>,
+    pub progress_receipt_encrypted: bool,
+    pub progress_recipient_count: u32,
+    pub course_completed_now: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<ClassroomCertificateDto>,
+}
+
+/// Result DTO returned by `RuntimeCommand::SubmitClassroomHomework`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassroomHomeworkSubmissionResultDto {
+    pub course_id: String,
+    pub lesson_id: String,
+    pub encrypted_envelope_count: u32,
+    pub recipient_count: u32,
 }

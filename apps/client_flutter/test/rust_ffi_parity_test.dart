@@ -2972,4 +2972,188 @@ void main() {
       facade.dispose();
     }
   });
+
+  test(
+      'ADR-0006 §9 Classroom Rust cdylib FFI parity: fail-closed SEC-T3-01/SEC-T3-02/CR-TAB3-03 gates via pca_runtime_dispatch_json',
+      () {
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+    );
+    try {
+      expect(facade.provisionNativeAccount('369258')['status'], equals('ok'));
+      final String educatorPk = FakeAppRuntimeFacade.faithPubkey;
+
+      // 1. QueryClassroomOverview in an empty community returns courses: [] even when
+      //    caller_roles: ['owner'] is supplied (zero role escalation, zero mockups!).
+      final Map<String, dynamic> ownerOverviewResp =
+          facade.dispatchRuntimeCommandJson(
+        <String, dynamic>{
+          'command': 'query_classroom_overview',
+          'caller_roles': <String>['owner'],
+        },
+        traceId: 'ffi-classroom-overview-owner',
+      );
+      expect(ownerOverviewResp['status'], equals('ok'));
+      final Map<String, dynamic> ownerOverviewDto =
+          jsonDecode(ownerOverviewResp['message'] as String)
+              as Map<String, dynamic>;
+      expect(ownerOverviewDto['courses'], isEmpty);
+      expect(ownerOverviewDto['certificates'], isEmpty);
+      expect(ownerOverviewDto['educator_progress_receipts_queued'], equals(0));
+
+      // Fail-closed empty caller_roles also returns empty courses
+      expect(
+        facade.loadClassroomCourses(callerRolesOverride: const <String>[]),
+        isEmpty,
+      );
+
+      // 2. SEC-T3-01 / SEC-T3-02: complete_classroom_lesson, submit_classroom_homework,
+      //    and toggle_course_offline_saved on an uncached/unknown course MUST fail closed
+      //    (zero self-allowlist bypass even when caller supplies educator_pubkeys!).
+      final Matcher uncachedCourseErrCode = anyOf(
+        equals('CLASSROOM_CURRICULUM_MISSING_LESSON'),
+        equals('CLASSROOM_HOMEWORK_RECIPIENT_INVALID'),
+      );
+
+      final Map<String, dynamic> uncachedComplete =
+          facade.dispatchRuntimeCommandJson(
+        <String, dynamic>{
+          'command': 'complete_classroom_lesson',
+          'course_id': 'uncached_course_999',
+          'lesson_id': 'uncached_lesson_1',
+          'quiz_answers': <String, String>{'q1': 'a'},
+          'educator_pubkeys': <String>[educatorPk],
+        },
+        traceId: 'ffi-classroom-complete-uncached',
+      );
+      expect(uncachedComplete['status'], equals('err'));
+      expect(
+        (uncachedComplete['error'] as Map<String, dynamic>)['code'],
+        uncachedCourseErrCode,
+      );
+
+      final Map<String, dynamic> uncachedHomework =
+          facade.dispatchRuntimeCommandJson(
+        <String, dynamic>{
+          'command': 'submit_classroom_homework',
+          'course_id': 'uncached_course_999',
+          'lesson_id': 'uncached_lesson_1',
+          'message_plain_text': 'Clean note targeting uncached course',
+          'educator_pubkeys': <String>[educatorPk],
+        },
+        traceId: 'ffi-classroom-hw-uncached',
+      );
+      expect(uncachedHomework['status'], equals('err'));
+      expect(
+        (uncachedHomework['error'] as Map<String, dynamic>)['code'],
+        uncachedCourseErrCode,
+      );
+
+      final Map<String, dynamic> uncachedOfflineToggle =
+          facade.dispatchRuntimeCommandJson(
+        <String, dynamic>{
+          'command': 'toggle_course_offline_saved',
+          'course_id': 'uncached_course_999',
+          'saved_offline': true,
+        },
+        traceId: 'ffi-classroom-offline-uncached',
+      );
+      expect(uncachedOfflineToggle['status'], equals('err'));
+      expect(
+        (uncachedOfflineToggle['error'] as Map<String, dynamic>)['code'],
+        uncachedCourseErrCode,
+      );
+
+      // 3. SubmitClassroomHomework input validation: raw HTML & uppercase Zero-GPS blocked fail-closed!
+      final Map<String, dynamic> hwHtml = facade.dispatchRuntimeCommandJson(
+        <String, dynamic>{
+          'command': 'submit_classroom_homework',
+          'course_id': 'course_community_tour',
+          'lesson_id': 'tour_lesson_1',
+          'message_plain_text': '<script>alert(1)</script>',
+          'educator_pubkeys': <String>[educatorPk],
+        },
+        traceId: 'ffi-classroom-hw-html',
+      );
+      expect(hwHtml['status'], equals('err'));
+      expect(
+        (hwHtml['error'] as Map<String, dynamic>)['code'],
+        equals('CLASSROOM_RAW_HTML_REJECTED'),
+      );
+
+      final Map<String, dynamic> hwUpperGeo = facade.dispatchRuntimeCommandJson(
+        <String, dynamic>{
+          'command': 'submit_classroom_homework',
+          'course_id': 'course_community_tour',
+          'lesson_id': 'tour_lesson_1',
+          'message_plain_text': 'Meet at GEO:1.23,36.8 tomorrow',
+          'educator_pubkeys': <String>[educatorPk],
+        },
+        traceId: 'ffi-classroom-hw-upper-geo',
+      );
+      expect(hwUpperGeo['status'], equals('err'));
+      expect(
+        (hwUpperGeo['error'] as Map<String, dynamic>)['code'],
+        equals('ZERO_GPS_VIOLATION'),
+      );
+
+      final Map<String, dynamic> hwUpperMaps =
+          facade.dispatchRuntimeCommandJson(
+        <String, dynamic>{
+          'command': 'submit_classroom_homework',
+          'course_id': 'course_community_tour',
+          'lesson_id': 'tour_lesson_1',
+          'message_plain_text': 'See https://MAPS.GOOGLE.COM/?q=Home for spot',
+          'educator_pubkeys': <String>[educatorPk],
+        },
+        traceId: 'ffi-classroom-hw-upper-maps',
+      );
+      expect(hwUpperMaps['status'], equals('err'));
+      expect(
+        (hwUpperMaps['error'] as Map<String, dynamic>)['code'],
+        equals('ZERO_GPS_VIOLATION'),
+      );
+
+      // 4. ToggleCertificateOnProfile dispatches cleanly over pca_runtime_dispatch_json
+      final Map<String, dynamic> certToggleOn =
+          facade.dispatchRuntimeCommandJson(
+        <String, dynamic>{
+          'command': 'toggle_certificate_on_profile',
+          'certificate_id': 'cert-tour-001',
+          'show_on_profile': true,
+        },
+        traceId: 'ffi-classroom-cert-toggle-on',
+      );
+      expect(certToggleOn['status'], equals('ok'));
+      final Map<String, dynamic> certToggleOff =
+          facade.dispatchRuntimeCommandJson(
+        <String, dynamic>{
+          'command': 'toggle_certificate_on_profile',
+          'certificate_id': 'cert-tour-001',
+          'show_on_profile': false,
+        },
+        traceId: 'ffi-classroom-cert-toggle-off',
+      );
+      expect(certToggleOff['status'], equals('ok'));
+
+      // 5. CR-TAB3-NB-03: Demo fallback symmetry when !isLiveCommunityMode vs strict fail-closed in Live Mode
+      final ClassroomLessonCompletionResult demoComplete =
+          facade.completeClassroomLesson(
+        courseId: 'course_community_tour',
+        lessonId: 'tour_lesson_3',
+      );
+      expect(demoComplete.completed, isTrue);
+
+      facade.setLiveNetworkEnabledForTest(true);
+      final ClassroomLessonCompletionResult liveFailClosed =
+          facade.completeClassroomLesson(
+        courseId: 'course_community_tour',
+        lessonId: 'tour_lesson_3',
+      );
+      expect(liveFailClosed.completed, isFalse);
+      expect(liveFailClosed.errorCode, uncachedCourseErrCode);
+    } finally {
+      facade.dispose();
+    }
+  });
 }

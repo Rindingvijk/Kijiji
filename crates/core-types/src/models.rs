@@ -17,9 +17,47 @@ pub enum CommunityRole {
     ProgramMember,
     Neighbor,
     ProbationMember,
+    Tourist,
 }
 
 impl CommunityRole {
+    /// Returns the canonical lowercase `snake_case` wire/tag value for all 11 roles.
+    #[must_use]
+    pub const fn as_tag_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::BoardAdmin => "board_admin",
+            Self::Moderator => "moderator",
+            Self::Educator => "educator",
+            Self::VerifiedMerchant => "verified_merchant",
+            Self::ShopManager => "shop_manager",
+            Self::CashierPos => "cashier_pos",
+            Self::ProgramMember => "program_member",
+            Self::Neighbor => "neighbor",
+            Self::ProbationMember => "probation_member",
+            Self::Tourist => "tourist",
+        }
+    }
+
+    /// Parses an exact canonical lowercase `snake_case` role tag string (fail-closed on unknown/malformed values).
+    #[must_use]
+    pub fn from_tag_str(raw: &str) -> Option<Self> {
+        match raw {
+            "owner" => Some(Self::Owner),
+            "board_admin" => Some(Self::BoardAdmin),
+            "moderator" => Some(Self::Moderator),
+            "educator" => Some(Self::Educator),
+            "verified_merchant" => Some(Self::VerifiedMerchant),
+            "shop_manager" => Some(Self::ShopManager),
+            "cashier_pos" => Some(Self::CashierPos),
+            "program_member" => Some(Self::ProgramMember),
+            "neighbor" => Some(Self::Neighbor),
+            "probation_member" => Some(Self::ProbationMember),
+            "tourist" => Some(Self::Tourist),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn is_steward(self) -> bool {
         matches!(self, Self::Owner | Self::BoardAdmin | Self::Moderator)
@@ -456,6 +494,27 @@ pub struct QuizEvaluationResult {
     pub score_pct: u8,
     pub passed: bool,
     pub per_question_results: Vec<QuizQuestionResult>,
+}
+
+/// Federated Classroom course provenance mode (`ADR-0006` §9 & Decision A4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CourseProvenanceMode {
+    #[default]
+    Local,
+    LiveMirror,
+    ForkAdapt,
+}
+
+/// Deterministic capped Learn-and-Earn learner reward status (`ADR-0006` §9.3, `SEC-P2-001` zero server hot keys).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassroomRewardStatus {
+    #[default]
+    None,
+    PendingEducatorApproval,
+    Paid,
+    SpotsFilled,
 }
 
 /// Release 1.1 Reserved `AiAssistantPort` strict opt-in context reference (`FE-05` / `NEG-14`).

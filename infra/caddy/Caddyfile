@@ -20,8 +20,8 @@
 		Referrer-Policy "no-referrer"
 		X-Content-Type-Options "nosniff"
 		Permissions-Policy "geolocation=(), microphone=(), camera=(), interest-cohort=()"
-		-Server
 	}
+	header -Server
 
 	# Omit/redact query strings on `/admin/osm-callback` in Caddy access logs (`SEC-ADR07-02`)
 	@osm_callback_no_log {
@@ -55,6 +55,7 @@
 	}
 
 	handle_path /app/* {
+		header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss:; frame-src https://www.youtube-nocookie.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 		root * /srv/web
 		try_files {path} /index.html
 		file_server
@@ -126,8 +127,8 @@
 		Referrer-Policy "no-referrer"
 		X-Content-Type-Options "nosniff"
 		Permissions-Policy "geolocation=(), microphone=(), camera=(), interest-cohort=()"
-		-Server
 	}
+	header -Server
 
 	# Hard-block non-Blossom relay, API, tile proxy, Web Companion, probe, and metrics paths
 	@blocked_media_routes {

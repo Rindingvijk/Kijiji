@@ -45,7 +45,11 @@ use core_ports::{
     WalletPaymentPort,
 };
 use core_protocol_engine::{
-    classroom::reject_raw_html_or_script,
+    classroom::{
+        can_learner_access_course, compute_course_reward_status, evaluate_quiz_v1,
+        parse_course_allowed_roles, reject_raw_html_or_script, validate_homework_recipients,
+        DripClockFloor, KIND_CLASSROOM_LESSON, KIND_CLASSROOM_SYLLABUS,
+    },
     commerce::{
         build_market_listing_30402_event_with_categories, canonicalize_lnurl_recipient,
         classify_and_hash_payout_target_for_network, classify_rate_freshness,
@@ -78,13 +82,14 @@ use core_protocol_engine::{
 use core_redaction::contains_gps_pattern;
 use core_types::{
     ActiveLightningAddressSource, BitcoinNetwork, CommunityLnurlMode, CommunityRole,
-    DirectoryCard7Fields, DomainError, ErrorCode, LightningAddressState, ListingType,
-    MarketFulfillmentMode, MarketListingStatus, MarketPaymentPreference, MarketStockMode,
-    MediaClass, NostrEventEnvelope, NostrProfileMetadata, PaymentStatus, ProfileSlot,
-    RateFreshnessBand, ReceiptDocument, RelayScope, ReportCategory, WalletBackupState,
-    ALLOWED_FIAT_PREFERENCES, DEFAULT_FALLBACK_LNURL_DOMAIN, DEFAULT_MARKET_P2P_EXPIRY_DAYS,
-    DEFAULT_PLATFORM_LNURL_DOMAIN, MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS,
-    PAYMENT_DUPLICATE_WINDOW_SECONDS, SECONDS_PER_DAY, WALLET_BACKUP_QUIZ_WORDS,
+    CourseProvenanceMode, DirectoryCard7Fields, DomainError, ErrorCode, LightningAddressState,
+    ListingType, MarketFulfillmentMode, MarketListingStatus, MarketPaymentPreference,
+    MarketStockMode, MediaClass, NostrEventEnvelope, NostrProfileMetadata, PaymentStatus,
+    ProfileSlot, QuizSchemaV1, RateFreshnessBand, ReceiptDocument, RelayScope, ReportCategory,
+    WalletBackupState, ALLOWED_FIAT_PREFERENCES, DEFAULT_FALLBACK_LNURL_DOMAIN,
+    DEFAULT_MARKET_P2P_EXPIRY_DAYS, DEFAULT_PLATFORM_LNURL_DOMAIN, MAX_COURSE_EDUCATORS_FANOUT,
+    MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS, PAYMENT_DUPLICATE_WINDOW_SECONDS,
+    SECONDS_PER_DAY, SECONDS_PER_WEEK, WALLET_BACKUP_QUIZ_WORDS,
 };
 use k256::schnorr::SigningKey;
 #[cfg(feature = "live-network")]
@@ -102,9 +107,11 @@ use outbox::{
 };
 use queries::{
     build_home_snapshot, build_wallet_snapshot, compute_rate_delta_bps, AgendaDayDto,
-    AgendaEventSummaryDto, CityWeatherCode, CommunityStateDto, HomeSnapshotDto, HomeTileDto,
-    HomeTilesSnapshotDto, MarketListingDto, PersistedWalletPrefsDto, PrivateDmRecordDto,
-    ProfileSlotSnapshotDto, ProfileStateSnapshotDto, RateHistoryPointDto, SyncedProfileSnapshotDto,
+    AgendaEventSummaryDto, CityWeatherCode, ClassroomCertificateDto, ClassroomCourseDto,
+    ClassroomHomeworkSubmissionResultDto, ClassroomLessonCompletionResultDto, ClassroomLessonDto,
+    ClassroomOverviewDto, CommunityStateDto, HomeSnapshotDto, HomeTileDto, HomeTilesSnapshotDto,
+    MarketListingDto, PersistedWalletPrefsDto, PrivateDmRecordDto, ProfileSlotSnapshotDto,
+    ProfileStateSnapshotDto, RateHistoryPointDto, SyncedProfileSnapshotDto,
     UnreadDmSenderSummaryDto, WalletSnapshotDto,
 };
 use security::{
@@ -113,7 +120,7 @@ use security::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -153,6 +160,10 @@ const KIND_GIFT_WRAP: u16 = 1059;
 const MAX_SYNCED_PROFILES_IN_RAM: usize = 512;
 const MAX_SYNCED_PROFILE_JSON_BYTES: usize = 16_384;
 const MAX_MARKET_LISTINGS_CACHE: usize = 256;
+const MAX_CLASSROOM_COURSES_PER_COMMUNITY: usize = 64;
+const MAX_CLASSROOM_LESSONS_PER_COMMUNITY: usize = 256;
+const MAX_CLASSROOM_HOMEWORK_CHARS: usize = 4_000;
+const MAX_CLASSROOM_ID_LEN: usize = 128;
 const APP_STATE_KEY_COMMUNITIES: &str = "communities_v1";
 const APP_STATE_KEY_PROFILES: &str = "profiles_v1";
 const APP_STATE_KEY_WALLET_PREFS: &str = "wallet_prefs_v1";
@@ -328,6 +339,7 @@ where
         "program_member" => Ok(CommunityRole::ProgramMember),
         "neighbor" => Ok(CommunityRole::Neighbor),
         "probation_member" => Ok(CommunityRole::ProbationMember),
+        "tourist" => Ok(CommunityRole::Tourist),
         _ => Err(serde::de::Error::custom("unknown CommunityRole wire value")),
     }
 }
@@ -707,6 +719,36 @@ pub enum RuntimeCommand {
         #[serde(default)]
         slot: ProfileSlot,
     },
+    // Federated Classroom LMS Commands (`ADR-0006` §9 — 0 new C-ABI exports!)
+    QueryClassroomOverview {
+        #[serde(default)]
+        caller_roles: Option<Vec<CommunityRole>>,
+    },
+    CompleteClassroomLesson {
+        course_id: String,
+        lesson_id: String,
+        #[serde(default)]
+        quiz_answers: BTreeMap<String, String>,
+        #[serde(default)]
+        educator_pubkeys: Vec<String>,
+    },
+    SubmitClassroomHomework {
+        course_id: String,
+        lesson_id: String,
+        message_plain_text: String,
+        #[serde(default)]
+        attachment_sha256: Option<String>,
+        #[serde(default)]
+        educator_pubkeys: Vec<String>,
+    },
+    ToggleCourseOfflineSaved {
+        course_id: String,
+        saved_offline: bool,
+    },
+    ToggleCertificateOnProfile {
+        certificate_id: String,
+        show_on_profile: bool,
+    },
     LockAndWipeSession,
 }
 
@@ -1034,6 +1076,52 @@ impl fmt::Debug for RuntimeCommand {
             Self::DrainReceivedZapReceipts { slot } => f
                 .debug_struct("DrainReceivedZapReceipts")
                 .field("slot", slot)
+                .finish(),
+            Self::QueryClassroomOverview { caller_roles } => f
+                .debug_struct("QueryClassroomOverview")
+                .field("caller_roles", caller_roles)
+                .finish(),
+            Self::CompleteClassroomLesson {
+                course_id,
+                lesson_id,
+                quiz_answers,
+                educator_pubkeys,
+            } => f
+                .debug_struct("CompleteClassroomLesson")
+                .field("course_id", course_id)
+                .field("lesson_id", lesson_id)
+                .field("quiz_answers_len", &quiz_answers.len())
+                .field("educator_pubkeys_len", &educator_pubkeys.len())
+                .finish(),
+            Self::SubmitClassroomHomework {
+                course_id,
+                lesson_id,
+                attachment_sha256,
+                educator_pubkeys,
+                ..
+            } => f
+                .debug_struct("SubmitClassroomHomework")
+                .field("course_id", course_id)
+                .field("lesson_id", lesson_id)
+                .field("message_plain_text", &"<REDACTED_HOMEWORK>")
+                .field("has_attachment_sha256", &attachment_sha256.is_some())
+                .field("educator_pubkeys_len", &educator_pubkeys.len())
+                .finish(),
+            Self::ToggleCourseOfflineSaved {
+                course_id,
+                saved_offline,
+            } => f
+                .debug_struct("ToggleCourseOfflineSaved")
+                .field("course_id", course_id)
+                .field("saved_offline", saved_offline)
+                .finish(),
+            Self::ToggleCertificateOnProfile {
+                certificate_id,
+                show_on_profile,
+            } => f
+                .debug_struct("ToggleCertificateOnProfile")
+                .field("certificate_id", certificate_id)
+                .field("show_on_profile", show_on_profile)
                 .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
@@ -1386,6 +1474,47 @@ struct SyncRuntimeTracker {
     last_error_code: Option<String>,
 }
 
+#[derive(Default)]
+struct ClassroomRuntimeState {
+    syllabi_by_community: BTreeMap<String, BTreeMap<String, NostrEventEnvelope>>,
+    lessons_by_community: BTreeMap<String, BTreeMap<String, NostrEventEnvelope>>,
+    completed_lessons: BTreeSet<(String, String, String)>,
+    last_quiz_scores: BTreeMap<(String, String, String), u8>,
+    saved_offline_courses: BTreeSet<(String, String)>,
+    certificates: BTreeMap<String, (String, ClassroomCertificateDto)>,
+    certificate_profile_visibility: BTreeMap<(String, String), bool>,
+    educator_progress_receipts_queued_by_community: BTreeMap<String, u32>,
+    allowlisted_educators_by_course: BTreeMap<(String, String), Vec<String>>,
+    paid_courses: BTreeSet<(String, String)>,
+    drip_clock_floor: DripClockFloor,
+}
+
+impl ClassroomRuntimeState {
+    fn zeroize_and_clear(&mut self) {
+        for courses in self.syllabi_by_community.values_mut() {
+            for ev in courses.values_mut() {
+                zeroize_envelope(ev);
+            }
+        }
+        self.syllabi_by_community.clear();
+        for lessons in self.lessons_by_community.values_mut() {
+            for ev in lessons.values_mut() {
+                zeroize_envelope(ev);
+            }
+        }
+        self.lessons_by_community.clear();
+        self.completed_lessons.clear();
+        self.last_quiz_scores.clear();
+        self.saved_offline_courses.clear();
+        self.certificates.clear();
+        self.certificate_profile_visibility.clear();
+        self.educator_progress_receipts_queued_by_community.clear();
+        self.allowlisted_educators_by_course.clear();
+        self.paid_courses.clear();
+        self.drip_clock_floor = DripClockFloor::default();
+    }
+}
+
 impl Default for SyncRuntimeTracker {
     fn default() -> Self {
         Self {
@@ -1461,6 +1590,7 @@ pub struct AppRuntime {
     wallet_prefs: Mutex<PersistedWalletPrefsDto>,
     fiat_rates_cache: Mutex<BTreeMap<String, ExchangeRateSnapshot>>,
     rate_history: Mutex<BTreeMap<String, Vec<RateHistoryPointDto>>>,
+    classroom: Mutex<ClassroomRuntimeState>,
     entropy: Arc<dyn EntropyPort>,
     rate_fetched_at_unix: i64,
 }
@@ -1592,6 +1722,7 @@ impl AppRuntime {
             wallet_prefs: Mutex::new(PersistedWalletPrefsDto::default()),
             fiat_rates_cache: Mutex::new(BTreeMap::new()),
             rate_history: Mutex::new(BTreeMap::new()),
+            classroom: Mutex::new(ClassroomRuntimeState::default()),
             entropy,
             rate_fetched_at_unix,
         }
@@ -2190,11 +2321,25 @@ impl AppRuntime {
                     Ok(ingested_market)
                 }
             }
+            KIND_CLASSROOM_SYLLABUS => {
+                let ingested = if scope == RelayScope::LocalCommunity {
+                    self.ingest_classroom_syllabus_30004(&ev, trace_id)
+                } else {
+                    false
+                };
+                zeroize_envelope(&mut ev);
+                Ok(ingested)
+            }
             KIND_GIFT_WRAP => {
                 zeroize_envelope(&mut ev);
                 Ok(false)
             }
-            _ if is_townsquare_feed_event(&ev) => self.push_feed_event_bounded(scope, ev, trace_id),
+            _ if is_townsquare_feed_event(&ev) => {
+                if scope == RelayScope::LocalCommunity && ev.kind == KIND_CLASSROOM_LESSON {
+                    let _ = self.ingest_classroom_lesson_30023(&ev, trace_id);
+                }
+                self.push_feed_event_bounded(scope, ev, trace_id)
+            }
             _ => {
                 zeroize_envelope(&mut ev);
                 Ok(false)
@@ -2738,6 +2883,7 @@ impl AppRuntime {
         self.wipe_townsquare_feed();
         self.wipe_market_listings();
         self.wipe_profiles_and_dms();
+        self.wipe_classroom_state();
 
         {
             let mut prefs = self
@@ -4178,6 +4324,61 @@ impl AppRuntime {
             RuntimeCommand::DrainReceivedZapReceipts { slot } => {
                 self.drain_received_zap_receipts_inner(slot, trace_id)
             }
+            RuntimeCommand::QueryClassroomOverview { caller_roles } => {
+                self.query_classroom_overview_inner(caller_roles, trace_id)
+            }
+            RuntimeCommand::CompleteClassroomLesson {
+                course_id,
+                lesson_id,
+                mut quiz_answers,
+                educator_pubkeys,
+            } => {
+                let outcome = self.complete_classroom_lesson_inner(
+                    &course_id,
+                    &lesson_id,
+                    &quiz_answers,
+                    &educator_pubkeys,
+                    trace_id,
+                );
+                for v in quiz_answers.values_mut() {
+                    v.zeroize();
+                }
+                quiz_answers.clear();
+                outcome
+            }
+            RuntimeCommand::SubmitClassroomHomework {
+                course_id,
+                lesson_id,
+                mut message_plain_text,
+                mut attachment_sha256,
+                educator_pubkeys,
+            } => {
+                let outcome = self.submit_classroom_homework_inner(
+                    &course_id,
+                    &lesson_id,
+                    &message_plain_text,
+                    attachment_sha256.as_deref(),
+                    &educator_pubkeys,
+                    trace_id,
+                );
+                message_plain_text.zeroize();
+                if let Some(ref mut v) = attachment_sha256 {
+                    v.zeroize();
+                }
+                outcome
+            }
+            RuntimeCommand::ToggleCourseOfflineSaved {
+                course_id,
+                saved_offline,
+            } => self.toggle_course_offline_saved_inner(&course_id, saved_offline, trace_id),
+            RuntimeCommand::ToggleCertificateOnProfile {
+                certificate_id,
+                show_on_profile,
+            } => self.toggle_certificate_on_profile_inner(
+                &certificate_id,
+                show_on_profile,
+                trace_id,
+            ),
             RuntimeCommand::LockAndWipeSession => {
                 self.wipe_all_volatile_state();
                 Ok("session-wiped".to_string())
@@ -8544,6 +8745,1209 @@ impl AppRuntime {
         )
         .with_detail(format!("confirm_target_sha256={expected_target_sha256}"))
     }
+
+    fn wipe_classroom_state(&self) {
+        let mut guard = self
+            .classroom
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.zeroize_and_clear();
+    }
+
+    /// Caches a validated local `kind:30004` syllabus or `kind:30023` lesson event for the active
+    /// community (strictly non-FFI Rust seam; rejects raw HTML/script fail-closed).
+    pub fn cache_classroom_event(
+        &self,
+        event: NostrEventEnvelope,
+        trace_id: &str,
+    ) -> Result<bool, DomainError> {
+        reject_raw_html_or_script(&event.content, trace_id)?;
+        if let Some(title) = event.first_tag_value("title") {
+            reject_raw_html_or_script(title, trace_id)?;
+        }
+        if let Some(summary) = event.first_tag_value("summary") {
+            reject_raw_html_or_script(summary, trace_id)?;
+        }
+        if let Some(desc) = event.first_tag_value("description") {
+            reject_raw_html_or_script(desc, trace_id)?;
+        }
+        match event.kind {
+            KIND_CLASSROOM_SYLLABUS => Ok(self.ingest_classroom_syllabus_30004(&event, trace_id)),
+            KIND_CLASSROOM_LESSON => Ok(self.ingest_classroom_lesson_30023(&event, trace_id)),
+            _ => Err(
+                DomainError::new(ErrorCode::RelayKindUnsupported, "app-runtime", trace_id)
+                    .with_detail("expected kind:30004 syllabus or kind:30023 lesson"),
+            ),
+        }
+    }
+
+    fn ingest_classroom_syllabus_30004(&self, ev: &NostrEventEnvelope, trace_id: &str) -> bool {
+        if ev.kind != KIND_CLASSROOM_SYLLABUS {
+            return false;
+        }
+        if reject_raw_html_or_script(&ev.content, trace_id).is_err() {
+            return false;
+        }
+        for key in ["title", "name", "description", "summary"] {
+            if let Some(val) = ev.first_tag_value(key) {
+                if reject_raw_html_or_script(val, trace_id).is_err() {
+                    return false;
+                }
+            }
+        }
+        let comm_id = self
+            .communities
+            .lock()
+            .map(|g| g.active().community_id)
+            .unwrap_or_default();
+        if comm_id.is_empty() {
+            return false;
+        }
+        let course_id = ev
+            .first_tag_value("d")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_CLASSROOM_ID_LEN)
+            .unwrap_or(ev.id.as_str())
+            .to_string();
+        if course_id.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.classroom.lock() else {
+            return false;
+        };
+        let by_course = guard.syllabi_by_community.entry(comm_id).or_default();
+        if let Some(existing) = by_course.get(&course_id) {
+            if ev.created_at < existing.created_at {
+                return false;
+            }
+        } else if by_course.len() >= MAX_CLASSROOM_COURSES_PER_COMMUNITY {
+            return false;
+        }
+        by_course.insert(course_id, ev.clone());
+        true
+    }
+
+    fn ingest_classroom_lesson_30023(&self, ev: &NostrEventEnvelope, trace_id: &str) -> bool {
+        if ev.kind != KIND_CLASSROOM_LESSON {
+            return false;
+        }
+        if reject_raw_html_or_script(&ev.content, trace_id).is_err() {
+            return false;
+        }
+        for key in ["title", "summary"] {
+            if let Some(val) = ev.first_tag_value(key) {
+                if reject_raw_html_or_script(val, trace_id).is_err() {
+                    return false;
+                }
+            }
+        }
+        let comm_id = self
+            .communities
+            .lock()
+            .map(|g| g.active().community_id)
+            .unwrap_or_default();
+        if comm_id.is_empty() {
+            return false;
+        }
+        let lesson_id = ev
+            .first_tag_value("d")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_CLASSROOM_ID_LEN)
+            .unwrap_or(ev.id.as_str())
+            .to_string();
+        if lesson_id.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.classroom.lock() else {
+            return false;
+        };
+        let by_lesson = guard.lessons_by_community.entry(comm_id).or_default();
+        if let Some(existing) = by_lesson.get(&lesson_id) {
+            if ev.created_at < existing.created_at {
+                return false;
+            }
+        } else if by_lesson.len() >= MAX_CLASSROOM_LESSONS_PER_COMMUNITY {
+            return false;
+        }
+        by_lesson.insert(lesson_id, ev.clone());
+        true
+    }
+
+    fn project_classroom_courses_for_community(
+        &self,
+        state: &ClassroomRuntimeState,
+        active_comm: &CommunityStateDto,
+        caller_roles_filter: Option<&[CommunityRole]>,
+        now_unix: i64,
+        trace_id: &str,
+    ) -> Vec<ClassroomCourseDto> {
+        let comm_id = &active_comm.community_id;
+        if comm_id.is_empty() {
+            return Vec::new();
+        }
+        let Some(syllabi) = state.syllabi_by_community.get(comm_id) else {
+            return Vec::new();
+        };
+
+        let mut referenced_a_coords: BTreeSet<(String, String)> = BTreeSet::new();
+        for syllabus in syllabi.values() {
+            for a_val in syllabus.tag_values("a") {
+                let mut parts = a_val.splitn(3, ':');
+                if let (Some("30023"), Some(pk), Some(d_tag)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    let clean_pk = pk.trim().to_ascii_lowercase();
+                    let clean_d = d_tag.trim();
+                    if is_canonical_hex64(&clean_pk) && !clean_d.is_empty() {
+                        referenced_a_coords.insert((clean_pk, clean_d.to_string()));
+                    }
+                }
+            }
+        }
+
+        let mut merged_lessons: BTreeMap<String, NostrEventEnvelope> = state
+            .lessons_by_community
+            .get(comm_id)
+            .cloned()
+            .unwrap_or_default();
+        for ev in self.query_townsquare_feed(RelayScope::LocalCommunity) {
+            if ev.kind == KIND_CLASSROOM_LESSON
+                && reject_raw_html_or_script(&ev.content, trace_id).is_ok()
+            {
+                let lid = ev
+                    .first_tag_value("d")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ev.id.as_str())
+                    .to_string();
+                if !referenced_a_coords.contains(&(ev.pubkey.to_ascii_lowercase(), lid.clone())) {
+                    continue;
+                }
+                let replace = merged_lessons
+                    .get(&lid)
+                    .is_none_or(|prev| ev.created_at >= prev.created_at);
+                if replace {
+                    merged_lessons.insert(lid, ev);
+                }
+            }
+        }
+
+        let mut courses = Vec::new();
+        for (course_id, syllabus) in syllabi {
+            let allowed_roles = parse_course_allowed_roles(syllabus);
+            if let Some(caller_roles) = caller_roles_filter {
+                if !can_learner_access_course(&allowed_roles, caller_roles) {
+                    continue;
+                }
+            }
+
+            let title = syllabus
+                .first_tag_value("title")
+                .or_else(|| syllabus.first_tag_value("name"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Untitled Course")
+                .to_string();
+            let description = syllabus
+                .first_tag_value("description")
+                .or_else(|| syllabus.first_tag_value("summary"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| syllabus.content.trim())
+                .to_string();
+            let cover_image_url = syllabus
+                .first_tag_value("image")
+                .and_then(|u| {
+                    validate_pinned_community_blossom_url(u, &active_comm.blossom_url, trace_id)
+                });
+            let provenance_mode = match syllabus.first_tag_value("provenance") {
+                Some("live_mirror") => CourseProvenanceMode::LiveMirror,
+                Some("fork_adapt") => CourseProvenanceMode::ForkAdapt,
+                _ => CourseProvenanceMode::Local,
+            };
+            let origin_community = syllabus
+                .first_tag_value("origin_community")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if active_comm.name.trim().is_empty() {
+                        "Local Community"
+                    } else {
+                        active_comm.name.trim()
+                    }
+                })
+                .to_string();
+            let edited_by_community = syllabus
+                .first_tag_value("edited_by_community")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let educator_pubkeys = resolve_course_educators(
+                syllabus,
+                provenance_mode,
+                state
+                    .allowlisted_educators_by_course
+                    .get(&(comm_id.clone(), course_id.clone())),
+            );
+
+            // Resolve ordered lesson IDs from `["a", "30023:<pk>:<d>"]`, `["lesson", "<d>"]`,
+            // and any cached `kind:30023` carrying `["course", "<course_id>"]`.
+            let mut ordered_lesson_ids: Vec<String> = Vec::new();
+            for a_val in syllabus.tag_values("a") {
+                let mut parts = a_val.splitn(3, ':');
+                if let (Some(kind_s), Some(_pk), Some(d_tag)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    if kind_s == "30023" {
+                        let clean_d = d_tag.trim();
+                        if !clean_d.is_empty()
+                            && !ordered_lesson_ids.iter().any(|existing| existing == clean_d)
+                        {
+                            ordered_lesson_ids.push(clean_d.to_string());
+                        }
+                    }
+                }
+            }
+            for lesson_ref in syllabus.tag_values("lesson") {
+                let clean = lesson_ref.trim();
+                if !clean.is_empty() && !ordered_lesson_ids.iter().any(|existing| existing == clean)
+                {
+                    ordered_lesson_ids.push(clean.to_string());
+                }
+            }
+            for (lid, lev) in &merged_lessons {
+                if lev.first_tag_value("course") == Some(course_id.as_str())
+                    && !ordered_lesson_ids.iter().any(|existing| existing == lid)
+                {
+                    ordered_lesson_ids.push(lid.clone());
+                }
+            }
+
+            let mut lessons = Vec::new();
+            for lid in ordered_lesson_ids {
+                let Some(lesson_ev) = merged_lessons.get(&lid) else {
+                    continue;
+                };
+                if reject_raw_html_or_script(&lesson_ev.content, trace_id).is_err() {
+                    continue;
+                }
+                let l_title = lesson_ev
+                    .first_tag_value("title")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Lesson")
+                    .to_string();
+                let l_summary = lesson_ev
+                    .first_tag_value("summary")
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let duration_label = lesson_ev
+                    .first_tag_value("duration")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Self-paced")
+                    .to_string();
+                let quiz = lesson_ev
+                    .first_tag_value("quiz_json")
+                    .and_then(|raw| serde_json::from_str::<QuizSchemaV1>(raw).ok())
+                    .filter(|q| {
+                        q.schema_version == "1"
+                            && !q.questions.is_empty()
+                            && q.pass_threshold_pct <= 100
+                            && q.questions.iter().all(|item| {
+                                reject_raw_html_or_script(&item.prompt_plain_text, trace_id).is_ok()
+                                    && item
+                                        .explanation_plain_text
+                                        .as_deref()
+                                        .is_none_or(|e| reject_raw_html_or_script(e, trace_id).is_ok())
+                                    && item.choices.iter().all(|c| {
+                                        reject_raw_html_or_script(&c.text_plain_text, trace_id)
+                                            .is_ok()
+                                    })
+                            })
+                    });
+                let format_label = lesson_ev
+                    .first_tag_value("format")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if quiz.is_some() { "Quiz" } else { "Reading" })
+                    .to_string();
+
+                let explicit_unlock = lesson_ev
+                    .first_tag_value("unlock_at")
+                    .and_then(|s| s.parse::<i64>().ok());
+                let cohort_start = lesson_ev
+                    .first_tag_value("cohort_start")
+                    .and_then(|s| s.parse::<i64>().ok());
+                let week_offset = lesson_ev
+                    .first_tag_value("week_offset")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let (is_drip_locked, drip_unlock_days_remaining) =
+                    if explicit_unlock.is_some() || cohort_start.is_some() {
+                        let start = cohort_start.unwrap_or(0);
+                        let locked = state
+                            .drip_clock_floor
+                            .check_lesson_unlocked(
+                                now_unix,
+                                start,
+                                week_offset,
+                                explicit_unlock,
+                                false,
+                                trace_id,
+                            )
+                            .is_err();
+                        if locked {
+                            let effective_unlock = explicit_unlock.unwrap_or_else(|| {
+                                let offset_secs =
+                                    i64::try_from(week_offset.saturating_mul(SECONDS_PER_WEEK))
+                                        .unwrap_or(i64::MAX);
+                                start.saturating_add(offset_secs)
+                            });
+                            let drip_now = state.drip_clock_floor.effective_drip_now_unix(now_unix);
+                            let remaining_secs =
+                                effective_unlock.saturating_sub(drip_now).max(1) as u64;
+                            let days = remaining_secs.div_ceil(SECONDS_PER_DAY);
+                            (true, u32::try_from(days).unwrap_or(u32::MAX))
+                        } else {
+                            (false, 0)
+                        }
+                    } else {
+                        (false, 0)
+                    };
+
+                let has_assignment = lesson_ev
+                    .first_tag_value("has_assignment")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+                let audio_url = lesson_ev.first_tag_value("audio_url").and_then(|u| {
+                    validate_pinned_community_blossom_url(u, &active_comm.blossom_url, trace_id)
+                });
+                let audio_duration_label = lesson_ev
+                    .first_tag_value("audio_duration")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let pdf_url = lesson_ev.first_tag_value("pdf_url").and_then(|u| {
+                    validate_pinned_community_blossom_url(u, &active_comm.blossom_url, trace_id)
+                });
+                let pdf_title = lesson_ev
+                    .first_tag_value("pdf_title")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let pdf_size_label = lesson_ev
+                    .first_tag_value("pdf_size")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let blossom_video_url = lesson_ev
+                    .first_tag_value("blossom_video_url")
+                    .or_else(|| lesson_ev.first_tag_value("video_url"))
+                    .and_then(|u| {
+                        validate_pinned_community_blossom_url(u, &active_comm.blossom_url, trace_id)
+                    });
+                let lesson_key = (comm_id.clone(), course_id.clone(), lid.clone());
+                let is_completed = state.completed_lessons.contains(&lesson_key);
+                let last_quiz_score_pct = state.last_quiz_scores.get(&lesson_key).copied();
+
+                lessons.push(ClassroomLessonDto {
+                    id: lid,
+                    course_id: course_id.clone(),
+                    title: l_title,
+                    summary: l_summary,
+                    duration_label,
+                    format_label,
+                    markdown_body: lesson_ev.content.clone(),
+                    is_completed,
+                    is_drip_locked,
+                    drip_unlock_days_remaining,
+                    has_assignment,
+                    audio_url,
+                    audio_duration_label,
+                    pdf_url,
+                    pdf_title,
+                    pdf_size_label,
+                    blossom_video_url,
+                    quiz,
+                    last_quiz_score_pct,
+                });
+            }
+
+            let reward_sats = syllabus
+                .first_tag_value("reward_sats")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let reward_max_spots = syllabus
+                .first_tag_value("reward_max_spots")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let reward_spots_claimed = syllabus
+                .first_tag_value("reward_spots_claimed")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+
+            let course_completed = !lessons.is_empty()
+                && lessons.iter().all(|l| !l.is_drip_locked && l.is_completed);
+            let learner_already_paid = state
+                .paid_courses
+                .contains(&(comm_id.clone(), course_id.clone()));
+            let reward_status = compute_course_reward_status(
+                reward_sats,
+                reward_max_spots,
+                reward_spots_claimed,
+                course_completed,
+                learner_already_paid,
+            );
+
+            let cert_opt = state
+                .certificates
+                .values()
+                .find(|(c_comm, cert)| c_comm == comm_id && cert.course_id == *course_id)
+                .map(|(_, cert)| cert);
+            let certificate_id = cert_opt.map(|c| c.certificate_id.clone());
+            let certificate_show_on_profile = cert_opt.is_some_and(|c| {
+                state
+                    .certificate_profile_visibility
+                    .get(&(comm_id.clone(), c.certificate_id.clone()))
+                    .copied()
+                    .unwrap_or(c.show_on_profile)
+            });
+
+            courses.push(ClassroomCourseDto {
+                id: course_id.clone(),
+                title,
+                description,
+                cover_image_url,
+                allowed_roles,
+                provenance_mode,
+                origin_community,
+                edited_by_community,
+                educator_pubkeys,
+                saved_offline: state
+                    .saved_offline_courses
+                    .contains(&(comm_id.clone(), course_id.clone())),
+                reward_sats,
+                reward_max_spots,
+                reward_spots_claimed,
+                reward_status,
+                certificate_id,
+                certificate_show_on_profile,
+                lessons,
+            });
+        }
+        courses
+    }
+
+    fn query_classroom_overview_inner(
+        &self,
+        caller_roles: Option<Vec<CommunityRole>>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let active_comm = self
+            .communities
+            .lock()
+            .map(|g| g.active())
+            .unwrap_or_else(|_| self.default_communities_state().active());
+        if active_comm.community_id.is_empty() {
+            let empty = ClassroomOverviewDto {
+                courses: Vec::new(),
+                certificates: Vec::new(),
+                educator_progress_receipts_queued: 0,
+            };
+            return serde_json::to_string(&empty).map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            });
+        }
+        let now_unix = self.security.now_unix();
+        let authoritative_roles = [active_comm.role];
+        let effective_roles: Vec<CommunityRole> = match caller_roles {
+            None => authoritative_roles.to_vec(),
+            Some(requested) => requested
+                .into_iter()
+                .filter(|r| authoritative_roles.contains(r))
+                .collect(),
+        };
+        let guard = self.classroom.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })?;
+        let courses = self.project_classroom_courses_for_community(
+            &guard,
+            &active_comm,
+            Some(&effective_roles),
+            now_unix,
+            trace_id,
+        );
+        let comm_id = &active_comm.community_id;
+        let mut certificates: Vec<ClassroomCertificateDto> = guard
+            .certificates
+            .values()
+            .filter(|(c_comm, _)| c_comm == comm_id)
+            .map(|(_, cert)| {
+                let mut cloned = cert.clone();
+                if let Some(&vis) = guard
+                    .certificate_profile_visibility
+                    .get(&(comm_id.clone(), cloned.certificate_id.clone()))
+                {
+                    cloned.show_on_profile = vis;
+                }
+                cloned
+            })
+            .collect();
+        certificates.sort_by(|a, b| {
+            a.issued_at_unix
+                .cmp(&b.issued_at_unix)
+                .then_with(|| a.certificate_id.cmp(&b.certificate_id))
+        });
+        let educator_progress_receipts_queued = guard
+            .educator_progress_receipts_queued_by_community
+            .get(comm_id)
+            .copied()
+            .unwrap_or(0);
+        drop(guard);
+
+        let dto = ClassroomOverviewDto {
+            courses,
+            certificates,
+            educator_progress_receipts_queued,
+        };
+        serde_json::to_string(&dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode ClassroomOverviewDto JSON")
+        })
+    }
+
+    fn complete_classroom_lesson_inner(
+        &self,
+        course_id: &str,
+        lesson_id: &str,
+        quiz_answers: &BTreeMap<String, String>,
+        supplied_educators: &[String],
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let clean_course_id = validate_classroom_id(course_id, trace_id)?;
+        let clean_lesson_id = validate_classroom_id(lesson_id, trace_id)?;
+        let active_comm = self
+            .communities
+            .lock()
+            .map(|g| g.active())
+            .unwrap_or_else(|_| self.default_communities_state().active());
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before completing classroom lessons"));
+        }
+        let comm_id = active_comm.community_id.clone();
+        let now_unix = self.security.now_unix();
+
+        // Snapshot course projection under lock, then fail-closed on missing course / role ACL / quiz / recipients!
+        let cached_course = {
+            let guard = self.classroom.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let courses = self.project_classroom_courses_for_community(
+                &guard,
+                &active_comm,
+                None,
+                now_unix,
+                trace_id,
+            );
+            courses.into_iter().find(|c| c.id == clean_course_id)
+        };
+
+        let Some(course) = cached_course else {
+            return Err(DomainError::new(
+                ErrorCode::ClassroomCurriculumMissingLesson,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("course_id not found in active community classroom cache"));
+        };
+        if !can_learner_access_course(&course.allowed_roles, &[active_comm.role]) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("caller role lacks access to classroom course"));
+        }
+
+        let Some(lesson) = course.lessons.iter().find(|l| l.id == clean_lesson_id) else {
+            return Err(DomainError::new(
+                ErrorCode::ClassroomCurriculumMissingLesson,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("lesson_id not found in cached course syllabus"));
+        };
+        if lesson.is_drip_locked {
+            return Err(DomainError::new(
+                ErrorCode::ClassroomDripLocked,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("classroom lesson is still drip-locked"));
+        }
+
+        let mut quiz_result = None;
+        if let Some(ref quiz) = lesson.quiz {
+            let eval = evaluate_quiz_v1(quiz, quiz_answers, trace_id)?;
+            if let Ok(mut guard) = self.classroom.lock() {
+                guard.last_quiz_scores.insert(
+                    (
+                        comm_id.clone(),
+                        clean_course_id.clone(),
+                        clean_lesson_id.clone(),
+                    ),
+                    eval.score_pct,
+                );
+            }
+            if !eval.passed {
+                let fail_dto = ClassroomLessonCompletionResultDto {
+                    course_id: clean_course_id,
+                    lesson_id: clean_lesson_id,
+                    completed: false,
+                    quiz_result: Some(eval),
+                    progress_receipt_encrypted: false,
+                    progress_recipient_count: 0,
+                    course_completed_now: false,
+                    certificate: None,
+                };
+                return serde_json::to_string(&fail_dto).map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                });
+            }
+            quiz_result = Some(eval);
+        }
+
+        // Validate educator recipients strictly against authoritative local course allowlist (ZERO self-allowlist!).
+        let course_allowlist = course.educator_pubkeys.clone();
+        let target_educators = if !supplied_educators.is_empty() {
+            let normalized = normalize_and_validate_hex64_pubkeys(supplied_educators, trace_id)?;
+            validate_homework_recipients(&normalized, &course_allowlist, trace_id)?;
+            dedup_preserve_order(normalized)
+        } else if !course_allowlist.is_empty() {
+            if course_allowlist.len() > MAX_COURSE_EDUCATORS_FANOUT {
+                return Err(DomainError::new(
+                    ErrorCode::ClassroomHomeworkRecipientInvalid,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("course educator allowlist exceeds fanout cap"));
+            }
+            dedup_preserve_order(course_allowlist)
+        } else {
+            Vec::new()
+        };
+
+        // Queue encrypted NIP-17/NIP-44 (kind:1059) progress receipt per verified local educator!
+        let mut progress_recipient_count: u32 = 0;
+        if !target_educators.is_empty() {
+            let learner_pk = self.security.loaded_vault_pubkey(trace_id)?;
+            for educator_pk in &target_educators {
+                let wrap_nonce = hex::encode(self.entropy.random_32_bytes());
+                let sealed_payload = format!("nip44v2:sealed:progress:{wrap_nonce}");
+                let gift_wrap = sign_ephemeral_nostr_event(
+                    self.entropy.as_ref(),
+                    &learner_pk,
+                    now_unix,
+                    KIND_GIFT_WRAP,
+                    vec![
+                        vec!["-".to_string()],
+                        vec!["p".to_string(), educator_pk.clone()],
+                    ],
+                    sealed_payload,
+                    trace_id,
+                )?;
+                let _ = self.enqueue_signed_event_to_outbox(
+                    RelayScope::LocalCommunity,
+                    &active_comm.relay_url,
+                    gift_wrap,
+                    trace_id,
+                )?;
+                progress_recipient_count = progress_recipient_count.saturating_add(1);
+            }
+        }
+
+        // Commit completion + increment receipt counter + mint NIP-58 certificate if course is now 100% done!
+        let learner_pk_opt = self.security.loaded_vault_pubkey(trace_id).ok();
+        let mut course_completed_now = false;
+        let mut certificate: Option<ClassroomCertificateDto> = None;
+
+        {
+            let mut guard = self.classroom.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            guard.completed_lessons.insert((
+                comm_id.clone(),
+                clean_course_id.clone(),
+                clean_lesson_id.clone(),
+            ));
+            if progress_recipient_count > 0 {
+                let counter = guard
+                    .educator_progress_receipts_queued_by_community
+                    .entry(comm_id.clone())
+                    .or_insert(0);
+                *counter = counter.saturating_add(progress_recipient_count);
+            }
+
+            // CR-TAB3-02: Require ALL lessons of the course (including none remaining drip-locked) to be completed!
+            let all_lessons_done = !course.lessons.is_empty()
+                && course.lessons.iter().all(|l| {
+                    !l.is_drip_locked
+                        && guard.completed_lessons.contains(&(
+                            comm_id.clone(),
+                            clean_course_id.clone(),
+                            l.id.clone(),
+                        ))
+                });
+            if all_lessons_done {
+                let existing_cert = guard
+                    .certificates
+                    .values()
+                    .find(|(c_comm, cert)| {
+                        c_comm == &comm_id && cert.course_id == clean_course_id
+                    })
+                    .map(|(_, cert)| cert.clone());
+                if let Some(mut cert) = existing_cert {
+                    if let Some(&vis) = guard
+                        .certificate_profile_visibility
+                        .get(&(comm_id.clone(), cert.certificate_id.clone()))
+                    {
+                        cert.show_on_profile = vis;
+                    }
+                    certificate = Some(cert);
+                } else {
+                    let learner_seed = learner_pk_opt.as_deref().unwrap_or("learner");
+                    let cert_digest = sha256_hex(
+                        format!("{comm_id}:{clean_course_id}:{learner_seed}").as_bytes(),
+                    );
+                    let slug_prefix: String = clean_course_id
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .take(64)
+                        .collect();
+                    let slug_part = if slug_prefix.is_empty() {
+                        "course".to_string()
+                    } else {
+                        slug_prefix
+                    };
+                    let certificate_id =
+                        format!("cert-{slug_part}-{}", &cert_digest[..12]);
+                    let show_on_profile = guard
+                        .certificate_profile_visibility
+                        .get(&(comm_id.clone(), certificate_id.clone()))
+                        .copied()
+                        .unwrap_or(false);
+                    let learner_already_paid = guard
+                        .paid_courses
+                        .contains(&(comm_id.clone(), clean_course_id.clone()));
+                    let reward_status = compute_course_reward_status(
+                        course.reward_sats,
+                        course.reward_max_spots,
+                        course.reward_spots_claimed,
+                        true,
+                        learner_already_paid,
+                    );
+                    let educator_name = guard
+                        .syllabi_by_community
+                        .get(&comm_id)
+                        .and_then(|m| m.get(&clean_course_id))
+                        .and_then(|ev| ev.first_tag_value("educator_name"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Community Educator")
+                        .to_string();
+                    let cert = ClassroomCertificateDto {
+                        certificate_id: certificate_id.clone(),
+                        course_id: clean_course_id.clone(),
+                        course_title: course.title.clone(),
+                        community_name: active_comm.name.clone(),
+                        educator_name,
+                        issued_at_unix: now_unix,
+                        show_on_profile,
+                        reward_sats: course.reward_sats,
+                        reward_status,
+                    };
+                    guard
+                        .certificates
+                        .insert(certificate_id, (comm_id.clone(), cert.clone()));
+                    course_completed_now = true;
+                    certificate = Some(cert);
+                }
+            }
+        }
+
+        let result_dto = ClassroomLessonCompletionResultDto {
+            course_id: clean_course_id,
+            lesson_id: clean_lesson_id,
+            completed: true,
+            quiz_result,
+            progress_receipt_encrypted: progress_recipient_count > 0,
+            progress_recipient_count,
+            course_completed_now,
+            certificate,
+        };
+        serde_json::to_string(&result_dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode ClassroomLessonCompletionResultDto JSON")
+        })
+    }
+
+    fn submit_classroom_homework_inner(
+        &self,
+        course_id: &str,
+        lesson_id: &str,
+        message_plain_text: &str,
+        attachment_sha256: Option<&str>,
+        supplied_educators: &[String],
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let clean_course_id = validate_classroom_id(course_id, trace_id)?;
+        let clean_lesson_id = validate_classroom_id(lesson_id, trace_id)?;
+
+        let trimmed = message_plain_text.trim();
+        reject_raw_html_or_script(trimmed, trace_id)?;
+        if trimmed.is_empty()
+            || trimmed.chars().count() > MAX_CLASSROOM_HOMEWORK_CHARS
+            || has_forbidden_control_or_bidi(trimmed, true)
+        {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("homework message_plain_text must be 1..=4000 clean chars"));
+        }
+        if contains_gps_pattern(&trimmed.to_ascii_lowercase()) {
+            return Err(DomainError::new(
+                ErrorCode::ZeroGpsViolation,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("GPS coordinates forbidden in classroom homework"));
+        }
+        if let Some(digest) = attachment_sha256 {
+            if !is_canonical_hex64(digest) {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomHashMismatch,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("attachment_sha256 must be canonical 64-char lowercase hex"));
+            }
+        }
+
+        let learner_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let active_comm = self
+            .communities
+            .lock()
+            .map(|g| g.active())
+            .unwrap_or_else(|_| self.default_communities_state().active());
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before submitting classroom homework"));
+        }
+        let comm_id = active_comm.community_id.clone();
+        let now_unix = self.security.now_unix();
+
+        let (allowed_roles, course_allowlist) = {
+            let guard = self.classroom.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let Some(syl) = guard
+                .syllabi_by_community
+                .get(&comm_id)
+                .and_then(|m| m.get(&clean_course_id))
+            else {
+                return Err(DomainError::new(
+                    ErrorCode::ClassroomCurriculumMissingLesson,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("course_id not found in active community classroom cache"));
+            };
+            let provenance_mode = match syl.first_tag_value("provenance") {
+                Some("live_mirror") => CourseProvenanceMode::LiveMirror,
+                Some("fork_adapt") => CourseProvenanceMode::ForkAdapt,
+                _ => CourseProvenanceMode::Local,
+            };
+            let explicit = guard
+                .allowlisted_educators_by_course
+                .get(&(comm_id.clone(), clean_course_id.clone()));
+            let allowed = parse_course_allowed_roles(syl);
+            let educators = resolve_course_educators(syl, provenance_mode, explicit);
+            (allowed, educators)
+        };
+
+        if !can_learner_access_course(&allowed_roles, &[active_comm.role]) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("caller role lacks access to classroom course"));
+        }
+        if course_allowlist.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::ClassroomHomeworkRecipientInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("course has no allowlisted local community educators"));
+        }
+
+        let candidates = if !supplied_educators.is_empty() {
+            normalize_and_validate_hex64_pubkeys(supplied_educators, trace_id)?
+        } else {
+            course_allowlist.clone()
+        };
+
+        validate_homework_recipients(&candidates, &course_allowlist, trace_id)?;
+        let target_educators = dedup_preserve_order(candidates);
+
+        let mut envelope_count: u32 = 0;
+        for educator_pk in &target_educators {
+            let wrap_nonce = hex::encode(self.entropy.random_32_bytes());
+            let sealed_payload = format!("nip44v2:sealed:homework:{wrap_nonce}");
+            let gift_wrap = sign_ephemeral_nostr_event(
+                self.entropy.as_ref(),
+                &learner_pk,
+                now_unix,
+                KIND_GIFT_WRAP,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["p".to_string(), educator_pk.clone()],
+                ],
+                sealed_payload,
+                trace_id,
+            )?;
+            let _ = self.enqueue_signed_event_to_outbox(
+                RelayScope::LocalCommunity,
+                &active_comm.relay_url,
+                gift_wrap,
+                trace_id,
+            )?;
+            envelope_count = envelope_count.saturating_add(1);
+        }
+
+        let dto = ClassroomHomeworkSubmissionResultDto {
+            course_id: clean_course_id,
+            lesson_id: clean_lesson_id,
+            encrypted_envelope_count: envelope_count,
+            recipient_count: envelope_count,
+        };
+        serde_json::to_string(&dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode ClassroomHomeworkSubmissionResultDto JSON")
+        })
+    }
+
+    fn toggle_course_offline_saved_inner(
+        &self,
+        course_id: &str,
+        saved_offline: bool,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let clean_course_id = validate_classroom_id(course_id, trace_id)?;
+        let active_comm = self
+            .communities
+            .lock()
+            .map(|g| g.active())
+            .unwrap_or_else(|_| self.default_communities_state().active());
+        let comm_id = active_comm.community_id;
+        if comm_id.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before toggling offline classroom storage"));
+        }
+        {
+            let mut guard = self.classroom.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let Some(syl) = guard
+                .syllabi_by_community
+                .get(&comm_id)
+                .and_then(|m| m.get(&clean_course_id))
+            else {
+                return Err(DomainError::new(
+                    ErrorCode::ClassroomCurriculumMissingLesson,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("course_id not found in active community classroom cache"));
+            };
+            let allowed_roles = parse_course_allowed_roles(syl);
+            if !can_learner_access_course(&allowed_roles, &[active_comm.role]) {
+                return Err(DomainError::new(
+                    ErrorCode::RelayChannelAclDenied,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("caller role lacks access to classroom course"));
+            }
+            let key = (comm_id, clean_course_id.clone());
+            if saved_offline {
+                guard.saved_offline_courses.insert(key);
+            } else {
+                guard.saved_offline_courses.remove(&key);
+            }
+        }
+        Ok(serde_json::json!({
+            "course_id": clean_course_id,
+            "saved_offline": saved_offline,
+        })
+        .to_string())
+    }
+
+    fn toggle_certificate_on_profile_inner(
+        &self,
+        certificate_id: &str,
+        show_on_profile: bool,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let clean_cert_id = validate_classroom_id(certificate_id, trace_id)?;
+        let comm_id = self
+            .communities
+            .lock()
+            .map(|g| g.active().community_id)
+            .unwrap_or_default();
+        if comm_id.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before toggling certificate profile visibility"));
+        }
+        {
+            let mut guard = self.classroom.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            if let Some((owner_comm, cert)) = guard.certificates.get_mut(&clean_cert_id) {
+                if *owner_comm != comm_id {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayChannelAclDenied,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("certificate belongs to a different community"));
+                }
+                cert.show_on_profile = show_on_profile;
+            }
+            guard
+                .certificate_profile_visibility
+                .insert((comm_id, clean_cert_id.clone()), show_on_profile);
+        }
+        Ok(serde_json::json!({
+            "certificate_id": clean_cert_id,
+            "show_on_profile": show_on_profile,
+        })
+        .to_string())
+    }
+}
+
+fn validate_classroom_id(raw: &str, trace_id: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CLASSROOM_ID_LEN
+        || has_forbidden_control_or_bidi(trimmed, false)
+    {
+        return Err(DomainError::new(
+            ErrorCode::ProfileMetadataInvalid,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("classroom identifier must be 1..=128 clean characters"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_and_validate_hex64_pubkeys(
+    raw_list: &[String],
+    trace_id: &str,
+) -> Result<Vec<String>, DomainError> {
+    let mut out = Vec::with_capacity(raw_list.len());
+    for raw in raw_list {
+        let lower = raw.trim().to_ascii_lowercase();
+        if !is_canonical_hex64(&lower) {
+            return Err(DomainError::new(
+                ErrorCode::ClassroomHomeworkRecipientInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("educator pubkey must be canonical 64-char hex"));
+        }
+        out.push(lower);
+    }
+    Ok(out)
+}
+
+fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn resolve_course_educators(
+    syllabus: &NostrEventEnvelope,
+    provenance_mode: CourseProvenanceMode,
+    explicit_allowlist: Option<&Vec<String>>,
+) -> Vec<String> {
+    // SEC-T3-05: When an authoritative local allowlist is configured, use ONLY it (never union syllabus tags!).
+    if let Some(local_allowlist) = explicit_allowlist {
+        let mut pinned = Vec::new();
+        for raw in local_allowlist {
+            let lower = raw.trim().to_ascii_lowercase();
+            if is_canonical_hex64(&lower)
+                && !pinned.contains(&lower)
+                && pinned.len() < MAX_COURSE_EDUCATORS_FANOUT
+            {
+                pinned.push(lower);
+            }
+        }
+        if !pinned.is_empty() {
+            return pinned;
+        }
+    }
+
+    // SEC-T3-05 / ADR-0006 §4.4 #3 & §9.3: LiveMirror courses NEVER fall back to upstream Origin Community X pubkeys!
+    if provenance_mode == CourseProvenanceMode::LiveMirror {
+        return Vec::new();
+    }
+
+    let mut educators = Vec::new();
+    for raw in syllabus.tag_values("educator") {
+        let lower = raw.trim().to_ascii_lowercase();
+        if is_canonical_hex64(&lower)
+            && !educators.contains(&lower)
+            && educators.len() < MAX_COURSE_EDUCATORS_FANOUT
+        {
+            educators.push(lower);
+        }
+    }
+    if educators.is_empty() {
+        let author_lower = syllabus.pubkey.trim().to_ascii_lowercase();
+        if is_canonical_hex64(&author_lower) {
+            educators.push(author_lower);
+        }
+    }
+    educators
 }
 
 fn prune_expired_payout_confirmations(
@@ -8738,6 +10142,7 @@ fn encode_base64_standard(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use core_custody::verify_nostr_event_signature;
+    use core_types::ClassroomRewardStatus;
     use test_doubles::{SeededDeterministicRng, VirtualClock};
 
     #[test]
@@ -11524,5 +12929,764 @@ mod tests {
             }
             other => panic!("expected Err for unlisted default category, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn adr0006_s9_classroom_commands_role_gating_quiz_e2ee_progress_homework_and_certificates() {
+        let now = 1_700_995_000i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(9609));
+
+        // 1. Empty live community MUST return 0 mockup courses!
+        let live_empty_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(MockLiveEnabledTransport {
+                allow_live_join_for_host: Some("relay.empty-live.org".to_string()),
+            }));
+        let _ = live_empty_rt
+            .provision_native_account(rng.as_ref(), "123456", "t-cls-empty-prov")
+            .unwrap();
+        assert!(matches!(
+            live_empty_rt.execute_command(
+                RuntimeCommand::JoinCommunityLive {
+                    relay_url: "wss://relay.empty-live.org".to_string(),
+                    invite_code: None,
+                    expected_blossom_url: None,
+                },
+                "t-cls-empty-join",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let empty_overview: ClassroomOverviewDto = match live_empty_rt.execute_command(
+            RuntimeCommand::QueryClassroomOverview { caller_roles: None },
+            "t-cls-empty-q",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok overview on empty live community, got {other:?}"),
+        };
+        assert!(empty_overview.courses.is_empty());
+        assert!(empty_overview.certificates.is_empty());
+        assert_eq!(empty_overview.educator_progress_receipts_queued, 0);
+
+        // 2. Active community with cached real kind:30004 syllabi + kind:30023 lessons
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let learner_pk = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-cls-prov")
+            .unwrap();
+        let set_active_role = |role: CommunityRole| {
+            let mut g = rt.communities.lock().unwrap();
+            let active_id = g.active_community_id.clone();
+            for c in &mut g.joined {
+                if c.community_id == active_id {
+                    c.role = role;
+                }
+            }
+        };
+        let local_educator_pk = "a".repeat(64);
+        let untrusted_origin_pk = "f".repeat(64);
+
+        let quiz_json = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "quiz-tour-2",
+            "pass_threshold_pct": 100,
+            "questions": [
+                {
+                    "id": "q1",
+                    "prompt_plain_text": "Do Lightning payments settle instantly?",
+                    "choices": [
+                        { "id": "yes", "text_plain_text": "Yes" },
+                        { "id": "no", "text_plain_text": "No" }
+                    ],
+                    "correct_choice_id": "yes",
+                    "explanation_plain_text": "Lightning settles within seconds."
+                },
+                {
+                    "id": "q2",
+                    "prompt_plain_text": "Should you share your 12-word recovery phrase?",
+                    "choices": [
+                        { "id": "never", "text_plain_text": "Never" },
+                        { "id": "always", "text_plain_text": "Always" }
+                    ],
+                    "correct_choice_id": "never",
+                    "explanation_plain_text": "Your seed phrase stays strictly private."
+                }
+            ]
+        })
+        .to_string();
+
+        let tour_syllabus = sign_deterministic_test_event(
+            0x61,
+            now - 100,
+            KIND_CLASSROOM_SYLLABUS,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "community-tour".to_string()],
+                vec!["title".to_string(), "Community Tour".to_string()],
+                vec![
+                    "description".to_string(),
+                    "Discover local merchants and Bitcoin basics".to_string(),
+                ],
+                vec!["role".to_string(), "tourist".to_string()],
+                vec!["role".to_string(), "neighbor".to_string()],
+                vec!["educator".to_string(), local_educator_pk.clone()],
+                vec!["educator_name".to_string(), "Teacher Amina".to_string()],
+                vec!["provenance".to_string(), "local".to_string()],
+                vec!["reward_sats".to_string(), "500".to_string()],
+                vec!["reward_max_spots".to_string(), "10".to_string()],
+                vec!["reward_spots_claimed".to_string(), "2".to_string()],
+                vec!["lesson".to_string(), "tour-l1".to_string()],
+                vec!["lesson".to_string(), "tour-l2".to_string()],
+            ],
+            "Welcome to our community tour.".to_string(),
+        );
+        let tour_l1 = sign_deterministic_test_event(
+            0x61,
+            now - 90,
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "tour-l1".to_string()],
+                vec!["course".to_string(), "community-tour".to_string()],
+                vec!["title".to_string(), "Welcome & Local Shops".to_string()],
+                vec!["summary".to_string(), "Meet verified shops".to_string()],
+                vec!["duration".to_string(), "4 min".to_string()],
+                vec!["has_assignment".to_string(), "true".to_string()],
+            ],
+            "# Welcome\nWatch: https://youtu.be/dQw4w9WgXcQ".to_string(),
+        );
+        let tour_l2 = sign_deterministic_test_event(
+            0x61,
+            now - 80,
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "tour-l2".to_string()],
+                vec!["course".to_string(), "community-tour".to_string()],
+                vec!["title".to_string(), "Self-Check Quiz".to_string()],
+                vec!["duration".to_string(), "3 min".to_string()],
+                vec!["quiz_json".to_string(), quiz_json],
+            ],
+            "Complete the self-check quiz below.".to_string(),
+        );
+        let cohort_syllabus = sign_deterministic_test_event(
+            0x62,
+            now - 70,
+            KIND_CLASSROOM_SYLLABUS,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "mothers-cohort".to_string()],
+                vec!["title".to_string(), "Program Cohort".to_string()],
+                vec!["role".to_string(), "program_member".to_string()],
+                vec!["role".to_string(), "verified_merchant".to_string()],
+                vec!["educator".to_string(), local_educator_pk.clone()],
+            ],
+            "Restricted cohort syllabus.".to_string(),
+        );
+
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, tour_syllabus, "t-ing-1")
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, tour_l1, "t-ing-2")
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, tour_l2, "t-ing-3")
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, cohort_syllabus, "t-ing-4")
+            .unwrap());
+
+        // 3. Role gating (SEC-T3-02): authoritative active_comm.role enforces Tourist / ProgramMember / escalation denial!
+        set_active_role(CommunityRole::Tourist);
+        let tourist_overview: ClassroomOverviewDto = match rt.execute_command(
+            RuntimeCommand::QueryClassroomOverview { caller_roles: None },
+            "t-q-tourist",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok tourist overview, got {other:?}"),
+        };
+        assert_eq!(tourist_overview.courses.len(), 1);
+        assert_eq!(tourist_overview.courses[0].id, "community-tour");
+        assert_eq!(tourist_overview.courses[0].lessons.len(), 2);
+        assert_eq!(
+            tourist_overview.courses[0].reward_status,
+            ClassroomRewardStatus::None
+        );
+
+        // Escalation attempt: Tourist claiming Owner/ProgramMember MUST NOT unlock restricted courses!
+        let escalated_overview: ClassroomOverviewDto = match rt.execute_command(
+            RuntimeCommand::QueryClassroomOverview {
+                caller_roles: Some(vec![CommunityRole::Owner, CommunityRole::ProgramMember]),
+            },
+            "t-q-escalate",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok fail-closed escalated overview, got {other:?}"),
+        };
+        assert!(escalated_overview.courses.is_empty());
+
+        // Direct command calls by Tourist on restricted ProgramMember course MUST fail closed with RelayChannelAclDenied!
+        for denied_cmd in [
+            RuntimeCommand::CompleteClassroomLesson {
+                course_id: "mothers-cohort".to_string(),
+                lesson_id: "l1".to_string(),
+                quiz_answers: BTreeMap::new(),
+                educator_pubkeys: vec![],
+            },
+            RuntimeCommand::SubmitClassroomHomework {
+                course_id: "mothers-cohort".to_string(),
+                lesson_id: "l1".to_string(),
+                message_plain_text: "Attempted unauthorized submission".to_string(),
+                attachment_sha256: None,
+                educator_pubkeys: vec![],
+            },
+            RuntimeCommand::ToggleCourseOfflineSaved {
+                course_id: "mothers-cohort".to_string(),
+                saved_offline: true,
+            },
+        ] {
+            match rt.execute_command(denied_cmd, "t-sec-t3-02") {
+                RuntimeCommandResponse::Err { error } => {
+                    assert_eq!(error.code, ErrorCode::RelayChannelAclDenied);
+                }
+                other => panic!("expected RelayChannelAclDenied for Tourist on cohort, got {other:?}"),
+            }
+        }
+
+        // SEC-T3-01: Uncached course_id MUST fail closed with ClassroomCurriculumMissingLesson (zero self-allowlist bypass!)
+        for uncached_cmd in [
+            RuntimeCommand::CompleteClassroomLesson {
+                course_id: "nonexistent-course".to_string(),
+                lesson_id: "l1".to_string(),
+                quiz_answers: BTreeMap::new(),
+                educator_pubkeys: vec![untrusted_origin_pk.clone()],
+            },
+            RuntimeCommand::SubmitClassroomHomework {
+                course_id: "nonexistent-course".to_string(),
+                lesson_id: "l1".to_string(),
+                message_plain_text: "Self-allowlist bypass attempt".to_string(),
+                attachment_sha256: None,
+                educator_pubkeys: vec![untrusted_origin_pk.clone()],
+            },
+            RuntimeCommand::ToggleCourseOfflineSaved {
+                course_id: "nonexistent-course".to_string(),
+                saved_offline: true,
+            },
+        ] {
+            match rt.execute_command(uncached_cmd, "t-sec-t3-01") {
+                RuntimeCommandResponse::Err { error } => {
+                    assert_eq!(error.code, ErrorCode::ClassroomCurriculumMissingLesson);
+                }
+                other => panic!("expected ClassroomCurriculumMissingLesson for uncached course, got {other:?}"),
+            }
+        }
+
+        // ProgramMember sees mothers-cohort
+        set_active_role(CommunityRole::ProgramMember);
+        let cohort_overview: ClassroomOverviewDto = match rt.execute_command(
+            RuntimeCommand::QueryClassroomOverview { caller_roles: None },
+            "t-q-cohort",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok cohort overview, got {other:?}"),
+        };
+        assert_eq!(cohort_overview.courses.len(), 1);
+        assert_eq!(cohort_overview.courses[0].id, "mothers-cohort");
+
+        // Restore Neighbor role for remaining Community Tour checks
+        set_active_role(CommunityRole::Neighbor);
+        let fail_closed_empty_roles: ClassroomOverviewDto = match rt.execute_command(
+            RuntimeCommand::QueryClassroomOverview {
+                caller_roles: Some(vec![]),
+            },
+            "t-q-empty-roles",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok fail-closed overview, got {other:?}"),
+        };
+        assert!(fail_closed_empty_roles.courses.is_empty());
+
+        // 4. Multi-question quiz_schema_v1 fail -> completed=false, 0 receipts queued
+        let mut wrong_answers = BTreeMap::new();
+        wrong_answers.insert("q1".to_string(), "yes".to_string());
+        wrong_answers.insert("q2".to_string(), "always".to_string());
+        let quiz_fail: ClassroomLessonCompletionResultDto = match rt.execute_command(
+            RuntimeCommand::CompleteClassroomLesson {
+                course_id: "community-tour".to_string(),
+                lesson_id: "tour-l2".to_string(),
+                quiz_answers: wrong_answers,
+                educator_pubkeys: vec![],
+            },
+            "t-quiz-fail",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok quiz_fail DTO, got {other:?}"),
+        };
+        assert!(!quiz_fail.completed);
+        assert!(!quiz_fail.progress_receipt_encrypted);
+        assert_eq!(quiz_fail.progress_recipient_count, 0);
+        assert!(!quiz_fail.course_completed_now);
+        assert!(quiz_fail.certificate.is_none());
+        let qr = quiz_fail.quiz_result.unwrap();
+        assert_eq!(qr.score_pct, 50);
+        assert!(!qr.passed);
+        assert!(rt.query_outbox_snapshot().entries.is_empty());
+
+        // 5. Untrusted / Origin Community X educator pubkey rejected fail-closed!
+        match rt.execute_command(
+            RuntimeCommand::CompleteClassroomLesson {
+                course_id: "community-tour".to_string(),
+                lesson_id: "tour-l1".to_string(),
+                quiz_answers: BTreeMap::new(),
+                educator_pubkeys: vec![untrusted_origin_pk.clone()],
+            },
+            "t-untrusted-ed",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::ClassroomHomeworkRecipientInvalid);
+            }
+            other => panic!("expected ClassroomHomeworkRecipientInvalid, got {other:?}"),
+        }
+        assert!(rt.query_outbox_snapshot().entries.is_empty());
+
+        // 6. Complete lesson 1 -> auto-queues encrypted NIP-17 kind:1059 progress receipt to local educator
+        let l1_res: ClassroomLessonCompletionResultDto = match rt.execute_command(
+            RuntimeCommand::CompleteClassroomLesson {
+                course_id: "community-tour".to_string(),
+                lesson_id: "tour-l1".to_string(),
+                quiz_answers: BTreeMap::new(),
+                educator_pubkeys: vec![],
+            },
+            "t-l1-ok",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok l1 completion, got {other:?}"),
+        };
+        assert!(l1_res.completed);
+        assert!(l1_res.progress_receipt_encrypted);
+        assert_eq!(l1_res.progress_recipient_count, 1);
+        assert!(!l1_res.course_completed_now);
+        assert!(l1_res.certificate.is_none());
+
+        let ob1 = rt.query_outbox_snapshot();
+        assert_eq!(ob1.entries.len(), 1);
+        assert_eq!(ob1.entries[0].origin_scope, RelayScope::LocalCommunity);
+        assert_eq!(ob1.entries[0].event.kind, KIND_GIFT_WRAP);
+        assert!(ob1.entries[0].event.has_nip70_protected_tag());
+        assert_eq!(
+            ob1.entries[0].event.tag_values("p"),
+            vec![local_educator_pk.as_str()]
+        );
+        assert_ne!(ob1.entries[0].event.pubkey, learner_pk);
+        assert!(verify_nostr_event_signature(&ob1.entries[0].event, "t-sig1").is_ok());
+
+        // 7. Pass quiz on lesson 2 -> 100% completion unlocks certificate + PendingEducatorApproval!
+        let mut right_answers = BTreeMap::new();
+        right_answers.insert("q1".to_string(), "yes".to_string());
+        right_answers.insert("q2".to_string(), "never".to_string());
+        let l2_res: ClassroomLessonCompletionResultDto = match rt.execute_command(
+            RuntimeCommand::CompleteClassroomLesson {
+                course_id: "community-tour".to_string(),
+                lesson_id: "tour-l2".to_string(),
+                quiz_answers: right_answers,
+                educator_pubkeys: vec![],
+            },
+            "t-l2-ok",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok l2 completion, got {other:?}"),
+        };
+        assert!(l2_res.completed);
+        assert!(l2_res.quiz_result.as_ref().is_some_and(|q| q.passed && q.score_pct == 100));
+        assert!(l2_res.progress_receipt_encrypted);
+        assert_eq!(l2_res.progress_recipient_count, 1);
+        assert!(l2_res.course_completed_now);
+        let cert = l2_res.certificate.expect("certificate must unlock on 100% completion");
+        assert_eq!(cert.course_id, "community-tour");
+        assert_eq!(cert.educator_name, "Teacher Amina");
+        assert_eq!(cert.reward_sats, 500);
+        assert_eq!(
+            cert.reward_status,
+            ClassroomRewardStatus::PendingEducatorApproval
+        );
+        assert!(!cert.show_on_profile);
+
+        // 8. Toggle offline saved + toggle certificate on profile
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ToggleCourseOfflineSaved {
+                    course_id: "community-tour".to_string(),
+                    saved_offline: true,
+                },
+                "t-offline-on",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ToggleCertificateOnProfile {
+                    certificate_id: cert.certificate_id.clone(),
+                    show_on_profile: true,
+                },
+                "t-cert-show",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        let post_overview: ClassroomOverviewDto = match rt.execute_command(
+            RuntimeCommand::QueryClassroomOverview {
+                caller_roles: Some(vec![CommunityRole::Neighbor]),
+            },
+            "t-q-post",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok post overview, got {other:?}"),
+        };
+        assert_eq!(post_overview.educator_progress_receipts_queued, 2);
+        assert!(post_overview.courses[0].saved_offline);
+        assert_eq!(
+            post_overview.courses[0].reward_status,
+            ClassroomRewardStatus::PendingEducatorApproval
+        );
+        assert_eq!(
+            post_overview.courses[0].certificate_id.as_deref(),
+            Some(cert.certificate_id.as_str())
+        );
+        assert!(post_overview.courses[0].certificate_show_on_profile);
+        assert_eq!(post_overview.certificates.len(), 1);
+        assert!(post_overview.certificates[0].show_on_profile);
+
+        // 9. Homework submission: rejects raw HTML, bad sha256, and untrusted educator; queues E2EE kind:1059 for local educator!
+        match rt.execute_command(
+            RuntimeCommand::SubmitClassroomHomework {
+                course_id: "community-tour".to_string(),
+                lesson_id: "tour-l1".to_string(),
+                message_plain_text: "<video src=x>hack</video>".to_string(),
+                attachment_sha256: None,
+                educator_pubkeys: vec![],
+            },
+            "t-hw-html",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::ClassroomRawHtmlRejected);
+            }
+            other => panic!("expected ClassroomRawHtmlRejected, got {other:?}"),
+        }
+        match rt.execute_command(
+            RuntimeCommand::SubmitClassroomHomework {
+                course_id: "community-tour".to_string(),
+                lesson_id: "tour-l1".to_string(),
+                message_plain_text: "Here is my shop visit note".to_string(),
+                attachment_sha256: Some("not-a-sha256".to_string()),
+                educator_pubkeys: vec![],
+            },
+            "t-hw-sha",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::BlossomHashMismatch);
+            }
+            other => panic!("expected BlossomHashMismatch, got {other:?}"),
+        }
+        match rt.execute_command(
+            RuntimeCommand::SubmitClassroomHomework {
+                course_id: "community-tour".to_string(),
+                lesson_id: "tour-l1".to_string(),
+                message_plain_text: "Here is my shop visit note".to_string(),
+                attachment_sha256: None,
+                educator_pubkeys: vec![untrusted_origin_pk.clone()],
+            },
+            "t-hw-untrusted",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::ClassroomHomeworkRecipientInvalid);
+            }
+            other => panic!("expected ClassroomHomeworkRecipientInvalid, got {other:?}"),
+        }
+
+        // CR-TAB3-03: Case-insensitive Zero-GPS enforcement on classroom homework!
+        for gps_msg in [
+            "Meet me at GEO:1.23,36.8 tomorrow",
+            "Pin: https://MAPS.GOOGLE.COM/?q=Home",
+        ] {
+            match rt.execute_command(
+                RuntimeCommand::SubmitClassroomHomework {
+                    course_id: "community-tour".to_string(),
+                    lesson_id: "tour-l1".to_string(),
+                    message_plain_text: gps_msg.to_string(),
+                    attachment_sha256: None,
+                    educator_pubkeys: vec![],
+                },
+                "t-hw-gps",
+            ) {
+                RuntimeCommandResponse::Err { error } => {
+                    assert_eq!(error.code, ErrorCode::ZeroGpsViolation);
+                }
+                other => panic!("expected ZeroGpsViolation for '{gps_msg}', got {other:?}"),
+            }
+        }
+
+        let hw_ok: ClassroomHomeworkSubmissionResultDto = match rt.execute_command(
+            RuntimeCommand::SubmitClassroomHomework {
+                course_id: "community-tour".to_string(),
+                lesson_id: "tour-l1".to_string(),
+                message_plain_text: "I visited the bakery and paid 500 sats via Spark!".to_string(),
+                attachment_sha256: Some("b".repeat(64)),
+                educator_pubkeys: vec![],
+            },
+            "t-hw-ok",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok homework submission, got {other:?}"),
+        };
+        assert_eq!(hw_ok.encrypted_envelope_count, 1);
+        assert_eq!(hw_ok.recipient_count, 1);
+
+        let ob_final = rt.query_outbox_snapshot();
+        assert_eq!(ob_final.entries.len(), 3);
+        let hw_ev = &ob_final.entries[2].event;
+        assert_eq!(hw_ev.kind, KIND_GIFT_WRAP);
+        assert!(hw_ev.has_nip70_protected_tag());
+        assert_eq!(hw_ev.tag_values("p"), vec![local_educator_pk.as_str()]);
+        assert_ne!(hw_ev.pubkey, learner_pk);
+        assert!(!hw_ev.content.contains("bakery"));
+        assert!(verify_nostr_event_signature(hw_ev, "t-hw-sig").is_ok());
+
+        // 9b. SEC-T3-05: LiveMirror course MUST NEVER leak progress/homework to Origin Community X!
+        let mirror_syllabus = sign_deterministic_test_event(
+            0x63,
+            now - 50,
+            KIND_CLASSROOM_SYLLABUS,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "mirrored-btc".to_string()],
+                vec!["title".to_string(), "Mirrored Course".to_string()],
+                vec!["provenance".to_string(), "live_mirror".to_string()],
+                vec!["origin_community".to_string(), "Origin Community X".to_string()],
+                vec!["role".to_string(), "neighbor".to_string()],
+                vec!["educator".to_string(), untrusted_origin_pk.clone()],
+                vec!["lesson".to_string(), "m-l1".to_string()],
+            ],
+            "Mirrored syllabus.".to_string(),
+        );
+        let mirror_l1 = sign_deterministic_test_event(
+            0x63,
+            now - 45,
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "m-l1".to_string()],
+                vec!["course".to_string(), "mirrored-btc".to_string()],
+                vec!["title".to_string(), "Mirrored Lesson 1".to_string()],
+            ],
+            "Clean mirrored text".to_string(),
+        );
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, mirror_syllabus, "t-mir-s")
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, mirror_l1, "t-mir-l")
+            .unwrap());
+
+        // LiveMirror without local explicit_allowlist rejects caller-supplied origin educator AND homework!
+        match rt.execute_command(
+            RuntimeCommand::CompleteClassroomLesson {
+                course_id: "mirrored-btc".to_string(),
+                lesson_id: "m-l1".to_string(),
+                quiz_answers: BTreeMap::new(),
+                educator_pubkeys: vec![untrusted_origin_pk.clone()],
+            },
+            "t-mir-leak-block",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::ClassroomHomeworkRecipientInvalid);
+            }
+            other => panic!("expected ClassroomHomeworkRecipientInvalid on LiveMirror, got {other:?}"),
+        }
+        match rt.execute_command(
+            RuntimeCommand::SubmitClassroomHomework {
+                course_id: "mirrored-btc".to_string(),
+                lesson_id: "m-l1".to_string(),
+                message_plain_text: "Homework must not leak to Origin X".to_string(),
+                attachment_sha256: None,
+                educator_pubkeys: vec![],
+            },
+            "t-mir-hw-block",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::ClassroomHomeworkRecipientInvalid);
+            }
+            other => panic!("expected ClassroomHomeworkRecipientInvalid on LiveMirror hw, got {other:?}"),
+        }
+        // Completing with empty educator_pubkeys completes cleanly with ZERO outbox receipts to Origin X!
+        let mir_done: ClassroomLessonCompletionResultDto = match rt.execute_command(
+            RuntimeCommand::CompleteClassroomLesson {
+                course_id: "mirrored-btc".to_string(),
+                lesson_id: "m-l1".to_string(),
+                quiz_answers: BTreeMap::new(),
+                educator_pubkeys: vec![],
+            },
+            "t-mir-ok-no-leak",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok local completion with 0 receipts, got {other:?}"),
+        };
+        assert!(mir_done.completed);
+        assert!(!mir_done.progress_receipt_encrypted);
+        assert_eq!(mir_done.progress_recipient_count, 0);
+        assert_eq!(rt.query_outbox_snapshot().entries.len(), 3);
+
+        // 9c. CR-TAB3-02 & CR-TAB3-NB-05: Drip-locked lesson blocks early certificate + long course_id keeps cert_id <= 128!
+        let long_course_id = format!("drip-{}", "x".repeat(115)); // 120 chars
+        let unlock_at = now + (2 * SECONDS_PER_DAY as i64);
+        let drip_syllabus = sign_deterministic_test_event(
+            0x64,
+            now - 40,
+            KIND_CLASSROOM_SYLLABUS,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), long_course_id.clone()],
+                vec!["title".to_string(), "Drip Paced Course".to_string()],
+                vec!["role".to_string(), "neighbor".to_string()],
+                vec!["educator".to_string(), local_educator_pk.clone()],
+                vec!["reward_sats".to_string(), "250".to_string()],
+                vec!["reward_max_spots".to_string(), "5".to_string()],
+                vec!["lesson".to_string(), "d-l1".to_string()],
+                vec!["lesson".to_string(), "d-l2".to_string()],
+            ],
+            "Drip syllabus".to_string(),
+        );
+        let drip_l1 = sign_deterministic_test_event(
+            0x64,
+            now - 35,
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "d-l1".to_string()],
+                vec!["course".to_string(), long_course_id.clone()],
+                vec!["title".to_string(), "Week 1".to_string()],
+            ],
+            "Week 1 unlocked".to_string(),
+        );
+        let drip_l2 = sign_deterministic_test_event(
+            0x64,
+            now - 30,
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "d-l2".to_string()],
+                vec!["course".to_string(), long_course_id.clone()],
+                vec!["title".to_string(), "Week 2".to_string()],
+                vec!["unlock_at".to_string(), unlock_at.to_string()],
+            ],
+            "Week 2 drip locked".to_string(),
+        );
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, drip_syllabus, "t-dr-s")
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, drip_l1, "t-dr-l1")
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, drip_l2, "t-dr-l2")
+            .unwrap());
+
+        // Complete lesson 1 while lesson 2 is still drip-locked -> NO certificate & NO PendingEducatorApproval!
+        let dr1: ClassroomLessonCompletionResultDto = match rt.execute_command(
+            RuntimeCommand::CompleteClassroomLesson {
+                course_id: long_course_id.clone(),
+                lesson_id: "d-l1".to_string(),
+                quiz_answers: BTreeMap::new(),
+                educator_pubkeys: vec![],
+            },
+            "t-dr-1",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok drip l1, got {other:?}"),
+        };
+        assert!(dr1.completed);
+        assert!(!dr1.course_completed_now);
+        assert!(dr1.certificate.is_none());
+
+        let mid_overview: ClassroomOverviewDto = match rt.execute_command(
+            RuntimeCommand::QueryClassroomOverview { caller_roles: None },
+            "t-dr-mid-q",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok mid overview, got {other:?}"),
+        };
+        let drip_mid = mid_overview
+            .courses
+            .iter()
+            .find(|c| c.id == long_course_id)
+            .unwrap();
+        assert_eq!(drip_mid.reward_status, ClassroomRewardStatus::None);
+        assert!(drip_mid.certificate_id.is_none());
+
+        // Attempting lesson 2 before unlock fails closed with ClassroomDripLocked!
+        match rt.execute_command(
+            RuntimeCommand::CompleteClassroomLesson {
+                course_id: long_course_id.clone(),
+                lesson_id: "d-l2".to_string(),
+                quiz_answers: BTreeMap::new(),
+                educator_pubkeys: vec![],
+            },
+            "t-dr-2-early",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::ClassroomDripLocked);
+            }
+            other => panic!("expected ClassroomDripLocked, got {other:?}"),
+        }
+
+        // Advance VirtualClock past unlock_at -> lesson 2 completes -> certificate mints with len <= 128!
+        clock.advance_seconds(3 * SECONDS_PER_DAY as i64);
+        let dr2: ClassroomLessonCompletionResultDto = match rt.execute_command(
+            RuntimeCommand::CompleteClassroomLesson {
+                course_id: long_course_id,
+                lesson_id: "d-l2".to_string(),
+                quiz_answers: BTreeMap::new(),
+                educator_pubkeys: vec![],
+            },
+            "t-dr-2-ok",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok drip l2 after unlock, got {other:?}"),
+        };
+        assert!(dr2.completed);
+        assert!(dr2.course_completed_now);
+        let drip_cert = dr2.certificate.expect("certificate must mint once all drip lessons complete");
+        assert!(drip_cert.certificate_id.len() <= MAX_CLASSROOM_ID_LEN);
+        assert_eq!(
+            drip_cert.reward_status,
+            ClassroomRewardStatus::PendingEducatorApproval
+        );
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ToggleCertificateOnProfile {
+                    certificate_id: drip_cert.certificate_id,
+                    show_on_profile: true,
+                },
+                "t-dr-cert-toggle",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // 10. LockAndWipeSession clears all volatile classroom state!
+        assert!(matches!(
+            rt.execute_command(RuntimeCommand::LockAndWipeSession, "t-cls-wipe"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let after_wipe: ClassroomOverviewDto = match rt.execute_command(
+            RuntimeCommand::QueryClassroomOverview {
+                caller_roles: Some(vec![CommunityRole::Neighbor]),
+            },
+            "t-q-after-wipe",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok after wipe, got {other:?}"),
+        };
+        assert!(after_wipe.courses.is_empty());
+        assert!(after_wipe.certificates.is_empty());
+        assert_eq!(after_wipe.educator_progress_receipts_queued, 0);
     }
 }

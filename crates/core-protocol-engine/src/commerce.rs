@@ -748,6 +748,14 @@ pub fn validate_nip99_marketplace_event(
                 trace_id,
             ));
         }
+        if !signer_roles.iter().any(|r| *r != CommunityRole::Tourist) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("tourist role cannot publish member_p2p marketplace listings"));
+        }
         return Ok(ListingType::MemberP2p);
     }
 
@@ -4162,5 +4170,23 @@ mod market_listing_30402_tests {
         )
         .unwrap();
         assert_eq!(reparsed, parsed_cust);
+
+        // SEC-T3-03: Tourist role MUST be denied from publishing MemberP2p listings
+        assert_eq!(
+            validate_nip99_marketplace_event(
+                &ev_cust,
+                &[CommunityRole::Tourist],
+                None,
+                false,
+                0,
+                0,
+                false,
+                now,
+                "t-tourist-p2p",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayChannelAclDenied
+        );
     }
 }

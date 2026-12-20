@@ -763,6 +763,538 @@ class MarketMerchantItem {
       lon! <= 180.0;
 }
 
+/// Course provenance mode matching Rust `ADR-0006` §9 wire names.
+enum CourseProvenanceMode {
+  local('local', 'Local'),
+  liveMirror('live_mirror', 'Live Mirror'),
+  forkAdapt('fork_adapt', 'Adapted');
+
+  const CourseProvenanceMode(this.wireName, this.label);
+  final String wireName;
+  final String label;
+
+  static CourseProvenanceMode fromWire(Object? raw) {
+    switch ((raw ?? '').toString().trim().toLowerCase()) {
+      case 'live_mirror':
+      case 'livemirror':
+        return CourseProvenanceMode.liveMirror;
+      case 'fork_adapt':
+      case 'forkadapt':
+        return CourseProvenanceMode.forkAdapt;
+      case 'local':
+      default:
+        return CourseProvenanceMode.local;
+    }
+  }
+}
+
+/// Capped non-custodial Learn & Earn reward status (`ADR-0006` §9.3, `SEC-P2-001`).
+enum ClassroomRewardStatus {
+  none('none', ''),
+  pendingEducatorApproval(
+    'pending_educator_approval',
+    'Pending educator approval',
+  ),
+  paid('paid', 'Reward paid'),
+  spotsFilled('spots_filled', 'All reward spots filled');
+
+  const ClassroomRewardStatus(this.wireName, this.label);
+  final String wireName;
+  final String label;
+
+  static ClassroomRewardStatus fromWire(Object? raw) {
+    switch ((raw ?? '').toString().trim().toLowerCase()) {
+      case 'pending_educator_approval':
+      case 'pendingeducatorapproval':
+        return ClassroomRewardStatus.pendingEducatorApproval;
+      case 'paid':
+        return ClassroomRewardStatus.paid;
+      case 'spots_filled':
+      case 'spotsfilled':
+        return ClassroomRewardStatus.spotsFilled;
+      case 'none':
+      default:
+        return ClassroomRewardStatus.none;
+    }
+  }
+}
+
+/// Fail-closed per-course role access gate mirroring Rust `can_learner_access_course` (`ADR-0006` §9.1).
+///
+/// Returns `false` if either [allowedRoles] or [callerRoles] is empty; returns `true`
+/// ONLY when the normalized case-insensitive intersection is non-empty.
+bool canLearnerAccessCourse(
+  List<String> allowedRoles,
+  List<String> callerRoles,
+) {
+  if (allowedRoles.isEmpty || callerRoles.isEmpty) {
+    return false;
+  }
+  final Set<String> normalizedAllowed = allowedRoles
+      .map((String role) => role.trim().toLowerCase())
+      .where((String role) => role.isNotEmpty)
+      .toSet();
+  if (normalizedAllowed.isEmpty) {
+    return false;
+  }
+  for (final String caller in callerRoles) {
+    final String normalizedCaller = caller.trim().toLowerCase();
+    if (normalizedCaller.isNotEmpty &&
+        normalizedAllowed.contains(normalizedCaller)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Single choice inside an offline `quiz_schema_v1` question.
+class ClassroomQuizChoiceModel {
+  const ClassroomQuizChoiceModel({
+    required this.id,
+    required this.text,
+  });
+
+  final String id;
+  final String text;
+}
+
+/// Single question inside an offline `quiz_schema_v1` mastery check.
+class ClassroomQuizQuestionModel {
+  const ClassroomQuizQuestionModel({
+    required this.id,
+    required this.prompt,
+    required this.choices,
+    required this.correctChoiceId,
+    this.explanation = '',
+  });
+
+  final String id;
+  final String prompt;
+  final List<ClassroomQuizChoiceModel> choices;
+  final String correctChoiceId;
+  final String explanation;
+
+  int get correctChoiceIndex {
+    final int idx = choices.indexWhere(
+      (ClassroomQuizChoiceModel c) => c.id == correctChoiceId,
+    );
+    return idx >= 0 ? idx : 0;
+  }
+}
+
+/// Deterministic offline `quiz_schema_v1` model matching Rust `evaluate_quiz_v1`.
+class ClassroomQuizModel {
+  const ClassroomQuizModel({
+    required this.quizId,
+    required this.questions,
+    this.passThresholdPct = 70,
+  });
+
+  final String quizId;
+  final List<ClassroomQuizQuestionModel> questions;
+  final int passThresholdPct;
+
+  /// Evaluates [answers] (`questionId -> choiceId`) using integer math identical to Rust `evaluate_quiz_v1`.
+  ({int scorePct, bool passed, Map<String, bool> perQuestion}) evaluate(
+    Map<String, String> answers,
+  ) {
+    if (questions.isEmpty) {
+      return (
+        scorePct: 100,
+        passed: true,
+        perQuestion: const <String, bool>{},
+      );
+    }
+    int correctCount = 0;
+    final Map<String, bool> perQuestion = <String, bool>{};
+    for (final ClassroomQuizQuestionModel q in questions) {
+      final bool isRight = answers[q.id] == q.correctChoiceId;
+      perQuestion[q.id] = isRight;
+      if (isRight) {
+        correctCount++;
+      }
+    }
+    final int scorePct = (correctCount * 100) ~/ questions.length;
+    return (
+      scorePct: scorePct,
+      passed: scorePct >= passThresholdPct,
+      perQuestion: Map<String, bool>.unmodifiable(perQuestion),
+    );
+  }
+}
+
+/// Rich offline-first Nostr `kind:30023` Classroom Lesson (`ADR-0006` §9).
+class ClassroomLessonModel {
+  const ClassroomLessonModel({
+    required this.id,
+    required this.courseId,
+    required this.title,
+    required this.summary,
+    required this.durationLabel,
+    required this.formatLabel,
+    required this.markdownBody,
+    this.isCompleted = false,
+    this.isDripLocked = false,
+    this.dripUnlockDaysRemaining,
+    this.hasAssignment = false,
+    this.audioUrl,
+    this.audioDurationLabel,
+    this.pdfUrl,
+    this.pdfTitle,
+    this.pdfSizeLabel,
+    this.blossomVideoUrl,
+    this.quiz,
+    this.lastQuizScorePct,
+  });
+
+  final String id;
+  final String courseId;
+  final String title;
+  final String summary;
+  final String durationLabel;
+  final String formatLabel;
+  final String markdownBody;
+  final bool isCompleted;
+  final bool isDripLocked;
+  final int? dripUnlockDaysRemaining;
+  final bool hasAssignment;
+  final String? audioUrl;
+  final String? audioDurationLabel;
+  final String? pdfUrl;
+  final String? pdfTitle;
+  final String? pdfSizeLabel;
+  final String? blossomVideoUrl;
+  final ClassroomQuizModel? quiz;
+  final int? lastQuizScorePct;
+
+  bool get hasAudio =>
+      (audioUrl != null && audioUrl!.trim().isNotEmpty) ||
+      (audioDurationLabel != null && audioDurationLabel!.trim().isNotEmpty);
+
+  bool get hasPdf =>
+      (pdfUrl != null && pdfUrl!.trim().isNotEmpty) ||
+      (pdfTitle != null && pdfTitle!.trim().isNotEmpty);
+
+  bool get hasBlossomVideo =>
+      blossomVideoUrl != null && blossomVideoUrl!.trim().isNotEmpty;
+
+  bool get hasQuiz => quiz != null && quiz!.questions.isNotEmpty;
+
+  String get dripStatusLabel {
+    if (!isDripLocked) {
+      return isCompleted ? 'Completed' : 'Ready';
+    }
+    if (dripUnlockDaysRemaining != null && dripUnlockDaysRemaining! > 0) {
+      final int days = dripUnlockDaysRemaining!;
+      return days == 1 ? 'Unlocks in 1 day' : 'Unlocks in $days days';
+    }
+    return 'Unlocks soon';
+  }
+
+  ClassroomLessonModel copyWith({
+    String? id,
+    String? courseId,
+    String? title,
+    String? summary,
+    String? durationLabel,
+    String? formatLabel,
+    String? markdownBody,
+    bool? isCompleted,
+    bool? isDripLocked,
+    int? dripUnlockDaysRemaining,
+    bool? hasAssignment,
+    String? audioUrl,
+    String? audioDurationLabel,
+    String? pdfUrl,
+    String? pdfTitle,
+    String? pdfSizeLabel,
+    String? blossomVideoUrl,
+    ClassroomQuizModel? quiz,
+    int? lastQuizScorePct,
+  }) {
+    return ClassroomLessonModel(
+      id: id ?? this.id,
+      courseId: courseId ?? this.courseId,
+      title: title ?? this.title,
+      summary: summary ?? this.summary,
+      durationLabel: durationLabel ?? this.durationLabel,
+      formatLabel: formatLabel ?? this.formatLabel,
+      markdownBody: markdownBody ?? this.markdownBody,
+      isCompleted: isCompleted ?? this.isCompleted,
+      isDripLocked: isDripLocked ?? this.isDripLocked,
+      dripUnlockDaysRemaining:
+          dripUnlockDaysRemaining ?? this.dripUnlockDaysRemaining,
+      hasAssignment: hasAssignment ?? this.hasAssignment,
+      audioUrl: audioUrl ?? this.audioUrl,
+      audioDurationLabel: audioDurationLabel ?? this.audioDurationLabel,
+      pdfUrl: pdfUrl ?? this.pdfUrl,
+      pdfTitle: pdfTitle ?? this.pdfTitle,
+      pdfSizeLabel: pdfSizeLabel ?? this.pdfSizeLabel,
+      blossomVideoUrl: blossomVideoUrl ?? this.blossomVideoUrl,
+      quiz: quiz ?? this.quiz,
+      lastQuizScorePct: lastQuizScorePct ?? this.lastQuizScorePct,
+    );
+  }
+
+  /// Backward-compatible projection for `HomeTabBody` (`NextClassroomLessonHomeTile`) & Slice 4 flows.
+  ClassroomTrackItem toLegacyTrackItem() {
+    final ClassroomQuizQuestionModel? firstQ =
+        quiz != null && quiz!.questions.isNotEmpty
+            ? quiz!.questions.first
+            : null;
+    return ClassroomTrackItem(
+      id: id,
+      courseId: courseId,
+      title: title,
+      summary: summary,
+      durationLabel: durationLabel,
+      formatLabel: formatLabel,
+      statusLabel: isCompleted
+          ? 'Completed'
+          : (isDripLocked ? dripStatusLabel : 'In Progress'),
+      isCompleted: isCompleted,
+      isDripLocked: isDripLocked,
+      lessonBodyPlainText: markdownBody,
+      quizQuestion: firstQ?.prompt ?? '',
+      quizChoices: firstQ != null
+          ? firstQ.choices
+              .map((ClassroomQuizChoiceModel c) => c.text)
+              .toList(growable: false)
+          : const <String>[],
+      correctChoiceIndex: firstQ?.correctChoiceIndex ?? 0,
+      quizExplanation: firstQ?.explanation ?? '',
+    );
+  }
+}
+
+/// Role-scoped Nostr `kind:30004` Classroom Course (`ADR-0006` §9).
+class ClassroomCourseModel {
+  const ClassroomCourseModel({
+    required this.id,
+    required this.title,
+    required this.description,
+    this.coverImageUrl,
+    this.coverAssetPath,
+    required this.allowedRoles,
+    this.provenanceMode = CourseProvenanceMode.local,
+    this.originCommunity = '',
+    this.editedByCommunity,
+    this.educatorPubkeys = const <String>[],
+    this.savedOffline = false,
+    this.rewardSats = 0,
+    this.rewardMaxSpots = 0,
+    this.rewardSpotsClaimed = 0,
+    this.rewardStatus = ClassroomRewardStatus.none,
+    this.certificateId,
+    this.certificateShowOnProfile = false,
+    this.lessons = const <ClassroomLessonModel>[],
+  });
+
+  final String id;
+  final String title;
+  final String description;
+  final String? coverImageUrl;
+  final String? coverAssetPath;
+  final List<String> allowedRoles;
+  final CourseProvenanceMode provenanceMode;
+  final String originCommunity;
+  final String? editedByCommunity;
+  final List<String> educatorPubkeys;
+  final bool savedOffline;
+  final int rewardSats;
+  final int rewardMaxSpots;
+  final int rewardSpotsClaimed;
+  final ClassroomRewardStatus rewardStatus;
+  final String? certificateId;
+  final bool certificateShowOnProfile;
+  final List<ClassroomLessonModel> lessons;
+
+  int get completedLessonsCount =>
+      lessons.where((ClassroomLessonModel l) => l.isCompleted).length;
+
+  int get totalLessonsCount => lessons.length;
+
+  double get progressFraction => totalLessonsCount <= 0
+      ? 0.0
+      : (completedLessonsCount / totalLessonsCount).clamp(0.0, 1.0);
+
+  bool get isCompleted =>
+      lessons.isNotEmpty && completedLessonsCount == totalLessonsCount;
+
+  ClassroomLessonModel? get nextActiveLesson {
+    for (final ClassroomLessonModel lesson in lessons) {
+      if (!lesson.isCompleted && !lesson.isDripLocked) {
+        return lesson;
+      }
+    }
+    return null;
+  }
+
+  bool get isInProgress =>
+      completedLessonsCount > 0 && !isCompleted && nextActiveLesson != null;
+
+  bool get isOpenToTourists => allowedRoles.any(
+        (String role) => role.trim().toLowerCase() == 'tourist',
+      );
+
+  int get rewardSpotsRemaining {
+    if (rewardMaxSpots <= 0) return 0;
+    final int remaining = rewardMaxSpots - rewardSpotsClaimed;
+    return remaining < 0 ? 0 : remaining;
+  }
+
+  bool get hasOpenRewardPool =>
+      rewardSats > 0 &&
+      rewardSpotsRemaining > 0 &&
+      rewardStatus != ClassroomRewardStatus.spotsFilled &&
+      rewardStatus != ClassroomRewardStatus.paid;
+
+  String get provenanceLabel {
+    final String origin = originCommunity.trim();
+    final String? editedBy = editedByCommunity?.trim();
+    if (provenanceMode == CourseProvenanceMode.forkAdapt &&
+        origin.isNotEmpty &&
+        editedBy != null &&
+        editedBy.isNotEmpty) {
+      return 'Adapted from $origin · Edited by $editedBy';
+    }
+    if (origin.isNotEmpty) {
+      return 'Course by $origin';
+    }
+    return '';
+  }
+
+  ClassroomCourseModel copyWith({
+    String? id,
+    String? title,
+    String? description,
+    String? coverImageUrl,
+    String? coverAssetPath,
+    List<String>? allowedRoles,
+    CourseProvenanceMode? provenanceMode,
+    String? originCommunity,
+    String? editedByCommunity,
+    List<String>? educatorPubkeys,
+    bool? savedOffline,
+    int? rewardSats,
+    int? rewardMaxSpots,
+    int? rewardSpotsClaimed,
+    ClassroomRewardStatus? rewardStatus,
+    String? certificateId,
+    bool? certificateShowOnProfile,
+    List<ClassroomLessonModel>? lessons,
+  }) {
+    return ClassroomCourseModel(
+      id: id ?? this.id,
+      title: title ?? this.title,
+      description: description ?? this.description,
+      coverImageUrl: coverImageUrl ?? this.coverImageUrl,
+      coverAssetPath: coverAssetPath ?? this.coverAssetPath,
+      allowedRoles: allowedRoles ?? this.allowedRoles,
+      provenanceMode: provenanceMode ?? this.provenanceMode,
+      originCommunity: originCommunity ?? this.originCommunity,
+      editedByCommunity: editedByCommunity ?? this.editedByCommunity,
+      educatorPubkeys: educatorPubkeys ?? this.educatorPubkeys,
+      savedOffline: savedOffline ?? this.savedOffline,
+      rewardSats: rewardSats ?? this.rewardSats,
+      rewardMaxSpots: rewardMaxSpots ?? this.rewardMaxSpots,
+      rewardSpotsClaimed: rewardSpotsClaimed ?? this.rewardSpotsClaimed,
+      rewardStatus: rewardStatus ?? this.rewardStatus,
+      certificateId: certificateId ?? this.certificateId,
+      certificateShowOnProfile:
+          certificateShowOnProfile ?? this.certificateShowOnProfile,
+      lessons: lessons ?? this.lessons,
+    );
+  }
+}
+
+/// Earned `NIP-58` digital Classroom Certificate (`ADR-0006` §9.3).
+class ClassroomCertificateModel {
+  const ClassroomCertificateModel({
+    required this.certificateId,
+    required this.courseId,
+    required this.courseTitle,
+    required this.communityName,
+    required this.educatorName,
+    required this.issuedAtUnix,
+    this.showOnProfile = false,
+    this.rewardSats = 0,
+    this.rewardStatus = ClassroomRewardStatus.none,
+  });
+
+  final String certificateId;
+  final String courseId;
+  final String courseTitle;
+  final String communityName;
+  final String educatorName;
+  final int issuedAtUnix;
+  final bool showOnProfile;
+  final int rewardSats;
+  final ClassroomRewardStatus rewardStatus;
+
+  ClassroomCertificateModel copyWith({
+    bool? showOnProfile,
+    int? rewardSats,
+    ClassroomRewardStatus? rewardStatus,
+  }) {
+    return ClassroomCertificateModel(
+      certificateId: certificateId,
+      courseId: courseId,
+      courseTitle: courseTitle,
+      communityName: communityName,
+      educatorName: educatorName,
+      issuedAtUnix: issuedAtUnix,
+      showOnProfile: showOnProfile ?? this.showOnProfile,
+      rewardSats: rewardSats ?? this.rewardSats,
+      rewardStatus: rewardStatus ?? this.rewardStatus,
+    );
+  }
+}
+
+/// Result of completing a Classroom lesson or submitting a `quiz_schema_v1` check.
+class ClassroomLessonCompletionResult {
+  const ClassroomLessonCompletionResult({
+    required this.courseId,
+    required this.lessonId,
+    required this.completed,
+    required this.scorePct,
+    required this.passed,
+    required this.progressReceiptEncrypted,
+    required this.progressRecipientCount,
+    required this.courseCompletedNow,
+    this.certificate,
+    this.errorCode,
+    this.message = '',
+  });
+
+  final String courseId;
+  final String lessonId;
+  final bool completed;
+  final int scorePct;
+  final bool passed;
+  final bool progressReceiptEncrypted;
+  final int progressRecipientCount;
+  final bool courseCompletedNow;
+  final ClassroomCertificateModel? certificate;
+  final String? errorCode;
+  final String message;
+}
+
+/// Result of submitting encrypted E2EE `Ask Educator / Submit Homework` (`NIP-17`/`NIP-44`).
+class ClassroomHomeworkResult {
+  const ClassroomHomeworkResult({
+    required this.success,
+    required this.message,
+    required this.recipientCount,
+    this.errorCode,
+  });
+
+  final bool success;
+  final String message;
+  final int recipientCount;
+  final String? errorCode;
+}
+
 class ClassroomTrackItem {
   const ClassroomTrackItem({
     required this.id,
@@ -773,6 +1305,7 @@ class ClassroomTrackItem {
     required this.statusLabel,
     required this.isCompleted,
     required this.isDripLocked,
+    this.courseId = '',
     this.lessonBodyPlainText = '',
     this.quizQuestion = '',
     this.quizChoices = const <String>[],
@@ -781,6 +1314,7 @@ class ClassroomTrackItem {
   });
 
   final String id;
+  final String courseId;
   final String title;
   final String summary;
   final String durationLabel;
@@ -797,9 +1331,11 @@ class ClassroomTrackItem {
   ClassroomTrackItem copyWith({
     String? statusLabel,
     bool? isCompleted,
+    String? courseId,
   }) {
     return ClassroomTrackItem(
       id: id,
+      courseId: courseId ?? this.courseId,
       title: title,
       summary: summary,
       durationLabel: durationLabel,

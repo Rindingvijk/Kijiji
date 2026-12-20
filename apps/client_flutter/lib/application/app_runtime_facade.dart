@@ -618,6 +618,35 @@ abstract class AppRuntimeFacade {
   List<ClassroomTrackItem> loadClassroomTracks();
   void markClassroomLessonCompleted(String lessonId);
 
+  /// Redesigned Classroom (`ADR-0006` §9): per-course role access, offline save,
+  /// multi-question `quiz_schema_v1`, automatic E2EE `NIP-17` progress receipts,
+  /// encrypted Educator Homework/Q&A, and `NIP-58` profile certificates.
+  List<String> loadActiveMemberRoles();
+  List<ClassroomCourseModel> loadClassroomCourses({
+    List<String>? callerRolesOverride,
+  });
+  List<ClassroomCertificateModel> loadClassroomCertificates();
+  List<ClassroomCertificateModel> loadProfileVisibleCertificates(String pubkey);
+  ClassroomLessonCompletionResult completeClassroomLesson({
+    required String courseId,
+    required String lessonId,
+    Map<String, String> quizAnswers = const <String, String>{},
+  });
+  ClassroomHomeworkResult submitClassroomHomework({
+    required String courseId,
+    required String lessonId,
+    required String messagePlainText,
+    String? attachmentSha256,
+  });
+  bool toggleCourseOfflineSaved({
+    required String courseId,
+    required bool savedOffline,
+  });
+  bool toggleCertificateOnProfile({
+    required String certificateId,
+    required bool showOnProfile,
+  });
+
   /// Slice 4 Merchant POS & Decision A1 Staff Delegation controls.
   List<MerchantStaffMember> loadMerchantStaff();
   StaffPairingResult issueStaffPairing({
@@ -1423,6 +1452,9 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     String bitcoinNetwork = 'mainnet',
     List<String>? initialMarketCategories,
     CommunityMapConfig? mapConfigOverride,
+    List<String>? activeMemberRoles,
+    List<ClassroomCourseModel>? initialCourses,
+    List<ClassroomCertificateModel>? initialCertificates,
   })  : _isLiveCommunityMode = isLiveCommunityMode,
         _platformLnurlDomain = platformLnurlDomain,
         _hasShopVault = hasShopVault ?? isMerchantOrStaff,
@@ -1430,6 +1462,12 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         _preferredCurrencyOverride = preferredCurrencyOverride,
         _quickZapDefaultSats = quickZapDefaultSats,
         _mapConfigOverride = mapConfigOverride,
+        _activeMemberRoles = List<String>.of(
+          activeMemberRoles ??
+              (isMerchantOrStaff
+                  ? const <String>['neighbor', 'verified_merchant']
+                  : const <String>['neighbor']),
+        ),
         _webGuard = WebCompanionSecurityGuard(isWebSurface: isWebSurface),
         _configuredSpendPin = configuredSpendPin,
         _accountProvisioned = configuredSpendPin != null,
@@ -1481,10 +1519,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
               ? const <MarketProductItem>[]
               : _defaultMarketProducts,
         ),
-        _classroomTracks = List<ClassroomTrackItem>.of(
-          isLiveCommunityMode
-              ? const <ClassroomTrackItem>[]
-              : _defaultClassroomTracks,
+        _classroomCourses = List<ClassroomCourseModel>.of(
+          initialCourses ??
+              (isLiveCommunityMode
+                  ? const <ClassroomCourseModel>[]
+                  : _defaultClassroomCourses),
+        ),
+        _classroomCertificates = List<ClassroomCertificateModel>.of(
+          initialCertificates ?? const <ClassroomCertificateModel>[],
         ),
         _walletContacts = List<WalletContactItem>.of(
           initialContacts ??
@@ -1738,7 +1780,41 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final List<TownsquarePostItem> _communityFeed;
   final List<TownsquarePostItem> _internationalFeed;
   final List<MarketProductItem> _products;
-  final List<ClassroomTrackItem> _classroomTracks;
+  final List<String> _activeMemberRoles;
+  final List<ClassroomCourseModel> _classroomCourses;
+  final List<ClassroomCertificateModel> _classroomCertificates;
+  final Map<String, List<ClassroomCertificateModel>> _peerCertificates =
+      <String, List<ClassroomCertificateModel>>{};
+  final List<
+      ({
+        String courseId,
+        String lessonId,
+        int scorePct,
+        List<String> recipients,
+        int timestampUnix,
+      })> _queuedProgressReceipts = <({
+    String courseId,
+    String lessonId,
+    int scorePct,
+    List<String> recipients,
+    int timestampUnix,
+  })>[];
+  final List<
+      ({
+        String courseId,
+        String lessonId,
+        String messagePlainText,
+        String? attachmentSha256,
+        List<String> recipients,
+        int timestampUnix,
+      })> _submittedHomework = <({
+    String courseId,
+    String lessonId,
+    String messagePlainText,
+    String? attachmentSha256,
+    List<String> recipients,
+    int timestampUnix,
+  })>[];
   final List<MerchantStaffMember> _staffMembers = <MerchantStaffMember>[];
   final Map<
       String,
@@ -2462,111 +2538,619 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     ),
   ];
 
-  static const List<ClassroomTrackItem> _defaultClassroomTracks =
-      <ClassroomTrackItem>[
-    ClassroomTrackItem(
-      id: 'lesson_1',
-      title: 'Lesson 1 · Why Sats Stay Yours',
-      summary: 'Self-custody fundamentals for mothers & household savers.',
-      durationLabel: '6 min audio',
-      formatLabel: 'Offline Audio + PDF',
-      statusLabel: 'Completed',
-      isCompleted: true,
-      isDripLocked: false,
-      lessonBodyPlainText:
-          'Every Bitcoin divides into 100,000,000 satoshis (sats). With self-custody, your phone hardware chip holds your keys directly—no bank branch, no third-party freeze, and instant everyday payments across Town Square.\n\nKey takeaway: When you verify your 12 recovery words on paper, only you control your family savings even if your phone is lost or replaced.',
-      quizQuestion: 'Who controls the signing keys in a self-custody Bitcoin wallet?',
-      quizChoices: <String>[
-        'Only you, via your device hardware chip & 12 written words',
-        'A remote bank manager who approves each grocery purchase',
-        'Anyone connected to the same Wi-Fi hotspot',
+  static const List<String> _allMemberRolesExcludingTourist = <String>[
+    'probation_member',
+    'neighbor',
+    'program_member',
+    'verified_merchant',
+    'shop_manager',
+    'cashier_pos',
+    'educator',
+    'moderator',
+    'board_admin',
+    'owner',
+  ];
+
+  static const List<String> _allRolesIncludingTourist = <String>[
+    'tourist',
+    'probation_member',
+    'neighbor',
+    'program_member',
+    'verified_merchant',
+    'shop_manager',
+    'cashier_pos',
+    'educator',
+    'moderator',
+    'board_admin',
+    'owner',
+  ];
+
+  static const List<ClassroomCourseModel> _defaultClassroomCourses =
+      <ClassroomCourseModel>[
+    ClassroomCourseModel(
+      id: 'course_bitcoin_basics',
+      title: 'Bitcoin & Lightning Basics',
+      description:
+          'Self-custody fundamentals, 12-word paper backup habits, instant merchant QR payments, and household sats savings.',
+      coverAssetPath: 'assets/illustrations/classroom_savings.jpg',
+      allowedRoles: _allMemberRolesExcludingTourist,
+      provenanceMode: CourseProvenanceMode.local,
+      originCommunity: 'Local Hub',
+      educatorPubkeys: <String>[faithPubkey, coachJohnPubkey],
+      savedOffline: true,
+      rewardSats: 500,
+      rewardMaxSpots: 20,
+      rewardSpotsClaimed: 6,
+      rewardStatus: ClassroomRewardStatus.none,
+      lessons: <ClassroomLessonModel>[
+        ClassroomLessonModel(
+          id: 'lesson_1',
+          courseId: 'course_bitcoin_basics',
+          title: 'Lesson 1 · Why Sats Stay Yours',
+          summary: 'Self-custody fundamentals for families & household savers.',
+          durationLabel: '6 min audio',
+          formatLabel: 'Offline Audio + Video + PDF',
+          isCompleted: true,
+          isDripLocked: false,
+          hasAssignment: true,
+          audioUrl:
+              'https://media.kijiji.example/blossom/1111111111111111111111111111111111111111111111111111111111111111',
+          audioDurationLabel: '6 min audio',
+          pdfUrl:
+              'https://media.kijiji.example/blossom/2222222222222222222222222222222222222222222222222222222222222222',
+          pdfTitle: 'Self-Custody Pocket Guide.pdf',
+          pdfSizeLabel: '420 KB',
+          markdownBody: '''
+## Why Self-Custody Matters
+
+Every Bitcoin divides into **100,000,000 satoshis (sats)**. With self-custody, your phone hardware chip holds your keys directly—no bank branch, no third-party freeze, and *instant everyday payments* across Town Square.
+
+https://youtu.be/s4g1XFU8Gto
+
+- Your 12 written recovery words restore your entire balance on a replacement phone.
+- Merchants and neighbors settle directly in sats without middlemen.
+
+> Key Takeaway: When you verify your 12 recovery words on paper, only you control your family savings even if your phone is lost or replaced.
+''',
+          quiz: ClassroomQuizModel(
+            quizId: 'quiz_lesson_1',
+            passThresholdPct: 50,
+            questions: <ClassroomQuizQuestionModel>[
+              ClassroomQuizQuestionModel(
+                id: 'q1',
+                prompt:
+                    'Who controls the signing keys in a self-custody Bitcoin wallet?',
+                choices: <ClassroomQuizChoiceModel>[
+                  ClassroomQuizChoiceModel(
+                    id: 'a',
+                    text:
+                        'Only you, via your device hardware chip & 12 written words',
+                  ),
+                  ClassroomQuizChoiceModel(
+                    id: 'b',
+                    text: 'A remote bank manager who approves each purchase',
+                  ),
+                  ClassroomQuizChoiceModel(
+                    id: 'c',
+                    text: 'Anyone connected to the same Wi-Fi hotspot',
+                  ),
+                ],
+                correctChoiceId: 'a',
+                explanation:
+                    'Self-custody means your hardware-backed keys and paper backup stay exclusively in your hands.',
+              ),
+              ClassroomQuizQuestionModel(
+                id: 'q2',
+                prompt: 'How many satoshis (sats) make up one Bitcoin?',
+                choices: <ClassroomQuizChoiceModel>[
+                  ClassroomQuizChoiceModel(id: 'a', text: '1,000 sats'),
+                  ClassroomQuizChoiceModel(id: 'b', text: '100,000,000 sats'),
+                ],
+                correctChoiceId: 'b',
+                explanation:
+                    'One Bitcoin divides cleanly into 100 million satoshis for everyday local trade.',
+              ),
+            ],
+          ),
+        ),
+        ClassroomLessonModel(
+          id: 'lesson_2',
+          courseId: 'course_bitcoin_basics',
+          title: 'Lesson 2 · Guarding Your 12 Words',
+          summary: 'Paper backup rehearsal and zero-screenshot safety habits.',
+          durationLabel: '8 min audio',
+          formatLabel: 'Offline Audio + Quiz',
+          isCompleted: true,
+          isDripLocked: false,
+          hasAssignment: true,
+          audioUrl:
+              'https://media.kijiji.example/blossom/3333333333333333333333333333333333333333333333333333333333333333',
+          audioDurationLabel: '8 min audio',
+          pdfUrl:
+              'https://media.kijiji.example/blossom/4444444444444444444444444444444444444444444444444444444444444444',
+          pdfTitle: '12-Word Paper Backup Checklist.pdf',
+          pdfSizeLabel: '310 KB',
+          markdownBody: '''
+## Zero-Screenshot Paper Backup
+
+Your 12 BIP-39 words can recreate your entire wallet on a new device. Never take a screenshot, never paste them into a chat or website, and never store them in browser storage.
+
+- Write all 12 words in ink on durable paper.
+- Store them away from moisture and fire.
+- Complete the 3-word rehearsal check before receiving your first sats.
+
+> Key Takeaway: Paper stays offline and immune to cloud photo leaks or compromised browsers.
+''',
+          quiz: ClassroomQuizModel(
+            quizId: 'quiz_lesson_2',
+            passThresholdPct: 100,
+            questions: <ClassroomQuizQuestionModel>[
+              ClassroomQuizQuestionModel(
+                id: 'q1',
+                prompt: 'Which backup habit keeps your 12 recovery words safest?',
+                choices: <ClassroomQuizChoiceModel>[
+                  ClassroomQuizChoiceModel(
+                    id: 'a',
+                    text: 'Taking a quick screenshot for cloud photo sync',
+                  ),
+                  ClassroomQuizChoiceModel(
+                    id: 'b',
+                    text: 'Writing them in ink on paper and keeping them offline',
+                  ),
+                  ClassroomQuizChoiceModel(
+                    id: 'c',
+                    text: 'Sending them to yourself in a direct message',
+                  ),
+                ],
+                correctChoiceId: 'b',
+                explanation:
+                    'Offline paper ink storage avoids cloud photo leaks and compromised web browsers.',
+              ),
+              ClassroomQuizQuestionModel(
+                id: 'q2',
+                prompt:
+                    'Should you ever type your 12 recovery words into a web browser?',
+                choices: <ClassroomQuizChoiceModel>[
+                  ClassroomQuizChoiceModel(
+                    id: 'a',
+                    text: 'No — keep wallet recovery strictly on your native phone',
+                  ),
+                  ClassroomQuizChoiceModel(
+                    id: 'b',
+                    text: 'Yes — whenever any website asks',
+                  ),
+                ],
+                correctChoiceId: 'a',
+                explanation:
+                    'Web sessions stay strictly read-only so browser malware can never access your seed.',
+              ),
+            ],
+          ),
+        ),
+        ClassroomLessonModel(
+          id: 'lesson_3',
+          courseId: 'course_bitcoin_basics',
+          title: 'Lesson 3 · Paying Merchants with Bitcoin',
+          summary: 'Instant QR scans, checking sats amounts, and receipts.',
+          durationLabel: '7 min audio',
+          formatLabel: 'Offline Audio + PDF',
+          isCompleted: true,
+          isDripLocked: false,
+          audioDurationLabel: '7 min audio',
+          pdfTitle: 'Merchant QR Receipt Guide.pdf',
+          pdfSizeLabel: '280 KB',
+          markdownBody: '''
+## Checking Sats Before You Tap Pay
+
+When buying produce at the Community Market, scan the merchant POS QR code, verify the **exact sats amount** (not just the fiat estimate), and confirm with your Spend PIN.
+
+> Key Takeaway: If connectivity drops mid-payment, the receipt enters Pending Verification—never pay a second time until reconciled.
+''',
+          quiz: ClassroomQuizModel(
+            quizId: 'quiz_lesson_3',
+            passThresholdPct: 100,
+            questions: <ClassroomQuizQuestionModel>[
+              ClassroomQuizQuestionModel(
+                id: 'q1',
+                prompt:
+                    'What should you do if a payment shows Pending Verification?',
+                choices: <ClassroomQuizChoiceModel>[
+                  ClassroomQuizChoiceModel(
+                    id: 'a',
+                    text: 'Immediately send the exact payment a second time',
+                  ),
+                  ClassroomQuizChoiceModel(
+                    id: 'b',
+                    text: 'Wait and reconcile first so you never double-pay',
+                  ),
+                  ClassroomQuizChoiceModel(
+                    id: 'c',
+                    text: 'Uninstall the app and create a brand-new wallet',
+                  ),
+                ],
+                correctChoiceId: 'b',
+                explanation:
+                    'Reconciling pending payments first prevents accidental duplicate spends.',
+              ),
+            ],
+          ),
+        ),
+        ClassroomLessonModel(
+          id: 'lesson_4',
+          courseId: 'course_bitcoin_basics',
+          title: 'Lesson 4 · Household Sats Savings Plan',
+          summary: 'Building an emergency household reserve week by week.',
+          durationLabel: '10 min audio',
+          formatLabel: 'In Progress',
+          isCompleted: false,
+          isDripLocked: false,
+          hasAssignment: true,
+          audioUrl:
+              'https://media.kijiji.example/blossom/5555555555555555555555555555555555555555555555555555555555555555',
+          audioDurationLabel: '10 min audio',
+          pdfUrl:
+              'https://media.kijiji.example/blossom/6666666666666666666666666666666666666666666666666666666666666666',
+          pdfTitle: 'Household Savings Worksheet.pdf',
+          pdfSizeLabel: '360 KB',
+          markdownBody: '''
+## Building a Steady Reserve
+
+Small weekly savings add up steadily across a circular economy. Setting aside even **2,000 sats** each market day builds a resilient family cushion for school fees, medical visits, or stall restocking.
+
+https://youtu.be/s4g1XFU8Gto
+
+- Check prices in sats first when your connection is offline.
+- Review your savings goal with your household every Saturday.
+
+> Key Takeaway: Always compare prices in sats first—especially when offline and fiat rates are older than 60 minutes.
+''',
+          quiz: ClassroomQuizModel(
+            quizId: 'quiz_lesson_4',
+            passThresholdPct: 100,
+            questions: <ClassroomQuizQuestionModel>[
+              ClassroomQuizQuestionModel(
+                id: 'q1',
+                prompt:
+                    'When the cached fiat rate is older than 24 hours, how does the app protect you?',
+                choices: <ClassroomQuizChoiceModel>[
+                  ClassroomQuizChoiceModel(
+                    id: 'a',
+                    text: 'It guesses a random exchange rate from memory',
+                  ),
+                  ClassroomQuizChoiceModel(
+                    id: 'b',
+                    text:
+                        'It switches to Sats-Only safety mode and hides stale fiat estimates',
+                  ),
+                  ClassroomQuizChoiceModel(
+                    id: 'c',
+                    text: 'It locks your phone until you travel to a city bank',
+                  ),
+                ],
+                correctChoiceId: 'b',
+                explanation:
+                    'Sats-Only suppression after 24 hours protects families from mispricing goods using outdated fiat rates.',
+              ),
+            ],
+          ),
+        ),
+        ClassroomLessonModel(
+          id: 'lesson_5',
+          courseId: 'course_bitcoin_basics',
+          title: 'Lesson 5 · Merchant Till & Staff Delegation',
+          summary: 'Setting cashier-only permissions without exposing seeds.',
+          durationLabel: '9 min audio',
+          formatLabel: 'Week 2 Drip',
+          isCompleted: false,
+          isDripLocked: true,
+          dripUnlockDaysRemaining: 5,
+          markdownBody: '''
+## Receive-Only Cashier Permissions
+
+Receive-Only Cashier delegation lets shop staff create POS invoices without ever holding spend keys or editing your payout address. Owners can revoke any staff device in one tap.
+''',
+          quiz: ClassroomQuizModel(
+            quizId: 'quiz_lesson_5',
+            passThresholdPct: 100,
+            questions: <ClassroomQuizQuestionModel>[
+              ClassroomQuizQuestionModel(
+                id: 'q1',
+                prompt:
+                    'Can a Receive-Only Cashier spend funds from the shop wallet?',
+                choices: <ClassroomQuizChoiceModel>[
+                  ClassroomQuizChoiceModel(
+                    id: 'a',
+                    text:
+                        'No — cashiers can only generate POS receive invoices',
+                  ),
+                  ClassroomQuizChoiceModel(
+                    id: 'b',
+                    text: 'Yes — any paired cashier shares the owner seed phrase',
+                  ),
+                ],
+                correctChoiceId: 'a',
+                explanation:
+                    'Receive-Only Cashier permissions keep shop spending keys strictly with the owner, with instant revocation.',
+              ),
+            ],
+          ),
+        ),
       ],
-      correctChoiceIndex: 0,
-      quizExplanation:
-          'Self-custody means your hardware-backed keys and paper backup stay exclusively in your hands.',
     ),
-    ClassroomTrackItem(
-      id: 'lesson_2',
-      title: 'Lesson 2 · Guarding Your 12 Words',
-      summary: 'Paper backup rehearsal and zero-screenshot safety habits.',
-      durationLabel: '8 min audio',
-      formatLabel: 'Offline Quiz',
-      statusLabel: 'Completed',
-      isCompleted: true,
-      isDripLocked: false,
-      lessonBodyPlainText:
-          'Your 12 BIP-39 words can recreate your entire wallet on a new device. Never take a screenshot, never paste them into a chat or website, and never store them in browser storage.\n\nWrite all 12 words in ink on paper, seal them from moisture, and complete the 3-word rehearsal quiz before receiving your first sats.',
-      quizQuestion: 'Which backup habit keeps your 12 recovery words safest?',
-      quizChoices: <String>[
-        'Taking a quick screenshot for cloud photo sync',
-        'Writing them in ink on paper and keeping them offline',
-        'Sending them to yourself in a direct message',
+    ClassroomCourseModel(
+      id: 'course_community_tour',
+      title: 'Community Tour: Explore Local Spots',
+      description:
+          'A welcoming visitor guide to local landmarks, popular Bitcoin-accepting food stalls, and neighborhood feast days.',
+      coverAssetPath: 'assets/stickers/welcome_village.png',
+      allowedRoles: _allRolesIncludingTourist,
+      provenanceMode: CourseProvenanceMode.local,
+      originCommunity: 'Local Hub',
+      educatorPubkeys: <String>[coachJohnPubkey],
+      savedOffline: false,
+      rewardSats: 500,
+      rewardMaxSpots: 25,
+      rewardSpotsClaimed: 4,
+      rewardStatus: ClassroomRewardStatus.none,
+      lessons: <ClassroomLessonModel>[
+        ClassroomLessonModel(
+          id: 'tour_lesson_1',
+          courseId: 'course_community_tour',
+          title: 'Welcome & Local Landmarks',
+          summary:
+              'Coarse neighborhood highlights, walking routes, and greeting customs.',
+          durationLabel: '4 min audio',
+          formatLabel: 'Video + Audio + Quiz',
+          isCompleted: false,
+          isDripLocked: false,
+          hasAssignment: true,
+          audioUrl:
+              'https://media.kijiji.example/blossom/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          audioDurationLabel: '4 min audio',
+          pdfUrl:
+              'https://media.kijiji.example/blossom/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          pdfTitle: 'Visitor Walking Highlights.pdf',
+          pdfSizeLabel: '290 KB',
+          markdownBody: '''
+## Welcome to Local Hub
+
+Explore our neighborhood circular economy at your own pace. Every landmark below uses **coarse neighborhood names**—your phone's GPS is never tracked.
+
+https://youtu.be/Gc2en3nHxA4
+
+- **Town Square**: Morning fresh fruit, herbs, and handwoven baskets.
+- **Craft Annex**: Local tailors, woodworkers, and solar repair workshops.
+
+> Key Takeaway: Visitors can browse verified shops on the Market map and pay directly in Bitcoin sats with zero sign-up barriers.
+''',
+          quiz: ClassroomQuizModel(
+            quizId: 'quiz_tour_1',
+            passThresholdPct: 100,
+            questions: <ClassroomQuizQuestionModel>[
+              ClassroomQuizQuestionModel(
+                id: 'q1',
+                prompt:
+                    'Does the Community Tour map ever request your phone GPS?',
+                choices: <ClassroomQuizChoiceModel>[
+                  ClassroomQuizChoiceModel(
+                    id: 'a',
+                    text: 'No — it uses coarse neighborhood landmarks only',
+                  ),
+                  ClassroomQuizChoiceModel(
+                    id: 'b',
+                    text: 'Yes — live background GPS is mandatory',
+                  ),
+                ],
+                correctChoiceId: 'a',
+                explanation:
+                    'Zero-GPS design protects both residents and visitors at all times.',
+              ),
+              ClassroomQuizQuestionModel(
+                id: 'q2',
+                prompt: 'Where do morning fresh produce stalls gather?',
+                choices: <ClassroomQuizChoiceModel>[
+                  ClassroomQuizChoiceModel(id: 'a', text: 'Town Square'),
+                  ClassroomQuizChoiceModel(id: 'b', text: 'Airport runway'),
+                ],
+                correctChoiceId: 'a',
+                explanation:
+                    'Town Square hosts daily fresh produce and neighborhood crafts.',
+              ),
+            ],
+          ),
+        ),
+        ClassroomLessonModel(
+          id: 'tour_lesson_2',
+          courseId: 'course_community_tour',
+          title: 'Popular Bitcoin Merchants & Local Food',
+          summary:
+              'Tasting roasted maize, spiced tea, and fresh tropical fruit paid in sats.',
+          durationLabel: '5 min audio',
+          formatLabel: 'Offline Audio',
+          isCompleted: false,
+          isDripLocked: false,
+          audioDurationLabel: '5 min audio',
+          markdownBody: '''
+## Local Food & Verified Stalls
+
+Look for the warm **Verified Shop** badge in Market to discover stalls serving grilled dishes, stone-ground flour, and chilled juices.
+
+- Ask the merchant to display their POS invoice QR code.
+- Confirm the exact satoshi amount before tapping Pay.
+
+> Key Takeaway: Spending sats at local food stalls keeps value circulating directly inside the neighborhood.
+''',
+          quiz: ClassroomQuizModel(
+            quizId: 'quiz_tour_2',
+            passThresholdPct: 100,
+            questions: <ClassroomQuizQuestionModel>[
+              ClassroomQuizQuestionModel(
+                id: 'q1',
+                prompt:
+                    'How can visitors recognize an approved neighborhood merchant in the app?',
+                choices: <ClassroomQuizChoiceModel>[
+                  ClassroomQuizChoiceModel(
+                    id: 'a',
+                    text: 'Look for the Verified Shop badge in Market',
+                  ),
+                  ClassroomQuizChoiceModel(
+                    id: 'b',
+                    text: 'Send sats to random links in public chat',
+                  ),
+                ],
+                correctChoiceId: 'a',
+                explanation:
+                    'Community stewards verify local shops so visitors can pay with confidence.',
+              ),
+            ],
+          ),
+        ),
+        ClassroomLessonModel(
+          id: 'tour_lesson_3',
+          courseId: 'course_community_tour',
+          title: 'Community Feast Days & Events',
+          summary:
+              'Seasonal music gatherings, harvest markets, and weekend youth sports.',
+          durationLabel: '3 min read',
+          formatLabel: 'Offline Guide',
+          isCompleted: false,
+          isDripLocked: false,
+          markdownBody: '''
+## Gatherings & Cultural Celebrations
+
+Each month the neighborhood hosts open music evenings, youth football matches, and harvest feasts where everyone—neighbors and visitors alike—is welcome.
+
+> Key Takeaway: Check the 7-day calendar strip on Home for upcoming open community gatherings.
+''',
+        ),
       ],
-      correctChoiceIndex: 1,
-      quizExplanation:
-          'Offline paper ink storage avoids cloud photo leaks and compromised web browsers.',
     ),
-    ClassroomTrackItem(
-      id: 'lesson_3',
-      title: 'Lesson 3 · Paying Merchants with Bitcoin',
-      summary: 'Instant QR scans, checking sats amounts, and receipts.',
-      durationLabel: '7 min audio',
-      formatLabel: 'Offline Audio + PDF',
-      statusLabel: 'Completed',
-      isCompleted: true,
-      isDripLocked: false,
-      lessonBodyPlainText:
-          'When buying produce at the Community Market, scan the merchant POS QR code, verify the exact sats amount (not just the fiat estimate), and confirm with your Spend PIN.\n\nIf connectivity drops mid-payment, the receipt enters Pending Verification—never pay a second time until reconciled.',
-      quizQuestion: 'What should you do if a payment shows Pending Verification?',
-      quizChoices: <String>[
-        'Immediately send the exact payment a second time',
-        'Wait and reconcile first so you never double-pay',
-        'Uninstall the app and create a brand-new wallet',
+    ClassroomCourseModel(
+      id: 'course_merchant_pos',
+      title: 'Merchant POS & Countertop Mastery',
+      description:
+          'Fast countertop Bitcoin checkout, read-only customer display pairing, and receive-only cashier delegation.',
+      coverAssetPath: 'assets/illustrations/market_stall.png',
+      allowedRoles: <String>[
+        'verified_merchant',
+        'shop_manager',
+        'cashier_pos',
+        'educator',
+        'board_admin',
+        'owner',
       ],
-      correctChoiceIndex: 1,
-      quizExplanation:
-          'Reconciling pending payments first prevents accidental duplicate spends.',
+      provenanceMode: CourseProvenanceMode.forkAdapt,
+      originCommunity: 'Kijiji Open Curriculum',
+      editedByCommunity: 'Local Hub',
+      educatorPubkeys: <String>[faithPubkey],
+      savedOffline: false,
+      rewardSats: 500,
+      rewardMaxSpots: 10,
+      rewardSpotsClaimed: 10,
+      rewardStatus: ClassroomRewardStatus.spotsFilled,
+      lessons: <ClassroomLessonModel>[
+        ClassroomLessonModel(
+          id: 'pos_lesson_1',
+          courseId: 'course_merchant_pos',
+          title: 'Countertop QR Checkout & Receipts',
+          summary:
+              'Pricing in local fiat or sats and printing thermal paper receipts.',
+          durationLabel: '6 min video',
+          formatLabel: 'Offline Video + PDF',
+          isCompleted: false,
+          isDripLocked: false,
+          hasAssignment: true,
+          blossomVideoUrl:
+              'https://media.kijiji.example/blossom/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+          pdfUrl:
+              'https://media.kijiji.example/blossom/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
+          pdfTitle: 'POS Thermal Printer Setup.pdf',
+          pdfSizeLabel: '510 KB',
+          markdownBody: '''
+## Fast Countertop Checkout
+
+Open the shop till from Home, type the customer's total, and show the high-contrast QR screen. Pair an optional Classic Bluetooth thermal printer for instant paper receipts.
+
+> Key Takeaway: Keep your Shop Wallet separate from Personal savings for clean daily bookkeeping.
+''',
+        ),
+        ClassroomLessonModel(
+          id: 'pos_lesson_2',
+          courseId: 'course_merchant_pos',
+          title: 'Receive-Only Cashier Permissions',
+          summary:
+              'Pairing staff devices safely with one-tap instant revocation.',
+          durationLabel: '5 min read',
+          formatLabel: 'Offline Guide',
+          isCompleted: false,
+          isDripLocked: false,
+          markdownBody: '''
+## Safe Staff Delegation
+
+Issue a 5-minute pairing code from Settings -> My Shop so staff can receive payments without ever accessing spend keys or changing your payout address.
+
+> Key Takeaway: Revoking a cashier device immediately pauses delegated offers and requires zero seed rotation.
+''',
+        ),
+      ],
     ),
-    ClassroomTrackItem(
-      id: 'lesson_4',
-      title: 'Lesson 4 · Weekly Sats Savings Plan',
-      summary: 'Building an emergency household reserve week by week.',
-      durationLabel: '10 min audio',
-      formatLabel: 'In Progress',
-      statusLabel: 'In Progress',
-      isCompleted: false,
-      isDripLocked: false,
-      lessonBodyPlainText:
-          'Small weekly savings add up steadily across a circular economy. Setting aside even 2,000 sats each Saturday after market day builds a resilient family cushion for school fees, medical visits, or stall restocking.\n\nTip: Always compare prices in sats first—especially when offline and fiat rates are older than 60 minutes.',
-      quizQuestion: 'When the cached fiat rate is older than 24 hours, how does the app protect you?',
-      quizChoices: <String>[
-        'It guesses a random exchange rate from memory',
-        'It switches to Sats-Only safety mode and hides stale fiat estimates',
-        'It locks your phone until you travel to a city bank',
+    ClassroomCourseModel(
+      id: 'course_program_savings',
+      title: 'Program Mothers Savings Circle',
+      description:
+          'Dedicated cohort curriculum for household reserve planning, peer accountability, and seasonal family goals.',
+      coverAssetPath: 'assets/stickers/classroom_empty.png',
+      allowedRoles: <String>[
+        'program_member',
+        'educator',
+        'board_admin',
+        'owner',
       ],
-      correctChoiceIndex: 1,
-      quizExplanation:
-          'Sats-Only suppression after 24 hours protects families from mispricing goods using outdated fiat rates.',
-    ),
-    ClassroomTrackItem(
-      id: 'lesson_5',
-      title: 'Lesson 5 · Merchant Till & Staff Delegation',
-      summary: 'Setting cashier-only permissions without exposing seeds.',
-      durationLabel: '9 min audio',
-      formatLabel: 'Week 2 Drip',
-      statusLabel: 'Drip · Week 2',
-      isCompleted: false,
-      isDripLocked: true,
-      lessonBodyPlainText:
-          'Receive-Only Cashier delegation lets shop staff create POS invoices without ever holding spend keys or editing your payout address. Owners can revoke any staff device in one tap.',
-      quizQuestion: 'Can a Receive-Only Cashier spend funds from the shop wallet?',
-      quizChoices: <String>[
-        'No — cashiers can only generate POS receive invoices',
-        'Yes — any paired cashier shares the owner seed phrase',
+      provenanceMode: CourseProvenanceMode.local,
+      originCommunity: 'Local Hub',
+      educatorPubkeys: <String>[faithPubkey],
+      savedOffline: false,
+      rewardSats: 500,
+      rewardMaxSpots: 15,
+      rewardSpotsClaimed: 3,
+      rewardStatus: ClassroomRewardStatus.none,
+      lessons: <ClassroomLessonModel>[
+        ClassroomLessonModel(
+          id: 'prog_lesson_1',
+          courseId: 'course_program_savings',
+          title: 'Cohort Savings Circle Foundations',
+          summary:
+              'Setting transparent family goals with private educator support.',
+          durationLabel: '7 min audio',
+          formatLabel: 'Cohort Audio',
+          isCompleted: false,
+          isDripLocked: false,
+          hasAssignment: true,
+          audioDurationLabel: '7 min audio',
+          markdownBody: '''
+## Cohort Foundations
+
+This private cohort track guides participating mothers through regular satoshi savings check-ins while keeping personal balances strictly private on each member's device.
+
+> Key Takeaway: Your cohort educator sees only your lesson progress—never your wallet balance.
+''',
+        ),
+        ClassroomLessonModel(
+          id: 'prog_lesson_2',
+          courseId: 'course_program_savings',
+          title: 'Planning Seasonal Family Reserves',
+          summary: 'Preparing ahead for school terms and harvest cycles.',
+          durationLabel: '6 min read',
+          formatLabel: 'Cohort Guide',
+          isCompleted: false,
+          isDripLocked: false,
+          markdownBody: '''
+## Planning Ahead
+
+Break larger yearly expenses into calm weekly milestones and keep your written 12-word recovery backup checked each quarter.
+''',
+        ),
       ],
-      correctChoiceIndex: 0,
-      quizExplanation:
-          'Receive-Only Cashier permissions keep shop spending keys strictly with the owner, with instant revocation.',
     ),
   ];
 
@@ -2670,6 +3254,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     final CommunitySummaryModel activeComm = loadActiveCommunity();
     final String effectiveCurrency = _effectiveFiatCurrency(activeComm);
     final int? deltaBps = rateDeltaBps;
+    final List<ClassroomTrackItem> visibleTracks = loadClassroomTracks();
     if (_isLiveCommunityMode) {
       return HomeSnapshot(
         communityName: activeComm.name,
@@ -2689,10 +3274,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         shopPubkey: activeShopPubkey,
         nextEventTitle: 'No upcoming events this week',
         latestNewsTitle: 'No community lessons published yet',
-        completedLessons: _classroomTracks
+        completedLessons: visibleTracks
             .where((ClassroomTrackItem t) => t.isCompleted)
             .length,
-        totalLessons: _classroomTracks.length,
+        totalLessons: visibleTracks.length,
         activeWalletSlot: activeWalletSlot,
         hasShopVault: _hasShopVault,
         shopBalanceSats: shopBalanceSats,
@@ -2727,8 +3312,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       nextEventTitle: nextEventTitle,
       latestNewsTitle: latestNewsTitle,
       completedLessons:
-          _classroomTracks.where((ClassroomTrackItem t) => t.isCompleted).length,
-      totalLessons: _classroomTracks.length,
+          visibleTracks.where((ClassroomTrackItem t) => t.isCompleted).length,
+      totalLessons: visibleTracks.length,
       activeWalletSlot: activeWalletSlot,
       hasShopVault: _hasShopVault,
       shopBalanceSats: shopBalanceSats,
@@ -4404,20 +4989,421 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
+  /// Test helper: updates active member roles dynamically for role-access testing.
+  void setActiveMemberRolesForTest(List<String> roles) {
+    _activeMemberRoles
+      ..clear()
+      ..addAll(roles);
+  }
+
+  /// Test helper: marks an earned certificate's Learn & Earn reward as paid.
+  void markCertificateRewardPaidForTest(String certificateId) {
+    for (int i = 0; i < _classroomCertificates.length; i++) {
+      if (_classroomCertificates[i].certificateId == certificateId) {
+        final ClassroomCertificateModel updated =
+            _classroomCertificates[i].copyWith(
+          rewardStatus: ClassroomRewardStatus.paid,
+        );
+        _classroomCertificates[i] = updated;
+        for (int c = 0; c < _classroomCourses.length; c++) {
+          if (_classroomCourses[c].id == updated.courseId) {
+            _classroomCourses[c] = _classroomCourses[c].copyWith(
+              rewardStatus: ClassroomRewardStatus.paid,
+            );
+          }
+        }
+        return;
+      }
+    }
+  }
+
+  /// Test helper: count of automatically queued encrypted NIP-17 progress receipts.
+  int get queuedProgressReceiptsCountForTest => _queuedProgressReceipts.length;
+
+  /// Test helper: count of encrypted Educator Homework / Q&A submissions.
+  int get submittedHomeworkCountForTest => _submittedHomework.length;
+
+  /// Test helper: injects a peer's visible course certificate badge for PublicProfileSheet tests.
+  void injectPeerCertificateForTest(
+    String pubkey,
+    ClassroomCertificateModel certificate,
+  ) {
+    _peerCertificates
+        .putIfAbsent(pubkey, () => <ClassroomCertificateModel>[])
+        .add(certificate);
+  }
+
   @override
-  List<ClassroomTrackItem> loadClassroomTracks() =>
-      List<ClassroomTrackItem>.unmodifiable(_classroomTracks);
+  List<String> loadActiveMemberRoles() =>
+      List<String>.unmodifiable(_activeMemberRoles);
+
+  @override
+  List<ClassroomCourseModel> loadClassroomCourses({
+    List<String>? callerRolesOverride,
+  }) {
+    final List<String> roles = callerRolesOverride ?? _activeMemberRoles;
+    return List<ClassroomCourseModel>.unmodifiable(
+      _classroomCourses.where(
+        (ClassroomCourseModel course) =>
+            canLearnerAccessCourse(course.allowedRoles, roles),
+      ),
+    );
+  }
+
+  @override
+  List<ClassroomCertificateModel> loadClassroomCertificates() =>
+      List<ClassroomCertificateModel>.unmodifiable(_classroomCertificates);
+
+  @override
+  List<ClassroomCertificateModel> loadProfileVisibleCertificates(
+    String pubkey,
+  ) {
+    if (pubkey == _personalProfile.pubkey) {
+      return List<ClassroomCertificateModel>.unmodifiable(
+        _classroomCertificates
+            .where((ClassroomCertificateModel c) => c.showOnProfile),
+      );
+    }
+    final List<ClassroomCertificateModel>? peerCerts = _peerCertificates[pubkey];
+    if (peerCerts == null) {
+      return const <ClassroomCertificateModel>[];
+    }
+    return List<ClassroomCertificateModel>.unmodifiable(
+      peerCerts.where((ClassroomCertificateModel c) => c.showOnProfile),
+    );
+  }
+
+  @override
+  ClassroomLessonCompletionResult completeClassroomLesson({
+    required String courseId,
+    required String lessonId,
+    Map<String, String> quizAnswers = const <String, String>{},
+  }) {
+    final int courseIdx = _classroomCourses.indexWhere(
+      (ClassroomCourseModel c) => c.id == courseId,
+    );
+    if (courseIdx < 0) {
+      return ClassroomLessonCompletionResult(
+        courseId: courseId,
+        lessonId: lessonId,
+        completed: false,
+        scorePct: 0,
+        passed: false,
+        progressReceiptEncrypted: false,
+        progressRecipientCount: 0,
+        courseCompletedNow: false,
+        errorCode: 'CLASSROOM_CURRICULUM_MISSING_LESSON',
+        message: 'Course not found.',
+      );
+    }
+    final ClassroomCourseModel course = _classroomCourses[courseIdx];
+    if (!canLearnerAccessCourse(course.allowedRoles, _activeMemberRoles)) {
+      return ClassroomLessonCompletionResult(
+        courseId: courseId,
+        lessonId: lessonId,
+        completed: false,
+        scorePct: 0,
+        passed: false,
+        progressReceiptEncrypted: false,
+        progressRecipientCount: 0,
+        courseCompletedNow: false,
+        errorCode: 'CHANNEL_ACL_DENIED',
+        message: 'You do not have access to this course.',
+      );
+    }
+    final int lessonIdx = course.lessons.indexWhere(
+      (ClassroomLessonModel l) => l.id == lessonId,
+    );
+    if (lessonIdx < 0) {
+      return ClassroomLessonCompletionResult(
+        courseId: courseId,
+        lessonId: lessonId,
+        completed: false,
+        scorePct: 0,
+        passed: false,
+        progressReceiptEncrypted: false,
+        progressRecipientCount: 0,
+        courseCompletedNow: false,
+        errorCode: 'CLASSROOM_CURRICULUM_MISSING_LESSON',
+        message: 'Lesson not found.',
+      );
+    }
+    final ClassroomLessonModel lesson = course.lessons[lessonIdx];
+    if (lesson.isDripLocked) {
+      return ClassroomLessonCompletionResult(
+        courseId: courseId,
+        lessonId: lessonId,
+        completed: false,
+        scorePct: 0,
+        passed: false,
+        progressReceiptEncrypted: false,
+        progressRecipientCount: 0,
+        courseCompletedNow: false,
+        errorCode: 'CLASSROOM_DRIP_LOCKED',
+        message: 'This lesson is still drip-locked.',
+      );
+    }
+
+    int scorePct = 100;
+    if (lesson.hasQuiz) {
+      final ({int scorePct, bool passed, Map<String, bool> perQuestion}) eval =
+          lesson.quiz!.evaluate(quizAnswers);
+      scorePct = eval.scorePct;
+      if (!eval.passed) {
+        return ClassroomLessonCompletionResult(
+          courseId: courseId,
+          lessonId: lessonId,
+          completed: false,
+          scorePct: eval.scorePct,
+          passed: false,
+          progressReceiptEncrypted: false,
+          progressRecipientCount: 0,
+          courseCompletedNow: false,
+          message:
+              'Score ${eval.scorePct}% — review the lesson above and try again.',
+        );
+      }
+    }
+
+    final List<ClassroomLessonModel> nextLessons =
+        List<ClassroomLessonModel>.of(course.lessons);
+    nextLessons[lessonIdx] = lesson.copyWith(
+      isCompleted: true,
+      lastQuizScorePct: scorePct,
+    );
+
+    final bool wasAlreadyCompleted = course.isCompleted;
+    ClassroomCourseModel updatedCourse = course.copyWith(lessons: nextLessons);
+
+    final List<String> recipients = course.educatorPubkeys
+        .where((String pk) => _hex64Pattern.hasMatch(pk.trim().toLowerCase()))
+        .toList(growable: false);
+    final bool progressEncrypted = recipients.isNotEmpty;
+    if (progressEncrypted) {
+      _queuedProgressReceipts.add((
+        courseId: courseId,
+        lessonId: lessonId,
+        scorePct: scorePct,
+        recipients: recipients,
+        timestampUnix: nowUnix,
+      ));
+    }
+
+    bool courseCompletedNow = false;
+    ClassroomCertificateModel? issuedCertificate;
+    if (updatedCourse.isCompleted && !wasAlreadyCompleted) {
+      courseCompletedNow = true;
+      ClassroomRewardStatus nextRewardStatus = ClassroomRewardStatus.none;
+      if (updatedCourse.rewardSats > 0) {
+        if (updatedCourse.rewardStatus == ClassroomRewardStatus.paid) {
+          nextRewardStatus = ClassroomRewardStatus.paid;
+        } else if (updatedCourse.rewardStatus ==
+                ClassroomRewardStatus.spotsFilled ||
+            (updatedCourse.rewardMaxSpots > 0 &&
+                updatedCourse.rewardSpotsClaimed >=
+                    updatedCourse.rewardMaxSpots)) {
+          nextRewardStatus = ClassroomRewardStatus.spotsFilled;
+        } else {
+          nextRewardStatus = ClassroomRewardStatus.pendingEducatorApproval;
+        }
+      }
+      final String certId =
+          updatedCourse.certificateId ?? 'cert_${course.id}_$nowUnix';
+      final String educatorName = course.educatorPubkeys.isNotEmpty
+          ? (loadPublicProfile(course.educatorPubkeys.first)?.displayName ??
+              'Community Educator')
+          : 'Community Educator';
+      issuedCertificate = ClassroomCertificateModel(
+        certificateId: certId,
+        courseId: course.id,
+        courseTitle: course.title,
+        communityName: loadActiveCommunity().name,
+        educatorName: educatorName,
+        issuedAtUnix: nowUnix,
+        showOnProfile: updatedCourse.certificateShowOnProfile,
+        rewardSats: updatedCourse.rewardSats,
+        rewardStatus: nextRewardStatus,
+      );
+      updatedCourse = updatedCourse.copyWith(
+        certificateId: certId,
+        rewardStatus: nextRewardStatus,
+      );
+      final int existingCertIdx = _classroomCertificates.indexWhere(
+        (ClassroomCertificateModel c) => c.courseId == course.id,
+      );
+      if (existingCertIdx >= 0) {
+        _classroomCertificates[existingCertIdx] = issuedCertificate;
+      } else {
+        _classroomCertificates.insert(0, issuedCertificate);
+      }
+    }
+
+    _classroomCourses[courseIdx] = updatedCourse;
+    return ClassroomLessonCompletionResult(
+      courseId: courseId,
+      lessonId: lessonId,
+      completed: true,
+      scorePct: scorePct,
+      passed: true,
+      progressReceiptEncrypted: progressEncrypted,
+      progressRecipientCount: recipients.length,
+      courseCompletedNow: courseCompletedNow,
+      certificate: issuedCertificate,
+      message: 'Lesson completed & privately synced with your educator.',
+    );
+  }
+
+  @override
+  ClassroomHomeworkResult submitClassroomHomework({
+    required String courseId,
+    required String lessonId,
+    required String messagePlainText,
+    String? attachmentSha256,
+  }) {
+    final ClassroomCourseModel? course = _classroomCourses
+        .cast<ClassroomCourseModel?>()
+        .firstWhere(
+          (ClassroomCourseModel? c) => c != null && c.id == courseId,
+          orElse: () => null,
+        );
+    if (course == null ||
+        !canLearnerAccessCourse(course.allowedRoles, _activeMemberRoles)) {
+      return const ClassroomHomeworkResult(
+        success: false,
+        message: 'Course is unavailable for your current role.',
+        recipientCount: 0,
+        errorCode: 'CHANNEL_ACL_DENIED',
+      );
+    }
+    final String cleanText = messagePlainText.trim();
+    if (cleanText.isEmpty || cleanText.length > 2000) {
+      return const ClassroomHomeworkResult(
+        success: false,
+        message: 'Enter a short question or homework note before sending.',
+        recipientCount: 0,
+        errorCode: 'CLASSROOM_HOMEWORK_EMPTY',
+      );
+    }
+    if (_containsHtmlOrBidiViolation(cleanText)) {
+      return const ClassroomHomeworkResult(
+        success: false,
+        message: 'HTML tags or control characters are not allowed.',
+        recipientCount: 0,
+        errorCode: 'CLASSROOM_RAW_HTML_REJECTED',
+      );
+    }
+    if (_containsZeroGpsViolation(cleanText)) {
+      return const ClassroomHomeworkResult(
+        success: false,
+        message: 'Exact GPS coordinates or map links are not allowed.',
+        recipientCount: 0,
+        errorCode: 'ZERO_GPS_VIOLATION',
+      );
+    }
+    final String? cleanSha = attachmentSha256?.trim().toLowerCase();
+    if (cleanSha != null &&
+        cleanSha.isNotEmpty &&
+        !_hex64Pattern.hasMatch(cleanSha)) {
+      return const ClassroomHomeworkResult(
+        success: false,
+        message: 'Attachment digest is invalid.',
+        recipientCount: 0,
+        errorCode: 'BLOSSOM_HASH_MISMATCH',
+      );
+    }
+    final List<String> recipients = course.educatorPubkeys
+        .where((String pk) => _hex64Pattern.hasMatch(pk.trim().toLowerCase()))
+        .toList(growable: false);
+    if (recipients.isEmpty) {
+      return const ClassroomHomeworkResult(
+        success: false,
+        message: 'No verified local educator is assigned to this course.',
+        recipientCount: 0,
+        errorCode: 'CLASSROOM_HOMEWORK_RECIPIENT_INVALID',
+      );
+    }
+    _submittedHomework.add((
+      courseId: courseId,
+      lessonId: lessonId,
+      messagePlainText: cleanText,
+      attachmentSha256:
+          (cleanSha != null && cleanSha.isNotEmpty) ? cleanSha : null,
+      recipients: recipients,
+      timestampUnix: nowUnix,
+    ));
+    return ClassroomHomeworkResult(
+      success: true,
+      message: 'Sent privately to your community educator.',
+      recipientCount: recipients.length,
+    );
+  }
+
+  @override
+  bool toggleCourseOfflineSaved({
+    required String courseId,
+    required bool savedOffline,
+  }) {
+    final int idx = _classroomCourses.indexWhere(
+      (ClassroomCourseModel c) => c.id == courseId,
+    );
+    if (idx < 0) return false;
+    _classroomCourses[idx] =
+        _classroomCourses[idx].copyWith(savedOffline: savedOffline);
+    return true;
+  }
+
+  @override
+  bool toggleCertificateOnProfile({
+    required String certificateId,
+    required bool showOnProfile,
+  }) {
+    final int idx = _classroomCertificates.indexWhere(
+      (ClassroomCertificateModel c) => c.certificateId == certificateId,
+    );
+    if (idx < 0) return false;
+    final ClassroomCertificateModel updated =
+        _classroomCertificates[idx].copyWith(showOnProfile: showOnProfile);
+    _classroomCertificates[idx] = updated;
+    for (int c = 0; c < _classroomCourses.length; c++) {
+      if (_classroomCourses[c].id == updated.courseId) {
+        _classroomCourses[c] = _classroomCourses[c].copyWith(
+          certificateShowOnProfile: showOnProfile,
+        );
+      }
+    }
+    return true;
+  }
+
+  @override
+  List<ClassroomTrackItem> loadClassroomTracks() {
+    final List<ClassroomCourseModel> visibleCourses = loadClassroomCourses();
+    final List<ClassroomTrackItem> tracks = <ClassroomTrackItem>[];
+    for (final ClassroomCourseModel course in visibleCourses) {
+      for (final ClassroomLessonModel lesson in course.lessons) {
+        tracks.add(lesson.toLegacyTrackItem());
+      }
+    }
+    return List<ClassroomTrackItem>.unmodifiable(tracks);
+  }
 
   @override
   void markClassroomLessonCompleted(String lessonId) {
-    for (int i = 0; i < _classroomTracks.length; i++) {
-      if (_classroomTracks[i].id == lessonId &&
-          !_classroomTracks[i].isDripLocked) {
-        _classroomTracks[i] = _classroomTracks[i].copyWith(
-          isCompleted: true,
-          statusLabel: 'Completed',
-        );
-        return;
+    for (final ClassroomCourseModel course in _classroomCourses) {
+      for (final ClassroomLessonModel lesson in course.lessons) {
+        if (lesson.id == lessonId && !lesson.isDripLocked) {
+          final Map<String, String> autoAnswers = <String, String>{};
+          if (lesson.quiz != null) {
+            for (final ClassroomQuizQuestionModel q in lesson.quiz!.questions) {
+              autoAnswers[q.id] = q.correctChoiceId;
+            }
+          }
+          completeClassroomLesson(
+            courseId: course.id,
+            lessonId: lesson.id,
+            quizAnswers: autoAnswers,
+          );
+          return;
+        }
       }
     }
   }
@@ -6820,8 +7806,9 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     tiles.add(AgendaSevenDayHomeTile(days: days));
 
     // Slot 5: Next Classroom Lesson (ONLY when >= 1 real uncompleted unlocked lesson exists)
+    final List<ClassroomTrackItem> visibleTracks = loadClassroomTracks();
     ClassroomTrackItem? nextLesson;
-    for (final ClassroomTrackItem track in _classroomTracks) {
+    for (final ClassroomTrackItem track in visibleTracks) {
       if (!track.isCompleted && !track.isDripLocked) {
         nextLesson = track;
         break;

@@ -42,6 +42,8 @@ const REQUIRED_WEB_CSP_DIRECTIVES = new Map([
   ["frame-ancestors", ["'none'"]],
 ]);
 
+const ALLOWED_YOUTUBE_NOCOOKIE_ORIGIN = "https://www.youtube-nocookie.com";
+
 const FORBIDDEN_UNSAFE_CSP_TOKENS = new Set([
   "'unsafe-eval'",
   "'unsafe-inline'",
@@ -115,7 +117,7 @@ export function parseCspDirectives(cspContent) {
   return { directives, errors };
 }
 
-function allowedTokensForDirective(directiveName) {
+function allowedTokensForDirective(directiveName, allowYoutubeNoCookieFrame = false) {
   const required = REQUIRED_WEB_CSP_DIRECTIVES.get(directiveName);
   if (required) {
     return new Set(required);
@@ -123,17 +125,28 @@ function allowedTokensForDirective(directiveName) {
   if (directiveName === "img-src") {
     return new Set(["'self'", "'none'", "data:"]);
   }
+  if (directiveName === "frame-src" && allowYoutubeNoCookieFrame) {
+    return new Set(["'self'", "'none'", ALLOWED_YOUTUBE_NOCOOKIE_ORIGIN]);
+  }
   return new Set(["'self'", "'none'"]);
 }
 
 /**
- * Validates a Web Companion Content-Security-Policy string (`SEC-P4S6-CODE-04`).
+ * Validates a Web Companion Content-Security-Policy string (`SEC-P4S6-CODE-04`, `ADR-0006` §9.2).
  * Enforces required exact directive sets AND rejects `*`, `http:`, `https:`, `ws:`, `blob:`,
  * `data:` (outside `img-src`), unsafe keywords, and ANY external URL/origin across ALL directives
  * including optional directives (`font-src`, `style-src`, `img-src`, `media-src`, `worker-src`,
  * `manifest-src`, `child-src`, `frame-src`, `form-action`, etc.).
+ *
+ * When `allowYoutubeNoCookieFrame === true` (strictly Web Companion `index.html` and Caddy
+ * `handle_path /app/*`), exact `https://www.youtube-nocookie.com` is permitted STRICTLY inside
+ * `frame-src` while continuing to reject bare `https:`, wildcards, any other `https://` origin,
+ * and `https://www.youtube-nocookie.com` inside every other directive.
  */
-export function verifyStrictCspValue(cspContent, { contextLabel = "CSP" } = {}) {
+export function verifyStrictCspValue(
+  cspContent,
+  { contextLabel = "CSP", allowYoutubeNoCookieFrame = false } = {},
+) {
   const errors = [];
   if (typeof cspContent !== "string" || cspContent.trim() === "") {
     return { ok: false, errors: [`${contextLabel}: missing or empty Content-Security-Policy value`] };
@@ -148,7 +161,7 @@ export function verifyStrictCspValue(cspContent, { contextLabel = "CSP" } = {}) 
       continue;
     }
 
-    const allowed = allowedTokensForDirective(name);
+    const allowed = allowedTokensForDirective(name, allowYoutubeNoCookieFrame);
     const lowerVals = vals.map((t) => t.toLowerCase());
     if (lowerVals.includes("'none'") && lowerVals.length > 1) {
       errors.push(
@@ -175,6 +188,13 @@ export function verifyStrictCspValue(cspContent, { contextLabel = "CSP" } = {}) 
       }
 
       if (lower === "https:" || lower.startsWith("https://")) {
+        if (
+          allowYoutubeNoCookieFrame &&
+          name === "frame-src" &&
+          lower === ALLOWED_YOUTUBE_NOCOOKIE_ORIGIN
+        ) {
+          continue;
+        }
         errors.push(`${contextLabel}: forbidden https scheme/origin "${tok}" in directive "${name}"`);
         continue;
       }
@@ -274,7 +294,10 @@ export function verifyStrictCsp(cleanHtml) {
     };
   }
 
-  return verifyStrictCspValue(cspContent, { contextLabel: "Web meta CSP" });
+  return verifyStrictCspValue(cspContent, {
+    contextLabel: "Web meta CSP",
+    allowYoutubeNoCookieFrame: true,
+  });
 }
 
 function stripCaddyComments(content) {
@@ -440,11 +463,13 @@ function extractCaddyHeaders(siteBody) {
   const removedHeaders = new Set();
   const allHeaderSettings = [];
   const allRemovedHeaders = [];
+  const deferredGlobalCspHeaderRemovals = [];
   const lines = normalizeCaddyStructuralLines(siteBody).split(/\r?\n/);
 
   let braceDepth = 0;
   let activeHeaderBlock = null;
   let activeReverseProxyDepth = null;
+  let activeHandlePathAppDepth = null;
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
@@ -454,11 +479,30 @@ function extractCaddyHeaders(siteBody) {
       if (trimmed === "}") {
         braceDepth = Math.max(0, braceDepth - 1);
         if (braceDepth < activeHeaderBlock.openDepth) {
+          if (
+            activeHeaderBlock.isGlobal &&
+            activeHeaderBlock.hasCsp &&
+            activeHeaderBlock.removedNames.length > 0
+          ) {
+            deferredGlobalCspHeaderRemovals.push(...activeHeaderBlock.removedNames);
+          }
           activeHeaderBlock = null;
         }
         continue;
       }
       const tokens = tokenizeCaddyLine(trimmed);
+      if (tokens.length > 0) {
+        const rawField = tokens[0];
+        if (rawField.startsWith("-")) {
+          const remName = rawField.slice(1).toLowerCase();
+          if (remName) activeHeaderBlock.removedNames.push(remName);
+        } else if (tokens.length >= 2) {
+          const setName = rawField.replace(/^[+?>]+/, "").toLowerCase();
+          if (setName === "content-security-policy") {
+            activeHeaderBlock.hasCsp = true;
+          }
+        }
+      }
       recordCaddyHeaderOp(tokens, {
         isGlobal: activeHeaderBlock.isGlobal,
         scope: activeHeaderBlock.scope,
@@ -475,6 +519,9 @@ function extractCaddyHeaders(siteBody) {
       if (activeReverseProxyDepth !== null && braceDepth < activeReverseProxyDepth) {
         activeReverseProxyDepth = null;
       }
+      if (activeHandlePathAppDepth !== null && braceDepth < activeHandlePathAppDepth) {
+        activeHandlePathAppDepth = null;
+      }
       continue;
     }
 
@@ -482,17 +529,29 @@ function extractCaddyHeaders(siteBody) {
     if (tokens.length === 0) continue;
 
     if (tokens[0] === "header") {
+      const isDirectHandlePathApp =
+        activeHandlePathAppDepth !== null && braceDepth === activeHandlePathAppDepth;
       if (tokens[tokens.length - 1] === "{") {
         const args = tokens.slice(1, -1);
         const matcher = args.length > 0 ? args.join(" ") : null;
         const isGlobal = braceDepth === 0 && (matcher === null || matcher === "*");
         const scope = isGlobal
           ? "global"
-          : matcher
+          : matcher && matcher !== "*"
             ? `scoped(${matcher})`
-            : `nested(depth=${braceDepth})`;
+            : isDirectHandlePathApp
+              ? "handle_path(/app/*)"
+              : matcher
+                ? `scoped(${matcher})`
+                : `nested(depth=${braceDepth})`;
         braceDepth += 1;
-        activeHeaderBlock = { isGlobal, scope, openDepth: braceDepth };
+        activeHeaderBlock = {
+          isGlobal,
+          scope,
+          openDepth: braceDepth,
+          hasCsp: false,
+          removedNames: [],
+        };
         continue;
       }
 
@@ -500,7 +559,11 @@ function extractCaddyHeaders(siteBody) {
       if (args.length >= 2 && isCaddyInlineMatcherToken(args[0])) {
         const matcher = args[0];
         const isGlobal = braceDepth === 0 && matcher === "*";
-        const scope = isGlobal ? "global" : `scoped(${matcher})`;
+        const scope = isGlobal
+          ? "global"
+          : isDirectHandlePathApp && matcher === "*"
+            ? "handle_path(/app/*)"
+            : `scoped(${matcher})`;
         recordCaddyHeaderOp(args.slice(1), {
           isGlobal,
           scope,
@@ -511,7 +574,11 @@ function extractCaddyHeaders(siteBody) {
         });
       } else {
         const isGlobal = braceDepth === 0;
-        const scope = isGlobal ? "global" : `nested(depth=${braceDepth})`;
+        const scope = isGlobal
+          ? "global"
+          : isDirectHandlePathApp
+            ? "handle_path(/app/*)"
+            : `nested(depth=${braceDepth})`;
         recordCaddyHeaderOp(args, {
           isGlobal,
           scope,
@@ -542,12 +609,30 @@ function extractCaddyHeaders(siteBody) {
       continue;
     }
 
+    if (
+      braceDepth === 0 &&
+      tokens.length === 3 &&
+      tokens[0] === "handle_path" &&
+      tokens[1] === "/app/*" &&
+      tokens[2] === "{"
+    ) {
+      braceDepth += 1;
+      activeHandlePathAppDepth = braceDepth;
+      continue;
+    }
+
     if (tokens[tokens.length - 1] === "{") {
       braceDepth += 1;
     }
   }
 
-  return { headers, removedHeaders, allHeaderSettings, allRemovedHeaders };
+  return {
+    headers,
+    removedHeaders,
+    allHeaderSettings,
+    allRemovedHeaders,
+    deferredGlobalCspHeaderRemovals,
+  };
 }
 
 function extractCaddyNamedMatchers(siteBody) {
@@ -836,17 +921,41 @@ export function verifyCaddySecurityHeaders(
   if (primaryBlocks.length === 1) {
     const primary = primaryBlocks[0];
     const pLabel = `${label} [primary ${primary.address}]`;
-    const { headers, allHeaderSettings, allRemovedHeaders } = extractCaddyHeaders(primary.body);
+    const {
+      headers,
+      removedHeaders,
+      allHeaderSettings,
+      allRemovedHeaders,
+      deferredGlobalCspHeaderRemovals,
+    } = extractCaddyHeaders(primary.body);
+
+    if (deferredGlobalCspHeaderRemovals.length > 0) {
+      errors.push(
+        `${pLabel}: site-level header { ... } block containing Content-Security-Policy must NOT include deletion op(s) (${deferredGlobalCspHeaderRemovals.map((n) => `-${n}`).join(", ")}); Caddy v2 auto-defers deletion blocks and would overwrite handle_path /app/* CSP — use standalone "header -Server"`,
+      );
+    }
+    if (!removedHeaders.has("server")) {
+      errors.push(`${pLabel}: missing global "header -Server" directive to strip Server banner`);
+    }
 
     const csp = headers.get("content-security-policy") || "";
-    const cspCheck = verifyStrictCspValue(csp, { contextLabel: `${pLabel} HTTP CSP` });
+    const cspCheck = verifyStrictCspValue(csp, {
+      contextLabel: `${pLabel} HTTP CSP`,
+      allowYoutubeNoCookieFrame: false,
+    });
     errors.push(...cspCheck.errors);
 
     // Validate EVERY Content-Security-Policy, Referrer-Policy & X-Content-Type-Options across global AND scoped blocks
+    let hasAppScopedCsp = false;
     for (const entry of allHeaderSettings) {
       if (entry.name === "content-security-policy" && !entry.isGlobal) {
+        const isAppScope = entry.scope === "handle_path(/app/*)";
+        if (isAppScope) {
+          hasAppScopedCsp = true;
+        }
         const scopedCheck = verifyStrictCspValue(entry.value, {
           contextLabel: `${pLabel} [${entry.scope}] HTTP CSP`,
+          allowYoutubeNoCookieFrame: isAppScope,
         });
         errors.push(...scopedCheck.errors);
       } else if (entry.name === "referrer-policy" && !entry.isGlobal && entry.value.toLowerCase() !== "no-referrer") {
@@ -905,6 +1014,8 @@ export function verifyCaddySecurityHeaders(
 
     if (!/handle_path\s+\/app\/\*/.test(primary.body) || !/root\s+\*\s+\/srv\/web/.test(primary.body)) {
       errors.push(`${pLabel}: missing Web Companion static /app/* -> /srv/web handler`);
+    } else if (!hasAppScopedCsp) {
+      errors.push(`${pLabel}: handle_path /app/* missing required scoped Content-Security-Policy header`);
     }
     if (!/reverse_proxy\s+relay-server:8080/.test(primary.body)) {
       errors.push(`${pLabel}: missing reverse_proxy relay-server:8080 upstream`);
@@ -1349,7 +1460,7 @@ if (isMain) {
       console.log(`  - ${s.src}: ${s.integrity} (crossorigin="anonymous")`);
     }
     console.log(
-      "PASS [Web CSP & Referrer (SEC-P4S6-CODE-04)]: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; 0 wildcards/external origins across all directives; referrer=no-referrer",
+      "PASS [Web CSP & Referrer (SEC-P4S6-CODE-04, ADR-0006 §9.2)]: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss:; optional narrow frame-src https://www.youtube-nocookie.com (Web Companion only); object-src 'none'; base-uri 'none'; frame-ancestors 'none'; 0 wildcards/unauthorized origins across all directives; referrer=no-referrer",
     );
     console.log(
       `PASS [Offline Sovereignty]: useLocalCanvasKit=true + local canvaskit.wasm + 0 unauthorized external CDN URLs across ${res.scannedFiles} build/web/**/*.{js,html} files`,

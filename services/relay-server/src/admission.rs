@@ -56,8 +56,8 @@ pub const ADMISSION_MAX_AUTH_HEADER_BYTES: usize = 4 * 1024;
 /// Maximum raw invite code byte length accepted on `POST /api/v1/admission/redeem`.
 pub const MAX_INVITE_CODE_BYTES: usize = 256;
 
-/// Returns `true` strictly for the 5 non-steward grantable invite roles (`SEC-M22B-SPEC-02`).
-/// Unconditionally rejects `Owner`, `BoardAdmin`, `Moderator`, `ShopManager`, and `CashierPos`.
+/// Returns `true` strictly for the 5 non-steward grantable invite roles (`SEC-M22B-SPEC-02`, `ADR-0006` §9.1).
+/// Unconditionally rejects `Owner`, `BoardAdmin`, `Moderator`, `ShopManager`, `CashierPos`, and `Tourist`.
 #[must_use]
 pub const fn is_grantable_invite_role(role: CommunityRole) -> bool {
     matches!(
@@ -83,11 +83,12 @@ pub const fn grantable_role_to_db_str(role: CommunityRole) -> Option<&'static st
         | CommunityRole::BoardAdmin
         | CommunityRole::Moderator
         | CommunityRole::ShopManager
-        | CommunityRole::CashierPos => None,
+        | CommunityRole::CashierPos
+        | CommunityRole::Tourist => None,
     }
 }
 
-/// Parses an exact canonical lowercase `snake_case` grantable role string (rejects stewards/staff/unknowns).
+/// Parses an exact canonical lowercase `snake_case` grantable role string (rejects stewards/staff/tourist/unknowns).
 #[must_use]
 pub fn parse_grantable_role_str(raw: &str) -> Option<CommunityRole> {
     match raw {
@@ -114,6 +115,7 @@ pub const fn role_to_audit_upper(role: CommunityRole) -> &'static str {
         CommunityRole::Moderator => "MODERATOR",
         CommunityRole::ShopManager => "SHOP_MANAGER",
         CommunityRole::CashierPos => "CASHIER_POS",
+        CommunityRole::Tourist => "TOURIST",
     }
 }
 
@@ -187,12 +189,17 @@ pub fn merge_admitted_roles(
     }
 
     if granted_role == CommunityRole::ProbationMember {
-        let already_higher = merged.iter().any(|r| *r != CommunityRole::ProbationMember);
-        if !already_higher && !merged.contains(&CommunityRole::ProbationMember) {
-            merged.push(CommunityRole::ProbationMember);
+        let already_higher = merged
+            .iter()
+            .any(|r| !matches!(r, CommunityRole::ProbationMember | CommunityRole::Tourist));
+        if !already_higher {
+            merged.retain(|r| *r != CommunityRole::Tourist);
+            if !merged.contains(&CommunityRole::ProbationMember) {
+                merged.push(CommunityRole::ProbationMember);
+            }
         }
     } else {
-        merged.retain(|r| *r != CommunityRole::ProbationMember);
+        merged.retain(|r| !matches!(r, CommunityRole::ProbationMember | CommunityRole::Tourist));
         if !merged.contains(&granted_role) {
             merged.push(granted_role);
         }
@@ -1329,11 +1336,16 @@ mod tests {
             CommunityRole::Moderator,
             CommunityRole::ShopManager,
             CommunityRole::CashierPos,
+            CommunityRole::Tourist,
         ] {
             assert!(!is_grantable_invite_role(forbidden));
             assert!(grantable_role_to_db_str(forbidden).is_none());
             assert!(!steward_can_issue_role(&[CommunityRole::Owner], forbidden));
+            assert!(!steward_can_issue_role(&[CommunityRole::BoardAdmin], forbidden));
+            assert!(!steward_can_issue_role(&[CommunityRole::Moderator], forbidden));
         }
+        assert!(parse_grantable_role_str("tourist").is_none());
+        assert_eq!(role_to_audit_upper(CommunityRole::Tourist), "TOURIST");
 
         // Moderator strictly restricted to probation_member | neighbor
         assert!(steward_can_issue_role(

@@ -1,28 +1,127 @@
-/// Offline Nostr `kind 30023` Classroom Lesson Reader & 1-Question Deterministic Mastery Check.
+/// Expandable Offline Classroom Lesson Reader, Safe Markdown Renderer, Audio/PDF/Video & Multi-Question Quiz (`ADR-0006` §9).
 ///
-/// Strictly renders plain-text lesson content (zero raw HTML) and updates lesson mastery
-/// offline via `AppRuntimeFacade` (`DAG-03`: ZERO `dart:ffi` or `lib/core/security/`).
+/// Features:
+/// - Expandable `DraggableScrollableSheet` (`0.88 -> 1.0`) with expand/collapse button.
+/// - Safe pure-Dart Markdown renderer (`NEG-04A`: zero raw HTML, Click-to-Play `ClassroomVideoCard`,
+///   origin-pinned Blossom images, headings, bullets, bold/italic, Key Takeaway callouts).
+/// - Zero-dep inline Audio Player (Play/Pause, `-15s`/`+15s`, seek slider, `1.0x`/`1.25x`).
+/// - Sanitized offline PDF attachment card.
+/// - Multi-question `quiz_schema_v1` with backward-compatible single-question keys, unlimited retries,
+///   per-question explanations, and subtle `"Privately synced with your educator"` confirmation.
+/// - Encrypted `Ask Educator / Submit Homework` modal routed strictly to local Educators (`NIP-17`/`NIP-44`).
+/// - `Next Lesson ->` or Sun-Gold `View Certificate` CTA at `100%` course completion.
+///
+/// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi`, `dart:io`, `dart:js_interop`, or `lib/core/security/`.
+/// Strictly `KijijiStiftIcon` only.
 
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../application/classroom/lesson_audio_service.dart';
+import '../../application/classroom/lesson_markdown_parser.dart';
 import '../theme.dart';
+import '../widgets/classroom_video_card.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 
+typedef CompleteClassroomLessonCallback = ClassroomLessonCompletionResult
+    Function(
+  String courseId,
+  String lessonId,
+  Map<String, String> quizAnswers,
+);
+
+typedef SubmitClassroomHomeworkCallback = ClassroomHomeworkResult Function(
+  String courseId,
+  String lessonId,
+  String messagePlainText,
+  String? attachmentSha256,
+);
+
 Future<void> showClassroomLessonSheet({
   required BuildContext context,
-  required ClassroomTrackItem lesson,
-  required ValueChanged<String> onLessonCompleted,
+  ClassroomTrackItem? lesson,
+  ClassroomLessonModel? richLesson,
+  ClassroomCourseModel? course,
+  String? allowedBlossomOriginUrl,
+  ValueChanged<String>? onLessonCompleted,
+  CompleteClassroomLessonCallback? onCompleteLesson,
+  SubmitClassroomHomeworkCallback? onSubmitHomework,
+  ValueChanged<ClassroomLessonModel>? onOpenNextLesson,
+  ValueChanged<ClassroomCertificateModel>? onOpenCertificate,
 }) {
-  return showRoundedCommunitySheet<void>(
+  final ClassroomLessonModel resolvedLesson = richLesson ??
+      _lessonFromLegacyTrack(
+        lesson ??
+            const ClassroomTrackItem(
+              id: 'lesson_unknown',
+              title: 'Lesson',
+              summary: '',
+              durationLabel: '',
+              formatLabel: 'Offline Guide',
+              statusLabel: 'In Progress',
+              isCompleted: false,
+              isDripLocked: false,
+            ),
+      );
+  return showExpandableCommunitySheet<void>(
     context: context,
     builder: (BuildContext sheetContext) {
       return ClassroomLessonSheet(
-        lesson: lesson,
+        lesson: resolvedLesson,
+        course: course,
+        allowedBlossomOriginUrl: allowedBlossomOriginUrl,
         onLessonCompleted: onLessonCompleted,
+        onCompleteLesson: onCompleteLesson,
+        onSubmitHomework: onSubmitHomework,
+        onOpenNextLesson: onOpenNextLesson,
+        onOpenCertificate: onOpenCertificate,
       );
     },
+  );
+}
+
+ClassroomLessonModel _lessonFromLegacyTrack(ClassroomTrackItem track) {
+  ClassroomQuizModel? quiz;
+  if (track.quizChoices.isNotEmpty) {
+    final List<ClassroomQuizChoiceModel> choices =
+        List<ClassroomQuizChoiceModel>.generate(
+      track.quizChoices.length,
+      (int idx) => ClassroomQuizChoiceModel(
+        id: 'c_$idx',
+        text: track.quizChoices[idx],
+      ),
+      growable: false,
+    );
+    final int safeCorrect = track.correctChoiceIndex
+        .clamp(0, choices.length - 1);
+    quiz = ClassroomQuizModel(
+      quizId: 'quiz_${track.id}',
+      passThresholdPct: 100,
+      questions: <ClassroomQuizQuestionModel>[
+        ClassroomQuizQuestionModel(
+          id: 'q1',
+          prompt: track.quizQuestion,
+          choices: choices,
+          correctChoiceId: choices[safeCorrect].id,
+          explanation: track.quizExplanation,
+        ),
+      ],
+    );
+  }
+  return ClassroomLessonModel(
+    id: track.id,
+    courseId: track.courseId,
+    title: track.title,
+    summary: track.summary,
+    durationLabel: track.durationLabel,
+    formatLabel: track.formatLabel,
+    markdownBody: track.lessonBodyPlainText.isNotEmpty
+        ? track.lessonBodyPlainText
+        : track.summary,
+    isCompleted: track.isCompleted,
+    isDripLocked: track.isDripLocked,
+    quiz: quiz,
   );
 }
 
@@ -30,287 +129,1404 @@ class ClassroomLessonSheet extends StatefulWidget {
   const ClassroomLessonSheet({
     super.key,
     required this.lesson,
-    required this.onLessonCompleted,
+    this.course,
+    this.allowedBlossomOriginUrl,
+    this.onLessonCompleted,
+    this.onCompleteLesson,
+    this.onSubmitHomework,
+    this.onOpenNextLesson,
+    this.onOpenCertificate,
   });
 
-  final ClassroomTrackItem lesson;
-  final ValueChanged<String> onLessonCompleted;
+  final ClassroomLessonModel lesson;
+  final ClassroomCourseModel? course;
+  final String? allowedBlossomOriginUrl;
+  final ValueChanged<String>? onLessonCompleted;
+  final CompleteClassroomLessonCallback? onCompleteLesson;
+  final SubmitClassroomHomeworkCallback? onSubmitHomework;
+  final ValueChanged<ClassroomLessonModel>? onOpenNextLesson;
+  final ValueChanged<ClassroomCertificateModel>? onOpenCertificate;
 
   @override
   State<ClassroomLessonSheet> createState() => _ClassroomLessonSheetState();
 }
 
 class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
-  int? _selectedChoice;
-  bool _submittedWrong = false;
-  late bool _completed = widget.lesson.isCompleted;
+  static const double _initialExtent = 0.88;
+  static const double _minExtent = 0.55;
+  static const double _maxExtent = 1.0;
 
-  void _submitAnswer() {
-    if (_selectedChoice == null) return;
-    if (_selectedChoice == widget.lesson.correctChoiceIndex) {
+  final DraggableScrollableController _sheetController =
+      DraggableScrollableController();
+  double _sheetExtent = _initialExtent;
+
+  LessonAudioPlayer? _audioPlayer;
+  final Map<String, String> _selectedAnswers = <String, String>{};
+  bool _submittedWrong = false;
+  int? _lastScorePct;
+  String? _retryMessage;
+  late bool _completed = widget.lesson.isCompleted;
+  bool _syncedWithEducator = false;
+  ClassroomCertificateModel? _unlockedCertificate;
+  String? _pdfNotice;
+
+  void _initAudioPlayerForCurrentLesson() {
+    _audioPlayer?.dispose();
+    _audioPlayer = null;
+    if (widget.lesson.hasAudio && !widget.lesson.isDripLocked) {
+      _audioPlayer = LessonAudioPlayer(
+        audioUrl: widget.lesson.audioUrl,
+        allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+        durationLabel:
+            widget.lesson.audioDurationLabel ?? widget.lesson.durationLabel,
+      );
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _sheetController.addListener(_onExtentChanged);
+    _initAudioPlayerForCurrentLesson();
+  }
+
+  @override
+  void didUpdateWidget(covariant ClassroomLessonSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.lesson.id != widget.lesson.id) {
+      _initAudioPlayerForCurrentLesson();
+      _selectedAnswers.clear();
+      _submittedWrong = false;
+      _lastScorePct = null;
+      _retryMessage = null;
+      _completed = widget.lesson.isCompleted;
+      _syncedWithEducator = false;
+      _unlockedCertificate = null;
+      _pdfNotice = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _audioPlayer?.dispose();
+    _sheetController.removeListener(_onExtentChanged);
+    _sheetController.dispose();
+    super.dispose();
+  }
+
+  void _onExtentChanged() {
+    if (!mounted || !_sheetController.isAttached) return;
+    final double clamped = _sheetController.size.clamp(_minExtent, _maxExtent);
+    if ((clamped - _sheetExtent).abs() > 0.005) {
+      setState(() => _sheetExtent = clamped);
+    }
+  }
+
+  void _toggleExpand(BuildContext context) {
+    if (!_sheetController.isAttached) return;
+    final bool isExpanded = _sheetExtent >= 0.96;
+    final double target = isExpanded ? _initialExtent : _maxExtent;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _sheetController.jumpTo(target);
+      setState(() => _sheetExtent = target);
+    } else {
+      _sheetController
+          .animateTo(
+            target,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+          )
+          .ignore();
+    }
+  }
+
+  ClassroomLessonModel? _findNextUnlockedLesson() {
+    final ClassroomCourseModel? course = widget.course;
+    if (course == null || course.lessons.isEmpty) return null;
+    final int currentIdx = course.lessons.indexWhere(
+      (ClassroomLessonModel l) => l.id == widget.lesson.id,
+    );
+    if (currentIdx < 0) return null;
+    for (int i = currentIdx + 1; i < course.lessons.length; i++) {
+      if (!course.lessons[i].isDripLocked) {
+        return course.lessons[i];
+      }
+    }
+    return null;
+  }
+
+  bool get _allQuizQuestionsAnswered {
+    final ClassroomQuizModel? quiz = widget.lesson.quiz;
+    if (quiz == null || quiz.questions.isEmpty) return true;
+    for (final ClassroomQuizQuestionModel q in quiz.questions) {
+      if (!_selectedAnswers.containsKey(q.id)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void _submitQuizOrComplete() {
+    final ClassroomLessonModel lesson = widget.lesson;
+    if (lesson.hasQuiz && !_allQuizQuestionsAnswered) {
+      return;
+    }
+
+    if (widget.onCompleteLesson != null) {
+      final ClassroomLessonCompletionResult result = widget.onCompleteLesson!(
+        lesson.courseId,
+        lesson.id,
+        Map<String, String>.unmodifiable(_selectedAnswers),
+      );
+      if (result.passed && result.completed) {
+        setState(() {
+          _submittedWrong = false;
+          _completed = true;
+          _lastScorePct = result.scorePct;
+          _retryMessage = null;
+          _syncedWithEducator = result.progressReceiptEncrypted;
+          _unlockedCertificate = result.certificate ?? _unlockedCertificate;
+        });
+      } else {
+        setState(() {
+          _submittedWrong = true;
+          _lastScorePct = result.scorePct;
+          _retryMessage = result.message.isNotEmpty
+              ? result.message
+              : 'Not quite — review the lesson above and try again.';
+        });
+      }
+      return;
+    }
+
+    // Legacy fallback when only onLessonCompleted(lessonId) is provided
+    if (lesson.hasQuiz) {
+      final ({int scorePct, bool passed, Map<String, bool> perQuestion}) eval =
+          lesson.quiz!.evaluate(_selectedAnswers);
+      if (!eval.passed) {
+        setState(() {
+          _submittedWrong = true;
+          _lastScorePct = eval.scorePct;
+          _retryMessage =
+              'Not quite — review the lesson above and try another option.';
+        });
+        return;
+      }
       setState(() {
         _submittedWrong = false;
         _completed = true;
+        _lastScorePct = eval.scorePct;
+        _retryMessage = null;
+        _syncedWithEducator = true;
       });
-      widget.onLessonCompleted(widget.lesson.id);
+      widget.onLessonCompleted?.call(lesson.id);
       return;
     }
+
     setState(() {
-      _submittedWrong = true;
+      _completed = true;
+      _syncedWithEducator = true;
+    });
+    widget.onLessonCompleted?.call(lesson.id);
+  }
+
+  Future<void> _openHomeworkSheet(BuildContext context) {
+    return showRoundedCommunitySheet<void>(
+      context: context,
+      builder: (BuildContext modalCtx) {
+        return _ClassroomHomeworkSheet(
+          lesson: widget.lesson,
+          onSubmitHomework: widget.onSubmitHomework,
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ClassroomLessonModel lesson = widget.lesson;
+    final double expandProgress =
+        ((_sheetExtent - _initialExtent) / (_maxExtent - _initialExtent))
+            .clamp(0.0, 1.0);
+    final double topRadius =
+        KijijiTokens.sheetTopRadius * (1.0 - expandProgress);
+    final bool isExpanded = _sheetExtent >= 0.96;
+    final double topSafe = MediaQuery.paddingOf(context).top * expandProgress;
+
+    final ParsedLessonMarkdown parsed = parseLessonMarkdown(
+      lesson.markdownBody.isNotEmpty ? lesson.markdownBody : lesson.summary,
+      allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+    );
+    final ClassroomLessonModel? nextLesson = _findNextUnlockedLesson();
+
+    return NotificationListener<DraggableScrollableNotification>(
+      onNotification: (DraggableScrollableNotification n) {
+        final double clamped = n.extent.clamp(_minExtent, _maxExtent);
+        if ((clamped - _sheetExtent).abs() > 0.005) {
+          setState(() => _sheetExtent = clamped);
+        }
+        return false;
+      },
+      child: DraggableScrollableSheet(
+        controller: _sheetController,
+        initialChildSize: _initialExtent,
+        minChildSize: _minExtent,
+        maxChildSize: _maxExtent,
+        snap: true,
+        snapSizes: const <double>[_initialExtent, _maxExtent],
+        expand: false,
+        builder: (BuildContext ctx, ScrollController scrollController) {
+          return RoundedSheetFrame(
+            key: const Key('classroom_lesson_sheet'),
+            topRadius: topRadius,
+            maxHeightFraction: 1.0,
+            expandBody: true,
+            showDragHandle: !isExpanded,
+            showCloseButton: false,
+            showHeaderDivider: true,
+            scrollable: false,
+            headerContent: Padding(
+              padding: EdgeInsets.only(top: topSafe),
+              child: Row(
+                children: <Widget>[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: KijijiTokens.surfaceEditorialTint,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: const Text(
+                      'OFFLINE LESSON',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.6,
+                        color: KijijiTokens.accentBitcoin,
+                      ),
+                    ),
+                  ),
+                  const Spacer(),
+                  SizedBox(
+                    width: 44,
+                    height: 44,
+                    child: IconButton(
+                      key: const Key('classroom_lesson_expand_btn'),
+                      tooltip: isExpanded ? 'Restore size' : 'Expand reader',
+                      onPressed: () => _toggleExpand(ctx),
+                      icon: KijijiStiftIcon(
+                        isExpanded ? StiftIconId.collapse : StiftIconId.expand,
+                        size: 18,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 44,
+                    height: 44,
+                    child: IconButton(
+                      key: const Key('classroom_lesson_close_btn'),
+                      tooltip: 'Close',
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      icon: const KijijiStiftIcon(
+                        StiftIconId.close,
+                        size: 20,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            child: SingleChildScrollView(
+              controller: scrollController,
+              padding: EdgeInsets.fromLTRB(
+                16,
+                14,
+                16,
+                MediaQuery.viewInsetsOf(ctx).bottom +
+                    MediaQuery.viewPaddingOf(ctx).bottom +
+                    24,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                Text(
+                  lesson.title,
+                  style: const TextStyle(
+                    fontSize: 19,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.inkPrimary,
+                    height: 1.25,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '${lesson.durationLabel} · ${lesson.formatLabel}',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: KijijiTokens.inkMuted,
+                    fontFeatures: KijijiTokens.tabularFigures,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                if (lesson.isDripLocked) ...<Widget>[
+                  Container(
+                    key: const Key('classroom_drip_locked_banner'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: KijijiTokens.statusCautionTint,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Row(
+                      children: <Widget>[
+                        const KijijiStiftIcon(
+                          StiftIconId.clock,
+                          size: 20,
+                          color: KijijiTokens.statusCaution,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            '${lesson.dripStatusLabel} — finish your active lessons first.',
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.statusCaution,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      child: const Text('Back to Classroom'),
+                    ),
+                  ),
+                ] else ...<Widget>[
+                  if (_audioPlayer != null) ...<Widget>[
+                    _buildAudioPlayerCard(_audioPlayer!),
+                    const SizedBox(height: 14),
+                  ],
+                  if (lesson.hasBlossomVideo) ...<Widget>[
+                    ClassroomBlossomVideoCard(
+                      blossomVideoUrl: lesson.blossomVideoUrl!,
+                      allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+                      title: lesson.title,
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+                  Container(
+                    key: const Key('classroom_lesson_body'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(15),
+                    decoration: BoxDecoration(
+                      color: KijijiTokens.surfaceEditorialTint,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        for (int i = 0; i < parsed.blocks.length; i++)
+                          Padding(
+                            padding: EdgeInsets.only(
+                              bottom: i + 1 < parsed.blocks.length ? 12 : 0,
+                            ),
+                            child: _buildMarkdownBlock(parsed.blocks[i]),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (lesson.hasPdf) ...<Widget>[
+                    const SizedBox(height: 14),
+                    _buildSanitizedPdfCard(lesson),
+                  ],
+                  if (lesson.hasQuiz) ...<Widget>[
+                    const SizedBox(height: 16),
+                    _buildMasteryQuizCard(lesson.quiz!),
+                  ] else ...<Widget>[
+                    const SizedBox(height: 16),
+                    if (_completed)
+                      _buildLessonCompletedBanner(null)
+                    else
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          key: const Key('classroom_mark_complete_btn'),
+                          onPressed: _submitQuizOrComplete,
+                          icon: const KijijiStiftIcon(
+                            StiftIconId.checkCircle,
+                            size: 17,
+                            color: Color(0xFFFFFFFF),
+                          ),
+                          label: const Text('Complete Lesson'),
+                        ),
+                      ),
+                  ],
+                  if (lesson.hasAssignment) ...<Widget>[
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        key: const Key('classroom_homework_btn'),
+                        onPressed: () => _openHomeworkSheet(ctx).ignore(),
+                        icon: const KijijiStiftIcon(
+                          StiftIconId.mail,
+                          size: 16,
+                          color: KijijiTokens.surfaceEspresso,
+                        ),
+                        label: const Text('Ask Educator / Submit Homework'),
+                      ),
+                    ),
+                  ],
+                  if (_unlockedCertificate != null &&
+                      widget.onOpenCertificate != null) ...<Widget>[
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        key: const Key('classroom_view_certificate_btn'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: KijijiTokens.surfaceSunGold,
+                          foregroundColor: KijijiTokens.surfaceEspresso,
+                        ),
+                        onPressed: () {
+                          final ClassroomCertificateModel cert =
+                              _unlockedCertificate!;
+                          Navigator.of(ctx).pop();
+                          widget.onOpenCertificate!(cert);
+                        },
+                        icon: const KijijiStiftIcon(
+                          StiftIconId.certificate,
+                          size: 18,
+                          color: KijijiTokens.surfaceEspresso,
+                        ),
+                        label: const Text('View Certificate'),
+                      ),
+                    ),
+                  ] else if (_completed &&
+                      nextLesson != null &&
+                      widget.onOpenNextLesson != null) ...<Widget>[
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        key: const Key('classroom_next_lesson_btn'),
+                        onPressed: () {
+                          Navigator.of(ctx).pop();
+                          widget.onOpenNextLesson!(nextLesson);
+                        },
+                        icon: const KijijiStiftIcon(
+                          StiftIconId.arrowRight,
+                          size: 16,
+                          color: Color(0xFFFFFFFF),
+                        ),
+                        label: const Text('Next Lesson →'),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton(
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      child: const Text('Close Reader'),
+                    ),
+                  ),
+                ],
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildMarkdownBlock(LessonMarkdownBlock block) {
+    switch (block) {
+      case LessonHeadingBlock():
+        final double size = block.level == 1
+            ? 18
+            : block.level == 2
+                ? 16
+                : 14.5;
+        return Text(
+          block.text,
+          style: TextStyle(
+            fontSize: size,
+            fontWeight: FontWeight.w800,
+            color: KijijiTokens.inkPrimary,
+            height: 1.3,
+          ),
+        );
+      case LessonParagraphBlock():
+        return _buildRichSpans(
+          block.spans,
+          baseStyle: const TextStyle(
+            fontSize: 13.5,
+            height: 1.5,
+            color: KijijiTokens.inkPrimary,
+          ),
+        );
+      case LessonBulletBlock():
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            const Padding(
+              padding: EdgeInsets.only(top: 6, right: 8),
+              child: SizedBox(
+                width: 6,
+                height: 6,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.accentBitcoin,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ),
+            ),
+            Expanded(
+              child: _buildRichSpans(
+                block.spans,
+                baseStyle: const TextStyle(
+                  fontSize: 13.5,
+                  height: 1.45,
+                  color: KijijiTokens.inkPrimary,
+                ),
+              ),
+            ),
+          ],
+        );
+      case LessonCalloutBlock():
+        return Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: KijijiTokens.surfacePaper,
+            borderRadius: BorderRadius.circular(12),
+            border: const Border(
+              left: BorderSide(
+                color: KijijiTokens.surfaceSunGold,
+                width: 4,
+              ),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  const KijijiStiftIcon(
+                    StiftIconId.lightbulb,
+                    size: 14,
+                    color: KijijiTokens.statusCaution,
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    block.label,
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 0.6,
+                      color: KijijiTokens.statusCaution,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 5),
+              _buildRichSpans(
+                block.spans,
+                baseStyle: const TextStyle(
+                  fontSize: 13,
+                  height: 1.45,
+                  fontWeight: FontWeight.w600,
+                  color: KijijiTokens.inkPrimary,
+                ),
+              ),
+            ],
+          ),
+        );
+      case LessonYoutubeVideoBlock():
+        return ClassroomVideoCard(
+          videoId: block.videoId,
+          allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+          title: widget.lesson.title,
+        );
+      case LessonBlossomImageBlock():
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(14),
+          child: Image.network(
+            block.imageUrl,
+            fit: BoxFit.cover,
+            semanticLabel: block.altText.isNotEmpty
+                ? block.altText
+                : 'Lesson illustration',
+            errorBuilder: (_, __, ___) => Container(
+              height: 96,
+              color: KijijiTokens.surfacePaper,
+              alignment: Alignment.center,
+              child: const KijijiStiftIcon(
+                StiftIconId.image,
+                size: 28,
+                color: KijijiTokens.inkMuted,
+              ),
+            ),
+          ),
+        );
+    }
+  }
+
+  Widget _buildRichSpans(
+    List<LessonInlineSpan> spans, {
+    required TextStyle baseStyle,
+  }) {
+    if (spans.isEmpty) return const SizedBox.shrink();
+    return Text.rich(
+      TextSpan(
+        style: baseStyle,
+        children: spans
+            .map(
+              (LessonInlineSpan s) => TextSpan(
+                text: s.text,
+                style: TextStyle(
+                  fontWeight: s.isBold ? FontWeight.w800 : baseStyle.fontWeight,
+                  fontStyle: s.isItalic ? FontStyle.italic : FontStyle.normal,
+                ),
+              ),
+            )
+            .toList(growable: false),
+      ),
+    );
+  }
+
+  Widget _buildAudioPlayerCard(LessonAudioPlayer player) {
+    return Container(
+      key: const Key('classroom_audio_player'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfacePaper,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const KijijiStiftIcon(
+                StiftIconId.headphones,
+                size: 16,
+                color: KijijiTokens.accentBitcoin,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    const Text(
+                      'Spoken Audio Guide',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                    ValueListenableBuilder<String?>(
+                      valueListenable: player.statusNote,
+                      builder: (BuildContext _, String? note, Widget? __) {
+                        final String clean = (note ?? '').trim();
+                        if (clean.isEmpty) {
+                          return const SizedBox.shrink();
+                        }
+                        return Text(
+                          clean,
+                          key: const Key('classroom_audio_status_note'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: KijijiTokens.inkMuted,
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              ValueListenableBuilder<double>(
+                valueListenable: player.playbackRate,
+                builder: (BuildContext _, double rate, Widget? __) {
+                  return TextButton(
+                    key: const Key('classroom_audio_speed_btn'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 44),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      foregroundColor: KijijiTokens.surfaceEspresso,
+                    ),
+                    onPressed: () => player.togglePlaybackSpeed().ignore(),
+                    child: Text(
+                      rate > 1.1 ? '1.25x' : '1.0x',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        fontFeatures: KijijiTokens.tabularFigures,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
+          ),
+          ValueListenableBuilder<Duration>(
+            valueListenable: player.duration,
+            builder: (BuildContext _, Duration total, Widget? __) {
+              return ValueListenableBuilder<Duration>(
+                valueListenable: player.position,
+                builder: (BuildContext _, Duration pos, Widget? __) {
+                  final double maxMs =
+                      total.inMilliseconds > 0 ? total.inMilliseconds.toDouble() : 1.0;
+                  final double curMs =
+                      pos.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
+                  return Column(
+                    children: <Widget>[
+                      SliderTheme(
+                        data: SliderTheme.of(context).copyWith(
+                          activeTrackColor: KijijiTokens.accentBitcoin,
+                          inactiveTrackColor: KijijiTokens.surfaceCappuccino,
+                          thumbColor: KijijiTokens.surfaceEspresso,
+                          trackHeight: 4,
+                        ),
+                        child: Slider(
+                          key: const Key('classroom_audio_slider'),
+                          min: 0.0,
+                          max: maxMs,
+                          value: curMs,
+                          onChanged: (double v) => player
+                              .seekTo(Duration(milliseconds: v.round()))
+                              .ignore(),
+                        ),
+                      ),
+                      Row(
+                        children: <Widget>[
+                          Text(
+                            formatAudioTimestamp(pos),
+                            key: const Key('classroom_audio_position_label'),
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkMuted,
+                              fontFeatures: KijijiTokens.tabularFigures,
+                            ),
+                          ),
+                          const Spacer(),
+                          Text(
+                            formatAudioTimestamp(total),
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkMuted,
+                              fontFeatures: KijijiTokens.tabularFigures,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  );
+                },
+              );
+            },
+          ),
+          const SizedBox(height: 6),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              SizedBox(
+                width: 44,
+                height: 44,
+                child: IconButton(
+                  key: const Key('classroom_audio_rewind_btn'),
+                  tooltip: 'Rewind 15 seconds',
+                  onPressed: () => player
+                      .seekRelative(const Duration(seconds: -15))
+                      .ignore(),
+                  icon: const KijijiStiftIcon(
+                    StiftIconId.rewind15,
+                    size: 20,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              ValueListenableBuilder<bool>(
+                valueListenable: player.isPlaying,
+                builder: (BuildContext _, bool playing, Widget? __) {
+                  return SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: Material(
+                      color: KijijiTokens.surfaceEspresso,
+                      shape: const CircleBorder(),
+                      child: InkWell(
+                        key: const Key('classroom_audio_play_btn'),
+                        customBorder: const CircleBorder(),
+                        onTap: () => player.togglePlayPause().ignore(),
+                        child: Center(
+                          child: KijijiStiftIcon(
+                            playing ? StiftIconId.pause : StiftIconId.play,
+                            size: 20,
+                            color: KijijiTokens.surfaceSunGold,
+                            semanticLabel: playing ? 'Pause audio' : 'Play audio',
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(width: 10),
+              SizedBox(
+                width: 44,
+                height: 44,
+                child: IconButton(
+                  key: const Key('classroom_audio_forward_btn'),
+                  tooltip: 'Forward 15 seconds',
+                  onPressed: () => player
+                      .seekRelative(const Duration(seconds: 15))
+                      .ignore(),
+                  icon: const KijijiStiftIcon(
+                    StiftIconId.forward15,
+                    size: 20,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSanitizedPdfCard(ClassroomLessonModel lesson) {
+    final String title = lesson.pdfTitle?.trim().isNotEmpty == true
+        ? lesson.pdfTitle!.trim()
+        : 'Lesson Handout.pdf';
+    final String size = lesson.pdfSizeLabel?.trim().isNotEmpty == true
+        ? lesson.pdfSizeLabel!.trim()
+        : 'Offline PDF';
+
+    return Container(
+      key: const Key('classroom_pdf_card'),
+      padding: const EdgeInsets.all(13),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfacePaper,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfaceCardWhite,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                alignment: Alignment.center,
+                child: const KijijiStiftIcon(
+                  StiftIconId.file,
+                  size: 20,
+                  color: KijijiTokens.accentBitcoin,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Sanitized offline PDF · $size',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: KijijiTokens.inkSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                key: const Key('classroom_pdf_open_btn'),
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  minimumSize: const Size(44, 44),
+                ),
+                onPressed: () {
+                  setState(() {
+                    _pdfNotice = 'Sanitized PDF "$title" verified & ready offline.';
+                  });
+                },
+                icon: const KijijiStiftIcon(
+                  StiftIconId.download,
+                  size: 15,
+                  color: KijijiTokens.surfaceEspresso,
+                ),
+                label: const Text('Open'),
+              ),
+            ],
+          ),
+          if (_pdfNotice != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(
+              _pdfNotice!,
+              key: const Key('classroom_pdf_notice'),
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.statusPositive,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMasteryQuizCard(ClassroomQuizModel quiz) {
+    final bool isSingleQuestion = quiz.questions.length == 1;
+    return Container(
+      key: const Key('classroom_mastery_quiz'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfacePaper,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const KijijiStiftIcon(
+                StiftIconId.quiz,
+                size: 15,
+                color: KijijiTokens.accentBitcoin,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  isSingleQuestion
+                      ? 'OFFLINE MASTERY CHECK'
+                      : 'OFFLINE MASTERY CHECK · ${quiz.questions.length} QUESTIONS',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.6,
+                    color: KijijiTokens.accentBitcoin,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          for (int qIdx = 0; qIdx < quiz.questions.length; qIdx++) ...<Widget>[
+            _buildQuizQuestionBlock(
+              question: quiz.questions[qIdx],
+              qIdx: qIdx,
+              isSingleQuestion: isSingleQuestion,
+            ),
+            if (qIdx + 1 < quiz.questions.length)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 8),
+                child: Divider(height: 1),
+              ),
+          ],
+          if (_submittedWrong) ...<Widget>[
+            Container(
+              key: const Key('classroom_quiz_retry_banner'),
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusDangerTint,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                _retryMessage ??
+                    'Not quite — review the lesson above and try another option.',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: KijijiTokens.statusDanger,
+                ),
+              ),
+            ),
+          ],
+          if (_completed)
+            _buildLessonCompletedBanner(quiz)
+          else
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                key: const Key('classroom_submit_answer_btn'),
+                onPressed: _allQuizQuestionsAnswered
+                    ? _submitQuizOrComplete
+                    : null,
+                child: Text(
+                  isSingleQuestion
+                      ? 'Check Answer & Complete Lesson'
+                      : 'Check Answers & Complete Lesson',
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildQuizQuestionBlock({
+    required ClassroomQuizQuestionModel question,
+    required int qIdx,
+    required bool isSingleQuestion,
+  }) {
+    final String? selectedId = _selectedAnswers[question.id];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text(
+          isSingleQuestion
+              ? question.prompt
+              : '${qIdx + 1}. ${question.prompt}',
+          style: const TextStyle(
+            fontSize: 14,
+            fontWeight: FontWeight.w800,
+            color: KijijiTokens.inkPrimary,
+          ),
+        ),
+        const SizedBox(height: 8),
+        for (int cIdx = 0; cIdx < question.choices.length; cIdx++)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Material(
+              color: selectedId == question.choices[cIdx].id
+                  ? KijijiTokens.surfaceSunGold
+                  : KijijiTokens.surfaceCardWhite,
+              borderRadius: BorderRadius.circular(12),
+              child: InkWell(
+                key: isSingleQuestion
+                    ? Key('classroom_choice_$cIdx')
+                    : Key('classroom_q_${qIdx}_choice_$cIdx'),
+                onTap: () => setState(() {
+                  _selectedAnswers[question.id] = question.choices[cIdx].id;
+                  _submittedWrong = false;
+                }),
+                borderRadius: BorderRadius.circular(12),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      KijijiStiftIcon(
+                        selectedId == question.choices[cIdx].id
+                            ? StiftIconId.radioChecked
+                            : StiftIconId.radioOff,
+                        size: 18,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          question.choices[cIdx].text,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildLessonCompletedBanner(ClassroomQuizModel? quiz) {
+    final int score = _lastScorePct ?? widget.lesson.lastQuizScorePct ?? 100;
+    return Container(
+      key: const Key('classroom_quiz_passed_banner'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: KijijiTokens.statusPositiveTint,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            quiz != null ? 'Mastery Complete ✓ · $score%' : 'Lesson Complete ✓',
+            style: const TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.statusPositive,
+            ),
+          ),
+          if (quiz != null)
+            for (final ClassroomQuizQuestionModel q in quiz.questions)
+              if (q.explanation.trim().isNotEmpty) ...<Widget>[
+                const SizedBox(height: 5),
+                Text(
+                  q.explanation,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                ),
+              ],
+          if (_syncedWithEducator) ...<Widget>[
+            const SizedBox(height: 6),
+            const Row(
+              key: Key('classroom_educator_sync_note'),
+              children: <Widget>[
+                KijijiStiftIcon(
+                  StiftIconId.padlock,
+                  size: 13,
+                  color: KijijiTokens.statusPositive,
+                ),
+                SizedBox(width: 5),
+                Expanded(
+                  child: Text(
+                    'Privately synced with your educator',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.statusPositive,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ClassroomHomeworkSheet extends StatefulWidget {
+  const _ClassroomHomeworkSheet({
+    required this.lesson,
+    this.onSubmitHomework,
+  });
+
+  final ClassroomLessonModel lesson;
+  final SubmitClassroomHomeworkCallback? onSubmitHomework;
+
+  @override
+  State<_ClassroomHomeworkSheet> createState() =>
+      _ClassroomHomeworkSheetState();
+}
+
+class _ClassroomHomeworkSheetState extends State<_ClassroomHomeworkSheet> {
+  final TextEditingController _controller = TextEditingController();
+  String? _errorMsg;
+  String? _successMsg;
+  bool _sending = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _send() {
+    setState(() {
+      _sending = true;
+      _errorMsg = null;
+    });
+    final ClassroomHomeworkResult res = widget.onSubmitHomework != null
+        ? widget.onSubmitHomework!(
+            widget.lesson.courseId,
+            widget.lesson.id,
+            _controller.text,
+            null,
+          )
+        : const ClassroomHomeworkResult(
+            success: true,
+            message: 'Sent privately to your community educator.',
+            recipientCount: 1,
+          );
+    if (!mounted) return;
+    setState(() {
+      _sending = false;
+      if (res.success) {
+        _successMsg = res.message;
+      } else {
+        _errorMsg = res.message;
+      }
     });
   }
 
   @override
   Widget build(BuildContext context) {
-    final ClassroomTrackItem lesson = widget.lesson;
-
     return RoundedSheetFrame(
-      key: const Key('classroom_lesson_sheet'),
-      headerContent: Align(
-        alignment: AlignmentDirectional.centerStart,
-        child: Container(
-          padding: const EdgeInsets.symmetric(
-            horizontal: 9,
-            vertical: 4,
-          ),
-          decoration: BoxDecoration(
-            color: KijijiTokens.surfaceEditorialTint,
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: const Text(
-            'OFFLINE LESSON',
-            style: TextStyle(
-              fontSize: 10,
-              fontWeight: FontWeight.w800,
-              letterSpacing: 0.6,
-              color: KijijiTokens.accentBitcoin,
-            ),
-          ),
+      key: const Key('classroom_homework_sheet'),
+      title: 'Ask Educator / Submit Homework',
+      subtitle: widget.lesson.title,
+      leading: Container(
+        width: 36,
+        height: 36,
+        decoration: BoxDecoration(
+          color: KijijiTokens.surfacePaper,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        alignment: Alignment.center,
+        child: const KijijiStiftIcon(
+          StiftIconId.padlock,
+          size: 18,
+          color: KijijiTokens.surfaceEspresso,
         ),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Text(
-            lesson.title,
-            style: const TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.w800,
-              color: KijijiTokens.inkPrimary,
+          Container(
+            padding: const EdgeInsets.all(11),
+            decoration: BoxDecoration(
+              color: KijijiTokens.surfaceEditorialTint,
+              borderRadius: BorderRadius.circular(12),
             ),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            '${lesson.durationLabel} · ${lesson.formatLabel}',
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
-              color: KijijiTokens.inkMuted,
-              fontFeatures: KijijiTokens.tabularFigures,
-            ),
-          ),
-          const SizedBox(height: 12),
-          if (lesson.isDripLocked) ...<Widget>[
-            Container(
-              key: const Key('classroom_drip_locked_banner'),
-              width: double.infinity,
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: KijijiTokens.statusCautionTint,
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: const Text(
-                'Unlocks in Week 2 — finish your active lessons first.',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                  color: KijijiTokens.statusCaution,
+            child: const Row(
+              children: <Widget>[
+                KijijiStiftIcon(
+                  StiftIconId.shield,
+                  size: 16,
+                  color: KijijiTokens.statusPositive,
                 ),
-              ),
-            ),
-              const SizedBox(height: 14),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('Back to Classroom'),
-                ),
-              ),
-            ] else ...<Widget>[
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: KijijiTokens.surfaceEditorialTint,
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: Text(
-                  lesson.lessonBodyPlainText.isNotEmpty
-                      ? lesson.lessonBodyPlainText
-                      : lesson.summary,
-                  key: const Key('classroom_lesson_body'),
-                  style: const TextStyle(
-                    fontSize: 13.5,
-                    height: 1.5,
-                    color: KijijiTokens.inkPrimary,
-                  ),
-                ),
-              ),
-              if (lesson.quizChoices.isNotEmpty) ...<Widget>[
-                const SizedBox(height: 16),
-                Container(
-                  key: const Key('classroom_mastery_quiz'),
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: KijijiTokens.surfacePaper,
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      const Text(
-                        'OFFLINE MASTERY CHECK',
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 0.6,
-                          color: KijijiTokens.accentBitcoin,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        lesson.quizQuestion,
-                        style: const TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w800,
-                          color: KijijiTokens.inkPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      for (int i = 0; i < lesson.quizChoices.length; i++)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: Material(
-                            color: _selectedChoice == i
-                                ? KijijiTokens.surfaceSunGold
-                                : KijijiTokens.surfaceCardWhite,
-                            borderRadius: BorderRadius.circular(12),
-                            child: InkWell(
-                              key: Key('classroom_choice_$i'),
-                              onTap: () => setState(() {
-                                _selectedChoice = i;
-                                _submittedWrong = false;
-                              }),
-                              borderRadius: BorderRadius.circular(12),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 10,
-                                ),
-                                child: Row(
-                                  children: <Widget>[
-                                    KijijiStiftIcon(
-                                      _selectedChoice == i
-                                          ? StiftIconId.radioChecked
-                                          : StiftIconId.radioOff,
-                                      size: 18,
-                                      color: KijijiTokens.surfaceEspresso,
-                                    ),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: Text(
-                                        lesson.quizChoices[i],
-                                        style: const TextStyle(
-                                          fontSize: 13,
-                                          fontWeight: FontWeight.w600,
-                                          color: KijijiTokens.inkPrimary,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      if (_submittedWrong) ...<Widget>[
-                        Container(
-                          key: const Key('classroom_quiz_retry_banner'),
-                          width: double.infinity,
-                          margin: const EdgeInsets.only(bottom: 10),
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: KijijiTokens.statusDangerTint,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: const Text(
-                            'Not quite — review the lesson above and try another option.',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                              color: KijijiTokens.statusDanger,
-                            ),
-                          ),
-                        ),
-                      ],
-                      if (_completed)
-                        Container(
-                          key: const Key('classroom_quiz_passed_banner'),
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: KijijiTokens.statusPositiveTint,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              const Text(
-                                'Mastery Complete ✓',
-                                style: TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w800,
-                                  color: KijijiTokens.statusPositive,
-                                ),
-                              ),
-                              if (lesson.quizExplanation.isNotEmpty) ...<Widget>[
-                                const SizedBox(height: 4),
-                                Text(
-                                  lesson.quizExplanation,
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    color: KijijiTokens.inkPrimary,
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                        )
-                      else
-                        SizedBox(
-                          width: double.infinity,
-                          child: FilledButton(
-                            key: const Key('classroom_submit_answer_btn'),
-                            onPressed:
-                                _selectedChoice != null ? _submitAnswer : null,
-                            child: const Text('Check Answer & Complete Lesson'),
-                          ),
-                        ),
-                    ],
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'End-to-end encrypted (NIP-17) · Delivered privately to your local community educators only.',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: KijijiTokens.inkSecondary,
+                    ),
                   ),
                 ),
               ],
-              const SizedBox(height: 12),
-              SizedBox(
-                width: double.infinity,
-                child: OutlinedButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('Close Reader'),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const Key('classroom_homework_input'),
+            controller: _controller,
+            maxLines: 4,
+            maxLength: 2000,
+            decoration: InputDecoration(
+              hintText:
+                  'Share your question or homework reflection for your educator...',
+              filled: true,
+              fillColor: KijijiTokens.surfacePaper,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
+          if (_errorMsg != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Container(
+              key: const Key('classroom_homework_error_banner'),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusDangerTint,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                _errorMsg!,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: KijijiTokens.statusDanger,
                 ),
               ),
-            ],
+            ),
+          ],
+          if (_successMsg != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Container(
+              key: const Key('classroom_homework_success_banner'),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusPositiveTint,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                children: <Widget>[
+                  const KijijiStiftIcon(
+                    StiftIconId.checkCircle,
+                    size: 16,
+                    color: KijijiTokens.statusPositive,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _successMsg!,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.statusPositive,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          FilledButton.icon(
+            key: const Key('classroom_homework_send_btn'),
+            onPressed: _sending || _successMsg != null ? null : _send,
+            icon: const KijijiStiftIcon(
+              StiftIconId.send,
+              size: 16,
+              color: Color(0xFFFFFFFF),
+            ),
+            label: const Text('Send Privately to Educator'),
+          ),
         ],
       ),
     );

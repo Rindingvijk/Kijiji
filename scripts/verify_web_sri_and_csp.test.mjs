@@ -295,3 +295,104 @@ test("CR-P5S1-07 / SEC-P5S1-07: rejects matcher-scoped CSP weakening, scoped Cac
     );
   }
 });
+
+test("ADR-0006 §9.2: allows frame-src https://www.youtube-nocookie.com ONLY in Web Companion index.html & Caddy /app/*, rejecting all bypasses fail-closed", () => {
+  const indexHtml = fs.readFileSync(
+    path.join(REPO_ROOT, "apps", "client_flutter", "web", "index.html"),
+    "utf8",
+  );
+  assert.ok(
+    indexHtml.includes("frame-src https://www.youtube-nocookie.com; object-src 'none'"),
+    "index.html must include exact narrow frame-src https://www.youtube-nocookie.com",
+  );
+  assert.equal(verifyStrictCsp(indexHtml).ok, true);
+
+  // Positive: verifyStrictCspValue permits exact frame-src https://www.youtube-nocookie.com ONLY when opted in
+  const narrowWebCsp = `${VALID_WEB_CSP}; frame-src https://www.youtube-nocookie.com`;
+  assert.equal(
+    verifyStrictCspValue(narrowWebCsp, { allowYoutubeNoCookieFrame: true }).ok,
+    true,
+  );
+  assert.equal(
+    verifyStrictCspValue(narrowWebCsp, { allowYoutubeNoCookieFrame: false }).ok,
+    false,
+    "frame-src https://www.youtube-nocookie.com MUST be rejected when allowYoutubeNoCookieFrame=false",
+  );
+  assert.equal(
+    verifyStrictCspValue(narrowWebCsp).ok,
+    false,
+    "default verifyStrictCspValue MUST fail closed on frame-src https://www.youtube-nocookie.com",
+  );
+
+  // Negative: every bypass attempt in Web Companion HTML (allowYoutubeNoCookieFrame=true) MUST fail closed
+  const bypasses = [
+    `${VALID_WEB_CSP}; frame-src https://www.youtube.com`,
+    `${VALID_WEB_CSP}; frame-src https://evil.example`,
+    `${VALID_WEB_CSP}; frame-src https://*.youtube-nocookie.com`,
+    `${VALID_WEB_CSP}; frame-src https:`,
+    `${VALID_WEB_CSP}; frame-src https://www.youtube-nocookie.com/embed`,
+    `${VALID_WEB_CSP}; frame-src 'none' https://www.youtube-nocookie.com`,
+    VALID_WEB_CSP.replace(
+      "script-src 'self' 'wasm-unsafe-eval'",
+      "script-src 'self' 'wasm-unsafe-eval' https://www.youtube-nocookie.com",
+    ),
+    VALID_WEB_CSP.replace(
+      "img-src 'self' data:",
+      "img-src 'self' data: https://www.youtube-nocookie.com",
+    ),
+    `${VALID_WEB_CSP}; child-src https://www.youtube-nocookie.com`,
+  ];
+  for (const badCsp of bypasses) {
+    const res = verifyStrictCsp(htmlWithCsp(badCsp));
+    assert.equal(res.ok, false, `Expected bypass CSP to fail closed: "${badCsp}"`);
+  }
+
+  // Negative: Caddy site-level CSP MUST NOT allow frame-src https://www.youtube-nocookie.com!
+  const prodCaddy = fs.readFileSync(path.join(REPO_ROOT, "infra", "caddy", "Caddyfile"), "utf8");
+  const siteLevelYoutubeCaddy = prodCaddy.replace(
+    'Content-Security-Policy "default-src \'self\'; script-src \'self\' \'wasm-unsafe-eval\'; style-src \'self\'; img-src \'self\' data:; connect-src \'self\' wss:; object-src \'none\'; base-uri \'none\'; frame-ancestors \'none\'"',
+    'Content-Security-Policy "default-src \'self\'; script-src \'self\' \'wasm-unsafe-eval\'; style-src \'self\'; img-src \'self\' data:; connect-src \'self\' wss:; frame-src https://www.youtube-nocookie.com; object-src \'none\'; base-uri \'none\'; frame-ancestors \'none\'"',
+  );
+  assert.notEqual(siteLevelYoutubeCaddy, prodCaddy);
+  const siteRes = verifyCaddySecurityHeaders(siteLevelYoutubeCaddy, { requireTlsAndHsts: true });
+  assert.equal(siteRes.ok, false, "Site-level Caddy CSP must remain strictly frame-free");
+  assert.ok(
+    siteRes.errors.some((e) => e.toLowerCase().includes("https")),
+    `Expected site-level https rejection, got: ${siteRes.errors.join(" | ")}`,
+  );
+
+  // Negative: non-/app/* scoped Caddy block (e.g. /admin/*) MUST NOT allow youtube-nocookie frame-src!
+  const adminYoutubeCaddy = prodCaddy.replace(
+    "handle_path /app/* {",
+    'handle_path /admin/* {\n\t\theader Content-Security-Policy "default-src \'self\'; script-src \'self\' \'wasm-unsafe-eval\'; style-src \'self\'; img-src \'self\' data:; connect-src \'self\' wss:; frame-src https://www.youtube-nocookie.com; object-src \'none\'; base-uri \'none\'; frame-ancestors \'none\'"\n\t}\n\thandle_path /app/* {',
+  );
+  const adminRes = verifyCaddySecurityHeaders(adminYoutubeCaddy, { requireTlsAndHsts: true });
+  assert.equal(adminRes.ok, false, "/admin/* must remain strictly frame-free");
+
+  // Negative: weakening /app/* CSP to www.youtube.com fails closed!
+  const weakAppCaddy = prodCaddy.replace(
+    "frame-src https://www.youtube-nocookie.com;",
+    "frame-src https://www.youtube.com;",
+  );
+  assert.notEqual(weakAppCaddy, prodCaddy);
+  const weakAppRes = verifyCaddySecurityHeaders(weakAppCaddy, { requireTlsAndHsts: true });
+  assert.equal(weakAppRes.ok, false, "/app/* frame-src https://www.youtube.com must fail closed");
+
+  // Negative (SEC-T3-04): placing -Server inside primary site-level header { Content-Security-Policy ... } triggers Caddy v2 auto-defer and MUST fail!
+  const deferredServerCaddy = prodCaddy
+    .replace(
+      '\t\tPermissions-Policy "geolocation=(), microphone=(), camera=(), interest-cohort=()"\n\t}\n\theader -Server',
+      '\t\tPermissions-Policy "geolocation=(), microphone=(), camera=(), interest-cohort=()"\n\t\t-Server\n\t}',
+    );
+  assert.notEqual(deferredServerCaddy, prodCaddy);
+  const deferredRes = verifyCaddySecurityHeaders(deferredServerCaddy, { requireTlsAndHsts: true });
+  assert.equal(
+    deferredRes.ok,
+    false,
+    "Placing -Server inside site-level header { Content-Security-Policy ... } MUST fail closed (SEC-T3-04)",
+  );
+  assert.ok(
+    deferredRes.errors.some((e) => e.includes("auto-defers") && e.includes("-server")),
+    `Expected Caddy v2 auto-defer error, got: ${deferredRes.errors.join(" | ")}`,
+  );
+});

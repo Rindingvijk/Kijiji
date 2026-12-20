@@ -1275,7 +1275,7 @@ async fn neg_15_nip57_multi_relays_channel_scope_payment_hash_replay_self_signed
             "t-nz-1059",
         )
         .unwrap();
-    let draft_30024 = mother
+    let draft_30024 = owner
         .sign_nostr_event(
             clock.now_unix() + 21,
             30024,
@@ -1288,27 +1288,34 @@ async fn neg_15_nip57_multi_relays_channel_scope_payment_hash_replay_self_signed
             "t-nz-30024",
         )
         .unwrap();
+    let mut owner_ws = authed_ws(&ws_url, canonical_wss, &owner, clock.now_unix() + 20).await;
     for (idx, non_zap_ev) in [&dm_1059, &draft_30024].iter().enumerate() {
-        mom_ws
+        let pub_ws_conn = if idx == 0 { &mut mom_ws } else { &mut owner_ws };
+        pub_ws_conn
             .send(WsMessage::Text(
                 serde_json::json!(["EVENT", non_zap_ev]).to_string().into(),
             ))
             .await
             .unwrap();
         let nz_pub_ok: Vec<Value> = serde_json::from_str(
-            &mom_ws.next().await.unwrap().unwrap().into_text().unwrap(),
+            &pub_ws_conn.next().await.unwrap().unwrap().into_text().unwrap(),
         )
         .unwrap();
         assert_eq!(nz_pub_ok[2], true, "target kind {} failed to publish: {nz_pub_ok:?}", non_zap_ev.kind);
 
-        let nz_9734 = owner
+        let (zap_sender, zap_recipient_pk) = if idx == 0 {
+            (&owner, mother.nostr_pubkey_hex64())
+        } else {
+            (&mother, owner.nostr_pubkey_hex64())
+        };
+        let nz_9734 = zap_sender
             .sign_nostr_event(
                 clock.now_unix() + 22 + idx as i64,
                 9734,
                 vec![
                     vec!["-".to_string()],
                     vec!["relays".to_string(), canonical_wss.to_string()],
-                    vec!["p".to_string(), mother.nostr_pubkey_hex64().to_string()],
+                    vec!["p".to_string(), zap_recipient_pk.to_string()],
                     vec!["e".to_string(), non_zap_ev.id.clone()],
                     vec!["amount".to_string(), "5000".to_string()],
                 ],
@@ -1333,9 +1340,9 @@ async fn neg_15_nip57_multi_relays_channel_scope_payment_hash_replay_self_signed
                 clock.now_unix() + 22 + idx as i64,
                 9735,
                 vec![
-                    vec!["p".to_string(), mother.nostr_pubkey_hex64().to_string()],
+                    vec!["p".to_string(), zap_recipient_pk.to_string()],
                     vec!["e".to_string(), non_zap_ev.id.clone()],
-                    vec!["P".to_string(), owner.nostr_pubkey_hex64().to_string()],
+                    vec!["P".to_string(), zap_sender.nostr_pubkey_hex64().to_string()],
                     vec!["bolt11".to_string(), nz_bolt11],
                     vec!["description".to_string(), nz_desc],
                     vec!["preimage".to_string(), hex::encode(nz_preimage)],

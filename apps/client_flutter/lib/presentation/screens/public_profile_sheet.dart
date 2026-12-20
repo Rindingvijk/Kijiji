@@ -540,6 +540,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     final bool isFollowing = widget.facade.isFollowingPubkey(profile.pubkey);
     final UserProfileModel? linkedProfile =
         widget.facade.loadVerifiedLinkedProfile(profile);
+    final List<ClassroomCertificateModel> visibleCertificates =
+        widget.facade.loadProfileVisibleCertificates(profile.pubkey);
 
     final List<TownsquarePostItem> allPosts = <TownsquarePostItem>[
       ...widget.facade.loadTownsquareFeed(scope: TownsquareScope.community),
@@ -737,6 +739,10 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                                       ),
                                     ),
                                   ],
+                                  if (visibleCertificates.isNotEmpty) ...<Widget>[
+                                    const SizedBox(height: 10),
+                                    _buildCourseBadgeChips(visibleCertificates),
+                                  ],
                                   if (linkedProfile != null) ...<Widget>[
                                     const SizedBox(height: 10),
                                     _buildVerifiedLinkedRow(linkedProfile),
@@ -781,6 +787,49 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           },
         ),
       ),
+    );
+  }
+
+  Widget _buildCourseBadgeChips(
+    List<ClassroomCertificateModel> certificates,
+  ) {
+    return Wrap(
+      key: const Key('public_profile_course_badges'),
+      spacing: 6,
+      runSpacing: 6,
+      children: certificates.map((ClassroomCertificateModel cert) {
+        return Container(
+          key: Key('public_profile_badge_${cert.certificateId}'),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: KijijiTokens.surfaceSunGold,
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const KijijiStiftIcon(
+                StiftIconId.certificate,
+                size: 13,
+                color: KijijiTokens.surfaceEspresso,
+              ),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  cert.courseTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      }).toList(growable: false),
     );
   }
 

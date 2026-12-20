@@ -48,9 +48,9 @@ use core_custody::{is_canonical_lower_hex, verify_nostr_event_signature};
 use core_ports::{ClockPort, EntropyPort, TelemetryAndRedactionPort, TileUpstreamPort};
 use core_protocol_engine::{
     channel_acl::{
-        can_read_channel, can_read_event_for_pubkey, check_event_channel_writes,
-        check_governance_kind_write, check_news_and_calendar_write, extract_event_channel_scopes,
-        ChannelAclPolicy, KIND_NIP59_GIFT_WRAP,
+        can_read_channel, can_read_event_for_pubkey, check_community_event_write,
+        check_event_channel_writes, check_governance_kind_write, check_news_and_calendar_write,
+        extract_event_channel_scopes, ChannelAclPolicy, KIND_NIP59_GIFT_WRAP,
     },
     classroom::reject_raw_html_or_script,
     commerce::{validate_market_listing_30402, validate_nip99_marketplace_event},
@@ -3371,6 +3371,7 @@ async fn handle_ws_connection(
                 .and_then(|()| check_governance_kind_write(&ev, &roles, "ws-event-gov"))
                 .and_then(|()| check_event_channel_writes(&ev, &roles, &policy, "ws-event-acl"))
                 .and_then(|()| check_news_and_calendar_write(&ev, &roles, "ws-event-news"))
+                .and_then(|()| check_community_event_write(&ev, &roles, &policy, "ws-event-write"))
                 .and_then(|()| enforce_zero_gps_on_event(&ev, "ws-event-gps"))
                 .and_then(|()| parse_nip40_expiration(&ev, "ws-event-exp"));
 

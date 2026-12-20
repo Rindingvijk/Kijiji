@@ -563,7 +563,7 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                 let mut filter = serde_json::Map::new();
                 filter.insert(
                     "kinds".to_string(),
-                    serde_json::json!([0, 1, 7, 1059, 9735, 30023, 30402, 31922, 31923]),
+                    serde_json::json!([0, 1, 7, 1059, 9735, 30004, 30023, 30402, 31922, 31923]),
                 );
                 filter.insert(
                     "limit".to_string(),

@@ -3549,10 +3549,504 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       ? null
       : _contentDelegate.loadCommunityMapConfig();
 
+  /// Dispatches an arbitrary structured `RuntimeCommand` JSON object through
+  /// `pca_runtime_dispatch_json` (`0` new C-ABI exports).
+  Map<String, dynamic> dispatchRuntimeCommandJson(
+    Map<String, dynamic> cmd, {
+    String? traceId,
+  }) {
+    _ensureOpen();
+    final String effectiveTraceId =
+        traceId ?? 'dart-ffi-cmd-${_cmdCounter++}';
+    _guardNoNul(effectiveTraceId, 'traceId');
+    return _lib.dispatch(_handle, cmd, effectiveTraceId);
+  }
+
+  static String _normalizeClassroomRoleWire(String raw) {
+    final String lower = raw.trim().toLowerCase();
+    if (lower == 'merchant_staff') return 'cashier_pos';
+    if (lower == 'merchant_owner') return 'verified_merchant';
+    return lower.isEmpty ? 'neighbor' : lower;
+  }
+
+  static ClassroomQuizModel? _parseClassroomQuizDto(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final Map<String, dynamic> map = Map<String, dynamic>.from(raw);
+    final List<dynamic> rawQuestions =
+        (map['questions'] as List<dynamic>?) ?? const <dynamic>[];
+    if (rawQuestions.isEmpty) return null;
+    final List<ClassroomQuizQuestionModel> questions =
+        <ClassroomQuizQuestionModel>[];
+    for (final dynamic rq in rawQuestions) {
+      if (rq is! Map<Object?, Object?>) continue;
+      final Map<String, dynamic> qm = Map<String, dynamic>.from(rq);
+      final List<dynamic> rawChoices =
+          (qm['choices'] as List<dynamic>?) ?? const <dynamic>[];
+      final List<ClassroomQuizChoiceModel> choices =
+          <ClassroomQuizChoiceModel>[];
+      for (final dynamic rc in rawChoices) {
+        if (rc is! Map<Object?, Object?>) continue;
+        final Map<String, dynamic> cm = Map<String, dynamic>.from(rc);
+        final String cid = (cm['id'] ?? '').toString().trim();
+        final String ctext =
+            (cm['text_plain_text'] ?? cm['text'] ?? '').toString();
+        if (cid.isNotEmpty) {
+          choices.add(ClassroomQuizChoiceModel(id: cid, text: ctext));
+        }
+      }
+      final String qid = (qm['id'] ?? '').toString().trim();
+      final String prompt =
+          (qm['prompt_plain_text'] ?? qm['prompt'] ?? '').toString();
+      final String correctId = (qm['correct_choice_id'] ?? '').toString().trim();
+      final String explanation =
+          (qm['explanation_plain_text'] ?? qm['explanation'] ?? '').toString();
+      if (qid.isNotEmpty && choices.length >= 2) {
+        questions.add(
+          ClassroomQuizQuestionModel(
+            id: qid,
+            prompt: prompt,
+            choices: List<ClassroomQuizChoiceModel>.unmodifiable(choices),
+            correctChoiceId: correctId,
+            explanation: explanation,
+          ),
+        );
+      }
+    }
+    if (questions.isEmpty) return null;
+    return ClassroomQuizModel(
+      quizId: (map['quiz_id'] ?? 'quiz').toString(),
+      questions: List<ClassroomQuizQuestionModel>.unmodifiable(questions),
+      passThresholdPct:
+          ((map['pass_threshold_pct'] as num?)?.toInt() ?? 70).clamp(0, 100),
+    );
+  }
+
+  static ClassroomLessonModel? _parseClassroomLessonDto(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final Map<String, dynamic> m = Map<String, dynamic>.from(raw);
+    final String id = (m['id'] ?? '').toString().trim();
+    if (id.isEmpty) return null;
+    final int dripDays =
+        (m['drip_unlock_days_remaining'] as num?)?.toInt() ?? 0;
+    return ClassroomLessonModel(
+      id: id,
+      courseId: (m['course_id'] ?? '').toString(),
+      title: (m['title'] ?? '').toString(),
+      summary: (m['summary'] ?? '').toString(),
+      durationLabel: (m['duration_label'] ?? '').toString(),
+      formatLabel: (m['format_label'] ?? '').toString(),
+      markdownBody: (m['markdown_body'] ?? '').toString(),
+      isCompleted: (m['is_completed'] as bool?) ?? false,
+      isDripLocked: (m['is_drip_locked'] as bool?) ?? false,
+      dripUnlockDaysRemaining: dripDays > 0 ? dripDays : null,
+      hasAssignment: (m['has_assignment'] as bool?) ?? false,
+      audioUrl: _nonEmptyString(m['audio_url']),
+      audioDurationLabel: _nonEmptyString(m['audio_duration_label']),
+      pdfUrl: _nonEmptyString(m['pdf_url']),
+      pdfTitle: _nonEmptyString(m['pdf_title']),
+      pdfSizeLabel: _nonEmptyString(m['pdf_size_label']),
+      blossomVideoUrl: _nonEmptyString(m['blossom_video_url']),
+      quiz: _parseClassroomQuizDto(m['quiz']),
+      lastQuizScorePct: (m['last_quiz_score_pct'] as num?)?.toInt(),
+    );
+  }
+
+  static ClassroomCertificateModel? _parseClassroomCertificateDto(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final Map<String, dynamic> m = Map<String, dynamic>.from(raw);
+    final String certId = (m['certificate_id'] ?? '').toString().trim();
+    if (certId.isEmpty) return null;
+    return ClassroomCertificateModel(
+      certificateId: certId,
+      courseId: (m['course_id'] ?? '').toString(),
+      courseTitle: (m['course_title'] ?? '').toString(),
+      communityName: (m['community_name'] ?? '').toString(),
+      educatorName: (m['educator_name'] ?? 'Community Educator').toString(),
+      issuedAtUnix: (m['issued_at_unix'] as num?)?.toInt() ?? 0,
+      showOnProfile: (m['show_on_profile'] as bool?) ?? false,
+      rewardSats: (m['reward_sats'] as num?)?.toInt() ?? 0,
+      rewardStatus: ClassroomRewardStatus.fromWire(m['reward_status']),
+    );
+  }
+
+  static ClassroomCourseModel? _parseClassroomCourseDto(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final Map<String, dynamic> m = Map<String, dynamic>.from(raw);
+    final String id = (m['id'] ?? '').toString().trim();
+    if (id.isEmpty) return null;
+    final List<String> allowedRoles =
+        ((m['allowed_roles'] as List<dynamic>?) ?? const <dynamic>[])
+            .map((dynamic e) => e.toString().trim().toLowerCase())
+            .where((String s) => s.isNotEmpty)
+            .toList(growable: false);
+    final List<String> educators =
+        ((m['educator_pubkeys'] as List<dynamic>?) ?? const <dynamic>[])
+            .map((dynamic e) => e.toString().trim().toLowerCase())
+            .where((String s) => s.isNotEmpty)
+            .toList(growable: false);
+    final List<ClassroomLessonModel> lessons = <ClassroomLessonModel>[];
+    for (final dynamic rl
+        in (m['lessons'] as List<dynamic>?) ?? const <dynamic>[]) {
+      final ClassroomLessonModel? parsed = _parseClassroomLessonDto(rl);
+      if (parsed != null) lessons.add(parsed);
+    }
+    return ClassroomCourseModel(
+      id: id,
+      title: (m['title'] ?? '').toString(),
+      description: (m['description'] ?? '').toString(),
+      coverImageUrl: _nonEmptyString(m['cover_image_url']),
+      allowedRoles: List<String>.unmodifiable(allowedRoles),
+      provenanceMode: CourseProvenanceMode.fromWire(m['provenance_mode']),
+      originCommunity: (m['origin_community'] ?? '').toString(),
+      editedByCommunity: _nonEmptyString(m['edited_by_community']),
+      educatorPubkeys: List<String>.unmodifiable(educators),
+      savedOffline: (m['saved_offline'] as bool?) ?? false,
+      rewardSats: (m['reward_sats'] as num?)?.toInt() ?? 0,
+      rewardMaxSpots: (m['reward_max_spots'] as num?)?.toInt() ?? 0,
+      rewardSpotsClaimed: (m['reward_spots_claimed'] as num?)?.toInt() ?? 0,
+      rewardStatus: ClassroomRewardStatus.fromWire(m['reward_status']),
+      certificateId: _nonEmptyString(m['certificate_id']),
+      certificateShowOnProfile:
+          (m['certificate_show_on_profile'] as bool?) ?? false,
+      lessons: List<ClassroomLessonModel>.unmodifiable(lessons),
+    );
+  }
+
+  ({
+    List<ClassroomCourseModel> courses,
+    List<ClassroomCertificateModel> certificates,
+    int progressReceiptsQueued,
+  }) _queryClassroomOverviewFromRust({List<String>? callerRolesOverride}) {
+    _ensureOpen();
+    final Map<String, dynamic> cmd = <String, dynamic>{
+      'command': 'query_classroom_overview',
+    };
+    if (callerRolesOverride != null) {
+      cmd['caller_roles'] = callerRolesOverride
+          .map(_normalizeClassroomRoleWire)
+          .toList(growable: false);
+    }
+    final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
+      cmd,
+      traceId: 'dart-ffi-classroom-overview-${_cmdCounter++}',
+    );
+    if (resp['status'] != 'ok') {
+      return (
+        courses: const <ClassroomCourseModel>[],
+        certificates: const <ClassroomCertificateModel>[],
+        progressReceiptsQueued: 0,
+      );
+    }
+    final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+    if (dto == null) {
+      return (
+        courses: const <ClassroomCourseModel>[],
+        certificates: const <ClassroomCertificateModel>[],
+        progressReceiptsQueued: 0,
+      );
+    }
+    final List<ClassroomCourseModel> courses = <ClassroomCourseModel>[];
+    for (final dynamic rc
+        in (dto['courses'] as List<dynamic>?) ?? const <dynamic>[]) {
+      final ClassroomCourseModel? parsed = _parseClassroomCourseDto(rc);
+      if (parsed != null) courses.add(parsed);
+    }
+    final List<ClassroomCertificateModel> certs = <ClassroomCertificateModel>[];
+    for (final dynamic rcert
+        in (dto['certificates'] as List<dynamic>?) ?? const <dynamic>[]) {
+      final ClassroomCertificateModel? parsed =
+          _parseClassroomCertificateDto(rcert);
+      if (parsed != null) certs.add(parsed);
+    }
+    final int receipts =
+        (dto['educator_progress_receipts_queued'] as num?)?.toInt() ?? 0;
+    return (
+      courses: List<ClassroomCourseModel>.unmodifiable(courses),
+      certificates: List<ClassroomCertificateModel>.unmodifiable(certs),
+      progressReceiptsQueued: receipts,
+    );
+  }
+
   @override
-  List<ClassroomTrackItem> loadClassroomTracks() => isLiveCommunityMode
-      ? const <ClassroomTrackItem>[]
-      : _contentDelegate.loadClassroomTracks();
+  List<String> loadActiveMemberRoles() {
+    final String role =
+        _normalizeClassroomRoleWire(_cachedActiveCommunityRole ?? 'neighbor');
+    return <String>[role];
+  }
+
+  @override
+  List<ClassroomCourseModel> loadClassroomCourses({
+    List<String>? callerRolesOverride,
+  }) {
+    final ({
+      List<ClassroomCourseModel> courses,
+      List<ClassroomCertificateModel> certificates,
+      int progressReceiptsQueued,
+    }) overview = _queryClassroomOverviewFromRust(
+      callerRolesOverride: callerRolesOverride,
+    );
+    if (overview.courses.isNotEmpty ||
+        isLiveCommunityMode ||
+        callerRolesOverride != null) {
+      return overview.courses;
+    }
+    return _contentDelegate.loadClassroomCourses();
+  }
+
+  @override
+  List<ClassroomCertificateModel> loadClassroomCertificates() {
+    final ({
+      List<ClassroomCourseModel> courses,
+      List<ClassroomCertificateModel> certificates,
+      int progressReceiptsQueued,
+    }) overview = _queryClassroomOverviewFromRust();
+    if (overview.certificates.isNotEmpty || isLiveCommunityMode) {
+      return overview.certificates;
+    }
+    return _contentDelegate.loadClassroomCertificates();
+  }
+
+  @override
+  List<ClassroomCertificateModel> loadProfileVisibleCertificates(
+    String pubkey,
+  ) {
+    final String clean = pubkey.trim().toLowerCase();
+    final String ownPk = (_provisionedPubkey ??
+            (isLiveCommunityMode
+                ? ''
+                : FakeAppRuntimeFacade.defaultPersonalPubkey))
+        .trim()
+        .toLowerCase();
+    if (clean.isEmpty || ownPk.isEmpty || clean != ownPk) {
+      return const <ClassroomCertificateModel>[];
+    }
+    return List<ClassroomCertificateModel>.unmodifiable(
+      loadClassroomCertificates()
+          .where((ClassroomCertificateModel c) => c.showOnProfile),
+    );
+  }
+
+  @override
+  ClassroomLessonCompletionResult completeClassroomLesson({
+    required String courseId,
+    required String lessonId,
+    Map<String, String> quizAnswers = const <String, String>{},
+  }) {
+    _ensureOpen();
+    _guardNoNul(courseId, 'courseId');
+    _guardNoNul(lessonId, 'lessonId');
+    final List<String> educatorPubkeys = <String>[];
+    final ({
+      List<ClassroomCourseModel> courses,
+      List<ClassroomCertificateModel> certificates,
+      int progressReceiptsQueued,
+    }) current = _queryClassroomOverviewFromRust();
+    if (!isLiveCommunityMode && current.courses.isEmpty) {
+      return _contentDelegate.completeClassroomLesson(
+        courseId: courseId,
+        lessonId: lessonId,
+        quizAnswers: quizAnswers,
+      );
+    }
+    for (final ClassroomCourseModel c in current.courses) {
+      if (c.id == courseId) {
+        educatorPubkeys.addAll(c.educatorPubkeys);
+        break;
+      }
+    }
+    final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
+      <String, dynamic>{
+        'command': 'complete_classroom_lesson',
+        'course_id': courseId,
+        'lesson_id': lessonId,
+        'quiz_answers': quizAnswers,
+        'educator_pubkeys': educatorPubkeys,
+      },
+      traceId: 'dart-ffi-classroom-complete-${_cmdCounter++}',
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null) {
+        final Map<String, dynamic>? quizRes =
+            dto['quiz_result'] is Map<Object?, Object?>
+                ? Map<String, dynamic>.from(
+                    dto['quiz_result'] as Map<Object?, Object?>,
+                  )
+                : null;
+        final bool completed = (dto['completed'] as bool?) ?? false;
+        final bool passed = (quizRes?['passed'] as bool?) ?? completed;
+        final int scorePct =
+            (quizRes?['score_pct'] as num?)?.toInt() ?? (completed ? 100 : 0);
+        return ClassroomLessonCompletionResult(
+          courseId: (dto['course_id'] ?? courseId).toString(),
+          lessonId: (dto['lesson_id'] ?? lessonId).toString(),
+          completed: completed,
+          scorePct: scorePct,
+          passed: passed,
+          progressReceiptEncrypted:
+              (dto['progress_receipt_encrypted'] as bool?) ?? false,
+          progressRecipientCount:
+              (dto['progress_recipient_count'] as num?)?.toInt() ?? 0,
+          courseCompletedNow: (dto['course_completed_now'] as bool?) ?? false,
+          certificate: _parseClassroomCertificateDto(dto['certificate']),
+          message: completed
+              ? 'Lesson completed & privately synced with your educator.'
+              : 'Review the lesson above and try again.',
+        );
+      }
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return ClassroomLessonCompletionResult(
+      courseId: courseId,
+      lessonId: lessonId,
+      completed: false,
+      scorePct: 0,
+      passed: false,
+      progressReceiptEncrypted: false,
+      progressRecipientCount: 0,
+      courseCompletedNow: false,
+      errorCode: err.code,
+      message: err.message,
+    );
+  }
+
+  @override
+  ClassroomHomeworkResult submitClassroomHomework({
+    required String courseId,
+    required String lessonId,
+    required String messagePlainText,
+    String? attachmentSha256,
+  }) {
+    _ensureOpen();
+    _guardNoNul(courseId, 'courseId');
+    _guardNoNul(lessonId, 'lessonId');
+    _guardNoNul(messagePlainText, 'messagePlainText');
+    if (attachmentSha256 != null) {
+      _guardNoNul(attachmentSha256, 'attachmentSha256');
+    }
+    final List<String> educatorPubkeys = <String>[];
+    final ({
+      List<ClassroomCourseModel> courses,
+      List<ClassroomCertificateModel> certificates,
+      int progressReceiptsQueued,
+    }) current = _queryClassroomOverviewFromRust();
+    if (!isLiveCommunityMode && current.courses.isEmpty) {
+      return _contentDelegate.submitClassroomHomework(
+        courseId: courseId,
+        lessonId: lessonId,
+        messagePlainText: messagePlainText,
+        attachmentSha256: attachmentSha256,
+      );
+    }
+    for (final ClassroomCourseModel c in current.courses) {
+      if (c.id == courseId) {
+        educatorPubkeys.addAll(c.educatorPubkeys);
+        break;
+      }
+    }
+    final Map<String, dynamic> cmd = <String, dynamic>{
+      'command': 'submit_classroom_homework',
+      'course_id': courseId,
+      'lesson_id': lessonId,
+      'message_plain_text': messagePlainText,
+      'educator_pubkeys': educatorPubkeys,
+    };
+    if (attachmentSha256 != null && attachmentSha256.trim().isNotEmpty) {
+      cmd['attachment_sha256'] = attachmentSha256.trim();
+    }
+    final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
+      cmd,
+      traceId: 'dart-ffi-classroom-homework-${_cmdCounter++}',
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final int recipients =
+          (dto?['recipient_count'] as num?)?.toInt() ?? educatorPubkeys.length;
+      return ClassroomHomeworkResult(
+        success: true,
+        message: 'Sent privately to your community educator.',
+        recipientCount: recipients,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return ClassroomHomeworkResult(
+      success: false,
+      message: err.message,
+      recipientCount: 0,
+      errorCode: err.code,
+    );
+  }
+
+  @override
+  bool toggleCourseOfflineSaved({
+    required String courseId,
+    required bool savedOffline,
+  }) {
+    _ensureOpen();
+    _guardNoNul(courseId, 'courseId');
+    if (!isLiveCommunityMode &&
+        _queryClassroomOverviewFromRust().courses.isEmpty) {
+      return _contentDelegate.toggleCourseOfflineSaved(
+        courseId: courseId,
+        savedOffline: savedOffline,
+      );
+    }
+    final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
+      <String, dynamic>{
+        'command': 'toggle_course_offline_saved',
+        'course_id': courseId,
+        'saved_offline': savedOffline,
+      },
+      traceId: 'dart-ffi-classroom-offline-${_cmdCounter++}',
+    );
+    return resp['status'] == 'ok';
+  }
+
+  @override
+  bool toggleCertificateOnProfile({
+    required String certificateId,
+    required bool showOnProfile,
+  }) {
+    _ensureOpen();
+    _guardNoNul(certificateId, 'certificateId');
+    final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
+      <String, dynamic>{
+        'command': 'toggle_certificate_on_profile',
+        'certificate_id': certificateId,
+        'show_on_profile': showOnProfile,
+      },
+      traceId: 'dart-ffi-classroom-cert-profile-${_cmdCounter++}',
+    );
+    if (!isLiveCommunityMode) {
+      _contentDelegate.toggleCertificateOnProfile(
+        certificateId: certificateId,
+        showOnProfile: showOnProfile,
+      );
+    }
+    return resp['status'] == 'ok';
+  }
+
+  @override
+  List<ClassroomTrackItem> loadClassroomTracks() {
+    final List<ClassroomCourseModel> courses = loadClassroomCourses();
+    final List<ClassroomTrackItem> tracks = <ClassroomTrackItem>[];
+    for (final ClassroomCourseModel course in courses) {
+      for (final ClassroomLessonModel lesson in course.lessons) {
+        tracks.add(lesson.toLegacyTrackItem());
+      }
+    }
+    return List<ClassroomTrackItem>.unmodifiable(tracks);
+  }
 
   @override
   void markClassroomLessonCompleted(String lessonId) {

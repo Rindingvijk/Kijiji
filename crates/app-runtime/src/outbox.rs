@@ -55,7 +55,7 @@ pub const fn is_allowed_sync_or_outbox_kind(scope: RelayScope, kind: u16) -> boo
     match scope {
         RelayScope::LocalCommunity => matches!(
             kind,
-            0 | 1 | 5 | 7 | 1059 | 9735 | 30023 | 30402 | 31922 | 31923
+            0 | 1 | 5 | 7 | 1059 | 9735 | 30004 | 30023 | 30402 | 31922 | 31923
         ),
         RelayScope::PublicInternational => matches!(kind, 0 | 1 | 7 | 9735),
     }
@@ -409,4 +409,21 @@ pub fn validate_public_relay_list(
         }
     }
     Ok(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classroom_syllabus_30004_allowed_strictly_on_local_community_only() {
+        assert!(is_allowed_sync_or_outbox_kind(
+            RelayScope::LocalCommunity,
+            30004
+        ));
+        assert!(!is_allowed_sync_or_outbox_kind(
+            RelayScope::PublicInternational,
+            30004
+        ));
+    }
 }
