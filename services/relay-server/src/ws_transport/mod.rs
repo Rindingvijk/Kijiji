@@ -24,6 +24,7 @@ use crate::{
     },
     db::{BindParam, RelayDbPool, RelayRow},
     live_revocation::LiveSubscriptionRegistry,
+    map_tiles::{MapTileProxy, RelayMapConfig, UnavailableTileUpstream},
     sovereign_export::parse_nip40_expiration,
     startup_preflight::{
         extract_strict_origin_host, run_startup_preflight, validate_trusted_proxy_ip,
@@ -44,7 +45,7 @@ use axum::{
     Extension, Json, Router,
 };
 use core_custody::{is_canonical_lower_hex, verify_nostr_event_signature};
-use core_ports::{ClockPort, EntropyPort, TelemetryAndRedactionPort};
+use core_ports::{ClockPort, EntropyPort, TelemetryAndRedactionPort, TileUpstreamPort};
 use core_protocol_engine::{
     channel_acl::{
         can_read_channel, can_read_event_for_pubkey, check_event_channel_writes,
@@ -527,6 +528,12 @@ pub struct RelayAppState {
     pub trusted_proxy_ip: Option<IpAddr>,
     /// Strictly zero-PII Prometheus metrics store (exposed ONLY on loopback/private `build_metrics_router`).
     pub metrics: RelayMetrics,
+    /// ADR-0007 map bounding-box & feature-flag configuration (defaults to `FF_MAP_TILE_PROXY_ENABLED = false`).
+    pub map_config: RelayMapConfig,
+    /// ADR-0007 privacy-first bounding-box OSM raster tile proxy (`ClockPort` LRU + single-flight <= 64).
+    pub map_tile_proxy: Arc<MapTileProxy>,
+    /// Active `Tourist` read-only pubkeys permitted on `GET /api/v1/map/merchants` (`ADR-0007` §4.4 #3).
+    active_tourists: Mutex<HashSet<String>>,
     /// In-process write serialization lock held across DB commit + `subscriptions.apply_member_acl_update`
     /// on admission redeem, invite issue/revoke, `upsert_member_full`, and `revoke_member_access_live` (`SEC-M22B-SPEC-03`).
     audit_log_write_lock: tokio::sync::Mutex<()>,
@@ -637,15 +644,47 @@ impl RelayAppState {
         entropy: Arc<dyn EntropyPort>,
         trace_id: &str,
     ) -> Result<Arc<Self>, DomainError> {
+        Self::try_new_with_ops_and_map(
+            pool,
+            config,
+            feature_flags,
+            trusted_proxy_ip,
+            redaction_gate,
+            clock,
+            entropy,
+            RelayMapConfig::default(),
+            Arc::new(UnavailableTileUpstream),
+            trace_id,
+        )
+        .await
+    }
+
+    /// Full operational constructor adding [`RelayMapConfig`] and injectable [`TileUpstreamPort`]
+    /// (`ADR-0007` §§4.2, 4.5, `QA-ADR07-02`). Validates map boot policy fail-closed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_new_with_ops_and_map(
+        pool: impl Into<RelayDbPool>,
+        config: RelayServerConfig,
+        feature_flags: RelayFeatureFlagsConfig,
+        trusted_proxy_ip: Option<IpAddr>,
+        redaction_gate: Arc<RedactionGate>,
+        clock: Arc<dyn ClockPort>,
+        entropy: Arc<dyn EntropyPort>,
+        map_config: RelayMapConfig,
+        tile_upstream: Arc<dyn TileUpstreamPort>,
+        trace_id: &str,
+    ) -> Result<Arc<Self>, DomainError> {
         let pool = pool.into();
         if let Some(ip) = trusted_proxy_ip {
             validate_trusted_proxy_ip(ip, trace_id)?;
         }
+        map_config.validate_boot_policy(trace_id)?;
         let nip11 = run_startup_preflight(&config, trace_id)?;
         let blossom_host = extract_strict_origin_host(&config.blossom_url, "https://", trace_id)?;
         let wss_host =
             extract_strict_origin_host(&config.boot.canonical_wss_url, "wss://", trace_id)?;
         let relay_https_origin = format!("https://{wss_host}");
+        let map_tile_proxy = Arc::new(MapTileProxy::new(&map_config, clock.clone(), tile_upstream));
         let state = Arc::new(Self {
             pool,
             config,
@@ -660,6 +699,9 @@ impl RelayAppState {
             feature_flags: RuntimeFeatureFlags::from_config(&feature_flags),
             trusted_proxy_ip,
             metrics: RelayMetrics::new(),
+            map_config,
+            map_tile_proxy,
+            active_tourists: Mutex::new(HashSet::new()),
             audit_log_write_lock: tokio::sync::Mutex::new(()),
             next_conn_id: AtomicU64::new(1),
             unauth_socket_count: AtomicUsize::new(0),
@@ -701,6 +743,59 @@ impl RelayAppState {
 
     pub fn set_strict_quarantine(&self, enabled: bool) {
         self.feature_flags.set_int06_strict_quarantine(enabled);
+    }
+
+    /// Registers an active read-only `Tourist` pubkey for `GET /api/v1/map/merchants` (`ADR-0007` §4.4 #3).
+    pub fn register_active_tourist(&self, pubkey_hex64: &str) {
+        if is_canonical_hex64(pubkey_hex64) {
+            if let Ok(mut g) = self.active_tourists.lock() {
+                g.insert(pubkey_hex64.to_string());
+            }
+        }
+    }
+
+    /// Revokes a `Tourist` pubkey from read-only map access.
+    pub fn revoke_tourist(&self, pubkey_hex64: &str) {
+        if let Ok(mut g) = self.active_tourists.lock() {
+            g.remove(pubkey_hex64);
+        }
+    }
+
+    /// Returns `true` iff `pubkey_hex64` holds an active non-banned `Tourist` standing (`SEC-ADR07-S1-01`).
+    /// Always checks `community_members.is_banned` fail-closed before trusting the in-memory set:
+    /// - DB error -> `false` (fail closed)
+    /// - DB row with `is_banned != 0` -> evicts from `active_tourists` and returns `false`
+    /// - DB row with `is_banned == 0` -> returns `true` iff `roles_json` contains `"tourist"`
+    /// - No DB row -> returns `true` iff present in `active_tourists`.
+    pub async fn is_active_tourist(&self, pubkey_hex64: &str) -> bool {
+        let Ok(opt_row) = self
+            .pool
+            .fetch_optional(
+                "SELECT roles_json, is_banned FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
+                &[BindParam::Text(pubkey_hex64)],
+            )
+            .await
+        else {
+            return false;
+        };
+        if let Some(row) = opt_row {
+            if row.try_get_i32("is_banned").unwrap_or(1) != 0 {
+                self.revoke_tourist(pubkey_hex64);
+                return false;
+            }
+            let has_tourist_role = row
+                .try_get_string("roles_json")
+                .ok()
+                .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+                .is_some_and(|roles| roles.iter().any(|r| r.eq_ignore_ascii_case("tourist")));
+            if !has_tourist_role {
+                self.revoke_tourist(pubkey_hex64);
+            }
+            return has_tourist_role;
+        }
+        self.active_tourists
+            .lock()
+            .is_ok_and(|g| g.contains(pubkey_hex64))
     }
 
     #[must_use]
@@ -793,6 +888,67 @@ impl RelayAppState {
         let _ = writeln!(out, "# TYPE pca_build_info gauge");
         let db_backend = self.pool.backend_name();
         let _ = writeln!(out, "pca_build_info{{db_backend=\"{db_backend}\"}} 1");
+
+        let _ = writeln!(
+            out,
+            "# HELP pca_map_tile_cache_bytes Total bytes indexed in the privacy-first map tile proxy cache."
+        );
+        let _ = writeln!(out, "# TYPE pca_map_tile_cache_bytes gauge");
+        let _ = writeln!(
+            out,
+            "pca_map_tile_cache_bytes {}",
+            self.map_tile_proxy.cache_total_bytes()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP pca_map_tile_cache_files Total tile files indexed in the privacy-first map tile proxy cache."
+        );
+        let _ = writeln!(out, "# TYPE pca_map_tile_cache_files gauge");
+        let _ = writeln!(
+            out,
+            "pca_map_tile_cache_files {}",
+            self.map_tile_proxy.cache_entry_count()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP pca_map_tile_hits_total Fresh map tile cache hits."
+        );
+        let _ = writeln!(out, "# TYPE pca_map_tile_hits_total counter");
+        let _ = writeln!(
+            out,
+            "pca_map_tile_hits_total {}",
+            self.map_tile_proxy.hits_total()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP pca_map_tile_misses_total Map tile cache misses."
+        );
+        let _ = writeln!(out, "# TYPE pca_map_tile_misses_total counter");
+        let _ = writeln!(
+            out,
+            "pca_map_tile_misses_total {}",
+            self.map_tile_proxy.misses_total()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP pca_map_tile_inflight_rejected_total Map tile requests rejected due to >64 concurrent in-flight cap."
+        );
+        let _ = writeln!(out, "# TYPE pca_map_tile_inflight_rejected_total counter");
+        let _ = writeln!(
+            out,
+            "pca_map_tile_inflight_rejected_total {}",
+            self.map_tile_proxy.inflight_rejected_total()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP pca_map_tile_upstream_429_total Map tile upstream 429/503 cooldown events."
+        );
+        let _ = writeln!(out, "# TYPE pca_map_tile_upstream_429_total counter");
+        let _ = writeln!(
+            out,
+            "pca_map_tile_upstream_429_total {}",
+            self.map_tile_proxy.upstream_429_total()
+        );
         out
     }
 
@@ -1185,6 +1341,8 @@ impl RelayAppState {
             next_acl,
             None,
         );
+        // SEC-ADR07-S1-01 / CR-ADR07-02: Evict stale in-memory tourist standing on ban or member role update
+        self.revoke_tourist(pubkey_hex64);
         drop(_write_guard);
         Ok(())
     }
@@ -1271,6 +1429,8 @@ impl RelayAppState {
             next_acl,
             revoked_scope,
         );
+        // SEC-ADR07-S1-01 / CR-ADR07-02: Evict stale in-memory tourist standing on live revocation/ban
+        self.revoke_tourist(pubkey_hex64);
         drop(_write_guard);
         Ok(closed)
     }
@@ -1320,19 +1480,41 @@ impl RelayAppState {
                     None,
                     None,
                 );
+                self.revoke_tourist(&pk);
                 continue;
             }
             let roles_json = row.try_get_string("roles_json").map_err(decode_err)?;
             let cohorts_json = row
                 .try_get_string("enrolled_cohorts_json")
                 .map_err(decode_err)?;
-            let roles: Vec<CommunityRole> = serde_json::from_str(&roles_json).map_err(|_| {
-                DomainError::new(
-                    ErrorCode::RelayFailClosedMisconfigured,
-                    "relay-server::ws_transport",
-                    trace_id,
-                )
-            })?;
+            let roles: Vec<CommunityRole> = match serde_json::from_str(&roles_json) {
+                Ok(parsed) => {
+                    self.revoke_tourist(&pk);
+                    parsed
+                }
+                Err(_) => {
+                    // Gracefully allow read-only `["tourist"]` rows without opening private WS channels
+                    let raw_roles: Vec<String> = serde_json::from_str(&roles_json).map_err(|_| {
+                        DomainError::new(
+                            ErrorCode::RelayFailClosedMisconfigured,
+                            "relay-server::ws_transport",
+                            trace_id,
+                        )
+                    })?;
+                    if raw_roles.iter().any(|r| r.eq_ignore_ascii_case("tourist"))
+                        && raw_roles.iter().all(|r| r.eq_ignore_ascii_case("tourist"))
+                    {
+                        self.register_active_tourist(&pk);
+                        Vec::new()
+                    } else {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayFailClosedMisconfigured,
+                            "relay-server::ws_transport",
+                            trace_id,
+                        ));
+                    }
+                }
+            };
             let cohorts: Vec<String> = serde_json::from_str(&cohorts_json).map_err(|_| {
                 DomainError::new(
                     ErrorCode::RelayFailClosedMisconfigured,
@@ -1990,6 +2172,11 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
     let admission_invites_route = post(admission_create_invite_handler)
         .layer(DefaultBodyLimit::max(ADMISSION_MAX_BODY_BYTES));
     let admission_revoke_route = delete(admission_revoke_invite_handler);
+    let storefront_me_route = put(crate::map_merchants::put_my_storefront_handler)
+        .delete(crate::map_merchants::delete_my_storefront_handler)
+        .layer(DefaultBodyLimit::max(
+            crate::map_merchants::MAP_STOREFRONT_MAX_BODY_BYTES,
+        ));
     Router::new()
         .route("/", get(root_nip11_or_ws))
         .route("/ws", get(ws_upgrade_handler))
@@ -1997,6 +2184,10 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
         .route("/health/ready", get(health_ready))
         .route("/healthz", get(health_live))
         .route("/readyz", get(health_ready))
+        .route(
+            "/tiles/{z}/{x}/{y_png}",
+            get(crate::map_tiles::tile_get_handler).head(crate::map_tiles::tile_head_handler),
+        )
         .route("/.well-known/nostr.json", get(well_known_nostr_json_handler))
         .route(
             "/.well-known/lnurlp/{handle}",
@@ -2009,6 +2200,11 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
             admission_revoke_route,
         )
         .route("/api/v1/handles/{slot}", handle_put_route)
+        .route(
+            "/api/v1/map/merchants",
+            get(crate::map_merchants::get_map_merchants_handler),
+        )
+        .route("/api/v1/merchants/me/storefront", storefront_me_route)
         .route("/api/v1/pos-display/sessions", pos_display_create_route)
         .route(
             "/api/v1/pos-display/sessions/{token}",
@@ -3578,6 +3774,14 @@ fn recorded_auth_err(
     auth_err(status, code)
 }
 
+pub(crate) fn record_nip98_auth_err_pub(
+    state: &RelayAppState,
+    boundary: &'static str,
+    status: StatusCode,
+) {
+    record_nip98_auth_err(state, boundary, status);
+}
+
 fn record_nip98_auth_err(state: &RelayAppState, boundary: &'static str, status: StatusCode) {
     state.metrics.record_error(
         boundary,
@@ -3781,6 +3985,74 @@ async fn authenticate_nip98_for_origin_with_payload_code(
     }
 
     Ok((auth_ev.pubkey, roles))
+}
+
+pub(crate) async fn authenticate_nip98_for_origin_pub(
+    headers: &HeaderMap,
+    state: &RelayAppState,
+    expected_origin: &str,
+    expected_method: &str,
+    expected_path: &str,
+    expected_body_sha256: Option<&str>,
+) -> Result<(String, Vec<CommunityRole>), (StatusCode, Json<Value>)> {
+    authenticate_nip98_for_origin(
+        headers,
+        state,
+        expected_origin,
+        expected_method,
+        expected_path,
+        expected_body_sha256,
+    )
+    .await
+}
+
+/// Authenticates `GET /api/v1/map/merchants` (`ADR-0007` §4.4 #3, `NEG-24D`):
+/// permits active `NIP-43` members AND active `Tourist` visitors (`401` unauth, `403` banned/non-member).
+pub(crate) async fn authenticate_nip98_for_map_reader(
+    headers: &HeaderMap,
+    state: &RelayAppState,
+    expected_method: &str,
+    expected_path: &str,
+) -> Result<String, (StatusCode, Json<Value>)> {
+    let now = state.clock.now_unix();
+    let auth_ev = verify_nip98_envelope_and_sig(
+        headers,
+        now,
+        &state.relay_https_origin,
+        expected_method,
+        expected_path,
+        None,
+        ErrorCode::RelayAuthChallengeFailed,
+    )?;
+
+    let is_member = state.subscriptions.get_member_acl(&auth_ev.pubkey).is_some();
+    let is_tourist = if is_member {
+        false
+    } else {
+        state.is_active_tourist(&auth_ev.pubkey).await
+    };
+    if !is_member && !is_tourist {
+        return Err(auth_err(
+            StatusCode::FORBIDDEN,
+            ErrorCode::RelayMembershipDenied,
+        ));
+    }
+
+    if !state.try_consume_blossom_http_quota(&auth_ev.pubkey, now) {
+        return Err(auth_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RelayRateLimited,
+        ));
+    }
+
+    if !state.try_record_blossom_auth_id(&auth_ev.id, now) {
+        return Err(auth_err(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::RelayAuthChallengeFailed,
+        ));
+    }
+
+    Ok(auth_ev.pubkey)
 }
 
 async fn authenticate_nip98_for_origin(
@@ -5461,7 +5733,7 @@ async fn handle_parameterized_replaceable_30402(
 /// (`127.0.0.1` / `::1`) OR matches the explicit opt-in single pinned `trusted_proxy_ip`
 /// (`SEC-P4S5-07`, `SEC-P4S5-CODE-01`, `SEC-P5S1-02`, `OPS-P5S1-04`). Untrusted `X-Forwarded-For`
 /// headers from any other peer or spoofed left-side hops are ignored!
-fn extract_public_discovery_ip_key(
+pub(crate) fn extract_public_discovery_ip_key(
     headers: &HeaderMap,
     connect_info: Option<ConnectInfo<SocketAddr>>,
     trusted_proxy_ip: Option<IpAddr>,

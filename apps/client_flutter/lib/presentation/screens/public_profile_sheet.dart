@@ -22,7 +22,7 @@ import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 import 'bitcoin_amount_sheet.dart';
-import 'market_product_detail_sheet.dart';
+import 'local_merchant_map_sheet.dart';
 import 'zap_sheet.dart';
 
 enum _ProfileOverflowAction {
@@ -1527,7 +1527,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     if (!profile.isShopProfile) return null;
     for (final MarketMerchantItem m in widget.facade.loadMarketMerchants()) {
       if (m.merchantPubkey == profile.pubkey &&
-          (m.hasPublicMapPin || m.osmMapUrl != null)) {
+          (m.hasPublicMapPin || m.hasValidCoordinates)) {
         return m;
       }
     }
@@ -2114,7 +2114,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         .where((TownsquarePostItem p) => p.kind == TownsquarePostKind.discount)
         .toList();
     final List<MarketMerchantItem> merchants =
-        widget.facade.loadMarketMerchants();
+        widget.facade.loadAllMapMerchants();
     final MarketMerchantItem? mappedMerchant = _findMappedMerchant(profile);
 
     if (discounts.isEmpty && listings.isEmpty && mappedMerchant == null) {
@@ -2147,7 +2147,23 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                       widget.facade.loadHomeSnapshot().communityShortName,
                   merchants: merchants,
                   focusedMerchant: mappedMerchant,
+                  mapConfig: widget.facade.loadCommunityMapConfig(),
+                  activeRelayHost: widget.facade.activeRelayHost,
+                  platformLnurlDomain: widget.facade.platformLnurlDomain,
+                  allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+                  isLiveNetworkEnabled: widget.facade.isLiveNetworkEnabled,
                   onOpenMerchantProfile: _jumpToProfile,
+                  onPayMerchant: widget.onPayProfile == null
+                      ? null
+                      : (MarketMerchantItem merchant) {
+                          final String? pubkey = merchant.merchantPubkey;
+                          if (pubkey == null) return;
+                          final UserProfileModel? target =
+                              widget.facade.loadPublicProfile(pubkey);
+                          if (target != null) {
+                            widget.onPayProfile!(target);
+                          }
+                        },
                 ).ignore();
               },
               child: ConstrainedBox(

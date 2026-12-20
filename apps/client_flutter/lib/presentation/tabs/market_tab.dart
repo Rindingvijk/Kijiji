@@ -16,7 +16,7 @@ import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
-import '../screens/market_product_detail_sheet.dart';
+import '../screens/local_merchant_map_sheet.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/stift_icon.dart';
@@ -34,8 +34,14 @@ class MarketTabBody extends StatefulWidget {
     this.onSelectProduct,
     this.onOpenProfile,
     this.onOpenMerchantMap,
+    this.onPayMerchant,
+    this.regionalMapMerchants = const <MarketMerchantItem>[],
+    this.mapConfig,
+    this.activeRelayHost,
+    this.platformLnurlDomain,
     this.allowedBlossomOriginUrl,
     this.isLiveCommunityMode = false,
+    this.isLiveNetworkEnabled = false,
   });
 
   final MarketSection section;
@@ -48,8 +54,14 @@ class MarketTabBody extends StatefulWidget {
   final ValueChanged<MarketProductItem>? onSelectProduct;
   final ValueChanged<String>? onOpenProfile;
   final ValueChanged<MarketMerchantItem?>? onOpenMerchantMap;
+  final ValueChanged<MarketMerchantItem>? onPayMerchant;
+  final List<MarketMerchantItem> regionalMapMerchants;
+  final CommunityMapConfig? mapConfig;
+  final String? activeRelayHost;
+  final String? platformLnurlDomain;
   final String? allowedBlossomOriginUrl;
   final bool isLiveCommunityMode;
+  final bool isLiveNetworkEnabled;
 
   @override
   State<MarketTabBody> createState() => _MarketTabBodyState();
@@ -106,9 +118,18 @@ class _MarketTabBodyState extends State<MarketTabBody> {
     showLocalMerchantMapSheet(
       context: context,
       communityShortName: widget.snapshot.communityShortName,
-      merchants: widget.merchants,
+      merchants: <MarketMerchantItem>[
+        ...widget.merchants,
+        ...widget.regionalMapMerchants,
+      ],
       focusedMerchant: focused,
+      mapConfig: widget.mapConfig,
+      activeRelayHost: widget.activeRelayHost,
+      platformLnurlDomain: widget.platformLnurlDomain,
+      allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+      isLiveNetworkEnabled: widget.isLiveNetworkEnabled,
       onOpenMerchantProfile: widget.onOpenProfile,
+      onPayMerchant: widget.onPayMerchant,
     ).ignore();
   }
 

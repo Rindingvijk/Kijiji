@@ -21,6 +21,7 @@ import 'screens/bitcoin_amount_sheet.dart';
 import 'screens/classroom_lesson_sheet.dart';
 import 'screens/communities_relays_sheet.dart';
 import 'screens/compose_sheets.dart';
+import 'screens/local_merchant_map_sheet.dart';
 import 'screens/market_product_detail_sheet.dart';
 import 'screens/merchant_pos_sheet.dart';
 import 'screens/notifications_screen.dart';
@@ -1658,12 +1659,25 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             snapshot: snapshot,
             products: marketListings,
             merchants: marketMerchants,
+            regionalMapMerchants: widget.facade.loadRegionalMapMerchants(),
+            mapConfig: widget.facade.loadCommunityMapConfig(),
+            activeRelayHost: widget.facade.activeRelayHost,
+            platformLnurlDomain: widget.facade.platformLnurlDomain,
             allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
             isLiveCommunityMode: widget.facade.isLiveCommunityMode,
+            isLiveNetworkEnabled: widget.facade.isLiveNetworkEnabled,
             onSelectProduct: (MarketProductItem item) =>
                 _openMarketProductDetailSheet(context, item, snapshot),
             onPayProduct: (MarketProductItem item) =>
                 _payMarketProduct(context, item, snapshot),
+            onOpenMerchantMap: (MarketMerchantItem? focused) =>
+                _openLocalMerchantMapSheet(
+              context,
+              snapshot,
+              focusedMerchant: focused,
+            ),
+            onPayMerchant: (MarketMerchantItem merchant) =>
+                _payMappedMerchant(context, merchant, snapshot),
             onClearSearch: () {
               _marketSearchController.clear();
               setState(() => _marketQuery = '');
@@ -2183,6 +2197,55 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           ),
         ),
       );
+  }
+
+  void _openLocalMerchantMapSheet(
+    BuildContext context,
+    HomeSnapshot snapshot, {
+    MarketMerchantItem? focusedMerchant,
+  }) {
+    showLocalMerchantMapSheet(
+      context: context,
+      communityShortName: snapshot.communityShortName,
+      merchants: widget.facade.loadAllMapMerchants(),
+      focusedMerchant: focusedMerchant,
+      mapConfig: widget.facade.loadCommunityMapConfig(),
+      activeRelayHost: widget.facade.activeRelayHost,
+      platformLnurlDomain: widget.facade.platformLnurlDomain,
+      allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+      isLiveNetworkEnabled: widget.facade.isLiveNetworkEnabled,
+      onOpenMerchantProfile: (String pubkey) => _openPublicProfileSheet(
+        context,
+        pubkey,
+        zapScope: 'LOCAL_COMMUNITY',
+        zapOriginScope: 'LOCAL_COMMUNITY',
+      ),
+      onPayMerchant: (MarketMerchantItem merchant) =>
+          _payMappedMerchant(context, merchant, snapshot),
+    ).ignore();
+  }
+
+  void _payMappedMerchant(
+    BuildContext context,
+    MarketMerchantItem merchant,
+    HomeSnapshot snapshot,
+  ) {
+    final String? pubkey = merchant.merchantPubkey;
+    final UserProfileModel? profile =
+        pubkey != null ? widget.facade.loadPublicProfile(pubkey) : null;
+    _openAmountSheet(
+      context,
+      snapshot: snapshot,
+      mode: BitcoinAmountSheetMode.profileZap,
+      recipientTarget: profile?.lud16 ?? merchant.name,
+      recipientDisplayName: merchant.name,
+      recipientPubkey: pubkey,
+      zapScope: 'LOCAL_COMMUNITY',
+      zapOriginScope: 'LOCAL_COMMUNITY',
+      initialAmountSats: 1500,
+      payoutTargetChangedRecently: profile?.payoutTargetChangedRecently ?? false,
+      relayPayoutTargetUpdatedAtUnix: profile?.payoutTargetUpdatedAtUnix,
+    );
   }
 
   void _openPublicProfileSheet(

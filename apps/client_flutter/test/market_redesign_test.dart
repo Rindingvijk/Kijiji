@@ -637,21 +637,42 @@ void main() {
       expect(pinSize.width, greaterThanOrEqualTo(44.0));
       expect(pinSize.height, greaterThanOrEqualTo(44.0));
 
-      // Tapping BTCMap card opens Zero-GPS Local Merchant Map Sheet
+      // Tapping BTCMap card opens embedded interactive Zero-GPS Local Merchant Map Sheet (`ADR-0007`)
       await tester.tap(find.byKey(const Key('market_btcmap_card')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('market_local_map_sheet')), findsOneWidget);
       expect(
-        find.byKey(const Key('market_map_merchant_row_merch_1')),
+        find.byKey(const Key('local_merchant_flutter_map')),
         findsOneWidget,
       );
+      expect(find.byKey(const Key('map_pin_merch_1')), findsOneWidget);
+      expect(
+        find.byKey(const Key('map_selected_merchant_card')),
+        findsOneWidget,
+      );
+      // Strictly ZERO external URL copy buttons or external btcmap.org redirects (`ADR-0007`)
+      expect(
+        find.byKey(const Key('market_local_map_copy_url_btn')),
+        findsNothing,
+      );
+      expect(find.textContaining('btcmap.org'), findsNothing);
       await tester.tap(find.byKey(const Key('market_local_map_close_btn')));
       await tester.pumpAndSettle();
 
-      // Tapping merchant Map Pin opens map focused on that merchant
+      // Tapping merchant Map Pin opens embedded map focused on that merchant
       await tester.tap(find.byKey(const Key('market_merchant_pin_merch_2')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('market_local_map_sheet')), findsOneWidget);
+      expect(
+        find.byKey(const Key('local_merchant_flutter_map')),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('map_selected_merchant_name')))
+            .data,
+        equals('Local Grain Mill'),
+      );
       await tester.tap(find.byKey(const Key('market_local_map_close_btn')));
       await tester.pumpAndSettle();
 
@@ -666,6 +687,10 @@ void main() {
       await tester.tap(find.byKey(const Key('public_profile_view_map_btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('market_local_map_sheet')), findsOneWidget);
+      expect(
+        find.byKey(const Key('local_merchant_flutter_map')),
+        findsOneWidget,
+      );
       expect(tester.takeException(), isNull);
     });
   });
@@ -1257,21 +1282,26 @@ void main() {
       );
       expect(merchantPinIcon.icon, equals(StiftIconId.location));
 
-      // 2. LocalMerchantMapSheet row uses StiftIconId.location
+      // 2. LocalMerchantMapSheet embedded map pin uses StiftIconId.location
       await tester.tap(find.byKey(const Key('market_merchant_pin_merch_1')));
       await tester.pumpAndSettle();
-      final Iterable<KijijiStiftIcon> mapRowIcons = tester.widgetList<KijijiStiftIcon>(
+      expect(
+        find.byKey(const Key('local_merchant_flutter_map')),
+        findsOneWidget,
+      );
+      final Iterable<KijijiStiftIcon> mapPinIcons =
+          tester.widgetList<KijijiStiftIcon>(
         find.descendant(
-          of: find.byKey(const Key('market_map_merchant_row_merch_1')),
+          of: find.byKey(const Key('map_pin_merch_1')),
           matching: find.byType(KijijiStiftIcon),
         ),
       );
       expect(
-        mapRowIcons.any((KijijiStiftIcon i) => i.icon == StiftIconId.location),
+        mapPinIcons.any((KijijiStiftIcon i) => i.icon == StiftIconId.location),
         isTrue,
       );
       expect(
-        mapRowIcons.any((KijijiStiftIcon i) => i.icon == StiftIconId.pin),
+        mapPinIcons.any((KijijiStiftIcon i) => i.icon == StiftIconId.pin),
         isFalse,
       );
       await tester.tap(find.byKey(const Key('market_local_map_close_btn')));

@@ -1,0 +1,1630 @@
+/// Embedded Privacy-First Interactive Community Merchant Map Sheet (`ADR-0007`).
+///
+/// Replaces the legacy link-copy stub with a real interactive `FlutterMap`
+/// (`flutter_map` BSD-3-Clause + `latlong2` Apache-2.0) running 100% inside Kijiji:
+/// - **Zero GPS / Zero Location Permissions:** Never requests GPS, never renders
+///   a "Locate Me" button or user-location blue dot.
+/// - **Zero External Redirects:** Zero `url_launcher`, zero `btcmap.org` /
+///   `openstreetmap.org` external links, zero "Copy Map Link" buttons.
+/// - **Strictly Local Tile URL Construction (`SEC-ADR07-01`):** Tiles are loaded
+///   solely via `MapTileService` (same-origin `/tiles/{z}/{x}/{y}.png` on Web;
+///   pinned community relay or native-only platform fallback on mobile).
+/// - **All 6 Canonical UI States + Tile-Proxy-Disabled Directory Fallback (`QA-ADR07-03`)**.
+/// - **Strictly Tier 3 (`DAG-03`) & Stift Icons Only:** Zero `dart:ffi`, `dart:io`,
+///   `lib/core/security/`, `rust_ffi_runtime_facade.dart`, `Icons.*`, or `CupertinoIcons.*`.
+
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../application/app_runtime_facade.dart';
+import '../../application/map/map_tile_service.dart';
+import '../theme.dart';
+import '../widgets/empty_state_sticker.dart';
+import '../widgets/rounded_sheet.dart';
+import '../widgets/stift_icon.dart';
+
+/// Opens the embedded Zero-GPS interactive Local Bitcoin Map inside an
+/// expandable `DraggableScrollableSheet` (`0.88 -> 1.0`, `28px -> 0px` radius).
+Future<void> showLocalMerchantMapSheet({
+  required BuildContext context,
+  required String communityShortName,
+  required List<MarketMerchantItem> merchants,
+  MarketMerchantItem? focusedMerchant,
+  CommunityMapConfig? mapConfig,
+  String? activeRelayHost,
+  String? platformLnurlDomain,
+  String? allowedBlossomOriginUrl,
+  bool isLiveNetworkEnabled = false,
+  bool allowPlatformFallback = false,
+  MapLoadState initialLoadState = MapLoadState.defaultReady,
+  String? initialErrorMessage,
+  VoidCallback? onRetry,
+  ValueChanged<String>? onOpenMerchantProfile,
+  ValueChanged<MarketMerchantItem>? onPayMerchant,
+  TileProvider? tileProviderOverride,
+  MapTileService? mapTileServiceOverride,
+  bool? isWebOverride,
+}) {
+  return showExpandableCommunitySheet<void>(
+    context: context,
+    enableDrag: false,
+    builder: (BuildContext sheetContext) {
+      return LocalMerchantMapSheet(
+        communityShortName: communityShortName,
+        merchants: merchants,
+        focusedMerchant: focusedMerchant,
+        mapConfig: mapConfig,
+        activeRelayHost: activeRelayHost,
+        platformLnurlDomain: platformLnurlDomain,
+        allowedBlossomOriginUrl: allowedBlossomOriginUrl,
+        isLiveNetworkEnabled: isLiveNetworkEnabled,
+        allowPlatformFallback: allowPlatformFallback,
+        initialLoadState: initialLoadState,
+        initialErrorMessage: initialErrorMessage,
+        onRetry: onRetry,
+        onOpenMerchantProfile: onOpenMerchantProfile,
+        onPayMerchant: onPayMerchant,
+        tileProviderOverride: tileProviderOverride,
+        mapTileServiceOverride: mapTileServiceOverride,
+        isWebOverride: isWebOverride,
+      );
+    },
+  );
+}
+
+class LocalMerchantMapSheet extends StatefulWidget {
+  const LocalMerchantMapSheet({
+    super.key,
+    required this.communityShortName,
+    required this.merchants,
+    this.focusedMerchant,
+    this.mapConfig,
+    this.activeRelayHost,
+    this.platformLnurlDomain,
+    this.allowedBlossomOriginUrl,
+    this.isLiveNetworkEnabled = false,
+    this.allowPlatformFallback = false,
+    this.initialLoadState = MapLoadState.defaultReady,
+    this.initialErrorMessage,
+    this.onRetry,
+    this.onOpenMerchantProfile,
+    this.onPayMerchant,
+    this.tileProviderOverride,
+    this.mapTileServiceOverride,
+    this.isWebOverride,
+  });
+
+  final String communityShortName;
+  final List<MarketMerchantItem> merchants;
+  final MarketMerchantItem? focusedMerchant;
+  final CommunityMapConfig? mapConfig;
+  final String? activeRelayHost;
+  final String? platformLnurlDomain;
+  final String? allowedBlossomOriginUrl;
+  final bool isLiveNetworkEnabled;
+  final bool allowPlatformFallback;
+  final MapLoadState initialLoadState;
+  final String? initialErrorMessage;
+  final VoidCallback? onRetry;
+  final ValueChanged<String>? onOpenMerchantProfile;
+  final ValueChanged<MarketMerchantItem>? onPayMerchant;
+  final TileProvider? tileProviderOverride;
+  final MapTileService? mapTileServiceOverride;
+  final bool? isWebOverride;
+
+  @override
+  State<LocalMerchantMapSheet> createState() => _LocalMerchantMapSheetState();
+}
+
+class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
+  static const double _initialExtent = 0.88;
+  static const double _minExtent = 0.65;
+  static const double _maxExtent = 1.0;
+  static const LatLng _fallbackCenter = LatLng(-1.1462, 36.9605);
+
+  final DraggableScrollableController _sheetController =
+      DraggableScrollableController();
+  final MapController _mapController = MapController();
+
+  late MapTileService _tileService;
+  late bool _ownsTileService;
+  late TileProvider _effectiveTileProvider;
+  late bool _usesOfflineTransparentTiles;
+
+  late MapLoadState _loadState;
+  String? _selectedMerchantId;
+  double _sheetExtent = _initialExtent;
+  double _currentZoom = 14.5;
+  bool _mapReady = false;
+
+  bool get _effectiveIsWeb => widget.isWebOverride ?? kIsWeb;
+
+  List<MerchantMapPinModel> _buildPins() {
+    final List<MerchantMapPinModel> pins = <MerchantMapPinModel>[];
+    for (final MarketMerchantItem item in widget.merchants) {
+      final MerchantMapPinModel? pin = MerchantMapPinModel.fromMarketMerchant(
+        item,
+        allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+      );
+      if (pin != null) {
+        pins.add(pin);
+      }
+    }
+    return pins;
+  }
+
+  MarketMerchantItem? _findMerchantById(String? id) {
+    if (id == null) return null;
+    for (final MarketMerchantItem item in widget.merchants) {
+      if (item.id == id) return item;
+    }
+    return null;
+  }
+
+  double get _minZoom {
+    final CommunityMapConfig? cfg = widget.mapConfig;
+    if (cfg != null && cfg.hasValidBounds) {
+      return cfg.minZoom.clamp(10.0, 17.0);
+    }
+    return 10.0;
+  }
+
+  double get _maxZoom {
+    final CommunityMapConfig? cfg = widget.mapConfig;
+    if (cfg != null && cfg.hasValidBounds) {
+      return cfg.maxZoom.clamp(_minZoom, 17.0);
+    }
+    return 17.0;
+  }
+
+  double get _defaultZoom {
+    final CommunityMapConfig? cfg = widget.mapConfig;
+    final double raw = cfg?.defaultZoom ?? 14.5;
+    return raw.clamp(_minZoom, _maxZoom);
+  }
+
+  LatLng _communityCenter(List<MerchantMapPinModel> pins) {
+    final CommunityMapConfig? cfg = widget.mapConfig;
+    if (cfg != null && cfg.hasValidBounds) {
+      return LatLng(cfg.centerLat, cfg.centerLon);
+    }
+    if (pins.isNotEmpty) {
+      return LatLng(pins.first.lat, pins.first.lon);
+    }
+    return _fallbackCenter;
+  }
+
+  LatLngBounds? _communityBounds() {
+    final CommunityMapConfig? cfg = widget.mapConfig;
+    if (cfg != null && cfg.hasValidBounds) {
+      return LatLngBounds(
+        LatLng(cfg.southLat, cfg.westLon),
+        LatLng(cfg.northLat, cfg.eastLon),
+      );
+    }
+    return null;
+  }
+
+  String? get _resolvedTileTemplate {
+    final String? fromService = _tileService.tileUrlTemplate;
+    if (fromService != null) return fromService;
+    if (widget.mapConfig == null && widget.tileProviderOverride != null) {
+      return kMapTileRelativeTemplate;
+    }
+    return null;
+  }
+
+  void _initTileService() {
+    if (widget.mapTileServiceOverride != null) {
+      _tileService = widget.mapTileServiceOverride!;
+      _ownsTileService = false;
+    } else {
+      final bool proxyEnabled = widget.mapConfig?.tileProxyEnabled ?? false;
+      _tileService = MapTileService(
+        tileProxyEnabled: proxyEnabled,
+        isWeb: _effectiveIsWeb,
+        activeRelayHost: widget.activeRelayHost,
+        platformLnurlDomain: widget.platformLnurlDomain,
+        allowPlatformFallback: widget.allowPlatformFallback,
+      );
+      _ownsTileService = true;
+    }
+
+    if (widget.tileProviderOverride != null) {
+      _effectiveTileProvider = widget.tileProviderOverride!;
+      _usesOfflineTransparentTiles =
+          widget.tileProviderOverride is OfflineTransparentTileProvider;
+    } else if (!_effectiveIsWeb && !widget.isLiveNetworkEnabled) {
+      _effectiveTileProvider = OfflineTransparentTileProvider();
+      _usesOfflineTransparentTiles = true;
+    } else {
+      _effectiveTileProvider = _tileService.createTileProvider();
+      _usesOfflineTransparentTiles = false;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _loadState = widget.initialLoadState;
+    _currentZoom = _defaultZoom;
+    _initTileService();
+    _sheetController.addListener(_onSheetControllerChanged);
+
+    final List<MerchantMapPinModel> pins = _buildPins();
+    final MarketMerchantItem? focused = widget.focusedMerchant;
+    if (focused != null) {
+      for (final MerchantMapPinModel p in pins) {
+        if (p.id == focused.id ||
+            (focused.merchantPubkey != null &&
+                p.merchantPubkey == focused.merchantPubkey)) {
+          _selectedMerchantId = p.id;
+          break;
+        }
+      }
+    }
+    if (_selectedMerchantId == null && pins.isNotEmpty) {
+      _selectedMerchantId = pins.first.id;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant LocalMerchantMapSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialLoadState != widget.initialLoadState) {
+      _loadState = widget.initialLoadState;
+    }
+    if (oldWidget.mapConfig != widget.mapConfig ||
+        oldWidget.activeRelayHost != widget.activeRelayHost ||
+        oldWidget.platformLnurlDomain != widget.platformLnurlDomain ||
+        oldWidget.allowPlatformFallback != widget.allowPlatformFallback ||
+        oldWidget.tileProviderOverride != widget.tileProviderOverride ||
+        oldWidget.mapTileServiceOverride != widget.mapTileServiceOverride ||
+        oldWidget.isLiveNetworkEnabled != widget.isLiveNetworkEnabled ||
+        oldWidget.isWebOverride != widget.isWebOverride) {
+      if (_ownsTileService) {
+        _tileService.dispose();
+      }
+      _initTileService();
+    }
+  }
+
+  @override
+  void dispose() {
+    _sheetController.removeListener(_onSheetControllerChanged);
+    _sheetController.dispose();
+    _mapController.dispose();
+    if (_ownsTileService) {
+      _tileService.dispose();
+    }
+    super.dispose();
+  }
+
+  void _onSheetControllerChanged() {
+    if (!mounted || !_sheetController.isAttached) return;
+    final double next = _sheetController.size.clamp(_minExtent, _maxExtent);
+    if ((next - _sheetExtent).abs() > 0.002) {
+      setState(() => _sheetExtent = next);
+    }
+  }
+
+  void _toggleFullScreen() {
+    if (!_sheetController.isAttached) return;
+    final double target = _sheetExtent >= 0.95 ? _initialExtent : _maxExtent;
+    _sheetController
+        .animateTo(
+          target,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        )
+        .ignore();
+  }
+
+  void _selectPin(MerchantMapPinModel pin) {
+    setState(() => _selectedMerchantId = pin.id);
+    if (_mapReady) {
+      final double targetZoom =
+          math.max(_currentZoom, math.min(15.2, _maxZoom));
+      _mapController.move(LatLng(pin.lat, pin.lon), targetZoom);
+    }
+  }
+
+  void _zoomBy(double delta) {
+    if (!_mapReady) return;
+    final double nextZoom = (_currentZoom + delta).clamp(_minZoom, _maxZoom);
+    final LatLng center = _mapController.camera.center;
+    setState(() => _currentZoom = nextZoom);
+    _mapController.move(center, nextZoom);
+  }
+
+  void _recenter(List<MerchantMapPinModel> pins) {
+    final LatLng center = _communityCenter(pins);
+    final double zoom = _defaultZoom;
+    setState(() => _currentZoom = zoom);
+    if (_mapReady) {
+      _mapController.move(center, zoom);
+    }
+  }
+
+  void _handleRetry() {
+    if (widget.onRetry != null) {
+      widget.onRetry!();
+    } else {
+      setState(() => _loadState = MapLoadState.defaultReady);
+    }
+  }
+
+  void _handleOpenShop(MerchantMapPinModel pin) {
+    final String? pubkey = pin.merchantPubkey;
+    if (pubkey == null || widget.onOpenMerchantProfile == null) return;
+    final NavigatorState nav = Navigator.of(context);
+    if (nav.canPop()) nav.pop();
+    widget.onOpenMerchantProfile!(pubkey);
+  }
+
+  void _handlePayShop(MerchantMapPinModel pin) {
+    if (!pin.verifiedByCommunity || widget.onPayMerchant == null) return;
+    final MarketMerchantItem? item = _findMerchantById(pin.id);
+    if (item == null) return;
+    final NavigatorState nav = Navigator.of(context);
+    if (nav.canPop()) nav.pop();
+    widget.onPayMerchant!(item);
+  }
+
+  static String _initialsFor(String name) {
+    final List<String> parts = name
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((String s) => s.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return 'KJ';
+    if (parts.length == 1) {
+      final String word = parts.first;
+      return word.length >= 2
+          ? word.substring(0, 2).toUpperCase()
+          : word.toUpperCase();
+    }
+    return '${parts.first[0]}${parts[1][0]}'.toUpperCase();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final List<MerchantMapPinModel> pins = _buildPins();
+    final double topSafe = MediaQuery.paddingOf(context).top;
+    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+
+    final double expandProgress =
+        ((_sheetExtent - _initialExtent) / (_maxExtent - _initialExtent))
+            .clamp(0.0, 1.0);
+    final double topRadius =
+        KijijiTokens.sheetTopRadius * (1.0 - expandProgress);
+    final double headerTopInset = topSafe * expandProgress;
+
+    return DraggableScrollableSheet(
+      controller: _sheetController,
+      initialChildSize: _initialExtent,
+      minChildSize: _minExtent,
+      maxChildSize: _maxExtent,
+      snap: true,
+      snapSizes: const <double>[_initialExtent, _maxExtent],
+      expand: false,
+      builder: (BuildContext sheetContext, ScrollController scrollController) {
+        return ClipRRect(
+          key: const Key('market_local_map_sheet'),
+          clipBehavior: Clip.antiAlias,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(topRadius)),
+          child: Material(
+            color: KijijiTokens.surfaceCardWhite,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                _buildHeader(
+                  scrollController: scrollController,
+                  topInset: headerTopInset,
+                  pinCount: pins.length,
+                ),
+                const Divider(
+                  height: 1,
+                  thickness: 1,
+                  color: KijijiTokens.hairlineWarm,
+                ),
+                Expanded(
+                  child: _buildBody(
+                    pins: pins,
+                    bottomSafe: bottomSafe,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildHeader({
+    required ScrollController scrollController,
+    required double topInset,
+    required int pinCount,
+  }) {
+    return Container(
+      color: KijijiTokens.surfaceCardWhite,
+      padding: EdgeInsets.only(top: topInset),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          SingleChildScrollView(
+            controller: scrollController,
+            physics: const ClampingScrollPhysics(),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _toggleFullScreen,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 10, bottom: 6),
+                child: Center(
+                  child: Container(
+                    key: const Key('map_sheet_drag_handle'),
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: KijijiTokens.surfaceCappuccino,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 8, 10),
+            child: Row(
+              children: <Widget>[
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.surfaceSunGold,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const KijijiStiftIcon(
+                    StiftIconId.map,
+                    size: 19,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      const Text(
+                        'Local Bitcoin Map',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                      Text(
+                        widget.communityShortName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Container(
+                  key: const Key('map_pin_count_pill'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.surfacePaper,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      const KijijiStiftIcon(
+                        StiftIconId.location,
+                        size: 13,
+                        color: KijijiTokens.accentBitcoin,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '$pinCount',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.inkPrimary,
+                          fontFeatures: KijijiTokens.tabularFigures,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 4),
+                SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: IconButton(
+                    key: const Key('market_local_map_close_btn'),
+                    tooltip: 'Close',
+                    icon: const KijijiStiftIcon(
+                      StiftIconId.close,
+                      size: 20,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                    onPressed: () {
+                      final NavigatorState nav = Navigator.of(context);
+                      if (nav.canPop()) nav.pop();
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBody({
+    required List<MerchantMapPinModel> pins,
+    required double bottomSafe,
+  }) {
+    switch (_loadState) {
+      case MapLoadState.loading:
+        return _buildStatusSurface(
+          key: const Key('map_state_loading'),
+          icon: const SizedBox(
+            width: 36,
+            height: 36,
+            child: CircularProgressIndicator(
+              strokeWidth: 3,
+              color: KijijiTokens.accentBitcoin,
+            ),
+          ),
+          title: 'Loading local Bitcoin map…',
+          subtitle:
+              'Fetching verified storefront locations. Your location is never tracked.',
+        );
+      case MapLoadState.error:
+        return _buildStatusSurface(
+          key: const Key('map_state_error'),
+          icon: Container(
+            width: 52,
+            height: 52,
+            decoration: const BoxDecoration(
+              color: KijijiTokens.statusDangerTint,
+              shape: BoxShape.circle,
+            ),
+            child: const KijijiStiftIcon(
+              StiftIconId.alertCircle,
+              size: 26,
+              color: KijijiTokens.statusDanger,
+            ),
+          ),
+          title: 'Could not load community map',
+          subtitle: widget.initialErrorMessage ??
+              'The community map is temporarily unreachable. Please try again.',
+          action: FilledButton(
+            key: const Key('map_retry_btn'),
+            onPressed: _handleRetry,
+            child: const Text('Try Again'),
+          ),
+        );
+      case MapLoadState.permissionDenied:
+        return _buildStatusSurface(
+          key: const Key('map_state_permission_denied'),
+          icon: Container(
+            width: 52,
+            height: 52,
+            decoration: const BoxDecoration(
+              color: KijijiTokens.statusCautionTint,
+              shape: BoxShape.circle,
+            ),
+            child: const KijijiStiftIcon(
+              StiftIconId.padlock,
+              size: 26,
+              color: KijijiTokens.statusCaution,
+            ),
+          ),
+          title: 'Community membership required',
+          subtitle:
+              'Join ${widget.communityShortName} to view verified local Bitcoin shops on this map.',
+        );
+      case MapLoadState.rateLimited:
+        return _buildStatusSurface(
+          key: const Key('map_state_rate_limited'),
+          icon: Container(
+            width: 52,
+            height: 52,
+            decoration: const BoxDecoration(
+              color: KijijiTokens.statusCautionTint,
+              shape: BoxShape.circle,
+            ),
+            child: const KijijiStiftIcon(
+              StiftIconId.hourglass,
+              size: 26,
+              color: KijijiTokens.statusCaution,
+            ),
+          ),
+          title: 'Map temporarily resting',
+          subtitle:
+              'Too many map requests in a short window. Wait a moment and try again.',
+          action: OutlinedButton(
+            key: const Key('map_rate_limit_retry_btn'),
+            onPressed: _handleRetry,
+            child: const Text('Retry'),
+          ),
+        );
+      case MapLoadState.empty:
+        return _buildEmptyState(bottomSafe: bottomSafe);
+      case MapLoadState.defaultReady:
+        break;
+    }
+
+    final String? tileTemplate = _resolvedTileTemplate;
+    if (tileTemplate == null) {
+      return _buildTilesDisabledDirectoryFallback(
+        pins: pins,
+        bottomSafe: bottomSafe,
+      );
+    }
+
+    if (pins.isEmpty) {
+      return _buildEmptyState(bottomSafe: bottomSafe);
+    }
+
+    return _buildInteractiveMapBody(
+      pins: pins,
+      tileTemplate: tileTemplate,
+      bottomSafe: bottomSafe,
+    );
+  }
+
+  Widget _buildStatusSurface({
+    required Key key,
+    required Widget icon,
+    required String title,
+    required String subtitle,
+    Widget? action,
+  }) {
+    return Container(
+      key: key,
+      color: KijijiTokens.surfacePaper,
+      padding: const EdgeInsets.all(24),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Container(
+            padding: const EdgeInsets.all(22),
+            decoration: BoxDecoration(
+              color: KijijiTokens.surfaceCardWhite,
+              borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+              boxShadow: KijijiTokens.cardShadow,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                icon,
+                const SizedBox(height: 14),
+                Text(
+                  title,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  subtitle,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    height: 1.4,
+                    color: KijijiTokens.inkSecondary,
+                  ),
+                ),
+                if (action != null) ...<Widget>[
+                  const SizedBox(height: 16),
+                  action,
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEmptyState({required double bottomSafe}) {
+    return Container(
+      key: const Key('map_state_empty'),
+      color: KijijiTokens.surfacePaper,
+      padding: EdgeInsets.fromLTRB(20, 20, 20, bottomSafe + 20),
+      child: const Center(
+        child: EmptyStateStickerView(
+          assetPath: 'assets/stickers/discounts_empty.png',
+          title: 'No mapped shops yet',
+          subtitle:
+              'Verified community shops that opt in to share a public storefront will appear here. Your location is never tracked.',
+          imageSize: 120,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTilesDisabledDirectoryFallback({
+    required List<MerchantMapPinModel> pins,
+    required double bottomSafe,
+  }) {
+    final List<MarketMerchantItem> directoryItems = widget.merchants;
+    return Container(
+      key: const Key('map_tiles_disabled_fallback'),
+      color: KijijiTokens.surfacePaper,
+      child: ListView(
+        padding: EdgeInsets.fromLTRB(16, 14, 16, bottomSafe + 20),
+        children: <Widget>[
+          Container(
+            key: const Key('map_tiles_disabled_banner'),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: KijijiTokens.surfaceSunGold,
+              borderRadius: BorderRadius.circular(18),
+            ),
+            child: const Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                KijijiStiftIcon(
+                  StiftIconId.info,
+                  size: 18,
+                  color: KijijiTokens.surfaceEspresso,
+                ),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        'Map tiles are off for this community — showing verified shop directory',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                          height: 1.3,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                      SizedBox(height: 4),
+                      Text(
+                        'Only public storefront landmarks are shown. Your device GPS is never accessed.',
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.35,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          if (directoryItems.isEmpty)
+            const EmptyStateStickerView(
+              assetPath: 'assets/stickers/discounts_empty.png',
+              title: 'No mapped shops yet',
+              subtitle:
+                  'Verified shops in this community will appear here once published.',
+              imageSize: 112,
+            )
+          else
+            ...directoryItems.map((MarketMerchantItem m) {
+              final bool isVerified = m.verifiedByCommunity && m.verified;
+              return Container(
+                key: Key('map_directory_merchant_${m.id}'),
+                margin: const EdgeInsets.only(bottom: 10),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfaceCardWhite,
+                  borderRadius: BorderRadius.circular(18),
+                  boxShadow: KijijiTokens.cardShadow,
+                ),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(18),
+                  onTap: isVerified &&
+                          m.merchantPubkey != null &&
+                          widget.onOpenMerchantProfile != null
+                      ? () {
+                          final NavigatorState nav = Navigator.of(context);
+                          if (nav.canPop()) nav.pop();
+                          widget.onOpenMerchantProfile!(m.merchantPubkey!);
+                        }
+                      : null,
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Row(
+                      children: <Widget>[
+                        Container(
+                          width: 40,
+                          height: 40,
+                          decoration: BoxDecoration(
+                            color: isVerified
+                                ? KijijiTokens.surfaceSunGold
+                                : KijijiTokens.surfacePaper,
+                            shape: BoxShape.circle,
+                          ),
+                          child: KijijiStiftIcon(
+                            StiftIconId.location,
+                            size: 19,
+                            color: isVerified
+                                ? KijijiTokens.surfaceEspresso
+                                : KijijiTokens.inkSecondary,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(
+                                m.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w800,
+                                  color: KijijiTokens.inkPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                m.neighborhood,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: KijijiTokens.inkSecondary,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              _buildTrustBadge(
+                                key: Key('map_dir_merchant_trust_badge_${m.id}'),
+                                verifiedByCommunity: isVerified,
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (isVerified && widget.onPayMerchant != null) ...<Widget>[
+                          const SizedBox(width: 8),
+                          FilledButton(
+                            key: Key('map_directory_pay_${m.id}'),
+                            onPressed: () {
+                              final NavigatorState nav = Navigator.of(context);
+                              if (nav.canPop()) nav.pop();
+                              widget.onPayMerchant!(m);
+                            },
+                            child: const Text('Pay Now'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildInteractiveMapBody({
+    required List<MerchantMapPinModel> pins,
+    required String tileTemplate,
+    required double bottomSafe,
+  }) {
+    final MerchantMapPinModel selectedPin = pins.firstWhere(
+      (MerchantMapPinModel p) => p.id == _selectedMerchantId,
+      orElse: () => pins.first,
+    );
+    final LatLngBounds? bounds = _communityBounds();
+    final LatLng initialCenter = widget.focusedMerchant != null &&
+            widget.focusedMerchant!.hasValidCoordinates
+        ? LatLng(widget.focusedMerchant!.lat!, widget.focusedMerchant!.lon!)
+        : _communityCenter(pins);
+
+    // Render selected pin last so it stays cleanly above overlapping neighbors.
+    final List<MerchantMapPinModel> orderedPins = <MerchantMapPinModel>[
+      ...pins.where((MerchantMapPinModel p) => p.id != selectedPin.id),
+      selectedPin,
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Expanded(
+          child: Stack(
+            children: <Widget>[
+              FlutterMap(
+                key: const Key('local_merchant_flutter_map'),
+                mapController: _mapController,
+                options: MapOptions(
+                  initialCenter: initialCenter,
+                  initialZoom: _defaultZoom,
+                  minZoom: _minZoom,
+                  maxZoom: _maxZoom,
+                  backgroundColor: KijijiTokens.surfacePaper,
+                  cameraConstraint: bounds != null
+                      ? CameraConstraint.containCenter(bounds: bounds)
+                      : const CameraConstraint.unconstrained(),
+                  interactionOptions: const InteractionOptions(
+                    flags: InteractiveFlag.all & ~InteractiveFlag.rotate,
+                  ),
+                  onMapReady: () {
+                    if (!mounted) return;
+                    setState(() {
+                      _mapReady = true;
+                      _currentZoom = _mapController.camera.zoom;
+                    });
+                  },
+                  onPositionChanged: (MapCamera camera, bool hasGesture) {
+                    if (!mounted) return;
+                    if ((camera.zoom - _currentZoom).abs() > 0.05) {
+                      setState(() => _currentZoom = camera.zoom);
+                    }
+                  },
+                ),
+                children: <Widget>[
+                  TileLayer(
+                    urlTemplate: tileTemplate,
+                    tileProvider: _effectiveTileProvider,
+                    minZoom: _minZoom,
+                    maxZoom: _maxZoom,
+                    minNativeZoom: kMapMinZoom,
+                    maxNativeZoom: kMapMaxZoom,
+                    tileBounds: bounds,
+                    tileDisplay: _usesOfflineTransparentTiles
+                        ? const TileDisplay.instantaneous()
+                        : const TileDisplay.fadeIn(
+                            duration: Duration(milliseconds: 180),
+                          ),
+                    userAgentPackageName: 'org.kijiji.community',
+                  ),
+                  MarkerLayer(
+                    markers: orderedPins
+                        .map(
+                          (MerchantMapPinModel pin) => _buildMarker(
+                            pin: pin,
+                            isSelected: pin.id == selectedPin.id,
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ],
+              ),
+
+              // Subtle top-start Zero-GPS reassurance chip
+              PositionedDirectional(
+                top: 12,
+                start: 12,
+                child: IgnorePointer(
+                  child: Container(
+                    key: const Key('map_zero_gps_badge'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: KijijiTokens.surfaceCardWhite.withAlpha(238),
+                      borderRadius: BorderRadius.circular(999),
+                      boxShadow: KijijiTokens.cardShadow,
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        KijijiStiftIcon(
+                          StiftIconId.shield,
+                          size: 13,
+                          color: KijijiTokens.statusPositive,
+                        ),
+                        SizedBox(width: 5),
+                        Text(
+                          'Zero-GPS · Public shops only',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+
+              // Floating Zoom + / - & Recenter controls (strictly ZERO GPS / Locate Me button!)
+              PositionedDirectional(
+                top: 12,
+                end: 12,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    _buildMapControlButton(
+                      key: const Key('map_zoom_in_btn'),
+                      tooltip: 'Zoom in',
+                      onPressed: () => _zoomBy(1.0),
+                      child: const KijijiStiftIcon(
+                        StiftIconId.plus,
+                        size: 18,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    _buildMapControlButton(
+                      key: const Key('map_zoom_out_btn'),
+                      tooltip: 'Zoom out',
+                      onPressed: () => _zoomBy(-1.0),
+                      child: Container(
+                        width: 14,
+                        height: 2.2,
+                        decoration: BoxDecoration(
+                          color: KijijiTokens.surfaceEspresso,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    _buildMapControlButton(
+                      key: const Key('map_recenter_btn'),
+                      tooltip: 'Center on community',
+                      onPressed: () => _recenter(pins),
+                      child: const KijijiStiftIcon(
+                        StiftIconId.compass,
+                        size: 18,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+              // Mandatory plain-text OpenStreetMap ODbL attribution pill (ZERO external link!)
+              PositionedDirectional(
+                bottom: 10,
+                end: 10,
+                child: Container(
+                  key: const Key('map_osm_attribution'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.surfaceCardWhite.withAlpha(232),
+                    borderRadius: BorderRadius.circular(8),
+                    boxShadow: KijijiTokens.cardShadow,
+                  ),
+                  child: const Text(
+                    '© OpenStreetMap contributors',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+
+        // Floating-style Bottom Merchant Switcher + Selected Merchant Card Dock
+        Container(
+          decoration: const BoxDecoration(
+            color: KijijiTokens.surfacePaper,
+            border: Border(
+              top: BorderSide(color: KijijiTokens.hairlineWarm, width: 1),
+            ),
+          ),
+          padding: EdgeInsets.fromLTRB(14, 10, 14, bottomSafe + 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              if (pins.length > 1) ...<Widget>[
+                SizedBox(
+                  height: 36,
+                  child: ListView.separated(
+                    key: const Key('map_merchant_switcher_strip'),
+                    scrollDirection: Axis.horizontal,
+                    itemCount: pins.length,
+                    separatorBuilder: (_, __) => const SizedBox(width: 8),
+                    itemBuilder: (BuildContext ctx, int idx) {
+                      final MerchantMapPinModel pin = pins[idx];
+                      final bool active = pin.id == selectedPin.id;
+                      return Material(
+                        color: active
+                            ? KijijiTokens.surfaceEspresso
+                            : (pin.verifiedByCommunity
+                                ? KijijiTokens.surfaceCardWhite
+                                : KijijiTokens.surfaceEditorialTint),
+                        borderRadius: BorderRadius.circular(999),
+                        child: InkWell(
+                          key: Key('map_merchant_chip_${pin.id}'),
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () => _selectPin(pin),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 7,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                KijijiStiftIcon(
+                                  StiftIconId.location,
+                                  size: 13,
+                                  color: active
+                                      ? KijijiTokens.surfaceSunGold
+                                      : (pin.verifiedByCommunity
+                                          ? KijijiTokens.accentBitcoin
+                                          : KijijiTokens.inkMuted),
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  pin.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                    color: active
+                                        ? const Color(0xFFFFFFFF)
+                                        : KijijiTokens.inkPrimary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+              _buildSelectedMerchantCard(selectedPin),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Marker _buildMarker({
+    required MerchantMapPinModel pin,
+    required bool isSelected,
+  }) {
+    final bool hasDiscount = pin.activeDiscountBadge != null &&
+        pin.activeDiscountBadge!.trim().isNotEmpty;
+    final Color bgColor;
+    final Color iconColor;
+    final Color borderColor;
+    final double circleSize;
+
+    if (isSelected) {
+      bgColor = KijijiTokens.surfaceEspresso;
+      iconColor = KijijiTokens.surfaceSunGold;
+      borderColor = const Color(0xFFFFFFFF);
+      circleSize = 44;
+    } else if (pin.verifiedByCommunity) {
+      bgColor = KijijiTokens.surfaceSunGold;
+      iconColor = KijijiTokens.surfaceEspresso;
+      borderColor = const Color(0xFFFFFFFF);
+      circleSize = 40;
+    } else {
+      bgColor = KijijiTokens.surfacePaper;
+      iconColor = KijijiTokens.inkSecondary;
+      borderColor = KijijiTokens.surfaceCappuccino;
+      circleSize = 38;
+    }
+
+    return Marker(
+      point: LatLng(pin.lat, pin.lon),
+      width: 52,
+      height: 52,
+      alignment: Alignment.center,
+      child: Semantics(
+        button: true,
+        selected: isSelected,
+        label: pin.verifiedByCommunity
+            ? '${pin.name}, Verified Community Shop'
+            : '${pin.name}, Regional BTCMap unverified listing',
+        child: GestureDetector(
+          key: Key('map_pin_${pin.id}'),
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _selectPin(pin),
+          child: SizedBox(
+            width: 52,
+            height: 52,
+            child: Stack(
+              alignment: Alignment.center,
+              children: <Widget>[
+                Container(
+                  width: circleSize,
+                  height: circleSize,
+                  decoration: BoxDecoration(
+                    color: bgColor,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: borderColor,
+                      width: isSelected ? 2.5 : 2.0,
+                    ),
+                    boxShadow: KijijiTokens.medallionShadow,
+                  ),
+                  child: KijijiStiftIcon(
+                    StiftIconId.location,
+                    size: isSelected ? 22 : 19,
+                    color: iconColor,
+                  ),
+                ),
+                if (hasDiscount)
+                  PositionedDirectional(
+                    top: 4,
+                    end: 4,
+                    child: Container(
+                      key: Key('map_pin_discount_dot_${pin.id}'),
+                      width: 12,
+                      height: 12,
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.accentBitcoin,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: const Color(0xFFFFFFFF),
+                          width: 1.5,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMapControlButton({
+    required Key key,
+    required String tooltip,
+    required VoidCallback onPressed,
+    required Widget child,
+  }) {
+    return Material(
+      color: KijijiTokens.surfaceCardWhite,
+      shape: const CircleBorder(),
+      elevation: 0,
+      child: Container(
+        decoration: const BoxDecoration(
+          shape: BoxShape.circle,
+          boxShadow: KijijiTokens.cardShadow,
+        ),
+        child: SizedBox(
+          width: 44,
+          height: 44,
+          child: IconButton(
+            key: key,
+            tooltip: tooltip,
+            padding: EdgeInsets.zero,
+            onPressed: onPressed,
+            icon: Center(child: child),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTrustBadge({
+    Key? key,
+    required bool verifiedByCommunity,
+  }) {
+    if (verifiedByCommunity) {
+      return Container(
+        key: key,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: KijijiTokens.surfaceSunGold,
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: const Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            KijijiStiftIcon(
+              StiftIconId.verified,
+              size: 12,
+              color: KijijiTokens.surfaceEspresso,
+            ),
+            SizedBox(width: 4),
+            Flexible(
+              child: Text(
+                'Verified Community Shop',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w800,
+                  color: KijijiTokens.inkPrimary,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      key: key,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfacePaper,
+        border: Border.all(color: KijijiTokens.surfaceCappuccino, width: 1),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: const Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          KijijiStiftIcon(
+            StiftIconId.globe,
+            size: 12,
+            color: KijijiTokens.inkSecondary,
+          ),
+          SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              'Regional BTCMap · Unverified',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w800,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSelectedMerchantCard(MerchantMapPinModel pin) {
+    final bool hasDiscount = pin.activeDiscountBadge != null &&
+        pin.activeDiscountBadge!.trim().isNotEmpty;
+    final bool canViewShop = pin.verifiedByCommunity &&
+        pin.merchantPubkey != null &&
+        widget.onOpenMerchantProfile != null;
+    final bool canPayShop =
+        pin.verifiedByCommunity && widget.onPayMerchant != null;
+
+    final Widget avatarFallback = Center(
+      child: Text(
+        _initialsFor(pin.name),
+        style: TextStyle(
+          fontSize: 13.5,
+          fontWeight: FontWeight.w800,
+          color: pin.verifiedByCommunity
+              ? KijijiTokens.surfaceEspresso
+              : KijijiTokens.inkSecondary,
+        ),
+      ),
+    );
+
+    return Container(
+      key: const Key('map_selected_merchant_card'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfaceCardWhite,
+        borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+        boxShadow: KijijiTokens.cardShadow,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: pin.verifiedByCommunity
+                      ? KijijiTokens.surfaceSunGold
+                      : KijijiTokens.surfacePaper,
+                  shape: BoxShape.circle,
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: pin.avatarUrl != null
+                    ? Image.network(
+                        pin.avatarUrl!,
+                        width: 44,
+                        height: 44,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => avatarFallback,
+                      )
+                    : avatarFallback,
+              ),
+              const SizedBox(width: 11),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      pin.name,
+                      key: const Key('map_selected_merchant_name'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        _buildTrustBadge(
+                          key: const Key('map_selected_merchant_trust_badge'),
+                          verifiedByCommunity: pin.verifiedByCommunity,
+                        ),
+                        if (hasDiscount)
+                          Container(
+                            key: const Key('map_selected_merchant_discount'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: KijijiTokens.accentBitcoin.withAlpha(32),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              pin.activeDiscountBadge!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w800,
+                                color: KijijiTokens.inkPrimary,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      pin.specialty,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: KijijiTokens.inkSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Row(
+                      children: <Widget>[
+                        const KijijiStiftIcon(
+                          StiftIconId.location,
+                          size: 13,
+                          color: KijijiTokens.inkMuted,
+                        ),
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: Text(
+                            pin.neighborhood,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkMuted,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (canViewShop || canPayShop) ...<Widget>[
+            const SizedBox(height: 12),
+            Row(
+              children: <Widget>[
+                if (canViewShop)
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      key: const Key('map_selected_view_shop_btn'),
+                      onPressed: () => _handleOpenShop(pin),
+                      icon: const KijijiStiftIcon(
+                        StiftIconId.marketStall,
+                        size: 15,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                      label: const Text(
+                        'View Shop',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                if (canViewShop && canPayShop) const SizedBox(width: 8),
+                if (canPayShop)
+                  Expanded(
+                    child: FilledButton.icon(
+                      key: const Key('map_selected_pay_btn'),
+                      onPressed: () => _handlePayShop(pin),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: KijijiTokens.accentBitcoin,
+                        foregroundColor: KijijiTokens.surfaceEspresso,
+                      ),
+                      icon: const KijijiStiftIcon(
+                        StiftIconId.bolt,
+                        size: 15,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                      label: const Text(
+                        'Pay Now',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ] else if (!pin.verifiedByCommunity) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              key: const Key('map_regional_unverified_notice'),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: KijijiTokens.surfaceEditorialTint,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Text(
+                'External BTCMap listing · Not verified by this community.',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: KijijiTokens.inkSecondary,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}

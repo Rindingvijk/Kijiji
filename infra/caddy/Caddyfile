@@ -23,6 +23,22 @@
 		-Server
 	}
 
+	# Omit/redact query strings on `/admin/osm-callback` in Caddy access logs (`SEC-ADR07-02`)
+	@osm_callback_no_log {
+		path /admin/osm-callback /admin/osm-callback/*
+	}
+	log_skip @osm_callback_no_log
+
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>uri_query delete
+				request>uri regexp "(?i)/admin/osm-callback\\?[^\\s\"'<>]+" "/admin/osm-callback?<REDACTED_OAUTH_CALLBACK>"
+			}
+		}
+	}
+
 	# Hard-block external access to internal probes, metrics & Blossom routes
 	# (Blossom MUST be served strictly from the isolated media origin `{$PCA_MEDIA_HOST}`.)
 	@blocked_internal {
@@ -42,6 +58,38 @@
 		root * /srv/web
 		try_files {path} /index.html
 		file_server
+	}
+
+	# Privacy-First BBox OSM Raster Tile Proxy (`ADR-0007`): GET/HEAD only, empty query, canonical integer z=10..17
+	@tile_bad_method {
+		path /tiles /tiles/*
+		not method GET HEAD
+	}
+	handle @tile_bad_method {
+		respond 405
+	}
+
+	@tile_bad_query {
+		path /tiles /tiles/*
+		expression {http.request.uri.query} != ""
+	}
+	handle @tile_bad_query {
+		respond 400
+	}
+
+	@tile_routes {
+		method GET HEAD
+		path_regexp tile ^/tiles/(1[0-7])/(0|[1-9][0-9]{0,5})/(0|[1-9][0-9]{0,5})\.png$
+	}
+	handle @tile_routes {
+		header {
+			Cross-Origin-Resource-Policy "same-origin"
+			X-Content-Type-Options "nosniff"
+		}
+		reverse_proxy relay-server:8080 {
+			header_up -Cookie
+			header_up -Authorization
+		}
 	}
 
 	# Nostr NIP-11 (`GET /`), WebSocket (`/` and `/ws`), NIP-05, Mode A LNURL-Pay & Relay REST APIs
@@ -81,9 +129,9 @@
 		-Server
 	}
 
-	# Hard-block non-Blossom relay, API, Web Companion, probe, and metrics paths
+	# Hard-block non-Blossom relay, API, tile proxy, Web Companion, probe, and metrics paths
 	@blocked_media_routes {
-		path / /ws /ws/* /api /api/* /health /health/* /healthz /healthz/* /readyz /readyz/* /metrics /metrics/* /app /app/* /.well-known/*
+		path / /ws /ws/* /api /api/* /tiles /tiles/* /health /health/* /healthz /healthz/* /readyz /readyz/* /metrics /metrics/* /app /app/* /.well-known/*
 	}
 	handle @blocked_media_routes {
 		respond 404

@@ -346,3 +346,16 @@ pub trait AiAssistantPort: Send + Sync {
         request: &AiAssistantRequest,
     ) -> Result<AiAssistantResponse, DomainError>;
 }
+
+/// Privacy-First OSM Raster Tile Proxy Upstream Port (`ADR-0007` §4.2, `QA-ADR07-02`).
+/// Strictly fetches bounded (`<= 256 KiB`) PNG tile bytes from a pinned HTTPS port-443 upstream
+/// (`0` `reqwest`, `max_redirects = 0`, identifying `User-Agent`, stripped client headers).
+pub trait TileUpstreamPort: Send + Sync {
+    fn fetch_tile_png(
+        &self,
+        z: u8,
+        x: u32,
+        y: u32,
+        trace_id: &str,
+    ) -> Result<Vec<u8>, DomainError>;
+}

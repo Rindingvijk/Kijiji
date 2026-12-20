@@ -1184,6 +1184,20 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   String? get activeBlossomOriginUrl => _activeBlossomOriginUrl();
 
   @override
+  String? get activeRelayHost {
+    if (!isLiveCommunityMode) {
+      return _contentDelegate.activeRelayHost;
+    }
+    final String rawRelay = (_cachedActiveCommunity?.relayUrl ?? '').trim();
+    if (rawRelay.isEmpty) return null;
+    final Uri? uri = Uri.tryParse(rawRelay);
+    final String host = uri?.host.trim().toLowerCase() ?? '';
+    return host.isNotEmpty && AppRuntimeFacade.isValidPublicFqdn(host)
+        ? host
+        : null;
+  }
+
+  @override
   String get activeShopPubkey =>
       _provisionedShopPubkey ??
       _provisionedPubkey ??
@@ -3518,6 +3532,22 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
     return List<MarketMerchantItem>.unmodifiable(liveMerchants);
   }
+
+  @override
+  List<MarketMerchantItem> loadRegionalMapMerchants() => isLiveCommunityMode
+      ? const <MarketMerchantItem>[]
+      : _contentDelegate.loadRegionalMapMerchants();
+
+  @override
+  List<MarketMerchantItem> loadAllMapMerchants() => <MarketMerchantItem>[
+        ...loadMarketMerchants(),
+        ...loadRegionalMapMerchants(),
+      ];
+
+  @override
+  CommunityMapConfig? loadCommunityMapConfig() => isLiveCommunityMode
+      ? null
+      : _contentDelegate.loadCommunityMapConfig();
 
   @override
   List<ClassroomTrackItem> loadClassroomTracks() => isLiveCommunityMode

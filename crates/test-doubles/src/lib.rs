@@ -13,7 +13,7 @@ use core_ports::{
     AiAssistantPort, AiAssistantRequest, AiAssistantResponse, BlindWakeFrame, BlobDescriptor,
     ClockPort, EntropyPort, LnurlHttpClientPort, LnurlHttpResponse, LocalPersistencePort,
     MediaBlobPort, MediaScanVerdict, ModerationSafetyPort, PaymentReceipt, PrinterFaultKind,
-    PushNotificationPort, ReceiptPrinterPort, WalletPaymentPort,
+    PushNotificationPort, ReceiptPrinterPort, TileUpstreamPort, WalletPaymentPort,
 };
 use core_protocol_engine::{
     channel_acl::{
@@ -41,8 +41,8 @@ use core_types::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// 1. Deterministic `VirtualClock` implementing `ClockPort` (zero real sleeps).
 pub struct VirtualClock {
@@ -1723,5 +1723,213 @@ mod receipt_printer_double_tests {
         printer.set_fault(None);
         printer.print_escpos(b"\x1B@receipt", "t-ok").unwrap();
         assert_eq!(printer.printed_payloads(), vec![b"\x1B@receipt".to_vec()]);
+    }
+}
+
+/// Canonical 67-byte 1x1 transparent PNG (genuine PNG signature + IHDR + IDAT + IEND)
+/// for deterministic offline map tile tests (`ADR-0007` §4.5, `QA-ADR07-02`).
+pub const VALID_1X1_TRANSPARENT_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG magic
+    0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR length + type
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // 1x1
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, // RGBA8 + CRC
+    0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, // IDAT length + type
+    0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, // zlib stream
+    0x0D, 0x0A, 0x2D, 0xB4, // IDAT CRC
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, // IEND length + type
+    0xAE, 0x42, 0x60, 0x82, // IEND CRC
+];
+
+type TileBeforeFetchHook = Arc<dyn Fn(u8, u32, u32) + Send + Sync>;
+type TileOverridesMap = BTreeMap<(u8, u32, u32), Result<Vec<u8>, DomainError>>;
+
+/// Deterministic offline double for [`TileUpstreamPort`] (`ADR-0007` §4.5, `QA-ADR07-02`).
+/// Supports an injectable zero-sleep barrier hook (e.g., driven by `tokio::sync::Notify` in
+/// async single-flight coalescing tests), per-tile overrides, invalid/oversized payload injection,
+/// HTTP 429 `Retry-After` simulation, and atomic fetch/in-flight telemetry counters.
+pub struct MockTileUpstreamClient {
+    default_bytes: Mutex<Vec<u8>>,
+    default_error: Mutex<Option<DomainError>>,
+    per_tile_overrides: Mutex<TileOverridesMap>,
+    before_fetch_hook: Mutex<Option<TileBeforeFetchHook>>,
+    fetch_count: AtomicUsize,
+    in_flight_count: AtomicUsize,
+    fetched_coords: Mutex<Vec<(u8, u32, u32)>>,
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Default for MockTileUpstreamClient {
+    fn default() -> Self {
+        Self::new_valid_1x1_png()
+    }
+}
+
+impl MockTileUpstreamClient {
+    #[must_use]
+    pub fn new_valid_1x1_png() -> Self {
+        Self::new_with_bytes(VALID_1X1_TRANSPARENT_PNG.to_vec())
+    }
+
+    #[must_use]
+    pub fn new_with_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            default_bytes: Mutex::new(bytes),
+            default_error: Mutex::new(None),
+            per_tile_overrides: Mutex::new(BTreeMap::new()),
+            before_fetch_hook: Mutex::new(None),
+            fetch_count: AtomicUsize::new(0),
+            in_flight_count: AtomicUsize::new(0),
+            fetched_coords: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Injects a deterministic barrier callback invoked on every upstream fetch (e.g., backed by
+    /// `tokio::sync::Notify` in `relay-server` tests to prove 20->1 coalescing with 0 sleeps).
+    #[must_use]
+    pub fn with_before_fetch_hook(self, hook: TileBeforeFetchHook) -> Self {
+        if let Ok(mut g) = self.before_fetch_hook.lock() {
+            *g = Some(hook);
+        }
+        self
+    }
+
+    pub fn set_before_fetch_hook(&self, hook: Option<TileBeforeFetchHook>) {
+        if let Ok(mut g) = self.before_fetch_hook.lock() {
+            *g = hook;
+        }
+    }
+
+    pub fn set_response_bytes(&self, bytes: Vec<u8>) {
+        if let Ok(mut g) = self.default_bytes.lock() {
+            *g = bytes;
+        }
+        if let Ok(mut e) = self.default_error.lock() {
+            *e = None;
+        }
+    }
+
+    pub fn set_error(&self, err: Option<DomainError>) {
+        if let Ok(mut g) = self.default_error.lock() {
+            *g = err;
+        }
+    }
+
+    pub fn set_retry_after_429(&self, retry_after_secs: u64) {
+        self.set_error(Some(
+            DomainError::new(
+                ErrorCode::RelayRateLimited,
+                "test-doubles::tile_upstream",
+                "mock-429",
+            )
+            .with_detail(format!("retry_after={retry_after_secs}")),
+        ));
+    }
+
+    pub fn set_response_for_tile(
+        &self,
+        coord: (u8, u32, u32),
+        response: Result<Vec<u8>, DomainError>,
+    ) {
+        if let Ok(mut g) = self.per_tile_overrides.lock() {
+            g.insert(coord, response);
+        }
+    }
+
+    #[must_use]
+    pub fn fetch_count(&self) -> usize {
+        self.fetch_count.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight_count.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn fetched_coords(&self) -> Vec<(u8, u32, u32)> {
+        self.fetched_coords
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl TileUpstreamPort for MockTileUpstreamClient {
+    fn fetch_tile_png(
+        &self,
+        z: u8,
+        x: u32,
+        y: u32,
+        trace_id: &str,
+    ) -> Result<Vec<u8>, DomainError> {
+        self.fetch_count.fetch_add(1, Ordering::SeqCst);
+        self.in_flight_count.fetch_add(1, Ordering::SeqCst);
+        let _guard = InFlightGuard(&self.in_flight_count);
+        if let Ok(mut coords) = self.fetched_coords.lock() {
+            coords.push((z, x, y));
+        }
+
+        let hook = self.before_fetch_hook.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = hook {
+            cb(z, x, y);
+        }
+
+        if let Some(override_res) = self
+            .per_tile_overrides
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&(z, x, y)).cloned())
+        {
+            return override_res;
+        }
+
+        if let Some(err) = self.default_error.lock().ok().and_then(|g| g.clone()) {
+            let mut mapped = DomainError::new(err.code, err.module_boundary, trace_id);
+            if let Some(detail) = err.safe_detail {
+                mapped = mapped.with_detail(detail);
+            }
+            return Err(mapped);
+        }
+
+        Ok(self
+            .default_bytes
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| VALID_1X1_TRANSPARENT_PNG.to_vec()))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tile_upstream_double_tests {
+    use super::*;
+
+    #[test]
+    fn mock_tile_upstream_records_coords_supports_hook_and_429_retry_after() {
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let hook_hits_c = hook_hits.clone();
+        let mock = MockTileUpstreamClient::new_valid_1x1_png().with_before_fetch_hook(Arc::new(
+            move |_z, _x, _y| {
+                hook_hits_c.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+        let png = mock.fetch_tile_png(15, 19732, 16503, "t-1").unwrap();
+        assert_eq!(png.len(), 67);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(mock.fetch_count(), 1);
+        assert_eq!(mock.in_flight_count(), 0);
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.fetched_coords(), vec![(15, 19732, 16503)]);
+
+        mock.set_retry_after_429(120);
+        let err = mock.fetch_tile_png(15, 19732, 16503, "t-2").unwrap_err();
+        assert_eq!(err.code, ErrorCode::RelayRateLimited);
+        assert_eq!(err.safe_detail.as_deref(), Some("retry_after=120"));
     }
 }

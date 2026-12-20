@@ -670,6 +670,54 @@ class MarketListingPublishResult {
   final String? traceId;
 }
 
+/// Community interactive map bounds & tile-proxy configuration (`ADR-0007`).
+///
+/// Strictly omits any server-supplied `tile_url_template` (`SEC-ADR07-01`);
+/// clients construct tile URLs locally from [tileProxyEnabled] + pinned origin
+/// + hardcoded `/tiles/{z}/{x}/{y}.png`.
+class CommunityMapConfig {
+  const CommunityMapConfig({
+    this.tileProxyEnabled = false,
+    required this.centerLat,
+    required this.centerLon,
+    this.defaultZoom = 14.5,
+    this.minZoom = 10.0,
+    this.maxZoom = 17.0,
+    required this.southLat,
+    required this.westLon,
+    required this.northLat,
+    required this.eastLon,
+  });
+
+  final bool tileProxyEnabled;
+  final double centerLat;
+  final double centerLon;
+  final double defaultZoom;
+  final double minZoom;
+  final double maxZoom;
+  final double southLat;
+  final double westLon;
+  final double northLat;
+  final double eastLon;
+
+  bool get hasValidBounds =>
+      centerLat.isFinite &&
+      centerLon.isFinite &&
+      southLat.isFinite &&
+      westLon.isFinite &&
+      northLat.isFinite &&
+      eastLon.isFinite &&
+      southLat >= -85.0511 &&
+      northLat <= 85.0511 &&
+      southLat < northLat &&
+      westLon >= -180.0 &&
+      eastLon <= 180.0 &&
+      westLon < eastLon &&
+      minZoom >= 10.0 &&
+      maxZoom <= 17.0 &&
+      minZoom <= maxZoom;
+}
+
 class MarketMerchantItem {
   const MarketMerchantItem({
     required this.id,
@@ -681,7 +729,9 @@ class MarketMerchantItem {
     this.merchantPubkey,
     this.avatarUrl,
     this.activeDiscountBadge,
-    this.osmMapUrl,
+    this.lat,
+    this.lon,
+    this.verifiedByCommunity = true,
     this.hasPublicMapPin = false,
     this.productCount = 0,
   });
@@ -695,9 +745,22 @@ class MarketMerchantItem {
   final String? merchantPubkey;
   final String? avatarUrl;
   final String? activeDiscountBadge;
-  final String? osmMapUrl;
+  final double? lat;
+  final double? lon;
+  final bool verifiedByCommunity;
   final bool hasPublicMapPin;
   final int productCount;
+
+  /// True when public storefront coordinates are finite and within Web Mercator bounds.
+  bool get hasValidCoordinates =>
+      lat != null &&
+      lon != null &&
+      lat!.isFinite &&
+      lon!.isFinite &&
+      lat! >= -85.0511 &&
+      lat! <= 85.0511 &&
+      lon! >= -180.0 &&
+      lon! <= 180.0;
 }
 
 class ClassroomTrackItem {

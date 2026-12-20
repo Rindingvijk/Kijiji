@@ -12,6 +12,7 @@ use core_types::{DirectoryCard7Fields, ErrorCode};
 use relay_server::{
     admission::{parse_issue_invite_cli, run_issue_invite},
     db::{init_relay_db_pool, validate_database_url_policy},
+    map_tiles::{RelayMapConfig, UnavailableTileUpstream},
     startup_preflight::{
         parse_feature_flags_env_config, parse_lnurl_env_config, parse_metrics_bind_addr,
         parse_trusted_proxy_ip, RelayServerConfig,
@@ -362,6 +363,18 @@ async fn main() -> ExitCode {
         }
     };
 
+    // ADR-0007 Slice 1: Fail closed pre-DB & pre-bind on invalid FF_MAP_* / PCA_MAP_BBOX / PCA_TILE_* (zero raw echo!)
+    let map_config = match RelayMapConfig::from_env_lookup(get_env_fail_closed, "boot") {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            emit_boot_error(
+                e.code,
+                "invalid ADR-0007 map tile proxy / PCA_MAP_BBOX configuration (fail-closed pre-bind exit)",
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
     let cfg = RelayServerConfig {
         community_slug: env::var("PCA_COMMUNITY_SLUG").unwrap_or_default(),
         boot: RelayBootConfig {
@@ -402,7 +415,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let state = match RelayAppState::try_new_with_ops(
+    let state = match RelayAppState::try_new_with_ops_and_map(
         pool.clone(),
         cfg,
         feature_flags,
@@ -410,6 +423,8 @@ async fn main() -> ExitCode {
         Arc::new(RedactionGate::new()),
         Arc::new(SystemClock),
         Arc::new(OsCsprngEntropy),
+        map_config,
+        Arc::new(UnavailableTileUpstream),
         "boot",
     )
     .await

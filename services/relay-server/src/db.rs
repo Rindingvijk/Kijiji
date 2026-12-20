@@ -28,6 +28,8 @@ const SQLITE_SLICE5_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_sqlite/0002_handles_profiles_and_zaps.sql");
 const SQLITE_SLICE22B_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_sqlite/0003_admission_invites.sql");
+const SQLITE_ADR07_STOREFRONTS_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/relay_sqlite/0004_merchant_storefronts.sql");
 
 const PG_INITIAL_SCHEMA_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0001_initial_schema.sql");
@@ -35,6 +37,8 @@ const PG_SLICE5_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0002_handles_profiles_and_zaps.sql");
 const PG_SLICE22B_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0003_admission_invites.sql");
+const PG_ADR07_STOREFRONTS_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/relay_postgres/0004_merchant_storefronts.sql");
 
 const POSTGRES_MAX_CONNECTIONS: u32 = 16;
 const POSTGRES_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1530,10 +1534,25 @@ pub async fn init_sqlite_pool(database_url: &str) -> Result<SqlitePool, DomainEr
             .with_detail("failed applying relay_sqlite migration 0003")
         })?;
     }
+
+    for raw_stmt in SQLITE_ADR07_STOREFRONTS_MIGRATION_SQL.split(';') {
+        let stmt = strip_leading_sql_comments(raw_stmt);
+        if stmt.is_empty() || stmt.to_ascii_uppercase().starts_with("PRAGMA ") {
+            continue;
+        }
+        sqlx::query(stmt).execute(&pool).await.map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "relay-server::sqlite",
+                "init-schema-0004",
+            )
+            .with_detail("failed applying relay_sqlite migration 0004")
+        })?;
+    }
     Ok(pool)
 }
 
-/// Idempotently applies PostgreSQL `0001`, `0002`, and `0003` forward migrations using `sqlx::raw_sql`
+/// Idempotently applies PostgreSQL `0001`..`0004` forward migrations using `sqlx::raw_sql`
 /// (PostgreSQL simple-query protocol). Never echoes SQL errors or DSN details.
 pub async fn apply_postgres_migrations(pool: &PgPool, trace_id: &str) -> Result<(), DomainError> {
     sqlx::raw_sql(PG_INITIAL_SCHEMA_SQL)
@@ -1570,6 +1589,18 @@ pub async fn apply_postgres_migrations(pool: &PgPool, trace_id: &str) -> Result<
                 trace_id,
             )
             .with_detail("failed applying relay_postgres migration 0003")
+        })?;
+
+    sqlx::raw_sql(PG_ADR07_STOREFRONTS_MIGRATION_SQL)
+        .execute(pool)
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "relay-server::postgres",
+                trace_id,
+            )
+            .with_detail("failed applying relay_postgres migration 0004")
         })?;
 
     Ok(())

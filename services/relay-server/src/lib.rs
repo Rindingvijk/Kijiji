@@ -14,6 +14,8 @@
 pub mod admission;
 pub mod db;
 pub mod live_revocation;
+pub mod map_merchants;
+pub mod map_tiles;
 pub mod sovereign_export;
 pub mod startup_preflight;
 pub mod tombstone_ledger;

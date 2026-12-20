@@ -298,6 +298,11 @@ abstract class AppRuntimeFacade {
   /// origin-pinned (`SEC-B1-02`, `SEC-B1-04`).
   String? get activeBlossomOriginUrl => null;
 
+  /// Active community's validated public FQDN relay host (for example
+  /// `relay.community.example`), used for strictly local client-side map tile
+  /// URL construction (`ADR-0007`, `SEC-ADR07-01`).
+  String? get activeRelayHost => null;
+
   /// Single swappable platform LNURL domain hydrated from Rust runtime snapshots
   /// (`DEFAULT_PLATFORM_LNURL_DOMAIN`, `INV-M23-06`).
   String get platformLnurlDomain;
@@ -603,6 +608,13 @@ abstract class AppRuntimeFacade {
     bool hasTenPercentDeal = false,
   });
   List<MarketMerchantItem> loadMarketMerchants();
+  List<MarketMerchantItem> loadRegionalMapMerchants() =>
+      const <MarketMerchantItem>[];
+  List<MarketMerchantItem> loadAllMapMerchants() => <MarketMerchantItem>[
+        ...loadMarketMerchants(),
+        ...loadRegionalMapMerchants(),
+      ];
+  CommunityMapConfig? loadCommunityMapConfig() => null;
   List<ClassroomTrackItem> loadClassroomTracks();
   void markClassroomLessonCompleted(String lessonId);
 
@@ -1410,12 +1422,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     int quickZapDefaultSats = defaultQuickZapSats,
     String bitcoinNetwork = 'mainnet',
     List<String>? initialMarketCategories,
+    CommunityMapConfig? mapConfigOverride,
   })  : _isLiveCommunityMode = isLiveCommunityMode,
         _platformLnurlDomain = platformLnurlDomain,
         _hasShopVault = hasShopVault ?? isMerchantOrStaff,
         _bitcoinNetwork = bitcoinNetwork,
         _preferredCurrencyOverride = preferredCurrencyOverride,
         _quickZapDefaultSats = quickZapDefaultSats,
+        _mapConfigOverride = mapConfigOverride,
         _webGuard = WebCompanionSecurityGuard(isWebSurface: isWebSurface),
         _configuredSpendPin = configuredSpendPin,
         _accountProvisioned = configuredSpendPin != null,
@@ -1712,6 +1726,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final String _platformLnurlDomain;
   final bool _hasShopVault;
   final String _bitcoinNetwork;
+  final CommunityMapConfig? _mapConfigOverride;
   ProfileSlot _activeWalletSlot = ProfileSlot.personal;
   String? _preferredCurrencyOverride;
   int _quickZapDefaultSats;
@@ -4295,12 +4310,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
             _shopProfile.neighborhoodLabel ?? 'Community Center · Stall #4',
         acceptsSpark: true,
         verified: true,
+        verifiedByCommunity: true,
         avatarUrl: AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
           _shopProfile.pictureUrl,
           allowedBlossomOriginUrl: activeBlossomOriginUrl,
         ),
         activeDiscountBadge: discountForPubkey(activeShopPubkey),
-        osmMapUrl: 'https://btcmap.org/map#15/-1.2864/36.8172',
+        lat: -1.1462,
+        lon: 36.9605,
         hasPublicMapPin: true,
         productCount: countForPubkey(activeShopPubkey),
       ),
@@ -4312,8 +4329,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         neighborhood: 'Market Square Road',
         acceptsSpark: true,
         verified: true,
+        verifiedByCommunity: true,
         activeDiscountBadge: discountForPubkey(danielPubkey),
-        osmMapUrl: 'https://btcmap.org/map#15/-1.2870/36.8185',
+        lat: -1.1445,
+        lon: 36.9632,
         hasPublicMapPin: true,
         productCount: countForPubkey(danielPubkey),
       ),
@@ -4325,12 +4344,64 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         neighborhood: 'Craft Annex',
         acceptsSpark: true,
         verified: true,
+        verifiedByCommunity: true,
         activeDiscountBadge: discountForPubkey(tailorsPubkey),
-        osmMapUrl: 'https://btcmap.org/map#15/-1.2852/36.8160',
+        lat: -1.1484,
+        lon: 36.9576,
         hasPublicMapPin: true,
         productCount: countForPubkey(tailorsPubkey),
       ),
     ];
+  }
+
+  @override
+  List<MarketMerchantItem> loadRegionalMapMerchants() {
+    if (_isLiveCommunityMode) {
+      return const <MarketMerchantItem>[];
+    }
+    return const <MarketMerchantItem>[
+      MarketMerchantItem(
+        id: 'btcmap_ruiru_1',
+        name: 'Ruiru Bitcoin Roastery',
+        specialty: 'Coffee, Pastries & Lightning Wi-Fi',
+        neighborhood: 'Ruiru-Kimbo Bypass',
+        acceptsSpark: false,
+        verified: false,
+        verifiedByCommunity: false,
+        lat: -1.1498,
+        lon: 36.9648,
+        hasPublicMapPin: true,
+        productCount: 0,
+      ),
+    ];
+  }
+
+  @override
+  List<MarketMerchantItem> loadAllMapMerchants() => <MarketMerchantItem>[
+        ...loadMarketMerchants(),
+        ...loadRegionalMapMerchants(),
+      ];
+
+  @override
+  CommunityMapConfig? loadCommunityMapConfig() {
+    if (_mapConfigOverride != null) {
+      return _mapConfigOverride;
+    }
+    if (_isLiveCommunityMode) {
+      return null;
+    }
+    return const CommunityMapConfig(
+      tileProxyEnabled: true,
+      centerLat: -1.1462,
+      centerLon: 36.9605,
+      defaultZoom: 14.5,
+      minZoom: 10.0,
+      maxZoom: 17.0,
+      southLat: -1.19,
+      westLon: 36.91,
+      northLat: -1.10,
+      eastLon: 37.01,
+    );
   }
 
   @override
@@ -5334,6 +5405,25 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       return null;
     }
     return _deriveFakeBlossomOriginForCommunity(active);
+  }
+
+  @override
+  String? get activeRelayHost {
+    final String syncedRelay = _syncStatus.activeRelayUrl.trim();
+    if (syncedRelay.isNotEmpty) {
+      final Uri? uri = Uri.tryParse(syncedRelay);
+      final String host = uri?.host.trim().toLowerCase() ?? '';
+      if (host.isNotEmpty && AppRuntimeFacade.isValidPublicFqdn(host)) {
+        return host;
+      }
+    }
+    final CommunitySummaryModel active = loadActiveCommunity();
+    if (!active.isJoined) return null;
+    final Uri? uri = Uri.tryParse(active.relayUrl.trim());
+    final String host = uri?.host.trim().toLowerCase() ?? '';
+    return host.isNotEmpty && AppRuntimeFacade.isValidPublicFqdn(host)
+        ? host
+        : null;
   }
 
   @override

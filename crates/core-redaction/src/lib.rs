@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub const REDACTED_TOKEN: &str = "<REDACTED_R3_3>";
+pub const REDACTED_OAUTH_CALLBACK_URI: &str = "/admin/osm-callback?<REDACTED_OAUTH_CALLBACK>";
 
 /// Canonical 16 Pillar R3.3 Deny-List Classes (`INT-07`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,6 +89,15 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "master_storage_key",
             "master_storage_key_hex",
             "storage_wrap_key",
+            "osm_access_token",
+            "osm_refresh_token",
+            "osm_oauth_code",
+            "osm_oauth_state",
+            "osm_code_verifier",
+            "osm_client_secret",
+            "pca_osm_token_encryption_key_hex",
+            "token_ciphertext_b64",
+            "token_nonce_b64",
         ],
     ) || k == "msk"
         || k.ends_with("_msk")
@@ -172,6 +182,12 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "gps_lon",
             "geohash",
             "geo_coords",
+            "public_shop_lat",
+            "public_shop_lon",
+            "public_shop_lat_e5",
+            "public_shop_lon_e5",
+            "lat_e5",
+            "lon_e5",
         ],
     ) || k == "lat"
         || k == "lon"
@@ -247,18 +263,63 @@ fn matches_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 
+/// Linear-time, zero-ReDoS value-level URI scrubber for `/admin/osm-callback\?[^\s"'<>]+`
+/// -> `/admin/osm-callback?<REDACTED_OAUTH_CALLBACK>` (`ADR-0007` `SEC-ADR07-02`).
+/// Idempotent: already-scrubbed `/admin/osm-callback?<REDACTED_OAUTH_CALLBACK>` starts with `<`
+/// after `?`, so `[^\s"'<>]+` matches zero chars and does not re-trigger.
+#[must_use]
+pub fn scrub_osm_oauth_callback_uris(value: &str) -> (String, bool) {
+    const NEEDLE: &str = "/admin/osm-callback?";
+    let lower = value.to_ascii_lowercase();
+    let mut out = String::with_capacity(value.len());
+    let mut last_flushed = 0usize;
+    let mut search_from = 0usize;
+    let mut matched = false;
+
+    while let Some(rel) = lower[search_from..].find(NEEDLE) {
+        let pos = search_from + rel;
+        let query_start = pos + NEEDLE.len();
+        let mut query_end = query_start;
+        for (offset, ch) in value[query_start..].char_indices() {
+            if ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>') {
+                break;
+            }
+            query_end = query_start + offset + ch.len_utf8();
+        }
+        if query_end > query_start {
+            out.push_str(&value[last_flushed..pos]);
+            out.push_str(REDACTED_OAUTH_CALLBACK_URI);
+            last_flushed = query_end;
+            search_from = query_end;
+            matched = true;
+        } else {
+            search_from = query_start;
+        }
+    }
+
+    if !matched {
+        return (value.to_string(), false);
+    }
+    out.push_str(&value[last_flushed..]);
+    (out, true)
+}
+
 /// Scans free-text input against all 16 Pillar R3.3 value signatures (linear time, zero ReDoS).
 #[must_use]
 pub fn scrub_text_value(value: &str) -> ScrubOutcome {
-    let lower = value.to_ascii_lowercase();
+    let (uri_scrubbed, had_osm_callback_uri) = scrub_osm_oauth_callback_uris(value);
+    let scan_target = uri_scrubbed.as_str();
+    let lower = scan_target.to_ascii_lowercase();
     let mut matched = Vec::new();
+    let mut non_uri_match = false;
 
     // Class 16: NIP-47 NWC URI / secret
     if lower.contains("nostr+walletconnect://") || lower.contains("nwc_secret=") {
         push_unique(&mut matched, RedactionClass::Nip47NwcSecret);
+        non_uri_match = true;
     }
 
-    // Class 3: Nostr secret bech32 prefixes, Spend PIN / passphrase / MSK / raw 64-hex private key patterns
+    // Class 3: Nostr secret bech32 prefixes, Spend PIN / passphrase / MSK / OSM OAuth secrets / raw 64-hex private key patterns
     if lower.contains("nsec1")
         || lower.contains("ncryptsec1")
         || lower.contains("passphrase=")
@@ -269,9 +330,19 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_key_value_marker(&lower, "master_storage_key_hex")
         || contains_key_value_marker(&lower, "storage_wrap_key")
         || contains_key_value_marker(&lower, "msk")
+        || contains_key_value_marker(&lower, "osm_access_token")
+        || contains_key_value_marker(&lower, "osm_refresh_token")
+        || contains_key_value_marker(&lower, "osm_oauth_code")
+        || contains_key_value_marker(&lower, "osm_oauth_state")
+        || contains_key_value_marker(&lower, "osm_code_verifier")
+        || contains_key_value_marker(&lower, "osm_client_secret")
+        || contains_key_value_marker(&lower, "pca_osm_token_encryption_key_hex")
+        || contains_key_value_marker(&lower, "token_ciphertext_b64")
+        || contains_key_value_marker(&lower, "token_nonce_b64")
         || contains_secret_hex64(&lower)
     {
         push_unique(&mut matched, RedactionClass::NostrSecretOrPin);
+        non_uri_match = true;
     }
 
     // Class 5: BOLT11 invoices, preimages, payment memos, & NIP-57 zap request/receipt JSON (`SEC-P4S5-06`)
@@ -284,6 +355,7 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_json_kind(&lower, "9735")
     {
         push_unique(&mut matched, RedactionClass::Bolt11OrPreimageOrMemo);
+        non_uri_match = true;
     }
 
     // Class 6: LNURL bech32 strings & LUD-16 well-known endpoints (`SEC-P4S5-06`)
@@ -291,6 +363,7 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || lower.contains("/.well-known/lnurlp/")
     {
         push_unique(&mut matched, RedactionClass::LnurlSecret);
+        non_uri_match = true;
     }
 
     // Class 2: Spark key shares / recovery bundles
@@ -299,6 +372,7 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || lower.contains("spark1")
     {
         push_unique(&mut matched, RedactionClass::SparkKeyShareOrRecoveryBundle);
+        non_uri_match = true;
     }
 
     // Class 4: NIP-42 / NIP-98 / Blossom BUD-11 raw auth envelopes, headers & challenges (`SEC-M22-08`)
@@ -317,6 +391,7 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_key_value_marker(&lower, "challenge")
     {
         push_unique(&mut matched, RedactionClass::Nip42OrNip98Auth);
+        non_uri_match = true;
     }
 
     // Class 7: Invite / POS pairing URIs & raw pair_/del_/inv_/xfer_/pos_ tokens (`SEC-P4S4-03`, `SEC-P4S5-06`, `SEC-P4S6-SPEC-10`, `SEC-M22-08`)
@@ -333,6 +408,7 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_hex_prefixed_token(&lower, "pos_", 16)
     {
         push_unique(&mut matched, RedactionClass::InviteOrPosPairingCode);
+        non_uri_match = true;
     }
 
     // Class 8: Push device registration tokens
@@ -342,14 +418,22 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || lower.contains("push_token=")
     {
         push_unique(&mut matched, RedactionClass::PushDeviceToken);
+        non_uri_match = true;
     }
 
-    // Class 9: GPS coordinate URLs, raw decimal lat,lon pairs, or fine geohashes
+    // Class 9: GPS coordinate URLs, raw decimal lat,lon pairs, storefront coordinate keys, or fine geohashes
     if contains_gps_pattern(&lower)
         || lower.contains("geohash=")
         || lower.contains("[\"g\",")
+        || contains_key_value_marker(&lower, "public_shop_lat")
+        || contains_key_value_marker(&lower, "public_shop_lon")
+        || contains_key_value_marker(&lower, "public_shop_lat_e5")
+        || contains_key_value_marker(&lower, "public_shop_lon_e5")
+        || contains_key_value_marker(&lower, "lat_e5")
+        || contains_key_value_marker(&lower, "lon_e5")
     {
         push_unique(&mut matched, RedactionClass::GpsOrFineGeohash);
+        non_uri_match = true;
     }
 
     // Class 10: EXIF / IPTC / XMP markers
@@ -359,6 +443,7 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || lower.contains("iptc:")
     {
         push_unique(&mut matched, RedactionClass::MediaExifMetadata);
+        non_uri_match = true;
     }
 
     // Class 11: NIP-17/59 DM envelopes (kind 1059, kind 14, kind 13)
@@ -367,11 +452,13 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_json_kind(&lower, "13")
     {
         push_unique(&mut matched, RedactionClass::Nip17OrNip59Dm);
+        non_uri_match = true;
     }
 
     // Class 12: NIP-78 learner progress payloads
     if contains_json_kind(&lower, "30078") {
         push_unique(&mut matched, RedactionClass::Nip78LearnerProgress);
+        non_uri_match = true;
     }
 
     // Class 13: NIP-56 report rumor markers & blind HMAC bucket keys
@@ -380,19 +467,22 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || lower.contains("blind_hmac_secret=")
     {
         push_unique(&mut matched, RedactionClass::Nip56ReporterOrHmacKey);
+        non_uri_match = true;
     }
 
     // Class 14: Email addresses, international phone numbers, or NIP-05 lookup query strings (`SEC-P4S5-06`)
-    if contains_email(value)
-        || contains_phone_number(value)
+    if contains_email(scan_target)
+        || contains_phone_number(scan_target)
         || lower.contains("/.well-known/nostr.json?name=")
     {
         push_unique(&mut matched, RedactionClass::MemberPersonalPii);
+        non_uri_match = true;
     }
 
     // Class 15: IPv4 or IPv6 addresses
-    if contains_ip_address(value) {
+    if contains_ip_address(scan_target) {
         push_unique(&mut matched, RedactionClass::IpAddress);
+        non_uri_match = true;
     }
 
     // Class 1: BIP-39 12/24-word mnemonics (standalone OR embedded in longer messages, any case)
@@ -401,11 +491,22 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_embedded_bip39_mnemonic(&lower)
     {
         push_unique(&mut matched, RedactionClass::Bip39MnemonicOrSeed);
+        non_uri_match = true;
+    }
+
+    // ADR-0007 SEC-ADR07-02: `/admin/osm-callback?<query>` value-level URI scrubber
+    if had_osm_callback_uri {
+        push_unique(&mut matched, RedactionClass::Nip42OrNip98Auth);
     }
 
     if matched.is_empty() {
         ScrubOutcome {
             scrubbed: value.to_string(),
+            matched_classes: matched,
+        }
+    } else if had_osm_callback_uri && !non_uri_match {
+        ScrubOutcome {
+            scrubbed: uri_scrubbed,
             matched_classes: matched,
         }
     } else {
@@ -1212,6 +1313,130 @@ mod tests {
                 outcome.matched_classes
             );
             assert_eq!(outcome.scrubbed, benign);
+        }
+    }
+
+    #[test]
+    fn adr0007_sec_adr07_02_redacts_all_15_keys_and_osm_callback_uri_value_scrubber() {
+        let osm_secret_keys = [
+            "osm_access_token",
+            "osm_refresh_token",
+            "osm_oauth_code",
+            "osm_oauth_state",
+            "osm_code_verifier",
+            "osm_client_secret",
+            "pca_osm_token_encryption_key_hex",
+            "token_ciphertext_b64",
+            "token_nonce_b64",
+        ];
+        for key in osm_secret_keys {
+            assert_eq!(
+                classify_forbidden_key(key),
+                Some(RedactionClass::NostrSecretOrPin),
+                "expected NostrSecretOrPin for ADR-0007 key {key}"
+            );
+            assert_eq!(
+                classify_forbidden_key(&key.to_ascii_uppercase()),
+                Some(RedactionClass::NostrSecretOrPin),
+                "expected case-insensitive match for {key}"
+            );
+            let gate = RedactionGate::new();
+            let err = gate.emit(sample_record(key, "synthetic-val")).unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+            assert!(gate.assert_zero_deny_list_leaks().is_ok());
+
+            // Also test free-text key=value and JSON key:value detection
+            let kv = format!("{key}=synthetic-secret-value");
+            let kv_out = scrub_text_value(&kv);
+            assert!(kv_out.had_leak(), "expected free-text leak for {kv}");
+            assert_eq!(kv_out.scrubbed, REDACTED_TOKEN);
+            let json_kv = format!(r#"{{"{key}":"synthetic-secret-value"}}"#);
+            let json_out = scrub_text_value(&json_kv);
+            assert!(json_out.had_leak(), "expected JSON leak for {json_kv}");
+            assert_eq!(json_out.scrubbed, REDACTED_TOKEN);
+        }
+
+        let coord_keys = [
+            "public_shop_lat",
+            "public_shop_lon",
+            "public_shop_lat_e5",
+            "public_shop_lon_e5",
+            "lat_e5",
+            "lon_e5",
+        ];
+        for key in coord_keys {
+            assert_eq!(
+                classify_forbidden_key(key),
+                Some(RedactionClass::GpsOrFineGeohash),
+                "expected GpsOrFineGeohash for ADR-0007 key {key}"
+            );
+            let gate = RedactionGate::new();
+            let err = gate.emit(sample_record(key, "-129206")).unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+            assert!(gate.assert_zero_deny_list_leaks().is_ok());
+
+            let kv = format!("{key}=-129206");
+            let kv_out = scrub_text_value(&kv);
+            assert!(kv_out.had_leak(), "expected free-text leak for {kv}");
+            assert_eq!(kv_out.scrubbed, REDACTED_TOKEN);
+        }
+
+        // Value-level URI scrubber: `/admin/osm-callback\?[^\s"'<>]+` -> `/admin/osm-callback?<REDACTED_OAUTH_CALLBACK>`
+        let callback_uri =
+            "GET https://relay.community.example/admin/osm-callback?code=synth_code_99&state=synth_state_42 HTTP/1.1";
+        let outcome = scrub_text_value(callback_uri);
+        assert!(outcome.had_leak());
+        assert_eq!(
+            outcome.scrubbed,
+            "GET https://relay.community.example/admin/osm-callback?<REDACTED_OAUTH_CALLBACK> HTTP/1.1"
+        );
+        assert!(!outcome.scrubbed.contains("synth_code_99"));
+        assert!(!outcome.scrubbed.contains("synth_state_42"));
+        // Idempotency check: re-scrubbing the already-scrubbed URI MUST NOT re-trigger
+        let second_pass = scrub_text_value(&outcome.scrubbed);
+        assert!(!second_pass.had_leak());
+        assert_eq!(second_pass.scrubbed, outcome.scrubbed);
+
+        // Quoted/JSON embedded callback URI stops cleanly at `"` delimiter
+        let quoted_uri = r#"{"redirect":"/admin/osm-callback?code=abc123&state=xyz789"}"#;
+        let quoted_out = scrub_text_value(quoted_uri);
+        assert!(quoted_out.had_leak());
+        assert_eq!(
+            quoted_out.scrubbed,
+            r#"{"redirect":"/admin/osm-callback?<REDACTED_OAUTH_CALLBACK>"}"#
+        );
+
+        // RedactionGate halts on OSM callback URI AND leaves zero raw query bytes in captured logs
+        let gate = RedactionGate::new();
+        let err = gate
+            .emit(sample_record("request_uri", callback_uri))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+        assert!(gate.is_redaction_halt_tripped());
+        assert!(gate.assert_zero_deny_list_leaks().is_ok());
+
+        // Callback URI combined with another secret (e.g. IP) redacts the full string cleanly
+        let combined = "src=203.0.113.9 uri=/admin/osm-callback?code=abc&state=def";
+        let combined_out = scrub_text_value(combined);
+        assert!(combined_out.had_leak());
+        assert_eq!(combined_out.scrubbed, REDACTED_TOKEN);
+
+        // Bare path without query does NOT false-positive
+        for benign in [
+            "/admin/osm-callback",
+            "/admin/osm-callback?",
+            "tile_proxy_enabled=true",
+            "map_bbox_tiles_cached=42",
+        ] {
+            let out = scrub_text_value(benign);
+            assert!(
+                !out.had_leak(),
+                "unexpected false positive on {benign:?}: {:?}",
+                out.matched_classes
+            );
+            assert_eq!(out.scrubbed, benign);
         }
     }
 }
