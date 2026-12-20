@@ -272,6 +272,7 @@ Future<void> showMarketAddProductSheet({
   required BuildContext context,
   required HomeSnapshot snapshot,
   MarketProductItem? initialListing,
+  TextPolishService textPolishService = TextPolishService.disabled,
   required MarketListingPublishResult Function({
     required String title,
     required String description,
@@ -298,6 +299,7 @@ Future<void> showMarketAddProductSheet({
       return MarketAddProductSheet(
         snapshot: snapshot,
         initialListing: initialListing,
+        textPolishService: textPolishService,
         onPublishListing: onPublishListing,
       );
     },
@@ -309,11 +311,13 @@ class MarketAddProductSheet extends StatefulWidget {
     super.key,
     required this.snapshot,
     this.initialListing,
+    this.textPolishService = TextPolishService.disabled,
     required this.onPublishListing,
   });
 
   final HomeSnapshot snapshot;
   final MarketProductItem? initialListing;
+  final TextPolishService textPolishService;
   final MarketListingPublishResult Function({
     required String title,
     required String description,
@@ -340,15 +344,6 @@ class MarketAddProductSheet extends StatefulWidget {
 
 class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
   static const int _kMaxPhotos = 4;
-  static const List<({String label, String keySuffix})> _categoryOptions =
-      <({String label, String keySuffix})>[
-    (label: 'Food & Groceries', keySuffix: 'food_groceries'),
-    (label: 'Goods', keySuffix: 'goods'),
-    (label: 'Services', keySuffix: 'services'),
-    (label: 'Crafts', keySuffix: 'crafts'),
-    (label: 'Electronics', keySuffix: 'electronics'),
-    (label: 'Other', keySuffix: 'other'),
-  ];
 
   final TextEditingController _nameController = TextEditingController();
   final TextEditingController _descriptionController = TextEditingController();
@@ -360,6 +355,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
   late bool _isSatsUnit;
   late ProfileSlot _authorSlot;
   String? _selectedCategory;
+  bool _categoryMissing = false;
   MarketStockMode _stockMode = MarketStockMode.singleItem;
   MarketFulfillmentMode _fulfillmentMode = MarketFulfillmentMode.pickup;
   MarketPaymentPreference _paymentPreference =
@@ -369,10 +365,37 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
   final List<Uint8List> _pickedPhotos = <Uint8List>[];
   final List<String> _retainedImageRefs = <String>[];
   bool _isPickingPhoto = false;
+  bool _isPolishingText = false;
+  String? _prePolishTitle;
+  String? _prePolishDescription;
   String? _error;
   String? _errorTraceId;
 
+  bool get _canUndoPolish =>
+      _prePolishTitle != null || _prePolishDescription != null;
+
   bool get _isEditMode => widget.initialListing != null;
+
+  List<({String label, String keySuffix})> _resolvedCategoryOptions() {
+    final List<String> categories = List<String>.of(
+      widget.snapshot.effectiveMarketCategories,
+    );
+    final String? editCat = widget.initialListing?.category?.trim();
+    if (editCat != null && editCat.isNotEmpty && !categories.contains(editCat)) {
+      categories.add(editCat);
+    }
+    final Set<String> usedSuffixes = <String>{};
+    final List<({String label, String keySuffix})> options =
+        <({String label, String keySuffix})>[];
+    for (int i = 0; i < categories.length; i++) {
+      final String label = categories[i];
+      final String base = marketCategoryKeySuffix(label);
+      final String suffix =
+          usedSuffixes.add(base) ? base : '${base}_$i';
+      options.add((label: label, keySuffix: suffix));
+    }
+    return options;
+  }
 
   bool get _isSatsOnlyLocked =>
       widget.snapshot.rateFreshness ==
@@ -405,6 +428,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
       }
       _retainedImageRefs.addAll(edit.effectiveImageRefs.take(_kMaxPhotos));
     } else {
+      _selectedCategory = null;
       _authorSlot = ProfileSlot.personal;
       _isSatsUnit = _isSatsOnlyLocked;
       _priceController.text = _isSatsUnit ? '3500' : '350';
@@ -604,6 +628,61 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
     });
   }
 
+  Future<void> _polishListingText() async {
+    if (_isPolishingText || !widget.textPolishService.isEnabled) return;
+    final String origTitle = _nameController.text;
+    final String origDescription = _descriptionController.text;
+    setState(() {
+      _isPolishingText = true;
+      _error = null;
+      _errorTraceId = null;
+    });
+    try {
+      final TextPolishResult res =
+          await widget.textPolishService.polishListingText(
+        title: origTitle,
+        description: origDescription,
+      );
+      if (!mounted) return;
+      if (res.success) {
+        setState(() {
+          _prePolishTitle = origTitle;
+          _prePolishDescription = origDescription;
+          _nameController.text = res.title;
+          _descriptionController.text = res.description;
+          _isPolishingText = false;
+          _error = null;
+          _errorTraceId = null;
+        });
+      } else {
+        setState(() {
+          _isPolishingText = false;
+          _error = res.errorMessage ??
+              'Could not improve text right now. Your draft was kept unchanged.';
+          _errorTraceId = null;
+        });
+      }
+    } finally {
+      if (mounted && _isPolishingText) {
+        setState(() => _isPolishingText = false);
+      }
+    }
+  }
+
+  void _undoPolishText() {
+    if (!_canUndoPolish) return;
+    setState(() {
+      if (_prePolishTitle != null) {
+        _nameController.text = _prePolishTitle!;
+      }
+      if (_prePolishDescription != null) {
+        _descriptionController.text = _prePolishDescription!;
+      }
+      _prePolishTitle = null;
+      _prePolishDescription = null;
+    });
+  }
+
   ({List<String> tags, String? error}) _parseAndValidateTags() {
     final String raw = _tagsController.text.trim();
     if (raw.isEmpty) {
@@ -660,6 +739,16 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
       setState(() {
         _error =
             'Enter a valid price between 1 sat and 100,000,000 sats.';
+        _errorTraceId = null;
+      });
+      return;
+    }
+
+    final String? selectedCategory = _selectedCategory?.trim();
+    if (selectedCategory == null || selectedCategory.isEmpty) {
+      setState(() {
+        _categoryMissing = true;
+        _error = 'Please select a category for your listing.';
         _errorTraceId = null;
       });
       return;
@@ -728,7 +817,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
       priceSats: priceSats,
       priceAmountStr: effectiveAmountStr,
       currency: effectiveCurrency,
-      category: _selectedCategory,
+      category: selectedCategory,
       discountLabel: discountLabel,
       photoBytes: _pickedPhotos.isNotEmpty ? _pickedPhotos.first : null,
       photoBytesList: _pickedPhotos.isNotEmpty
@@ -775,11 +864,96 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
     );
   }
 
+  Widget _buildPostAsOptionCard({
+    required Key key,
+    required StiftIconId icon,
+    required String title,
+    required String subtitle,
+    required bool selected,
+    required Color selectedFill,
+    required Color selectedInk,
+    required Color selectedSubtitleInk,
+    required VoidCallback onTap,
+  }) {
+    final Color bg = selected ? selectedFill : KijijiTokens.surfacePaper;
+    final Color fg = selected ? selectedInk : KijijiTokens.inkPrimary;
+    final Color subFg =
+        selected ? selectedSubtitleInk : KijijiTokens.inkSecondary;
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '$title, $subtitle',
+      child: Material(
+        key: key,
+        color: bg,
+        borderRadius: BorderRadius.circular(16),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(16),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 56),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: <Widget>[
+                      KijijiStiftIcon(
+                        icon,
+                        size: 17,
+                        color: selected ? selectedInk : KijijiTokens.inkSecondary,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            height: 1.15,
+                            fontWeight: FontWeight.w800,
+                            color: fg,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: subFg,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final String unitLabel =
         _isSatsUnit ? 'sats' : widget.snapshot.fiatCurrency;
     final bool canPostAsShop = widget.snapshot.isMerchantOrStaff;
+    final List<({String label, String keySuffix})> categoryOptions =
+        _resolvedCategoryOptions();
+    final String shopSubtitle = widget.snapshot.shopName.trim().isNotEmpty
+        ? widget.snapshot.shopName.trim()
+        : 'Official storefront';
 
     return RoundedSheetFrame(
       key: const Key('market_add_product_sheet'),
@@ -789,48 +963,8 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          // Warm Paper Community Market Scope Pill (Sun-Gold strictly reserved for Verified Shop!)
-          Container(
-            key: const Key('market_compose_scope_badge'),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: _authorSlot == ProfileSlot.shop && canPostAsShop
-                  ? KijijiTokens.surfaceSunGold
-                  : KijijiTokens.surfacePaper,
-              borderRadius: BorderRadius.circular(999),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                KijijiStiftIcon(
-                  _authorSlot == ProfileSlot.shop && canPostAsShop
-                      ? StiftIconId.verified
-                      : StiftIconId.marketStall,
-                  size: 15,
-                  color: _authorSlot == ProfileSlot.shop && canPostAsShop
-                      ? KijijiTokens.surfaceEspresso
-                      : KijijiTokens.accentBitcoin,
-                ),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    '${widget.snapshot.communityShortName} · Community Market',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w800,
-                      color: KijijiTokens.inkPrimary,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          // Verified Merchant explicit Post As switcher
+          // Prominent Espresso vs. Sun-Gold 2-column Post As switcher for Verified Merchants
           if (canPostAsShop) ...<Widget>[
-            const SizedBox(height: 12),
             const Text(
               'Post as',
               style: TextStyle(
@@ -839,47 +973,44 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                 color: KijijiTokens.inkSecondary,
               ),
             ),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: <Widget>[
-                ChoiceChip(
-                  key: const Key('market_post_as_shop'),
-                  label: const Text('My Shop (Verified)'),
-                  showCheckmark: false,
-                  selected: _authorSlot == ProfileSlot.shop,
-                  selectedColor: KijijiTokens.surfaceSunGold,
-                  backgroundColor: KijijiTokens.surfacePaper,
-                  side: BorderSide.none,
-                  labelStyle: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w800,
-                    color: KijijiTokens.inkPrimary,
+            const SizedBox(height: 8),
+            IntrinsicHeight(
+              child: Row(
+                key: const Key('market_post_as_switcher'),
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Expanded(
+                    child: _buildPostAsOptionCard(
+                      key: const Key('market_post_as_personal'),
+                      icon: StiftIconId.person,
+                      title: 'Personal (P2P)',
+                      subtitle: 'Private neighbor',
+                      selected: _authorSlot == ProfileSlot.personal,
+                      selectedFill: KijijiTokens.surfaceEspresso,
+                      selectedInk: const Color(0xFFFFFFFF),
+                      selectedSubtitleInk: KijijiTokens.inkOnEspressoMuted,
+                      onTap: () => _selectAuthorSlot(ProfileSlot.personal),
+                    ),
                   ),
-                  onSelected: (_) => _selectAuthorSlot(ProfileSlot.shop),
-                ),
-                ChoiceChip(
-                  key: const Key('market_post_as_personal'),
-                  label: const Text('Personal (P2P)'),
-                  showCheckmark: false,
-                  selected: _authorSlot == ProfileSlot.personal,
-                  selectedColor: KijijiTokens.surfaceEspresso,
-                  backgroundColor: KijijiTokens.surfacePaper,
-                  side: BorderSide.none,
-                  labelStyle: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w800,
-                    color: _authorSlot == ProfileSlot.personal
-                        ? const Color(0xFFFFFFFF)
-                        : KijijiTokens.inkPrimary,
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _buildPostAsOptionCard(
+                      key: const Key('market_post_as_shop'),
+                      icon: StiftIconId.verified,
+                      title: 'My Shop (Verified)',
+                      subtitle: shopSubtitle,
+                      selected: _authorSlot == ProfileSlot.shop,
+                      selectedFill: KijijiTokens.surfaceSunGold,
+                      selectedInk: KijijiTokens.surfaceEspresso,
+                      selectedSubtitleInk: KijijiTokens.surfaceEspresso,
+                      onTap: () => _selectAuthorSlot(ProfileSlot.shop),
+                    ),
                   ),
-                  onSelected: (_) => _selectAuthorSlot(ProfileSlot.personal),
-                ),
-              ],
+                ],
+              ),
             ),
+            const SizedBox(height: 14),
           ],
-          const SizedBox(height: 12),
 
           // Up to 4 photos horizontal thumbnail strip + Upload Photo / Remove
           Wrap(
@@ -1035,6 +1166,51 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               hint: 'Size, quality, or pickup details…',
             ),
           ),
+          // Opt-in BC-09 Local/Community AI "Improve text" seam (hidden by default)
+          if (widget.textPolishService.isEnabled) ...<Widget>[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                OutlinedButton.icon(
+                  key: const Key('market_ai_polish_btn'),
+                  onPressed: _isPolishingText ? null : _polishListingText,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    backgroundColor: KijijiTokens.surfacePaper,
+                    side: BorderSide.none,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                  ),
+                  icon: const KijijiStiftIcon(
+                    StiftIconId.sparkle,
+                    size: 16,
+                    color: KijijiTokens.accentBitcoin,
+                  ),
+                  label: Text(_isPolishingText ? 'Improving…' : 'Improve text'),
+                ),
+                if (_canUndoPolish)
+                  TextButton.icon(
+                    key: const Key('market_ai_polish_undo_btn'),
+                    onPressed: _undoPolishText,
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 44),
+                      foregroundColor: KijijiTokens.inkSecondary,
+                    ),
+                    icon: const KijijiStiftIcon(
+                      StiftIconId.refresh,
+                      size: 15,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                    label: const Text('Undo'),
+                  ),
+              ],
+            ),
+          ],
           const SizedBox(height: 8),
 
           // Price in Local Currency KES <-> sats (defaults to KES)
@@ -1278,32 +1454,54 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
           ),
           const SizedBox(height: 12),
 
-          // Optional Broad Community Categories (NONE forced; tap again to clear)
-          const Text(
-            'Category (optional)',
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w800,
-              color: KijijiTokens.inkSecondary,
-            ),
-          ),
-          const SizedBox(height: 2),
-          const Text(
-            'Tap to select, tap again to clear',
-            style: TextStyle(
-              fontSize: 11,
-              color: KijijiTokens.inkMuted,
-            ),
+          // Mandatory Community Categories (12 defaults or admin-configured community categories)
+          Row(
+            children: <Widget>[
+              Text(
+                'Category (required)',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w800,
+                  color: _categoryMissing
+                      ? KijijiTokens.statusDanger
+                      : KijijiTokens.inkSecondary,
+                ),
+              ),
+              if (_categoryMissing) ...<Widget>[
+                const SizedBox(width: 6),
+                Container(
+                  key: const Key('market_category_required_indicator'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.statusDangerTint,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: const Text(
+                    'Required',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.statusDanger,
+                    ),
+                  ),
+                ),
+              ],
+            ],
           ),
           const SizedBox(height: 6),
           Wrap(
+            key: const Key('market_category_chips'),
             spacing: 8,
             runSpacing: 6,
-            children: _categoryOptions.map((option) {
+            children: categoryOptions.map((option) {
               final bool selected = _selectedCategory == option.label;
               return ChoiceChip(
                 key: Key('market_cat_${option.keySuffix}'),
                 label: Text(option.label),
+                showCheckmark: false,
                 selected: selected,
                 selectedColor: KijijiTokens.surfaceEspresso,
                 labelStyle: TextStyle(
@@ -1316,7 +1514,12 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                 backgroundColor: KijijiTokens.surfacePaper,
                 side: BorderSide.none,
                 onSelected: (_) => setState(() {
-                  _selectedCategory = selected ? null : option.label;
+                  _selectedCategory = option.label;
+                  _categoryMissing = false;
+                  if (_error == 'Please select a category for your listing.') {
+                    _error = null;
+                    _errorTraceId = null;
+                  }
                 }),
               );
             }).toList(),

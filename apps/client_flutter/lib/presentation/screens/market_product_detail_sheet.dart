@@ -1415,7 +1415,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
                             shape: BoxShape.circle,
                           ),
                           child: const KijijiStiftIcon(
-                            StiftIconId.pin,
+                            StiftIconId.location,
                             size: 18,
                             color: KijijiTokens.accentBitcoin,
                           ),

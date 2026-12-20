@@ -17,14 +17,228 @@
 ///     `ANMF`, `ICCP`); enforces `VP8X == 10` with EXIF/XMP flags cleared and at least one
 ///     actual frame chunk (`VP8 `, `VP8L`, `ANMF`); strips all other chunks and post-RIFF bytes.
 
+import 'dart:convert' show base64Decode;
 import 'dart:typed_data';
 
 import 'image_picker_stub.dart'
     if (dart.library.js_interop) 'image_picker_web.dart'
     if (dart.library.io) 'image_picker_io.dart' as platform_picker;
 
-/// Maximum accepted image size (2 MiB).
+/// Maximum accepted final sanitized/compressed image size (2 MiB).
 const int maxProfileImageBytes = 2 * 1024 * 1024;
+
+/// Maximum raw file size accepted before client-side downscale/compression (15 MiB).
+/// Matches Android `MediaPickerBridge.kt` (`MAX_RAW_READ_BYTES = 15 * 1024 * 1024`).
+const int maxRawUploadImageBytes = 15 * 1024 * 1024;
+
+/// Maximum longest-edge pixel dimension after client-side downscale (`1600px`).
+/// Matches Android `MediaPickerBridge.kt` (`MAX_DIMENSION_PX = 1600`).
+const int maxCompressedImageDimensionPx = 1600;
+
+/// Maximum decoded source image dimension accepted before rejecting decompression bombs.
+/// Matches Android `MediaPickerBridge.kt` (`MAX_SOURCE_DIMENSION_PX = 16_384`).
+const int maxSourceImageDimensionPx = 16384;
+
+/// Maximum decoded total pixel count (100 MP) enforced BEFORE browser `<img>` decode (`SEC-MKT-01`).
+const int maxTotalImagePixels = 100 * 1000 * 1000;
+
+/// Quality ladder used by Web `<canvas>` JPEG compression to target `<= 2 MiB`.
+const List<double> webCompressionQualitySteps = <double>[
+  0.85,
+  0.72,
+  0.58,
+  0.45,
+];
+
+/// Returns `true` iff [width] and [height] are positive, within [maxSourceImageDimensionPx],
+/// and within the 100 MP [maxTotalImagePixels] decompression-bomb ceiling (`SEC-MKT-01`).
+bool areImageDimensionsWithinSafeLimits(int width, int height) {
+  if (width <= 0 || height <= 0) {
+    return false;
+  }
+  if (width > maxSourceImageDimensionPx || height > maxSourceImageDimensionPx) {
+    return false;
+  }
+  return width * height <= maxTotalImagePixels;
+}
+
+/// Pure-Dart header-only image dimension parser (`SEC-MKT-01`) supporting:
+/// - PNG (`IHDR` chunk)
+/// - JPEG (`SOF0`..`SOF15` excluding `DHT` `0xC4`, `JPG` `0xC8`, `DAC` `0xCC`)
+/// - WebP (`VP8 `, `VP8L`, `VP8X`)
+///
+/// Inspects ONLY container headers without decompressing pixel payloads so
+/// oversized decompression bombs are rejected fail-closed BEFORE browser `<img>` decode.
+/// Returns `null` if the header is missing, truncated, malformed, or unsupported.
+({int width, int height})? extractImageDimensionsFromHeader(Uint8List bytes) {
+  if (_isPng(bytes)) {
+    return _extractPngDimensions(bytes);
+  }
+  if (_isJpeg(bytes)) {
+    return _extractJpegDimensions(bytes);
+  }
+  if (_isWebp(bytes)) {
+    return _extractWebpDimensions(bytes);
+  }
+  return null;
+}
+
+({int width, int height})? _extractPngDimensions(Uint8List bytes) {
+  if (bytes.length < 24) return null;
+  final ByteData view = ByteData.sublistView(bytes);
+  final int ihdrLen = view.getUint32(8, Endian.big);
+  // IHDR chunk length MUST be 13 and chunk type MUST be 'IHDR'.
+  if (ihdrLen != 13 ||
+      bytes[12] != 0x49 || // I
+      bytes[13] != 0x48 || // H
+      bytes[14] != 0x44 || // D
+      bytes[15] != 0x52) {
+    return null;
+  }
+  final int width = view.getUint32(16, Endian.big);
+  final int height = view.getUint32(20, Endian.big);
+  if (width <= 0 || height <= 0) return null;
+  return (width: width, height: height);
+}
+
+({int width, int height})? _extractJpegDimensions(Uint8List bytes) {
+  int offset = 2;
+  while (offset < bytes.length) {
+    if (bytes[offset] != 0xFF) return null;
+    while (offset < bytes.length && bytes[offset] == 0xFF) {
+      offset++;
+    }
+    if (offset >= bytes.length) return null;
+
+    final int marker = bytes[offset++];
+    // Stop at EOI, SOS, nested SOI, or invalid stuffed zero outside scan.
+    if (marker == 0xD9 ||
+        marker == 0xDA ||
+        marker == 0xD8 ||
+        marker == 0x00) {
+      return null;
+    }
+    // Standalone markers without a length field (RST0..RST7, TEM).
+    if ((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) {
+      continue;
+    }
+
+    if (offset + 2 > bytes.length) return null;
+    final int segLen = (bytes[offset] << 8) | bytes[offset + 1];
+    if (segLen < 2 || offset + segLen > bytes.length) return null;
+
+    // SOF0..SOF15 (0xC0..0xCF) excluding DHT (0xC4), JPG (0xC8), DAC (0xCC).
+    final bool isSof = marker >= 0xC0 &&
+        marker <= 0xCF &&
+        marker != 0xC4 &&
+        marker != 0xC8 &&
+        marker != 0xCC;
+    if (isSof) {
+      if (segLen < 7) return null;
+      final int height = (bytes[offset + 3] << 8) | bytes[offset + 4];
+      final int width = (bytes[offset + 5] << 8) | bytes[offset + 6];
+      if (width <= 0 || height <= 0) return null;
+      return (width: width, height: height);
+    }
+
+    offset += segLen;
+  }
+  return null;
+}
+
+({int width, int height})? _extractWebpDimensions(Uint8List bytes) {
+  if (bytes.length < 20) return null;
+  final ByteData view = ByteData.sublistView(bytes);
+  final int riffPayloadSize = view.getUint32(4, Endian.little);
+  if (riffPayloadSize < 4 || riffPayloadSize > bytes.length - 8) {
+    return null;
+  }
+  final String fourCc = String.fromCharCodes(
+    Uint8List.sublistView(bytes, 12, 16),
+  );
+  final int chunkSize = view.getUint32(16, Endian.little);
+
+  if (fourCc == 'VP8X') {
+    if (chunkSize != 10 || bytes.length < 30) return null;
+    final int width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+    final int height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+    if (width <= 0 || height <= 0) return null;
+    return (width: width, height: height);
+  }
+
+  if (fourCc == 'VP8L') {
+    if (chunkSize < 5 || bytes.length < 25) return null;
+    // RFC 9649 §3 lossless signature byte MUST be 0x2F.
+    if (bytes[20] != 0x2F) return null;
+    final int bits = view.getUint32(21, Endian.little);
+    final int width = 1 + (bits & 0x3FFF);
+    final int height = 1 + ((bits >> 14) & 0x3FFF);
+    if (width <= 0 || height <= 0) return null;
+    return (width: width, height: height);
+  }
+
+  if (fourCc == 'VP8 ') {
+    if (chunkSize < 10 || bytes.length < 30) return null;
+    // RFC 6386 §9.1: keyframe bit (bit 0) MUST be 0 and start code MUST be 9D 01 2A.
+    if ((bytes[20] & 0x01) != 0 ||
+        bytes[23] != 0x9D ||
+        bytes[24] != 0x01 ||
+        bytes[25] != 0x2A) {
+      return null;
+    }
+    final int width = (bytes[26] | (bytes[27] << 8)) & 0x3FFF;
+    final int height = (bytes[28] | (bytes[29] << 8)) & 0x3FFF;
+    if (width <= 0 || height <= 0) return null;
+    return (width: width, height: height);
+  }
+
+  return null;
+}
+
+/// Computes proportional target pixel dimensions bounded by [maxEdge] on the longest edge.
+({int width, int height, bool needsScale}) computeScaledImageDimensions(
+  int srcWidth,
+  int srcHeight, {
+  int maxEdge = maxCompressedImageDimensionPx,
+}) {
+  if (srcWidth <= 0 || srcHeight <= 0 || maxEdge <= 0) {
+    return (width: 0, height: 0, needsScale: false);
+  }
+  final int longest = srcWidth >= srcHeight ? srcWidth : srcHeight;
+  if (longest <= maxEdge) {
+    return (width: srcWidth, height: srcHeight, needsScale: false);
+  }
+  final double scale = maxEdge / longest;
+  final int targetW = (srcWidth * scale).round().clamp(1, maxEdge);
+  final int targetH = (srcHeight * scale).round().clamp(1, maxEdge);
+  return (width: targetW, height: targetH, needsScale: true);
+}
+
+/// Detects canonical MIME type strictly from JPEG/PNG/WebP magic bytes, or `null` if unsupported.
+String? detectSupportedImageMime(Uint8List rawBytes) {
+  if (_isJpeg(rawBytes)) return 'image/jpeg';
+  if (_isPng(rawBytes)) return 'image/png';
+  if (_isWebp(rawBytes)) return 'image/webp';
+  return null;
+}
+
+/// Decodes a `data:image/jpeg;base64,...` data URL produced by Web `<canvas>.toDataURL`.
+/// Returns a mutable [Uint8List] or `null` if malformed/non-JPEG.
+Uint8List? decodeJpegDataUrlBytes(String dataUrl) {
+  const String prefix = 'data:image/jpeg;base64,';
+  if (!dataUrl.startsWith(prefix)) {
+    return null;
+  }
+  final String encoded = dataUrl.substring(prefix.length);
+  if (encoded.isEmpty) {
+    return null;
+  }
+  try {
+    return Uint8List.fromList(base64Decode(encoded));
+  } on FormatException {
+    return null;
+  }
+}
 
 /// Signature for deterministic offline test picker overrides.
 typedef RawImageBytesPicker = Future<Uint8List?> Function();

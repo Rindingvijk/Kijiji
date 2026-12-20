@@ -2158,7 +2158,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
                       KijijiStiftIcon(
-                        StiftIconId.pin,
+                        StiftIconId.location,
                         size: 14,
                         color: KijijiTokens.surfaceEspresso,
                       ),

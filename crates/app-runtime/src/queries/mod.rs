@@ -4,7 +4,9 @@
 //! fixed-point integer math (`SatsFiatCalculator`) and zero floating-point drift.
 
 use core_ports::{ExchangeRateSnapshot, WalletActivityRecord};
-use core_protocol_engine::commerce::{classify_rate_freshness, convert_sats_to_fiat_minor};
+use core_protocol_engine::commerce::{
+    classify_rate_freshness, convert_sats_to_fiat_minor, default_market_listing_categories,
+};
 use core_types::{
     ActiveLightningAddressSource, BitcoinNetwork, CommunityLnurlMode, CommunityRole, DomainError,
     LightningAddressState, ListingType, MarketFulfillmentMode, MarketListingStatus,
@@ -35,6 +37,10 @@ const fn default_quick_zap_sats() -> u64 {
 
 const fn default_market_p2p_expiry_days() -> u32 {
     DEFAULT_MARKET_P2P_EXPIRY_DAYS
+}
+
+fn default_market_categories() -> Vec<String> {
+    default_market_listing_categories()
 }
 
 /// Persisted wallet display & Quick-Zap preferences (`NS_APP_STATE` / `"wallet_prefs_v1"`, `ARCH-M2S3-001` §2.3).
@@ -270,6 +276,8 @@ pub struct CommunityStateDto {
     pub role: CommunityRole,
     #[serde(default = "default_market_p2p_expiry_days")]
     pub p2p_listing_expiry_days: u32,
+    #[serde(default = "default_market_categories")]
+    pub market_categories: Vec<String>,
 }
 
 /// Read-only snapshot of a single profile slot (`Personal` or `Shop`) + bound Lightning Address state.

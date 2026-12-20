@@ -47,11 +47,12 @@ use core_ports::{
 use core_protocol_engine::{
     classroom::reject_raw_html_or_script,
     commerce::{
-        build_market_listing_30402_event, canonicalize_lnurl_recipient,
+        build_market_listing_30402_event_with_categories, canonicalize_lnurl_recipient,
         classify_and_hash_payout_target_for_network, classify_rate_freshness,
         classify_smart_send_target, convert_sats_to_fiat_minor,
-        decode_and_verify_payout_pin_record, evaluate_customer_payout_pin,
-        is_timestamp_within_72h_or_future, parse_market_listing_30402_event,
+        decode_and_verify_payout_pin_record, default_market_listing_categories,
+        evaluate_customer_payout_pin, is_timestamp_within_72h_or_future,
+        parse_market_listing_30402_event_with_categories, validate_market_category_with_allowlist,
         validate_market_p2p_expiry_days, validate_quick_zap_default_sats, MarketListing30402Input,
         MerchantPayoutPinRecord, PayoutPinDecision, PayoutTargetClass, StoredPayoutPinState,
         NS_MERCHANT_PAYOUT_PINS,
@@ -1075,6 +1076,16 @@ pub(crate) fn is_example_demo_relay(relay_url: &str) -> bool {
     normalized == "example" || normalized.ends_with(".example")
 }
 
+/// Returns the active community's custom category allowlist when populated, or `None` so callers
+/// fall back safely to the 12 canonical `MARKET_LISTING_CATEGORIES`.
+fn active_community_custom_categories(comm: &CommunityStateDto) -> Option<&[String]> {
+    if comm.market_categories.is_empty() {
+        None
+    } else {
+        Some(comm.market_categories.as_slice())
+    }
+}
+
 struct CommunityRegistryState {
     active_community_id: String,
     joined: Vec<CommunityStateDto>,
@@ -1103,6 +1114,7 @@ impl CommunityRegistryState {
             city_weather_code: CityWeatherCode::Rainy,
             role: CommunityRole::Neighbor,
             p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+            market_categories: default_market_listing_categories(),
         }
     }
 
@@ -1119,6 +1131,7 @@ impl CommunityRegistryState {
             city_weather_code: CityWeatherCode::Rainy,
             role: CommunityRole::Neighbor,
             p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+            market_categories: default_market_listing_categories(),
         };
         let kilifi = CommunityStateDto {
             community_id: KILIFI_COMMUNITY_ID.to_string(),
@@ -1132,6 +1145,7 @@ impl CommunityRegistryState {
             city_weather_code: CityWeatherCode::Sunny,
             role: CommunityRole::Neighbor,
             p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+            market_categories: default_market_listing_categories(),
         };
         let mut catalog_by_relay = BTreeMap::new();
         catalog_by_relay.insert(
@@ -2032,9 +2046,13 @@ impl AppRuntime {
         if active_comm.community_id.is_empty() {
             return false;
         }
-        let Ok(parsed) =
-            parse_market_listing_30402_event(ev, Some(&active_comm.blossom_url), trace_id)
-        else {
+        let custom_cats = active_community_custom_categories(&active_comm);
+        let Ok(parsed) = parse_market_listing_30402_event_with_categories(
+            ev,
+            Some(&active_comm.blossom_url),
+            custom_cats,
+            trace_id,
+        ) else {
             return false;
         };
         let author_slot = match parsed.listing_type {
@@ -2391,11 +2409,16 @@ impl AppRuntime {
             .map_err(|err| stamp_trace(err, trace_id))?
         {
             Some(bytes) => {
-                let parsed: PersistedCommunitiesState =
+                let mut parsed: PersistedCommunitiesState =
                     serde_json::from_slice(&bytes).map_err(|_| {
                         DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                             .with_detail("corrupt persisted communities state")
                     })?;
+                for comm in &mut parsed.joined {
+                    if comm.market_categories.is_empty() {
+                        comm.market_categories = default_market_listing_categories();
+                    }
+                }
                 let valid_invariants = (parsed.joined.is_empty()
                     && parsed.active_community_id.is_empty())
                     || (!parsed.joined.is_empty()
@@ -4556,6 +4579,18 @@ impl AppRuntime {
             .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
             .active();
 
+        let custom_categories = active_community_custom_categories(&active_comm);
+        let raw_category = category.ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::MarketplaceListingTypeInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("kind:30402 market listing requires a non-empty valid category")
+        })?;
+        let validated_category =
+            validate_market_category_with_allowlist(raw_category, custom_categories, trace_id)?;
+
         let resolved_listing_id = match listing_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => raw.to_ascii_lowercase(),
             None => {
@@ -4613,7 +4648,7 @@ impl AppRuntime {
             currency: currency
                 .map(ToString::to_string)
                 .unwrap_or_else(|| "SAT".to_string()),
-            category: category.map(ToString::to_string),
+            category: Some(validated_category),
             discount_label: discount_label.map(ToString::to_string),
             image_ref: effective_image_ref,
             image_refs: effective_image_refs,
@@ -4627,12 +4662,13 @@ impl AppRuntime {
         };
 
         let now = self.security.now_unix();
-        let (candidate, parsed) = build_market_listing_30402_event(
+        let (candidate, parsed) = build_market_listing_30402_event_with_categories(
             &input,
             &author_pubkey,
             now,
             Some(active_comm.p2p_listing_expiry_days),
             Some(&active_comm.blossom_url),
+            custom_categories,
             trace_id,
         )?;
 
@@ -4817,12 +4853,13 @@ impl AppRuntime {
             pickup_area: existing.pickup_area.clone(),
             expires_at_unix: existing.expires_at_unix,
         };
-        let (candidate, parsed) = build_market_listing_30402_event(
+        let (candidate, parsed) = build_market_listing_30402_event_with_categories(
             &input,
             &existing.author_pubkey,
             now,
             Some(active_comm.p2p_listing_expiry_days),
             Some(&active_comm.blossom_url),
+            active_community_custom_categories(&active_comm),
             trace_id,
         )?;
         let envelope = self.security.sign_and_validate_egress_event_for_slot(
@@ -4920,12 +4957,13 @@ impl AppRuntime {
             pickup_area: existing.pickup_area.clone(),
             expires_at_unix: Some(new_expires_at),
         };
-        let (candidate, parsed) = build_market_listing_30402_event(
+        let (candidate, parsed) = build_market_listing_30402_event_with_categories(
             &input,
             &existing.author_pubkey,
             now,
             Some(expiry_days),
             Some(&active_comm.blossom_url),
+            active_community_custom_categories(&active_comm),
             trace_id,
         )?;
         let envelope = self.security.sign_and_validate_egress_event_for_slot(
@@ -5224,6 +5262,7 @@ impl AppRuntime {
                         city_weather_code: CityWeatherCode::Sunny,
                         role: admission_res.role,
                         p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                        market_categories: default_market_listing_categories(),
                     }
                 });
             dto.role = admission_res.role;
@@ -5675,6 +5714,7 @@ impl AppRuntime {
                         city_weather_code: CityWeatherCode::Sunny,
                         role,
                         p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                        market_categories: default_market_listing_categories(),
                     });
                 if let Some(exp_raw) = expected_blossom_url.map(str::trim).filter(|s| !s.is_empty())
                 {
@@ -5865,6 +5905,11 @@ impl AppRuntime {
             city_weather_code: CityWeatherCode::Sunny,
             role: admitted_role,
             p2p_listing_expiry_days: fetched.p2p_listing_expiry_days,
+            market_categories: if fetched.market_categories.is_empty() {
+                default_market_listing_categories()
+            } else {
+                fetched.market_categories
+            },
         };
 
         {
@@ -8890,6 +8935,7 @@ mod tests {
                         canonical_blossom_url: blossom.clone(),
                         pubkey: None,
                         p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                        market_categories: default_market_listing_categories(),
                         doc: core_types::CircularEconomyNip11V1 {
                             supported_nips: vec![1, 11, 29, 40, 42, 43, 56, 57, 59, 70, 99],
                             limitation: core_types::Nip11Limitation {
@@ -9223,6 +9269,7 @@ mod tests {
                         city_weather_code: CityWeatherCode::Rainy,
                         role: CommunityRole::Neighbor,
                         p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                        market_categories: default_market_listing_categories(),
                     },
                     CommunityStateDto {
                         community_id: "relay-kijiji-live-org".to_string(),
@@ -9236,6 +9283,7 @@ mod tests {
                         city_weather_code: CityWeatherCode::Sunny,
                         role: CommunityRole::Neighbor,
                         p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                        market_categories: default_market_listing_categories(),
                     },
                 ],
             };
@@ -11101,5 +11149,380 @@ mod tests {
         }
         let cached_len = rt.market_listings.lock().unwrap().len();
         assert_eq!(cached_len, MAX_MARKET_LISTINGS_CACHE);
+    }
+
+    #[test]
+    fn market_listing_mandatory_category_and_custom_nip11_categories_fail_closed() {
+        let now = 1_700_850_000i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(8899));
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let _pk = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-cat-prov")
+            .unwrap();
+
+        // 1. Default seeded CommunityStateDto exposes all 12 canonical categories
+        let profile_state = rt.query_profile_state();
+        assert_eq!(
+            profile_state.active_community.market_categories,
+            default_market_listing_categories()
+        );
+        assert_eq!(profile_state.active_community.market_categories.len(), 12);
+
+        // Legacy CommunityStateDto JSON without `market_categories` deserializes cleanly with all 12 defaults
+        let legacy_comm_json = r#"{
+            "community_id": "legacy-hub",
+            "name": "Legacy Hub",
+            "relay_url": "wss://relay.legacy.example",
+            "blossom_url": "https://media.legacy.example",
+            "lnurl_domain": "rindingvijk.com",
+            "address_rail_mode": "shared_fallback_domain",
+            "fiat_currency": "KES",
+            "city_weather_code": "sunny",
+            "role": "neighbor"
+        }"#;
+        let decoded_legacy: CommunityStateDto = serde_json::from_str(legacy_comm_json).unwrap();
+        assert_eq!(
+            decoded_legacy.market_categories,
+            default_market_listing_categories()
+        );
+
+        // 2. PublishMarketListing rejects None, empty, whitespace, and unlisted category fail-closed
+        for bad_cat in [
+            None,
+            Some(String::new()),
+            Some("   ".to_string()),
+            Some("Weapons & Explosives".to_string()),
+        ] {
+            let resp = rt.execute_command(
+                RuntimeCommand::PublishMarketListing {
+                    listing_id: Some("lst_bad_cat".to_string()),
+                    slot: Some(ProfileSlot::Personal),
+                    title: "Fresh Bananas".to_string(),
+                    description: "Ripe sweet bananas".to_string(),
+                    price_sats: 1_200,
+                    price_amount_str: Some("1200".to_string()),
+                    currency: Some("SAT".to_string()),
+                    category: bad_cat.clone(),
+                    discount_label: None,
+                    image_ref: None,
+                    image_refs: vec![],
+                    tags: vec![],
+                    stock_mode: None,
+                    fulfillment_mode: None,
+                    payment_preference: None,
+                    pickup_area: None,
+                },
+                "t-pub-bad-cat",
+            );
+            match resp {
+                RuntimeCommandResponse::Err { error } => assert_eq!(
+                    error.code,
+                    ErrorCode::MarketplaceListingTypeInvalid,
+                    "expected MarketplaceListingTypeInvalid for category {bad_cat:?}"
+                ),
+                other => panic!("expected Err for category {bad_cat:?}, got {other:?}"),
+            }
+        }
+
+        // 3. PublishMarketListing accepts newly added default category ("Bikes & Transport")
+        let ok_resp = rt.execute_command(
+            RuntimeCommand::PublishMarketListing {
+                listing_id: Some("lst_bike".to_string()),
+                slot: Some(ProfileSlot::Personal),
+                title: "Commuter Bicycle".to_string(),
+                description: "Well-maintained city bike".to_string(),
+                price_sats: 25_000,
+                price_amount_str: Some("25000".to_string()),
+                currency: Some("SAT".to_string()),
+                category: Some("Bikes & Transport".to_string()),
+                discount_label: None,
+                image_ref: None,
+                image_refs: vec![],
+                tags: vec!["bicycle".to_string()],
+                stock_mode: None,
+                fulfillment_mode: None,
+                payment_preference: None,
+                pickup_area: None,
+            },
+            "t-pub-bike",
+        );
+        let ok_dto: MarketListingDto = match ok_resp {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok for Bikes & Transport, got {other:?}"),
+        };
+        assert_eq!(ok_dto.category.as_deref(), Some("Bikes & Transport"));
+
+        // 4. Community with custom NIP-11 `market_categories` propagates allowlist and rejects defaults not in list
+        struct CustomCategoriesTransport {
+            host: String,
+            categories: Vec<String>,
+        }
+        impl LiveNetworkTransport for CustomCategoriesTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                relay_url: &'a str,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument>
+            {
+                let host = self.host.clone();
+                let cats = self.categories.clone();
+                let url_owned = relay_url.to_string();
+                let tid = trace_id.to_string();
+                Box::pin(async move {
+                    let (canonical_wss, parsed_host) =
+                        validate_relay_origin_for_https(&url_owned, &tid)?;
+                    assert_eq!(parsed_host, host);
+                    let blossom = format!("https://media.{host}");
+                    Ok(adapter_relay_sync::http_client::Nip11FetchedDocument {
+                        canonical_wss_url: canonical_wss,
+                        relay_host: host,
+                        canonical_blossom_url: blossom.clone(),
+                        pubkey: None,
+                        p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                        market_categories: cats,
+                        doc: core_types::CircularEconomyNip11V1 {
+                            supported_nips: vec![1, 11, 29, 40, 42, 43, 56, 57, 59, 70, 99],
+                            limitation: core_types::Nip11Limitation {
+                                auth_required: true,
+                                restricted_writes: true,
+                            },
+                            circular_economy_profile: core_types::CircularEconomyProfileV1 {
+                                version: "1.0".to_string(),
+                                relay_auth_mode: "closed_nip42".to_string(),
+                                nip42_max_skew_seconds: 60,
+                                admission_modes: vec!["invite_qr".to_string()],
+                                blossom_url: blossom,
+                                blossom_private_class: "B-1".to_string(),
+                                steward_report_delivery: "nip59_steward".to_string(),
+                                directory_card: DirectoryCard7Fields {
+                                    name: "Solar Village Hub".to_string(),
+                                    welcome_summary: "Custom category community.".to_string(),
+                                    approx_member_count: 25,
+                                    verified_merchant_count: 4,
+                                    supported_languages: vec!["en".to_string()],
+                                    local_currency: "KES".to_string(),
+                                    public_classroom_preview_refs: vec![],
+                                },
+                                board_policy_summary: core_types::BoardPolicySummary {
+                                    merchant_max_active_discounts: 3,
+                                    merchant_broadcast_max_per_24h: 1,
+                                    merchant_discount_max_expiry_seconds: 2_592_000,
+                                },
+                                lnurl_profile: None,
+                            },
+                        },
+                    })
+                })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                relay_url: &'a str,
+                invite_code: &'a str,
+                x_nostr_auth_json: &'a str,
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::AdmissionRedeemWireResult,
+            > {
+                DisabledLiveNetworkTransport.redeem_admission_invite(
+                    relay_url,
+                    invite_code,
+                    x_nostr_auth_json,
+                    cancel_rx,
+                    trace_id,
+                )
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _canonical_relay_url: &'a str,
+                _since_unix: Option<i64>,
+                _sign_nip42: Nip42SignerFn,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                _trace_id: &'a str,
+            ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+                Box::pin(async move {
+                    Ok(network::RelaySyncBatchResult {
+                        events: vec![],
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _canonical_relay_url: &'a str,
+                _event: &'a NostrEventEnvelope,
+                _sign_nip42: Nip42SignerFn,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                _trace_id: &'a str,
+            ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+                Box::pin(async move {
+                    Ok(network::RelayPublishResult {
+                        accepted: true,
+                        message: "ok".to_string(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                public_relay_url: &'a str,
+                since_unix: Option<i64>,
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                DisabledLiveNetworkTransport.sync_public_relay(
+                    public_relay_url,
+                    since_unix,
+                    cancel_rx,
+                    trace_id,
+                )
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                public_relay_url: &'a str,
+                event: &'a NostrEventEnvelope,
+                known_private_origins: &'a [String],
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> network::TransportFuture<'a, (bool, String)> {
+                DisabledLiveNetworkTransport.publish_public_event(
+                    public_relay_url,
+                    event,
+                    known_private_origins,
+                    cancel_rx,
+                    trace_id,
+                )
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                blossom_origin: &'a str,
+                storage_class: MediaClass,
+                mime: &'a str,
+                stripped_bytes: &'a [u8],
+                expected_sha256: &'a str,
+                x_nostr_auth_json: &'a str,
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomUploadWireResult>
+            {
+                DisabledLiveNetworkTransport.upload_blossom(
+                    blossom_origin,
+                    storage_class,
+                    mime,
+                    stripped_bytes,
+                    expected_sha256,
+                    x_nostr_auth_json,
+                    cancel_rx,
+                    trace_id,
+                )
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                blossom_origin: &'a str,
+                sha256: &'a str,
+                storage_class: MediaClass,
+                x_nostr_auth_json: Option<&'a str>,
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult>
+            {
+                DisabledLiveNetworkTransport.fetch_blossom(
+                    blossom_origin,
+                    sha256,
+                    storage_class,
+                    x_nostr_auth_json,
+                    cancel_rx,
+                    trace_id,
+                )
+            }
+        }
+
+        let live_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(CustomCategoriesTransport {
+                host: "relay.solar-village.org".to_string(),
+                categories: vec!["Solar & Energy".to_string(), "Livestock".to_string()],
+            }));
+        let _live_pk = live_rt
+            .provision_native_account(rng.as_ref(), "123456", "t-live-prov")
+            .unwrap();
+        assert!(matches!(
+            live_rt.execute_command(
+                RuntimeCommand::JoinCommunityLive {
+                    relay_url: "wss://relay.solar-village.org".to_string(),
+                    invite_code: None,
+                    expected_blossom_url: None,
+                },
+                "t-join-custom-cats",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let live_profile = live_rt.query_profile_state();
+        assert_eq!(
+            live_profile.active_community.market_categories,
+            vec!["Solar & Energy".to_string(), "Livestock".to_string()]
+        );
+
+        // Custom category accepted
+        let cust_ok = live_rt.execute_command(
+            RuntimeCommand::PublishMarketListing {
+                listing_id: Some("lst_solar_panel".to_string()),
+                slot: Some(ProfileSlot::Personal),
+                title: "100W Solar Kit".to_string(),
+                description: "Includes charge controller".to_string(),
+                price_sats: 40_000,
+                price_amount_str: Some("40000".to_string()),
+                currency: Some("SAT".to_string()),
+                category: Some("Solar & Energy".to_string()),
+                discount_label: None,
+                image_ref: None,
+                image_refs: vec![],
+                tags: vec!["solar".to_string()],
+                stock_mode: None,
+                fulfillment_mode: None,
+                payment_preference: None,
+                pickup_area: None,
+            },
+            "t-pub-cust-ok",
+        );
+        let cust_dto: MarketListingDto = match cust_ok {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok for custom category, got {other:?}"),
+        };
+        assert_eq!(cust_dto.category.as_deref(), Some("Solar & Energy"));
+
+        // Default category NOT in this community's custom list fails closed!
+        match live_rt.execute_command(
+            RuntimeCommand::PublishMarketListing {
+                listing_id: Some("lst_default_denied".to_string()),
+                slot: Some(ProfileSlot::Personal),
+                title: "Fresh Mangoes".to_string(),
+                description: "Sweet".to_string(),
+                price_sats: 1_000,
+                price_amount_str: Some("1000".to_string()),
+                currency: Some("SAT".to_string()),
+                category: Some("Food & Groceries".to_string()),
+                discount_label: None,
+                image_ref: None,
+                image_refs: vec![],
+                tags: vec![],
+                stock_mode: None,
+                fulfillment_mode: None,
+                payment_preference: None,
+                pickup_area: None,
+            },
+            "t-pub-cust-deny",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::MarketplaceListingTypeInvalid)
+            }
+            other => panic!("expected Err for unlisted default category, got {other:?}"),
+        }
     }
 }

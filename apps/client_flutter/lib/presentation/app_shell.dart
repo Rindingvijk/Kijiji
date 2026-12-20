@@ -46,6 +46,7 @@ class SovereignCommunityApp extends StatefulWidget {
     this.initialViewState = ViewState.normal,
     this.initialConnectivity = ConnectivityState.online,
     this.onLockRequested,
+    this.textPolishService = TextPolishService.disabled,
   });
 
   final AppRuntimeFacade facade;
@@ -53,6 +54,7 @@ class SovereignCommunityApp extends StatefulWidget {
   final ViewState initialViewState;
   final ConnectivityState initialConnectivity;
   final Future<void> Function()? onLockRequested;
+  final TextPolishService textPolishService;
 
   @override
   State<SovereignCommunityApp> createState() => _SovereignCommunityAppState();
@@ -2565,6 +2567,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       context: context,
       snapshot: snapshot,
       initialListing: initialListing,
+      textPolishService: widget.textPolishService,
       onPublishListing: ({
         required String title,
         required String description,

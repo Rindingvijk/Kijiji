@@ -62,22 +62,41 @@ class _MarketTabBodyState extends State<MarketTabBody> {
 
   String _selectedFilter = _kFilterAll;
 
-  static const List<({String id, String label, String keySuffix})>
-      _filterChips = <({String id, String label, String keySuffix})>[
-    (id: _kFilterAll, label: 'All', keySuffix: 'all'),
-    (id: _kFilterDeals, label: 'Deals', keySuffix: 'deals'),
-    (id: _kFilterMine, label: 'My Listings', keySuffix: 'mine'),
-    (
-      id: 'Food & Groceries',
-      label: 'Food & Groceries',
-      keySuffix: 'food_groceries',
-    ),
-    (id: 'Goods', label: 'Goods', keySuffix: 'goods'),
-    (id: 'Services', label: 'Services', keySuffix: 'services'),
-    (id: 'Crafts', label: 'Crafts', keySuffix: 'crafts'),
-    (id: 'Electronics', label: 'Electronics', keySuffix: 'electronics'),
-    (id: 'Other', label: 'Other', keySuffix: 'other'),
-  ];
+  List<({String id, String label, String keySuffix})> _buildFilterChips() {
+    final List<({String id, String label, String keySuffix})> chips =
+        <({String id, String label, String keySuffix})>[
+      (id: _kFilterAll, label: 'All', keySuffix: 'all'),
+      (id: _kFilterDeals, label: 'Deals', keySuffix: 'deals'),
+      (id: _kFilterMine, label: 'My Listings', keySuffix: 'mine'),
+    ];
+    final Set<String> reservedLower = <String>{
+      _kFilterAll.toLowerCase(),
+      _kFilterDeals.toLowerCase(),
+      _kFilterMine.toLowerCase(),
+    };
+    final Set<String> usedSuffixes = <String>{'all', 'deals', 'mine'};
+    final List<String> communityCategories =
+        widget.snapshot.effectiveMarketCategories;
+    for (int i = 0; i < communityCategories.length; i++) {
+      final String cat = communityCategories[i];
+      if (reservedLower.contains(cat.toLowerCase())) continue;
+      final String base = marketCategoryKeySuffix(cat);
+      final String suffix = usedSuffixes.add(base) ? base : '${base}_$i';
+      chips.add((id: cat, label: cat, keySuffix: suffix));
+    }
+    return chips;
+  }
+
+  @override
+  void didUpdateWidget(covariant MarketTabBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_selectedFilter != _kFilterAll &&
+        _selectedFilter != _kFilterDeals &&
+        _selectedFilter != _kFilterMine &&
+        !widget.snapshot.effectiveMarketCategories.contains(_selectedFilter)) {
+      _selectedFilter = _kFilterAll;
+    }
+  }
 
   void _openMapSheet(BuildContext context, [MarketMerchantItem? focused]) {
     if (widget.onOpenMerchantMap != null) {
@@ -131,6 +150,8 @@ class _MarketTabBodyState extends State<MarketTabBody> {
     final String needle = widget.searchQuery.trim().toLowerCase();
 
     if (widget.section == MarketSection.products) {
+      final List<({String id, String label, String keySuffix})> filterChips =
+          _buildFilterChips();
       final List<MarketProductItem> filtered = widget.products.where((
         MarketProductItem p,
       ) {
@@ -162,11 +183,11 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                 key: const Key('market_filter_chips'),
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                itemCount: _filterChips.length,
+                itemCount: filterChips.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 8),
                 itemBuilder: (BuildContext ctx, int idx) {
                   final ({String id, String label, String keySuffix}) chip =
-                      _filterChips[idx];
+                      filterChips[idx];
                   final bool selected = _selectedFilter == chip.id;
                   return ChoiceChip(
                     key: Key('market_filter_${chip.keySuffix}'),
@@ -745,7 +766,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: const KijijiStiftIcon(
-                      StiftIconId.pin,
+                      StiftIconId.location,
                       size: 18,
                       color: KijijiTokens.accentBitcoin,
                     ),

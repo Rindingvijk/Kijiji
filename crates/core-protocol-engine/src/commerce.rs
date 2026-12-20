@@ -17,8 +17,9 @@ use core_types::{
     MarketListingStatus, MarketPaymentPreference, MarketStockMode, NostrEventEnvelope,
     RateFreshnessBand, WalletBackupState, DEFAULT_MARKET_P2P_EXPIRY_DAYS,
     EXCHANGE_RATE_MAX_DIVERGENCE_BPS, EXCHANGE_RATE_STALE_SECONDS, EXCHANGE_RATE_SUPPRESS_SECONDS,
-    L1_DUST_MIN_SATS, L1_EXIT_FEE_RATIO_WARN_BPS, MARKET_LISTING_MAX_PHOTOS,
-    MARKET_LISTING_MAX_TAGS, MAX_MARKET_P2P_EXPIRY_DAYS, MERCHANT_BROADCAST_MAX_PER_24H,
+    L1_DUST_MIN_SATS, L1_EXIT_FEE_RATIO_WARN_BPS, MARKET_LISTING_MAX_CATEGORY_LEN,
+    MARKET_LISTING_MAX_CUSTOM_CATEGORIES, MARKET_LISTING_MAX_PHOTOS, MARKET_LISTING_MAX_TAGS,
+    MAX_MARKET_P2P_EXPIRY_DAYS, MERCHANT_BROADCAST_MAX_PER_24H,
     MERCHANT_DISCOUNT_MAX_EXPIRY_SECONDS, MERCHANT_MAX_ACTIVE_DISCOUNTS,
     MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS, MIN_MARKET_P2P_EXPIRY_DAYS, QUICK_ZAP_CAP_SATS,
     QUICK_ZAP_MAX_CONFIG_SATS, SECONDS_PER_DAY,
@@ -32,15 +33,30 @@ pub const NS_MERCHANT_PAYOUT_PINS: &str = "merchant_payout_pins";
 /// Mandatory schema version for [`MerchantPayoutPinRecord`].
 pub const MERCHANT_PAYOUT_PIN_SCHEMA_VERSION: u8 = 1;
 
-/// Strict 6-item category allowlist for `kind: 30402` (`member_p2p`) community market listings.
+/// Canonical 12-item circular-economy default category allowlist for `kind: 30402` community market listings.
 pub const MARKET_LISTING_CATEGORIES: &[&str] = &[
     "Food & Groceries",
+    "Fresh Produce",
+    "Clothing & Shoes",
     "Goods",
+    "Home & Living",
+    "Electronics",
+    "Tools & Hardware",
     "Services",
     "Crafts",
-    "Electronics",
+    "Health & Beauty",
+    "Bikes & Transport",
     "Other",
 ];
+
+/// Returns the 12 canonical default circular-economy community market categories as owned strings.
+#[must_use]
+pub fn default_market_listing_categories() -> Vec<String> {
+    MARKET_LISTING_CATEGORIES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
 
 /// Maximum satoshi price permitted for a `kind: 30402` community market listing (`1 BTC`).
 pub const MARKET_LISTING_MAX_SATS: u64 = 100_000_000;
@@ -53,6 +69,7 @@ const MARKET_LISTING_MAX_IMAGE_REF_BYTES: usize = 256;
 const MARKET_LISTING_MAX_PICKUP_AREA_CHARS: usize = 48;
 const MARKET_LISTING_TAG_MIN_LEN: usize = 2;
 const MARKET_LISTING_TAG_MAX_LEN: usize = 24;
+const MARKET_LISTING_MIN_CATEGORY_LEN: usize = 2;
 
 /// Reserved trust/governance keywords rejected case-insensitively inside `member_p2p` `discount`
 /// labels (`SEC-FT2-05`).
@@ -1790,12 +1807,130 @@ pub fn validate_market_pickup_area(raw: &str, trace_id: &str) -> Result<String, 
     Ok(trimmed.to_string())
 }
 
+/// Validates a single market category label (`2..=32` Unicode scalar chars, plain text,
+/// zero HTML/BiDi/control/invisible chars/GPS/map URLs, zero reserved trust/governance keywords).
+fn validate_single_market_category_label(raw: &str, trace_id: &str) -> Result<String, DomainError> {
+    let lower_raw = raw.to_ascii_lowercase();
+    if contains_gps_pattern(&lower_raw)
+        || lower_raw.contains("geo:")
+        || lower_raw.contains("maps.google.com")
+        || lower_raw.contains("openstreetmap.org")
+    {
+        return Err(DomainError::new(
+            ErrorCode::ZeroGpsViolation,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("GPS coordinate or map URL forbidden in community market category"));
+    }
+    validate_listing_plain_text(raw, false, trace_id)?;
+    let trimmed = raw.trim();
+    let trimmed_chars = trimmed.chars().count();
+    if !(MARKET_LISTING_MIN_CATEGORY_LEN..=MARKET_LISTING_MAX_CATEGORY_LEN)
+        .contains(&trimmed_chars)
+        || raw.chars().count() > MARKET_LISTING_MAX_CATEGORY_LEN
+    {
+        return Err(listing_invalid(
+            trace_id,
+            "community market category must be 2..=32 Unicode scalar chars",
+        ));
+    }
+    let lower = trimmed.to_lowercase();
+    if RESERVED_DISCOUNT_TRUST_KEYWORDS
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        return Err(listing_invalid(
+            trace_id,
+            "community market category cannot contain reserved trust/governance keywords",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates a community's custom NIP-11 `market_categories` allowlist:
+/// - `1..=20` (`MARKET_LISTING_MAX_CUSTOM_CATEGORIES`) unique non-empty categories (case-insensitive uniqueness)
+/// - `2..=32` (`MARKET_LISTING_MAX_CATEGORY_LEN`) Unicode scalar chars each
+/// - plain text: zero HTML/script/angle brackets, zero BiDi/control/invisible chars, zero GPS/map URLs
+/// - zero reserved trust/governance keywords (`verified`, `official`, `steward`, `admin`, `moderator`).
+pub fn validate_community_market_categories(
+    raw: &[String],
+    trace_id: &str,
+) -> Result<Vec<String>, DomainError> {
+    if raw.is_empty() || raw.len() > MARKET_LISTING_MAX_CUSTOM_CATEGORIES {
+        return Err(listing_invalid(
+            trace_id,
+            "community market_categories must contain 1..=20 unique categories",
+        ));
+    }
+    let mut validated = Vec::with_capacity(raw.len());
+    let mut seen_lower: Vec<String> = Vec::with_capacity(raw.len());
+    for item in raw {
+        let clean = validate_single_market_category_label(item, trace_id)?;
+        let key = clean.to_lowercase();
+        if seen_lower.contains(&key) {
+            return Err(listing_invalid(
+                trace_id,
+                "duplicate category forbidden in community market_categories",
+            ));
+        }
+        seen_lower.push(key);
+        validated.push(clean);
+    }
+    Ok(validated)
+}
+
+/// Validates a listing's category against an optional community custom category allowlist,
+/// falling back to the 12 canonical [`MARKET_LISTING_CATEGORIES`] when `custom_categories` is `None`.
+pub fn validate_market_category_with_allowlist(
+    category: &str,
+    custom_categories: Option<&[String]>,
+    trace_id: &str,
+) -> Result<String, DomainError> {
+    let clean = validate_single_market_category_label(category, trace_id)?;
+    match custom_categories {
+        Some(custom) => {
+            let validated_allowlist = validate_community_market_categories(custom, trace_id)?;
+            if validated_allowlist.iter().any(|allowed| allowed == &clean) {
+                Ok(clean)
+            } else {
+                Err(listing_invalid(
+                    trace_id,
+                    "kind:30402 category is not in the active community's allowed categories",
+                ))
+            }
+        }
+        None => {
+            if MARKET_LISTING_CATEGORIES.contains(&clean.as_str()) {
+                Ok(clean)
+            } else {
+                Err(listing_invalid(
+                    trace_id,
+                    "kind:30402 category is not in the default allowed market categories",
+                ))
+            }
+        }
+    }
+}
+
 /// Shared zero-I/O validator for NIP-99 `kind: 30402` Community Market Listings invoked identically
 /// by `crates/app-runtime` (pre-sign) and `services/relay-server` (ingest) (`SEC-FT2-02`,
 /// `SEC-FT2-04`, `SEC-FT2-05`, `NEG-05`).
 pub fn validate_market_listing_30402(
     event: &NostrEventEnvelope,
     community_blossom_origin: Option<&str>,
+    trace_id: &str,
+) -> Result<ListingType, DomainError> {
+    validate_market_listing_30402_with_categories(event, community_blossom_origin, None, trace_id)
+}
+
+/// Shared zero-I/O validator for NIP-99 `kind: 30402` Community Market Listings supporting an
+/// optional community custom category allowlist (falling back to [`MARKET_LISTING_CATEGORIES`]
+/// when `custom_categories` is `None`).
+pub fn validate_market_listing_30402_with_categories(
+    event: &NostrEventEnvelope,
+    community_blossom_origin: Option<&str>,
+    custom_categories: Option<&[String]>,
     trace_id: &str,
 ) -> Result<ListingType, DomainError> {
     if event.kind != 30402 {
@@ -2025,7 +2160,12 @@ pub fn validate_market_listing_30402(
         ));
     }
 
-    // Optional `["t", ...]` tags: 0..=1 strict 6-item category allowlist + 0..=5 free search tags
+    // Optional `["t", ...]` tags: 0..=1 category allowlist (backward-compatible for historical events)
+    // + 0..=5 free search tags.
+    let validated_custom_categories = match custom_categories {
+        Some(custom) => Some(validate_community_market_categories(custom, trace_id)?),
+        None => None,
+    };
     let t_tags: Vec<&Vec<String>> = event
         .tags
         .iter()
@@ -2041,7 +2181,11 @@ pub fn validate_market_listing_30402(
             ));
         }
         let val = t_tag[1].as_str();
-        if MARKET_LISTING_CATEGORIES.contains(&val) {
+        let is_allowed_category = match validated_custom_categories.as_deref() {
+            Some(custom) => custom.iter().any(|c| c == val),
+            None => MARKET_LISTING_CATEGORIES.contains(&val),
+        };
+        if is_allowed_category {
             category_count += 1;
             if category_count > 1 {
                 return Err(listing_invalid(
@@ -2299,7 +2443,7 @@ pub struct ParsedMarketListing30402 {
 /// Builds and validates an unsigned `kind: 30402` community market listing event with standard
 /// NIP-99 + NIP-70 + NIP-40 tags (`["image", ...]`, `["t", ...]`, `["stock", ...]`,
 /// `["fulfillment", ...]`, `["payment", ...]`, `["status", ...]`, `["location", ...]`,
-/// `["expiration", ...]`).
+/// `["expiration", ...]`), enforcing a mandatory non-empty `category` from [`MARKET_LISTING_CATEGORIES`].
 pub fn build_market_listing_30402_event(
     input: &MarketListing30402Input,
     author_pubkey_hex64: &str,
@@ -2308,12 +2452,44 @@ pub fn build_market_listing_30402_event(
     community_blossom_origin: Option<&str>,
     trace_id: &str,
 ) -> Result<(NostrEventEnvelope, ParsedMarketListing30402), DomainError> {
+    build_market_listing_30402_event_with_categories(
+        input,
+        author_pubkey_hex64,
+        created_at_unix,
+        p2p_expiry_days,
+        community_blossom_origin,
+        None,
+        trace_id,
+    )
+}
+
+/// Builds and validates an unsigned `kind: 30402` community market listing event with standard
+/// NIP-99 + NIP-70 + NIP-40 tags, enforcing a mandatory non-empty `category` validated against
+/// `custom_categories` (falling back to [`MARKET_LISTING_CATEGORIES`] when `None`).
+pub fn build_market_listing_30402_event_with_categories(
+    input: &MarketListing30402Input,
+    author_pubkey_hex64: &str,
+    created_at_unix: i64,
+    p2p_expiry_days: Option<u32>,
+    community_blossom_origin: Option<&str>,
+    custom_categories: Option<&[String]>,
+    trace_id: &str,
+) -> Result<(NostrEventEnvelope, ParsedMarketListing30402), DomainError> {
     if input.listing_type == ListingType::VerifiedMerchantDiscount {
         return Err(listing_invalid(
             trace_id,
             "build_market_listing_30402_event supports member_p2p and verified_merchant catalog listings",
         ));
     }
+
+    let raw_category = input.category.as_deref().ok_or_else(|| {
+        listing_invalid(
+            trace_id,
+            "kind:30402 listing requires a non-empty valid category",
+        )
+    })?;
+    let norm_category =
+        validate_market_category_with_allowlist(raw_category, custom_categories, trace_id)?;
 
     let norm_listing_id = input.listing_id.trim().to_ascii_lowercase();
     let norm_title = input.title.trim().to_string();
@@ -2334,12 +2510,6 @@ pub fn build_market_listing_30402_event(
             trimmed.to_string()
         }
     };
-    let norm_category = input
-        .category
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
     let norm_discount = input
         .discount_label
         .as_deref()
@@ -2376,7 +2546,7 @@ pub fn build_market_listing_30402_event(
     let mut norm_tags: Vec<String> = Vec::new();
     for raw in &input.tags {
         let trimmed = raw.trim().to_ascii_lowercase();
-        if !trimmed.is_empty() && !norm_tags.contains(&trimmed) {
+        if !trimmed.is_empty() && trimmed != norm_category && !norm_tags.contains(&trimmed) {
             norm_tags.push(trimmed);
         }
     }
@@ -2413,10 +2583,8 @@ pub fn build_market_listing_30402_event(
         vec!["summary".to_string(), norm_desc.clone()],
         vec!["price".to_string(), norm_price_amount, norm_currency],
         vec!["sats".to_string(), input.price_sats.to_string()],
+        vec!["t".to_string(), norm_category],
     ];
-    if let Some(cat) = norm_category {
-        tags.push(vec!["t".to_string(), cat]);
-    }
     for tag in norm_tags {
         tags.push(vec!["t".to_string(), tag]);
     }
@@ -2458,7 +2626,12 @@ pub fn build_market_listing_30402_event(
         content: norm_desc,
         sig: String::new(),
     };
-    let parsed = parse_market_listing_30402_event(&candidate, community_blossom_origin, trace_id)?;
+    let parsed = parse_market_listing_30402_event_with_categories(
+        &candidate,
+        community_blossom_origin,
+        custom_categories,
+        trace_id,
+    )?;
     Ok((candidate, parsed))
 }
 
@@ -2469,7 +2642,29 @@ pub fn parse_market_listing_30402_event(
     community_blossom_origin: Option<&str>,
     trace_id: &str,
 ) -> Result<ParsedMarketListing30402, DomainError> {
-    let listing_type = validate_market_listing_30402(event, community_blossom_origin, trace_id)?;
+    parse_market_listing_30402_event_with_categories(
+        event,
+        community_blossom_origin,
+        None,
+        trace_id,
+    )
+}
+
+/// Validates and parses a `kind: 30402` community market listing event into [`ParsedMarketListing30402`],
+/// resolving the listing's category against `custom_categories` (falling back to [`MARKET_LISTING_CATEGORIES`]
+/// when `None`).
+pub fn parse_market_listing_30402_event_with_categories(
+    event: &NostrEventEnvelope,
+    community_blossom_origin: Option<&str>,
+    custom_categories: Option<&[String]>,
+    trace_id: &str,
+) -> Result<ParsedMarketListing30402, DomainError> {
+    let listing_type = validate_market_listing_30402_with_categories(
+        event,
+        community_blossom_origin,
+        custom_categories,
+        trace_id,
+    )?;
     if listing_type == ListingType::VerifiedMerchantDiscount {
         return Err(listing_invalid(
             trace_id,
@@ -2502,10 +2697,18 @@ pub fn parse_market_listing_30402_event(
         .parse::<u64>()
         .map_err(|_| listing_invalid(trace_id, "invalid sats tag"))?;
 
+    let validated_custom_categories = match custom_categories {
+        Some(custom) => Some(validate_community_market_categories(custom, trace_id)?),
+        None => None,
+    };
     let mut category: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
     for t_val in event.tag_values("t") {
-        if MARKET_LISTING_CATEGORIES.contains(&t_val) {
+        let is_cat = match validated_custom_categories.as_deref() {
+            Some(custom) => custom.iter().any(|c| c == t_val),
+            None => MARKET_LISTING_CATEGORIES.contains(&t_val),
+        };
+        if is_cat {
             category = Some(t_val.to_string());
         } else {
             tags.push(t_val.to_string());
@@ -3771,5 +3974,193 @@ mod market_listing_30402_tests {
         assert_eq!(eur_mismatch.display_fiat_str.as_deref(), Some("12.50"));
         assert_eq!(eur_mismatch.fiat_currency.as_deref(), Some("EUR"));
         assert!(eur_mismatch.used_fallback_sats);
+    }
+
+    #[test]
+    fn market_categories_12_defaults_custom_allowlist_and_mandatory_build_validation() {
+        // 1. All 12 canonical default circular-economy categories exist & pass validation
+        assert_eq!(MARKET_LISTING_CATEGORIES.len(), 12);
+        let expected_defaults = [
+            "Food & Groceries",
+            "Fresh Produce",
+            "Clothing & Shoes",
+            "Goods",
+            "Home & Living",
+            "Electronics",
+            "Tools & Hardware",
+            "Services",
+            "Crafts",
+            "Health & Beauty",
+            "Bikes & Transport",
+            "Other",
+        ];
+        assert_eq!(MARKET_LISTING_CATEGORIES, expected_defaults);
+        let defaults_owned = default_market_listing_categories();
+        assert_eq!(
+            validate_community_market_categories(&defaults_owned, "t-def-cats").unwrap(),
+            defaults_owned
+        );
+        for cat in MARKET_LISTING_CATEGORIES {
+            assert_eq!(
+                validate_market_category_with_allowlist(cat, None, "t-def-each").unwrap(),
+                *cat
+            );
+        }
+
+        // 2. validate_community_market_categories enforces 1..=20 unique, 2..=32 chars, plain text, no reserved trust words/GPS
+        assert_eq!(
+            validate_community_market_categories(&[], "t-empty")
+                .unwrap_err()
+                .code,
+            ErrorCode::MarketplaceListingTypeInvalid
+        );
+        let twenty: Vec<String> = (1..=20).map(|i| format!("Category {i:02}")).collect();
+        assert_eq!(
+            validate_community_market_categories(&twenty, "t-20")
+                .unwrap()
+                .len(),
+            20
+        );
+        let twenty_one: Vec<String> = (1..=21).map(|i| format!("Category {i:02}")).collect();
+        assert_eq!(
+            validate_community_market_categories(&twenty_one, "t-21")
+                .unwrap_err()
+                .code,
+            ErrorCode::MarketplaceListingTypeInvalid
+        );
+
+        // Reject duplicates (case-insensitive / trimmed)
+        assert_eq!(
+            validate_community_market_categories(
+                &["Solar".to_string(), "solar".to_string()],
+                "t-dup"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::MarketplaceListingTypeInvalid
+        );
+
+        // Reject <2 chars, >32 chars, HTML, BiDi/control, reserved trust words
+        for bad in [
+            "",
+            "   ",
+            "A",
+            &"X".repeat(33),
+            "<b>Produce</b>",
+            "Solar\u{202E}Power",
+            "Solar\u{061C}Power",
+            "Line1\nLine2",
+            "Verified Shops",
+            "Official Goods",
+            "Steward Picks",
+            "Admin Tools",
+            "Moderator Favs",
+        ] {
+            assert_eq!(
+                validate_community_market_categories(&[bad.to_string()], "t-bad-cat")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::MarketplaceListingTypeInvalid,
+                "expected reject for category {bad:?}"
+            );
+        }
+
+        // Reject GPS / map URLs with ZeroGpsViolation
+        for gps in ["-1.2921, 36.8219", "geo:1.0,2.0", "maps.google.com/x"] {
+            assert_eq!(
+                validate_community_market_categories(&[gps.to_string()], "t-gps-cat")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ZeroGpsViolation,
+                "expected ZeroGpsViolation for category {gps:?}"
+            );
+        }
+
+        // 3. Custom allowlist overrides defaults and enforces fail-closed membership
+        let custom = vec!["Solar & Energy".to_string(), "Livestock".to_string()];
+        assert_eq!(
+            validate_market_category_with_allowlist("Solar & Energy", Some(&custom), "t-cust-ok")
+                .unwrap(),
+            "Solar & Energy"
+        );
+        assert_eq!(
+            validate_market_category_with_allowlist("Food & Groceries", Some(&custom), "t-cust-no")
+                .unwrap_err()
+                .code,
+            ErrorCode::MarketplaceListingTypeInvalid
+        );
+        assert_eq!(
+            validate_market_category_with_allowlist("Solar & Energy", None, "t-def-no")
+                .unwrap_err()
+                .code,
+            ErrorCode::MarketplaceListingTypeInvalid
+        );
+
+        // 4. build_market_listing_30402_event enforces mandatory non-empty valid category
+        let pk = "b".repeat(64);
+        let now = 1_700_000_000i64;
+        let base_input = MarketListing30402Input {
+            listing_id: "lst_cat_check".to_string(),
+            listing_type: ListingType::MemberP2p,
+            title: "Solar Panel 50W".to_string(),
+            description: "Clean monocrystalline panel.".to_string(),
+            price_sats: 25_000,
+            price_amount_str: "25000".to_string(),
+            currency: "SAT".to_string(),
+            category: Some("Fresh Produce".to_string()),
+            discount_label: None,
+            image_ref: None,
+            image_refs: vec![],
+            tags: vec!["solar".to_string()],
+            stock_mode: MarketStockMode::SingleItem,
+            fulfillment_mode: MarketFulfillmentMode::Pickup,
+            payment_preference: MarketPaymentPreference::Both,
+            status: MarketListingStatus::Available,
+            pickup_area: None,
+            expires_at_unix: None,
+        };
+        let (_, ok_default) =
+            build_market_listing_30402_event(&base_input, &pk, now, None, None, "t-b-def").unwrap();
+        assert_eq!(ok_default.category.as_deref(), Some("Fresh Produce"));
+
+        for missing_or_bad in [
+            None,
+            Some(String::new()),
+            Some("   ".to_string()),
+            Some("Unlisted Category".to_string()),
+        ] {
+            let mut bad_in = base_input.clone();
+            bad_in.category = missing_or_bad.clone();
+            assert_eq!(
+                build_market_listing_30402_event(&bad_in, &pk, now, None, None, "t-b-bad")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::MarketplaceListingTypeInvalid,
+                "expected reject for category {missing_or_bad:?}"
+            );
+        }
+
+        // Custom community category build + round-trip parse
+        let mut custom_in = base_input;
+        custom_in.category = Some("Solar & Energy".to_string());
+        let (ev_cust, parsed_cust) = build_market_listing_30402_event_with_categories(
+            &custom_in,
+            &pk,
+            now,
+            None,
+            None,
+            Some(&custom),
+            "t-b-cust",
+        )
+        .unwrap();
+        assert_eq!(parsed_cust.category.as_deref(), Some("Solar & Energy"));
+        let reparsed = parse_market_listing_30402_event_with_categories(
+            &ev_cust,
+            None,
+            Some(&custom),
+            "t-p-cust",
+        )
+        .unwrap();
+        assert_eq!(reparsed, parsed_cust);
     }
 }

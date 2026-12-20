@@ -1814,7 +1814,19 @@ void main() {
       expect(parsedDm.sanitizedNote, equals('Fresh mangoes'));
       expect(parsedDm.hasAmountMismatchWarning, isFalse);
 
-      // 3. PublishMarketListing (kind: 30402) with EXIF-stripped photo, NULL optional category & member discount badge
+      // 3. PublishMarketListing (kind: 30402) rejects missing category fail-closed,
+      //    then succeeds with EXIF-stripped photo, mandatory category & member discount badge
+      final MarketListingPublishResult missingCatReject =
+          facade.publishMarketListing(
+        title: 'Kimbo Hibiscus Tea',
+        description: 'Missing mandatory category',
+        priceSats: 2500,
+        priceAmountStr: '250',
+        currency: 'KES',
+        category: null,
+      );
+      expect(missingCatReject.success, isFalse);
+
       final Uint8List validPng = Uint8List.fromList(<int>[
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
         0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -1831,7 +1843,7 @@ void main() {
         priceSats: 2500,
         priceAmountStr: '250',
         currency: 'KES',
-        category: null,
+        category: 'Fresh Produce',
         discountLabel: 'Harvest · 5% off',
         photoBytes: validPng,
       );
@@ -1849,7 +1861,7 @@ void main() {
       final MarketProductItem liveItem = loadedListings.firstWhere(
         (MarketProductItem p) => p.name == 'Kimbo Hibiscus Tea',
       );
-      expect(liveItem.category, isNull);
+      expect(liveItem.category, equals('Fresh Produce'));
       expect(liveItem.priceSats, equals(2500));
       expect(liveItem.photoBytes, isNotNull);
       final Uint8List cachedPhotoRef = liveItem.photoBytes!;
@@ -1863,6 +1875,7 @@ void main() {
         priceSats: 1000,
         priceAmountStr: '100',
         currency: 'KES',
+        category: 'Goods',
         discountLabel: 'Verified Official Deal',
       );
       expect(reservedReject.success, isFalse);
@@ -1874,6 +1887,7 @@ void main() {
         priceSats: 100000001,
         priceAmountStr: '100000001',
         currency: 'SATS',
+        category: 'Goods',
       );
       expect(overCapReject.success, isFalse);
 
@@ -2930,6 +2944,30 @@ void main() {
         facade.loadMarketListings().any((MarketProductItem p) => p.listingId == p2pId),
         isFalse,
       );
+
+      // 6. CommunityStateDto.market_categories hydration & 12-default fallback
+      final CommunitySummaryModel customComm = facade.parseCommunityMapForTest(
+        <String, dynamic>{
+          'community_id': 'solar_hub',
+          'name': 'Solar Hub',
+          'relay_url': 'wss://relay.solar.example',
+          'market_categories': <String>['Solar Kits', 'Farm Fresh', 'Other'],
+        },
+      );
+      expect(
+        customComm.marketCategories,
+        equals(const <String>['Solar Kits', 'Farm Fresh', 'Other']),
+      );
+      final CommunitySummaryModel defaultComm = facade.parseCommunityMapForTest(
+        <String, dynamic>{
+          'community_id': 'default_hub',
+          'name': 'Default Hub',
+          'relay_url': 'wss://relay.default.example',
+          'market_categories': <String>[],
+        },
+      );
+      expect(defaultComm.marketCategories, equals(marketListingCategories));
+      expect(defaultComm.marketCategories.length, equals(12));
     } finally {
       facade.dispose();
     }

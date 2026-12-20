@@ -20,6 +20,7 @@ export 'community_models.dart';
 export 'dm_payment_request_parser.dart';
 export 'image_picker_service.dart';
 export 'pos_display_session_client.dart';
+export 'text_polish_service.dart';
 
 /// Payout target classification matching Rust `core_protocol_engine::commerce::PayoutTargetClass` (`SEC-P4S6-SPEC-04`).
 enum PayoutTargetClass {
@@ -98,6 +99,7 @@ class HomeSnapshot {
     this.quickZapDefaultSats = defaultQuickZapSats,
     this.rateHistory = const <RateHistoryPoint>[],
     this.rateDeltaBps,
+    this.marketCategories = marketListingCategories,
   });
 
   final String communityName;
@@ -137,6 +139,12 @@ class HomeSnapshot {
   final int quickZapDefaultSats;
   final List<RateHistoryPoint> rateHistory;
   final int? rateDeltaBps;
+
+  /// Community-configurable Market categories (hydrated from active community; defaults to 12 categories).
+  final List<String> marketCategories;
+
+  List<String> get effectiveMarketCategories =>
+      resolveMarketCategories(marketCategories);
 
   int get activeBalanceSats =>
       activeWalletSlot == ProfileSlot.shop && hasShopVault
@@ -1401,6 +1409,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     String? preferredCurrencyOverride,
     int quickZapDefaultSats = defaultQuickZapSats,
     String bitcoinNetwork = 'mainnet',
+    List<String>? initialMarketCategories,
   })  : _isLiveCommunityMode = isLiveCommunityMode,
         _platformLnurlDomain = platformLnurlDomain,
         _hasShopVault = hasShopVault ?? isMerchantOrStaff,
@@ -1507,6 +1516,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
             welcomeSummary:
                 'Private Bitcoin circular economy community for local neighbors and merchants.',
             isJoined: true,
+            marketCategories: resolveMarketCategories(initialMarketCategories),
           ),
         ];
       } else {
@@ -1559,6 +1569,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         welcomeSummary:
             'Daily sats for mothers, fresh produce, tailoring & solar savings.',
         isJoined: true,
+        marketCategories: resolveMarketCategories(initialMarketCategories),
       ),
       const CommunitySummaryModel(
         id: 'kilifi_circular',
@@ -2679,6 +2690,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         quickZapDefaultSats: _quickZapDefaultSats,
         rateHistory: rateHistory,
         rateDeltaBps: deltaBps,
+        marketCategories: activeComm.effectiveMarketCategories,
       );
     }
     return HomeSnapshot(
@@ -2714,6 +2726,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       quickZapDefaultSats: _quickZapDefaultSats,
       rateHistory: rateHistory,
       rateDeltaBps: deltaBps,
+      marketCategories: activeComm.effectiveMarketCategories,
     );
   }
 
@@ -3827,14 +3840,15 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       );
     }
 
+    final List<String> activeCategories =
+        loadActiveCommunity().effectiveMarketCategories;
     final String? cleanCategory =
         (category == null || category.trim().isEmpty) ? null : category.trim();
-    if (cleanCategory != null &&
-        !marketListingCategories.contains(cleanCategory)) {
+    if (cleanCategory == null || !activeCategories.contains(cleanCategory)) {
       return MarketListingPublishResult(
         success: false,
         errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
-        message: 'Choose one of the available community categories.',
+        message: 'Please select a category for your listing.',
         traceId: traceId,
       );
     }
@@ -4068,7 +4082,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       <String>['payment', paymentPreference.wireName],
       <String>['status', storedItem.status.wireName],
       if (cleanPickupArea != null) <String>['location', cleanPickupArea],
-      if (cleanCategory != null) <String>['t', cleanCategory],
+      <String>['t', cleanCategory],
       for (final String tag in cleanTags) <String>['t', tag],
       if (cleanDiscount != null) <String>['discount', cleanDiscount],
       for (final String ref in finalImageRefs) <String>['image', ref],
@@ -4218,10 +4232,15 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     required String category,
     bool hasTenPercentDeal = false,
   }) {
+    final List<String> activeCategories =
+        loadActiveCommunity().effectiveMarketCategories;
     final String mappedCat = switch (category.trim()) {
       'Produce' || 'Pantry' => 'Food & Groceries',
       'Craft' => 'Crafts',
-      final String c when marketListingCategories.contains(c) => c,
+      final String c
+          when activeCategories.contains(c) ||
+              marketListingCategories.contains(c) =>
+        c,
       _ => 'Other',
     };
     final MarketListingPublishResult res = publishMarketListing(

@@ -10,13 +10,61 @@
 ///   and `PublicProfileSheet` `"View on Map"` chip
 /// - Responsive 320px / 360px / 412px zero-overflow verification.
 
+import 'dart:convert' show base64Encode;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:project_communty_app/application/app_runtime_facade.dart';
 import 'package:project_communty_app/presentation/app_shell.dart';
+import 'package:project_communty_app/presentation/screens/compose_sheets.dart';
 import 'package:project_communty_app/presentation/screens/market_product_detail_sheet.dart';
+import 'package:project_communty_app/presentation/theme.dart';
+import 'package:project_communty_app/presentation/widgets/stift_icon.dart';
+
+class _TestEnabledTextPolishAdapter extends TextPolishAdapter {
+  _TestEnabledTextPolishAdapter({
+    this.shouldFail = false,
+    this.shouldThrow = false,
+    this.overrideTitle,
+    this.overrideDescription,
+  });
+
+  final bool shouldFail;
+  final bool shouldThrow;
+  final String? overrideTitle;
+  final String? overrideDescription;
+  final List<({String title, String description})> calls =
+      <({String title, String description})>[];
+
+  @override
+  bool get isEnabled => true;
+
+  @override
+  Future<TextPolishResult> polishListingText({
+    required String title,
+    required String description,
+  }) async {
+    calls.add((title: title, description: description));
+    if (shouldThrow) {
+      throw StateError('Simulated local model offline');
+    }
+    if (shouldFail) {
+      return TextPolishResult(
+        success: false,
+        title: title,
+        description: description,
+        errorCode: 'TEST_POLISH_ERR',
+        errorMessage: 'Local assistant busy.',
+      );
+    }
+    return TextPolishResult(
+      success: true,
+      title: overrideTitle ?? 'Polished: $title',
+      description: overrideDescription ?? 'Clear & friendly: $description',
+    );
+  }
+}
 
 Uint8List _minimalValidPng() {
   return Uint8List.fromList(<int>[
@@ -155,10 +203,24 @@ void main() {
       expect(created.status, equals(MarketListingStatus.available));
       expect(created.isOwnListing, isTrue);
 
+      // Missing category rejected fail-closed (Rust/Dart parity)
+      final MarketListingPublishResult noCatReject =
+          facade.publishMarketListing(
+        title: 'No Category Item',
+        priceSats: 1000,
+        category: null,
+      );
+      expect(noCatReject.success, isFalse);
+      expect(
+        noCatReject.errorCode,
+        equals('MARKETPLACE_LISTING_TYPE_INVALID'),
+      );
+
       // Zero-GPS violation & >48-char pickupArea rejected fail-closed (`C1`)
       final MarketListingPublishResult gpsReject = facade.publishMarketListing(
         title: 'Bad Pickup',
         priceSats: 1000,
+        category: 'Goods',
         pickupArea: '-1.286389, 36.817223',
       );
       expect(gpsReject.success, isFalse);
@@ -168,6 +230,7 @@ void main() {
           facade.publishMarketListing(
         title: 'Long Pickup',
         priceSats: 1000,
+        category: 'Goods',
         pickupArea: 'A' * 49,
       );
       expect(longPickupReject.success, isFalse);
@@ -181,6 +244,7 @@ void main() {
           facade.publishMarketListing(
         title: 'Bad Tag',
         priceSats: 1000,
+        category: 'Goods',
         tags: <String>['verified'],
       );
       expect(badTagReject.success, isFalse);
@@ -224,6 +288,7 @@ void main() {
         priceSats: 3800,
         priceAmountStr: '3800',
         currency: 'SAT',
+        category: 'Electronics',
         retainedImageRefs: created.effectiveImageRefs,
         authorSlot: ProfileSlot.personal,
       );
@@ -345,6 +410,12 @@ void main() {
         find.byKey(const Key('market_pickup_area_input')),
         'Westlands Plaza',
       );
+      await tester.ensureVisible(
+        find.byKey(const Key('market_cat_electronics')),
+      );
+      await tester.tap(find.byKey(const Key('market_cat_electronics')));
+      await tester.pumpAndSettle();
+
       await tester.ensureVisible(find.byKey(const Key('market_tags_input')));
       await tester.enterText(
         find.byKey(const Key('market_tags_input')),
@@ -595,6 +666,780 @@ void main() {
       await tester.tap(find.byKey(const Key('public_profile_view_map_btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('market_local_map_sheet')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Market Polish — Web Compression, BC-09 AI Seam, 12 Categories, Post As Switcher & Location Pin', () {
+    test('Web compression constants, proportional 1600px downscale math, magic-byte sniffing & JPEG data URL decode', () {
+      expect(maxRawUploadImageBytes, equals(15 * 1024 * 1024));
+      expect(maxProfileImageBytes, equals(2 * 1024 * 1024));
+      expect(maxCompressedImageDimensionPx, equals(1600));
+      expect(
+        webCompressionQualitySteps,
+        equals(const <double>[0.85, 0.72, 0.58, 0.45]),
+      );
+
+      final ({int width, int height, bool needsScale}) landscape =
+          computeScaledImageDimensions(4000, 3000);
+      expect(landscape.needsScale, isTrue);
+      expect(landscape.width, equals(1600));
+      expect(landscape.height, equals(1200));
+
+      final ({int width, int height, bool needsScale}) portrait =
+          computeScaledImageDimensions(2000, 4000);
+      expect(portrait.needsScale, isTrue);
+      expect(portrait.width, equals(800));
+      expect(portrait.height, equals(1600));
+
+      final ({int width, int height, bool needsScale}) alreadySmall =
+          computeScaledImageDimensions(1200, 900);
+      expect(alreadySmall.needsScale, isFalse);
+      expect(alreadySmall.width, equals(1200));
+      expect(alreadySmall.height, equals(900));
+
+      // Magic-byte sniffing accepts JPEG/PNG/WebP and rejects SVG/HTML/GIF fail-closed
+      expect(detectSupportedImageMime(_minimalValidPng()), equals('image/png'));
+      expect(
+        detectSupportedImageMime(
+          Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xE0]),
+        ),
+        equals('image/jpeg'),
+      );
+      expect(
+        detectSupportedImageMime(
+          Uint8List.fromList(<int>[
+            0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00,
+            0x57, 0x45, 0x42, 0x50,
+          ]),
+        ),
+        equals('image/webp'),
+      );
+      expect(
+        detectSupportedImageMime(
+          Uint8List.fromList('<svg onload=alert(1)>'.codeUnits),
+        ),
+        isNull,
+      );
+
+      // CSP-safe `data:image/jpeg;base64,...` decoder
+      final Uint8List fakeJpeg =
+          Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xD9]);
+      final Uint8List? decoded = decodeJpegDataUrlBytes(
+        'data:image/jpeg;base64,${base64Encode(fakeJpeg)}',
+      );
+      expect(decoded, equals(fakeJpeg));
+      expect(decodeJpegDataUrlBytes('data:image/svg+xml;base64,PHN2Zz4='), isNull);
+      expect(decodeJpegDataUrlBytes('blob:https://example.org/abc'), isNull);
+    });
+
+    test('SEC-MKT-01: extractImageDimensionsFromHeader parses PNG/JPEG/WebP headers & rejects 20000x20000 decompression bombs before decode', () {
+      expect(maxTotalImagePixels, equals(100 * 1000 * 1000));
+
+      // 1. Valid PNG (1x1)
+      final ({int width, int height})? pngDims =
+          extractImageDimensionsFromHeader(_minimalValidPng());
+      expect(pngDims, isNotNull);
+      expect(pngDims!.width, equals(1));
+      expect(pngDims.height, equals(1));
+      expect(areImageDimensionsWithinSafeLimits(pngDims.width, pngDims.height), isTrue);
+
+      // 2. Oversized PNG decompression bomb (20000x20000 = 400 MP > 16384px & > 100 MP)
+      final Uint8List bombPng = Uint8List.fromList(_minimalValidPng());
+      ByteData.sublistView(bombPng)
+        ..setUint32(16, 20000, Endian.big)
+        ..setUint32(20, 20000, Endian.big);
+      final ({int width, int height})? bombDims =
+          extractImageDimensionsFromHeader(bombPng);
+      expect(bombDims, isNotNull);
+      expect(bombDims!.width, equals(20000));
+      expect(bombDims.height, equals(20000));
+      expect(
+        areImageDimensionsWithinSafeLimits(bombDims.width, bombDims.height),
+        isFalse,
+      );
+      // 12000x12000 = 144 MP (> 100 MP even though each side <= 16384px) MUST also reject!
+      expect(areImageDimensionsWithinSafeLimits(12000, 12000), isFalse);
+
+      // 3. Valid JPEG (skips APP0 & DHT 0xC4, reads SOF0 0xC0 1280x720)
+      final Uint8List jpegHeader = Uint8List.fromList(<int>[
+        0xFF, 0xD8, // SOI
+        0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0 (len 4)
+        0xFF, 0xC4, 0x00, 0x04, 0x00, 0x00, // DHT (must skip!)
+        0xFF, 0xC0, 0x00, 0x0B, // SOF0 (len 11)
+        0x08, // precision
+        0x02, 0xD0, // height = 720
+        0x05, 0x00, // width = 1280
+        0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xD9,
+      ]);
+      final ({int width, int height})? jpegDims =
+          extractImageDimensionsFromHeader(jpegHeader);
+      expect(jpegDims, equals((width: 1280, height: 720)));
+
+      // 4. Valid WebP VP8X (1600x900), VP8L (640x480), and VP8 (320x240)
+      final Uint8List vp8xWebp = Uint8List(30);
+      vp8xWebp.setRange(0, 4, 'RIFF'.codeUnits);
+      ByteData.sublistView(vp8xWebp).setUint32(4, 22, Endian.little);
+      vp8xWebp.setRange(8, 12, 'WEBP'.codeUnits);
+      vp8xWebp.setRange(12, 16, 'VP8X'.codeUnits);
+      ByteData.sublistView(vp8xWebp).setUint32(16, 10, Endian.little);
+      // width - 1 = 1599 = 0x00063F; height - 1 = 899 = 0x000383
+      vp8xWebp[24] = 0x3F;
+      vp8xWebp[25] = 0x06;
+      vp8xWebp[26] = 0x00;
+      vp8xWebp[27] = 0x83;
+      vp8xWebp[28] = 0x03;
+      vp8xWebp[29] = 0x00;
+      expect(
+        extractImageDimensionsFromHeader(vp8xWebp),
+        equals((width: 1600, height: 900)),
+      );
+
+      final Uint8List vp8lWebp = Uint8List(25);
+      vp8lWebp.setRange(0, 4, 'RIFF'.codeUnits);
+      ByteData.sublistView(vp8lWebp).setUint32(4, 17, Endian.little);
+      vp8lWebp.setRange(8, 12, 'WEBP'.codeUnits);
+      vp8lWebp.setRange(12, 16, 'VP8L'.codeUnits);
+      ByteData.sublistView(vp8lWebp).setUint32(16, 5, Endian.little);
+      vp8lWebp[20] = 0x2F;
+      final int vp8lBits = (640 - 1) | ((480 - 1) << 14);
+      ByteData.sublistView(vp8lWebp).setUint32(21, vp8lBits, Endian.little);
+      expect(
+        extractImageDimensionsFromHeader(vp8lWebp),
+        equals((width: 640, height: 480)),
+      );
+
+      final Uint8List vp8LossyWebp = Uint8List(30);
+      vp8LossyWebp.setRange(0, 4, 'RIFF'.codeUnits);
+      ByteData.sublistView(vp8LossyWebp).setUint32(4, 22, Endian.little);
+      vp8LossyWebp.setRange(8, 12, 'WEBP'.codeUnits);
+      vp8LossyWebp.setRange(12, 16, 'VP8 '.codeUnits);
+      ByteData.sublistView(vp8LossyWebp).setUint32(16, 10, Endian.little);
+      vp8LossyWebp[20] = 0x00; // keyframe bit = 0
+      vp8LossyWebp[23] = 0x9D;
+      vp8LossyWebp[24] = 0x01;
+      vp8LossyWebp[25] = 0x2A;
+      ByteData.sublistView(vp8LossyWebp).setUint16(26, 320, Endian.little);
+      ByteData.sublistView(vp8LossyWebp).setUint16(28, 240, Endian.little);
+      expect(
+        extractImageDimensionsFromHeader(vp8LossyWebp),
+        equals((width: 320, height: 240)),
+      );
+
+      // 5. Malformed / SVG / truncated bytes fail closed (`null`)
+      expect(
+        extractImageDimensionsFromHeader(
+          Uint8List.fromList('<svg width="10" height="10"/>'.codeUnits),
+        ),
+        isNull,
+      );
+      expect(
+        extractImageDimensionsFromHeader(Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xD9])),
+        isNull,
+      );
+    });
+
+    test('12 default categories & CommunitySummaryModel.parseMarketCategories fallback/custom hydration', () {
+      expect(
+        marketListingCategories,
+        equals(const <String>[
+          'Food & Groceries',
+          'Fresh Produce',
+          'Clothing & Shoes',
+          'Goods',
+          'Home & Living',
+          'Electronics',
+          'Tools & Hardware',
+          'Services',
+          'Crafts',
+          'Health & Beauty',
+          'Bikes & Transport',
+          'Other',
+        ]),
+      );
+      expect(marketListingCategories.length, equals(12));
+
+      // Null / empty / missing falls back cleanly to the 12 defaults
+      expect(
+        CommunitySummaryModel.parseMarketCategories(null),
+        equals(marketListingCategories),
+      );
+      expect(
+        CommunitySummaryModel.parseMarketCategories(<dynamic>[]),
+        equals(marketListingCategories),
+      );
+      expect(
+        CommunitySummaryModel.parseMarketCategories(<dynamic>['  ', '']),
+        equals(marketListingCategories),
+      );
+
+      // Custom admin-configured categories hydrate in order & deduplicate
+      expect(
+        CommunitySummaryModel.parseMarketCategories(<dynamic>[
+          ' Solar Kits ',
+          'Farm Fresh',
+          'solar kits',
+          'Boda Parts',
+        ]),
+        equals(const <String>['Solar Kits', 'Farm Fresh', 'Boda Parts']),
+      );
+    });
+
+    test('BC-09 TextPolishService defaults to disabled and enforces minimal payload, bounds & error resilience', () async {
+      expect(TextPolishService.disabled.isEnabled, isFalse);
+      final TextPolishResult disabledRes =
+          await TextPolishService.disabled.polishListingText(
+        title: 'Fresh Mangoes',
+        description: 'Sweet coastal harvest',
+      );
+      expect(disabledRes.success, isFalse);
+      expect(disabledRes.errorCode, equals('TEXT_POLISH_DISABLED'));
+      expect(disabledRes.title, equals('Fresh Mangoes'));
+
+      final _TestEnabledTextPolishAdapter adapter =
+          _TestEnabledTextPolishAdapter();
+      final TextPolishService enabledService =
+          TextPolishService(adapter: adapter);
+      expect(enabledService.isEnabled, isTrue);
+
+      // Empty draft rejected before calling adapter
+      final TextPolishResult emptyRes = await enabledService.polishListingText(
+        title: '   ',
+        description: '',
+      );
+      expect(emptyRes.success, isFalse);
+      expect(emptyRes.errorCode, equals('TEXT_POLISH_EMPTY_DRAFT'));
+      expect(adapter.calls, isEmpty);
+
+      // Valid draft passes ONLY sanitized title/description
+      final TextPolishResult okRes = await enabledService.polishListingText(
+        title: 'Avocado\x00 Crate',
+        description: 'Picked\x07 today',
+      );
+      expect(okRes.success, isTrue);
+      expect(adapter.calls.length, equals(1));
+      expect(adapter.calls.single.title, equals('Avocado Crate'));
+      expect(adapter.calls.single.description, equals('Picked today'));
+      expect(okRes.title, equals('Polished: Avocado Crate'));
+
+      // Adapter returning explicit failure preserves user draft & returns adapter message
+      final TextPolishService failingService = TextPolishService(
+        adapter: _TestEnabledTextPolishAdapter(shouldFail: true),
+      );
+      final TextPolishResult failRes = await failingService.polishListingText(
+        title: 'Solar Lamp',
+        description: 'Bright LED',
+      );
+      expect(failRes.success, isFalse);
+      expect(failRes.errorCode, equals('TEST_POLISH_ERR'));
+      expect(failRes.errorMessage, equals('Local assistant busy.'));
+      expect(failRes.title, equals('Solar Lamp'));
+
+      // SEC-MKT-03: BiDi/invisible spoofing, C0/C1 controls, <script> angle brackets & single-line title enforcement
+      final _TestEnabledTextPolishAdapter hostileOutputAdapter =
+          _TestEnabledTextPolishAdapter(
+        overrideTitle:
+            'Fresh\n\tMangoes\r\n<script>alert(1)</script>\u202E\u2066\u200B\uFEFF\u061C\u2060\u00AD\u0085',
+        overrideDescription:
+            'Line 1\r\nLine 2\t<b>bold</b>\u202E\u200F\u009F\u0007',
+      );
+      final TextPolishService hardenedService =
+          TextPolishService(adapter: hostileOutputAdapter);
+      final TextPolishResult hardenedRes =
+          await hardenedService.polishListingText(
+        title: 'Fresh\nMangoes\u202E<b>',
+        description: 'Sweet\u200B\u0085<script>',
+      );
+      expect(hardenedRes.success, isTrue);
+      // Both input passed to adapter AND output returned to UI are stripped cleanly!
+      expect(hostileOutputAdapter.calls.single.title, equals('Fresh Mangoesb'));
+      expect(hostileOutputAdapter.calls.single.description, equals('Sweetscript'));
+      expect(hardenedRes.title.contains('\n'), isFalse);
+      expect(hardenedRes.title.contains('\r'), isFalse);
+      expect(hardenedRes.title.contains('\t'), isFalse);
+      expect(hardenedRes.title.contains('<'), isFalse);
+      expect(hardenedRes.title.contains('>'), isFalse);
+      expect(hardenedRes.title, equals('Fresh Mangoes scriptalert(1)/script'));
+      expect(hardenedRes.description.contains('<'), isFalse);
+      expect(hardenedRes.description.contains('>'), isFalse);
+      expect(hardenedRes.description, equals('Line 1\nLine 2 bbold/b'));
+
+      // Throwing adapter fails gracefully without losing user draft
+      final TextPolishService throwingService = TextPolishService(
+        adapter: _TestEnabledTextPolishAdapter(shouldThrow: true),
+      );
+      final TextPolishResult errRes = await throwingService.polishListingText(
+        title: 'Solar Lamp',
+        description: 'Bright LED',
+      );
+      expect(errRes.success, isFalse);
+      expect(errRes.errorCode, equals('TEXT_POLISH_UNAVAILABLE'));
+      expect(errRes.title, equals('Solar Lamp'));
+      expect(errRes.description, equals('Bright LED'));
+    });
+
+    testWidgets('Mandatory category validation, 12 default & custom community categories in Composer + MarketTabBody', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      // 1. Default 12 categories: blocks submit when none selected -> succeeds after picking one of the 12
+      final FakeAppRuntimeFacade defaultFacade = FakeAppRuntimeFacade(
+        walletBackupState: WalletBackupState.active,
+        isMerchantOrStaff: true,
+      );
+      await tester.pumpWidget(SovereignCommunityApp(facade: defaultFacade));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('dock_tab_market')));
+      await tester.pumpAndSettle();
+
+      // Market filter chips include new 12-category defaults (scroll horizontal strip to Fresh Produce)
+      final Finder chipScrollable = find.descendant(
+        of: find.byKey(const Key('market_filter_chips')),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('market_filter_fresh_produce')),
+        140,
+        scrollable: chipScrollable,
+      );
+      expect(find.byKey(const Key('market_filter_fresh_produce')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('primary_add_fab')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Category (required)'), findsOneWidget);
+      // All 12 default category chips are rendered
+      for (final String cat in marketListingCategories) {
+        expect(
+          find.byKey(Key('market_cat_${marketCategoryKeySuffix(cat)}')),
+          findsOneWidget,
+          reason: 'Expected category chip for "$cat"',
+        );
+      }
+
+      await tester.enterText(
+        find.byKey(const Key('market_product_name_input')),
+        'Cargo Bike Rack',
+      );
+      await tester.pumpAndSettle();
+
+      // Submit WITHOUT selecting a category -> blocked with inline error!
+      await tester.ensureVisible(
+        find.byKey(const Key('market_publish_product_btn')),
+      );
+      await tester.tap(find.byKey(const Key('market_publish_product_btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('market_add_product_sheet')), findsOneWidget);
+      expect(
+        find.text('Please select a category for your listing.'),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('market_category_required_indicator')),
+        findsOneWidget,
+      );
+
+      // Pick 'Bikes & Transport' -> error clears & publish succeeds!
+      await tester.ensureVisible(
+        find.byKey(const Key('market_cat_bikes_transport')),
+      );
+      await tester.tap(find.byKey(const Key('market_cat_bikes_transport')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Please select a category for your listing.'),
+        findsNothing,
+      );
+
+      await tester.ensureVisible(
+        find.byKey(const Key('market_publish_product_btn')),
+      );
+      await tester.tap(find.byKey(const Key('market_publish_product_btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('market_add_product_sheet')), findsNothing);
+      final MarketProductItem created = defaultFacade
+          .loadMarketListings()
+          .firstWhere((MarketProductItem p) => p.name == 'Cargo Bike Rack');
+      expect(created.category, equals('Bikes & Transport'));
+
+      // 2. Custom community admin categories hydrate cleanly in both MarketTabBody & MarketAddProductSheet
+      final FakeAppRuntimeFacade customFacade = FakeAppRuntimeFacade(
+        walletBackupState: WalletBackupState.active,
+        isMerchantOrStaff: true,
+        initialMarketCategories: const <String>[
+          'Solar Kits',
+          'Farm Fresh',
+          'Boda Parts',
+        ],
+      );
+      await tester.pumpWidget(SovereignCommunityApp(facade: customFacade));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('dock_tab_market')));
+      await tester.pumpAndSettle();
+
+      final Finder customChipScrollable = find.descendant(
+        of: find.byKey(const Key('market_filter_chips')),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('market_filter_solar_kits')),
+        140,
+        scrollable: customChipScrollable,
+      );
+      expect(find.byKey(const Key('market_filter_solar_kits')), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('market_filter_farm_fresh')),
+        140,
+        scrollable: customChipScrollable,
+      );
+      expect(find.byKey(const Key('market_filter_farm_fresh')), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('market_filter_boda_parts')),
+        140,
+        scrollable: customChipScrollable,
+      );
+      expect(find.byKey(const Key('market_filter_boda_parts')), findsOneWidget);
+      expect(find.byKey(const Key('market_filter_electronics')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('primary_add_fab')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('market_cat_solar_kits')), findsOneWidget);
+      expect(find.byKey(const Key('market_cat_farm_fresh')), findsOneWidget);
+      expect(find.byKey(const Key('market_cat_boda_parts')), findsOneWidget);
+
+      await tester.enterText(
+        find.byKey(const Key('market_product_name_input')),
+        '50W Rooftop Panel',
+      );
+      await tester.ensureVisible(find.byKey(const Key('market_cat_solar_kits')));
+      await tester.tap(find.byKey(const Key('market_cat_solar_kits')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const Key('market_publish_product_btn')),
+      );
+      await tester.tap(find.byKey(const Key('market_publish_product_btn')));
+      await tester.pumpAndSettle();
+
+      final MarketProductItem customCreated = customFacade
+          .loadMarketListings()
+          .firstWhere((MarketProductItem p) => p.name == '50W Rooftop Panel');
+      expect(customCreated.category, equals('Solar Kits'));
+
+      // 3. Edit mode pre-selects initialListing.category
+      await tester.tap(
+        find.byKey(Key('market_product_card_${customCreated.id}')),
+      );
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('product_detail_edit_btn')));
+      await tester.tap(find.byKey(const Key('product_detail_edit_btn')));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<ChoiceChip>(find.byKey(const Key('market_cat_solar_kits')))
+            .selected,
+        isTrue,
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Removed scope badge + prominent Espresso (#1E1512) vs Sun-Gold (#F9C53D) Post As switcher (>= 48dp, 320px safe)', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(320, 740);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
+        walletBackupState: WalletBackupState.active,
+        isMerchantOrStaff: true,
+        shopName: 'Mama Grace',
+      );
+      await tester.pumpWidget(SovereignCommunityApp(facade: facade));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('dock_tab_market')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('primary_add_fab')));
+      await tester.pumpAndSettle();
+
+      // Scope badge pill is completely removed
+      expect(find.byKey(const Key('market_compose_scope_badge')), findsNothing);
+      expect(find.textContaining('Local Hub · Community Market'), findsNothing);
+
+      // Post As 2-column switcher has >= 48dp height and Espresso selected by default
+      final Finder personalFinder =
+          find.byKey(const Key('market_post_as_personal'));
+      final Finder shopFinder = find.byKey(const Key('market_post_as_shop'));
+      expect(personalFinder, findsOneWidget);
+      expect(shopFinder, findsOneWidget);
+
+      expect(tester.getSize(personalFinder).height, greaterThanOrEqualTo(48.0));
+      expect(tester.getSize(shopFinder).height, greaterThanOrEqualTo(48.0));
+
+      expect(
+        tester.widget<Material>(personalFinder).color,
+        equals(KijijiTokens.surfaceEspresso),
+      );
+      expect(
+        tester.widget<Material>(shopFinder).color,
+        equals(KijijiTokens.surfacePaper),
+      );
+      expect(
+        tester
+            .widget<KijijiStiftIcon>(
+              find.descendant(
+                of: personalFinder,
+                matching: find.byType(KijijiStiftIcon),
+              ),
+            )
+            .icon,
+        equals(StiftIconId.person),
+      );
+      expect(
+        tester
+            .widget<KijijiStiftIcon>(
+              find.descendant(
+                of: shopFinder,
+                matching: find.byType(KijijiStiftIcon),
+              ),
+            )
+            .icon,
+        equals(StiftIconId.verified),
+      );
+      expect(
+        find.descendant(of: shopFinder, matching: find.text('Mama Grace')),
+        findsOneWidget,
+      );
+
+      // Tap My Shop (Verified) -> flips cleanly to Sun-Gold (#F9C53D) + Espresso ink
+      await tester.tap(shopFinder);
+      await tester.pumpAndSettle();
+
+      expect(
+        tester.widget<Material>(shopFinder).color,
+        equals(KijijiTokens.surfaceSunGold),
+      );
+      expect(
+        tester.widget<Material>(personalFinder).color,
+        equals(KijijiTokens.surfacePaper),
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Map Pin Icon uses StiftIconId.location across Merchant cards, LocalMerchantMapSheet & PublicProfileSheet View on Map', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
+        walletBackupState: WalletBackupState.active,
+      );
+      await tester.pumpWidget(SovereignCommunityApp(facade: facade));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('dock_tab_market')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('market_section_merchants')));
+      await tester.pumpAndSettle();
+
+      // 1. Merchant card pin button uses StiftIconId.location
+      final KijijiStiftIcon merchantPinIcon = tester.widget<KijijiStiftIcon>(
+        find.descendant(
+          of: find.byKey(const Key('market_merchant_pin_merch_1')),
+          matching: find.byType(KijijiStiftIcon),
+        ),
+      );
+      expect(merchantPinIcon.icon, equals(StiftIconId.location));
+
+      // 2. LocalMerchantMapSheet row uses StiftIconId.location
+      await tester.tap(find.byKey(const Key('market_merchant_pin_merch_1')));
+      await tester.pumpAndSettle();
+      final Iterable<KijijiStiftIcon> mapRowIcons = tester.widgetList<KijijiStiftIcon>(
+        find.descendant(
+          of: find.byKey(const Key('market_map_merchant_row_merch_1')),
+          matching: find.byType(KijijiStiftIcon),
+        ),
+      );
+      expect(
+        mapRowIcons.any((KijijiStiftIcon i) => i.icon == StiftIconId.location),
+        isTrue,
+      );
+      expect(
+        mapRowIcons.any((KijijiStiftIcon i) => i.icon == StiftIconId.pin),
+        isFalse,
+      );
+      await tester.tap(find.byKey(const Key('market_local_map_close_btn')));
+      await tester.pumpAndSettle();
+
+      // 3. PublicProfileSheet "View on Map" chip uses StiftIconId.location
+      await tester.tap(find.byKey(const Key('market_merchant_card_merch_1')));
+      await tester.pumpAndSettle();
+      final KijijiStiftIcon viewOnMapIcon = tester.widget<KijijiStiftIcon>(
+        find.descendant(
+          of: find.byKey(const Key('public_profile_view_map_btn')),
+          matching: find.byType(KijijiStiftIcon),
+        ),
+      );
+      expect(viewOnMapIcon.icon, equals(StiftIconId.location));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('BC-09 TextPolishService UI: hidden when disabled; visible + polishes & 1-tap Undo when enabled', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
+        walletBackupState: WalletBackupState.active,
+      );
+
+      // 1. Default disabled -> Improve text button strictly hidden
+      await tester.pumpWidget(SovereignCommunityApp(facade: facade));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('dock_tab_market')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('primary_add_fab')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('market_ai_polish_btn')), findsNothing);
+      expect(find.byKey(const Key('market_ai_polish_undo_btn')), findsNothing);
+
+      // 2. Enabled via test adapter -> visible, polishes active draft, and 1-tap Undo restores exact original!
+      final _TestEnabledTextPolishAdapter adapter =
+          _TestEnabledTextPolishAdapter();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (BuildContext ctx) {
+                return Center(
+                  child: FilledButton(
+                    key: const Key('open_ai_compose'),
+                    onPressed: () {
+                      showMarketAddProductSheet(
+                        context: ctx,
+                        snapshot: _makeSnapshot(),
+                        textPolishService: TextPolishService(adapter: adapter),
+                        onPublishListing: ({
+                          required String title,
+                          required String description,
+                          required int priceSats,
+                          required String priceAmountStr,
+                          required String currency,
+                          String? category,
+                          String? discountLabel,
+                          Uint8List? photoBytes,
+                          List<Uint8List>? photoBytesList,
+                          List<String>? retainedImageRefs,
+                          List<String>? tags,
+                          MarketStockMode stockMode =
+                              MarketStockMode.singleItem,
+                          MarketFulfillmentMode fulfillmentMode =
+                              MarketFulfillmentMode.pickup,
+                          MarketPaymentPreference paymentPreference =
+                              MarketPaymentPreference.payAtPickup,
+                          String? pickupArea,
+                          ProfileSlot? authorSlot,
+                          String? listingId,
+                        }) =>
+                            const MarketListingPublishResult(
+                              success: true,
+                              message: 'ok',
+                            ),
+                      );
+                    },
+                    child: const Text('Open'),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('open_ai_compose')));
+      await tester.pumpAndSettle();
+
+      final Finder polishBtn = find.byKey(const Key('market_ai_polish_btn'));
+      expect(polishBtn, findsOneWidget);
+      expect(find.byKey(const Key('market_ai_polish_undo_btn')), findsNothing);
+      expect(
+        tester
+            .widget<KijijiStiftIcon>(
+              find.descendant(
+                of: polishBtn,
+                matching: find.byType(KijijiStiftIcon),
+              ),
+            )
+            .icon,
+        equals(StiftIconId.sparkle),
+      );
+
+      await tester.enterText(
+        find.byKey(const Key('market_product_name_input')),
+        'fresh mangoes',
+      );
+      await tester.enterText(
+        find.byKey(const Key('market_product_description_input')),
+        'picked this morning',
+      );
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(polishBtn);
+      await tester.tap(polishBtn);
+      await tester.pumpAndSettle();
+
+      expect(adapter.calls.length, equals(1));
+      expect(
+        tester
+            .widget<TextField>(
+              find.byKey(const Key('market_product_name_input')),
+            )
+            .controller!
+            .text,
+        equals('Polished: fresh mangoes'),
+      );
+      expect(
+        tester
+            .widget<TextField>(
+              find.byKey(const Key('market_product_description_input')),
+            )
+            .controller!
+            .text,
+        equals('Clear & friendly: picked this morning'),
+      );
+
+      // 1-tap Undo restores exact original title & description
+      final Finder undoBtn = find.byKey(const Key('market_ai_polish_undo_btn'));
+      expect(undoBtn, findsOneWidget);
+      await tester.tap(undoBtn);
+      await tester.pumpAndSettle();
+
+      expect(
+        tester
+            .widget<TextField>(
+              find.byKey(const Key('market_product_name_input')),
+            )
+            .controller!
+            .text,
+        equals('fresh mangoes'),
+      );
+      expect(
+        tester
+            .widget<TextField>(
+              find.byKey(const Key('market_product_description_input')),
+            )
+            .controller!
+            .text,
+        equals('picked this morning'),
+      );
+      expect(undoBtn, findsNothing);
       expect(tester.takeException(), isNull);
     });
   });

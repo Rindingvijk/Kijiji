@@ -1950,6 +1950,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         // Keep honest empty-state summary if feed cannot be queried yet.
       }
 
+      final List<String> resolvedMarketCategories = w['market_categories'] != null
+          ? CommunitySummaryModel.parseMarketCategories(w['market_categories'])
+          : (activeComm?.effectiveMarketCategories ?? marketListingCategories);
+
       return HomeSnapshot(
         communityName: communityName,
         communityShortName: communityShortName,
@@ -1982,6 +1986,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         quickZapDefaultSats: _cachedQuickZapDefaultSats,
         rateHistory: _cachedRateHistory,
         rateDeltaBps: _cachedRateDeltaBps,
+        marketCategories: resolvedMarketCategories,
       );
     }
 
@@ -1999,6 +2004,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final int cityTempC = (w['city_temperature_celsius'] as num?)?.toInt() ??
         _cachedActiveCommunity?.cityTemperatureCelsius ??
         (communityName.toLowerCase().contains('kilifi') ? 29 : 23);
+    final List<String> resolvedMarketCategories = w['market_categories'] != null
+        ? CommunitySummaryModel.parseMarketCategories(w['market_categories'])
+        : (_cachedActiveCommunity?.effectiveMarketCategories ??
+            contentSnap.effectiveMarketCategories);
     return HomeSnapshot(
       communityName: communityName,
       communityShortName: communityShortName,
@@ -2036,6 +2045,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       quickZapDefaultSats: _cachedQuickZapDefaultSats,
       rateHistory: _cachedRateHistory,
       rateDeltaBps: _cachedRateDeltaBps,
+      marketCategories: resolvedMarketCategories,
     );
   }
 
@@ -4020,6 +4030,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
+  @visibleForTesting
+  CommunitySummaryModel parseCommunityMapForTest(Map<String, dynamic> map) =>
+      _parseCommunityMap(map);
+
   CommunitySummaryModel _parseCommunityMap(
     Map<String, dynamic> map, {
     bool isJoinedDefault = true,
@@ -4027,6 +4041,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String? rawId =
         _nonEmptyString(map['community_id']) ?? _nonEmptyString(map['id']);
     final String? rawRelay = _nonEmptyString(map['relay_url']);
+    final List<String> parsedMarketCategories =
+        CommunitySummaryModel.parseMarketCategories(map['market_categories']);
     final bool liveMode =
         _liveNetworkEnabledOverrideForTest == true ||
         _cachedLiveNetworkEnabled == true ||
@@ -4061,6 +4077,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         welcomeSummary:
             'Join a community to connect with neighbors and local merchants.',
         isJoined: false,
+        marketCategories: parsedMarketCategories,
       );
     }
 
@@ -4126,6 +4143,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       localCurrency: localCurrency,
       welcomeSummary: welcomeSummary,
       isJoined: isJoined,
+      marketCategories: parsedMarketCategories,
     );
   }
 

@@ -787,6 +787,7 @@ void main() {
         priceSats: 2000,
         priceAmountStr: '200',
         currency: 'KES',
+        category: 'Fresh Produce',
         photoBytes: dupPng,
       );
       final MarketListingPublishResult pubB = dupFacade.publishMarketListing(
@@ -795,6 +796,7 @@ void main() {
         priceSats: 2200,
         priceAmountStr: '220',
         currency: 'KES',
+        category: 'Fresh Produce',
         photoBytes: dupPng,
       );
       expect(pubA.success, isTrue);
@@ -978,7 +980,8 @@ void main() {
       await tester.tap(find.byKey(const Key('primary_add_fab')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('market_add_product_sheet')), findsOneWidget);
-      expect(find.byKey(const Key('market_compose_scope_badge')), findsOneWidget);
+      // Legacy scope badge pill removed in favor of clean top Post As switcher
+      expect(find.byKey(const Key('market_compose_scope_badge')), findsNothing);
       // Old Round 1 switch removed
       expect(find.byKey(const Key('market_deal_switch')), findsNothing);
 
@@ -1084,7 +1087,23 @@ void main() {
         equals('250'),
       );
 
-      // QA-FT2-03: Category chip selects on first tap and clears back to null on second tap!
+      // Mandatory Category check: starts unselected, blocks submit until selected, then selects cleanly!
+      expect(
+        tester
+            .widget<ChoiceChip>(find.byKey(const Key('market_cat_goods')))
+            .selected,
+        isFalse,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('market_publish_product_btn')),
+      );
+      await tester.tap(find.byKey(const Key('market_publish_product_btn')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Please select a category for your listing.'),
+        findsOneWidget,
+      );
+
       await tester.ensureVisible(find.byKey(const Key('market_cat_goods')));
       await tester.tap(find.byKey(const Key('market_cat_goods')));
       await tester.pumpAndSettle();
@@ -1093,14 +1112,6 @@ void main() {
             .widget<ChoiceChip>(find.byKey(const Key('market_cat_goods')))
             .selected,
         isTrue,
-      );
-      await tester.tap(find.byKey(const Key('market_cat_goods')));
-      await tester.pumpAndSettle();
-      expect(
-        tester
-            .widget<ChoiceChip>(find.byKey(const Key('market_cat_goods')))
-            .selected,
-        isFalse,
       );
 
       // Reserved trust word in member discount badge MUST fail closed with inline error!
@@ -1121,7 +1132,7 @@ void main() {
         findsOneWidget,
       );
 
-      // Replace with clean free-text member discount badge & leave category NULL (optional!)
+      // Replace with clean free-text member discount badge & publish with selected Goods category
       await tester.ensureVisible(
         find.byKey(const Key('market_product_discount_input')),
       );
@@ -1136,7 +1147,7 @@ void main() {
       await tester.tap(find.byKey(const Key('market_publish_product_btn')));
       await tester.pumpAndSettle();
 
-      // Sheet closed and new listing appears in Market with photo + null category + member discount badge
+      // Sheet closed and new listing appears in Market with photo + Goods category + member discount badge
       expect(find.byKey(const Key('market_add_product_sheet')), findsNothing);
       expect(find.text('Organic Hibiscus Tea'), findsOneWidget);
       expect(find.text('Fresh harvest · 5% off'), findsOneWidget);
@@ -1145,7 +1156,7 @@ void main() {
       final MarketProductItem published = facade
           .loadMarketListings()
           .firstWhere((MarketProductItem p) => p.name == 'Organic Hibiscus Tea');
-      expect(published.category, isNull);
+      expect(published.category, equals('Goods'));
       expect(published.priceSats, equals(2500));
       expect(published.isVerifiedMerchantDiscount, isFalse);
 
@@ -1178,6 +1189,11 @@ void main() {
       );
       await tester.pumpAndSettle();
       await tester.ensureVisible(
+        find.byKey(const Key('market_cat_fresh_produce')),
+      );
+      await tester.tap(find.byKey(const Key('market_cat_fresh_produce')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
         find.byKey(const Key('market_publish_product_btn')),
       );
       await tester.tap(find.byKey(const Key('market_publish_product_btn')));
@@ -1201,6 +1217,11 @@ void main() {
       );
       await tester.pumpAndSettle();
       await tester.ensureVisible(
+        find.byKey(const Key('market_cat_fresh_produce')),
+      );
+      await tester.tap(find.byKey(const Key('market_cat_fresh_produce')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
         find.byKey(const Key('market_publish_product_btn')),
       );
       await tester.tap(find.byKey(const Key('market_publish_product_btn')));
@@ -1219,6 +1240,7 @@ void main() {
         priceSats: 100000001,
         priceAmountStr: '100000001',
         currency: 'SATS',
+        category: 'Other',
       );
       expect(overCap.success, isFalse);
       expect(overCap.errorCode, equals('MARKETPLACE_LISTING_TYPE_INVALID'));

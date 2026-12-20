@@ -100,15 +100,56 @@ enum MarketListingStatus {
   }
 }
 
-/// Canonical optional broad community Market categories (`NOSTR_MARKET_LISTINGS_30402.md` §1.2).
+/// Canonical default community Market categories (12 defaults matching Rust `MARKET_LISTING_CATEGORIES`).
 const List<String> marketListingCategories = <String>[
   'Food & Groceries',
+  'Fresh Produce',
+  'Clothing & Shoes',
   'Goods',
+  'Home & Living',
+  'Electronics',
+  'Tools & Hardware',
   'Services',
   'Crafts',
-  'Electronics',
+  'Health & Beauty',
+  'Bikes & Transport',
   'Other',
 ];
+
+/// Normalizes a community's configurable Market categories list, falling back to
+/// the 12 default [marketListingCategories] whenever absent or empty.
+List<String> resolveMarketCategories(Iterable<String>? rawCategories) {
+  if (rawCategories == null) {
+    return marketListingCategories;
+  }
+  final List<String> normalized = <String>[];
+  final Set<String> seenLower = <String>{};
+  for (final String raw in rawCategories) {
+    final String trimmed = raw.trim();
+    if (trimmed.isEmpty) continue;
+    final String lower = trimmed.toLowerCase();
+    if (seenLower.add(lower)) {
+      normalized.add(trimmed);
+      if (normalized.length >= 20) break;
+    }
+  }
+  if (normalized.isEmpty) {
+    return marketListingCategories;
+  }
+  return List<String>.unmodifiable(normalized);
+}
+
+/// Deterministic widget-key suffix for any Market category label
+/// (e.g. `'Food & Groceries'` -> `'food_groceries'`, `'Fresh Produce'` -> `'fresh_produce'`).
+String marketCategoryKeySuffix(String category) {
+  final String slug = category
+      .trim()
+      .toLowerCase()
+      .replaceAll('&', ' ')
+      .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+      .replaceAll(RegExp(r'^_+|_+$'), '');
+  return slug.isEmpty ? 'category' : slug;
+}
 
 /// Reserved trust/governance keywords rejected on `member_p2p` free-text discount badges (`SEC-FT2-05`).
 const List<String> reservedMarketDiscountTrustWords = <String>[
@@ -932,6 +973,7 @@ class CommunitySummaryModel {
     required this.welcomeSummary,
     required this.isJoined,
     this.cityTemperatureCelsius = 23,
+    this.marketCategories = marketListingCategories,
   });
 
   final String id;
@@ -951,6 +993,27 @@ class CommunitySummaryModel {
   /// City-level Zero-GPS temperature (°C) broadcast by the Community Server.
   final int cityTemperatureCelsius;
 
+  /// Community-configurable Market categories hydrated from Rust `CommunityStateDto.market_categories`
+  /// (falling back to the 12 default [marketListingCategories] when empty/absent).
+  final List<String> marketCategories;
+
+  /// Effective non-empty Market categories for this community.
+  List<String> get effectiveMarketCategories =>
+      resolveMarketCategories(marketCategories);
+
+  /// Parses raw JSON `market_categories` arrays from Rust `CommunityStateDto`,
+  /// falling back to the 12 defaults when null, malformed, or empty.
+  static List<String> parseMarketCategories(Object? raw) {
+    if (raw is List<dynamic>) {
+      final List<String> items = raw
+          .map((dynamic e) => e?.toString().trim() ?? '')
+          .where((String s) => s.isNotEmpty)
+          .toList(growable: false);
+      return resolveMarketCategories(items);
+    }
+    return marketListingCategories;
+  }
+
   String get displayDomainLabel =>
       isMockupFallbackDomain ? 'Demo domain · $lnurlDomain' : lnurlDomain;
 
@@ -960,6 +1023,7 @@ class CommunitySummaryModel {
     String? lnurlDomain,
     bool? isMockupFallbackDomain,
     int? cityTemperatureCelsius,
+    List<String>? marketCategories,
   }) {
     return CommunitySummaryModel(
       id: id,
@@ -978,6 +1042,9 @@ class CommunitySummaryModel {
       isJoined: isJoined ?? this.isJoined,
       cityTemperatureCelsius:
           cityTemperatureCelsius ?? this.cityTemperatureCelsius,
+      marketCategories: marketCategories != null
+          ? resolveMarketCategories(marketCategories)
+          : this.marketCategories,
     );
   }
 }

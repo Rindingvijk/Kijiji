@@ -158,6 +158,7 @@ void main() {
         description: 'Local harvest jar.',
         priceSats: 2100,
         currency: 'SAT',
+        category: 'Fresh Produce',
       );
       expect(listRes.success, isTrue);
       final List<MarketProductItem> liveListings = facade.loadMarketListings();
@@ -707,6 +708,7 @@ void main() {
         const Key('market_product_price_input'),
         '1500',
       );
+      await _scrollAndTap(tester, const Key('market_cat_fresh_produce'));
       await _scrollAndTap(tester, const Key('market_publish_product_btn'));
       expect(facade.syncCallCount, equals(3));
 

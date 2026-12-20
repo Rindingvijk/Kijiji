@@ -12,7 +12,10 @@
 //!   into non-test production binaries (`SEC-P5S3-SPEC-01`).
 
 use core_protocol_engine::{
-    commerce::validate_market_p2p_expiry_days,
+    commerce::{
+        default_market_listing_categories, validate_community_market_categories,
+        validate_market_p2p_expiry_days,
+    },
     directory_and_gps::{
         parse_and_validate_bare_https_origin, parse_and_validate_directory_card,
         validate_nip11_compliance_for_relay_host,
@@ -22,7 +25,7 @@ use core_protocol_engine::{
 };
 use core_types::{
     CircularEconomyNip11V1, CommunityRole, DomainError, ErrorCode, MediaClass,
-    DEFAULT_MARKET_P2P_EXPIRY_DAYS, MEDIA_IMAGE_MAX_BYTES,
+    DEFAULT_MARKET_P2P_EXPIRY_DAYS, MARKET_LISTING_MAX_CUSTOM_CATEGORIES, MEDIA_IMAGE_MAX_BYTES,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -62,7 +65,8 @@ pub const ADMISSION_REDEEM_TIMEOUT: Duration = Duration::from_secs(10);
 pub const BLOSSOM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Validated NIP-11 fetch result including optional top-level `pubkey`, canonical bare `blossom_url`,
-/// and community `p2p_listing_expiry_days` (`1..=365`, default `30`).
+/// community `p2p_listing_expiry_days` (`1..=365`, default `30`), and community `market_categories`
+/// (`1..=20` unique plain-text categories, defaulting to the 12 canonical `MARKET_LISTING_CATEGORIES`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nip11FetchedDocument {
     pub canonical_wss_url: String,
@@ -70,6 +74,7 @@ pub struct Nip11FetchedDocument {
     pub canonical_blossom_url: String,
     pub pubkey: Option<String>,
     pub p2p_listing_expiry_days: u32,
+    pub market_categories: Vec<String>,
     pub doc: CircularEconomyNip11V1,
 }
 
@@ -307,6 +312,59 @@ pub fn parse_and_validate_nip11_response(
         }
     };
 
+    // Extract & validate optional `circular_economy_profile.market_categories` (`1..=20` unique
+    // plain-text labels, `2..=32` chars each; absent/null/empty defaults to the 12 canonical
+    // `MARKET_LISTING_CATEGORIES`) before strict `CircularEconomyNip11V1` (`deny_unknown_fields`)
+    // deserialization.
+    let market_categories = match val
+        .get_mut("circular_economy_profile")
+        .and_then(Value::as_object_mut)
+        .and_then(|obj| obj.remove("market_categories"))
+    {
+        None | Some(Value::Null) => default_market_listing_categories(),
+        Some(Value::Array(arr)) if arr.is_empty() => default_market_listing_categories(),
+        Some(Value::Array(arr)) => {
+            if arr.len() > MARKET_LISTING_MAX_CUSTOM_CATEGORIES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayNip11NonCompliant,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("NIP-11 market_categories exceeds maximum of 20 categories"));
+            }
+            let mut raw_cats = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    DomainError::new(
+                        ErrorCode::RelayNip11NonCompliant,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("NIP-11 market_categories entries must all be strings")
+                })?;
+                raw_cats.push(s.to_string());
+            }
+            validate_community_market_categories(&raw_cats, trace_id).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayNip11NonCompliant,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail(
+                    "NIP-11 market_categories must contain 1..=20 unique 2..=32 char plain-text categories",
+                )
+            })?
+        }
+        Some(_) => {
+            return Err(DomainError::new(
+                ErrorCode::RelayNip11NonCompliant,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("NIP-11 market_categories must be an array of 1..=20 category strings"));
+        }
+    };
+
     // Pre-validate `directory_card` raw JSON so injected GPS keys deterministically map to ZeroGpsViolation
     // and unknown PII keys map to DirectoryPiiSchemaViolation!
     if let Some(card_val) = val
@@ -345,6 +403,7 @@ pub fn parse_and_validate_nip11_response(
         canonical_blossom_url,
         pubkey: optional_pubkey,
         p2p_listing_expiry_days,
+        market_categories,
         doc,
     })
 }
@@ -1767,6 +1826,111 @@ mod tests {
                 err.code,
                 ErrorCode::RelayNip11NonCompliant,
                 "expected reject for {bad_extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn nip11_market_categories_defaults_validates_and_rejects_invalid() {
+        let base_nip11 = |extra_field: &str| -> String {
+            format!(
+                r#"{{
+                    "supported_nips": [1,9,10,11,17,22,23,25,29,40,42,43,44,50,51,52,56,57,58,59,65,70,78,86,92,98,99],
+                    "limitation": {{ "auth_required": true, "restricted_writes": true }},
+                    "circular_economy_profile": {{
+                        "version": "1.0",
+                        "relay_auth_mode": "closed_nip42_req_event",
+                        "nip42_max_skew_seconds": 300,
+                        "admission_modes": ["invite_qr"],
+                        "blossom_url": "https://media.community.example",
+                        "blossom_private_class": "hybrid_b1_b2",
+                        "steward_report_delivery": "multi_steward_fanout_nip59",
+                        "directory_card": {{
+                            "name": "Community Hub",
+                            "welcome_summary": "Closed circular economy.",
+                            "approx_member_count": 100,
+                            "verified_merchant_count": 10,
+                            "supported_languages": ["en"],
+                            "local_currency": "KES",
+                            "public_classroom_preview_refs": []
+                        }},
+                        "board_policy_summary": {{
+                            "merchant_max_active_discounts": 3,
+                            "merchant_broadcast_max_per_24h": 1,
+                            "merchant_discount_max_expiry_seconds": 2592000
+                        }}{extra_field}
+                    }}
+                }}"#
+            )
+        };
+
+        let expected_defaults = default_market_listing_categories();
+        assert_eq!(expected_defaults.len(), 12);
+
+        // Absent, null, or empty array fall back to the 12 canonical defaults
+        for fallback_extra in [
+            "",
+            r#", "market_categories": null"#,
+            r#", "market_categories": []"#,
+        ] {
+            let doc = parse_and_validate_nip11_response(
+                "relay.community.example",
+                base_nip11(fallback_extra).as_bytes(),
+                "t-cats-def",
+            )
+            .unwrap();
+            assert_eq!(doc.market_categories, expected_defaults);
+        }
+
+        // Valid custom categories pass and are preserved trimmed
+        let custom_doc = parse_and_validate_nip11_response(
+            "relay.community.example",
+            base_nip11(r#", "market_categories": ["Solar & Energy", "Livestock", "Tailoring"]"#)
+                .as_bytes(),
+            "t-cats-custom",
+        )
+        .unwrap();
+        assert_eq!(
+            custom_doc.market_categories,
+            vec!["Solar & Energy", "Livestock", "Tailoring"]
+        );
+
+        // Out-of-bounds (>20), wrong types, duplicates, <2 or >32 chars, HTML/BiDi/GPS, reserved trust words fail closed
+        let twenty_one_json = serde_json::to_string(
+            &(1..=21)
+                .map(|i| format!("Category {i:02}"))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let over_cap_extra = format!(r#", "market_categories": {twenty_one_json}"#);
+        let long_cat_extra = format!(r#", "market_categories": ["{}"]"#, "A".repeat(33));
+
+        for bad_extra in [
+            over_cap_extra.as_str(),
+            long_cat_extra.as_str(),
+            r#", "market_categories": "Food""#,
+            r#", "market_categories": [123]"#,
+            r#", "market_categories": ["A"]"#,
+            r#", "market_categories": ["Solar", "solar"]"#,
+            r#", "market_categories": ["<b>Food</b>"]"#,
+            r#", "market_categories": ["Food\u202EDeal"]"#,
+            r#", "market_categories": ["-1.2921, 36.8219"]"#,
+            r#", "market_categories": ["Verified Merchants"]"#,
+            r#", "market_categories": ["Official Store"]"#,
+            r#", "market_categories": ["Steward Choice"]"#,
+            r#", "market_categories": ["Admin Panel"]"#,
+            r#", "market_categories": ["Moderator Picks"]"#,
+        ] {
+            let err = parse_and_validate_nip11_response(
+                "relay.community.example",
+                base_nip11(bad_extra).as_bytes(),
+                "t-cats-bad",
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::RelayNip11NonCompliant,
+                "expected RelayNip11NonCompliant for {bad_extra}"
             );
         }
     }
