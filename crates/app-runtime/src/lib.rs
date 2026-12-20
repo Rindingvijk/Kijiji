@@ -47,12 +47,14 @@ use core_ports::{
 use core_protocol_engine::{
     classroom::reject_raw_html_or_script,
     commerce::{
-        canonicalize_lnurl_recipient, classify_and_hash_payout_target_for_network,
-        classify_rate_freshness, classify_smart_send_target, convert_sats_to_fiat_minor,
+        build_market_listing_30402_event, canonicalize_lnurl_recipient,
+        classify_and_hash_payout_target_for_network, classify_rate_freshness,
+        classify_smart_send_target, convert_sats_to_fiat_minor,
         decode_and_verify_payout_pin_record, evaluate_customer_payout_pin,
-        is_timestamp_within_72h_or_future, validate_market_listing_30402,
-        validate_quick_zap_default_sats, MerchantPayoutPinRecord, PayoutPinDecision,
-        PayoutTargetClass, StoredPayoutPinState, NS_MERCHANT_PAYOUT_PINS,
+        is_timestamp_within_72h_or_future, parse_market_listing_30402_event,
+        validate_market_p2p_expiry_days, validate_quick_zap_default_sats, MarketListing30402Input,
+        MerchantPayoutPinRecord, PayoutPinDecision, PayoutTargetClass, StoredPayoutPinState,
+        NS_MERCHANT_PAYOUT_PINS,
     },
     directory_and_gps::{enforce_zero_gps_on_event, parse_and_validate_bare_https_origin},
     handles_and_profiles::{
@@ -75,12 +77,13 @@ use core_protocol_engine::{
 use core_redaction::contains_gps_pattern;
 use core_types::{
     ActiveLightningAddressSource, BitcoinNetwork, CommunityLnurlMode, CommunityRole,
-    DirectoryCard7Fields, DomainError, ErrorCode, LightningAddressState, MediaClass,
-    NostrEventEnvelope, NostrProfileMetadata, PaymentStatus, ProfileSlot, RateFreshnessBand,
-    ReceiptDocument, RelayScope, ReportCategory, WalletBackupState, ALLOWED_FIAT_PREFERENCES,
-    DEFAULT_FALLBACK_LNURL_DOMAIN, DEFAULT_PLATFORM_LNURL_DOMAIN,
-    MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS, PAYMENT_DUPLICATE_WINDOW_SECONDS,
-    WALLET_BACKUP_QUIZ_WORDS,
+    DirectoryCard7Fields, DomainError, ErrorCode, LightningAddressState, ListingType,
+    MarketFulfillmentMode, MarketListingStatus, MarketPaymentPreference, MarketStockMode,
+    MediaClass, NostrEventEnvelope, NostrProfileMetadata, PaymentStatus, ProfileSlot,
+    RateFreshnessBand, ReceiptDocument, RelayScope, ReportCategory, WalletBackupState,
+    ALLOWED_FIAT_PREFERENCES, DEFAULT_FALLBACK_LNURL_DOMAIN, DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+    DEFAULT_PLATFORM_LNURL_DOMAIN, MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS,
+    PAYMENT_DUPLICATE_WINDOW_SECONDS, SECONDS_PER_DAY, WALLET_BACKUP_QUIZ_WORDS,
 };
 use k256::schnorr::SigningKey;
 #[cfg(feature = "live-network")]
@@ -148,6 +151,7 @@ const KIND_METADATA: u16 = 0;
 const KIND_GIFT_WRAP: u16 = 1059;
 const MAX_SYNCED_PROFILES_IN_RAM: usize = 512;
 const MAX_SYNCED_PROFILE_JSON_BYTES: usize = 16_384;
+const MAX_MARKET_LISTINGS_CACHE: usize = 256;
 const APP_STATE_KEY_COMMUNITIES: &str = "communities_v1";
 const APP_STATE_KEY_PROFILES: &str = "profiles_v1";
 const APP_STATE_KEY_WALLET_PREFS: &str = "wallet_prefs_v1";
@@ -556,7 +560,7 @@ pub enum RuntimeCommand {
     PublishMarketListing {
         #[serde(default)]
         listing_id: Option<String>,
-        #[serde(default)]
+        #[serde(default, alias = "author_slot")]
         slot: Option<ProfileSlot>,
         title: String,
         #[serde(default)]
@@ -572,6 +576,28 @@ pub enum RuntimeCommand {
         discount_label: Option<String>,
         #[serde(default)]
         image_ref: Option<String>,
+        #[serde(default)]
+        image_refs: Vec<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        stock_mode: Option<MarketStockMode>,
+        #[serde(default)]
+        fulfillment_mode: Option<MarketFulfillmentMode>,
+        #[serde(default)]
+        payment_preference: Option<MarketPaymentPreference>,
+        #[serde(default)]
+        pickup_area: Option<String>,
+    },
+    UpdateMarketListingStatus {
+        listing_id: String,
+        status: MarketListingStatus,
+    },
+    RenewMarketListing {
+        listing_id: String,
+    },
+    DeleteMarketListing {
+        listing_id: String,
     },
     PublishProfileMetadata {
         slot: ProfileSlot,
@@ -853,7 +879,12 @@ impl fmt::Debug for RuntimeCommand {
                 .field("slot", slot)
                 .finish(),
             Self::PublishMarketListing {
-                slot, price_sats, ..
+                slot,
+                price_sats,
+                stock_mode,
+                fulfillment_mode,
+                payment_preference,
+                ..
             } => f
                 .debug_struct("PublishMarketListing")
                 .field("listing_id", &"<REDACTED_LISTING_FIELD>")
@@ -866,6 +897,25 @@ impl fmt::Debug for RuntimeCommand {
                 .field("category", &"<REDACTED_LISTING_FIELD>")
                 .field("discount_label", &"<REDACTED_LISTING_FIELD>")
                 .field("image_ref", &"<REDACTED_LISTING_FIELD>")
+                .field("image_refs", &"<REDACTED_LISTING_FIELD>")
+                .field("tags", &"<REDACTED_LISTING_FIELD>")
+                .field("stock_mode", stock_mode)
+                .field("fulfillment_mode", fulfillment_mode)
+                .field("payment_preference", payment_preference)
+                .field("pickup_area", &"<REDACTED_LISTING_FIELD>")
+                .finish(),
+            Self::UpdateMarketListingStatus { status, .. } => f
+                .debug_struct("UpdateMarketListingStatus")
+                .field("listing_id", &"<REDACTED_LISTING_FIELD>")
+                .field("status", status)
+                .finish(),
+            Self::RenewMarketListing { .. } => f
+                .debug_struct("RenewMarketListing")
+                .field("listing_id", &"<REDACTED_LISTING_FIELD>")
+                .finish(),
+            Self::DeleteMarketListing { .. } => f
+                .debug_struct("DeleteMarketListing")
+                .field("listing_id", &"<REDACTED_LISTING_FIELD>")
                 .finish(),
             Self::PublishProfileMetadata { slot, .. } => f
                 .debug_struct("PublishProfileMetadata")
@@ -1052,6 +1102,7 @@ impl CommunityRegistryState {
             fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
             city_weather_code: CityWeatherCode::Rainy,
             role: CommunityRole::Neighbor,
+            p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
         }
     }
 
@@ -1067,6 +1118,7 @@ impl CommunityRegistryState {
             fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
             city_weather_code: CityWeatherCode::Rainy,
             role: CommunityRole::Neighbor,
+            p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
         };
         let kilifi = CommunityStateDto {
             community_id: KILIFI_COMMUNITY_ID.to_string(),
@@ -1079,6 +1131,7 @@ impl CommunityRegistryState {
             fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
             city_weather_code: CityWeatherCode::Sunny,
             role: CommunityRole::Neighbor,
+            p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
         };
         let mut catalog_by_relay = BTreeMap::new();
         catalog_by_relay.insert(
@@ -1960,8 +2013,134 @@ impl AppRuntime {
         Ok(accepted)
     }
 
+    /// Ingests a validated local-community `kind: 30402` catalog listing into `self.market_listings`
+    /// using parameterized replaceable ordering `(created_at DESC, id ASC)` per `(community_id, author_pubkey, listing_id)`.
+    fn ingest_synced_market_listing_30402(
+        &self,
+        scope: RelayScope,
+        ev: &NostrEventEnvelope,
+        trace_id: &str,
+    ) -> bool {
+        if scope != RelayScope::LocalCommunity || ev.kind != 30402 {
+            return false;
+        }
+        let active_comm = self
+            .communities
+            .lock()
+            .map(|g| g.active())
+            .unwrap_or_else(|_| self.default_communities_state().active());
+        if active_comm.community_id.is_empty() {
+            return false;
+        }
+        let Ok(parsed) =
+            parse_market_listing_30402_event(ev, Some(&active_comm.blossom_url), trace_id)
+        else {
+            return false;
+        };
+        let author_slot = match parsed.listing_type {
+            ListingType::VerifiedMerchant | ListingType::VerifiedMerchantDiscount => {
+                ProfileSlot::Shop
+            }
+            ListingType::MemberP2p => ProfileSlot::Personal,
+        };
+        let dto = MarketListingDto {
+            id: ev.id.clone(),
+            listing_id: parsed.listing_id,
+            author_pubkey: ev.pubkey.clone(),
+            author_slot,
+            community_id: active_comm.community_id,
+            listing_type: parsed.listing_type,
+            title: parsed.title,
+            description: parsed.description,
+            price_sats: parsed.price_sats,
+            price_amount_str: parsed.price_amount_str,
+            currency: parsed.currency,
+            category: parsed.category,
+            discount_label: parsed.discount_label,
+            image_ref: parsed.image_ref,
+            image_refs: parsed.image_refs,
+            tags: parsed.tags,
+            stock_mode: parsed.stock_mode,
+            fulfillment_mode: parsed.fulfillment_mode,
+            payment_preference: parsed.payment_preference,
+            status: parsed.status,
+            pickup_area: parsed.pickup_area,
+            expires_at_unix: parsed.expires_at_unix,
+            created_at_unix: ev.created_at,
+            event: ev.clone(),
+        };
+        let Ok(mut guard) = self.market_listings.lock() else {
+            return false;
+        };
+        if let Some(pos) = guard.iter().position(|existing| {
+            existing.community_id == dto.community_id
+                && existing.author_pubkey == dto.author_pubkey
+                && existing.listing_id == dto.listing_id
+        }) {
+            let existing = &guard[pos];
+            let is_newer = dto.created_at_unix > existing.created_at_unix
+                || (dto.created_at_unix == existing.created_at_unix && dto.id < existing.id);
+            if !is_newer {
+                return false;
+            }
+            let mut old = guard.remove(pos);
+            zeroize_market_listing(&mut old);
+        }
+        while guard.len() >= MAX_MARKET_LISTINGS_CACHE {
+            let mut evicted = guard.remove(0);
+            zeroize_market_listing(&mut evicted);
+        }
+        guard.push(dto);
+        true
+    }
+
+    /// Processes an author-scoped NIP-09 `kind: 5` deletion event targeting `kind: 30402` market listings.
+    fn ingest_synced_market_deletion_kind5(
+        &self,
+        scope: RelayScope,
+        ev: &NostrEventEnvelope,
+    ) -> bool {
+        if scope != RelayScope::LocalCommunity || ev.kind != 5 {
+            return false;
+        }
+        let active_comm_id = self
+            .communities
+            .lock()
+            .map(|g| g.active().community_id)
+            .unwrap_or_else(|_| self.default_communities_state().active().community_id);
+        let e_targets: Vec<&str> = ev.tag_values("e");
+        let a_targets: Vec<&str> = ev.tag_values("a");
+        if e_targets.is_empty() && a_targets.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.market_listings.lock() else {
+            return false;
+        };
+        let mut removed = false;
+        let mut idx = 0;
+        while idx < guard.len() {
+            let same_author_comm = guard[idx].community_id == active_comm_id
+                && guard[idx].author_pubkey == ev.pubkey;
+            let coord = format!("30402:{}:{}", guard[idx].author_pubkey, guard[idx].listing_id);
+            let matches_target = same_author_comm
+                && (e_targets.contains(&guard[idx].id.as_str())
+                    || a_targets.contains(&coord.as_str()));
+            if matches_target {
+                let mut old = guard.remove(idx);
+                zeroize_market_listing(&mut old);
+                removed = true;
+            } else {
+                idx += 1;
+            }
+        }
+        removed
+    }
+
     /// Kind-router for inbound validated relay events (`join_community_live_inner` & `sync_active_community_inner`):
     /// - `kind == 0`: sanitizes and upserts into `self.profiles` (own slot + neighbor map), NEVER Townsquare.
+    /// - `kind == 5`: removes matching author-owned `kind: 30402` market listings locally.
+    /// - `kind == 30402`: ingests valid catalog listings into `self.market_listings`; ONLY `["t","discount"]`
+    ///   events also enter Townsquare.
     /// - `kind == 1059`: NEVER leaks encrypted DM gift-wraps into Townsquare.
     /// - Townsquare allowlist (`1`, `11`, `1111`, `30023`, `31922`, `31923`, or `30402` with `["t","discount"]`):
     ///   admitted into bounded `self.townsquare_feed`.
@@ -1977,6 +2156,21 @@ impl AppRuntime {
                 let res = self.ingest_synced_profile_metadata_kind0(scope, &ev, trace_id);
                 zeroize_envelope(&mut ev);
                 res
+            }
+            5 => {
+                let removed = self.ingest_synced_market_deletion_kind5(scope, &ev);
+                zeroize_envelope(&mut ev);
+                Ok(removed)
+            }
+            30402 => {
+                let ingested_market = self.ingest_synced_market_listing_30402(scope, &ev, trace_id);
+                if is_townsquare_feed_event(&ev) {
+                    let pushed = self.push_feed_event_bounded(scope, ev, trace_id)?;
+                    Ok(ingested_market || pushed)
+                } else {
+                    zeroize_envelope(&mut ev);
+                    Ok(ingested_market)
+                }
             }
             KIND_GIFT_WRAP => {
                 zeroize_envelope(&mut ev);
@@ -2713,6 +2907,8 @@ impl AppRuntime {
 
     /// Returns active-community NIP-99 (`kind: 30402`) Market Listings ordered newest-first
     /// (`created_at_unix DESC, id ASC`).
+    /// Always includes the caller's own Personal/Shop listings (including `Reserved`/`Sold`/expired
+    /// so `My Listings` can display `Renew`/`Relist`), while hiding other users' `Sold` or expired items.
     #[must_use]
     pub fn query_market_listings(&self) -> Vec<MarketListingDto> {
         let active_community_id = self
@@ -2720,13 +2916,33 @@ impl AppRuntime {
             .lock()
             .map(|g| g.active().community_id)
             .unwrap_or_else(|_| self.default_communities_state().active().community_id);
+        let now_unix = self.security.now_unix();
+        let personal_pk = self
+            .security
+            .loaded_slot_vault_pubkey(ProfileSlot::Personal, "query-market")
+            .ok();
+        let shop_pk = self
+            .security
+            .loaded_slot_vault_pubkey(ProfileSlot::Shop, "query-market")
+            .ok();
         let mut out: Vec<MarketListingDto> = self
             .market_listings
             .lock()
             .map(|guard| {
                 guard
                     .iter()
-                    .filter(|item| item.community_id == active_community_id)
+                    .filter(|item| {
+                        if item.community_id != active_community_id {
+                            return false;
+                        }
+                        let is_mine = personal_pk.as_deref() == Some(item.author_pubkey.as_str())
+                            || shop_pk.as_deref() == Some(item.author_pubkey.as_str());
+                        if is_mine {
+                            return true;
+                        }
+                        let is_expired = item.expires_at_unix.is_some_and(|exp| exp <= now_unix);
+                        !is_expired && item.status != MarketListingStatus::Sold
+                    })
                     .cloned()
                     .collect()
             })
@@ -3708,6 +3924,12 @@ impl AppRuntime {
                 mut category,
                 mut discount_label,
                 mut image_ref,
+                mut image_refs,
+                mut tags,
+                stock_mode,
+                fulfillment_mode,
+                payment_preference,
+                mut pickup_area,
             } => {
                 let outcome = self.publish_market_listing_inner(
                     listing_id.as_deref(),
@@ -3720,6 +3942,12 @@ impl AppRuntime {
                     category.as_deref(),
                     discount_label.as_deref(),
                     image_ref.as_deref(),
+                    &image_refs,
+                    &tags,
+                    stock_mode,
+                    fulfillment_mode,
+                    payment_preference,
+                    pickup_area.as_deref(),
                     trace_id,
                 );
                 if let Some(ref mut v) = listing_id {
@@ -3742,6 +3970,35 @@ impl AppRuntime {
                 if let Some(ref mut v) = image_ref {
                     v.zeroize();
                 }
+                for v in &mut image_refs {
+                    v.zeroize();
+                }
+                image_refs.clear();
+                for v in &mut tags {
+                    v.zeroize();
+                }
+                tags.clear();
+                if let Some(ref mut v) = pickup_area {
+                    v.zeroize();
+                }
+                outcome
+            }
+            RuntimeCommand::UpdateMarketListingStatus {
+                mut listing_id,
+                status,
+            } => {
+                let outcome = self.update_market_listing_status_inner(&listing_id, status, trace_id);
+                listing_id.zeroize();
+                outcome
+            }
+            RuntimeCommand::RenewMarketListing { mut listing_id } => {
+                let outcome = self.renew_market_listing_inner(&listing_id, trace_id);
+                listing_id.zeroize();
+                outcome
+            }
+            RuntimeCommand::DeleteMarketListing { mut listing_id } => {
+                let outcome = self.delete_market_listing_inner(&listing_id, trace_id);
+                listing_id.zeroize();
                 outcome
             }
             RuntimeCommand::PublishProfileMetadata {
@@ -4265,9 +4522,15 @@ impl AppRuntime {
         category: Option<&str>,
         discount_label: Option<&str>,
         image_ref: Option<&str>,
+        image_refs: &[String],
+        tags: &[String],
+        stock_mode: Option<MarketStockMode>,
+        fulfillment_mode: Option<MarketFulfillmentMode>,
+        payment_preference: Option<MarketPaymentPreference>,
+        pickup_area: Option<&str>,
         trace_id: &str,
     ) -> Result<String, DomainError> {
-        let effective_slot = match slot {
+        let (effective_slot, listing_type) = match slot {
             Some(ProfileSlot::Shop) => {
                 if !self.security.has_loaded_shop_vault() {
                     return Err(DomainError::new(
@@ -4279,16 +4542,9 @@ impl AppRuntime {
                         "Shop vault is not provisioned; refusing Personal nsec fallback",
                     ));
                 }
-                ProfileSlot::Shop
+                (ProfileSlot::Shop, ListingType::VerifiedMerchant)
             }
-            Some(ProfileSlot::Personal) => ProfileSlot::Personal,
-            None => {
-                if self.security.has_loaded_shop_vault() {
-                    ProfileSlot::Shop
-                } else {
-                    ProfileSlot::Personal
-                }
-            }
+            Some(ProfileSlot::Personal) | None => (ProfileSlot::Personal, ListingType::MemberP2p),
         };
         let author_pubkey = self
             .security
@@ -4307,66 +4563,75 @@ impl AppRuntime {
                 format!("lst_{}", hex::encode(&rand_bytes[..8]))
             }
         };
-        let norm_title = title.trim().to_string();
-        let norm_desc = description.trim().to_string();
-        let norm_currency = currency
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_uppercase)
-            .unwrap_or_else(|| "SAT".to_string());
-        let norm_price_amount = price_amount_str
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| price_sats.to_string());
-        let norm_category = category
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let norm_discount = discount_label
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let norm_image = image_ref
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
 
-        let mut tags: Vec<Vec<String>> = vec![
-            vec!["-".to_string()],
-            vec!["d".to_string(), resolved_listing_id.clone()],
-            vec!["listing_type".to_string(), "member_p2p".to_string()],
-            vec!["title".to_string(), norm_title.clone()],
-            vec!["summary".to_string(), norm_desc.clone()],
-            vec![
-                "price".to_string(),
-                norm_price_amount.clone(),
-                norm_currency.clone(),
-            ],
-            vec!["sats".to_string(), price_sats.to_string()],
-        ];
-        if let Some(ref cat) = norm_category {
-            tags.push(vec!["t".to_string(), cat.clone()]);
-        }
-        if let Some(ref disc) = norm_discount {
-            tags.push(vec!["discount".to_string(), disc.clone()]);
-        }
-        if let Some(ref img) = norm_image {
-            tags.push(vec!["image".to_string(), img.clone()]);
-        }
+        // C2 Edit Preservation: when updating an existing owned listing in the active community,
+        // preserve existing photos when caller passes empty image_refs/image_ref, and preserve
+        // existing status & MemberP2p expiry (only RenewMarketListing / UpdateMarketListingStatus mutate them).
+        let existing_owned = self
+            .market_listings
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .iter()
+                    .find(|item| {
+                        item.community_id == active_comm.community_id
+                            && item.author_pubkey == author_pubkey
+                            && item.listing_id == resolved_listing_id
+                    })
+                    .cloned()
+            });
+        let caller_omitted_images = image_refs.iter().all(|s| s.trim().is_empty())
+            && image_ref.map(str::trim).unwrap_or("").is_empty();
+        let (effective_image_ref, effective_image_refs) =
+            if caller_omitted_images {
+                match existing_owned.as_ref() {
+                    Some(prev) => (prev.image_ref.clone(), prev.image_refs.clone()),
+                    None => (None, Vec::new()),
+                }
+            } else {
+                (image_ref.map(ToString::to_string), image_refs.to_vec())
+            };
+        let preserved_status = existing_owned
+            .as_ref()
+            .map(|prev| prev.status)
+            .unwrap_or(MarketListingStatus::Available);
+        let preserved_expires_at = match listing_type {
+            ListingType::MemberP2p => existing_owned.as_ref().and_then(|prev| prev.expires_at_unix),
+            ListingType::VerifiedMerchant | ListingType::VerifiedMerchantDiscount => None,
+        };
+
+        let input = MarketListing30402Input {
+            listing_id: resolved_listing_id,
+            listing_type,
+            title: title.to_string(),
+            description: description.to_string(),
+            price_sats,
+            price_amount_str: price_amount_str
+                .map(ToString::to_string)
+                .unwrap_or_else(|| price_sats.to_string()),
+            currency: currency
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "SAT".to_string()),
+            category: category.map(ToString::to_string),
+            discount_label: discount_label.map(ToString::to_string),
+            image_ref: effective_image_ref,
+            image_refs: effective_image_refs,
+            tags: tags.to_vec(),
+            stock_mode: stock_mode.unwrap_or_default(),
+            fulfillment_mode: fulfillment_mode.unwrap_or_default(),
+            payment_preference: payment_preference.unwrap_or_default(),
+            status: preserved_status,
+            pickup_area: pickup_area.map(ToString::to_string),
+            expires_at_unix: preserved_expires_at,
+        };
 
         let now = self.security.now_unix();
-        let candidate = NostrEventEnvelope {
-            id: String::new(),
-            pubkey: author_pubkey,
-            created_at: now,
-            kind: 30402,
-            tags: tags.clone(),
-            content: norm_desc.clone(),
-            sig: String::new(),
-        };
-        let listing_type = validate_market_listing_30402(
-            &candidate,
+        let (candidate, parsed) = build_market_listing_30402_event(
+            &input,
+            &author_pubkey,
+            now,
+            Some(active_comm.p2p_listing_expiry_days),
             Some(&active_comm.blossom_url),
             trace_id,
         )?;
@@ -4377,8 +4642,8 @@ impl AppRuntime {
             RelayScope::LocalCommunity,
             &[],
             30402,
-            tags,
-            norm_desc.clone(),
+            candidate.tags,
+            candidate.content,
             self.entropy.as_ref(),
             trace_id,
         )?;
@@ -4386,19 +4651,27 @@ impl AppRuntime {
         let active_relay_url = active_comm.relay_url.clone();
         let dto = MarketListingDto {
             id: envelope.id.clone(),
-            listing_id: resolved_listing_id,
+            listing_id: parsed.listing_id,
             author_pubkey: envelope.pubkey.clone(),
             author_slot: effective_slot,
             community_id: active_comm.community_id,
-            listing_type,
-            title: norm_title,
-            description: norm_desc,
-            price_sats,
-            price_amount_str: norm_price_amount,
-            currency: norm_currency,
-            category: norm_category,
-            discount_label: norm_discount,
-            image_ref: norm_image,
+            listing_type: parsed.listing_type,
+            title: parsed.title,
+            description: parsed.description,
+            price_sats: parsed.price_sats,
+            price_amount_str: parsed.price_amount_str,
+            currency: parsed.currency,
+            category: parsed.category,
+            discount_label: parsed.discount_label,
+            image_ref: parsed.image_ref,
+            image_refs: parsed.image_refs,
+            tags: parsed.tags,
+            stock_mode: parsed.stock_mode,
+            fulfillment_mode: parsed.fulfillment_mode,
+            payment_preference: parsed.payment_preference,
+            status: parsed.status,
+            pickup_area: parsed.pickup_area,
+            expires_at_unix: parsed.expires_at_unix,
             created_at_unix: envelope.created_at,
             event: envelope.clone(),
         };
@@ -4410,15 +4683,348 @@ impl AppRuntime {
             trace_id,
         )?;
 
+        self.upsert_local_market_listing(dto.clone(), trace_id)?;
+
+        serde_json::to_string(&dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode MarketListingDto JSON")
+        })
+    }
+
+    fn upsert_local_market_listing(
+        &self,
+        dto: MarketListingDto,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        let mut guard = self.market_listings.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })?;
+        let mut idx = 0;
+        while idx < guard.len() {
+            if guard[idx].community_id == dto.community_id
+                && guard[idx].author_pubkey == dto.author_pubkey
+                && guard[idx].listing_id == dto.listing_id
+            {
+                let mut old = guard.remove(idx);
+                zeroize_market_listing(&mut old);
+            } else {
+                idx += 1;
+            }
+        }
+        while guard.len() >= MAX_MARKET_LISTINGS_CACHE {
+            let mut evicted = guard.remove(0);
+            zeroize_market_listing(&mut evicted);
+        }
+        guard.push(dto);
+        Ok(())
+    }
+
+    fn find_owned_market_listing(
+        &self,
+        listing_id: &str,
+        active_community_id: &str,
+        trace_id: &str,
+    ) -> Result<(MarketListingDto, ProfileSlot), DomainError> {
+        let norm_id = listing_id.trim().to_ascii_lowercase();
+        if norm_id.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::MarketplaceListingTypeInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("listing_id must not be empty"));
+        }
+        let personal_pk = self
+            .security
+            .loaded_slot_vault_pubkey(ProfileSlot::Personal, trace_id)
+            .ok();
+        let shop_pk = self
+            .security
+            .loaded_slot_vault_pubkey(ProfileSlot::Shop, trace_id)
+            .ok();
+        if personal_pk.is_none() && shop_pk.is_none() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("no vault loaded to verify market listing ownership"));
+        }
+
+        let guard = self.market_listings.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })?;
+        let mut found_foreign = false;
+        for item in guard.iter() {
+            if item.community_id != active_community_id || item.listing_id != norm_id {
+                continue;
+            }
+            if personal_pk.as_deref() == Some(item.author_pubkey.as_str()) {
+                return Ok((item.clone(), ProfileSlot::Personal));
+            }
+            if shop_pk.as_deref() == Some(item.author_pubkey.as_str()) {
+                return Ok((item.clone(), ProfileSlot::Shop));
+            }
+            found_foreign = true;
+        }
+        if found_foreign {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("only listing owner may modify or delete market listing"));
+        }
+        Err(DomainError::new(
+            ErrorCode::MarketplaceListingTypeInvalid,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("market listing not found in active community"))
+    }
+
+    fn update_market_listing_status_inner(
+        &self,
+        listing_id: &str,
+        status: MarketListingStatus,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        let (existing, owner_slot) =
+            self.find_owned_market_listing(listing_id, &active_comm.community_id, trace_id)?;
+        let now = self.security.now_unix();
+        let input = MarketListing30402Input {
+            listing_id: existing.listing_id.clone(),
+            listing_type: existing.listing_type,
+            title: existing.title.clone(),
+            description: existing.description.clone(),
+            price_sats: existing.price_sats,
+            price_amount_str: existing.price_amount_str.clone(),
+            currency: existing.currency.clone(),
+            category: existing.category.clone(),
+            discount_label: existing.discount_label.clone(),
+            image_ref: existing.image_ref.clone(),
+            image_refs: existing.image_refs.clone(),
+            tags: existing.tags.clone(),
+            stock_mode: existing.stock_mode,
+            fulfillment_mode: existing.fulfillment_mode,
+            payment_preference: existing.payment_preference,
+            status,
+            pickup_area: existing.pickup_area.clone(),
+            expires_at_unix: existing.expires_at_unix,
+        };
+        let (candidate, parsed) = build_market_listing_30402_event(
+            &input,
+            &existing.author_pubkey,
+            now,
+            Some(active_comm.p2p_listing_expiry_days),
+            Some(&active_comm.blossom_url),
+            trace_id,
+        )?;
+        let envelope = self.security.sign_and_validate_egress_event_for_slot(
+            owner_slot,
+            RelayScope::LocalCommunity,
+            RelayScope::LocalCommunity,
+            &[],
+            30402,
+            candidate.tags,
+            candidate.content,
+            self.entropy.as_ref(),
+            trace_id,
+        )?;
+        let dto = MarketListingDto {
+            id: envelope.id.clone(),
+            listing_id: parsed.listing_id,
+            author_pubkey: envelope.pubkey.clone(),
+            author_slot: owner_slot,
+            community_id: active_comm.community_id,
+            listing_type: parsed.listing_type,
+            title: parsed.title,
+            description: parsed.description,
+            price_sats: parsed.price_sats,
+            price_amount_str: parsed.price_amount_str,
+            currency: parsed.currency,
+            category: parsed.category,
+            discount_label: parsed.discount_label,
+            image_ref: parsed.image_ref,
+            image_refs: parsed.image_refs,
+            tags: parsed.tags,
+            stock_mode: parsed.stock_mode,
+            fulfillment_mode: parsed.fulfillment_mode,
+            payment_preference: parsed.payment_preference,
+            status: parsed.status,
+            pickup_area: parsed.pickup_area,
+            expires_at_unix: parsed.expires_at_unix,
+            created_at_unix: envelope.created_at,
+            event: envelope.clone(),
+        };
+        let _ = self.enqueue_signed_event_to_outbox(
+            RelayScope::LocalCommunity,
+            &active_comm.relay_url,
+            envelope,
+            trace_id,
+        )?;
+        self.upsert_local_market_listing(dto.clone(), trace_id)?;
+        serde_json::to_string(&dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode MarketListingDto JSON")
+        })
+    }
+
+    fn renew_market_listing_inner(
+        &self,
+        listing_id: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        let (existing, owner_slot) =
+            self.find_owned_market_listing(listing_id, &active_comm.community_id, trace_id)?;
+        if existing.listing_type != ListingType::MemberP2p {
+            return Err(DomainError::new(
+                ErrorCode::MarketplaceListingTypeInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("only member_p2p listings support expiry renewal"));
+        }
+        let expiry_days =
+            validate_market_p2p_expiry_days(active_comm.p2p_listing_expiry_days, trace_id)?;
+        let now = self.security.now_unix();
+        let new_expires_at =
+            now.saturating_add(i64::from(expiry_days).saturating_mul(SECONDS_PER_DAY as i64));
+        let input = MarketListing30402Input {
+            listing_id: existing.listing_id.clone(),
+            listing_type: existing.listing_type,
+            title: existing.title.clone(),
+            description: existing.description.clone(),
+            price_sats: existing.price_sats,
+            price_amount_str: existing.price_amount_str.clone(),
+            currency: existing.currency.clone(),
+            category: existing.category.clone(),
+            discount_label: existing.discount_label.clone(),
+            image_ref: existing.image_ref.clone(),
+            image_refs: existing.image_refs.clone(),
+            tags: existing.tags.clone(),
+            stock_mode: existing.stock_mode,
+            fulfillment_mode: existing.fulfillment_mode,
+            payment_preference: existing.payment_preference,
+            status: existing.status,
+            pickup_area: existing.pickup_area.clone(),
+            expires_at_unix: Some(new_expires_at),
+        };
+        let (candidate, parsed) = build_market_listing_30402_event(
+            &input,
+            &existing.author_pubkey,
+            now,
+            Some(expiry_days),
+            Some(&active_comm.blossom_url),
+            trace_id,
+        )?;
+        let envelope = self.security.sign_and_validate_egress_event_for_slot(
+            owner_slot,
+            RelayScope::LocalCommunity,
+            RelayScope::LocalCommunity,
+            &[],
+            30402,
+            candidate.tags,
+            candidate.content,
+            self.entropy.as_ref(),
+            trace_id,
+        )?;
+        let dto = MarketListingDto {
+            id: envelope.id.clone(),
+            listing_id: parsed.listing_id,
+            author_pubkey: envelope.pubkey.clone(),
+            author_slot: owner_slot,
+            community_id: active_comm.community_id,
+            listing_type: parsed.listing_type,
+            title: parsed.title,
+            description: parsed.description,
+            price_sats: parsed.price_sats,
+            price_amount_str: parsed.price_amount_str,
+            currency: parsed.currency,
+            category: parsed.category,
+            discount_label: parsed.discount_label,
+            image_ref: parsed.image_ref,
+            image_refs: parsed.image_refs,
+            tags: parsed.tags,
+            stock_mode: parsed.stock_mode,
+            fulfillment_mode: parsed.fulfillment_mode,
+            payment_preference: parsed.payment_preference,
+            status: parsed.status,
+            pickup_area: parsed.pickup_area,
+            expires_at_unix: parsed.expires_at_unix,
+            created_at_unix: envelope.created_at,
+            event: envelope.clone(),
+        };
+        let _ = self.enqueue_signed_event_to_outbox(
+            RelayScope::LocalCommunity,
+            &active_comm.relay_url,
+            envelope,
+            trace_id,
+        )?;
+        self.upsert_local_market_listing(dto.clone(), trace_id)?;
+        serde_json::to_string(&dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode MarketListingDto JSON")
+        })
+    }
+
+    fn delete_market_listing_inner(
+        &self,
+        listing_id: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        let (existing, owner_slot) =
+            self.find_owned_market_listing(listing_id, &active_comm.community_id, trace_id)?;
+        let tags = vec![
+            vec!["-".to_string()],
+            vec!["e".to_string(), existing.id.clone()],
+            vec![
+                "a".to_string(),
+                format!("30402:{}:{}", existing.author_pubkey, existing.listing_id),
+            ],
+            vec!["k".to_string(), "30402".to_string()],
+        ];
+        let envelope = self.security.sign_and_validate_egress_event_for_slot(
+            owner_slot,
+            RelayScope::LocalCommunity,
+            RelayScope::LocalCommunity,
+            &[],
+            5,
+            tags,
+            String::new(),
+            self.entropy.as_ref(),
+            trace_id,
+        )?;
+        let _ = self.enqueue_signed_event_to_outbox(
+            RelayScope::LocalCommunity,
+            &active_comm.relay_url,
+            envelope.clone(),
+            trace_id,
+        )?;
         {
             let mut guard = self.market_listings.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
             let mut idx = 0;
             while idx < guard.len() {
-                if guard[idx].community_id == dto.community_id
-                    && guard[idx].author_pubkey == dto.author_pubkey
-                    && guard[idx].listing_id == dto.listing_id
+                if guard[idx].community_id == active_comm.community_id
+                    && guard[idx].author_pubkey == existing.author_pubkey
+                    && guard[idx].listing_id == existing.listing_id
                 {
                     let mut old = guard.remove(idx);
                     zeroize_market_listing(&mut old);
@@ -4426,12 +5032,16 @@ impl AppRuntime {
                     idx += 1;
                 }
             }
-            guard.push(dto.clone());
         }
-
-        serde_json::to_string(&dto).map_err(|_| {
+        let payload = serde_json::json!({
+            "deleted": true,
+            "listing_id": existing.listing_id,
+            "deletion_event_id": envelope.id,
+            "event": envelope,
+        });
+        serde_json::to_string(&payload).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-                .with_detail("failed to encode MarketListingDto JSON")
+                .with_detail("failed to encode deletion response JSON")
         })
     }
 
@@ -4613,6 +5223,7 @@ impl AppRuntime {
                         fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
                         city_weather_code: CityWeatherCode::Sunny,
                         role: admission_res.role,
+                        p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                     }
                 });
             dto.role = admission_res.role;
@@ -5063,6 +5674,7 @@ impl AppRuntime {
                         fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
                         city_weather_code: CityWeatherCode::Sunny,
                         role,
+                        p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                     });
                 if let Some(exp_raw) = expected_blossom_url.map(str::trim).filter(|s| !s.is_empty())
                 {
@@ -5252,6 +5864,7 @@ impl AppRuntime {
             fiat_currency: card.local_currency.clone(),
             city_weather_code: CityWeatherCode::Sunny,
             role: admitted_role,
+            p2p_listing_expiry_days: fetched.p2p_listing_expiry_days,
         };
 
         {
@@ -7990,6 +8603,23 @@ fn zeroize_market_listing(item: &mut MarketListingDto) {
         v.zeroize();
     }
     item.image_ref = None;
+    for v in &mut item.image_refs {
+        v.zeroize();
+    }
+    item.image_refs.clear();
+    for v in &mut item.tags {
+        v.zeroize();
+    }
+    item.tags.clear();
+    item.stock_mode = MarketStockMode::default();
+    item.fulfillment_mode = MarketFulfillmentMode::default();
+    item.payment_preference = MarketPaymentPreference::default();
+    item.status = MarketListingStatus::default();
+    if let Some(ref mut v) = item.pickup_area {
+        v.zeroize();
+    }
+    item.pickup_area = None;
+    item.expires_at_unix = None;
     item.created_at_unix = 0;
     zeroize_envelope(&mut item.event);
 }
@@ -8259,6 +8889,7 @@ mod tests {
                         relay_host: host.clone(),
                         canonical_blossom_url: blossom.clone(),
                         pubkey: None,
+                        p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                         doc: core_types::CircularEconomyNip11V1 {
                             supported_nips: vec![1, 11, 29, 40, 42, 43, 56, 57, 59, 70, 99],
                             limitation: core_types::Nip11Limitation {
@@ -8591,6 +9222,7 @@ mod tests {
                         fiat_currency: "KES".to_string(),
                         city_weather_code: CityWeatherCode::Rainy,
                         role: CommunityRole::Neighbor,
+                        p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                     },
                     CommunityStateDto {
                         community_id: "relay-kijiji-live-org".to_string(),
@@ -8603,6 +9235,7 @@ mod tests {
                         fiat_currency: "KES".to_string(),
                         city_weather_code: CityWeatherCode::Sunny,
                         role: CommunityRole::Neighbor,
+                        p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                     },
                 ],
             };
@@ -10301,5 +10934,172 @@ mod tests {
             sig: "6".repeat(128),
         };
         assert!(!is_local_community_zap_receipt_protected(&unprotected_9735));
+    }
+
+    #[test]
+    fn market_query_visibility_owner_vs_other_sold_expired_and_foreign_mutation_denied() {
+        let now = 1_700_800_000i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(7788));
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let _own_pk = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-own-prov")
+            .unwrap();
+
+        let make_foreign_listing =
+            |d: &str, status: &str, exp: i64| -> NostrEventEnvelope {
+                sign_deterministic_test_event(
+                    0x55,
+                    now - 100,
+                    30402,
+                    vec![
+                        vec!["-".to_string()],
+                        vec!["d".to_string(), d.to_string()],
+                        vec!["listing_type".to_string(), "member_p2p".to_string()],
+                        vec!["title".to_string(), format!("Foreign {d}")],
+                        vec!["summary".to_string(), "Neighbor listing".to_string()],
+                        vec!["price".to_string(), "500".to_string(), "SAT".to_string()],
+                        vec!["sats".to_string(), "500".to_string()],
+                        vec!["status".to_string(), status.to_string()],
+                        vec!["expiration".to_string(), exp.to_string()],
+                    ],
+                    "Neighbor listing".to_string(),
+                )
+            };
+
+        let f_avail = make_foreign_listing("lst_f_avail", "available", now + 86_400);
+        let f_res = make_foreign_listing("lst_f_res", "reserved", now + 86_400);
+        let f_sold = make_foreign_listing("lst_f_sold", "sold", now + 86_400);
+        let f_exp = make_foreign_listing("lst_f_exp", "available", now - 1);
+        let foreign_pk = f_avail.pubkey.clone();
+        let f_avail_id = f_avail.id.clone();
+
+        for ev in [f_avail, f_res, f_sold, f_exp] {
+            assert!(rt
+                .ingest_synced_event_bounded(RelayScope::LocalCommunity, ev, "t-ing-f")
+                .unwrap());
+        }
+
+        // Caller publishes own listing, marks Sold, and lets it expire
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::PublishMarketListing {
+                    listing_id: Some("lst_mine".to_string()),
+                    slot: Some(ProfileSlot::Personal),
+                    title: "My Solar Lamp".to_string(),
+                    description: "Works well".to_string(),
+                    price_sats: 1_500,
+                    price_amount_str: Some("1500".to_string()),
+                    currency: Some("SAT".to_string()),
+                    category: Some("Electronics".to_string()),
+                    discount_label: None,
+                    image_ref: None,
+                    image_refs: vec![],
+                    tags: vec!["solar".to_string()],
+                    stock_mode: None,
+                    fulfillment_mode: None,
+                    payment_preference: None,
+                    pickup_area: Some("Central Stage".to_string()),
+                },
+                "t-pub-mine",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::UpdateMarketListingStatus {
+                    listing_id: "lst_mine".to_string(),
+                    status: MarketListingStatus::Sold,
+                },
+                "t-sold-mine",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // Other users' Sold & expired listings are hidden; own Sold + other Available/Reserved are shown!
+        let visible_ids: Vec<String> = rt
+            .query_market_listings()
+            .into_iter()
+            .map(|l| l.listing_id)
+            .collect();
+        assert!(visible_ids.contains(&"lst_mine".to_string()));
+        assert!(visible_ids.contains(&"lst_f_avail".to_string()));
+        assert!(visible_ids.contains(&"lst_f_res".to_string()));
+        assert!(!visible_ids.contains(&"lst_f_sold".to_string()));
+        assert!(!visible_ids.contains(&"lst_f_exp".to_string()));
+
+        // Foreign mutations MUST fail closed with RelayMembershipDenied!
+        for cmd in [
+            RuntimeCommand::UpdateMarketListingStatus {
+                listing_id: "lst_f_avail".to_string(),
+                status: MarketListingStatus::Sold,
+            },
+            RuntimeCommand::RenewMarketListing {
+                listing_id: "lst_f_avail".to_string(),
+            },
+            RuntimeCommand::DeleteMarketListing {
+                listing_id: "lst_f_avail".to_string(),
+            },
+        ] {
+            match rt.execute_command(cmd, "t-foreign-deny") {
+                RuntimeCommandResponse::Err { error } => {
+                    assert_eq!(error.code, ErrorCode::RelayMembershipDenied)
+                }
+                other => panic!("expected RelayMembershipDenied for foreign listing, got {other:?}"),
+            }
+        }
+
+        // Spoofed kind:5 from wrong author does NOT delete foreign listing
+        let spoof_del = sign_deterministic_test_event(
+            0x66,
+            now + 5,
+            5,
+            vec![
+                vec!["-".to_string()],
+                vec!["e".to_string(), f_avail_id.clone()],
+                vec![
+                    "a".to_string(),
+                    format!("30402:{foreign_pk}:lst_f_avail"),
+                ],
+            ],
+            String::new(),
+        );
+        assert!(!rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, spoof_del, "t-spoof-del")
+            .unwrap());
+        assert!(rt
+            .query_market_listings()
+            .iter()
+            .any(|l| l.listing_id == "lst_f_avail"));
+
+        // Authentic kind:5 from the real author removes their listing cleanly
+        let auth_del = sign_deterministic_test_event(
+            0x55,
+            now + 6,
+            5,
+            vec![
+                vec!["-".to_string()],
+                vec!["e".to_string(), f_avail_id],
+            ],
+            String::new(),
+        );
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, auth_del, "t-auth-del")
+            .unwrap());
+        assert!(!rt
+            .query_market_listings()
+            .iter()
+            .any(|l| l.listing_id == "lst_f_avail"));
+
+        // SEC-MKT-L1: bounded RAM cache cap MAX_MARKET_LISTINGS_CACHE = 256 with FIFO eviction
+        for i in 0..(MAX_MARKET_LISTINGS_CACHE + 12) {
+            let ev = make_foreign_listing(&format!("lst_cap_{i}"), "available", now + 86_400);
+            assert!(rt
+                .ingest_synced_event_bounded(RelayScope::LocalCommunity, ev, "t-cap")
+                .unwrap());
+        }
+        let cached_len = rt.market_listings.lock().unwrap().len();
+        assert_eq!(cached_len, MAX_MARKET_LISTINGS_CACHE);
     }
 }

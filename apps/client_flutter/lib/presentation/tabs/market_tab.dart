@@ -1,16 +1,27 @@
-/// Market Tab Body (`docs/design/DESIGN.md` v2).
+/// Redesigned Market Tab Body (`docs/design/DESIGN.md` v2, Human-approved `/grill-me` 2026-12-20).
 ///
-/// Products & Merchants borderless cards + Sun-Gold BTCMap tile + sticker empty search.
+/// Features:
+/// - Products sub-tab: Horizontal category & filter chips (`All`, `Deals`, `My Listings`,
+///   categories) + responsive 2-column visual product grid with live Spark-rate price anchoring,
+///   status/discount pills, and Verified Shop badges; tapping any card opens `MarketProductDetailSheet`.
+/// - Merchants sub-tab: Tappable Sun-Gold `BTCMap · <Community>` card -> Zero-GPS
+///   `LocalMerchantMapSheet`, rich verified merchant cards with Blossom-pinned avatars,
+///   active discount pills, `>= 44x44` Map Pin buttons, and calm non-merchant footer hint.
+///
 /// Strictly Tier 3 (`DAG-03`): ZERO imports of `lib/core/security/` or `dart:ffi`.
+/// Strictly Stift icons only (`test/stift_icon_set_test.dart`).
+
+import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../screens/market_product_detail_sheet.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/stift_icon.dart';
 
-class MarketTabBody extends StatelessWidget {
+class MarketTabBody extends StatefulWidget {
   const MarketTabBody({
     super.key,
     required this.section,
@@ -20,7 +31,10 @@ class MarketTabBody extends StatelessWidget {
     required this.merchants,
     required this.onPayProduct,
     required this.onClearSearch,
+    this.onSelectProduct,
     this.onOpenProfile,
+    this.onOpenMerchantMap,
+    this.allowedBlossomOriginUrl,
     this.isLiveCommunityMode = false,
   });
 
@@ -31,431 +45,717 @@ class MarketTabBody extends StatelessWidget {
   final List<MarketMerchantItem> merchants;
   final ValueChanged<MarketProductItem> onPayProduct;
   final VoidCallback onClearSearch;
+  final ValueChanged<MarketProductItem>? onSelectProduct;
   final ValueChanged<String>? onOpenProfile;
+  final ValueChanged<MarketMerchantItem?>? onOpenMerchantMap;
+  final String? allowedBlossomOriginUrl;
   final bool isLiveCommunityMode;
 
-  static const MarketProductItem _visitingKilifiProduct = MarketProductItem(
-    id: 'prod_kilifi_visit',
-    listingId: 'lst_seed_kilifi_visit',
-    name: 'Coastal Coconut Oil (Visiting Stall)',
-    description: 'Cold-pressed coastal coconut oil from visiting Kilifi growers.',
-    merchantName: 'Mama Amina · Kilifi',
-    priceSats: 3500,
-    priceAmountStr: '350',
-    currency: 'KES',
-    category: 'Food & Groceries',
-  );
+  @override
+  State<MarketTabBody> createState() => _MarketTabBodyState();
+}
+
+class _MarketTabBodyState extends State<MarketTabBody> {
+  static const String _kFilterAll = 'All';
+  static const String _kFilterDeals = 'Deals';
+  static const String _kFilterMine = 'My Listings';
+
+  String _selectedFilter = _kFilterAll;
+
+  static const List<({String id, String label, String keySuffix})>
+      _filterChips = <({String id, String label, String keySuffix})>[
+    (id: _kFilterAll, label: 'All', keySuffix: 'all'),
+    (id: _kFilterDeals, label: 'Deals', keySuffix: 'deals'),
+    (id: _kFilterMine, label: 'My Listings', keySuffix: 'mine'),
+    (
+      id: 'Food & Groceries',
+      label: 'Food & Groceries',
+      keySuffix: 'food_groceries',
+    ),
+    (id: 'Goods', label: 'Goods', keySuffix: 'goods'),
+    (id: 'Services', label: 'Services', keySuffix: 'services'),
+    (id: 'Crafts', label: 'Crafts', keySuffix: 'crafts'),
+    (id: 'Electronics', label: 'Electronics', keySuffix: 'electronics'),
+    (id: 'Other', label: 'Other', keySuffix: 'other'),
+  ];
+
+  void _openMapSheet(BuildContext context, [MarketMerchantItem? focused]) {
+    if (widget.onOpenMerchantMap != null) {
+      widget.onOpenMerchantMap!(focused);
+      return;
+    }
+    showLocalMerchantMapSheet(
+      context: context,
+      communityShortName: widget.snapshot.communityShortName,
+      merchants: widget.merchants,
+      focusedMerchant: focused,
+      onOpenMerchantProfile: widget.onOpenProfile,
+    ).ignore();
+  }
+
+  void _handleCardTap(MarketProductItem item) {
+    if (widget.onSelectProduct != null) {
+      widget.onSelectProduct!(item);
+      return;
+    }
+    widget.onPayProduct(item);
+  }
+
+  bool _matchesFilter(MarketProductItem item) {
+    if (_selectedFilter == _kFilterAll) return true;
+    if (_selectedFilter == _kFilterDeals) {
+      return item.discountTag != null && item.discountTag!.trim().isNotEmpty;
+    }
+    if (_selectedFilter == _kFilterMine) {
+      return item.isOwnListing;
+    }
+    return item.category == _selectedFilter;
+  }
+
+  static String _initialsFor(String name) {
+    final List<String> parts = name
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((String s) => s.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return 'KJ';
+    if (parts.length == 1) {
+      final String w = parts.first;
+      return w.length >= 2 ? w.substring(0, 2).toUpperCase() : w.toUpperCase();
+    }
+    return '${parts.first[0]}${parts[1][0]}'.toUpperCase();
+  }
 
   @override
   Widget build(BuildContext context) {
-    final String needle = searchQuery.trim().toLowerCase();
+    final String needle = widget.searchQuery.trim().toLowerCase();
 
-    if (section == MarketSection.products) {
-      final List<MarketProductItem> catalog = <MarketProductItem>[
-        ...products,
-        if (!isLiveCommunityMode &&
-            !snapshot.communityShortName.toLowerCase().contains('kilifi'))
-          _visitingKilifiProduct,
-      ];
-      final List<MarketProductItem> filtered = needle.isEmpty
-          ? catalog
-          : catalog
-              .where(
-                (MarketProductItem p) =>
-                    p.name.toLowerCase().contains(needle) ||
-                    p.description.toLowerCase().contains(needle) ||
-                    p.merchantName.toLowerCase().contains(needle) ||
-                    (p.category?.toLowerCase().contains(needle) ?? false) ||
-                    (p.discountTag?.toLowerCase().contains(needle) ?? false),
-              )
-              .toList();
+    if (widget.section == MarketSection.products) {
+      final List<MarketProductItem> filtered = widget.products.where((
+        MarketProductItem p,
+      ) {
+        if (!_matchesFilter(p)) return false;
+        if (needle.isEmpty) return true;
+        return p.name.toLowerCase().contains(needle) ||
+            p.description.toLowerCase().contains(needle) ||
+            p.merchantName.toLowerCase().contains(needle) ||
+            (p.category?.toLowerCase().contains(needle) ?? false) ||
+            (p.discountTag?.toLowerCase().contains(needle) ?? false) ||
+            (p.pickupArea?.toLowerCase().contains(needle) ?? false) ||
+            p.tags.any((String t) => t.toLowerCase().contains(needle));
+      }).toList();
 
-      if (filtered.isEmpty) {
-        return Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.only(bottom: 100),
-            child: EmptyStateStickerView(
-              assetPath: 'assets/stickers/discounts_empty.png',
-              title: 'No matching stalls nearby',
-              subtitle:
-                  'Try another search term or explore verified community merchants accepting instant Bitcoin.',
-              ctaLabel: 'Show All Products',
-              onCtaPressed: onClearSearch,
+      final double textScale =
+          MediaQuery.textScalerOf(context).scale(14.0) / 14.0;
+      final double cardExtent =
+          (256.0 + (textScale > 1.05 ? (textScale - 1.0) * 72.0 : 0.0))
+              .clamp(256.0, 340.0);
+
+      return CustomScrollView(
+        key: const Key('market_products_scroll'),
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: <Widget>[
+          SliverToBoxAdapter(
+            child: SizedBox(
+              height: 52,
+              child: ListView.separated(
+                key: const Key('market_filter_chips'),
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                itemCount: _filterChips.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 8),
+                itemBuilder: (BuildContext ctx, int idx) {
+                  final ({String id, String label, String keySuffix}) chip =
+                      _filterChips[idx];
+                  final bool selected = _selectedFilter == chip.id;
+                  return ChoiceChip(
+                    key: Key('market_filter_${chip.keySuffix}'),
+                    label: Text(chip.label),
+                    showCheckmark: false,
+                    selected: selected,
+                    selectedColor: KijijiTokens.surfaceEspresso,
+                    backgroundColor: KijijiTokens.surfaceCardWhite,
+                    side: BorderSide.none,
+                    labelStyle: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      color: selected
+                          ? const Color(0xFFFFFFFF)
+                          : KijijiTokens.inkPrimary,
+                    ),
+                    onSelected: (_) => setState(() => _selectedFilter = chip.id),
+                  );
+                },
+              ),
             ),
           ),
-        );
-      }
+          if (filtered.isEmpty)
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 116),
+                  child: EmptyStateStickerView(
+                    assetPath: 'assets/stickers/discounts_empty.png',
+                    title: _selectedFilter == _kFilterMine
+                        ? 'No listings posted yet'
+                        : 'No matching stalls nearby',
+                    subtitle: _selectedFilter == _kFilterMine
+                        ? 'Tap the + button to share a product or deal with your local community.'
+                        : 'Try another filter or search term to explore verified community shops and neighbors.',
+                    ctaLabel: _selectedFilter != _kFilterAll
+                        ? 'Show All Products'
+                        : 'Clear Search',
+                    onCtaPressed: () {
+                      setState(() => _selectedFilter = _kFilterAll);
+                      widget.onClearSearch();
+                    },
+                  ),
+                ),
+              ),
+            )
+          else
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 116),
+              sliver: SliverGrid(
+                key: const Key('market_products_grid'),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  mainAxisSpacing: 12,
+                  crossAxisSpacing: 12,
+                  mainAxisExtent: cardExtent,
+                ),
+                delegate: SliverChildBuilderDelegate(
+                  (BuildContext ctx, int index) {
+                    return _buildProductGridCard(filtered[index]);
+                  },
+                  childCount: filtered.length,
+                ),
+              ),
+            ),
+        ],
+      );
+    }
 
-      return ListView(
-        padding: const EdgeInsets.fromLTRB(16, 16, 16, 116),
-        children: filtered.map((MarketProductItem item) {
-          final int? fiatEstimate = snapshot.fiatMajorForSats(item.priceSats);
-          final bool hasDiscount =
-              item.discountTag != null && item.discountTag!.trim().isNotEmpty;
-          final bool hasCategory =
-              item.category != null && item.category!.trim().isNotEmpty;
-          final bool hasDesc = item.description.trim().isNotEmpty;
+    // Merchants Sub-Tab
+    final List<MarketMerchantItem> filteredMerchants = needle.isEmpty
+        ? widget.merchants
+        : widget.merchants
+            .where(
+              (MarketMerchantItem m) =>
+                  m.name.toLowerCase().contains(needle) ||
+                  m.specialty.toLowerCase().contains(needle) ||
+                  m.neighborhood.toLowerCase().contains(needle) ||
+                  (m.activeDiscountBadge?.toLowerCase().contains(needle) ??
+                      false),
+            )
+            .toList();
 
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 12),
-            child: BorderlessCard(
-              key: Key('market_product_card_${item.id}'),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+    final String merchantCountText = widget.merchants.length == 1
+        ? '1 verified local merchant · Your location is never tracked'
+        : '${widget.merchants.length} verified local merchants · Your location is never tracked';
+
+    return ListView(
+      key: const Key('market_merchants_list'),
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 116),
+      children: <Widget>[
+        BorderlessCard(
+          color: KijijiTokens.surfaceSunGold,
+          padding: EdgeInsets.zero,
+          child: InkWell(
+            key: const Key('market_btcmap_card'),
+            borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+            onTap: () => _openMapSheet(context),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Row(
                 children: <Widget>[
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Container(
-                        width: 64,
-                        height: 64,
-                        decoration: BoxDecoration(
-                          color: KijijiTokens.surfaceEditorialTint,
-                          borderRadius: BorderRadius.circular(14),
+                  Image.asset(
+                    'assets/illustrations/market_stall.png',
+                    width: 48,
+                    height: 48,
+                    fit: BoxFit.contain,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          'BTCMap · ${widget.snapshot.communityShortName}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                            color: KijijiTokens.inkPrimary,
+                          ),
                         ),
-                        clipBehavior: Clip.antiAlias,
-                        alignment: Alignment.center,
-                        child: item.photoBytes != null
-                            ? Image.memory(
-                                item.photoBytes!,
-                                key: Key('market_product_photo_${item.id}'),
-                                width: 64,
-                                height: 64,
-                                fit: BoxFit.cover,
-                                gaplessPlayback: true,
-                                errorBuilder: (
-                                  BuildContext context,
-                                  Object error,
-                                  StackTrace? stackTrace,
-                                ) =>
-                                    const KijijiStiftIcon(
-                                  StiftIconId.marketStall,
-                                  size: 26,
-                                  color: KijijiTokens.accentBitcoin,
-                                ),
-                              )
-                            : const KijijiStiftIcon(
-                                StiftIconId.marketStall,
-                                size: 26,
-                                color: KijijiTokens.accentBitcoin,
-                              ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                        const SizedBox(height: 2),
+                        Text(
+                          merchantCountText,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: KijijiTokens.inkSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        const Row(
                           children: <Widget>[
-                            if (hasDiscount || hasCategory) ...<Widget>[
-                              Wrap(
-                                spacing: 6,
-                                runSpacing: 4,
-                                children: <Widget>[
-                                  if (hasDiscount)
-                                    _buildDiscountPill(item),
-                                  if (hasCategory)
-                                    Container(
-                                      key: Key(
-                                        'market_product_category_${item.id}',
-                                      ),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 8,
-                                        vertical: 3,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: KijijiTokens.surfacePaper,
-                                        borderRadius:
-                                            BorderRadius.circular(999),
-                                      ),
-                                      child: Text(
-                                        item.category!,
-                                        maxLines: 1,
-                                        softWrap: false,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontSize: 10.5,
-                                          fontWeight: FontWeight.w700,
-                                          color:
-                                              KijijiTokens.inkSecondary,
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                              const SizedBox(height: 6),
-                            ],
-                            Text(
-                              item.name,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w800,
-                                color: KijijiTokens.inkPrimary,
-                              ),
+                            KijijiStiftIcon(
+                              StiftIconId.map,
+                              size: 13,
+                              color: KijijiTokens.surfaceEspresso,
                             ),
-                            if (hasDesc) ...<Widget>[
-                              const SizedBox(height: 3),
-                              Text(
-                                item.description,
-                                key: Key('market_product_desc_${item.id}'),
-                                maxLines: 2,
+                            SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                'Tap to explore local Bitcoin map',
+                                maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 12.5,
-                                  height: 1.35,
-                                  color: KijijiTokens.inkSecondary,
-                                ),
-                              ),
-                            ],
-                            const SizedBox(height: 4),
-                            InkWell(
-                              key: Key('market_product_merchant_${item.id}'),
-                              onTap: item.merchantPubkey != null &&
-                                      onOpenProfile != null
-                                  ? () => onOpenProfile!(item.merchantPubkey!)
-                                  : null,
-                              borderRadius: BorderRadius.circular(8),
-                              child: Padding(
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 2),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    Flexible(
-                                      child: Text(
-                                        item.merchantName,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w700,
-                                          color:
-                                              KijijiTokens.inkSecondary,
-                                        ),
-                                      ),
-                                    ),
-                                    if (item.merchantPubkey != null &&
-                                        onOpenProfile != null) ...<Widget>[
-                                      const SizedBox(width: 2),
-                                      const KijijiStiftIcon(
-                                        StiftIconId.chevronRight,
-                                        size: 14,
-                                        color: KijijiTokens.inkMuted,
-                                      ),
-                                    ],
-                                  ],
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: KijijiTokens.surfaceEspresso,
                                 ),
                               ),
                             ),
                           ],
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
-                  const SizedBox(height: 10),
-                  // Full-width bottom row: stacked LTR tabular price + >= 44dp Pay CTA (320px-safe!)
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: <Widget>[
-                      Expanded(
-                        child: Directionality(
-                          textDirection: TextDirection.ltr,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              if (fiatEstimate != null) ...<Widget>[
-                                Text(
-                                  '${formatGroupedInt(fiatEstimate)} ${snapshot.fiatCurrency}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w800,
-                                    color: KijijiTokens.inkPrimary,
-                                    fontFeatures:
-                                        KijijiTokens.tabularFigures,
-                                  ),
-                                ),
-                                Text(
-                                  '${formatGroupedInt(item.priceSats)} sats',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                    color: KijijiTokens.inkSecondary,
-                                    fontFeatures:
-                                        KijijiTokens.tabularFigures,
-                                  ),
-                                ),
-                              ] else
-                                Text(
-                                  '${formatGroupedInt(item.priceSats)} sats',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w800,
-                                    color: KijijiTokens.inkPrimary,
-                                    fontFeatures:
-                                        KijijiTokens.tabularFigures,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      FilledButton(
-                        key: Key('market_pay_btn_${item.id}'),
-                        onPressed: () => onPayProduct(item),
-                        style: FilledButton.styleFrom(
-                          minimumSize: const Size(56, 44),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 18,
-                            vertical: 10,
-                          ),
-                        ),
-                        child: const Text(
-                          'Pay',
-                          maxLines: 1,
-                          softWrap: false,
-                        ),
-                      ),
-                    ],
+                  const SizedBox(width: 6),
+                  const KijijiStiftIcon(
+                    StiftIconId.chevronRight,
+                    size: 18,
+                    color: KijijiTokens.surfaceEspresso,
                   ),
                 ],
               ),
             ),
-          );
-        }).toList(),
-      );
-    }
-
-    final List<MarketMerchantItem> filteredMerchants = needle.isEmpty
-        ? merchants
-        : merchants
-            .where(
-              (MarketMerchantItem m) =>
-                  m.name.toLowerCase().contains(needle) ||
-                  m.specialty.toLowerCase().contains(needle),
-            )
-            .toList();
-
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 116),
-      children: <Widget>[
-        BorderlessCard(
-          color: KijijiTokens.surfaceSunGold,
-          padding: const EdgeInsets.all(14),
+          ),
+        ),
+        const SizedBox(height: 12),
+        if (filteredMerchants.isEmpty && needle.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 20),
+            child: EmptyStateStickerView(
+              assetPath: 'assets/stickers/discounts_empty.png',
+              title: 'No matching merchants',
+              subtitle:
+                  'Try another search term or view all verified shops in ${widget.snapshot.communityShortName}.',
+              ctaLabel: 'Show All Merchants',
+              onCtaPressed: widget.onClearSearch,
+              imageSize: 120,
+            ),
+          )
+        else
+          ...filteredMerchants.map(
+            (MarketMerchantItem m) => _buildMerchantCard(context, m),
+          ),
+        const SizedBox(height: 8),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 6, vertical: 8),
           child: Row(
+            key: Key('market_non_merchant_footer'),
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Image.asset(
-                'assets/illustrations/market_stall.png',
-                width: 48,
-                height: 48,
-                fit: BoxFit.contain,
+              KijijiStiftIcon(
+                StiftIconId.info,
+                size: 15,
+                color: KijijiTokens.inkMuted,
               ),
-              const SizedBox(width: 12),
+              SizedBox(width: 7),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      'BTCMap · ${snapshot.communityShortName}',
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800,
-                        color: KijijiTokens.inkPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      isLiveCommunityMode
-                          ? '${merchants.length == 1 ? '1 verified local merchant' : '${merchants.length} verified local merchants'} · Your location is never tracked'
-                          : '34 verified local merchants · Your location is never tracked',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: KijijiTokens.inkSecondary,
-                      ),
-                    ),
-                  ],
+                child: Text(
+                  'Run a local shop? Ask a community steward to verify your shop.',
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.35,
+                    color: KijijiTokens.inkMuted,
+                  ),
                 ),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 12),
-        ...filteredMerchants.map(
-          (MarketMerchantItem m) => Padding(
-            padding: const EdgeInsets.only(bottom: 12),
-            child: BorderlessCard(
-              padding: EdgeInsets.zero,
-              child: InkWell(
-                key: Key('market_merchant_card_${m.id}'),
-                onTap: m.merchantPubkey != null && onOpenProfile != null
-                    ? () => onOpenProfile!(m.merchantPubkey!)
-                    : null,
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Row(
-                    children: <Widget>[
-                      const CircleAvatar(
-                        backgroundColor: KijijiTokens.surfacePaper,
-                        child: KijijiStiftIcon(
-                          StiftIconId.verified,
-                          color: KijijiTokens.statusPositive,
+      ],
+    );
+  }
+
+  Widget _buildProductGridCard(MarketProductItem item) {
+    final int displaySats = item.resolveDisplaySats(widget.snapshot);
+    final int? fiatEstimate = item.resolveDisplayFiatMajor(widget.snapshot);
+    final bool hasDiscount =
+        item.discountTag != null && item.discountTag!.trim().isNotEmpty;
+    final bool isReserved = item.status == MarketListingStatus.reserved;
+    final bool isSold = item.status == MarketListingStatus.sold;
+
+    final List<Uint8List> memPhotos = item.effectivePhotoBytesList;
+    final String? pinnedPhotoUrl = item.effectiveImageRefs.isNotEmpty
+        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            item.effectiveImageRefs.first,
+            allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+          )
+        : null;
+
+    const Widget photoPlaceholder = KijijiStiftIcon(
+      StiftIconId.marketStall,
+      size: 30,
+      color: KijijiTokens.accentBitcoin,
+    );
+
+    Widget photoWidget = photoPlaceholder;
+    if (memPhotos.isNotEmpty) {
+      photoWidget = Image.memory(
+        memPhotos.first,
+        key: Key('market_product_photo_${item.id}'),
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) => photoPlaceholder,
+      );
+    } else if (pinnedPhotoUrl != null) {
+      photoWidget = Image.network(
+        pinnedPhotoUrl,
+        key: Key('market_product_photo_${item.id}'),
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => photoPlaceholder,
+      );
+    }
+
+    return BorderlessCard(
+      key: Key('market_product_card_${item.id}'),
+      padding: EdgeInsets.zero,
+      child: InkWell(
+        onTap: () => _handleCardTap(item),
+        borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            // Large clean photo header + top-left status/discount pill
+            SizedBox(
+              height: 118,
+              child: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  ColoredBox(
+                    color: KijijiTokens.surfaceEditorialTint,
+                    child: Opacity(
+                      opacity: isSold ? 0.55 : 1.0,
+                      child: photoWidget,
+                    ),
+                  ),
+                  if (isReserved || isSold)
+                    Positioned(
+                      top: 8,
+                      left: 8,
+                      right: 8,
+                      child: Align(
+                        alignment: Alignment.topLeft,
+                        child: Container(
+                          key: Key('market_product_status_${item.id}'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isReserved
+                                ? KijijiTokens.statusCautionTint
+                                : KijijiTokens.surfaceEspresso,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            isReserved ? 'Reserved' : 'Sold',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w800,
+                              color: isReserved
+                                  ? KijijiTokens.statusCaution
+                                  : const Color(0xFFFFFFFF),
+                            ),
+                          ),
                         ),
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
+                    )
+                  else if (hasDiscount)
+                    Positioned(
+                      top: 8,
+                      left: 8,
+                      right: 8,
+                      child: Align(
+                        alignment: Alignment.topLeft,
+                        child: _buildDiscountPill(item),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+
+            // Product title, live price-anchored fiat + sats, seller row
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(10, 9, 10, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      item.name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        height: 1.25,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                    const Spacer(),
+                    Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          if (fiatEstimate != null) ...<Widget>[
                             Text(
+                              '${formatGroupedInt(fiatEstimate)} ${widget.snapshot.fiatCurrency}',
+                              key: Key('market_product_fiat_${item.id}'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w800,
+                                color: KijijiTokens.inkPrimary,
+                                fontFeatures: KijijiTokens.tabularFigures,
+                              ),
+                            ),
+                            Text(
+                              '${formatGroupedInt(displaySats)} sats',
+                              key: Key('market_product_sats_${item.id}'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: KijijiTokens.inkSecondary,
+                                fontFeatures: KijijiTokens.tabularFigures,
+                              ),
+                            ),
+                          ] else
+                            Text(
+                              '${formatGroupedInt(displaySats)} sats',
+                              key: Key('market_product_sats_${item.id}'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w800,
+                                color: KijijiTokens.inkPrimary,
+                                fontFeatures: KijijiTokens.tabularFigures,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Row(
+                      children: <Widget>[
+                        if (item.isVerifiedShopListing) ...<Widget>[
+                          const KijijiStiftIcon(
+                            StiftIconId.verified,
+                            size: 13,
+                            color: KijijiTokens.statusPositive,
+                          ),
+                          const SizedBox(width: 4),
+                        ],
+                        Expanded(
+                          child: Text(
+                            item.merchantName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMerchantCard(BuildContext context, MarketMerchantItem m) {
+    final String? pinnedAvatarUrl =
+        AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+      m.avatarUrl,
+      allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+    );
+    final bool hasDiscount =
+        m.activeDiscountBadge != null && m.activeDiscountBadge!.trim().isNotEmpty;
+
+    final Widget avatarFallback = Center(
+      child: Text(
+        _initialsFor(m.name),
+        style: const TextStyle(
+          fontSize: 13.5,
+          fontWeight: FontWeight.w800,
+          color: KijijiTokens.surfaceEspresso,
+        ),
+      ),
+    );
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: BorderlessCard(
+        padding: EdgeInsets.zero,
+        child: InkWell(
+          key: Key('market_merchant_card_${m.id}'),
+          borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+          onTap: m.merchantPubkey != null && widget.onOpenProfile != null
+              ? () => widget.onOpenProfile!(m.merchantPubkey!)
+              : null,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 14, 10, 14),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: <Widget>[
+                Container(
+                  width: 44,
+                  height: 44,
+                  decoration: const BoxDecoration(
+                    color: KijijiTokens.surfacePaper,
+                    shape: BoxShape.circle,
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: pinnedAvatarUrl != null
+                      ? Image.network(
+                          pinnedAvatarUrl,
+                          width: 44,
+                          height: 44,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) => avatarFallback,
+                        )
+                      : avatarFallback,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          Flexible(
+                            child: Text(
                               m.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
                                 fontSize: 15,
                                 fontWeight: FontWeight.w800,
                                 color: KijijiTokens.inkPrimary,
                               ),
                             ),
-                            const SizedBox(height: 2),
-                            Text(
-                              m.specialty,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 12.5,
-                                color: KijijiTokens.inkSecondary,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              m.neighborhood,
-                              style: const TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                                color: KijijiTokens.inkMuted,
-                              ),
+                          ),
+                          if (m.verified) ...<Widget>[
+                            const SizedBox(width: 5),
+                            const KijijiStiftIcon(
+                              StiftIconId.verified,
+                              size: 15,
+                              color: KijijiTokens.statusPositive,
                             ),
                           ],
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        m.specialty,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: KijijiTokens.inkSecondary,
                         ),
                       ),
-                      if (m.merchantPubkey != null && onOpenProfile != null)
-                        const KijijiStiftIcon(
-                          StiftIconId.chevronRight,
-                          size: 18,
-                          color: KijijiTokens.inkMuted,
-                        ),
+                      const SizedBox(height: 4),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: <Widget>[
+                          Text(
+                            m.neighborhood,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkMuted,
+                            ),
+                          ),
+                          if (hasDiscount)
+                            Container(
+                              key: Key('market_merchant_discount_${m.id}'),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: KijijiTokens.surfaceSunGold,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                m.activeDiscountBadge!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: KijijiTokens.inkPrimary,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
                     ],
                   ),
                 ),
-              ),
+                const SizedBox(width: 4),
+                IconButton(
+                  key: Key('market_merchant_pin_${m.id}'),
+                  tooltip: 'View ${m.name} on map',
+                  constraints: const BoxConstraints(
+                    minWidth: 44,
+                    minHeight: 44,
+                  ),
+                  onPressed: () => _openMapSheet(context, m),
+                  icon: Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: KijijiTokens.surfacePaper,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const KijijiStiftIcon(
+                      StiftIconId.pin,
+                      size: 18,
+                      color: KijijiTokens.accentBitcoin,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         ),
-      ],
+      ),
     );
   }
 

@@ -21,6 +21,7 @@ import 'screens/bitcoin_amount_sheet.dart';
 import 'screens/classroom_lesson_sheet.dart';
 import 'screens/communities_relays_sheet.dart';
 import 'screens/compose_sheets.dart';
+import 'screens/market_product_detail_sheet.dart';
 import 'screens/merchant_pos_sheet.dart';
 import 'screens/notifications_screen.dart';
 import 'screens/private_dms_sheet.dart';
@@ -1655,31 +1656,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             snapshot: snapshot,
             products: marketListings,
             merchants: marketMerchants,
+            allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
             isLiveCommunityMode: widget.facade.isLiveCommunityMode,
-            onPayProduct: (MarketProductItem item) {
-              final UserProfileModel? merchantProfile =
-                  item.merchantPubkey != null
-                      ? widget.facade.loadPublicProfile(item.merchantPubkey!)
-                      : null;
-              final String target = item.id == 'prod_kilifi_visit'
-                  ? 'mama.amina@kilifi.circular.example'
-                  : (merchantProfile?.lud16 ?? item.merchantName);
-              // CRITICAL (#8): Stay cleanly on Market tab — inline green Paid! view!
-              _openAmountSheet(
-                context,
-                snapshot: snapshot,
-                mode: BitcoinAmountSheetMode.marketPay,
-                recipientTarget: target,
-                recipientDisplayName: item.merchantName,
-                recipientPubkey: item.merchantPubkey,
-                itemTitle: item.name,
-                initialAmountSats: item.priceSats,
-                payoutTargetChangedRecently:
-                    merchantProfile?.payoutTargetChangedRecently ?? false,
-                relayPayoutTargetUpdatedAtUnix:
-                    merchantProfile?.payoutTargetUpdatedAtUnix,
-              );
-            },
+            onSelectProduct: (MarketProductItem item) =>
+                _openMarketProductDetailSheet(context, item, snapshot),
+            onPayProduct: (MarketProductItem item) =>
+                _payMarketProduct(context, item, snapshot),
             onClearSearch: () {
               _marketSearchController.clear();
               setState(() => _marketQuery = '');
@@ -2267,11 +2249,13 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   void _openPrivateDmsSheet(
     BuildContext context, {
     String? initialPeerPubkey,
+    MarketProductItem? initialProductContext,
   }) {
     showPrivateDmsSheet(
       context: context,
       facade: widget.facade,
       initialPeerPubkey: initialPeerPubkey,
+      initialProductContext: initialProductContext,
       onOpenPeerProfile: (String peerPubkey) =>
           _openPublicProfileSheet(context, peerPubkey),
       onMessageSent: () {
@@ -2474,13 +2458,113 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     ).ignore();
   }
 
-  void _openMarketAddProductSheet(
+  void _payMarketProduct(
     BuildContext context,
+    MarketProductItem item,
     HomeSnapshot snapshot,
   ) {
+    if (item.status != MarketListingStatus.available) {
+      return;
+    }
+    final UserProfileModel? merchantProfile = item.merchantPubkey != null
+        ? widget.facade.loadPublicProfile(item.merchantPubkey!)
+        : null;
+    final String target = merchantProfile?.lud16 ?? item.merchantName;
+    final int liveSats = item.resolveDisplaySats(snapshot);
+    // CRITICAL (#8): Stay cleanly on Market tab — inline green Paid! view!
+    _openAmountSheet(
+      context,
+      snapshot: snapshot,
+      mode: BitcoinAmountSheetMode.marketPay,
+      recipientTarget: target,
+      recipientDisplayName: item.merchantName,
+      recipientPubkey: item.merchantPubkey,
+      itemTitle: item.name,
+      initialAmountSats: liveSats,
+      payoutTargetChangedRecently:
+          merchantProfile?.payoutTargetChangedRecently ?? false,
+      relayPayoutTargetUpdatedAtUnix:
+          merchantProfile?.payoutTargetUpdatedAtUnix,
+    );
+  }
+
+  void _openMarketProductDetailSheet(
+    BuildContext context,
+    MarketProductItem item,
+    HomeSnapshot snapshot,
+  ) {
+    showMarketProductDetailSheet(
+      context: context,
+      item: item,
+      snapshot: snapshot,
+      allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+      onPayProduct: (MarketProductItem selected) =>
+          _payMarketProduct(context, selected, widget.facade.loadHomeSnapshot()),
+      onMessageSeller: (MarketProductItem selected) {
+        _openPrivateDmsSheet(
+          context,
+          initialPeerPubkey: selected.merchantPubkey,
+          initialProductContext: selected,
+        );
+      },
+      onOpenSellerProfile: (String pubkey) => _openPublicProfileSheet(
+        context,
+        pubkey,
+        zapScope: 'LOCAL_COMMUNITY',
+        zapOriginScope: 'LOCAL_COMMUNITY',
+      ),
+      onUpdateStatus: (
+        MarketProductItem selected,
+        MarketListingStatus status,
+      ) {
+        final String targetId = selected.listingId ?? selected.id;
+        final MarketListingPublishResult res =
+            widget.facade.updateMarketListingStatus(targetId, status);
+        if (res.success && mounted) {
+          setState(() {});
+          _triggerPostPublishSync();
+        }
+        return res;
+      },
+      onEditListing: (MarketProductItem selected) {
+        _openMarketAddProductSheet(
+          context,
+          widget.facade.loadHomeSnapshot(),
+          initialListing: selected,
+        );
+      },
+      onRenewListing: (MarketProductItem selected) {
+        final String targetId = selected.listingId ?? selected.id;
+        final MarketListingPublishResult res =
+            widget.facade.renewMarketListing(targetId);
+        if (res.success && mounted) {
+          setState(() {});
+          _triggerPostPublishSync();
+        }
+        return res;
+      },
+      onDeleteListing: (MarketProductItem selected) {
+        final String targetId = selected.listingId ?? selected.id;
+        final MarketListingPublishResult res =
+            widget.facade.deleteMarketListing(targetId);
+        if (res.success && mounted) {
+          setState(() {});
+          _triggerPostPublishSync();
+        }
+        return res;
+      },
+    ).ignore();
+  }
+
+  void _openMarketAddProductSheet(
+    BuildContext context,
+    HomeSnapshot snapshot, {
+    MarketProductItem? initialListing,
+  }) {
     showMarketAddProductSheet(
       context: context,
       snapshot: snapshot,
+      initialListing: initialListing,
       onPublishListing: ({
         required String title,
         required String description,
@@ -2490,6 +2574,16 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         String? category,
         String? discountLabel,
         Uint8List? photoBytes,
+        List<Uint8List>? photoBytesList,
+        List<String>? retainedImageRefs,
+        List<String>? tags,
+        MarketStockMode stockMode = MarketStockMode.singleItem,
+        MarketFulfillmentMode fulfillmentMode = MarketFulfillmentMode.pickup,
+        MarketPaymentPreference paymentPreference =
+            MarketPaymentPreference.payAtPickup,
+        String? pickupArea,
+        ProfileSlot? authorSlot,
+        String? listingId,
       }) {
         final MarketListingPublishResult res =
             widget.facade.publishMarketListing(
@@ -2501,6 +2595,15 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           category: category,
           discountLabel: discountLabel,
           photoBytes: photoBytes,
+          photoBytesList: photoBytesList,
+          retainedImageRefs: retainedImageRefs,
+          tags: tags,
+          stockMode: stockMode,
+          fulfillmentMode: fulfillmentMode,
+          paymentPreference: paymentPreference,
+          pickupArea: pickupArea,
+          authorSlot: authorSlot,
+          listingId: listingId,
         );
         if (res.success) {
           setState(() {

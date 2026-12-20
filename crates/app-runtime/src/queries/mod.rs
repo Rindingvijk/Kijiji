@@ -7,8 +7,10 @@ use core_ports::{ExchangeRateSnapshot, WalletActivityRecord};
 use core_protocol_engine::commerce::{classify_rate_freshness, convert_sats_to_fiat_minor};
 use core_types::{
     ActiveLightningAddressSource, BitcoinNetwork, CommunityLnurlMode, CommunityRole, DomainError,
-    LightningAddressState, ListingType, NostrEventEnvelope, NostrProfileMetadata, ProfileSlot,
-    RateFreshnessBand, WalletBackupState, DEFAULT_PLATFORM_LNURL_DOMAIN, DEFAULT_QUICK_ZAP_SATS,
+    LightningAddressState, ListingType, MarketFulfillmentMode, MarketListingStatus,
+    MarketPaymentPreference, MarketStockMode, NostrEventEnvelope, NostrProfileMetadata,
+    ProfileSlot, RateFreshnessBand, WalletBackupState, DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+    DEFAULT_PLATFORM_LNURL_DOMAIN, DEFAULT_QUICK_ZAP_SATS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +31,10 @@ const fn default_bitcoin_network() -> BitcoinNetwork {
 
 const fn default_quick_zap_sats() -> u64 {
     DEFAULT_QUICK_ZAP_SATS
+}
+
+const fn default_market_p2p_expiry_days() -> u32 {
+    DEFAULT_MARKET_P2P_EXPIRY_DAYS
 }
 
 /// Persisted wallet display & Quick-Zap preferences (`NS_APP_STATE` / `"wallet_prefs_v1"`, `ARCH-M2S3-001` §2.3).
@@ -262,6 +268,8 @@ pub struct CommunityStateDto {
     pub fiat_currency: String,
     pub city_weather_code: CityWeatherCode,
     pub role: CommunityRole,
+    #[serde(default = "default_market_p2p_expiry_days")]
+    pub p2p_listing_expiry_days: u32,
 }
 
 /// Read-only snapshot of a single profile slot (`Personal` or `Shop`) + bound Lightning Address state.
@@ -453,6 +461,22 @@ pub struct MarketListingDto {
     pub discount_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_ref: Option<String>,
+    #[serde(default)]
+    pub image_refs: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub stock_mode: MarketStockMode,
+    #[serde(default)]
+    pub fulfillment_mode: MarketFulfillmentMode,
+    #[serde(default)]
+    pub payment_preference: MarketPaymentPreference,
+    #[serde(default)]
+    pub status: MarketListingStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pickup_area: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<i64>,
     pub created_at_unix: i64,
     pub event: NostrEventEnvelope,
 }

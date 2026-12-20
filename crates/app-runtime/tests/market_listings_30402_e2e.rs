@@ -14,7 +14,9 @@ use core_custody::SeparatedKeyVault;
 use core_ports::ClockPort;
 use core_protocol_engine::nip42::RelayBootConfig;
 use core_types::{
-    CommunityRole, DirectoryCard7Fields, ErrorCode, NostrEventEnvelope, ProfileSlot, RelayScope,
+    CommunityRole, DirectoryCard7Fields, ErrorCode, ListingType, MarketFulfillmentMode,
+    MarketListingStatus, MarketPaymentPreference, MarketStockMode, NostrEventEnvelope, ProfileSlot,
+    RelayScope, DEFAULT_MARKET_P2P_EXPIRY_DAYS, SECONDS_PER_DAY,
 };
 use futures_util::{SinkExt, StreamExt};
 use relay_server::{
@@ -156,6 +158,12 @@ fn publish_p2p_via_runtime(
             category: Some("Food & Groceries".to_string()),
             discount_label: Some("-10% Sats Deal".to_string()),
             image_ref: Some(format!("blossom://{}", "a".repeat(64))),
+            image_refs: vec![],
+            tags: vec![],
+            stock_mode: None,
+            fulfillment_mode: None,
+            payment_preference: None,
+            pickup_area: None,
         },
         "t-pub-30402",
     ) {
@@ -496,6 +504,12 @@ async fn e2e_adversarial_30402_rejected_fail_closed_on_app_runtime_and_relay() {
                 category: Some("Goods".to_string()),
                 discount_label: disc.map(ToString::to_string),
                 image_ref: img.map(ToString::to_string),
+                image_refs: vec![],
+                tags: vec![],
+                stock_mode: None,
+                fulfillment_mode: None,
+                payment_preference: None,
+                pickup_area: None,
             },
             label,
         );
@@ -1118,5 +1132,322 @@ async fn e2e_cr_ft2_04_and_low_sec_ft2_03_kind30403_isolation_and_legacy_replay_
 
     let _ = ws_m.close(None).await;
     let _ = ws_sub.close(None).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn e2e_market_redesign_lifecycle_photos_tags_status_expiry_renew_delete_and_shop_slot() {
+    let rng = Arc::new(SeededDeterministicRng::new(7201));
+    let start_unix = 1_700_700_000i64;
+    let clock = Arc::new(VirtualClock::new(start_unix));
+    let owner_vault = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-own").unwrap();
+
+    let (state, ws_url, server) =
+        start_test_relay(clock.clone(), rng.clone(), owner_vault.nostr_pubkey_hex64()).await;
+
+    let alice_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+        .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
+    let alice_pk = alice_rt
+        .provision_native_account(rng.as_ref(), "222222", "t-alice")
+        .unwrap();
+    let bob_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+        .with_network_transport(Arc::new(app_runtime::network::DisabledLiveNetworkTransport));
+    let bob_pk = bob_rt
+        .provision_native_account(rng.as_ref(), "333333", "t-bob")
+        .unwrap();
+
+    state
+        .upsert_member(&alice_pk, &[CommunityRole::Neighbor], &[], false, "t-admit-a")
+        .await
+        .unwrap();
+    state
+        .upsert_member(&bob_pk, &[CommunityRole::Neighbor], &[], false, "t-admit-b")
+        .await
+        .unwrap();
+
+    // 1. Personal P2P listing with 4 photos, 5 tags, stock/fulfillment/payment, pickup_area, default 30d expiry
+    let photos = vec![
+        format!("blossom://{}", "1".repeat(64)),
+        format!("blossom://{}", "2".repeat(64)),
+        format!("blossom://{}", "3".repeat(64)),
+        format!("blossom://{}", "4".repeat(64)),
+    ];
+    let tags = vec![
+        "organic".to_string(),
+        "avocado".to_string(),
+        "farm-fresh".to_string(),
+        "kimbo".to_string(),
+        "harvest".to_string(),
+    ];
+    let p2p_dto: MarketListingDto = match alice_rt.execute_command(
+        RuntimeCommand::PublishMarketListing {
+            listing_id: Some("lst_p2p_full".to_string()),
+            slot: Some(ProfileSlot::Personal),
+            title: "Organic Hass Avocados".to_string(),
+            description: "Fresh crate from our garden.".to_string(),
+            price_sats: 3_000,
+            price_amount_str: Some("300".to_string()),
+            currency: Some("KES".to_string()),
+            category: Some("Food & Groceries".to_string()),
+            discount_label: None,
+            image_ref: None,
+            image_refs: photos.clone(),
+            tags: tags.clone(),
+            stock_mode: Some(MarketStockMode::InStock),
+            fulfillment_mode: Some(MarketFulfillmentMode::PickupOrDelivery),
+            payment_preference: Some(MarketPaymentPreference::Both),
+            pickup_area: Some("Kimbo Stage Market".to_string()),
+        },
+        "t-p2p-full",
+    ) {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected Ok MarketListingDto, got {other:?}"),
+    };
+    assert_eq!(p2p_dto.listing_type, ListingType::MemberP2p);
+    assert_eq!(p2p_dto.author_slot, ProfileSlot::Personal);
+    assert_eq!(p2p_dto.image_refs, photos);
+    assert_eq!(p2p_dto.image_ref.as_deref(), Some(photos[0].as_str()));
+    assert_eq!(p2p_dto.tags, tags);
+    assert_eq!(p2p_dto.stock_mode, MarketStockMode::InStock);
+    assert_eq!(
+        p2p_dto.fulfillment_mode,
+        MarketFulfillmentMode::PickupOrDelivery
+    );
+    assert_eq!(p2p_dto.payment_preference, MarketPaymentPreference::Both);
+    assert_eq!(p2p_dto.status, MarketListingStatus::Available);
+    assert_eq!(p2p_dto.pickup_area.as_deref(), Some("Kimbo Stage Market"));
+    let expected_exp =
+        start_unix + i64::from(DEFAULT_MARKET_P2P_EXPIRY_DAYS) * (SECONDS_PER_DAY as i64);
+    assert_eq!(p2p_dto.expires_at_unix, Some(expected_exp));
+
+    // Relay accepts the rich multi-photo/multi-tag kind:30402 event natively!
+    let mut alice_bridge = AppRuntimeRelaySyncBridge::connect_loopback_with_signer(
+        &ws_url,
+        CANONICAL_WSS,
+        |conn, decl, chal| alice_rt.security().sign_nip42_auth(conn, decl, chal, "t-a-auth"),
+        IO_TIMEOUT,
+        "t-a-conn",
+    )
+    .await
+    .unwrap();
+    let (ok_p2p, msg_p2p) = alice_bridge
+        .publish_signed_event(&p2p_dto.event, IO_TIMEOUT, "t-pub-rich")
+        .await
+        .unwrap();
+    assert!(ok_p2p, "relay rejected rich kind:30402: {msg_p2p}");
+
+    // Zero-GPS hard-rejection on pickup_area
+    match alice_rt.execute_command(
+        RuntimeCommand::PublishMarketListing {
+            listing_id: Some("lst_gps_fail".to_string()),
+            slot: Some(ProfileSlot::Personal),
+            title: "Solar Lantern".to_string(),
+            description: "Bright LED".to_string(),
+            price_sats: 4_000,
+            price_amount_str: Some("4000".to_string()),
+            currency: Some("SAT".to_string()),
+            category: Some("Electronics".to_string()),
+            discount_label: None,
+            image_ref: None,
+            image_refs: vec![],
+            tags: vec!["solar".to_string()],
+            stock_mode: None,
+            fulfillment_mode: None,
+            payment_preference: None,
+            pickup_area: Some("Corner -1.2921, 36.8219".to_string()),
+        },
+        "t-gps-pickup",
+    ) {
+        RuntimeCommandResponse::Err { error } => assert_eq!(error.code, ErrorCode::ZeroGpsViolation),
+        other => panic!("expected ZeroGpsViolation, got {other:?}"),
+    }
+
+    // 2. Status transitions: available -> reserved -> sold (strictly owner-only)
+    clock.advance_seconds(10);
+    let reserved_dto: MarketListingDto = match alice_rt.execute_command(
+        RuntimeCommand::UpdateMarketListingStatus {
+            listing_id: "lst_p2p_full".to_string(),
+            status: MarketListingStatus::Reserved,
+        },
+        "t-status-res",
+    ) {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected Ok reserved dto, got {other:?}"),
+    };
+    assert_eq!(reserved_dto.status, MarketListingStatus::Reserved);
+    assert_eq!(
+        reserved_dto.event.first_tag_value("status"),
+        Some("reserved")
+    );
+    let (ok_res, msg_res) = alice_bridge
+        .publish_signed_event(&reserved_dto.event, IO_TIMEOUT, "t-pub-res")
+        .await
+        .unwrap();
+    assert!(ok_res, "relay rejected reserved update: {msg_res}");
+
+    // C2 Edit Preservation: editing text/price of a Reserved listing with empty image_refs
+    // preserves existing image_refs, Reserved status, and original P2P expires_at_unix!
+    clock.advance_seconds(5);
+    let edited_reserved_dto: MarketListingDto = match alice_rt.execute_command(
+        RuntimeCommand::PublishMarketListing {
+            listing_id: Some("lst_p2p_full".to_string()),
+            slot: Some(ProfileSlot::Personal),
+            title: "Organic Hass Avocados (Updated)".to_string(),
+            description: "Fresh crate from our garden — price updated.".to_string(),
+            price_sats: 2_800,
+            price_amount_str: Some("280".to_string()),
+            currency: Some("KES".to_string()),
+            category: Some("Food & Groceries".to_string()),
+            discount_label: None,
+            image_ref: None,
+            image_refs: vec![],
+            tags: tags.clone(),
+            stock_mode: Some(MarketStockMode::InStock),
+            fulfillment_mode: Some(MarketFulfillmentMode::PickupOrDelivery),
+            payment_preference: Some(MarketPaymentPreference::Both),
+            pickup_area: Some("Kimbo Stage Market".to_string()),
+        },
+        "t-edit-preserve",
+    ) {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected Ok edited reserved dto, got {other:?}"),
+    };
+    assert_eq!(edited_reserved_dto.image_refs, photos);
+    assert_eq!(
+        edited_reserved_dto.image_ref.as_deref(),
+        Some(photos[0].as_str())
+    );
+    assert_eq!(edited_reserved_dto.status, MarketListingStatus::Reserved);
+    assert_eq!(edited_reserved_dto.expires_at_unix, Some(expected_exp));
+    assert_eq!(edited_reserved_dto.price_sats, 2_800);
+
+    clock.advance_seconds(10);
+    let sold_dto: MarketListingDto = match alice_rt.execute_command(
+        RuntimeCommand::UpdateMarketListingStatus {
+            listing_id: "lst_p2p_full".to_string(),
+            status: MarketListingStatus::Sold,
+        },
+        "t-status-sold",
+    ) {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected Ok sold dto, got {other:?}"),
+    };
+    assert_eq!(sold_dto.status, MarketListingStatus::Sold);
+    // Owner still sees their own Sold listing in query_market_listings (for My Listings / Relist)
+    assert_eq!(alice_rt.query_market_listings().len(), 1);
+    assert_eq!(
+        alice_rt.query_market_listings()[0].status,
+        MarketListingStatus::Sold
+    );
+
+    // 3. Advance clock past 30-day expiry and RenewMarketListing
+    clock.advance_seconds(31 * (SECONDS_PER_DAY as i64));
+    // Owner still sees own expired listing in query_market_listings!
+    let expired_mine = alice_rt.query_market_listings();
+    assert_eq!(expired_mine.len(), 1);
+    assert!(expired_mine[0].expires_at_unix.unwrap() <= clock.now_unix());
+
+    let renewed_dto: MarketListingDto = match alice_rt.execute_command(
+        RuntimeCommand::RenewMarketListing {
+            listing_id: "lst_p2p_full".to_string(),
+        },
+        "t-renew",
+    ) {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected Ok renewed dto, got {other:?}"),
+    };
+    let expected_renewed_exp = clock.now_unix()
+        + i64::from(DEFAULT_MARKET_P2P_EXPIRY_DAYS) * (SECONDS_PER_DAY as i64);
+    assert_eq!(renewed_dto.expires_at_unix, Some(expected_renewed_exp));
+    assert_eq!(
+        renewed_dto.event.first_tag_value("expiration"),
+        Some(expected_renewed_exp.to_string().as_str())
+    );
+
+    // 4. Shop slot publishing: requires provisioned Shop vault, signs with Shop key, sets VerifiedMerchant & permanent (None expiry)
+    // Before Shop vault is provisioned, author_slot:"shop" fails closed!
+    let shop_json_raw = r#"{"command":"publish_market_listing","author_slot":"shop","listing_id":"lst_shop_1","title":"Fresh Chapati Pack","description":"6 warm chapatis","price_sats":2000,"price_amount_str":"200","currency":"KES","category":"Food & Groceries","stock_mode":"in_stock","fulfillment_mode":"pickup","payment_preference":"instant_bitcoin","tags":["chapati","warm"]}"#;
+    let shop_json_cmd_1: RuntimeCommand = serde_json::from_str(shop_json_raw).unwrap();
+    match alice_rt.execute_command(shop_json_cmd_1, "t-shop-unprov") {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::KeystoreUnavailable)
+        }
+        other => panic!("expected KeystoreUnavailable before shop provision, got {other:?}"),
+    }
+
+    // Provision Shop vault on Alice's runtime, admit shop pubkey as VerifiedMerchant on relay
+    let shop_pk = alice_rt
+        .provision_shop_account(rng.as_ref(), "222222", "t-shop-prov")
+        .unwrap();
+    assert_ne!(shop_pk, alice_pk);
+    state
+        .upsert_member(
+            &shop_pk,
+            &[CommunityRole::VerifiedMerchant],
+            &[],
+            false,
+            "t-admit-shop",
+        )
+        .await
+        .unwrap();
+
+    let shop_json_cmd_2: RuntimeCommand = serde_json::from_str(shop_json_raw).unwrap();
+    let shop_dto: MarketListingDto = match alice_rt.execute_command(shop_json_cmd_2, "t-shop-pub") {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected Ok shop listing, got {other:?}"),
+    };
+    assert_eq!(shop_dto.author_slot, ProfileSlot::Shop);
+    assert_eq!(shop_dto.author_pubkey, shop_pk);
+    assert_eq!(shop_dto.listing_type, ListingType::VerifiedMerchant);
+    assert_eq!(shop_dto.expires_at_unix, None);
+    assert!(shop_dto.event.first_tag_value("expiration").is_none());
+
+    // Permanent Shop listing cannot be renewed (fails closed cleanly)
+    match alice_rt.execute_command(
+        RuntimeCommand::RenewMarketListing {
+            listing_id: "lst_shop_1".to_string(),
+        },
+        "t-renew-shop-deny",
+    ) {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::MarketplaceListingTypeInvalid)
+        }
+        other => panic!("expected MarketplaceListingTypeInvalid for shop renew, got {other:?}"),
+    }
+
+    // 5. DeleteMarketListing publishes NIP-09 kind:5 and removes listing from active local state
+    let del_json_cmd: RuntimeCommand = serde_json::from_str(
+        r#"{"command":"delete_market_listing","listing_id":"lst_p2p_full"}"#,
+    )
+    .unwrap();
+    let del_payload: Value = match alice_rt.execute_command(del_json_cmd, "t-del-p2p") {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected Ok delete response, got {other:?}"),
+    };
+    assert_eq!(del_payload["deleted"], Value::Bool(true));
+    assert_eq!(del_payload["listing_id"], "lst_p2p_full");
+    assert_eq!(del_payload["event"]["kind"], 5);
+    assert_eq!(del_payload["event"]["pubkey"], alice_pk);
+    // Only the shop listing remains on Alice's runtime!
+    let remaining = alice_rt.query_market_listings();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].listing_id, "lst_shop_1");
+
+    // 6. Non-owner visibility & ownership guard on Bob's runtime:
+    // Bob cannot update/renew/delete a listing he doesn't own
+    match bob_rt.execute_command(
+        RuntimeCommand::UpdateMarketListingStatus {
+            listing_id: "lst_shop_1".to_string(),
+            status: MarketListingStatus::Sold,
+        },
+        "t-bob-unowned",
+    ) {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::MarketplaceListingTypeInvalid)
+        }
+        other => panic!("expected Err on missing/unowned listing, got {other:?}"),
+    }
+
+    alice_bridge.close().await;
     server.abort();
 }

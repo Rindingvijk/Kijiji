@@ -1223,10 +1223,18 @@ void main() {
       expect(overCap.success, isFalse);
       expect(overCap.errorCode, equals('MARKETPLACE_LISTING_TYPE_INVALID'));
 
-      // Pay button opens MarketPay staying on Market tab with green Paid!
-      await tester.drag(find.byType(ListView).first, const Offset(0, -320));
+      // Tapping a merchant product card opens MarketProductDetailSheet -> Pay Now opens MarketPay staying on Market tab with green Paid!
+      await tester.drag(
+        find.byKey(const Key('market_products_scroll')),
+        const Offset(0, -320),
+      );
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(Key('market_pay_btn_${published.id}')));
+      await tester.tap(find.byKey(const Key('market_product_card_prod_2')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const Key('product_detail_pay_btn')),
+      );
+      await tester.tap(find.byKey(const Key('product_detail_pay_btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('bitcoin_amount_sheet')), findsOneWidget);
       await tester.tap(find.byKey(const Key('amount_sheet_primary_cta')));

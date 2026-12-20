@@ -113,7 +113,129 @@ pub enum PaymentStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ListingType {
     VerifiedMerchantDiscount,
+    VerifiedMerchant,
     MemberP2p,
+}
+
+/// Inventory stock semantics for `kind: 30402` community market listings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketStockMode {
+    #[default]
+    SingleItem,
+    InStock,
+}
+
+impl MarketStockMode {
+    #[must_use]
+    pub const fn as_tag_str(self) -> &'static str {
+        match self {
+            Self::SingleItem => "single_item",
+            Self::InStock => "in_stock",
+        }
+    }
+
+    #[must_use]
+    pub fn from_tag_str(raw: &str) -> Option<Self> {
+        match raw {
+            "single_item" => Some(Self::SingleItem),
+            "in_stock" => Some(Self::InStock),
+            _ => None,
+        }
+    }
+}
+
+/// Fulfillment mode for `kind: 30402` community market listings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketFulfillmentMode {
+    #[default]
+    Pickup,
+    LocalDelivery,
+    PickupOrDelivery,
+}
+
+impl MarketFulfillmentMode {
+    #[must_use]
+    pub const fn as_tag_str(self) -> &'static str {
+        match self {
+            Self::Pickup => "pickup",
+            Self::LocalDelivery => "local_delivery",
+            Self::PickupOrDelivery => "pickup_or_delivery",
+        }
+    }
+
+    #[must_use]
+    pub fn from_tag_str(raw: &str) -> Option<Self> {
+        match raw {
+            "pickup" => Some(Self::Pickup),
+            "local_delivery" => Some(Self::LocalDelivery),
+            "pickup_or_delivery" => Some(Self::PickupOrDelivery),
+            _ => None,
+        }
+    }
+}
+
+/// Payment preference for `kind: 30402` community market listings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketPaymentPreference {
+    #[default]
+    PayAtPickup,
+    InstantBitcoin,
+    Both,
+}
+
+impl MarketPaymentPreference {
+    #[must_use]
+    pub const fn as_tag_str(self) -> &'static str {
+        match self {
+            Self::PayAtPickup => "pay_at_pickup",
+            Self::InstantBitcoin => "instant_bitcoin",
+            Self::Both => "both",
+        }
+    }
+
+    #[must_use]
+    pub fn from_tag_str(raw: &str) -> Option<Self> {
+        match raw {
+            "pay_at_pickup" => Some(Self::PayAtPickup),
+            "instant_bitcoin" => Some(Self::InstantBitcoin),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle availability status for `kind: 30402` community market listings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketListingStatus {
+    #[default]
+    Available,
+    Reserved,
+    Sold,
+}
+
+impl MarketListingStatus {
+    #[must_use]
+    pub const fn as_tag_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Reserved => "reserved",
+            Self::Sold => "sold",
+        }
+    }
+
+    #[must_use]
+    pub fn from_tag_str(raw: &str) -> Option<Self> {
+        match raw {
+            "available" => Some(Self::Available),
+            "reserved" => Some(Self::Reserved),
+            "sold" => Some(Self::Sold),
+            _ => None,
+        }
+    }
 }
 
 /// Relay routing scope (`INT-05` / `NEG-01`).

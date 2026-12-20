@@ -2853,8 +2853,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String id = _nonEmptyString(map['id']) ?? 'mkt_rust_${_cmdCounter++}';
     final String? listingId = _nonEmptyString(map['listing_id']);
     final String authorPubkey = _nonEmptyString(map['author_pubkey']) ?? '';
-    final String authorSlot =
+    final String authorSlotRaw =
         (map['author_slot'] ?? '').toString().toLowerCase();
+    final ProfileSlot authorSlot = ProfileSlot.fromWire(authorSlotRaw);
     final String listingType =
         (map['listing_type'] ?? 'member_p2p').toString().toLowerCase();
     final String title = (map['title'] ?? '').toString();
@@ -2865,12 +2866,62 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String? category = _nonEmptyString(map['category']);
     final String? discountLabel = _nonEmptyString(map['discount_label']);
     final String? imageRef = _nonEmptyString(map['image_ref']);
-    final String? digest = AppRuntimeFacade.extractBlossomSha256(imageRef);
+    final List<String> imageRefs = <String>[];
+    if (map['image_refs'] is List<dynamic>) {
+      for (final dynamic rawRef in map['image_refs'] as List<dynamic>) {
+        final String? cleanRef = _nonEmptyString(rawRef);
+        if (cleanRef != null && !imageRefs.contains(cleanRef) && imageRefs.length < 4) {
+          imageRefs.add(cleanRef);
+        }
+      }
+    }
+    if (imageRefs.isEmpty && imageRef != null) {
+      imageRefs.add(imageRef);
+    }
+
+    final List<Uint8List> cachedPhotos = <Uint8List>[];
+    for (final String ref in imageRefs) {
+      final String? digest = AppRuntimeFacade.extractBlossomSha256(ref);
+      final Uint8List? cached =
+          digest != null ? _listingPhotoCache.get(digest) : null;
+      if (cached != null) {
+        cachedPhotos.add(cached);
+      }
+    }
     final Uint8List? cachedPhoto =
-        digest != null ? _listingPhotoCache.get(digest) : null;
+        cachedPhotos.isNotEmpty ? cachedPhotos.first : null;
+
+    final List<String> tags = <String>[];
+    if (map['tags'] is List<dynamic>) {
+      for (final dynamic rawTag in map['tags'] as List<dynamic>) {
+        final String? cleanTag = _nonEmptyString(rawTag);
+        if (cleanTag != null && tags.length < 5) {
+          tags.add(cleanTag);
+        }
+      }
+    }
+    final MarketStockMode stockMode =
+        MarketStockMode.fromWire(map['stock_mode']);
+    final MarketFulfillmentMode fulfillmentMode =
+        MarketFulfillmentMode.fromWire(map['fulfillment_mode']);
+    final MarketPaymentPreference paymentPreference =
+        MarketPaymentPreference.fromWire(map['payment_preference']);
+    final MarketListingStatus status =
+        MarketListingStatus.fromWire(map['status']);
+    final String? pickupArea = _nonEmptyString(map['pickup_area']);
+    final int? expiresAtUnix = (map['expires_at_unix'] as num?)?.toInt();
+
+    final bool isOwnListing = authorPubkey.isNotEmpty &&
+        (authorPubkey == _provisionedPubkey ||
+            authorPubkey == _provisionedShopPubkey ||
+            authorPubkey == _cachedPersonalProfile?.pubkey ||
+            authorPubkey == _cachedShopProfile?.pubkey);
+    final bool isVerifiedMerchant = authorSlot == ProfileSlot.shop ||
+        listingType == 'verified_merchant' ||
+        listingType == 'verified_merchant_discount';
 
     String merchantName;
-    if (authorSlot == 'shop' &&
+    if (authorSlot == ProfileSlot.shop &&
         _cachedShopProfile != null &&
         _cachedShopProfile!.pubkey == authorPubkey) {
       merchantName = _cachedShopProfile!.displayName;
@@ -2885,11 +2936,11 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       if (known != null) {
         merchantName = known.displayName;
       } else if (authorPubkey.length >= 8) {
-        merchantName = authorSlot == 'shop'
+        merchantName = authorSlot == ProfileSlot.shop
             ? 'Shop ${authorPubkey.substring(0, 8)}…'
             : 'Member ${authorPubkey.substring(0, 8)}…';
       } else {
-        merchantName = authorSlot == 'shop' ? 'Community Shop' : 'Neighbor';
+        merchantName = authorSlot == ProfileSlot.shop ? 'Community Shop' : 'Neighbor';
       }
     }
 
@@ -2905,8 +2956,20 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       currency: currency,
       category: category,
       discountTag: discountLabel,
-      imageRef: imageRef,
+      imageRef: imageRefs.isNotEmpty ? imageRefs.first : imageRef,
+      imageRefs: List<String>.unmodifiable(imageRefs),
       photoBytes: cachedPhoto,
+      photoBytesList: List<Uint8List>.unmodifiable(cachedPhotos),
+      tags: List<String>.unmodifiable(tags),
+      stockMode: stockMode,
+      fulfillmentMode: fulfillmentMode,
+      paymentPreference: paymentPreference,
+      status: status,
+      pickupArea: pickupArea,
+      expiresAtUnix: expiresAtUnix,
+      authorSlot: authorSlot,
+      isOwnListing: isOwnListing,
+      isVerifiedMerchant: isVerifiedMerchant,
       isVerifiedMerchantDiscount: listingType == 'verified_merchant_discount',
     );
   }
@@ -2969,7 +3032,16 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     String? category,
     String? discountLabel,
     Uint8List? photoBytes,
+    List<Uint8List>? photoBytesList,
+    List<String>? retainedImageRefs,
+    List<String>? tags,
+    MarketStockMode stockMode = MarketStockMode.singleItem,
+    MarketFulfillmentMode fulfillmentMode = MarketFulfillmentMode.pickup,
+    MarketPaymentPreference paymentPreference =
+        MarketPaymentPreference.payAtPickup,
+    String? pickupArea,
     String? listingId,
+    ProfileSlot? authorSlot,
     bool? isShopSlot,
   }) {
     _ensureOpen();
@@ -2979,21 +3051,43 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (currency != null) _guardNoNul(currency, 'currency');
     if (category != null) _guardNoNul(category, 'category');
     if (discountLabel != null) _guardNoNul(discountLabel, 'discountLabel');
+    if (pickupArea != null) _guardNoNul(pickupArea, 'pickupArea');
     if (listingId != null) _guardNoNul(listingId, 'listingId');
+    if (retainedImageRefs != null) {
+      for (final String r in retainedImageRefs) {
+        _guardNoNul(r, 'retainedImageRefs');
+      }
+    }
+    if (tags != null) {
+      for (final String t in tags) {
+        _guardNoNul(t, 'tags');
+      }
+    }
 
     final String traceId = 'dart-ffi-mkt-pub-${_cmdCounter++}';
-    Uint8List? sanitizedBytes;
-    String? photoDigest;
-    String? imageRef;
+    final List<({String digest, Uint8List bytes, String mimeType})> stagedPhotos =
+        <({String digest, Uint8List bytes, String mimeType})>[];
+    final List<String> imageRefs = <String>[];
 
     try {
-      if (photoBytes != null) {
+      final List<Uint8List> inputPhotos = <Uint8List>[
+        if (photoBytesList != null && photoBytesList.isNotEmpty)
+          ...photoBytesList.take(4)
+        else if (photoBytes != null)
+          photoBytes,
+      ];
+      for (final Uint8List rawPhoto in inputPhotos) {
         try {
           final PickedProfileImage sanitized =
-              sanitizePickedImageBytes(photoBytes);
-          sanitizedBytes = sanitized.bytes;
-          photoDigest = sha256Hex(sanitizedBytes);
-          imageRef = 'blossom://$photoDigest';
+              sanitizePickedImageBytes(rawPhoto);
+          final Uint8List sanitizedBytes = sanitized.bytes;
+          final String digest = sha256Hex(sanitizedBytes);
+          stagedPhotos.add((
+            digest: digest,
+            bytes: sanitizedBytes,
+            mimeType: sanitized.mimeType,
+          ));
+          imageRefs.add('blossom://$digest');
         } on ImageValidationException catch (e) {
           return MarketListingPublishResult(
             success: false,
@@ -3010,12 +3104,54 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           );
         }
       }
+      if (retainedImageRefs != null) {
+        for (final String rawRef in retainedImageRefs) {
+          final String cleanRef = rawRef.trim();
+          if (cleanRef.isNotEmpty &&
+              !imageRefs.contains(cleanRef) &&
+              imageRefs.length < 4) {
+            imageRefs.add(cleanRef);
+          }
+        }
+      }
+
+      final String? effectiveSlotWire = authorSlot != null
+          ? authorSlot.wireName
+          : (isShopSlot != null ? (isShopSlot ? 'shop' : 'personal') : null);
+      final List<String> cleanTags = <String>[];
+      if (tags != null) {
+        for (final String raw in tags) {
+          if (raw.trim().isEmpty) continue;
+          final String? normalized =
+              AppRuntimeFacade.normalizeAndValidateMarketTag(raw);
+          if (normalized == null) {
+            return MarketListingPublishResult(
+              success: false,
+              errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+              message:
+                  'Search tags must be 2–24 letters, numbers, or hyphens and cannot use reserved trust words.',
+              traceId: traceId,
+            );
+          }
+          if (!cleanTags.contains(normalized)) {
+            if (cleanTags.length >= 5) {
+              return MarketListingPublishResult(
+                success: false,
+                errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+                message: 'You can add up to 5 search tags.',
+                traceId: traceId,
+              );
+            }
+            cleanTags.add(normalized);
+          }
+        }
+      }
 
       final Map<String, dynamic> cmd = <String, dynamic>{
         'command': 'publish_market_listing',
         if (listingId != null && listingId.trim().isNotEmpty)
           'listing_id': listingId.trim(),
-        if (isShopSlot != null) 'slot': isShopSlot ? 'shop' : 'personal',
+        if (effectiveSlotWire != null) 'slot': effectiveSlotWire,
         'title': title,
         'description': description,
         'price_sats': priceSats,
@@ -3027,13 +3163,31 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           'category': category.trim(),
         if (discountLabel != null && discountLabel.trim().isNotEmpty)
           'discount_label': discountLabel.trim(),
-        if (imageRef != null) 'image_ref': imageRef,
+        if (imageRefs.isNotEmpty) 'image_ref': imageRefs.first,
+        if (imageRefs.isNotEmpty) 'image_refs': imageRefs,
+        if (cleanTags.isNotEmpty) 'tags': cleanTags,
+        if (stockMode != MarketStockMode.singleItem)
+          'stock_mode': stockMode.wireName,
+        if (fulfillmentMode != MarketFulfillmentMode.pickup)
+          'fulfillment_mode': fulfillmentMode.wireName,
+        if (paymentPreference != MarketPaymentPreference.payAtPickup)
+          'payment_preference': paymentPreference.wireName,
+        if (pickupArea != null && pickupArea.trim().isNotEmpty)
+          'pickup_area': pickupArea.trim(),
       };
 
       final Map<String, dynamic> resp = _lib.dispatch(_handle, cmd, traceId);
       if (resp['status'] == 'ok') {
-        if (photoDigest != null && sanitizedBytes != null) {
-          _listingPhotoCache.putOwnedCopy(photoDigest, sanitizedBytes);
+        for (final ({String digest, Uint8List bytes, String mimeType}) photo
+            in stagedPhotos) {
+          _listingPhotoCache.putOwnedCopy(photo.digest, photo.bytes);
+          if (isLiveNetworkEnabled && _storageRootDir != null) {
+            final Uint8List uploadCopy = Uint8List.fromList(photo.bytes);
+            _uploadListingPhotoToBlossomBackground(
+              bytes: uploadCopy,
+              mimeType: photo.mimeType,
+            ).ignore();
+          }
         }
         final String? rawJson = resp['message'] as String?;
         final Map<String, dynamic>? dto = _tryDecodeJsonMap(rawJson);
@@ -3061,8 +3215,179 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: err.traceId ?? traceId,
       );
     } finally {
-      AppRuntimeFacade.zeroizeByteBuffer(sanitizedBytes);
+      for (final ({String digest, Uint8List bytes, String mimeType}) photo
+          in stagedPhotos) {
+        AppRuntimeFacade.zeroizeByteBuffer(photo.bytes);
+      }
     }
+  }
+
+  Future<void> _uploadListingPhotoToBlossomBackground({
+    required Uint8List bytes,
+    required String mimeType,
+  }) async {
+    final String? rootDir = _storageRootDir?.trim();
+    if (rootDir == null || rootDir.isEmpty || _disposing || _disposed) {
+      AppRuntimeFacade.zeroizeByteBuffer(bytes);
+      return;
+    }
+    final String ext = mimeType == 'image/jpeg'
+        ? 'jpg'
+        : (mimeType == 'image/webp' ? 'webp' : 'png');
+    final Directory stagingDir =
+        Directory('$rootDir${Platform.pathSeparator}media_staging');
+    final File stagedFile = File(
+      '${stagingDir.path}${Platform.pathSeparator}listing_${++_stagingFileCounter}.$ext',
+    );
+    try {
+      await stagingDir.create(recursive: true);
+      await stagedFile.writeAsBytes(bytes, flush: true);
+      await uploadBlossomImageFile(
+        stagedFilePath: stagedFile.path,
+        mime: mimeType,
+        storageClass: 'B-1',
+      );
+    } on Object {
+      // Best-effort background Blossom upload; local cache remains authoritative.
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(bytes);
+      try {
+        if (stagedFile.existsSync()) {
+          stagedFile.deleteSync();
+        }
+      } on Object {
+        // Ignore cleanup errors.
+      }
+    }
+  }
+
+  @override
+  MarketListingPublishResult updateMarketListingStatus(
+    String listingId,
+    MarketListingStatus status,
+  ) {
+    _ensureOpen();
+    _guardNoNul(listingId, 'listingId');
+    final String traceId = 'dart-ffi-mkt-status-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'update_market_listing_status',
+        'listing_id': listingId.trim(),
+        'status': status.wireName,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final String? rawJson = resp['message'] as String?;
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(rawJson);
+      return MarketListingPublishResult(
+        success: true,
+        listing: dto != null ? _parseMarketListingMap(dto) : null,
+        rawEventJson: rawJson,
+        message: 'Listing marked ${status.label}.',
+        traceId: traceId,
+      );
+    }
+    if (!isLiveCommunityMode) {
+      final MarketListingPublishResult fallback =
+          _contentDelegate.updateMarketListingStatus(listingId, status);
+      if (fallback.success) return fallback;
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return MarketListingPublishResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  MarketListingPublishResult renewMarketListing(String listingId) {
+    _ensureOpen();
+    _guardNoNul(listingId, 'listingId');
+    final String traceId = 'dart-ffi-mkt-renew-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'renew_market_listing',
+        'listing_id': listingId.trim(),
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final String? rawJson = resp['message'] as String?;
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(rawJson);
+      return MarketListingPublishResult(
+        success: true,
+        listing: dto != null ? _parseMarketListingMap(dto) : null,
+        rawEventJson: rawJson,
+        message: 'Listing renewed for 30 days.',
+        traceId: traceId,
+      );
+    }
+    if (!isLiveCommunityMode) {
+      final MarketListingPublishResult fallback =
+          _contentDelegate.renewMarketListing(listingId);
+      if (fallback.success) return fallback;
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return MarketListingPublishResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  MarketListingPublishResult deleteMarketListing(String listingId) {
+    _ensureOpen();
+    _guardNoNul(listingId, 'listingId');
+    final String traceId = 'dart-ffi-mkt-delete-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'delete_market_listing',
+        'listing_id': listingId.trim(),
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      return MarketListingPublishResult(
+        success: true,
+        message: 'Listing removed from Market.',
+        traceId: traceId,
+      );
+    }
+    if (!isLiveCommunityMode) {
+      final MarketListingPublishResult fallback =
+          _contentDelegate.deleteMarketListing(listingId);
+      if (fallback.success) return fallback;
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return MarketListingPublishResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
   }
 
   @override
@@ -3104,6 +3429,22 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (!isLiveCommunityMode) {
       return _contentDelegate.loadMarketMerchants();
     }
+    final List<MarketProductItem> listings = loadMarketListings();
+    int countForPubkey(String pk) => listings
+        .where((MarketProductItem p) => p.merchantPubkey == pk)
+        .length;
+    String? discountForPubkey(String pk) {
+      for (final MarketProductItem p in listings) {
+        if (p.merchantPubkey == pk &&
+            p.discountTag != null &&
+            p.discountTag!.trim().isNotEmpty) {
+          return p.discountTag!.trim();
+        }
+      }
+      return null;
+    }
+
+    final String? blossomOrigin = activeBlossomOriginUrl;
     final List<MarketMerchantItem> liveMerchants = <MarketMerchantItem>[];
     final Set<String> seenPubkeys = <String>{};
     if (_isMerchantOrStaffRole(_cachedActiveCommunityRole) &&
@@ -3124,6 +3465,14 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               'Community',
           acceptsSpark: true,
           verified: true,
+          avatarUrl: AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            shop.pictureUrl,
+            allowedBlossomOriginUrl: blossomOrigin,
+          ),
+          activeDiscountBadge: discountForPubkey(shop.pubkey),
+          hasPublicMapPin: shop.neighborhoodLabel != null &&
+              shop.neighborhoodLabel!.trim().isNotEmpty,
+          productCount: countForPubkey(shop.pubkey),
         ),
       );
     }
@@ -3146,6 +3495,14 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               'Community',
           acceptsSpark: true,
           verified: true,
+          avatarUrl: AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            p.pictureUrl,
+            allowedBlossomOriginUrl: blossomOrigin,
+          ),
+          activeDiscountBadge: discountForPubkey(p.pubkey),
+          hasPublicMapPin: p.neighborhoodLabel != null &&
+              p.neighborhoodLabel!.trim().isNotEmpty,
+          productCount: countForPubkey(p.pubkey),
         ),
       );
     }

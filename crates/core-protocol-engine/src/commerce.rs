@@ -13,12 +13,15 @@ use crate::ssrf::{is_valid_public_fqdn, validate_lnurl_https_url};
 use core_ports::ExchangeRateSnapshot;
 use core_redaction::contains_gps_pattern;
 use core_types::{
-    BitcoinNetwork, CommunityRole, DomainError, ErrorCode, ListingType, NostrEventEnvelope,
-    RateFreshnessBand, WalletBackupState, EXCHANGE_RATE_MAX_DIVERGENCE_BPS,
-    EXCHANGE_RATE_STALE_SECONDS, EXCHANGE_RATE_SUPPRESS_SECONDS, L1_DUST_MIN_SATS,
-    L1_EXIT_FEE_RATIO_WARN_BPS, MERCHANT_BROADCAST_MAX_PER_24H,
+    BitcoinNetwork, CommunityRole, DomainError, ErrorCode, ListingType, MarketFulfillmentMode,
+    MarketListingStatus, MarketPaymentPreference, MarketStockMode, NostrEventEnvelope,
+    RateFreshnessBand, WalletBackupState, DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+    EXCHANGE_RATE_MAX_DIVERGENCE_BPS, EXCHANGE_RATE_STALE_SECONDS, EXCHANGE_RATE_SUPPRESS_SECONDS,
+    L1_DUST_MIN_SATS, L1_EXIT_FEE_RATIO_WARN_BPS, MARKET_LISTING_MAX_PHOTOS,
+    MARKET_LISTING_MAX_TAGS, MAX_MARKET_P2P_EXPIRY_DAYS, MERCHANT_BROADCAST_MAX_PER_24H,
     MERCHANT_DISCOUNT_MAX_EXPIRY_SECONDS, MERCHANT_MAX_ACTIVE_DISCOUNTS,
-    MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS, QUICK_ZAP_CAP_SATS, QUICK_ZAP_MAX_CONFIG_SATS,
+    MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS, MIN_MARKET_P2P_EXPIRY_DAYS, QUICK_ZAP_CAP_SATS,
+    QUICK_ZAP_MAX_CONFIG_SATS, SECONDS_PER_DAY,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,6 +50,9 @@ const MARKET_LISTING_MAX_DESC_CHARS: usize = 500;
 const MARKET_LISTING_MAX_DISCOUNT_CHARS: usize = 28;
 const MARKET_LISTING_MAX_D_LEN: usize = 64;
 const MARKET_LISTING_MAX_IMAGE_REF_BYTES: usize = 256;
+const MARKET_LISTING_MAX_PICKUP_AREA_CHARS: usize = 48;
+const MARKET_LISTING_TAG_MIN_LEN: usize = 2;
+const MARKET_LISTING_TAG_MAX_LEN: usize = 24;
 
 /// Reserved trust/governance keywords rejected case-insensitively inside `member_p2p` `discount`
 /// labels (`SEC-FT2-05`).
@@ -706,6 +712,7 @@ pub fn validate_nip99_marketplace_event(
 
     let listing_type = match raw_type {
         "verified_merchant_discount" => ListingType::VerifiedMerchantDiscount,
+        "verified_merchant" => ListingType::VerifiedMerchant,
         "member_p2p" => ListingType::MemberP2p,
         _ => {
             return Err(DomainError::new(
@@ -727,7 +734,7 @@ pub fn validate_nip99_marketplace_event(
         return Ok(ListingType::MemberP2p);
     }
 
-    // Verified Merchant Discount gate
+    // Verified Merchant (permanent catalog or time-boxed discount) gate
     let is_owner = signer_roles.contains(&CommunityRole::VerifiedMerchant);
     let is_manager = signer_roles.contains(&CommunityRole::ShopManager);
     let is_cashier = signer_roles.contains(&CommunityRole::CashierPos);
@@ -766,6 +773,10 @@ pub fn validate_nip99_marketplace_event(
             )
             .with_detail("shop_manager listing requires shop and delegation_ref tags"));
         }
+    }
+
+    if listing_type == ListingType::VerifiedMerchant {
+        return Ok(ListingType::VerifiedMerchant);
     }
 
     // Mandatory single NIP-40 expiration (strictly in (now, now + 30d]; overflow-proof `abs_diff`)
@@ -1703,6 +1714,82 @@ pub fn validate_market_listing_image_ref(
     ))
 }
 
+/// Validates community `p2p_listing_expiry_days` strictly within `1..=365` days.
+pub fn validate_market_p2p_expiry_days(days: u32, trace_id: &str) -> Result<u32, DomainError> {
+    if !(MIN_MARKET_P2P_EXPIRY_DAYS..=MAX_MARKET_P2P_EXPIRY_DAYS).contains(&days) {
+        return Err(DomainError::new(
+            ErrorCode::MarketplaceExpiryOutOfBounds,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("p2p_listing_expiry_days must be within 1..=365"));
+    }
+    Ok(days)
+}
+
+/// Validates a free search tag for `kind: 30402`: ASCII lowercase `[a-z0-9-]`, `2..=24` chars,
+/// no leading/trailing hyphen, rejecting reserved trust keywords & HTML/BiDi/GPS.
+pub fn validate_market_search_tag(raw: &str, trace_id: &str) -> Result<String, DomainError> {
+    validate_listing_plain_text(raw, false, trace_id)?;
+    let bytes = raw.as_bytes();
+    if bytes.len() < MARKET_LISTING_TAG_MIN_LEN
+        || bytes.len() > MARKET_LISTING_TAG_MAX_LEN
+        || raw.starts_with('-')
+        || raw.ends_with('-')
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        || !bytes
+            .iter()
+            .any(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Err(listing_invalid(
+            trace_id,
+            "kind:30402 search tag must be 2..=24 ASCII lowercase [a-z0-9-]",
+        ));
+    }
+    if RESERVED_DISCOUNT_TRUST_KEYWORDS
+        .iter()
+        .any(|kw| raw.contains(kw))
+    {
+        return Err(listing_invalid(
+            trace_id,
+            "kind:30402 search tag cannot contain reserved trust/governance keywords",
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+/// Validates an optional `["location", pickup_area]` coarse pickup area label (`1..=48` chars,
+/// zero HTML/BiDi/control chars, hard-rejecting any GPS coordinate or map URL with `ZeroGpsViolation`).
+pub fn validate_market_pickup_area(raw: &str, trace_id: &str) -> Result<String, DomainError> {
+    let lower = raw.to_ascii_lowercase();
+    if contains_gps_pattern(&lower)
+        || lower.contains("geo:")
+        || lower.contains("maps.google.com")
+        || lower.contains("openstreetmap.org")
+    {
+        return Err(DomainError::new(
+            ErrorCode::ZeroGpsViolation,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("coordinate or map URL forbidden in kind:30402 location tag"));
+    }
+    validate_listing_plain_text(raw, false, trace_id)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || raw.chars().count() > MARKET_LISTING_MAX_PICKUP_AREA_CHARS
+        || trimmed.chars().count() > MARKET_LISTING_MAX_PICKUP_AREA_CHARS
+    {
+        return Err(listing_invalid(
+            trace_id,
+            "kind:30402 pickup_area must be 1..=48 Unicode scalar chars",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Shared zero-I/O validator for NIP-99 `kind: 30402` Community Market Listings invoked identically
 /// by `crates/app-runtime` (pre-sign) and `services/relay-server` (ingest) (`SEC-FT2-02`,
 /// `SEC-FT2-04`, `SEC-FT2-05`, `NEG-05`).
@@ -1748,6 +1835,7 @@ pub fn validate_market_listing_30402(
     validate_listing_plain_text(&event.content, true, trace_id)?;
 
     let mut image_tag_count = 0usize;
+    let mut location_tag_count = 0usize;
     for tag in &event.tags {
         let Some(key) = tag.first().map(String::as_str) else {
             return Err(listing_invalid(trace_id, "empty tag array in kind:30402"));
@@ -1761,30 +1849,22 @@ pub fn validate_market_listing_30402(
             .with_detail("geohash g-tag of any length forbidden on kind:30402"));
         }
         if key == "location" {
-            for val in tag.iter().skip(1) {
-                let lower = val.to_ascii_lowercase();
-                if contains_gps_pattern(&lower)
-                    || lower.contains("geo:")
-                    || lower.contains("maps.google.com")
-                    || lower.contains("openstreetmap.org")
-                {
-                    return Err(DomainError::new(
-                        ErrorCode::ZeroGpsViolation,
-                        "core-protocol-engine::commerce",
-                        trace_id,
-                    )
-                    .with_detail("coordinate or map URL forbidden in kind:30402 location tag"));
-                }
-                validate_listing_plain_text(val, false, trace_id)?;
+            location_tag_count += 1;
+            if location_tag_count > 1 || tag.len() != 2 {
+                return Err(listing_invalid(
+                    trace_id,
+                    "kind:30402 allows at most one ['location', pickup_area] tag",
+                ));
             }
+            let _ = validate_market_pickup_area(&tag[1], trace_id)?;
             continue;
         }
         if key == "image" {
             image_tag_count += 1;
-            if image_tag_count > 1 || tag.len() != 2 {
+            if image_tag_count > MARKET_LISTING_MAX_PHOTOS || tag.len() != 2 {
                 return Err(listing_invalid(
                     trace_id,
-                    "kind:30402 allows at most one ['image', ref] tag",
+                    "kind:30402 allows at most 4 ['image', ref] tags",
                 ));
             }
             let _ = validate_market_listing_image_ref(&tag[1], community_blossom_origin, trace_id)?;
@@ -1796,7 +1876,7 @@ pub fn validate_market_listing_30402(
         }
     }
 
-    // 3. Required single `["listing_type", "member_p2p" | "verified_merchant_discount"]`
+    // 3. Required single `["listing_type", "member_p2p" | "verified_merchant" | "verified_merchant_discount"]`
     let listing_type_tags: Vec<&Vec<String>> = event
         .tags
         .iter()
@@ -1810,6 +1890,7 @@ pub fn validate_market_listing_30402(
     }
     let listing_type = match listing_type_tags[0][1].as_str() {
         "member_p2p" => ListingType::MemberP2p,
+        "verified_merchant" => ListingType::VerifiedMerchant,
         "verified_merchant_discount" => ListingType::VerifiedMerchantDiscount,
         _ => {
             return Err(listing_invalid(
@@ -1819,8 +1900,8 @@ pub fn validate_market_listing_30402(
         }
     };
 
-    // 4. Single `["d", slug]` tag check (required for `member_p2p`, optional 0..=1 for minimal
-    // `verified_merchant_discount` preserving `NEG-08` compatibility)
+    // 4. Single `["d", slug]` tag check (required for `member_p2p` & `verified_merchant`,
+    // optional 0..=1 for minimal `verified_merchant_discount` preserving `NEG-08` compatibility)
     let d_tags: Vec<&Vec<String>> = event
         .tags
         .iter()
@@ -1840,10 +1921,10 @@ pub fn validate_market_listing_30402(
             ));
         }
         validate_market_listing_d_slug(&d_tag[1], trace_id)?;
-    } else if listing_type == ListingType::MemberP2p {
+    } else if listing_type != ListingType::VerifiedMerchantDiscount {
         return Err(listing_invalid(
             trace_id,
-            "member_p2p kind:30402 requires exactly one ['d', slug] tag",
+            "kind:30402 catalog listing requires exactly one ['d', slug] tag",
         ));
     }
 
@@ -1851,7 +1932,7 @@ pub fn validate_market_listing_30402(
         return Ok(ListingType::VerifiedMerchantDiscount);
     }
 
-    // 5. Full catalog schema strictly enforced for `listing_type == "member_p2p"`
+    // 5. Full catalog schema strictly enforced for `member_p2p` and `verified_merchant`
     let title_tags: Vec<&Vec<String>> = event
         .tags
         .iter()
@@ -1860,7 +1941,7 @@ pub fn validate_market_listing_30402(
     if title_tags.len() != 1 || title_tags[0].len() != 2 {
         return Err(listing_invalid(
             trace_id,
-            "member_p2p listing requires exactly one ['title', title] tag",
+            "kind:30402 listing requires exactly one ['title', title] tag",
         ));
     }
     let title = &title_tags[0][1];
@@ -1871,7 +1952,7 @@ pub fn validate_market_listing_30402(
     {
         return Err(listing_invalid(
             trace_id,
-            "member_p2p title must be 1..=80 Unicode scalar chars",
+            "kind:30402 title must be 1..=80 Unicode scalar chars",
         ));
     }
 
@@ -1883,13 +1964,13 @@ pub fn validate_market_listing_30402(
     if summary_tags.len() != 1 || summary_tags[0].len() != 2 {
         return Err(listing_invalid(
             trace_id,
-            "member_p2p listing requires exactly one ['summary', description] tag",
+            "kind:30402 listing requires exactly one ['summary', description] tag",
         ));
     }
     if summary_tags[0][1].chars().count() > MARKET_LISTING_MAX_DESC_CHARS {
         return Err(listing_invalid(
             trace_id,
-            "member_p2p summary exceeds 500 Unicode scalar chars",
+            "kind:30402 summary exceeds 500 Unicode scalar chars",
         ));
     }
 
@@ -1901,7 +1982,7 @@ pub fn validate_market_listing_30402(
     if price_tags.len() != 1 || price_tags[0].len() != 3 {
         return Err(listing_invalid(
             trace_id,
-            "member_p2p listing requires exactly one ['price', amount, currency] tag",
+            "kind:30402 listing requires exactly one ['price', amount, currency] tag",
         ));
     }
     let price_amount_str = &price_tags[0][1];
@@ -1909,7 +1990,7 @@ pub fn validate_market_listing_30402(
     if !is_valid_price_amount_str(price_amount_str) || !is_valid_listing_currency(price_currency) {
         return Err(listing_invalid(
             trace_id,
-            "member_p2p price amount or 3-letter uppercase currency invalid",
+            "kind:30402 price amount or 3-letter uppercase currency invalid",
         ));
     }
 
@@ -1921,47 +2002,68 @@ pub fn validate_market_listing_30402(
     if sats_tags.len() != 1 || sats_tags[0].len() != 2 {
         return Err(listing_invalid(
             trace_id,
-            "member_p2p listing requires exactly one ['sats', u64] tag",
+            "kind:30402 listing requires exactly one ['sats', u64] tag",
         ));
     }
     let sats_str = &sats_tags[0][1];
     let sats_val: u64 = sats_str
         .parse::<u64>()
-        .map_err(|_| listing_invalid(trace_id, "member_p2p sats tag must be valid integer"))?;
+        .map_err(|_| listing_invalid(trace_id, "kind:30402 sats tag must be valid integer"))?;
     if sats_val == 0
         || sats_val > MARKET_LISTING_MAX_SATS
         || sats_val.to_string() != *sats_str
     {
         return Err(listing_invalid(
             trace_id,
-            "member_p2p sats must be canonical integer in 1..=100_000_000",
+            "kind:30402 sats must be canonical integer in 1..=100_000_000",
         ));
     }
     if price_currency == "SAT" && price_amount_str != sats_str {
         return Err(listing_invalid(
             trace_id,
-            "member_p2p price amount must equal sats when currency is SAT",
+            "kind:30402 price amount must equal sats when currency is SAT",
         ));
     }
 
-    // Optional `["t", category]` (0..=1, strict 6-item allowlist)
-    let category_tags: Vec<&Vec<String>> = event
+    // Optional `["t", ...]` tags: 0..=1 strict 6-item category allowlist + 0..=5 free search tags
+    let t_tags: Vec<&Vec<String>> = event
         .tags
         .iter()
         .filter(|t| t.first().map(String::as_str) == Some("t"))
         .collect();
-    if category_tags.len() > 1 {
-        return Err(listing_invalid(
-            trace_id,
-            "member_p2p listing allows at most one ['t', category] tag",
-        ));
-    }
-    if let Some(cat_tag) = category_tags.first() {
-        if cat_tag.len() != 2 || !MARKET_LISTING_CATEGORIES.contains(&cat_tag[1].as_str()) {
+    let mut category_count = 0usize;
+    let mut seen_search_tags: Vec<&str> = Vec::new();
+    for t_tag in t_tags {
+        if t_tag.len() != 2 {
             return Err(listing_invalid(
                 trace_id,
-                "member_p2p category must be in strict 6-item allowlist",
+                "kind:30402 't' tag must have exact form ['t', value]",
             ));
+        }
+        let val = t_tag[1].as_str();
+        if MARKET_LISTING_CATEGORIES.contains(&val) {
+            category_count += 1;
+            if category_count > 1 {
+                return Err(listing_invalid(
+                    trace_id,
+                    "kind:30402 listing allows at most one category ['t', category] tag",
+                ));
+            }
+        } else {
+            let _ = validate_market_search_tag(val, trace_id)?;
+            if seen_search_tags.contains(&val) {
+                return Err(listing_invalid(
+                    trace_id,
+                    "duplicate search tag forbidden on kind:30402",
+                ));
+            }
+            seen_search_tags.push(val);
+            if seen_search_tags.len() > MARKET_LISTING_MAX_TAGS {
+                return Err(listing_invalid(
+                    trace_id,
+                    "kind:30402 listing allows at most 5 free search tags",
+                ));
+            }
         }
     }
 
@@ -1974,14 +2076,14 @@ pub fn validate_market_listing_30402(
     if discount_tags.len() > 1 {
         return Err(listing_invalid(
             trace_id,
-            "member_p2p listing allows at most one ['discount', label] tag",
+            "kind:30402 listing allows at most one ['discount', label] tag",
         ));
     }
     if let Some(disc_tag) = discount_tags.first() {
         if disc_tag.len() != 2 {
             return Err(listing_invalid(
                 trace_id,
-                "member_p2p discount tag must have exact form ['discount', label]",
+                "kind:30402 discount tag must have exact form ['discount', label]",
             ));
         }
         let disc = &disc_tag[1];
@@ -1992,7 +2094,7 @@ pub fn validate_market_listing_30402(
         {
             return Err(listing_invalid(
                 trace_id,
-                "member_p2p discount label must be 1..=28 Unicode scalar chars",
+                "kind:30402 discount label must be 1..=28 Unicode scalar chars",
             ));
         }
         let disc_lower = disc.to_lowercase();
@@ -2002,12 +2104,600 @@ pub fn validate_market_listing_30402(
         {
             return Err(listing_invalid(
                 trace_id,
-                "member_p2p discount label cannot contain reserved trust/governance keywords",
+                "kind:30402 discount label cannot contain reserved trust/governance keywords",
             ));
         }
     }
 
-    Ok(ListingType::MemberP2p)
+    // Optional `["stock", mode]` (0..=1)
+    let stock_tags: Vec<&Vec<String>> = event
+        .tags
+        .iter()
+        .filter(|t| t.first().map(String::as_str) == Some("stock"))
+        .collect();
+    if stock_tags.len() > 1 {
+        return Err(listing_invalid(
+            trace_id,
+            "kind:30402 allows at most one ['stock', mode] tag",
+        ));
+    }
+    if let Some(st) = stock_tags.first() {
+        if st.len() != 2 || MarketStockMode::from_tag_str(&st[1]).is_none() {
+            return Err(listing_invalid(
+                trace_id,
+                "invalid kind:30402 ['stock', mode] tag value",
+            ));
+        }
+    }
+
+    // Optional `["fulfillment", mode]` (0..=1)
+    let fulfillment_tags: Vec<&Vec<String>> = event
+        .tags
+        .iter()
+        .filter(|t| t.first().map(String::as_str) == Some("fulfillment"))
+        .collect();
+    if fulfillment_tags.len() > 1 {
+        return Err(listing_invalid(
+            trace_id,
+            "kind:30402 allows at most one ['fulfillment', mode] tag",
+        ));
+    }
+    if let Some(ft) = fulfillment_tags.first() {
+        if ft.len() != 2 || MarketFulfillmentMode::from_tag_str(&ft[1]).is_none() {
+            return Err(listing_invalid(
+                trace_id,
+                "invalid kind:30402 ['fulfillment', mode] tag value",
+            ));
+        }
+    }
+
+    // Optional `["payment", preference]` (0..=1)
+    let payment_tags: Vec<&Vec<String>> = event
+        .tags
+        .iter()
+        .filter(|t| t.first().map(String::as_str) == Some("payment"))
+        .collect();
+    if payment_tags.len() > 1 {
+        return Err(listing_invalid(
+            trace_id,
+            "kind:30402 allows at most one ['payment', preference] tag",
+        ));
+    }
+    if let Some(pt) = payment_tags.first() {
+        if pt.len() != 2 || MarketPaymentPreference::from_tag_str(&pt[1]).is_none() {
+            return Err(listing_invalid(
+                trace_id,
+                "invalid kind:30402 ['payment', preference] tag value",
+            ));
+        }
+    }
+
+    // Optional `["status", status]` (0..=1)
+    let status_tags: Vec<&Vec<String>> = event
+        .tags
+        .iter()
+        .filter(|t| t.first().map(String::as_str) == Some("status"))
+        .collect();
+    if status_tags.len() > 1 {
+        return Err(listing_invalid(
+            trace_id,
+            "kind:30402 allows at most one ['status', status] tag",
+        ));
+    }
+    if let Some(st) = status_tags.first() {
+        if st.len() != 2 || MarketListingStatus::from_tag_str(&st[1]).is_none() {
+            return Err(listing_invalid(
+                trace_id,
+                "invalid kind:30402 ['status', status] tag value",
+            ));
+        }
+    }
+
+    // Optional NIP-40 `["expiration", unix]` (0..=1, strictly positive canonical i64)
+    let exp_tags: Vec<&Vec<String>> = event
+        .tags
+        .iter()
+        .filter(|t| t.first().map(String::as_str) == Some("expiration"))
+        .collect();
+    if exp_tags.len() > 1 {
+        return Err(DomainError::new(
+            ErrorCode::MarketplaceExpiryOutOfBounds,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("kind:30402 allows at most one ['expiration', unix] tag"));
+    }
+    if let Some(et) = exp_tags.first() {
+        if et.len() != 2 {
+            return Err(DomainError::new(
+                ErrorCode::MarketplaceExpiryOutOfBounds,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("kind:30402 expiration tag must have exact form ['expiration', unix]"));
+        }
+        let parsed = et[1].parse::<i64>().map_err(|_| {
+            DomainError::new(
+                ErrorCode::MarketplaceExpiryOutOfBounds,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("kind:30402 expiration must be a valid integer timestamp")
+        })?;
+        if parsed <= 0 || parsed.to_string() != et[1] {
+            return Err(DomainError::new(
+                ErrorCode::MarketplaceExpiryOutOfBounds,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("kind:30402 expiration must be a positive canonical Unix timestamp"));
+        }
+    }
+
+    Ok(listing_type)
+}
+
+/// Structured input for building an unsigned `kind: 30402` community market listing event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketListing30402Input {
+    pub listing_id: String,
+    pub listing_type: ListingType,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub price_sats: u64,
+    pub price_amount_str: String,
+    pub currency: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub discount_label: Option<String>,
+    #[serde(default)]
+    pub image_ref: Option<String>,
+    #[serde(default)]
+    pub image_refs: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub stock_mode: MarketStockMode,
+    #[serde(default)]
+    pub fulfillment_mode: MarketFulfillmentMode,
+    #[serde(default)]
+    pub payment_preference: MarketPaymentPreference,
+    #[serde(default)]
+    pub status: MarketListingStatus,
+    #[serde(default)]
+    pub pickup_area: Option<String>,
+    #[serde(default)]
+    pub expires_at_unix: Option<i64>,
+}
+
+/// Validated parsed view of a `kind: 30402` community market listing event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedMarketListing30402 {
+    pub listing_id: String,
+    pub listing_type: ListingType,
+    pub title: String,
+    pub description: String,
+    pub price_sats: u64,
+    pub price_amount_str: String,
+    pub currency: String,
+    pub category: Option<String>,
+    pub discount_label: Option<String>,
+    pub image_ref: Option<String>,
+    pub image_refs: Vec<String>,
+    pub tags: Vec<String>,
+    pub stock_mode: MarketStockMode,
+    pub fulfillment_mode: MarketFulfillmentMode,
+    pub payment_preference: MarketPaymentPreference,
+    pub status: MarketListingStatus,
+    pub pickup_area: Option<String>,
+    pub expires_at_unix: Option<i64>,
+    pub created_at_unix: i64,
+}
+
+/// Builds and validates an unsigned `kind: 30402` community market listing event with standard
+/// NIP-99 + NIP-70 + NIP-40 tags (`["image", ...]`, `["t", ...]`, `["stock", ...]`,
+/// `["fulfillment", ...]`, `["payment", ...]`, `["status", ...]`, `["location", ...]`,
+/// `["expiration", ...]`).
+pub fn build_market_listing_30402_event(
+    input: &MarketListing30402Input,
+    author_pubkey_hex64: &str,
+    created_at_unix: i64,
+    p2p_expiry_days: Option<u32>,
+    community_blossom_origin: Option<&str>,
+    trace_id: &str,
+) -> Result<(NostrEventEnvelope, ParsedMarketListing30402), DomainError> {
+    if input.listing_type == ListingType::VerifiedMerchantDiscount {
+        return Err(listing_invalid(
+            trace_id,
+            "build_market_listing_30402_event supports member_p2p and verified_merchant catalog listings",
+        ));
+    }
+
+    let norm_listing_id = input.listing_id.trim().to_ascii_lowercase();
+    let norm_title = input.title.trim().to_string();
+    let norm_desc = input.description.trim().to_string();
+    let norm_currency = {
+        let trimmed = input.currency.trim();
+        if trimmed.is_empty() {
+            "SAT".to_string()
+        } else {
+            trimmed.to_ascii_uppercase()
+        }
+    };
+    let norm_price_amount = {
+        let trimmed = input.price_amount_str.trim();
+        if trimmed.is_empty() {
+            input.price_sats.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let norm_category = input
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let norm_discount = input
+        .discount_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let norm_pickup_area = input
+        .pickup_area
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    // Sync legacy single `image_ref` seamlessly with `image_refs[0]`
+    let mut merged_images: Vec<String> = Vec::new();
+    for raw in &input.image_refs {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            merged_images.push(trimmed.to_string());
+        }
+    }
+    if merged_images.is_empty() {
+        if let Some(single) = input
+            .image_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            merged_images.push(single.to_string());
+        }
+    }
+
+    // Normalize & deduplicate free search tags while preserving order
+    let mut norm_tags: Vec<String> = Vec::new();
+    for raw in &input.tags {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && !norm_tags.contains(&trimmed) {
+            norm_tags.push(trimmed);
+        }
+    }
+
+    // Compute NIP-40 expiry: P2P defaults to created_at + expiry_days * 86_400; VerifiedMerchant is permanent (None)
+    let resolved_expires_at: Option<i64> = match input.listing_type {
+        ListingType::MemberP2p => {
+            if let Some(explicit_exp) = input.expires_at_unix {
+                Some(explicit_exp)
+            } else {
+                let days = validate_market_p2p_expiry_days(
+                    p2p_expiry_days.unwrap_or(DEFAULT_MARKET_P2P_EXPIRY_DAYS),
+                    trace_id,
+                )?;
+                let delta = i64::from(days).saturating_mul(SECONDS_PER_DAY as i64);
+                Some(created_at_unix.saturating_add(delta))
+            }
+        }
+        ListingType::VerifiedMerchant => None,
+        ListingType::VerifiedMerchantDiscount => unreachable!(),
+    };
+
+    let listing_type_str = match input.listing_type {
+        ListingType::MemberP2p => "member_p2p",
+        ListingType::VerifiedMerchant => "verified_merchant",
+        ListingType::VerifiedMerchantDiscount => "verified_merchant_discount",
+    };
+
+    let mut tags: Vec<Vec<String>> = vec![
+        vec!["-".to_string()],
+        vec!["d".to_string(), norm_listing_id],
+        vec!["listing_type".to_string(), listing_type_str.to_string()],
+        vec!["title".to_string(), norm_title],
+        vec!["summary".to_string(), norm_desc.clone()],
+        vec!["price".to_string(), norm_price_amount, norm_currency],
+        vec!["sats".to_string(), input.price_sats.to_string()],
+    ];
+    if let Some(cat) = norm_category {
+        tags.push(vec!["t".to_string(), cat]);
+    }
+    for tag in norm_tags {
+        tags.push(vec!["t".to_string(), tag]);
+    }
+    if let Some(disc) = norm_discount {
+        tags.push(vec!["discount".to_string(), disc]);
+    }
+    for img in merged_images {
+        tags.push(vec!["image".to_string(), img]);
+    }
+    tags.push(vec![
+        "stock".to_string(),
+        input.stock_mode.as_tag_str().to_string(),
+    ]);
+    tags.push(vec![
+        "fulfillment".to_string(),
+        input.fulfillment_mode.as_tag_str().to_string(),
+    ]);
+    tags.push(vec![
+        "payment".to_string(),
+        input.payment_preference.as_tag_str().to_string(),
+    ]);
+    tags.push(vec![
+        "status".to_string(),
+        input.status.as_tag_str().to_string(),
+    ]);
+    if let Some(area) = norm_pickup_area {
+        tags.push(vec!["location".to_string(), area]);
+    }
+    if let Some(exp) = resolved_expires_at {
+        tags.push(vec!["expiration".to_string(), exp.to_string()]);
+    }
+
+    let candidate = NostrEventEnvelope {
+        id: String::new(),
+        pubkey: author_pubkey_hex64.to_string(),
+        created_at: created_at_unix,
+        kind: 30402,
+        tags,
+        content: norm_desc,
+        sig: String::new(),
+    };
+    let parsed = parse_market_listing_30402_event(&candidate, community_blossom_origin, trace_id)?;
+    Ok((candidate, parsed))
+}
+
+/// Validates and parses a `kind: 30402` community market listing event into [`ParsedMarketListing30402`].
+/// Backward-compatible with legacy `kind: 30402` events lacking optional `stock`/`fulfillment`/`payment`/`status`/`location`/`expiration` tags.
+pub fn parse_market_listing_30402_event(
+    event: &NostrEventEnvelope,
+    community_blossom_origin: Option<&str>,
+    trace_id: &str,
+) -> Result<ParsedMarketListing30402, DomainError> {
+    let listing_type = validate_market_listing_30402(event, community_blossom_origin, trace_id)?;
+    if listing_type == ListingType::VerifiedMerchantDiscount {
+        return Err(listing_invalid(
+            trace_id,
+            "verified_merchant_discount minimal events are not catalog market listings",
+        ));
+    }
+
+    let listing_id = event
+        .first_tag_value("d")
+        .ok_or_else(|| listing_invalid(trace_id, "missing d-tag"))?
+        .to_string();
+    let title = event
+        .first_tag_value("title")
+        .ok_or_else(|| listing_invalid(trace_id, "missing title tag"))?
+        .to_string();
+    let description = event
+        .first_tag_value("summary")
+        .unwrap_or(event.content.as_str())
+        .to_string();
+    let price_tag = event
+        .tags
+        .iter()
+        .find(|t| t.first().map(String::as_str) == Some("price") && t.len() == 3)
+        .ok_or_else(|| listing_invalid(trace_id, "missing price tag"))?;
+    let price_amount_str = price_tag[1].clone();
+    let currency = price_tag[2].clone();
+    let price_sats = event
+        .first_tag_value("sats")
+        .ok_or_else(|| listing_invalid(trace_id, "missing sats tag"))?
+        .parse::<u64>()
+        .map_err(|_| listing_invalid(trace_id, "invalid sats tag"))?;
+
+    let mut category: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
+    for t_val in event.tag_values("t") {
+        if MARKET_LISTING_CATEGORIES.contains(&t_val) {
+            category = Some(t_val.to_string());
+        } else {
+            tags.push(t_val.to_string());
+        }
+    }
+
+    let discount_label = event.first_tag_value("discount").map(ToString::to_string);
+    let image_refs: Vec<String> = event
+        .tag_values("image")
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    let image_ref = image_refs.first().cloned();
+
+    let stock_mode = event
+        .first_tag_value("stock")
+        .and_then(MarketStockMode::from_tag_str)
+        .unwrap_or_default();
+    let fulfillment_mode = event
+        .first_tag_value("fulfillment")
+        .and_then(MarketFulfillmentMode::from_tag_str)
+        .unwrap_or_default();
+    let payment_preference = event
+        .first_tag_value("payment")
+        .and_then(MarketPaymentPreference::from_tag_str)
+        .unwrap_or_default();
+    let status = event
+        .first_tag_value("status")
+        .and_then(MarketListingStatus::from_tag_str)
+        .unwrap_or_default();
+    let pickup_area = event
+        .first_tag_value("location")
+        .map(|s| s.trim().to_string());
+    let expires_at_unix = match listing_type {
+        ListingType::VerifiedMerchant => None,
+        ListingType::MemberP2p => event
+            .first_tag_value("expiration")
+            .and_then(|raw| raw.parse::<i64>().ok()),
+        ListingType::VerifiedMerchantDiscount => unreachable!(),
+    };
+
+    Ok(ParsedMarketListing30402 {
+        listing_id,
+        listing_type,
+        title,
+        description,
+        price_sats,
+        price_amount_str,
+        currency,
+        category,
+        discount_label,
+        image_ref,
+        image_refs,
+        tags,
+        stock_mode,
+        fulfillment_mode,
+        payment_preference,
+        status,
+        pickup_area,
+        expires_at_unix,
+        created_at_unix: event.created_at,
+    })
+}
+
+/// Pure fixed-point resolved display price for a `kind: 30402` community market listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketResolvedPrice {
+    pub display_sats: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_fiat_minor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_fiat_str: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fiat_currency: Option<String>,
+    pub is_sats_anchored: bool,
+    pub used_fallback_sats: bool,
+}
+
+fn parse_decimal_amount_to_minor_units(amount_str: &str) -> Option<u64> {
+    let trimmed = amount_str.trim();
+    if !is_valid_price_amount_str(trimmed) {
+        return None;
+    }
+    let (int_str, frac_str) = match trimmed.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (trimmed, ""),
+    };
+    let major: u128 = int_str.parse().ok()?;
+    let minor_frac: u128 = match frac_str.len() {
+        0 => 0,
+        1 => frac_str.parse::<u128>().ok()?.checked_mul(10)?,
+        2 => frac_str.parse::<u128>().ok()?,
+        _ => return None,
+    };
+    let total = major.checked_mul(100)?.checked_add(minor_frac)?;
+    u64::try_from(total).ok()
+}
+
+fn format_minor_units_decimal(minor: u64) -> String {
+    format!("{}.{:02}", minor / 100, minor % 100)
+}
+
+/// Pure fixed-point price-anchor resolver for `kind: 30402` market listings:
+/// - When listing currency is `"SAT"`: `display_sats` stays fixed at `fallback_price_sats`,
+///   and fiat is dynamically computed from `sats_per_fiat_major_x100` (or `None` when suppressed).
+/// - When listing currency matches `active_fiat_currency` (e.g. `"KES"`): fiat stays fixed at
+///   `price_amount_str`, and `display_sats` dynamically adjusts via `sats_per_fiat_major_x100`
+///   (falling back safely to `fallback_price_sats` when rate is suppressed `> 24h` or unavailable).
+#[must_use]
+pub fn resolve_market_listing_display_price(
+    price_amount_str: &str,
+    currency: &str,
+    fallback_price_sats: u64,
+    active_fiat_currency: &str,
+    sats_per_fiat_major_x100: u64,
+    rate_freshness: RateFreshnessBand,
+) -> MarketResolvedPrice {
+    let listing_ccy = currency.trim().to_ascii_uppercase();
+    let active_ccy = active_fiat_currency.trim().to_ascii_uppercase();
+    let rate_usable = rate_freshness != RateFreshnessBand::SuppressedSatsOnly24h
+        && sats_per_fiat_major_x100 > 0
+        && !active_ccy.is_empty()
+        && active_ccy != "SATS_ONLY"
+        && active_ccy != "SAT";
+
+    if listing_ccy == "SAT" {
+        if rate_usable {
+            let minor_u128 =
+                (u128::from(fallback_price_sats) * 10_000) / u128::from(sats_per_fiat_major_x100);
+            if let Ok(minor) = u64::try_from(minor_u128) {
+                return MarketResolvedPrice {
+                    display_sats: fallback_price_sats,
+                    display_fiat_minor: Some(minor),
+                    display_fiat_str: Some(format_minor_units_decimal(minor)),
+                    fiat_currency: Some(active_ccy),
+                    is_sats_anchored: true,
+                    used_fallback_sats: false,
+                };
+            }
+        }
+        return MarketResolvedPrice {
+            display_sats: fallback_price_sats,
+            display_fiat_minor: None,
+            display_fiat_str: None,
+            fiat_currency: None,
+            is_sats_anchored: true,
+            used_fallback_sats: false,
+        };
+    }
+
+    let fixed_fiat_minor = parse_decimal_amount_to_minor_units(price_amount_str);
+    let fixed_fiat_str = {
+        let trimmed = price_amount_str.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    let fixed_fiat_ccy = if listing_ccy.is_empty() {
+        None
+    } else {
+        Some(listing_ccy.clone())
+    };
+
+    if rate_usable && listing_ccy == active_ccy {
+        if let Some(minor) = fixed_fiat_minor {
+            // sats = round((minor * sats_per_fiat_major_x100) / 10_000)
+            let sats_u128 =
+                (u128::from(minor) * u128::from(sats_per_fiat_major_x100) + 5_000) / 10_000;
+            let clamped = sats_u128.max(1);
+            if let Ok(sats) = u64::try_from(clamped) {
+                return MarketResolvedPrice {
+                    display_sats: sats,
+                    display_fiat_minor: Some(minor),
+                    display_fiat_str: fixed_fiat_str,
+                    fiat_currency: fixed_fiat_ccy,
+                    is_sats_anchored: false,
+                    used_fallback_sats: false,
+                };
+            }
+        }
+    }
+
+    MarketResolvedPrice {
+        display_sats: fallback_price_sats,
+        display_fiat_minor: fixed_fiat_minor,
+        display_fiat_str: fixed_fiat_str,
+        fiat_currency: fixed_fiat_ccy,
+        is_sats_anchored: false,
+        used_fallback_sats: true,
+    }
 }
 
 #[cfg(test)]
@@ -2724,5 +3414,362 @@ mod market_listing_30402_tests {
             .code,
             ErrorCode::WalletPlaintextHttpLnurlBlocked
         );
+    }
+
+    #[test]
+    fn market_redesign_build_parse_multi_photo_tags_pickup_expiry_and_merchant_catalog() {
+        let blossom_origin = "https://media.kimbo.example";
+        let pk = "b".repeat(64);
+        let now = 1_700_000_000i64;
+        let imgs = vec![
+            format!("blossom://{}", "1".repeat(64)),
+            format!("blossom://{}", "2".repeat(64)),
+            format!("https://media.kimbo.example/blossom/{}", "3".repeat(64)),
+            format!("blossom://{}", "4".repeat(64)),
+        ];
+
+        // 1. P2P listing with 4 photos, 5 tags, pickup_area, custom modes, default 30d expiry
+        let p2p_input = MarketListing30402Input {
+            listing_id: "lst_redesign_p2p".to_string(),
+            listing_type: ListingType::MemberP2p,
+            title: "Fresh Organic Mangoes".to_string(),
+            description: "Harvested this morning.".to_string(),
+            price_sats: 3_000,
+            price_amount_str: "300".to_string(),
+            currency: "KES".to_string(),
+            category: Some("Food & Groceries".to_string()),
+            discount_label: Some("-10% Sats".to_string()),
+            image_ref: None,
+            image_refs: imgs.clone(),
+            tags: vec![
+                "organic".to_string(),
+                "fresh".to_string(),
+                "same-day".to_string(),
+                "kimbo".to_string(),
+                "fruit-2026".to_string(),
+            ],
+            stock_mode: MarketStockMode::InStock,
+            fulfillment_mode: MarketFulfillmentMode::PickupOrDelivery,
+            payment_preference: MarketPaymentPreference::Both,
+            status: MarketListingStatus::Reserved,
+            pickup_area: Some("Kimbo Stage Near Market".to_string()),
+            expires_at_unix: None,
+        };
+        let (ev, parsed) = build_market_listing_30402_event(
+            &p2p_input,
+            &pk,
+            now,
+            None,
+            Some(blossom_origin),
+            "t-redesign-p2p",
+        )
+        .unwrap();
+        assert_eq!(parsed.listing_type, ListingType::MemberP2p);
+        assert_eq!(parsed.image_refs, imgs);
+        assert_eq!(parsed.image_ref.as_deref(), Some(imgs[0].as_str()));
+        assert_eq!(parsed.tags.len(), 5);
+        assert_eq!(parsed.category.as_deref(), Some("Food & Groceries"));
+        assert_eq!(parsed.stock_mode, MarketStockMode::InStock);
+        assert_eq!(
+            parsed.fulfillment_mode,
+            MarketFulfillmentMode::PickupOrDelivery
+        );
+        assert_eq!(parsed.payment_preference, MarketPaymentPreference::Both);
+        assert_eq!(parsed.status, MarketListingStatus::Reserved);
+        assert_eq!(
+            parsed.pickup_area.as_deref(),
+            Some("Kimbo Stage Near Market")
+        );
+        assert_eq!(parsed.expires_at_unix, Some(now + 30 * 86_400));
+        assert_eq!(
+            ev.first_tag_value("expiration"),
+            Some((now + 30 * 86_400).to_string().as_str())
+        );
+
+        // Round-trip parse matches
+        let reparsed =
+            parse_market_listing_30402_event(&ev, Some(blossom_origin), "t-reparse").unwrap();
+        assert_eq!(reparsed, parsed);
+
+        // 2. Legacy single `image_ref` syncs into `image_refs[0]`
+        let legacy_input = MarketListing30402Input {
+            listing_id: "lst_legacy_img".to_string(),
+            listing_type: ListingType::MemberP2p,
+            title: "Used Bicycle".to_string(),
+            description: "Good brakes".to_string(),
+            price_sats: 15_000,
+            price_amount_str: "15000".to_string(),
+            currency: "SAT".to_string(),
+            category: Some("Goods".to_string()),
+            discount_label: None,
+            image_ref: Some(format!("blossom://{}", "9".repeat(64))),
+            image_refs: vec![],
+            tags: vec![],
+            stock_mode: MarketStockMode::SingleItem,
+            fulfillment_mode: MarketFulfillmentMode::Pickup,
+            payment_preference: MarketPaymentPreference::PayAtPickup,
+            status: MarketListingStatus::Available,
+            pickup_area: None,
+            expires_at_unix: None,
+        };
+        let (_, legacy_parsed) = build_market_listing_30402_event(
+            &legacy_input,
+            &pk,
+            now,
+            Some(14),
+            Some(blossom_origin),
+            "t-legacy",
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_parsed.image_refs,
+            vec![format!("blossom://{}", "9".repeat(64))]
+        );
+        assert_eq!(
+            legacy_parsed.image_ref.as_deref(),
+            Some(format!("blossom://{}", "9".repeat(64)).as_str())
+        );
+        assert_eq!(legacy_parsed.expires_at_unix, Some(now + 14 * 86_400));
+
+        // 3. VerifiedMerchant listing is permanent (`expires_at_unix == None`, zero expiration tag)
+        let mut shop_input = p2p_input.clone();
+        shop_input.listing_id = "lst_shop_catalog".to_string();
+        shop_input.listing_type = ListingType::VerifiedMerchant;
+        shop_input.status = MarketListingStatus::Available;
+        let (shop_ev, shop_parsed) = build_market_listing_30402_event(
+            &shop_input,
+            &pk,
+            now,
+            Some(30),
+            Some(blossom_origin),
+            "t-shop",
+        )
+        .unwrap();
+        assert_eq!(shop_parsed.listing_type, ListingType::VerifiedMerchant);
+        assert_eq!(shop_parsed.expires_at_unix, None);
+        assert!(shop_ev.first_tag_value("expiration").is_none());
+        assert_eq!(
+            validate_nip99_marketplace_event(
+                &shop_ev,
+                &[CommunityRole::VerifiedMerchant],
+                None,
+                false,
+                3, // does not collide with discount cap
+                1, // does not collide with 24h promo cap
+                false,
+                now,
+                "t-nip99-vm"
+            )
+            .unwrap(),
+            ListingType::VerifiedMerchant
+        );
+        assert_eq!(
+            validate_nip99_marketplace_event(
+                &shop_ev,
+                &[CommunityRole::Neighbor],
+                None,
+                false,
+                0,
+                0,
+                false,
+                now,
+                "t-nip99-vm-deny"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayMembershipDenied
+        );
+
+        // 4. Reject > 4 photos, > 5 tags, reserved trust keywords in tags, GPS or >48 chars in pickup_area, bad expiry days
+        let mut five_photos = p2p_input.clone();
+        five_photos
+            .image_refs
+            .push(format!("blossom://{}", "5".repeat(64)));
+        assert_eq!(
+            build_market_listing_30402_event(
+                &five_photos,
+                &pk,
+                now,
+                None,
+                Some(blossom_origin),
+                "t-5img"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::MarketplaceListingTypeInvalid
+        );
+
+        let mut six_tags = p2p_input.clone();
+        six_tags.tags.push("extra-tag".to_string());
+        assert_eq!(
+            build_market_listing_30402_event(
+                &six_tags,
+                &pk,
+                now,
+                None,
+                Some(blossom_origin),
+                "t-6tags"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::MarketplaceListingTypeInvalid
+        );
+
+        for bad_tag in [
+            "verified",
+            "official-shop",
+            "steward",
+            "admin1",
+            "moderator",
+            "a",
+            "-leading",
+            "trailing-",
+            "<b>tag</b>",
+        ] {
+            let mut bad_t = p2p_input.clone();
+            bad_t.tags = vec![bad_tag.to_string()];
+            assert_eq!(
+                build_market_listing_30402_event(
+                    &bad_t,
+                    &pk,
+                    now,
+                    None,
+                    Some(blossom_origin),
+                    "t-badtag"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::MarketplaceListingTypeInvalid,
+                "expected reject for tag {bad_tag}"
+            );
+        }
+
+        let mut gps_area = p2p_input.clone();
+        gps_area.pickup_area = Some("Meet at -1.2921, 36.8219".to_string());
+        assert_eq!(
+            build_market_listing_30402_event(
+                &gps_area,
+                &pk,
+                now,
+                None,
+                Some(blossom_origin),
+                "t-gps-area"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ZeroGpsViolation
+        );
+
+        let mut long_area = p2p_input.clone();
+        long_area.pickup_area = Some("A".repeat(49));
+        assert_eq!(
+            build_market_listing_30402_event(
+                &long_area,
+                &pk,
+                now,
+                None,
+                Some(blossom_origin),
+                "t-long-area"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::MarketplaceListingTypeInvalid
+        );
+
+        assert!(validate_market_p2p_expiry_days(1, "t-e1").is_ok());
+        assert!(validate_market_p2p_expiry_days(30, "t-e30").is_ok());
+        assert!(validate_market_p2p_expiry_days(365, "t-e365").is_ok());
+        assert_eq!(
+            validate_market_p2p_expiry_days(0, "t-e0").unwrap_err().code,
+            ErrorCode::MarketplaceExpiryOutOfBounds
+        );
+        assert_eq!(
+            validate_market_p2p_expiry_days(366, "t-e366")
+                .unwrap_err()
+                .code,
+            ErrorCode::MarketplaceExpiryOutOfBounds
+        );
+    }
+
+    #[test]
+    fn resolve_market_listing_display_price_handles_sats_anchor_fiat_anchor_and_suppression() {
+        // 1 KES = 10.00 sats => sats_per_fiat_major_x100 = 1_000
+        let sat_fresh = resolve_market_listing_display_price(
+            "3000",
+            "SAT",
+            3_000,
+            "KES",
+            1_000,
+            RateFreshnessBand::Fresh,
+        );
+        assert_eq!(sat_fresh.display_sats, 3_000);
+        assert_eq!(sat_fresh.display_fiat_minor, Some(30_000));
+        assert_eq!(sat_fresh.display_fiat_str.as_deref(), Some("300.00"));
+        assert_eq!(sat_fresh.fiat_currency.as_deref(), Some("KES"));
+        assert!(sat_fresh.is_sats_anchored);
+        assert!(!sat_fresh.used_fallback_sats);
+
+        // SAT-anchored when rate is suppressed (>24h): sats fixed, fiat None
+        let sat_suppressed = resolve_market_listing_display_price(
+            "3000",
+            "SAT",
+            3_000,
+            "KES",
+            1_000,
+            RateFreshnessBand::SuppressedSatsOnly24h,
+        );
+        assert_eq!(sat_suppressed.display_sats, 3_000);
+        assert_eq!(sat_suppressed.display_fiat_minor, None);
+        assert_eq!(sat_suppressed.display_fiat_str, None);
+        assert_eq!(sat_suppressed.fiat_currency, None);
+        assert!(sat_suppressed.is_sats_anchored);
+
+        // Fiat-anchored ("KES") when rate shifts (BTC doubles => 1 KES = 5.00 sats => rate_x100 = 500):
+        // fiat stays fixed at "300" KES, display_sats dynamically adjusts to 1_500!
+        let kes_shifted = resolve_market_listing_display_price(
+            "300",
+            "KES",
+            3_000,
+            "KES",
+            500,
+            RateFreshnessBand::Fresh,
+        );
+        assert_eq!(kes_shifted.display_sats, 1_500);
+        assert_eq!(kes_shifted.display_fiat_minor, Some(30_000));
+        assert_eq!(kes_shifted.display_fiat_str.as_deref(), Some("300"));
+        assert_eq!(kes_shifted.fiat_currency.as_deref(), Some("KES"));
+        assert!(!kes_shifted.is_sats_anchored);
+        assert!(!kes_shifted.used_fallback_sats);
+
+        // Fiat-anchored ("KES") when rate is suppressed (>24h): falls back safely to fallback_price_sats!
+        let kes_suppressed = resolve_market_listing_display_price(
+            "300",
+            "KES",
+            3_000,
+            "KES",
+            500,
+            RateFreshnessBand::SuppressedSatsOnly24h,
+        );
+        assert_eq!(kes_suppressed.display_sats, 3_000);
+        assert_eq!(kes_suppressed.display_fiat_minor, Some(30_000));
+        assert_eq!(kes_suppressed.display_fiat_str.as_deref(), Some("300"));
+        assert_eq!(kes_suppressed.fiat_currency.as_deref(), Some("KES"));
+        assert!(!kes_suppressed.is_sats_anchored);
+        assert!(kes_suppressed.used_fallback_sats);
+
+        // Fiat-anchored currency mismatch ("EUR" listing while active is "KES") falls back safely
+        let eur_mismatch = resolve_market_listing_display_price(
+            "12.50",
+            "EUR",
+            18_000,
+            "KES",
+            1_000,
+            RateFreshnessBand::Fresh,
+        );
+        assert_eq!(eur_mismatch.display_sats, 18_000);
+        assert_eq!(eur_mismatch.display_fiat_minor, Some(1_250));
+        assert_eq!(eur_mismatch.display_fiat_str.as_deref(), Some("12.50"));
+        assert_eq!(eur_mismatch.fiat_currency.as_deref(), Some("EUR"));
+        assert!(eur_mismatch.used_fallback_sats);
     }
 }

@@ -2789,4 +2789,149 @@ void main() {
       facade.dispose();
     }
   });
+
+  test(
+      'QA-MKT-02 Market Redesign live Rust FFI parity: extended publish_market_listing (tags/pickup_area/stock/fulfillment/payment/Shop slot/Edit preserving image_refs & status), update_market_listing_status, renew_market_listing & delete_market_listing',
+      () {
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      isWebSurface: false,
+      initialUnix: 1700500000,
+      isMerchantOrStaff: true,
+    );
+    try {
+      expect(facade.provisionNativeAccount('123456')['status'], equals('ok'));
+      final Map<String, dynamic> wordsResp = facade.getBackupWords();
+      final List<String> words = (wordsResp['words'] as List<dynamic>).cast<String>();
+      expect(
+        facade.completeBackupQuiz(
+          <int>[0, 5, 11],
+          <String>[words[0], words[5], words[11]],
+        )['status'],
+        equals('ok'),
+      );
+      expect(facade.provisionShopAccount('654321')['status'], equals('ok'));
+      final Map<String, dynamic> shopWordsResp = facade.getShopBackupWords();
+      final List<String> shopWords =
+          (shopWordsResp['words'] as List<dynamic>).cast<String>();
+      expect(
+        facade.completeShopBackupQuiz(
+          <int>[0, 5, 11],
+          <String>[shopWords[0], shopWords[5], shopWords[11]],
+        )['status'],
+        equals('ok'),
+      );
+
+      final Uint8List validPng = Uint8List.fromList(<int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54,
+        0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+        0x0D, 0x0A, 0x2D, 0xB4,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+      ]);
+
+      // 1. Publish P2P listing with tags, pickup_area, stock, fulfillment, payment & photo
+      final MarketListingPublishResult p2pPub = facade.publishMarketListing(
+        title: 'Solar Lantern',
+        description: 'Gently used camping lantern.',
+        priceSats: 3500,
+        priceAmountStr: '350',
+        currency: 'KES',
+        category: 'Electronics',
+        photoBytesList: <Uint8List>[validPng],
+        tags: <String>['#solar', 'camping'],
+        stockMode: MarketStockMode.singleItem,
+        fulfillmentMode: MarketFulfillmentMode.pickupOrDelivery,
+        paymentPreference: MarketPaymentPreference.payAtPickup,
+        pickupArea: 'Market Square',
+        authorSlot: ProfileSlot.personal,
+      );
+      expect(p2pPub.success, isTrue);
+      expect(p2pPub.listing, isNotNull);
+      final MarketProductItem p2pItem = p2pPub.listing!;
+      final String p2pId = p2pItem.listingId!;
+      expect(p2pItem.tags, equals(<String>['solar', 'camping']));
+      expect(p2pItem.pickupArea, equals('Market Square'));
+      expect(
+        p2pItem.fulfillmentMode,
+        equals(MarketFulfillmentMode.pickupOrDelivery),
+      );
+      expect(
+        p2pItem.paymentPreference,
+        equals(MarketPaymentPreference.payAtPickup),
+      );
+      expect(p2pItem.effectiveImageRefs.length, equals(1));
+      expect(p2pItem.expiresAtUnix, isNotNull);
+
+      // 2. Update status -> Reserved, then Edit preserving retainedImageRefs & status
+      final MarketListingPublishResult statusRes =
+          facade.updateMarketListingStatus(p2pId, MarketListingStatus.reserved);
+      expect(statusRes.success, isTrue);
+      expect(statusRes.listing!.status, equals(MarketListingStatus.reserved));
+
+      final MarketListingPublishResult editRes = facade.publishMarketListing(
+        listingId: p2pId,
+        title: 'Solar Lantern (Edited)',
+        description: 'Updated description.',
+        priceSats: 3200,
+        priceAmountStr: '320',
+        currency: 'KES',
+        category: 'Electronics',
+        retainedImageRefs: p2pItem.effectiveImageRefs,
+        tags: <String>['solar', 'camping'],
+        fulfillmentMode: MarketFulfillmentMode.pickupOrDelivery,
+        paymentPreference: MarketPaymentPreference.payAtPickup,
+        pickupArea: 'Market Square',
+        authorSlot: ProfileSlot.personal,
+      );
+      expect(editRes.success, isTrue);
+      expect(
+        editRes.listing!.effectiveImageRefs,
+        equals(p2pItem.effectiveImageRefs),
+      );
+      expect(editRes.listing!.status, equals(MarketListingStatus.reserved));
+
+      // 3. Renew P2P listing preserves Reserved status & advances expiry
+      final int expBefore = editRes.listing!.expiresAtUnix!;
+      facade.advanceVirtualClockForTest(3600);
+      final MarketListingPublishResult renewRes =
+          facade.renewMarketListing(p2pId);
+      expect(renewRes.success, isTrue);
+      expect(renewRes.listing!.status, equals(MarketListingStatus.reserved));
+      expect(renewRes.listing!.expiresAtUnix, greaterThan(expBefore));
+
+      // 4. Shop-slot listing publish + renew rejection
+      final MarketListingPublishResult shopPub = facade.publishMarketListing(
+        title: 'Fresh Sukuma Bunch',
+        description: 'Daily greenhouse harvest.',
+        priceSats: 500,
+        priceAmountStr: '50',
+        currency: 'KES',
+        category: 'Food & Groceries',
+        stockMode: MarketStockMode.inStock,
+        fulfillmentMode: MarketFulfillmentMode.pickup,
+        paymentPreference: MarketPaymentPreference.instantBitcoin,
+        authorSlot: ProfileSlot.shop,
+      );
+      expect(shopPub.success, isTrue);
+      expect(shopPub.listing!.authorSlot, equals(ProfileSlot.shop));
+      expect(shopPub.listing!.stockMode, equals(MarketStockMode.inStock));
+      final MarketListingPublishResult shopRenewFail =
+          facade.renewMarketListing(shopPub.listing!.listingId!);
+      expect(shopRenewFail.success, isFalse);
+
+      // 5. Delete P2P listing removes it from live query
+      final MarketListingPublishResult delRes =
+          facade.deleteMarketListing(p2pId);
+      expect(delRes.success, isTrue);
+      expect(
+        facade.loadMarketListings().any((MarketProductItem p) => p.listingId == p2pId),
+        isFalse,
+      );
+    } finally {
+      facade.dispose();
+    }
+  });
 }

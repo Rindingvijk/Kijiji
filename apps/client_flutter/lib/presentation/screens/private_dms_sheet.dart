@@ -35,6 +35,7 @@ Future<void> showPrivateDmsSheet({
   required BuildContext context,
   required AppRuntimeFacade facade,
   String? initialPeerPubkey,
+  MarketProductItem? initialProductContext,
   required VoidCallback onMessageSent,
   VoidCallback? onOpenBackupKit,
   DmPaymentRequestHandler? onPayPaymentRequest,
@@ -47,6 +48,7 @@ Future<void> showPrivateDmsSheet({
       return PrivateDmsSheet(
         facade: facade,
         initialPeerPubkey: initialPeerPubkey,
+        initialProductContext: initialProductContext,
         onMessageSent: onMessageSent,
         onOpenBackupKit: onOpenBackupKit,
         onPayPaymentRequest: onPayPaymentRequest,
@@ -62,6 +64,7 @@ class PrivateDmsSheet extends StatefulWidget {
     super.key,
     required this.facade,
     this.initialPeerPubkey,
+    this.initialProductContext,
     required this.onMessageSent,
     this.onOpenBackupKit,
     this.onPayPaymentRequest,
@@ -71,6 +74,7 @@ class PrivateDmsSheet extends StatefulWidget {
 
   final AppRuntimeFacade facade;
   final String? initialPeerPubkey;
+  final MarketProductItem? initialProductContext;
   final VoidCallback onMessageSent;
   final VoidCallback? onOpenBackupKit;
   final DmPaymentRequestHandler? onPayPaymentRequest;
@@ -109,6 +113,20 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
     _selectedPeerPubkey =
         (initial != null && initial.isNotEmpty) ? initial : null;
     _openedViaPicker = _selectedPeerPubkey == null;
+    if (widget.initialProductContext != null &&
+        _messageController.text.isEmpty) {
+      final String safeTitle = widget.initialProductContext!.name
+          .replaceAll(
+            RegExp(
+              r'[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]',
+            ),
+            '',
+          )
+          .trim();
+      _messageController.text = safeTitle.isNotEmpty
+          ? 'Hi! Is "$safeTitle" still available?'
+          : 'Hi! Is this item still available?';
+    }
     _sheetController.addListener(_onSheetExtentChanged);
     _activeScreenSecurity =
         widget.screenSecurity ??
@@ -857,6 +875,9 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
         ),
         const Divider(height: 1, color: KijijiTokens.surfacePaper),
 
+        if (widget.initialProductContext != null)
+          _buildProductContextCard(widget.initialProductContext!, snapshot),
+
         // Scrollable Message History
         Expanded(
           child: messages.isEmpty
@@ -1006,6 +1027,108 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildProductContextCard(
+    MarketProductItem item,
+    HomeSnapshot snapshot,
+  ) {
+    final int displaySats = item.resolveDisplaySats(snapshot);
+    final int? displayFiat = item.resolveDisplayFiatMajor(snapshot);
+    final List<Uint8List> memPhotos = item.effectivePhotoBytesList;
+    final String? pinnedUrl = item.effectiveImageRefs.isNotEmpty
+        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            item.effectiveImageRefs.first,
+            allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+          )
+        : null;
+
+    const Widget fallbackThumb = Center(
+      child: KijijiStiftIcon(
+        StiftIconId.marketStall,
+        size: 20,
+        color: KijijiTokens.accentBitcoin,
+      ),
+    );
+    Widget thumb = fallbackThumb;
+    if (memPhotos.isNotEmpty) {
+      thumb = Image.memory(
+        memPhotos.first,
+        width: 44,
+        height: 44,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) => fallbackThumb,
+      );
+    } else if (pinnedUrl != null) {
+      thumb = Image.network(
+        pinnedUrl,
+        width: 44,
+        height: 44,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => fallbackThumb,
+      );
+    }
+
+    return Container(
+      key: const Key('dm_product_context_card'),
+      margin: const EdgeInsets.fromLTRB(14, 10, 14, 2),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfacePaper,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Row(
+        children: <Widget>[
+          Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(
+              color: KijijiTokens.surfaceEditorialTint,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: thumb,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  item.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: Text(
+                    displayFiat != null
+                        ? '${formatGroupedInt(displayFiat)} ${snapshot.fiatCurrency} · ${formatGroupedInt(displaySats)} sats'
+                        : '${formatGroupedInt(displaySats)} sats',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.inkSecondary,
+                      fontFeatures: KijijiTokens.tabularFigures,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 

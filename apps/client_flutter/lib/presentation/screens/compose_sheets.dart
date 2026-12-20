@@ -271,6 +271,7 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
 Future<void> showMarketAddProductSheet({
   required BuildContext context,
   required HomeSnapshot snapshot,
+  MarketProductItem? initialListing,
   required MarketListingPublishResult Function({
     required String title,
     required String description,
@@ -280,6 +281,15 @@ Future<void> showMarketAddProductSheet({
     String? category,
     String? discountLabel,
     Uint8List? photoBytes,
+    List<Uint8List>? photoBytesList,
+    List<String>? retainedImageRefs,
+    List<String>? tags,
+    MarketStockMode stockMode,
+    MarketFulfillmentMode fulfillmentMode,
+    MarketPaymentPreference paymentPreference,
+    String? pickupArea,
+    ProfileSlot? authorSlot,
+    String? listingId,
   }) onPublishListing,
 }) {
   return showRoundedCommunitySheet<void>(
@@ -287,6 +297,7 @@ Future<void> showMarketAddProductSheet({
     builder: (BuildContext sheetContext) {
       return MarketAddProductSheet(
         snapshot: snapshot,
+        initialListing: initialListing,
         onPublishListing: onPublishListing,
       );
     },
@@ -297,10 +308,12 @@ class MarketAddProductSheet extends StatefulWidget {
   const MarketAddProductSheet({
     super.key,
     required this.snapshot,
+    this.initialListing,
     required this.onPublishListing,
   });
 
   final HomeSnapshot snapshot;
+  final MarketProductItem? initialListing;
   final MarketListingPublishResult Function({
     required String title,
     required String description,
@@ -310,6 +323,15 @@ class MarketAddProductSheet extends StatefulWidget {
     String? category,
     String? discountLabel,
     Uint8List? photoBytes,
+    List<Uint8List>? photoBytesList,
+    List<String>? retainedImageRefs,
+    List<String>? tags,
+    MarketStockMode stockMode,
+    MarketFulfillmentMode fulfillmentMode,
+    MarketPaymentPreference paymentPreference,
+    String? pickupArea,
+    ProfileSlot? authorSlot,
+    String? listingId,
   }) onPublishListing;
 
   @override
@@ -317,6 +339,7 @@ class MarketAddProductSheet extends StatefulWidget {
 }
 
 class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
+  static const int _kMaxPhotos = 4;
   static const List<({String label, String keySuffix})> _categoryOptions =
       <({String label, String keySuffix})>[
     (label: 'Food & Groceries', keySuffix: 'food_groceries'),
@@ -331,13 +354,25 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
   final TextEditingController _descriptionController = TextEditingController();
   final TextEditingController _priceController = TextEditingController();
   final TextEditingController _discountController = TextEditingController();
+  final TextEditingController _pickupAreaController = TextEditingController();
+  final TextEditingController _tagsController = TextEditingController();
 
   late bool _isSatsUnit;
+  late ProfileSlot _authorSlot;
   String? _selectedCategory;
-  Uint8List? _pickedPhotoBytes;
+  MarketStockMode _stockMode = MarketStockMode.singleItem;
+  MarketFulfillmentMode _fulfillmentMode = MarketFulfillmentMode.pickup;
+  MarketPaymentPreference _paymentPreference =
+      MarketPaymentPreference.payAtPickup;
+  bool _userPickedStock = false;
+  bool _userPickedPayment = false;
+  final List<Uint8List> _pickedPhotos = <Uint8List>[];
+  final List<String> _retainedImageRefs = <String>[];
   bool _isPickingPhoto = false;
   String? _error;
   String? _errorTraceId;
+
+  bool get _isEditMode => widget.initialListing != null;
 
   bool get _isSatsOnlyLocked =>
       widget.snapshot.rateFreshness ==
@@ -347,23 +382,73 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
   @override
   void initState() {
     super.initState();
-    _isSatsUnit = _isSatsOnlyLocked;
-    _priceController.text = _isSatsUnit ? '3500' : '350';
+    final MarketProductItem? edit = widget.initialListing;
+    if (edit != null) {
+      _nameController.text = edit.name;
+      _descriptionController.text = edit.description;
+      _discountController.text = edit.discountTag ?? '';
+      _pickupAreaController.text = edit.pickupArea ?? '';
+      _tagsController.text = edit.tags.map((String t) => '#$t').join(', ');
+      _selectedCategory = edit.category;
+      _stockMode = edit.stockMode;
+      _fulfillmentMode = edit.fulfillmentMode;
+      _paymentPreference = edit.paymentPreference;
+      _authorSlot = edit.authorSlot;
+      _userPickedStock = true;
+      _userPickedPayment = true;
+      _isSatsUnit = _isSatsOnlyLocked || edit.isSatsAnchored;
+      _priceController.text = _isSatsUnit
+          ? '${edit.priceSats}'
+          : (edit.priceAmountStr ?? '${edit.priceSats}');
+      for (final Uint8List b in edit.effectivePhotoBytesList.take(_kMaxPhotos)) {
+        _pickedPhotos.add(Uint8List.fromList(b));
+      }
+      _retainedImageRefs.addAll(edit.effectiveImageRefs.take(_kMaxPhotos));
+    } else {
+      _authorSlot = ProfileSlot.personal;
+      _isSatsUnit = _isSatsOnlyLocked;
+      _priceController.text = _isSatsUnit ? '3500' : '350';
+    }
   }
 
   @override
   void dispose() {
-    _zeroizeAndClearPickedPhoto();
+    _zeroizeAndClearPickedPhotos();
     _nameController.dispose();
     _descriptionController.dispose();
     _priceController.dispose();
     _discountController.dispose();
+    _pickupAreaController.dispose();
+    _tagsController.dispose();
     super.dispose();
   }
 
-  void _zeroizeAndClearPickedPhoto() {
-    AppRuntimeFacade.zeroizeByteBuffer(_pickedPhotoBytes);
-    _pickedPhotoBytes = null;
+  void _zeroizeAndClearPickedPhotos() {
+    for (final Uint8List buf in _pickedPhotos) {
+      AppRuntimeFacade.zeroizeByteBuffer(buf);
+    }
+    _pickedPhotos.clear();
+  }
+
+  void _selectAuthorSlot(ProfileSlot slot) {
+    setState(() {
+      _authorSlot = slot;
+      if (slot == ProfileSlot.shop) {
+        if (!_userPickedStock) {
+          _stockMode = MarketStockMode.inStock;
+        }
+        if (!_userPickedPayment) {
+          _paymentPreference = MarketPaymentPreference.instantBitcoin;
+        }
+      } else {
+        if (!_userPickedStock) {
+          _stockMode = MarketStockMode.singleItem;
+        }
+        if (!_userPickedPayment) {
+          _paymentPreference = MarketPaymentPreference.payAtPickup;
+        }
+      }
+    });
   }
 
   /// Deterministic integer fixed-point parsing: local fiat decimal -> minor units (×100).
@@ -463,7 +548,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
   }
 
   Future<void> _pickPhoto() async {
-    if (_isPickingPhoto) return;
+    if (_isPickingPhoto || _pickedPhotos.length >= _kMaxPhotos) return;
     setState(() => _isPickingPhoto = true);
     try {
       final PickedProfileImage? picked = await ProfileImagePicker.pickImage();
@@ -477,12 +562,15 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
         setState(() => _isPickingPhoto = false);
         return;
       }
-      // Take an owned copy & zeroize both any prior photo and the temporary picker buffer (`SEC-FT2-05`)
+      // Take an owned copy & zeroize temporary picker buffer (`SEC-FT2-05`)
       final Uint8List ownedCopy = Uint8List.fromList(picked.bytes);
       AppRuntimeFacade.zeroizeByteBuffer(picked.bytes);
       setState(() {
-        _zeroizeAndClearPickedPhoto();
-        _pickedPhotoBytes = ownedCopy;
+        if (_pickedPhotos.length < _kMaxPhotos) {
+          _pickedPhotos.add(ownedCopy);
+        } else {
+          AppRuntimeFacade.zeroizeByteBuffer(ownedCopy);
+        }
         _isPickingPhoto = false;
         _error = null;
         _errorTraceId = null;
@@ -508,10 +596,42 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
     }
   }
 
-  void _removePhoto() {
+  void _removePhotoAt(int index) {
+    if (index < 0 || index >= _pickedPhotos.length) return;
     setState(() {
-      _zeroizeAndClearPickedPhoto();
+      final Uint8List removed = _pickedPhotos.removeAt(index);
+      AppRuntimeFacade.zeroizeByteBuffer(removed);
     });
+  }
+
+  ({List<String> tags, String? error}) _parseAndValidateTags() {
+    final String raw = _tagsController.text.trim();
+    if (raw.isEmpty) {
+      return (tags: const <String>[], error: null);
+    }
+    final List<String> parsed = <String>[];
+    for (final String token in raw.split(RegExp(r'[\s,]+'))) {
+      if (token.trim().isEmpty) continue;
+      final String? normalized =
+          AppRuntimeFacade.normalizeAndValidateMarketTag(token);
+      if (normalized == null) {
+        return (
+          tags: const <String>[],
+          error:
+              'Tags must be 2–24 letters, numbers, or hyphens and cannot use reserved trust words.',
+        );
+      }
+      if (!parsed.contains(normalized)) {
+        if (parsed.length >= 5) {
+          return (
+            tags: const <String>[],
+            error: 'You can add up to 5 search tags.',
+          );
+        }
+        parsed.add(normalized);
+      }
+    }
+    return (tags: parsed, error: null);
   }
 
   void _submit() {
@@ -555,7 +675,8 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
         });
         return;
       }
-      if (AppRuntimeFacade.containsReservedMarketDiscountWord(discountLabel)) {
+      if (_authorSlot != ProfileSlot.shop &&
+          AppRuntimeFacade.containsReservedMarketDiscountWord(discountLabel)) {
         setState(() {
           _error =
               'Discount badges cannot include reserved words like Verified, Official, Steward, Admin, or Moderator.';
@@ -564,6 +685,26 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
         return;
       }
     }
+
+    final String rawPickup = _pickupAreaController.text.trim();
+    final String? pickupArea = rawPickup.isEmpty ? null : rawPickup;
+    if (pickupArea != null && pickupArea.runes.length > 48) {
+      setState(() {
+        _error = 'Pickup neighborhood must be 48 characters or fewer.';
+        _errorTraceId = null;
+      });
+      return;
+    }
+    final ({List<String> tags, String? error}) parsedTags =
+        _parseAndValidateTags();
+    if (parsedTags.error != null) {
+      setState(() {
+        _error = parsedTags.error;
+        _errorTraceId = 'mkt-tag-guard';
+      });
+      return;
+    }
+    final List<String> tags = parsedTags.tags;
 
     final bool forceSatsUnit = _isSatsUnit || _isSatsOnlyLocked;
     final int? fiatMinor =
@@ -589,10 +730,23 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
       currency: effectiveCurrency,
       category: _selectedCategory,
       discountLabel: discountLabel,
-      photoBytes: _pickedPhotoBytes,
+      photoBytes: _pickedPhotos.isNotEmpty ? _pickedPhotos.first : null,
+      photoBytesList: _pickedPhotos.isNotEmpty
+          ? List<Uint8List>.unmodifiable(_pickedPhotos)
+          : null,
+      retainedImageRefs: _retainedImageRefs.isNotEmpty
+          ? List<String>.unmodifiable(_retainedImageRefs)
+          : null,
+      tags: tags,
+      stockMode: _stockMode,
+      fulfillmentMode: _fulfillmentMode,
+      paymentPreference: _paymentPreference,
+      pickupArea: pickupArea,
+      authorSlot: _authorSlot,
+      listingId: widget.initialListing?.listingId,
     );
     if (res.success) {
-      _zeroizeAndClearPickedPhoto();
+      _zeroizeAndClearPickedPhotos();
       Navigator.of(context).pop();
       return;
     }
@@ -625,30 +779,37 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
   Widget build(BuildContext context) {
     final String unitLabel =
         _isSatsUnit ? 'sats' : widget.snapshot.fiatCurrency;
+    final bool canPostAsShop = widget.snapshot.isMerchantOrStaff;
 
     return RoundedSheetFrame(
       key: const Key('market_add_product_sheet'),
-      title: 'Add Market Listing',
-      maxHeightFraction: 0.90,
+      title: _isEditMode ? 'Edit Market Listing' : 'Add Market Listing',
+      maxHeightFraction: 0.92,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          // Warm Paper Community Market Scope Pill (Sun-Gold strictly reserved for Verified Merchants!)
+          // Warm Paper Community Market Scope Pill (Sun-Gold strictly reserved for Verified Shop!)
           Container(
             key: const Key('market_compose_scope_badge'),
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
             decoration: BoxDecoration(
-              color: KijijiTokens.surfacePaper,
+              color: _authorSlot == ProfileSlot.shop && canPostAsShop
+                  ? KijijiTokens.surfaceSunGold
+                  : KijijiTokens.surfacePaper,
               borderRadius: BorderRadius.circular(999),
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                const KijijiStiftIcon(
-                  StiftIconId.marketStall,
+                KijijiStiftIcon(
+                  _authorSlot == ProfileSlot.shop && canPostAsShop
+                      ? StiftIconId.verified
+                      : StiftIconId.marketStall,
                   size: 15,
-                  color: KijijiTokens.accentBitcoin,
+                  color: _authorSlot == ProfileSlot.shop && canPostAsShop
+                      ? KijijiTokens.surfaceEspresso
+                      : KijijiTokens.accentBitcoin,
                 ),
                 const SizedBox(width: 6),
                 Flexible(
@@ -666,72 +827,164 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               ],
             ),
           ),
+
+          // Verified Merchant explicit Post As switcher
+          if (canPostAsShop) ...<Widget>[
+            const SizedBox(height: 12),
+            const Text(
+              'Post as',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w800,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: <Widget>[
+                ChoiceChip(
+                  key: const Key('market_post_as_shop'),
+                  label: const Text('My Shop (Verified)'),
+                  showCheckmark: false,
+                  selected: _authorSlot == ProfileSlot.shop,
+                  selectedColor: KijijiTokens.surfaceSunGold,
+                  backgroundColor: KijijiTokens.surfacePaper,
+                  side: BorderSide.none,
+                  labelStyle: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                  onSelected: (_) => _selectAuthorSlot(ProfileSlot.shop),
+                ),
+                ChoiceChip(
+                  key: const Key('market_post_as_personal'),
+                  label: const Text('Personal (P2P)'),
+                  showCheckmark: false,
+                  selected: _authorSlot == ProfileSlot.personal,
+                  selectedColor: KijijiTokens.surfaceEspresso,
+                  backgroundColor: KijijiTokens.surfacePaper,
+                  side: BorderSide.none,
+                  labelStyle: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: _authorSlot == ProfileSlot.personal
+                        ? const Color(0xFFFFFFFF)
+                        : KijijiTokens.inkPrimary,
+                  ),
+                  onSelected: (_) => _selectAuthorSlot(ProfileSlot.personal),
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: 12),
 
-          // Product Photo Upload Row (72x72 rounded 14dp preview + Upload Photo / Remove)
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
+          // Up to 4 photos horizontal thumbnail strip + Upload Photo / Remove
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
-              Container(
-                key: const Key('market_compose_photo_preview'),
-                width: 72,
-                height: 72,
-                decoration: BoxDecoration(
-                  color: KijijiTokens.surfaceEditorialTint,
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                clipBehavior: Clip.antiAlias,
-                alignment: Alignment.center,
-                child: _pickedPhotoBytes != null
-                    ? Image.memory(
-                        _pickedPhotoBytes!,
+              if (_pickedPhotos.isEmpty)
+                Container(
+                  key: const Key('market_compose_photo_preview'),
+                  width: 72,
+                  height: 72,
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.surfaceEditorialTint,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  alignment: Alignment.center,
+                  child: const KijijiStiftIcon(
+                    StiftIconId.marketStall,
+                    size: 26,
+                    color: KijijiTokens.accentBitcoin,
+                  ),
+                )
+              else
+                for (int i = 0; i < _pickedPhotos.length; i++)
+                  Stack(
+                    clipBehavior: Clip.none,
+                    children: <Widget>[
+                      Container(
+                        key: i == 0
+                            ? const Key('market_compose_photo_preview')
+                            : Key('market_compose_photo_preview_$i'),
                         width: 72,
                         height: 72,
-                        fit: BoxFit.cover,
-                        gaplessPlayback: true,
-                      )
-                    : const KijijiStiftIcon(
-                        StiftIconId.marketStall,
-                        size: 26,
-                        color: KijijiTokens.accentBitcoin,
-                      ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: <Widget>[
-                    OutlinedButton.icon(
-                      key: const Key('market_upload_photo_btn'),
-                      onPressed: _isPickingPhoto ? null : _pickPhoto,
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(44, 44),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 10,
+                        decoration: BoxDecoration(
+                          color: KijijiTokens.surfaceEditorialTint,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: Image.memory(
+                          _pickedPhotos[i],
+                          width: 72,
+                          height: 72,
+                          fit: BoxFit.cover,
+                          gaplessPlayback: true,
                         ),
                       ),
-                      icon: const KijijiStiftIcon(
-                        StiftIconId.addPhoto,
-                        size: 17,
-                      ),
-                      label: const Text('Upload Photo'),
-                    ),
-                    if (_pickedPhotoBytes != null)
-                      TextButton(
-                        key: const Key('market_remove_photo_btn'),
-                        onPressed: _removePhoto,
-                        style: TextButton.styleFrom(
-                          minimumSize: const Size(44, 44),
-                          foregroundColor: KijijiTokens.inkSecondary,
+                      if (i > 0)
+                        Positioned(
+                          top: -6,
+                          right: -6,
+                          child: InkWell(
+                            key: Key('market_remove_photo_btn_$i'),
+                            onTap: () => _removePhotoAt(i),
+                            customBorder: const CircleBorder(),
+                            child: Container(
+                              width: 24,
+                              height: 24,
+                              decoration: const BoxDecoration(
+                                color: KijijiTokens.surfaceEspresso,
+                                shape: BoxShape.circle,
+                              ),
+                              child: const KijijiStiftIcon(
+                                StiftIconId.close,
+                                size: 12,
+                                color: Color(0xFFFFFFFF),
+                              ),
+                            ),
+                          ),
                         ),
-                        child: const Text('Remove'),
-                      ),
-                  ],
+                    ],
+                  ),
+              OutlinedButton.icon(
+                key: const Key('market_upload_photo_btn'),
+                onPressed: _isPickingPhoto || _pickedPhotos.length >= _kMaxPhotos
+                    ? null
+                    : _pickPhoto,
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(44, 44),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                ),
+                icon: const KijijiStiftIcon(
+                  StiftIconId.addPhoto,
+                  size: 17,
+                ),
+                label: Text(
+                  _pickedPhotos.isEmpty
+                      ? 'Upload Photo'
+                      : 'Add Photo (${_pickedPhotos.length}/$_kMaxPhotos)',
                 ),
               ),
+              if (_pickedPhotos.isNotEmpty)
+                TextButton(
+                  key: const Key('market_remove_photo_btn'),
+                  onPressed: () => _removePhotoAt(0),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    foregroundColor: KijijiTokens.inkSecondary,
+                  ),
+                  child: const Text('Remove'),
+                ),
             ],
           ),
           const SizedBox(height: 6),
@@ -747,7 +1000,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               SizedBox(width: 5),
               Expanded(
                 child: Text(
-                  'Location info is automatically removed from photos.',
+                  'Location info is automatically removed from photos (up to 4 photos).',
                   style: TextStyle(
                     fontSize: 11.5,
                     color: KijijiTokens.inkSecondary,
@@ -842,6 +1095,39 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               ),
             ),
           ),
+          if (_isSatsUnit) ...<Widget>[
+            const SizedBox(height: 6),
+            Container(
+              key: const Key('market_sats_volatility_notice'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: KijijiTokens.surfacePaper,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  KijijiStiftIcon(
+                    StiftIconId.info,
+                    size: 14,
+                    color: KijijiTokens.accentBitcoin,
+                  ),
+                  SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Pricing in sats keeps the satoshi amount fixed — the local currency equivalent will move with the Bitcoin exchange rate.',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        height: 1.35,
+                        color: KijijiTokens.inkSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           if (widget.snapshot.rateFreshness ==
               RateFreshnessBand.staleAmberWarn) ...<Widget>[
             const SizedBox(height: 4),
@@ -864,6 +1150,132 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               ),
             ),
           ],
+          const SizedBox(height: 12),
+
+          // Stock mode (Single item / In stock)
+          const Text(
+            'Availability',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: MarketStockMode.values.map((MarketStockMode mode) {
+              final bool selected = _stockMode == mode;
+              return ChoiceChip(
+                key: Key('market_stock_${mode.wireName}'),
+                label: Text(mode.label),
+                showCheckmark: false,
+                selected: selected,
+                selectedColor: KijijiTokens.surfaceEspresso,
+                backgroundColor: KijijiTokens.surfacePaper,
+                side: BorderSide.none,
+                labelStyle: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: selected
+                      ? const Color(0xFFFFFFFF)
+                      : KijijiTokens.inkPrimary,
+                ),
+                onSelected: (_) => setState(() {
+                  _stockMode = mode;
+                  _userPickedStock = true;
+                }),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 12),
+
+          // Fulfillment mode + optional Zero-GPS neighborhood input
+          const Text(
+            'Fulfillment',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children:
+                MarketFulfillmentMode.values.map((MarketFulfillmentMode mode) {
+              final bool selected = _fulfillmentMode == mode;
+              return ChoiceChip(
+                key: Key('market_fulfillment_${mode.wireName}'),
+                label: Text(mode.label),
+                showCheckmark: false,
+                selected: selected,
+                selectedColor: KijijiTokens.surfaceEspresso,
+                backgroundColor: KijijiTokens.surfacePaper,
+                side: BorderSide.none,
+                labelStyle: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: selected
+                      ? const Color(0xFFFFFFFF)
+                      : KijijiTokens.inkPrimary,
+                ),
+                onSelected: (_) => setState(() => _fulfillmentMode = mode),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            key: const Key('market_pickup_area_input'),
+            controller: _pickupAreaController,
+            maxLength: 48,
+            decoration: _softInput(
+              label: 'Pickup Neighborhood (optional · no exact address)',
+              hint: 'e.g. Market Square, Westlands',
+            ),
+          ),
+          const SizedBox(height: 8),
+
+          // Payment preference
+          const Text(
+            'Payment Preference',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: MarketPaymentPreference.values
+                .map((MarketPaymentPreference pref) {
+              final bool selected = _paymentPreference == pref;
+              return ChoiceChip(
+                key: Key('market_payment_${pref.wireName}'),
+                label: Text(pref.label),
+                showCheckmark: false,
+                selected: selected,
+                selectedColor: KijijiTokens.surfaceEspresso,
+                backgroundColor: KijijiTokens.surfacePaper,
+                side: BorderSide.none,
+                labelStyle: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: selected
+                      ? const Color(0xFFFFFFFF)
+                      : KijijiTokens.inkPrimary,
+                ),
+                onSelected: (_) => setState(() {
+                  _paymentPreference = pref;
+                  _userPickedPayment = true;
+                }),
+              );
+            }).toList(),
+          ),
           const SizedBox(height: 12),
 
           // Optional Broad Community Categories (NONE forced; tap again to clear)
@@ -909,9 +1321,21 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               );
             }).toList(),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
 
-          // Optional Free-Text Discount Badge (replaces forced -10% Sats switch!)
+          // Search tags (up to 5)
+          TextField(
+            key: const Key('market_tags_input'),
+            controller: _tagsController,
+            maxLength: 100,
+            decoration: _softInput(
+              label: 'Search Tags (optional, up to 5)',
+              hint: 'e.g. #organic, #fresh, #handmade',
+            ),
+          ),
+          const SizedBox(height: 6),
+
+          // Optional Free-Text Discount Badge
           TextField(
             key: const Key('market_product_discount_input'),
             controller: _discountController,
@@ -972,7 +1396,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
               style: FilledButton.styleFrom(
                 minimumSize: const Size(double.infinity, 48),
               ),
-              child: const Text('Publish Listing'),
+              child: Text(_isEditMode ? 'Save Changes' : 'Publish Listing'),
             ),
           ),
         ],

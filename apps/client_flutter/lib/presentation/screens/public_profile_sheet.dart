@@ -22,6 +22,7 @@ import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 import 'bitcoin_amount_sheet.dart';
+import 'market_product_detail_sheet.dart';
 import 'zap_sheet.dart';
 
 enum _ProfileOverflowAction {
@@ -1522,6 +1523,17 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     return hasNeighborhood || hasLud16;
   }
 
+  MarketMerchantItem? _findMappedMerchant(UserProfileModel profile) {
+    if (!profile.isShopProfile) return null;
+    for (final MarketMerchantItem m in widget.facade.loadMarketMerchants()) {
+      if (m.merchantPubkey == profile.pubkey &&
+          (m.hasPublicMapPin || m.osmMapUrl != null)) {
+        return m;
+      }
+    }
+    return null;
+  }
+
   Widget _buildCalmMetaRow(UserProfileModel profile) {
     final bool hasNeighborhood = profile.neighborhoodLabel != null &&
         profile.neighborhoodLabel!.trim().isNotEmpty;
@@ -2101,8 +2113,11 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     final List<TownsquarePostItem> discounts = posts
         .where((TownsquarePostItem p) => p.kind == TownsquarePostKind.discount)
         .toList();
+    final List<MarketMerchantItem> merchants =
+        widget.facade.loadMarketMerchants();
+    final MarketMerchantItem? mappedMerchant = _findMappedMerchant(profile);
 
-    if (discounts.isEmpty && listings.isEmpty) {
+    if (discounts.isEmpty && listings.isEmpty && mappedMerchant == null) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 12),
         child: Text(
@@ -2118,6 +2133,52 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
+        if (mappedMerchant != null) ...<Widget>[
+          Material(
+            color: KijijiTokens.surfaceSunGold,
+            borderRadius: BorderRadius.circular(999),
+            child: InkWell(
+              key: const Key('public_profile_view_map_btn'),
+              borderRadius: BorderRadius.circular(999),
+              onTap: () {
+                showLocalMerchantMapSheet(
+                  context: context,
+                  communityShortName:
+                      widget.facade.loadHomeSnapshot().communityShortName,
+                  merchants: merchants,
+                  focusedMerchant: mappedMerchant,
+                  onOpenMerchantProfile: _jumpToProfile,
+                ).ignore();
+              },
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                child: const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      KijijiStiftIcon(
+                        StiftIconId.pin,
+                        size: 14,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                      SizedBox(width: 5),
+                      Text(
+                        'View on Map',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.surfaceEspresso,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
         if (discounts.isNotEmpty) ...<Widget>[
           const Text(
             'ACTIVE DEALS',

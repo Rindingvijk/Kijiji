@@ -192,6 +192,84 @@ class HomeSnapshot {
   int get classroomProgressPercent => (classroomProgress * 100).round();
 }
 
+/// Live Spark-rate price-anchoring helpers for Market listings.
+///
+/// - `SAT`-anchored listings keep [MarketProductItem.priceSats] fixed while fiat
+///   moves live with the current exchange rate (or `null` when suppressed/`SATS_ONLY`).
+/// - Fiat-anchored listings matching [HomeSnapshot.fiatCurrency] keep fiat fixed at
+///   [MarketProductItem.priceAmountStr] while sats move live with the Spark rate
+///   (falling back safely to [MarketProductItem.priceSats] when the rate is suppressed >24h).
+extension MarketProductPriceAnchoring on MarketProductItem {
+  static int? _parsePriceAmountMinor(String? raw) {
+    if (raw == null) return null;
+    final String clean = raw.trim().replaceAll(',', '');
+    if (clean.isEmpty || !RegExp(r'^[0-9]+(?:\.[0-9]{1,2})?$').hasMatch(clean)) {
+      return null;
+    }
+    final List<String> parts = clean.split('.');
+    final int? major = int.tryParse(parts[0]);
+    if (major == null || major < 0 || major > 999999999999) return null;
+    int minor = 0;
+    if (parts.length == 2) {
+      final String frac = parts[1];
+      minor = frac.length == 1
+          ? (int.tryParse(frac) ?? 0) * 10
+          : (int.tryParse(frac) ?? 0);
+    }
+    return major * 100 + minor;
+  }
+
+  bool get isSatsAnchored {
+    final String c = currency.trim().toUpperCase();
+    return c.isEmpty || c == 'SAT' || c == 'SATS';
+  }
+
+  /// Resolves the live satoshi display/payment amount for this listing under [snap].
+  int resolveDisplaySats(HomeSnapshot snap) {
+    if (isSatsAnchored) {
+      return priceSats;
+    }
+    final String itemCur = currency.trim().toUpperCase();
+    final String snapCur = snap.fiatCurrency.trim().toUpperCase();
+    if (itemCur != snapCur) {
+      return priceSats;
+    }
+    if (snap.rateFreshness == RateFreshnessBand.suppressedSatsOnly24h ||
+        snap.satsPerFiatMajorX100 <= 0) {
+      return priceSats;
+    }
+    final int? fiatMinor = _parsePriceAmountMinor(priceAmountStr);
+    if (fiatMinor == null || fiatMinor <= 0) {
+      return priceSats;
+    }
+    final int computed =
+        (fiatMinor * snap.satsPerFiatMajorX100 + 5000) ~/ 10000;
+    return computed > 0 ? computed : priceSats;
+  }
+
+  /// Resolves the live local-fiat major estimate for this listing under [snap]
+  /// (returns `null` when fiat display is suppressed by user or `> 24h` stale).
+  int? resolveDisplayFiatMajor(HomeSnapshot snap) {
+    if (snap.fiatDisplaySuppressedByUser ||
+        snap.rateFreshness == RateFreshnessBand.suppressedSatsOnly24h ||
+        snap.satsPerFiatMajorX100 <= 0) {
+      return null;
+    }
+    if (isSatsAnchored) {
+      return snap.fiatMajorForSats(priceSats);
+    }
+    final String itemCur = currency.trim().toUpperCase();
+    final String snapCur = snap.fiatCurrency.trim().toUpperCase();
+    if (itemCur == snapCur) {
+      final int? fiatMinor = _parsePriceAmountMinor(priceAmountStr);
+      if (fiatMinor != null && fiatMinor > 0) {
+        return (fiatMinor + 50) ~/ 100;
+      }
+    }
+    return snap.fiatMajorForSats(priceSats);
+  }
+}
+
 /// Replaceable abstract facade backed by `crates/app-runtime` in production and
 /// `FakeAppRuntimeFacade` in offline headless `flutter test`.
 abstract class AppRuntimeFacade {
@@ -492,9 +570,24 @@ abstract class AppRuntimeFacade {
     String? category,
     String? discountLabel,
     Uint8List? photoBytes,
+    List<Uint8List>? photoBytesList,
+    List<String>? retainedImageRefs,
+    List<String>? tags,
+    MarketStockMode stockMode = MarketStockMode.singleItem,
+    MarketFulfillmentMode fulfillmentMode = MarketFulfillmentMode.pickup,
+    MarketPaymentPreference paymentPreference =
+        MarketPaymentPreference.payAtPickup,
+    String? pickupArea,
     String? listingId,
+    ProfileSlot? authorSlot,
     bool? isShopSlot,
   });
+  MarketListingPublishResult updateMarketListingStatus(
+    String listingId,
+    MarketListingStatus status,
+  );
+  MarketListingPublishResult renewMarketListing(String listingId);
+  MarketListingPublishResult deleteMarketListing(String listingId);
   MarketProductItem addMarketProduct({
     required String name,
     required int priceSats,
@@ -664,6 +757,29 @@ abstract class AppRuntimeFacade {
     } on UnsupportedError {
       // Read-only typed-data view (e.g., `_UnmodifiableUint8ArrayView`).
     }
+  }
+
+  /// Canonical Market search tag validator matching Rust `core_protocol_engine::commerce` (`C3`).
+  ///
+  /// Strips a single optional leading `#`, lowercases, enforces `2..=24` ASCII `[a-z0-9-]`
+  /// with no leading/trailing `-`, and rejects reserved trust words (`verified`, `official`,
+  /// `steward`, `admin`, `moderator`). Returns normalized tag or `null` if invalid.
+  static String? normalizeAndValidateMarketTag(String raw) {
+    final String stripped =
+        raw.trim().replaceFirst(RegExp(r'^#'), '').trim().toLowerCase();
+    if (stripped.length < 2 || stripped.length > 24) {
+      return null;
+    }
+    if (stripped.startsWith('-') || stripped.endsWith('-')) {
+      return null;
+    }
+    if (!RegExp(r'^[a-z0-9-]+$').hasMatch(stripped)) {
+      return null;
+    }
+    if (containsReservedMarketDiscountWord(stripped)) {
+      return null;
+    }
+    return stripped;
   }
 
   /// Strict public FQDN check matching Rust `core_protocol_engine::ssrf::is_valid_public_fqdn` (`SEC-P4S6-SPEC-09`).
@@ -2264,6 +2380,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       currency: 'KES',
       category: 'Food & Groceries',
       discountTag: '15% OFF · SATS',
+      tags: <String>['fresh', 'produce', 'mangoes'],
+      stockMode: MarketStockMode.inStock,
+      fulfillmentMode: MarketFulfillmentMode.pickupOrDelivery,
+      paymentPreference: MarketPaymentPreference.instantBitcoin,
+      status: MarketListingStatus.available,
+      pickupArea: 'Community Center · Stall #4',
+      authorSlot: ProfileSlot.shop,
+      isVerifiedMerchant: true,
       isVerifiedMerchantDiscount: true,
     ),
     MarketProductItem(
@@ -2278,6 +2402,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       priceAmountStr: '180',
       currency: 'KES',
       category: 'Food & Groceries',
+      tags: <String>['unga', 'organic', 'grain'],
+      stockMode: MarketStockMode.inStock,
+      fulfillmentMode: MarketFulfillmentMode.pickup,
+      paymentPreference: MarketPaymentPreference.instantBitcoin,
+      status: MarketListingStatus.available,
+      pickupArea: 'Market Square Road',
+      authorSlot: ProfileSlot.shop,
+      isVerifiedMerchant: true,
     ),
     MarketProductItem(
       id: 'prod_3',
@@ -2292,6 +2424,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       currency: 'KES',
       category: 'Crafts',
       discountTag: '10% OFF · SATS',
+      tags: <String>['handmade', 'baby', 'cotton'],
+      stockMode: MarketStockMode.singleItem,
+      fulfillmentMode: MarketFulfillmentMode.pickupOrDelivery,
+      paymentPreference: MarketPaymentPreference.both,
+      status: MarketListingStatus.available,
+      pickupArea: 'Craft Annex',
+      authorSlot: ProfileSlot.shop,
+      isVerifiedMerchant: true,
       isVerifiedMerchantDiscount: true,
     ),
   ];
@@ -3591,27 +3731,26 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   }
 
   MarketProductItem _hydrateListingPhoto(MarketProductItem p) {
-    final String? digest = AppRuntimeFacade.extractBlossomSha256(p.imageRef);
-    final Uint8List? cachedPhoto =
-        digest != null ? _listingPhotoCache.get(digest) : null;
-    if (identical(p.photoBytes, cachedPhoto)) {
-      return p;
+    final List<String> refs = p.effectiveImageRefs;
+    final List<Uint8List> hydratedPhotos = <Uint8List>[];
+    for (final String ref in refs) {
+      final String? digest = AppRuntimeFacade.extractBlossomSha256(ref);
+      final Uint8List? cached =
+          digest != null ? _listingPhotoCache.get(digest) : null;
+      if (cached != null) {
+        hydratedPhotos.add(cached);
+      }
     }
-    return MarketProductItem(
-      id: p.id,
-      listingId: p.listingId,
-      name: p.name,
-      description: p.description,
-      merchantName: p.merchantName,
-      merchantPubkey: p.merchantPubkey,
-      priceSats: p.priceSats,
-      priceAmountStr: p.priceAmountStr,
-      currency: p.currency,
-      category: p.category,
-      discountTag: p.discountTag,
-      imageRef: p.imageRef,
-      photoBytes: cachedPhoto,
-      isVerifiedMerchantDiscount: p.isVerifiedMerchantDiscount,
+    final Uint8List? firstPhoto =
+        hydratedPhotos.isNotEmpty ? hydratedPhotos.first : null;
+    final bool ownListing = p.merchantPubkey == _personalProfile.pubkey ||
+        (isMerchantOrStaff && p.merchantPubkey == _shopProfile.pubkey);
+
+    return p.copyWith(
+      photoBytes: firstPhoto,
+      clearPhotoBytes: firstPhoto == null,
+      photoBytesList: List<Uint8List>.unmodifiable(hydratedPhotos),
+      isOwnListing: ownListing,
     );
   }
 
@@ -3637,7 +3776,16 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     String? category,
     String? discountLabel,
     Uint8List? photoBytes,
+    List<Uint8List>? photoBytesList,
+    List<String>? retainedImageRefs,
+    List<String>? tags,
+    MarketStockMode stockMode = MarketStockMode.singleItem,
+    MarketFulfillmentMode fulfillmentMode = MarketFulfillmentMode.pickup,
+    MarketPaymentPreference paymentPreference =
+        MarketPaymentPreference.payAtPickup,
+    String? pickupArea,
     String? listingId,
+    ProfileSlot? authorSlot,
     bool? isShopSlot,
   }) {
     final String traceId = _nextTrace('mkt-pub');
@@ -3691,6 +3839,12 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       );
     }
 
+    final ProfileSlot resolvedSlot = authorSlot ??
+        (isShopSlot != null
+            ? (isShopSlot ? ProfileSlot.shop : ProfileSlot.personal)
+            : ProfileSlot.personal);
+    final bool useShop = resolvedSlot == ProfileSlot.shop && isMerchantOrStaff;
+
     final String? cleanDiscount =
         (discountLabel == null || discountLabel.trim().isEmpty)
             ? null
@@ -3704,7 +3858,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
           traceId: traceId,
         );
       }
-      if (AppRuntimeFacade.containsReservedMarketDiscountWord(cleanDiscount)) {
+      if (!useShop &&
+          AppRuntimeFacade.containsReservedMarketDiscountWord(cleanDiscount)) {
         return MarketListingPublishResult(
           success: false,
           errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
@@ -3715,10 +3870,54 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       }
     }
 
+    final String? cleanPickupArea =
+        (pickupArea == null || pickupArea.trim().isEmpty)
+            ? null
+            : pickupArea.trim();
+    if (cleanPickupArea != null && cleanPickupArea.runes.length > 48) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+        message: 'Pickup neighborhood must be 48 characters or fewer.',
+        traceId: traceId,
+      );
+    }
+
+    final List<String> cleanTags = <String>[];
+    if (tags != null) {
+      for (final String rawTag in tags) {
+        if (rawTag.trim().isEmpty) continue;
+        final String? normalized =
+            AppRuntimeFacade.normalizeAndValidateMarketTag(rawTag);
+        if (normalized == null) {
+          return MarketListingPublishResult(
+            success: false,
+            errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+            message:
+                'Search tags must be 2–24 letters, numbers, or hyphens and cannot use reserved trust words.',
+            traceId: traceId,
+          );
+        }
+        if (!cleanTags.contains(normalized)) {
+          if (cleanTags.length >= 5) {
+            return MarketListingPublishResult(
+              success: false,
+              errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+              message: 'You can add up to 5 search tags.',
+              traceId: traceId,
+            );
+          }
+          cleanTags.add(normalized);
+        }
+      }
+    }
+
     final List<String> checkedFields = <String>[
       cleanTitle,
       cleanDesc,
       if (cleanDiscount != null) cleanDiscount,
+      if (cleanPickupArea != null) cleanPickupArea,
+      ...cleanTags,
     ];
     for (final String f in checkedFields) {
       if (_containsHtmlOrBidiViolation(f)) {
@@ -3740,14 +3939,20 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       }
     }
 
-    String? imageRef;
-    if (photoBytes != null) {
+    final List<Uint8List> inputPhotos = <Uint8List>[
+      if (photoBytesList != null && photoBytesList.isNotEmpty)
+        ...photoBytesList.take(4)
+      else if (photoBytes != null)
+        photoBytes,
+    ];
+    final List<String> imageRefs = <String>[];
+    for (final Uint8List rawPhoto in inputPhotos) {
       Uint8List? sanitizedBytes;
       try {
-        final PickedProfileImage sanitized = sanitizePickedImageBytes(photoBytes);
+        final PickedProfileImage sanitized = sanitizePickedImageBytes(rawPhoto);
         sanitizedBytes = sanitized.bytes;
         final String digest = sha256Hex(sanitizedBytes);
-        imageRef = 'blossom://$digest';
+        imageRefs.add('blossom://$digest');
         _listingPhotoCache.putOwnedCopy(digest, sanitizedBytes);
       } on ImageValidationException catch (e) {
         return MarketListingPublishResult(
@@ -3767,13 +3972,13 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         AppRuntimeFacade.zeroizeByteBuffer(sanitizedBytes);
       }
     }
+    final String? imageRef = imageRefs.isNotEmpty ? imageRefs.first : null;
 
     final int seq = _productCounter++;
     final String effectiveListingId =
         (listingId != null && listingId.trim().isNotEmpty)
             ? listingId.trim().toLowerCase()
             : 'lst_${seq.toRadixString(16).padLeft(16, '0')}';
-    final bool useShop = isShopSlot ?? isMerchantOrStaff;
     final UserProfileModel author = useShop ? _shopProfile : _personalProfile;
     final String effectiveCurrency =
         (currency == null || currency.trim().isEmpty)
@@ -3784,10 +3989,34 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
             ? '$priceSats'
             : priceAmountStr.trim();
 
+    // Preserve existing imageRefs on Edit (`C2`) when caller supplies retainedImageRefs or no new photos
+    final MarketProductItem? existingItem = _products.cast<MarketProductItem?>().firstWhere(
+          (MarketProductItem? p) =>
+              p != null &&
+              p.listingId == effectiveListingId &&
+              p.merchantPubkey == author.pubkey,
+          orElse: () => null,
+        );
+    final List<String> finalImageRefs = <String>[...imageRefs];
+    if (retainedImageRefs != null) {
+      for (final String rawRef in retainedImageRefs) {
+        final String cleanRef = rawRef.trim();
+        if (cleanRef.isNotEmpty &&
+            !finalImageRefs.contains(cleanRef) &&
+            finalImageRefs.length < 4) {
+          finalImageRefs.add(cleanRef);
+        }
+      }
+    } else if (finalImageRefs.isEmpty && existingItem != null) {
+      finalImageRefs.addAll(existingItem.effectiveImageRefs.take(4));
+    }
+    final String? finalImageRef =
+        finalImageRefs.isNotEmpty ? finalImageRefs.first : imageRef;
+
     // Store photoBytes: null on the record and resolve dynamically from _listingPhotoCache
     // (matching RustFfiRuntimeFacade) so evicted/wiped entries degrade cleanly to null (`CR-FT2-02`).
     final MarketProductItem storedItem = MarketProductItem(
-      id: 'prod_$seq',
+      id: existingItem?.id ?? 'prod_$seq',
       listingId: effectiveListingId,
       name: cleanTitle,
       description: cleanDesc,
@@ -3798,9 +4027,21 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       currency: effectiveCurrency,
       category: cleanCategory,
       discountTag: cleanDiscount,
-      imageRef: imageRef,
+      imageRef: finalImageRef,
+      imageRefs: List<String>.unmodifiable(finalImageRefs),
       photoBytes: null,
-      isVerifiedMerchantDiscount: false,
+      photoBytesList: const <Uint8List>[],
+      tags: List<String>.unmodifiable(cleanTags),
+      stockMode: stockMode,
+      fulfillmentMode: fulfillmentMode,
+      paymentPreference: paymentPreference,
+      status: existingItem?.status ?? MarketListingStatus.available,
+      pickupArea: cleanPickupArea,
+      expiresAtUnix: useShop ? null : (nowUnix + 30 * 86400),
+      authorSlot: useShop ? ProfileSlot.shop : ProfileSlot.personal,
+      isOwnListing: true,
+      isVerifiedMerchant: useShop,
+      isVerifiedMerchantDiscount: useShop && cleanDiscount != null,
     );
 
     _products.removeWhere(
@@ -3811,24 +4052,33 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     _products.insert(0, storedItem);
     final MarketProductItem hydratedItem = _hydrateListingPhoto(storedItem);
 
-    final List<List<String>> tags = <List<String>>[
+    final List<List<String>> eventTags = <List<String>>[
       <String>['-'],
       <String>['d', effectiveListingId],
-      <String>['listing_type', 'member_p2p'],
+      <String>[
+        'listing_type',
+        useShop ? 'verified_merchant' : 'member_p2p',
+      ],
       <String>['title', cleanTitle],
       <String>['summary', cleanDesc],
       <String>['price', effectiveAmountStr, effectiveCurrency],
       <String>['sats', '$priceSats'],
+      <String>['stock', stockMode.wireName],
+      <String>['fulfillment', fulfillmentMode.wireName],
+      <String>['payment', paymentPreference.wireName],
+      <String>['status', storedItem.status.wireName],
+      if (cleanPickupArea != null) <String>['location', cleanPickupArea],
       if (cleanCategory != null) <String>['t', cleanCategory],
+      for (final String tag in cleanTags) <String>['t', tag],
       if (cleanDiscount != null) <String>['discount', cleanDiscount],
-      if (imageRef != null) <String>['image', imageRef],
+      for (final String ref in finalImageRefs) <String>['image', ref],
     ];
     final String rawJson = jsonEncode(<String, dynamic>{
       'id': storedItem.id,
       'pubkey': author.pubkey,
       'created_at': nowUnix,
       'kind': 30402,
-      'tags': tags,
+      'tags': eventTags,
       'content': cleanDesc,
     });
     return MarketListingPublishResult(
@@ -3836,6 +4086,127 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       listing: hydratedItem,
       rawEventJson: rawJson,
       message: 'Listing published to $communityShortName.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  MarketListingPublishResult updateMarketListingStatus(
+    String listingId,
+    MarketListingStatus status,
+  ) {
+    final String traceId = _nextTrace('mkt-status');
+    final String cleanId = listingId.trim();
+    final int idx = _products.indexWhere(
+      (MarketProductItem p) => p.listingId == cleanId || p.id == cleanId,
+    );
+    if (idx < 0) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'MARKETPLACE_LISTING_NOT_FOUND',
+        message: 'Listing could not be found.',
+        traceId: traceId,
+      );
+    }
+    final MarketProductItem existing = _products[idx];
+    final bool own = existing.merchantPubkey == _personalProfile.pubkey ||
+        (isMerchantOrStaff && existing.merchantPubkey == _shopProfile.pubkey);
+    if (!own) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'AUTHORIZATION_DENIED',
+        message: 'Only the listing owner can change its status.',
+        traceId: traceId,
+      );
+    }
+    final MarketProductItem updated = existing.copyWith(status: status);
+    _products[idx] = updated;
+    return MarketListingPublishResult(
+      success: true,
+      listing: _hydrateListingPhoto(updated),
+      message: 'Listing marked ${status.label}.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  MarketListingPublishResult renewMarketListing(String listingId) {
+    final String traceId = _nextTrace('mkt-renew');
+    final String cleanId = listingId.trim();
+    final int idx = _products.indexWhere(
+      (MarketProductItem p) => p.listingId == cleanId || p.id == cleanId,
+    );
+    if (idx < 0) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'MARKETPLACE_LISTING_NOT_FOUND',
+        message: 'Listing could not be found.',
+        traceId: traceId,
+      );
+    }
+    final MarketProductItem existing = _products[idx];
+    final bool own = existing.merchantPubkey == _personalProfile.pubkey ||
+        (isMerchantOrStaff && existing.merchantPubkey == _shopProfile.pubkey);
+    if (!own) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'AUTHORIZATION_DENIED',
+        message: 'Only the listing owner can renew it.',
+        traceId: traceId,
+      );
+    }
+    if (existing.authorSlot == ProfileSlot.shop ||
+        existing.isVerifiedShopListing) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+        message: 'Verified shop listings do not expire and cannot be renewed.',
+        traceId: traceId,
+      );
+    }
+    final MarketProductItem renewed = existing.copyWith(
+      expiresAtUnix: nowUnix + 30 * 86400,
+    );
+    _products.removeAt(idx);
+    _products.insert(0, renewed);
+    return MarketListingPublishResult(
+      success: true,
+      listing: _hydrateListingPhoto(renewed),
+      message: 'Listing renewed for 30 days.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  MarketListingPublishResult deleteMarketListing(String listingId) {
+    final String traceId = _nextTrace('mkt-delete');
+    final String cleanId = listingId.trim();
+    final int idx = _products.indexWhere(
+      (MarketProductItem p) => p.listingId == cleanId || p.id == cleanId,
+    );
+    if (idx < 0) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'MARKETPLACE_LISTING_NOT_FOUND',
+        message: 'Listing could not be found.',
+        traceId: traceId,
+      );
+    }
+    final MarketProductItem existing = _products[idx];
+    final bool own = existing.merchantPubkey == _personalProfile.pubkey ||
+        (isMerchantOrStaff && existing.merchantPubkey == _shopProfile.pubkey);
+    if (!own) {
+      return MarketListingPublishResult(
+        success: false,
+        errorCode: 'AUTHORIZATION_DENIED',
+        message: 'Only the listing owner can delete it.',
+        traceId: traceId,
+      );
+    }
+    _products.removeAt(idx);
+    return MarketListingPublishResult(
+      success: true,
+      message: 'Listing removed from Market.',
       traceId: traceId,
     );
   }
@@ -3881,6 +4252,20 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     if (_isLiveCommunityMode) {
       return const <MarketMerchantItem>[];
     }
+    int countForPubkey(String pk) => _products
+        .where((MarketProductItem p) => p.merchantPubkey == pk)
+        .length;
+    String? discountForPubkey(String pk) {
+      for (final MarketProductItem p in _products) {
+        if (p.merchantPubkey == pk &&
+            p.discountTag != null &&
+            p.discountTag!.trim().isNotEmpty) {
+          return p.discountTag!.trim();
+        }
+      }
+      return null;
+    }
+
     return <MarketMerchantItem>[
       MarketMerchantItem(
         id: 'merch_1',
@@ -3891,8 +4276,16 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
             _shopProfile.neighborhoodLabel ?? 'Community Center · Stall #4',
         acceptsSpark: true,
         verified: true,
+        avatarUrl: AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+          _shopProfile.pictureUrl,
+          allowedBlossomOriginUrl: activeBlossomOriginUrl,
+        ),
+        activeDiscountBadge: discountForPubkey(activeShopPubkey),
+        osmMapUrl: 'https://btcmap.org/map#15/-1.2864/36.8172',
+        hasPublicMapPin: true,
+        productCount: countForPubkey(activeShopPubkey),
       ),
-      const MarketMerchantItem(
+      MarketMerchantItem(
         id: 'merch_2',
         name: 'Local Grain Mill',
         merchantPubkey: danielPubkey,
@@ -3900,8 +4293,12 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         neighborhood: 'Market Square Road',
         acceptsSpark: true,
         verified: true,
+        activeDiscountBadge: discountForPubkey(danielPubkey),
+        osmMapUrl: 'https://btcmap.org/map#15/-1.2870/36.8185',
+        hasPublicMapPin: true,
+        productCount: countForPubkey(danielPubkey),
       ),
-      const MarketMerchantItem(
+      MarketMerchantItem(
         id: 'merch_3',
         name: 'Community Tailors Collective',
         merchantPubkey: tailorsPubkey,
@@ -3909,6 +4306,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         neighborhood: 'Craft Annex',
         acceptsSpark: true,
         verified: true,
+        activeDiscountBadge: discountForPubkey(tailorsPubkey),
+        osmMapUrl: 'https://btcmap.org/map#15/-1.2852/36.8160',
+        hasPublicMapPin: true,
+        productCount: countForPubkey(tailorsPubkey),
       ),
     ];
   }

@@ -386,16 +386,21 @@ void main() {
     await tester.tap(find.byKey(const Key('communities_sheet_close_btn')));
     await tester.pumpAndSettle();
 
-    // 2. Pay visiting Kilifi merchant in Market -> organic "Switch to Kilifi Circular Economy?" prompt!
-    await tester.tap(find.byKey(const Key('dock_tab_market')));
+    // 2. Pay a Kilifi merchant Lightning Address via Wallet Send -> organic "Switch to Kilifi Circular Economy?" prompt!
+    await tester.tap(find.byKey(const Key('dock_tab_wallet')));
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(
-      find.byKey(const Key('market_pay_btn_prod_kilifi_visit')),
-      220,
-      scrollable: find.byType(Scrollable).last,
+    await tester.tap(find.byKey(const Key('wallet_action_send_btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('amount_sheet_recipient_chip')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('amount_sheet_recipient_input')),
+      'mama.amina@kilifi.circular.example',
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('market_pay_btn_prod_kilifi_visit')));
+    await tester.tap(find.byKey(const Key('keypad_digit_3')));
+    await tester.tap(find.byKey(const Key('keypad_digit_5')));
+    await tester.tap(find.byKey(const Key('keypad_digit_0')));
     await tester.pumpAndSettle();
 
     await tester.tap(find.byKey(const Key('amount_sheet_primary_cta')));
@@ -539,6 +544,7 @@ void main() {
 
     final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
       walletBackupState: WalletBackupState.active,
+      isMerchantOrStaff: false,
     );
     await tester.pumpWidget(SovereignCommunityApp(facade: facade));
     await tester.pumpAndSettle();
@@ -547,8 +553,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('market_search_field')), findsOneWidget);
 
-    // Tap Pay on Fresh Produce Basket (2,500 sats = 250 KES)
-    await tester.tap(find.byKey(const Key('market_pay_btn_prod_1')));
+    // Tap Fresh Produce Basket card -> opens MarketProductDetailSheet -> tap Pay Now (2,500 sats = 250 KES)
+    await tester.tap(find.byKey(const Key('market_product_card_prod_1')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('product_detail_pay_btn')));
+    await tester.tap(find.byKey(const Key('product_detail_pay_btn')));
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('bitcoin_amount_sheet')), findsOneWidget);

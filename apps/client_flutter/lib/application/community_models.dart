@@ -14,6 +14,92 @@ enum InternationalFilter { all, following, trending, last24h }
 
 enum MarketSection { products, merchants }
 
+/// Market listing inventory mode (matches Rust `snake_case` wire tag).
+enum MarketStockMode {
+  singleItem('single_item', 'Single item'),
+  inStock('in_stock', 'In stock');
+
+  const MarketStockMode(this.wireName, this.label);
+  final String wireName;
+  final String label;
+
+  static MarketStockMode fromWire(Object? raw) {
+    final String norm = (raw ?? '').toString().trim().toLowerCase();
+    return norm == 'in_stock'
+        ? MarketStockMode.inStock
+        : MarketStockMode.singleItem;
+  }
+}
+
+/// Market listing fulfillment mode (matches Rust `snake_case` wire tag).
+enum MarketFulfillmentMode {
+  pickup('pickup', 'Pickup'),
+  localDelivery('local_delivery', 'Local delivery'),
+  pickupOrDelivery('pickup_or_delivery', 'Pickup or delivery');
+
+  const MarketFulfillmentMode(this.wireName, this.label);
+  final String wireName;
+  final String label;
+
+  static MarketFulfillmentMode fromWire(Object? raw) {
+    switch ((raw ?? '').toString().trim().toLowerCase()) {
+      case 'local_delivery':
+        return MarketFulfillmentMode.localDelivery;
+      case 'pickup_or_delivery':
+        return MarketFulfillmentMode.pickupOrDelivery;
+      case 'pickup':
+      default:
+        return MarketFulfillmentMode.pickup;
+    }
+  }
+}
+
+/// Market listing payment preference (matches Rust `snake_case` wire tag).
+enum MarketPaymentPreference {
+  payAtPickup('pay_at_pickup', 'Pay at pickup'),
+  instantBitcoin('instant_bitcoin', 'Instant pay'),
+  both('both', 'Instant or pickup');
+
+  const MarketPaymentPreference(this.wireName, this.label);
+  final String wireName;
+  final String label;
+
+  static MarketPaymentPreference fromWire(Object? raw) {
+    switch ((raw ?? '').toString().trim().toLowerCase()) {
+      case 'instant_bitcoin':
+        return MarketPaymentPreference.instantBitcoin;
+      case 'both':
+        return MarketPaymentPreference.both;
+      case 'pay_at_pickup':
+      default:
+        return MarketPaymentPreference.payAtPickup;
+    }
+  }
+}
+
+/// Market listing lifecycle status (matches Rust `snake_case` wire tag).
+enum MarketListingStatus {
+  available('available', 'Available'),
+  reserved('reserved', 'Reserved'),
+  sold('sold', 'Sold');
+
+  const MarketListingStatus(this.wireName, this.label);
+  final String wireName;
+  final String label;
+
+  static MarketListingStatus fromWire(Object? raw) {
+    switch ((raw ?? '').toString().trim().toLowerCase()) {
+      case 'reserved':
+        return MarketListingStatus.reserved;
+      case 'sold':
+        return MarketListingStatus.sold;
+      case 'available':
+      default:
+        return MarketListingStatus.available;
+    }
+  }
+}
+
 /// Canonical optional broad community Market categories (`NOSTR_MARKET_LISTINGS_30402.md` §1.2).
 const List<String> marketListingCategories = <String>[
   'Food & Groceries',
@@ -394,6 +480,18 @@ class MarketProductItem {
     this.currency = 'SAT',
     this.imageRef,
     this.photoBytes,
+    this.imageRefs = const <String>[],
+    this.photoBytesList = const <Uint8List>[],
+    this.tags = const <String>[],
+    this.stockMode = MarketStockMode.singleItem,
+    this.fulfillmentMode = MarketFulfillmentMode.pickup,
+    this.paymentPreference = MarketPaymentPreference.payAtPickup,
+    this.status = MarketListingStatus.available,
+    this.pickupArea,
+    this.expiresAtUnix,
+    this.authorSlot = ProfileSlot.personal,
+    this.isOwnListing = false,
+    this.isVerifiedMerchant = false,
     this.isVerifiedMerchantDiscount = false,
   });
 
@@ -410,7 +508,107 @@ class MarketProductItem {
   final String currency;
   final String? imageRef;
   final Uint8List? photoBytes;
+  final List<String> imageRefs;
+  final List<Uint8List> photoBytesList;
+  final List<String> tags;
+  final MarketStockMode stockMode;
+  final MarketFulfillmentMode fulfillmentMode;
+  final MarketPaymentPreference paymentPreference;
+  final MarketListingStatus status;
+  final String? pickupArea;
+  final int? expiresAtUnix;
+  final ProfileSlot authorSlot;
+  final bool isOwnListing;
+  final bool isVerifiedMerchant;
   final bool isVerifiedMerchantDiscount;
+
+  /// Effective ordered image references (up to 4), falling back to legacy [imageRef].
+  List<String> get effectiveImageRefs {
+    if (imageRefs.isNotEmpty) return imageRefs;
+    if (imageRef != null && imageRef!.trim().isNotEmpty) {
+      return <String>[imageRef!.trim()];
+    }
+    return const <String>[];
+  }
+
+  /// Effective ordered in-memory photo buffers (up to 4), falling back to legacy [photoBytes].
+  List<Uint8List> get effectivePhotoBytesList {
+    if (photoBytesList.isNotEmpty) return photoBytesList;
+    if (photoBytes != null) return <Uint8List>[photoBytes!];
+    return const <Uint8List>[];
+  }
+
+  /// True when this listing was published by a verified community shop slot.
+  bool get isVerifiedShopListing =>
+      isVerifiedMerchant ||
+      isVerifiedMerchantDiscount ||
+      authorSlot == ProfileSlot.shop;
+
+  MarketProductItem copyWith({
+    String? id,
+    String? name,
+    String? merchantName,
+    String? merchantPubkey,
+    int? priceSats,
+    String? category,
+    bool clearCategory = false,
+    String? discountTag,
+    bool clearDiscountTag = false,
+    String? listingId,
+    String? description,
+    String? priceAmountStr,
+    String? currency,
+    String? imageRef,
+    bool clearImageRef = false,
+    Uint8List? photoBytes,
+    bool clearPhotoBytes = false,
+    List<String>? imageRefs,
+    List<Uint8List>? photoBytesList,
+    List<String>? tags,
+    MarketStockMode? stockMode,
+    MarketFulfillmentMode? fulfillmentMode,
+    MarketPaymentPreference? paymentPreference,
+    MarketListingStatus? status,
+    String? pickupArea,
+    bool clearPickupArea = false,
+    int? expiresAtUnix,
+    bool clearExpiresAtUnix = false,
+    ProfileSlot? authorSlot,
+    bool? isOwnListing,
+    bool? isVerifiedMerchant,
+    bool? isVerifiedMerchantDiscount,
+  }) {
+    return MarketProductItem(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      merchantName: merchantName ?? this.merchantName,
+      merchantPubkey: merchantPubkey ?? this.merchantPubkey,
+      priceSats: priceSats ?? this.priceSats,
+      category: clearCategory ? null : (category ?? this.category),
+      discountTag: clearDiscountTag ? null : (discountTag ?? this.discountTag),
+      listingId: listingId ?? this.listingId,
+      description: description ?? this.description,
+      priceAmountStr: priceAmountStr ?? this.priceAmountStr,
+      currency: currency ?? this.currency,
+      imageRef: clearImageRef ? null : (imageRef ?? this.imageRef),
+      photoBytes: clearPhotoBytes ? null : (photoBytes ?? this.photoBytes),
+      imageRefs: imageRefs ?? this.imageRefs,
+      photoBytesList: photoBytesList ?? this.photoBytesList,
+      tags: tags ?? this.tags,
+      stockMode: stockMode ?? this.stockMode,
+      fulfillmentMode: fulfillmentMode ?? this.fulfillmentMode,
+      paymentPreference: paymentPreference ?? this.paymentPreference,
+      status: status ?? this.status,
+      pickupArea: clearPickupArea ? null : (pickupArea ?? this.pickupArea),
+      expiresAtUnix:
+          clearExpiresAtUnix ? null : (expiresAtUnix ?? this.expiresAtUnix),
+      authorSlot: authorSlot ?? this.authorSlot,
+      isOwnListing: isOwnListing ?? this.isOwnListing,
+      isVerifiedMerchant: isVerifiedMerchant ?? this.isVerifiedMerchant,
+      isVerifiedMerchantDiscount:
+          isVerifiedMerchantDiscount ?? this.isVerifiedMerchantDiscount,
+    );
+  }
 }
 
 class MarketListingPublishResult {
@@ -440,6 +638,11 @@ class MarketMerchantItem {
     required this.acceptsSpark,
     required this.verified,
     this.merchantPubkey,
+    this.avatarUrl,
+    this.activeDiscountBadge,
+    this.osmMapUrl,
+    this.hasPublicMapPin = false,
+    this.productCount = 0,
   });
 
   final String id;
@@ -449,6 +652,11 @@ class MarketMerchantItem {
   final bool acceptsSpark;
   final bool verified;
   final String? merchantPubkey;
+  final String? avatarUrl;
+  final String? activeDiscountBadge;
+  final String? osmMapUrl;
+  final bool hasPublicMapPin;
+  final int productCount;
 }
 
 class ClassroomTrackItem {

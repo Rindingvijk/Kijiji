@@ -36,8 +36,78 @@ void main() {
         expect(bounds.top, greaterThanOrEqualTo(-1.0));
         expect(bounds.right, lessThanOrEqualTo(49.0));
         expect(bounds.bottom, lessThanOrEqualTo(49.0));
+
+        final List<Path> layers = KijijiStiftIcon.resolveLayerPaths(id);
+        expect(
+          layers,
+          isNotEmpty,
+          reason: 'Decoded layer paths for ${id.svgName} must not be empty',
+        );
+      }
+
+      // Regression guard: multi-<path> icons (like bolt with corner caps) stay separate layers
+      // so PathFillType.nonZero never punches transparent holes at stroke intersections!
+      final List<Path> boltLayers =
+          KijijiStiftIcon.resolveLayerPaths(StiftIconId.bolt);
+      expect(boltLayers.length, greaterThanOrEqualTo(2));
+      for (final Path layer in boltLayers) {
+        expect(layer.getBounds().isEmpty, isFalse);
       }
     });
+
+    testWidgets(
+      'Regression guard: tight Container/SizedBox never stretches KijijiStiftIcon CustomPaint past explicit size',
+      (WidgetTester tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Column(
+                children: <Widget>[
+                  Container(
+                    key: const Key('tight_bolt_box'),
+                    width: 36,
+                    height: 36,
+                    color: KijijiTokens.surfacePaper,
+                    child: const KijijiStiftIcon(
+                      StiftIconId.bolt,
+                      size: 19,
+                      color: KijijiTokens.accentBitcoin,
+                    ),
+                  ),
+                  const SizedBox(
+                    key: Key('tight_swap_box'),
+                    width: 44,
+                    height: 44,
+                    child: KijijiStiftIcon(
+                      StiftIconId.swap,
+                      size: 20,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        final Size boltPaintSize = tester.getSize(
+          find.descendant(
+            of: find.byKey(const Key('tight_bolt_box')),
+            matching: find.byType(CustomPaint),
+          ),
+        );
+        expect(boltPaintSize, equals(const Size(19, 19)));
+
+        final Size swapPaintSize = tester.getSize(
+          find.descendant(
+            of: find.byKey(const Key('tight_swap_box')),
+            matching: find.byType(CustomPaint),
+          ),
+        );
+        expect(swapPaintSize, equals(const Size(20, 20)));
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     test('7-Tab Dock & 5 Weather conditions map strictly to DESIGN.md stift icons', () {
       expect(tabStiftIconFor(AppTab.home), StiftIconId.house);

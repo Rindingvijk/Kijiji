@@ -131,3 +131,10 @@ pub const PRIVILEGED_HANDLE_COOLDOWN_SECONDS: u64 = 30 * 86_400;
 
 /// Maximum handle renames per 30-day rolling window for `Neighbor`+ members (`ProbationMember` = 0).
 pub const MAX_HANDLE_RENAMES_PER_30D: u32 = 2;
+
+/// Community Market `kind: 30402` P2P listing expiry & catalog bounds.
+pub const DEFAULT_MARKET_P2P_EXPIRY_DAYS: u32 = 30;
+pub const MIN_MARKET_P2P_EXPIRY_DAYS: u32 = 1;
+pub const MAX_MARKET_P2P_EXPIRY_DAYS: u32 = 365;
+pub const MARKET_LISTING_MAX_PHOTOS: usize = 4;
+pub const MARKET_LISTING_MAX_TAGS: usize = 5;

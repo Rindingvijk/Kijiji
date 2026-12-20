@@ -12,6 +12,7 @@
 //!   into non-test production binaries (`SEC-P5S3-SPEC-01`).
 
 use core_protocol_engine::{
+    commerce::validate_market_p2p_expiry_days,
     directory_and_gps::{
         parse_and_validate_bare_https_origin, parse_and_validate_directory_card,
         validate_nip11_compliance_for_relay_host,
@@ -21,7 +22,7 @@ use core_protocol_engine::{
 };
 use core_types::{
     CircularEconomyNip11V1, CommunityRole, DomainError, ErrorCode, MediaClass,
-    MEDIA_IMAGE_MAX_BYTES,
+    DEFAULT_MARKET_P2P_EXPIRY_DAYS, MEDIA_IMAGE_MAX_BYTES,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -60,13 +61,15 @@ pub const ADMISSION_REDEEM_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for Blossom upload/download (`30 s`, `SEC-M22-04`).
 pub const BLOSSOM_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Validated NIP-11 fetch result including optional top-level `pubkey` & canonical bare `blossom_url`.
+/// Validated NIP-11 fetch result including optional top-level `pubkey`, canonical bare `blossom_url`,
+/// and community `p2p_listing_expiry_days` (`1..=365`, default `30`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nip11FetchedDocument {
     pub canonical_wss_url: String,
     pub relay_host: String,
     pub canonical_blossom_url: String,
     pub pubkey: Option<String>,
+    pub p2p_listing_expiry_days: u32,
     pub doc: CircularEconomyNip11V1,
 }
 
@@ -243,7 +246,7 @@ pub fn parse_and_validate_nip11_response(
         .with_detail("NIP-11 document empty or exceeded 64 KiB cap"));
     }
 
-    let val: Value = serde_json::from_slice(body).map_err(|_| {
+    let mut val: Value = serde_json::from_slice(body).map_err(|_| {
         DomainError::new(
             ErrorCode::RelayNip11NonCompliant,
             MODULE_BOUNDARY,
@@ -262,6 +265,45 @@ pub fn parse_and_validate_nip11_response(
                 trace_id,
             )
             .with_detail("NIP-11 top-level pubkey must be a string"));
+        }
+    };
+
+    // Extract & validate optional `circular_economy_profile.p2p_listing_expiry_days` (`1..=365`, default `30`)
+    // before strict `CircularEconomyNip11V1` (`deny_unknown_fields`) deserialization.
+    let p2p_listing_expiry_days = match val
+        .get_mut("circular_economy_profile")
+        .and_then(Value::as_object_mut)
+        .and_then(|obj| obj.remove("p2p_listing_expiry_days"))
+    {
+        None | Some(Value::Null) => DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+        Some(Value::Number(num)) => {
+            let days = num
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    DomainError::new(
+                        ErrorCode::RelayNip11NonCompliant,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("NIP-11 p2p_listing_expiry_days must be integer in 1..=365")
+                })?;
+            validate_market_p2p_expiry_days(days, trace_id).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayNip11NonCompliant,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("NIP-11 p2p_listing_expiry_days must be within 1..=365")
+            })?
+        }
+        Some(_) => {
+            return Err(DomainError::new(
+                ErrorCode::RelayNip11NonCompliant,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("NIP-11 p2p_listing_expiry_days must be integer in 1..=365"));
         }
     };
 
@@ -302,6 +344,7 @@ pub fn parse_and_validate_nip11_response(
         relay_host: relay_host.to_ascii_lowercase(),
         canonical_blossom_url,
         pubkey: optional_pubkey,
+        p2p_listing_expiry_days,
         doc,
     })
 }
@@ -1650,6 +1693,82 @@ mod tests {
                 .code,
             ErrorCode::BlossomMimeRejected
         );
+    }
+
+    #[test]
+    fn nip11_p2p_listing_expiry_days_defaults_validates_and_rejects_out_of_bounds() {
+        let base_nip11 = |extra_field: &str| -> String {
+            format!(
+                r#"{{
+                    "supported_nips": [1,9,10,11,17,22,23,25,29,40,42,43,44,50,51,52,56,57,58,59,65,70,78,86,92,98,99],
+                    "limitation": {{ "auth_required": true, "restricted_writes": true }},
+                    "circular_economy_profile": {{
+                        "version": "1.0",
+                        "relay_auth_mode": "closed_nip42_req_event",
+                        "nip42_max_skew_seconds": 300,
+                        "admission_modes": ["invite_qr"],
+                        "blossom_url": "https://media.community.example",
+                        "blossom_private_class": "hybrid_b1_b2",
+                        "steward_report_delivery": "multi_steward_fanout_nip59",
+                        "directory_card": {{
+                            "name": "Community Hub",
+                            "welcome_summary": "Closed circular economy.",
+                            "approx_member_count": 100,
+                            "verified_merchant_count": 10,
+                            "supported_languages": ["en"],
+                            "local_currency": "KES",
+                            "public_classroom_preview_refs": []
+                        }},
+                        "board_policy_summary": {{
+                            "merchant_max_active_discounts": 3,
+                            "merchant_broadcast_max_per_24h": 1,
+                            "merchant_discount_max_expiry_seconds": 2592000
+                        }}{extra_field}
+                    }}
+                }}"#
+            )
+        };
+
+        // Absent -> defaults to 30
+        let d_default = parse_and_validate_nip11_response(
+            "relay.community.example",
+            base_nip11("").as_bytes(),
+            "t-exp-def",
+        )
+        .unwrap();
+        assert_eq!(d_default.p2p_listing_expiry_days, 30);
+
+        // Explicit valid values (1, 14, 365) pass
+        for valid_days in [1u32, 14, 365] {
+            let doc = parse_and_validate_nip11_response(
+                "relay.community.example",
+                base_nip11(&format!(r#", "p2p_listing_expiry_days": {valid_days}"#)).as_bytes(),
+                "t-exp-ok",
+            )
+            .unwrap();
+            assert_eq!(doc.p2p_listing_expiry_days, valid_days);
+        }
+
+        // Out-of-bounds or wrong type fail closed with RelayNip11NonCompliant
+        for bad_extra in [
+            r#", "p2p_listing_expiry_days": 0"#,
+            r#", "p2p_listing_expiry_days": 366"#,
+            r#", "p2p_listing_expiry_days": -7"#,
+            r#", "p2p_listing_expiry_days": "30""#,
+            r#", "unknown_extra_field": true"#,
+        ] {
+            let err = parse_and_validate_nip11_response(
+                "relay.community.example",
+                base_nip11(bad_extra).as_bytes(),
+                "t-exp-bad",
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::RelayNip11NonCompliant,
+                "expected reject for {bad_extra}"
+            );
+        }
     }
 
     #[cfg(feature = "live-relay-tls")]
