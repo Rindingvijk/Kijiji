@@ -1429,9 +1429,12 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('amount_sheet_primary_cta')));
     await tester.pumpAndSettle();
+    expect(find.byKey(const Key('wallet_receipt_paper_card')), findsOneWidget);
     await tester.tap(find.byKey(const Key('amount_sheet_done_btn')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('wallet_operation_status_card')), findsOneWidget);
+    // Slice M2.3: raw wallet_operation_status_card replaced by calm confirmation toast + receipt
+    expect(find.byKey(const Key('wallet_operation_status_card')), findsNothing);
+    expect(find.byKey(const Key('wallet_confirmation_toast')), findsOneWidget);
 
     // Navigate to Settings -> Lock & Wipe Web Session
     await tester.tap(find.byKey(const Key('dock_tab_settings')));

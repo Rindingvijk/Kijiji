@@ -510,8 +510,9 @@ void main() {
     expect(find.text('Pending Verification'), findsOneWidget);
     expect(find.byKey(const Key('wallet_activity_status_tx_fail')), findsOneWidget);
     expect(find.text('Failed'), findsOneWidget);
-    expect(find.byKey(const Key('wallet_activity_status_tx_ok')), findsOneWidget);
-    expect(find.text('Settled'), findsOneWidget);
+    // Slice M2.3: noisy Settled pill omitted on settled rows; Pending & Failed kept!
+    expect(find.byKey(const Key('wallet_activity_status_tx_ok')), findsNothing);
+    expect(find.byKey(const Key('wallet_activity_tx_ok')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

@@ -80,6 +80,7 @@ fn sample_config(owner_pk: &str) -> RelayServerConfig {
         lnurl_profile: None,
         lnurl_min_sendable_msats: 1_000,
         lnurl_max_sendable_msats: 10_000_000_000,
+        platform_lnurl_nostr_pubkey: None,
     }
 }
 
@@ -3142,5 +3143,258 @@ async fn stage6_byor_500_ws_live_revocation_closed_p99_under_100ms() {
 
     drop(revoked_sockets);
     drop(member_sockets);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn m23_t3_relay_dual_domain_zap_receipt_signer_pinning() {
+    use core_protocol_engine::nip57::encode_deterministic_bolt11_for_nip57;
+    use core_types::{CommunityLnurlMode, CommunityLnurlProfileV1};
+    use sha2::{Digest, Sha256};
+
+    let clock = Arc::new(VirtualClock::new(1_735_500_000));
+    let rng = Arc::new(SeededDeterministicRng::new(2303));
+    let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-t3-own").unwrap();
+    let comm_signer =
+        SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-t3-comm").unwrap();
+    let plat_signer =
+        SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-t3-plat").unwrap();
+    let recipient = SeparatedKeyVault::generate_new(rng.as_ref(), "444444", "t-t3-rec").unwrap();
+    let sender = SeparatedKeyVault::generate_new(rng.as_ref(), "555555", "t-t3-snd").unwrap();
+    let rogue_signer =
+        SeparatedKeyVault::generate_new(rng.as_ref(), "666666", "t-t3-rog").unwrap();
+
+    let mut cfg = sample_config(owner.nostr_pubkey_hex64());
+    cfg.lnurl_profile = Some(CommunityLnurlProfileV1 {
+        mode: CommunityLnurlMode::SelfHostedCommunityLnurl,
+        lnurl_domain: "kibera.circular.example".to_string(),
+        nip05_domain: Some("kibera.circular.example".to_string()),
+        authoritative_lnurl_nostr_pubkey: comm_signer.nostr_pubkey_hex64().to_string(),
+        zap_receipt_publisher_pubkey: Some(comm_signer.nostr_pubkey_hex64().to_string()),
+        expose_public_nip05: false,
+        allow_custom_byo_lud16: true,
+    });
+    cfg.platform_lnurl_nostr_pubkey = Some(plat_signer.nostr_pubkey_hex64().to_string());
+
+    let canonical_wss = cfg.boot.canonical_wss_url.clone();
+    let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+    let state = RelayAppState::try_new(pool, cfg, clock.clone(), rng.clone(), "t-t3-boot")
+        .await
+        .unwrap();
+
+    for member in [&recipient, &sender] {
+        state
+            .upsert_member(
+                member.nostr_pubkey_hex64(),
+                &[CommunityRole::ProgramMember, CommunityRole::Neighbor],
+                &[],
+                false,
+                "t-t3-admit",
+            )
+            .await
+            .unwrap();
+    }
+
+    // SEC-M23-03: platform_lnurl_nostr_pubkey MUST be rejected as a human community_members pubkey!
+    let plat_member_err = state
+        .upsert_member(
+            plat_signer.nostr_pubkey_hex64(),
+            &[CommunityRole::Neighbor],
+            &[],
+            false,
+            "t-t3-plat-deny",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(plat_member_err.code, ErrorCode::RelayMembershipDenied);
+
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let ws_url = format!("ws://{addr}/");
+    let (mut ws_sender, _) = connect_async(&ws_url).await.unwrap();
+    let auth_frame: Value = serde_json::from_str(
+        &ws_sender.next().await.unwrap().unwrap().into_text().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(auth_frame[0], "AUTH");
+    let challenge = auth_frame[1].as_str().unwrap();
+    let auth_ev = sender
+        .sign_nip42_auth(&canonical_wss, &canonical_wss, challenge, clock.now_unix())
+        .unwrap();
+    ws_sender
+        .send(WsMessage::Text(
+            serde_json::json!(["AUTH", auth_ev]).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let auth_ok: Value = serde_json::from_str(
+        &ws_sender.next().await.unwrap().unwrap().into_text().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(auth_ok[2], true);
+
+    // Post a restricted-channel note in `#program-mothers` authored by recipient
+    let (mut ws_rec, _) = connect_async(&ws_url).await.unwrap();
+    let rec_auth_f: Value = serde_json::from_str(
+        &ws_rec.next().await.unwrap().unwrap().into_text().unwrap(),
+    )
+    .unwrap();
+    let rec_auth_ev = recipient
+        .sign_nip42_auth(
+            &canonical_wss,
+            &canonical_wss,
+            rec_auth_f[1].as_str().unwrap(),
+            clock.now_unix(),
+        )
+        .unwrap();
+    ws_rec
+        .send(WsMessage::Text(
+            serde_json::json!(["AUTH", rec_auth_ev]).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let _ = ws_rec.next().await.unwrap().unwrap();
+
+    let restricted_note = recipient
+        .sign_nostr_event(
+            clock.now_unix(),
+            1,
+            vec![
+                vec!["-".to_string()],
+                vec!["h".to_string(), "program-mothers".to_string()],
+            ],
+            "Mothers circle update".to_string(),
+            "t-t3-note",
+        )
+        .unwrap();
+    ws_rec
+        .send(WsMessage::Text(
+            serde_json::json!(["EVENT", restricted_note]).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let note_ok: Value = serde_json::from_str(
+        &ws_rec.next().await.unwrap().unwrap().into_text().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(note_ok[2], true);
+
+    let build_zap_9735 = |signer: &SeparatedKeyVault, comment: &str, preimage_byte: u8| {
+        let zap_9734 = sender
+            .sign_nostr_event(
+                clock.now_unix(),
+                9734,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["relays".to_string(), canonical_wss.clone()],
+                    vec!["p".to_string(), recipient.nostr_pubkey_hex64().to_string()],
+                    vec!["e".to_string(), restricted_note.id.clone()],
+                    vec!["amount".to_string(), "21000".to_string()],
+                ],
+                comment.to_string(),
+                "t-t3-9734",
+            )
+            .unwrap();
+        let desc_raw = serde_json::to_string(&zap_9734).unwrap();
+        let desc_hash: [u8; 32] = Sha256::digest(desc_raw.as_bytes()).into();
+        let preimage = [preimage_byte; 32];
+        let payment_hash: [u8; 32] = Sha256::digest(preimage).into();
+        let bolt11 = encode_deterministic_bolt11_for_nip57(
+            Some(21_000),
+            clock.now_unix() as u64,
+            3_600,
+            &payment_hash,
+            &desc_hash,
+            &[0x44u8; 65],
+        );
+        signer
+            .sign_nostr_event(
+                clock.now_unix(),
+                9735,
+                vec![
+                    vec!["p".to_string(), recipient.nostr_pubkey_hex64().to_string()],
+                    vec!["e".to_string(), restricted_note.id.clone()],
+                    vec!["P".to_string(), sender.nostr_pubkey_hex64().to_string()],
+                    vec!["bolt11".to_string(), bolt11],
+                    vec!["description".to_string(), desc_raw],
+                    vec!["preimage".to_string(), hex::encode(preimage)],
+                ],
+                String::new(),
+                "t-t3-9735",
+            )
+            .unwrap()
+    };
+
+    // (a) Platform Kijiji signer with NON-EMPTY comment on restricted channel MUST FAIL CLOSED (`is_external_lnurl = true`!)
+    let plat_bad_comment = build_zap_9735(&plat_signer, "Leaked restricted comment", 0x11);
+    ws_sender
+        .send(WsMessage::Text(
+            serde_json::json!(["EVENT", plat_bad_comment])
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let r_plat_bad: Value = serde_json::from_str(
+        &ws_sender.next().await.unwrap().unwrap().into_text().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r_plat_bad[2], false);
+    assert_eq!(r_plat_bad[3], "blocked: WALLET_ZAP_RECEIPT_INVALID");
+
+    // (b) Platform Kijiji signer with EMPTY comment on restricted channel ACCEPTED via Path 1 client relay!
+    let plat_ok = build_zap_9735(&plat_signer, "", 0x22);
+    ws_sender
+        .send(WsMessage::Text(
+            serde_json::json!(["EVENT", plat_ok]).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let r_plat_ok: Value = serde_json::from_str(
+        &ws_sender.next().await.unwrap().unwrap().into_text().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r_plat_ok[2], true, "Platform Kijiji 9735 rejected: {r_plat_ok:?}");
+
+    // (c) Mode A Community Alias signer ACCEPTED (even with restricted-channel comment since Mode A is self-hosted!)
+    let comm_ok = build_zap_9735(&comm_signer, "Great workshop!", 0x33);
+    ws_sender
+        .send(WsMessage::Text(
+            serde_json::json!(["EVENT", comm_ok]).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let r_comm_ok: Value = serde_json::from_str(
+        &ws_sender.next().await.unwrap().unwrap().into_text().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r_comm_ok[2], true, "Community Mode A 9735 rejected: {r_comm_ok:?}");
+
+    // (d) Unpinned rogue signer & self-signed 9735 MUST FAIL CLOSED with uniform WALLET_ZAP_RECEIPT_INVALID
+    for (bad_signer, pbyte) in [(&rogue_signer, 0x44u8), (&sender, 0x55u8)] {
+        let bad_9735 = build_zap_9735(bad_signer, "", pbyte);
+        ws_sender
+            .send(WsMessage::Text(
+                serde_json::json!(["EVENT", bad_9735]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let r_bad: Value = serde_json::from_str(
+            &ws_sender.next().await.unwrap().unwrap().into_text().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r_bad[2], false);
+        assert_eq!(r_bad[3], "blocked: WALLET_ZAP_RECEIPT_INVALID");
+    }
+
     server_handle.abort();
 }

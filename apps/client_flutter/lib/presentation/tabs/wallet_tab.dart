@@ -1,14 +1,17 @@
-/// Decluttered Wallet Tab Body (`FINETUNE_ROUND_1_UX_SPEC.md` §7 & §8).
+/// Decluttered Wallet Tab Body (`ARCH-M2S3-001` §4.2, `FINETUNE_ROUND_1_UX_SPEC.md` §7 & §8).
 ///
 /// Features:
 /// - Friendly Backup Lock Banner when wallet backup is incomplete
-/// - Full-width Lightning Address card (`wallet_lud16_card`) with plain human status
+/// - Clean confirmation outcomes moved to auto-dismissing toast + Paper Receipt (ZERO raw `trace_id` / invoice card!)
+/// - Full-width Lightning Address card (`wallet_lud16_card`) with tap-to-manage + explicit `>= 44x44` Copy & QR quick actions
 /// - Equal-width quick actions: `Contacts` + Sun-Gold `Shop POS` (for merchants/staff)
-/// - Recent Activity list with explicit non-color status badges (`Settled`, `Pending Verification`, `Failed`)
-/// - Raw On-Chain Bitcoin Address preview removed from main Wallet body (lives inside Receive -> On-Chain Bitcoin!)
+/// - Recent Activity list with clean rows: omits noisy `Settled` pill, keeps crisp non-color icon+text badges ONLY
+///   for `Pending Verification` and `Failed`, and opens `WalletReceiptSheet` on tapping any row
 ///
-/// Strictly Tier 3 (`DAG-03`): ZERO imports of `lib/core/security/` or `dart:ffi`.
+/// Strictly Tier 3 (`DAG-03`): ZERO imports of `lib/core/security/`, `dart:ffi`, or `dart:io`.
+/// Strictly Stift icons only (`test/stift_icon_set_test.dart`).
 
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
@@ -25,13 +28,17 @@ class WalletTabBody extends StatelessWidget {
     required this.lockCode,
     this.chunkedL1Address = '',
     required this.activities,
-    required this.lastOperation,
+    this.lastOperation,
     required this.onGoToBackupKit,
     required this.onOpenReceive,
     this.personalProfile,
     this.onOpenContacts,
     this.onOpenProfiles,
     this.onOpenShopPos,
+    this.onSelectActivity,
+    this.onCopyLud16,
+    this.fallbackNotice,
+    this.onDismissFallbackNotice,
   });
 
   final HomeSnapshot snapshot;
@@ -39,9 +46,12 @@ class WalletTabBody extends StatelessWidget {
   final String? lockCode;
 
   /// Retained optional parameter for backward compatibility; On-Chain Bitcoin address
-  /// now lives cleanly inside `BitcoinAmountSheet(mode: receive)` -> `Bitcoin Address (On-Chain)`.
+  /// lives cleanly inside `BitcoinAmountSheet(mode: receive)` -> `On-Chain`.
   final String chunkedL1Address;
   final List<WalletActivityItem> activities;
+
+  /// Retained optional parameter for backward compatibility; Slice M2.3 surfaces
+  /// send/receive outcomes via calm auto-dismissing toast + Paper Receipt sheet.
   final WalletOperationResult? lastOperation;
   final VoidCallback onGoToBackupKit;
   final VoidCallback onOpenReceive;
@@ -49,10 +59,16 @@ class WalletTabBody extends StatelessWidget {
   final VoidCallback? onOpenContacts;
   final VoidCallback? onOpenProfiles;
   final VoidCallback? onOpenShopPos;
+  final ValueChanged<WalletActivityItem>? onSelectActivity;
+  final ValueChanged<String>? onCopyLud16;
+  final String? fallbackNotice;
+  final VoidCallback? onDismissFallbackNotice;
 
   @override
   Widget build(BuildContext context) {
     final bool showShopPos = snapshot.isMerchantOrStaff && onOpenShopPos != null;
+    final String? activeLud16 = personalProfile?.lud16?.trim();
+    final bool hasLud16 = activeLud16 != null && activeLud16.isNotEmpty;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 116),
@@ -113,141 +129,175 @@ class WalletTabBody extends StatelessWidget {
           const SizedBox(height: 12),
         ],
 
-        // Last interactive Send / Receive receipt banner
-        if (lastOperation != null) ...<Widget>[
+        // Calm one-time Automatic Safe Fallback notice (when alias fell back to permanent address)
+        if (fallbackNotice != null && fallbackNotice!.trim().isNotEmpty) ...<Widget>[
           BorderlessCard(
-            key: const Key('wallet_operation_status_card'),
-            color: lastOperation!.success
-                ? KijijiTokens.statusPositiveTint
-                : KijijiTokens.statusDangerTint,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            key: const Key('wallet_fallback_notice_card'),
+            color: KijijiTokens.statusCautionTint,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Row(
               children: <Widget>[
-                Text(
-                  lastOperation!.message,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w800,
-                    color: lastOperation!.success
-                        ? KijijiTokens.statusPositive
-                        : KijijiTokens.statusDanger,
+                const KijijiStiftIcon(
+                  StiftIconId.info,
+                  size: 18,
+                  color: KijijiTokens.statusCaution,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    fallbackNotice!,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.statusCaution,
+                    ),
                   ),
                 ),
-                if (lastOperation!.invoiceOrReceipt != null) ...<Widget>[
-                  const SizedBox(height: 4),
-                  Directionality(
-                    textDirection: TextDirection.ltr,
-                    child: Text(
-                      lastOperation!.invoiceOrReceipt!,
-                      key: const Key('wallet_operation_receipt_text'),
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        fontFamily: 'monospace',
-                        color: KijijiTokens.inkPrimary,
-                      ),
+                if (onDismissFallbackNotice != null)
+                  IconButton(
+                    key: const Key('wallet_fallback_notice_dismiss_btn'),
+                    tooltip: 'Dismiss notice',
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
                     ),
-                  ),
-                ],
-                if (lastOperation!.traceId != null) ...<Widget>[
-                  const SizedBox(height: 4),
-                  Directionality(
-                    textDirection: TextDirection.ltr,
-                    child: Text(
-                      'trace_id: ${lastOperation!.traceId!}',
-                      key: const Key('wallet_operation_trace_id_text'),
-                      style: const TextStyle(
-                        fontSize: 11,
-                        fontFamily: 'monospace',
-                        color: KijijiTokens.inkSecondary,
-                      ),
+                    padding: EdgeInsets.zero,
+                    icon: const KijijiStiftIcon(
+                      StiftIconId.close,
+                      size: 16,
+                      color: KijijiTokens.statusCaution,
                     ),
+                    onPressed: onDismissFallbackNotice,
                   ),
-                ],
               ],
             ),
           ),
           const SizedBox(height: 12),
         ],
 
-        // Row 1: Wallet-Linked Lightning Address Card (plain human status!)
+        // Row 1: Wallet-Linked Lightning Address Card with >= 44x44 Copy & QR quick buttons
         if (onOpenProfiles != null) ...<Widget>[
           BorderlessCard(
             padding: EdgeInsets.zero,
-            child: InkWell(
-              key: const Key('wallet_lud16_card'),
-              onTap: onOpenProfiles,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 12,
-                ),
-                child: Row(
-                  children: <Widget>[
-                    Container(
-                      width: 36,
-                      height: 36,
-                      decoration: BoxDecoration(
-                        color: KijijiTokens.surfacePaper,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const KijijiStiftIcon(
-                        StiftIconId.bolt,
-                        size: 19,
-                        color: KijijiTokens.accentBitcoin,
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: InkWell(
+                    key: const Key('wallet_lud16_card'),
+                    onTap: onOpenProfiles,
+                    borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
+                      child: Row(
                         children: <Widget>[
-                          Directionality(
-                            textDirection: TextDirection.ltr,
-                            child: Text(
-                              personalProfile?.lud16 ??
-                                  'Claim Lightning Address',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w800,
-                                fontFamily: 'monospace',
-                                color: KijijiTokens.inkPrimary,
-                              ),
+                          Container(
+                            width: 36,
+                            height: 36,
+                            decoration: BoxDecoration(
+                              color: KijijiTokens.surfacePaper,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const KijijiStiftIcon(
+                              StiftIconId.bolt,
+                              size: 19,
+                              color: KijijiTokens.accentBitcoin,
                             ),
                           ),
-                          const SizedBox(height: 2),
-                          Text(
-                            personalProfile == null
-                                ? 'Tap to set up your Lightning Address'
-                                : (personalProfile!.isLud16ReservedPendingBackup
-                                    ? 'Reserved · Backup to activate'
-                                    : (personalProfile!.isLud16Active
-                                        ? 'Active'
-                                        : 'Tap to claim your Lightning Address')),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w700,
-                              color: personalProfile
-                                          ?.isLud16ReservedPendingBackup ==
-                                      true
-                                  ? KijijiTokens.statusCaution
-                                  : KijijiTokens.statusPositive,
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Directionality(
+                                  textDirection: TextDirection.ltr,
+                                  child: Text(
+                                    hasLud16
+                                        ? activeLud16
+                                        : 'Claim Lightning Address',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w800,
+                                      fontFamily: 'monospace',
+                                      color: KijijiTokens.inkPrimary,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  personalProfile == null
+                                      ? 'Tap to set up your Lightning Address'
+                                      : (personalProfile!
+                                              .isLud16ReservedPendingBackup
+                                          ? 'Reserved · Backup to activate'
+                                          : (personalProfile!.isLud16Active
+                                              ? 'Active'
+                                              : 'Tap to claim your Lightning Address')),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: personalProfile
+                                                ?.isLud16ReservedPendingBackup ==
+                                            true
+                                        ? KijijiTokens.statusCaution
+                                        : KijijiTokens.statusPositive,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
+                          if (!hasLud16)
+                            const KijijiStiftIcon(
+                              StiftIconId.chevronRight,
+                              size: 18,
+                              color: KijijiTokens.inkMuted,
+                            ),
                         ],
                       ),
                     ),
-                    const KijijiStiftIcon(
-                      StiftIconId.chevronRight,
-                      size: 18,
-                      color: KijijiTokens.inkMuted,
-                    ),
-                  ],
+                  ),
                 ),
-              ),
+                if (hasLud16) ...<Widget>[
+                  IconButton(
+                    key: const Key('wallet_lud16_copy_btn'),
+                    tooltip: 'Copy Lightning Address',
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
+                    ),
+                    padding: EdgeInsets.zero,
+                    icon: const KijijiStiftIcon(
+                      StiftIconId.copy,
+                      size: 18,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: activeLud16))
+                          .ignore();
+                      onCopyLud16?.call(activeLud16);
+                    },
+                  ),
+                  IconButton(
+                    key: const Key('wallet_lud16_qr_btn'),
+                    tooltip: 'Show Lightning QR',
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
+                    ),
+                    padding: EdgeInsets.zero,
+                    icon: const KijijiStiftIcon(
+                      StiftIconId.qrCode,
+                      size: 18,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                    onPressed: onOpenReceive,
+                  ),
+                  const SizedBox(width: 4),
+                ],
+              ],
             ),
           ),
           const SizedBox(height: 10),
@@ -407,106 +457,119 @@ class WalletTabBody extends StatelessWidget {
             return Padding(
               padding: const EdgeInsets.only(bottom: 10),
               child: BorderlessCard(
-                key: Key('wallet_activity_${tx.id}'),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 12,
-                ),
-                child: Row(
-                  children: <Widget>[
-                    Container(
-                      width: 38,
-                      height: 38,
-                      decoration: BoxDecoration(
-                        color: leadingBg,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: KijijiStiftIcon(
-                        leadingIcon,
-                        size: 18,
-                        color: leadingFg,
-                      ),
+                padding: EdgeInsets.zero,
+                child: InkWell(
+                  key: Key('wallet_activity_${tx.id}'),
+                  onTap: onSelectActivity != null
+                      ? () => onSelectActivity!(tx)
+                      : null,
+                  borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
                     ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text(
-                            tx.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w800,
-                              color: KijijiTokens.inkPrimary,
-                            ),
+                    child: Row(
+                      children: <Widget>[
+                        Container(
+                          width: 38,
+                          height: 38,
+                          decoration: BoxDecoration(
+                            color: leadingBg,
+                            borderRadius: BorderRadius.circular(12),
                           ),
-                          Text(
-                            '${tx.counterparty} · ${tx.timestampLabel}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: KijijiTokens.inkSecondary,
-                            ),
+                          child: KijijiStiftIcon(
+                            leadingIcon,
+                            size: 18,
+                            color: leadingFg,
                           ),
-                          const SizedBox(height: 5),
-                          Container(
-                            key: Key('wallet_activity_status_${tx.id}'),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: badge.bg,
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                KijijiStiftIcon(
-                                  badge.icon,
-                                  size: 12,
-                                  color: badge.fg,
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(
+                                tx.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w800,
+                                  color: KijijiTokens.inkPrimary,
                                 ),
-                                const SizedBox(width: 4),
-                                Flexible(
-                                  child: Text(
-                                    badge.label,
-                                    maxLines: 1,
-                                    softWrap: false,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w800,
-                                      color: badge.fg,
-                                    ),
+                              ),
+                              Text(
+                                '${tx.counterparty} · ${tx.timestampLabel}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: KijijiTokens.inkSecondary,
+                                ),
+                              ),
+                              // Minimal Activity Badges (`ARCH-M2S3-001` §4.2):
+                              // Omit noisy `Settled` pill; render crisp badges ONLY for Pending Verification & Failed!
+                              if (!badge.isSettled) ...<Widget>[
+                                const SizedBox(height: 5),
+                                Container(
+                                  key: Key('wallet_activity_status_${tx.id}'),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: badge.bg,
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      KijijiStiftIcon(
+                                        badge.icon,
+                                        size: 12,
+                                        color: badge.fg,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Flexible(
+                                        child: Text(
+                                          badge.label,
+                                          maxLines: 1,
+                                          softWrap: false,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w800,
+                                            color: badge.fg,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ],
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Directionality(
+                          textDirection: TextDirection.ltr,
+                          child: Text(
+                            '${tx.isIncoming ? '+' : '-'}${formatGroupedInt(tx.amountSats)} sats',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                              color: amountColor,
+                              decoration: badge.isFailed
+                                  ? TextDecoration.lineThrough
+                                  : null,
+                              fontFeatures: KijijiTokens.tabularFigures,
                             ),
                           ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Directionality(
-                      textDirection: TextDirection.ltr,
-                      child: Text(
-                        '${tx.isIncoming ? '+' : '-'}${formatGroupedInt(tx.amountSats)} sats',
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w800,
-                          color: amountColor,
-                          decoration: badge.isFailed
-                              ? TextDecoration.lineThrough
-                              : null,
-                          fontFeatures: KijijiTokens.tabularFigures,
                         ),
-                      ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
               ),
             );

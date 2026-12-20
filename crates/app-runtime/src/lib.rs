@@ -23,6 +23,10 @@ use adapter_relay_sync::http_client::{
     detect_image_magic_mime, sha256_hex, validate_blossom_origin_for_https,
     validate_http_header_value_strict, validate_relay_origin_for_https,
 };
+#[cfg(feature = "live-spark-sdk")]
+use adapter_wallet_spark::live_spark::{
+    LiveSparkConfig, LiveSparkNetwork, LiveSparkWalletAdapter,
+};
 use adapter_wallet_spark::lnurl_http::{
     fetch_lnurl_callback_invoice, fetch_lnurl_pay_metadata, PinnedLnurlHttpsClient,
 };
@@ -36,38 +40,45 @@ use core_custody::{
     NIP49_MIN_EXPORT_LOG_N,
 };
 use core_ports::{
-    AdmissionPort, ClockPort, EntropyPort, LnurlHttpClientPort, LocalPersistencePort,
-    MerchantDelegationPort, PaymentReceipt, SignerAndKeyCustodyPort, WalletPaymentPort,
+    AdmissionPort, ClockPort, EntropyPort, ExchangeRateSnapshot, LnurlHttpClientPort,
+    LocalPersistencePort, MerchantDelegationPort, PaymentReceipt, SignerAndKeyCustodyPort,
+    WalletPaymentPort,
 };
 use core_protocol_engine::{
     classroom::reject_raw_html_or_script,
     commerce::{
-        canonicalize_lnurl_recipient, classify_and_hash_payout_target_v1,
+        canonicalize_lnurl_recipient, classify_and_hash_payout_target_for_network,
+        classify_rate_freshness, classify_smart_send_target, convert_sats_to_fiat_minor,
         decode_and_verify_payout_pin_record, evaluate_customer_payout_pin,
-        is_timestamp_within_72h_or_future, validate_market_listing_30402, MerchantPayoutPinRecord,
-        PayoutPinDecision, PayoutTargetClass, StoredPayoutPinState, NS_MERCHANT_PAYOUT_PINS,
+        is_timestamp_within_72h_or_future, validate_market_listing_30402,
+        validate_quick_zap_default_sats, MerchantPayoutPinRecord, PayoutPinDecision,
+        PayoutTargetClass, StoredPayoutPinState, NS_MERCHANT_PAYOUT_PINS,
     },
     directory_and_gps::{enforce_zero_gps_on_event, parse_and_validate_bare_https_origin},
     handles_and_profiles::{
         has_forbidden_control_or_bidi, is_canonical_hex64, resolve_effective_lnurl_domain,
-        validate_lud16_format, validate_profile_metadata, validate_public_https_url,
+        resolve_optional_community_alias_domain, validate_lud16_format, validate_profile_metadata,
+        validate_public_https_url,
     },
     moderation_and_blossom::assert_reporter_blind_wire_json,
     nip42::canonicalize_wss_relay_url,
     nip57::{
-        is_zappable_addressable_kind, parse_addressable_coord, parse_bolt11_for_nip57,
-        validate_local_zap_request_9734, validate_public_wss_relay_url,
-        validate_public_zap_request_9734, KIND_ZAP_REQUEST, MAX_BOLT11_AMOUNT_SATS,
-        MAX_PUBLIC_ZAP_RELAYS, MAX_ZAP_COMMENT_CHARS,
+        is_valid_local_zap_receipt_wrapper, is_zappable_addressable_kind, parse_addressable_coord,
+        parse_bolt11_for_nip57, validate_local_zap_request_9734, validate_public_wss_relay_url,
+        validate_public_zap_request_9734, KIND_ZAP_RECEIPT, KIND_ZAP_REQUEST,
+        MAX_BOLT11_AMOUNT_SATS, MAX_PUBLIC_ZAP_RELAYS, MAX_ZAP_COMMENT_CHARS,
     },
+    receipt::format_escpos_receipt,
     scope_firewall::validate_outbound_scope,
     ssrf::is_valid_public_fqdn,
 };
 use core_redaction::contains_gps_pattern;
 use core_types::{
-    CommunityLnurlMode, CommunityRole, DirectoryCard7Fields, DomainError, ErrorCode,
-    LightningAddressState, MediaClass, NostrEventEnvelope, NostrProfileMetadata, PaymentStatus,
-    ProfileSlot, RelayScope, ReportCategory, WalletBackupState, DEFAULT_FALLBACK_LNURL_DOMAIN,
+    ActiveLightningAddressSource, BitcoinNetwork, CommunityLnurlMode, CommunityRole,
+    DirectoryCard7Fields, DomainError, ErrorCode, LightningAddressState, MediaClass,
+    NostrEventEnvelope, NostrProfileMetadata, PaymentStatus, ProfileSlot, RateFreshnessBand,
+    ReceiptDocument, RelayScope, ReportCategory, WalletBackupState, ALLOWED_FIAT_PREFERENCES,
+    DEFAULT_FALLBACK_LNURL_DOMAIN, DEFAULT_PLATFORM_LNURL_DOMAIN,
     MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS, PAYMENT_DUPLICATE_WINDOW_SECONDS,
     WALLET_BACKUP_QUIZ_WORDS,
 };
@@ -86,9 +97,11 @@ use outbox::{
     MAX_FEED_EVENTS_IN_RAM,
 };
 use queries::{
-    build_home_snapshot, build_wallet_snapshot, CityWeatherCode, CommunityStateDto,
-    HomeSnapshotDto, MarketListingDto, PrivateDmRecordDto, ProfileSlotSnapshotDto,
-    ProfileStateSnapshotDto, SyncedProfileSnapshotDto, WalletSnapshotDto,
+    build_home_snapshot, build_wallet_snapshot, compute_rate_delta_bps, AgendaDayDto,
+    AgendaEventSummaryDto, CityWeatherCode, CommunityStateDto, HomeSnapshotDto, HomeTileDto,
+    HomeTilesSnapshotDto, MarketListingDto, PersistedWalletPrefsDto, PrivateDmRecordDto,
+    ProfileSlotSnapshotDto, ProfileStateSnapshotDto, RateHistoryPointDto, SyncedProfileSnapshotDto,
+    UnreadDmSenderSummaryDto, WalletSnapshotDto,
 };
 use security::{
     RuntimeSecurityBoundary, RuntimeWebAuthMode, SqlitePersistenceStore, NS_APP_STATE,
@@ -137,6 +150,11 @@ const MAX_SYNCED_PROFILES_IN_RAM: usize = 512;
 const MAX_SYNCED_PROFILE_JSON_BYTES: usize = 16_384;
 const APP_STATE_KEY_COMMUNITIES: &str = "communities_v1";
 const APP_STATE_KEY_PROFILES: &str = "profiles_v1";
+const APP_STATE_KEY_WALLET_PREFS: &str = "wallet_prefs_v1";
+const APP_STATE_KEY_RATE_HISTORY: &str = "rate_history_v1";
+const APP_STATE_KEY_FIAT_RATES_CACHE: &str = "fiat_rates_cache_v1";
+const RATE_HISTORY_MAX_POINTS: usize = 24;
+const RATE_HISTORY_MIN_CADENCE_SECS: i64 = 300;
 
 /// Default RAM-only volatile `LocalPersistencePort` (strictly used on Web `DAG-04` and default constructors).
 #[derive(Default)]
@@ -422,6 +440,8 @@ pub enum RuntimeCommand {
     },
     CreateReceiveInvoice {
         amount_sats: u64,
+        #[serde(default)]
+        slot: ProfileSlot,
     },
     ExecuteSendPayment {
         idempotency_key: String,
@@ -435,6 +455,10 @@ pub enum RuntimeCommand {
         confirmed_target_sha256: Option<String>,
         #[serde(default)]
         relay_payout_target_updated_at_unix: Option<i64>,
+        #[serde(default)]
+        slot: ProfileSlot,
+        #[serde(default)]
+        confirmed_shop_wallet: bool,
     },
     /// Signed NIP-57 Zap execution (`SEC-P4S5-CODE-06` (a), `LIGHTNING_ADDRESS_AND_NIP57_ZAPS.md` §5).
     SendNip57Zap {
@@ -465,6 +489,8 @@ pub enum RuntimeCommand {
     },
     ReconcilePendingPayment {
         idempotency_key: String,
+        #[serde(default)]
+        slot: ProfileSlot,
     },
     UnlockSpendPin {
         pin: RedactedPin,
@@ -611,6 +637,49 @@ pub enum RuntimeCommand {
         #[serde(default)]
         blossom_url: Option<String>,
     },
+    // Milestone 2 · Slice M2.3 Commands (`ARCH-M2S3-001` §6.2 — 0 new C-ABI exports!)
+    SetActiveWalletSlot {
+        slot: ProfileSlot,
+    },
+    QueryWalletSlotSnapshot {
+        slot: ProfileSlot,
+    },
+    QueryHomeTiles,
+    RefreshFiatRates,
+    ConfigureFiatPreferences {
+        #[serde(default)]
+        preferred_currency: Option<String>,
+    },
+    ConfigureQuickZapDefault {
+        amount_sats: u64,
+    },
+    ClassifyPaymentTarget {
+        target: String,
+    },
+    CreateReceiveAddress {
+        #[serde(default)]
+        slot: ProfileSlot,
+        rail: String,
+    },
+    ClaimCommunityLnurlAlias {
+        #[serde(default)]
+        slot: ProfileSlot,
+        handle: String,
+        #[serde(default)]
+        set_active: bool,
+    },
+    SelectActiveLightningAddress {
+        #[serde(default)]
+        slot: ProfileSlot,
+        source: ActiveLightningAddressSource,
+    },
+    FormatEscposReceipt {
+        receipt: ReceiptDocument,
+    },
+    DrainReceivedZapReceipts {
+        #[serde(default)]
+        slot: ProfileSlot,
+    },
     LockAndWipeSession,
 }
 
@@ -631,9 +700,10 @@ impl fmt::Debug for RuntimeCommand {
                 .debug_struct("RequestSendPayment")
                 .field("amount_sats", amount_sats)
                 .finish(),
-            Self::CreateReceiveInvoice { amount_sats } => f
+            Self::CreateReceiveInvoice { amount_sats, slot } => f
                 .debug_struct("CreateReceiveInvoice")
                 .field("amount_sats", amount_sats)
+                .field("slot", slot)
                 .finish(),
             Self::ExecuteSendPayment {
                 idempotency_key,
@@ -641,6 +711,8 @@ impl fmt::Debug for RuntimeCommand {
                 merchant_pubkey,
                 confirmed_target_sha256,
                 relay_payout_target_updated_at_unix,
+                slot,
+                confirmed_shop_wallet,
                 ..
             } => f
                 .debug_struct("ExecuteSendPayment")
@@ -648,6 +720,8 @@ impl fmt::Debug for RuntimeCommand {
                 .field("target", &"<REDACTED_TARGET>")
                 .field("amount_sats", amount_sats)
                 .field("label", &"<REDACTED_LABEL>")
+                .field("slot", slot)
+                .field("confirmed_shop_wallet", confirmed_shop_wallet)
                 .field(
                     "merchant_pubkey",
                     &merchant_pubkey.as_ref().map(|_| "<REDACTED_PUBKEY>"),
@@ -692,9 +766,13 @@ impl fmt::Debug for RuntimeCommand {
                     &confirmed_target_sha256.is_some(),
                 )
                 .finish(),
-            Self::ReconcilePendingPayment { idempotency_key } => f
+            Self::ReconcilePendingPayment {
+                idempotency_key,
+                slot,
+            } => f
                 .debug_struct("ReconcilePendingPayment")
                 .field("idempotency_key", idempotency_key)
+                .field("slot", slot)
                 .finish(),
             Self::UnlockSpendPin { pin } => f
                 .debug_struct("UnlockSpendPin")
@@ -857,6 +935,54 @@ impl fmt::Debug for RuntimeCommand {
                 .field("sha256", sha256)
                 .field("storage_class", storage_class)
                 .field("has_blossom_url", &blossom_url.is_some())
+                .finish(),
+            Self::SetActiveWalletSlot { slot } => f
+                .debug_struct("SetActiveWalletSlot")
+                .field("slot", slot)
+                .finish(),
+            Self::QueryWalletSlotSnapshot { slot } => f
+                .debug_struct("QueryWalletSlotSnapshot")
+                .field("slot", slot)
+                .finish(),
+            Self::QueryHomeTiles => f.write_str("QueryHomeTiles"),
+            Self::RefreshFiatRates => f.write_str("RefreshFiatRates"),
+            Self::ConfigureFiatPreferences { preferred_currency } => f
+                .debug_struct("ConfigureFiatPreferences")
+                .field("preferred_currency", preferred_currency)
+                .finish(),
+            Self::ConfigureQuickZapDefault { amount_sats } => f
+                .debug_struct("ConfigureQuickZapDefault")
+                .field("amount_sats", amount_sats)
+                .finish(),
+            Self::ClassifyPaymentTarget { .. } => f
+                .debug_struct("ClassifyPaymentTarget")
+                .field("target", &"<REDACTED_TARGET>")
+                .finish(),
+            Self::CreateReceiveAddress { slot, rail } => f
+                .debug_struct("CreateReceiveAddress")
+                .field("slot", slot)
+                .field("rail", rail)
+                .finish(),
+            Self::ClaimCommunityLnurlAlias {
+                slot, set_active, ..
+            } => f
+                .debug_struct("ClaimCommunityLnurlAlias")
+                .field("slot", slot)
+                .field("handle", &"<REDACTED_HANDLE>")
+                .field("set_active", set_active)
+                .finish(),
+            Self::SelectActiveLightningAddress { slot, source } => f
+                .debug_struct("SelectActiveLightningAddress")
+                .field("slot", slot)
+                .field("source", source)
+                .finish(),
+            Self::FormatEscposReceipt { .. } => f
+                .debug_struct("FormatEscposReceipt")
+                .field("receipt", &"<REDACTED_RECEIPT>")
+                .finish(),
+            Self::DrainReceivedZapReceipts { slot } => f
+                .debug_struct("DrainReceivedZapReceipts")
+                .field("slot", slot)
                 .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
@@ -1235,6 +1361,12 @@ pub struct AppRuntime {
     security: Arc<RuntimeSecurityBoundary>,
     wallet: SparkWalletAdapter,
     shop_wallet: SparkWalletAdapter,
+    #[cfg(feature = "live-spark-sdk")]
+    live_personal_spark: RwLock<Option<Arc<LiveSparkWalletAdapter>>>,
+    #[cfg(feature = "live-spark-sdk")]
+    live_shop_spark: RwLock<Option<Arc<LiveSparkWalletAdapter>>>,
+    #[cfg(feature = "live-spark-sdk")]
+    live_spark_connected: AtomicBool,
     admission: AdmissionAdapter,
     merchant_delegation: MerchantDelegationAdapter,
     persistence: RwLock<Arc<dyn LocalPersistencePort>>,
@@ -1259,6 +1391,9 @@ pub struct AppRuntime {
     communities: Mutex<CommunityRegistryState>,
     profiles: Mutex<VolatileProfileStore>,
     private_dms: Mutex<Vec<PrivateDmRecordDto>>,
+    wallet_prefs: Mutex<PersistedWalletPrefsDto>,
+    fiat_rates_cache: Mutex<BTreeMap<String, ExchangeRateSnapshot>>,
+    rate_history: Mutex<BTreeMap<String, Vec<RateHistoryPointDto>>>,
     entropy: Arc<dyn EntropyPort>,
     rate_fetched_at_unix: i64,
 }
@@ -1357,6 +1492,12 @@ impl AppRuntime {
             security: Arc::new(RuntimeSecurityBoundary::new(is_web_surface, clock)),
             wallet: SparkWalletAdapter::new(0),
             shop_wallet: SparkWalletAdapter::new(0),
+            #[cfg(feature = "live-spark-sdk")]
+            live_personal_spark: RwLock::new(None),
+            #[cfg(feature = "live-spark-sdk")]
+            live_shop_spark: RwLock::new(None),
+            #[cfg(feature = "live-spark-sdk")]
+            live_spark_connected: AtomicBool::new(false),
             admission,
             merchant_delegation: MerchantDelegationAdapter::new(entropy.clone()),
             persistence: RwLock::new(effective_persistence),
@@ -1381,6 +1522,9 @@ impl AppRuntime {
             communities: Mutex::new(initial_communities),
             profiles: Mutex::new(VolatileProfileStore::default()),
             private_dms: Mutex::new(Vec::new()),
+            wallet_prefs: Mutex::new(PersistedWalletPrefsDto::default()),
+            fiat_rates_cache: Mutex::new(BTreeMap::new()),
+            rate_history: Mutex::new(BTreeMap::new()),
             entropy,
             rate_fetched_at_unix,
         }
@@ -2138,6 +2282,51 @@ impl AppRuntime {
             None => None,
         };
 
+        let hydrated_wallet_prefs = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_WALLET_PREFS)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedWalletPrefsDto =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted wallet_prefs_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        let hydrated_rate_history = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_RATE_HISTORY)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: BTreeMap<String, Vec<RateHistoryPointDto>> =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted rate_history_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        let hydrated_fiat_rates = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_FIAT_RATES_CACHE)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: BTreeMap<String, ExchangeRateSnapshot> =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted fiat_rates_cache_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
         let canon_root = std::fs::canonicalize(storage_root_dir).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                 .with_detail("failed to canonicalize storage root directory")
@@ -2252,6 +2441,27 @@ impl AppRuntime {
             pub_guard.relay_urls = clean_relays;
         }
 
+        if let Some(prefs) = hydrated_wallet_prefs {
+            let mut prefs_guard = self.wallet_prefs.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            *prefs_guard = prefs;
+        }
+
+        if let Some(history) = hydrated_rate_history {
+            let mut hist_guard = self.rate_history.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            *hist_guard = history;
+        }
+
+        if let Some(rates) = hydrated_fiat_rates {
+            let mut rates_guard = self.fiat_rates_cache.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            *rates_guard = rates;
+        }
+
         // SEC-M22-SPEC-03: Unconditionally purge Class B-1 private cache & staging leftovers on cold start!
         purge_private_media_b1_and_staging(&canon_root);
         {
@@ -2302,6 +2512,8 @@ impl AppRuntime {
         self.security.lock_and_wipe_session();
         self.wallet.wipe_session_state();
         self.shop_wallet.wipe_session_state();
+        #[cfg(feature = "live-spark-sdk")]
+        self.wipe_live_spark_slots();
         self.admission.wipe_session_state();
         self.merchant_delegation.wipe_session_state();
         self.wipe_pending_payout_confirmations();
@@ -2309,6 +2521,28 @@ impl AppRuntime {
         self.wipe_townsquare_feed();
         self.wipe_market_listings();
         self.wipe_profiles_and_dms();
+
+        {
+            let mut prefs = self
+                .wallet_prefs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *prefs = PersistedWalletPrefsDto::default();
+        }
+        {
+            let mut rates = self
+                .fiat_rates_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rates.clear();
+        }
+        {
+            let mut hist = self
+                .rate_history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hist.clear();
+        }
 
         // Wipe volatile RAM outbox/cursors/public_relays/sync status while keeping encrypted SQLite rows safe on disk!
         {
@@ -2646,6 +2880,10 @@ impl AppRuntime {
             .verify_shop_backup_quiz(word_indices, user_words, trace_id)?;
         self.persist_vault_slot_if_configured(ProfileSlot::Shop, trace_id)?;
         if state == WalletBackupState::Active {
+            #[cfg(feature = "live-spark-sdk")]
+            if let Some(live) = self.live_spark_for_slot(ProfileSlot::Shop) {
+                live.set_backup_state(WalletBackupState::Active);
+            }
             let now = self.security.now_unix();
             let promoted = self.shop_wallet.promote_reserved_handles_on_backup_active(now);
             if !promoted.is_empty() {
@@ -2707,6 +2945,10 @@ impl AppRuntime {
             .verify_wallet_backup_quiz(word_indices, user_words, trace_id)?;
         self.persist_vault_slot_if_configured(ProfileSlot::Personal, trace_id)?;
         if state == WalletBackupState::Active {
+            #[cfg(feature = "live-spark-sdk")]
+            if let Some(live) = self.live_spark_for_slot(ProfileSlot::Personal) {
+                live.set_backup_state(WalletBackupState::Active);
+            }
             let now = self.security.now_unix();
             let promoted = self.wallet.promote_reserved_handles_on_backup_active(now);
             if !promoted.is_empty() {
@@ -2779,19 +3021,23 @@ impl AppRuntime {
             })
             .unwrap_or_default();
 
+        let optional_community_alias_domain =
+            Self::community_optional_alias_domain(&active_community);
         ProfileStateSnapshotDto {
             personal_profile,
             shop_profile,
             active_community,
             communities,
             synced_profiles,
+            platform_lnurl_domain: DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+            optional_community_alias_domain,
         }
     }
 
     fn build_profile_slot_snapshot(
         &self,
         slot: ProfileSlot,
-        active_community: &CommunityStateDto,
+        _active_community: &CommunityStateDto,
         now_unix: i64,
     ) -> ProfileSlotSnapshotDto {
         let pubkey_hex64 = match slot {
@@ -2807,42 +3053,61 @@ impl AppRuntime {
             .and_then(|g| g.by_slot.get(&slot).cloned())
             .unwrap_or_default();
 
-        let (handle, domain, lud16, reserved_lud16, address_state, address_rail_mode, changed_at) =
-            match bound {
-                Some(rec) => {
-                    let is_active = matches!(
-                        rec.state,
-                        LightningAddressState::ActiveSparkBound
-                            | LightningAddressState::ActiveByoOverride
-                    );
-                    (
-                        if rec.handle.is_empty() {
-                            None
-                        } else {
-                            Some(rec.handle)
-                        },
-                        rec.domain,
-                        if is_active { Some(rec.lud16.clone()) } else { None },
-                        if rec.state == LightningAddressState::ReservedPendingBackup {
-                            Some(rec.lud16)
-                        } else {
-                            None
-                        },
-                        rec.state,
-                        rec.address_rail_mode,
-                        rec.payout_target_changed_at_unix,
-                    )
-                }
-                None => (
-                    None,
-                    active_community.lnurl_domain.clone(),
-                    None,
-                    None,
-                    LightningAddressState::Unclaimed,
-                    active_community.address_rail_mode,
-                    None,
-                ),
-            };
+        let (
+            handle,
+            domain,
+            lud16,
+            reserved_lud16,
+            address_state,
+            address_rail_mode,
+            changed_at,
+            permanent_lud16,
+            community_alias_lud16,
+            active_address_source,
+            fallback_notice,
+        ) = match bound {
+            Some(rec) => {
+                let is_active = matches!(
+                    rec.state,
+                    LightningAddressState::ActiveSparkBound
+                        | LightningAddressState::ActiveByoOverride
+                );
+                (
+                    if rec.handle.is_empty() {
+                        None
+                    } else {
+                        Some(rec.handle)
+                    },
+                    rec.domain,
+                    if is_active { Some(rec.lud16.clone()) } else { None },
+                    if rec.state == LightningAddressState::ReservedPendingBackup {
+                        Some(rec.lud16)
+                    } else {
+                        None
+                    },
+                    rec.state,
+                    rec.address_rail_mode,
+                    rec.payout_target_changed_at_unix,
+                    rec.permanent_lud16,
+                    rec.community_alias_lud16,
+                    rec.active_address_source,
+                    rec.fallback_notice,
+                )
+            }
+            None => (
+                None,
+                DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+                None,
+                None,
+                LightningAddressState::Unclaimed,
+                CommunityLnurlMode::SharedFallbackDomain,
+                None,
+                None,
+                None,
+                ActiveLightningAddressSource::PermanentKijiji,
+                None,
+            ),
+        };
 
         let payout_target_changed_recently = changed_at.is_some_and(|ts| {
             let age = now_unix.saturating_sub(ts);
@@ -2899,6 +3164,10 @@ impl AppRuntime {
             linked_owner_pubkey,
             metadata,
             signed_event,
+            permanent_lud16,
+            community_alias_lud16,
+            active_address_source,
+            fallback_notice,
         }
     }
 
@@ -3020,7 +3289,33 @@ impl AppRuntime {
             updated
         };
         self.persist_communities_state_if_configured(trace_id)?;
+        self.apply_automatic_safe_fallback_for_active_community(trace_id);
         Ok(updated)
+    }
+
+    /// Returns the active Bitcoin network (`Regtest` under opt-in `live-spark-sdk`, `Mainnet` otherwise).
+    #[must_use]
+    pub const fn active_bitcoin_network(&self) -> BitcoinNetwork {
+        #[cfg(feature = "live-spark-sdk")]
+        {
+            BitcoinNetwork::Regtest
+        }
+        #[cfg(not(feature = "live-spark-sdk"))]
+        {
+            BitcoinNetwork::Mainnet
+        }
+    }
+
+    fn community_optional_alias_domain(comm: &CommunityStateDto) -> Option<String> {
+        let dom = comm.lnurl_domain.trim().to_ascii_lowercase();
+        if comm.address_rail_mode != CommunityLnurlMode::SharedFallbackDomain
+            && is_valid_public_fqdn(&dom)
+            && !dom.eq_ignore_ascii_case(DEFAULT_PLATFORM_LNURL_DOMAIN)
+        {
+            Some(dom)
+        } else {
+            None
+        }
     }
 
     /// Projects a read-only Wallet Snapshot DTO for `ProfileSlot::Personal` with strictly Zero-GPS
@@ -3038,19 +3333,95 @@ impl AppRuntime {
             .lock()
             .map(|g| g.active())
             .unwrap_or_else(|_| self.default_communities_state().active());
+        let now = self.security.now_unix();
+        let prefs = self
+            .wallet_prefs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let (fiat_currency, fiat_display_suppressed_by_user) = match prefs.preferred_currency.as_deref() {
+            Some("SATS_ONLY") => ("SATS_ONLY".to_string(), true),
+            Some(ccy) => (ccy.to_string(), false),
+            None => (active_comm.fiat_currency.clone(), false),
+        };
+        let (sats_per_fiat_major_x100, rate_fetched_at_unix) =
+            self.resolve_cached_rate_for_currency(&fiat_currency);
+        let rate_freshness = classify_rate_freshness(rate_fetched_at_unix, now);
+        let history = self
+            .rate_history
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&fiat_currency).cloned())
+            .unwrap_or_default();
+        let rate_delta_bps =
+            compute_rate_delta_bps(&history, rate_freshness, fiat_display_suppressed_by_user);
+
         let wallet = self.wallet_for_slot(slot);
-        build_wallet_snapshot(
+        let (balance_sats, available_balance_sats, activities, live_spark_connected) = {
+            #[cfg(feature = "live-spark-sdk")]
+            {
+                let connected = self.live_spark_connected.load(Ordering::SeqCst);
+                if let Some(live) = self.live_spark_for_slot(slot) {
+                    if let Ok(live_snap) = live.sync_balance_and_payments("q-wallet-live") {
+                        (
+                            live_snap.balance_sats,
+                            live_snap.available_balance_sats,
+                            live_snap.activities,
+                            true,
+                        )
+                    } else {
+                        (
+                            wallet.balance_sats(),
+                            wallet.available_balance_sats(),
+                            wallet.activities(),
+                            connected,
+                        )
+                    }
+                } else {
+                    (
+                        wallet.balance_sats(),
+                        wallet.available_balance_sats(),
+                        wallet.activities(),
+                        connected,
+                    )
+                }
+            }
+            #[cfg(not(feature = "live-spark-sdk"))]
+            {
+                (
+                    wallet.balance_sats(),
+                    wallet.available_balance_sats(),
+                    wallet.activities(),
+                    false,
+                )
+            }
+        };
+
+        let mut dto = build_wallet_snapshot(
             self.security.slot_backup_state(slot),
-            wallet.balance_sats(),
-            wallet.available_balance_sats(),
-            &active_comm.fiat_currency,
-            DEFAULT_SATS_PER_FIAT_MAJOR_X100,
-            self.rate_fetched_at_unix,
-            self.security.now_unix(),
+            balance_sats,
+            available_balance_sats,
+            &fiat_currency,
+            sats_per_fiat_major_x100,
+            rate_fetched_at_unix,
+            now,
             &active_comm.name,
             active_comm.city_weather_code,
-            wallet.activities(),
-        )
+            activities,
+        );
+        dto.slot = slot;
+        dto.platform_lnurl_domain = DEFAULT_PLATFORM_LNURL_DOMAIN.to_string();
+        dto.bitcoin_network = self.active_bitcoin_network();
+        dto.live_spark_enabled = cfg!(feature = "live-spark-sdk");
+        dto.live_spark_connected = live_spark_connected;
+        dto.fiat_display_suppressed_by_user = fiat_display_suppressed_by_user;
+        dto.preferred_currency_override = prefs.preferred_currency;
+        dto.quick_zap_default_sats = prefs.quick_zap_default_sats;
+        dto.rate_history = history;
+        dto.rate_delta_bps = rate_delta_bps;
+        dto.has_shop_vault = self.security.has_loaded_shop_vault();
+        dto.active_wallet_slot = prefs.active_wallet_slot;
+        dto
     }
 
     /// Executes a typed FFI command and returns a structured result with canonical `ErrorCode`.
@@ -3080,14 +3451,9 @@ impl AppRuntime {
                 .security
                 .guard_wallet_send(amount_sats, trace_id)
                 .map(|()| format!("send-allowed-{amount_sats}")),
-            RuntimeCommand::CreateReceiveInvoice { amount_sats } => self
-                .security
-                .guard_wallet_receive(amount_sats, trace_id)
-                .and_then(|()| {
-                    self.wallet
-                        .create_receive_invoice(amount_sats, self.security.now_unix())
-                        .map_err(|err| stamp_trace(err, trace_id))
-                }),
+            RuntimeCommand::CreateReceiveInvoice { amount_sats, slot } => {
+                self.create_receive_invoice_for_slot_inner(slot, amount_sats, trace_id)
+            }
             RuntimeCommand::ExecuteSendPayment {
                 idempotency_key,
                 mut target,
@@ -3096,8 +3462,12 @@ impl AppRuntime {
                 merchant_pubkey,
                 mut confirmed_target_sha256,
                 relay_payout_target_updated_at_unix,
+                slot,
+                confirmed_shop_wallet,
             } => {
                 let outcome = self.execute_send_payment_inner(
+                    slot,
+                    confirmed_shop_wallet,
                     &idempotency_key,
                     &target,
                     amount_sats,
@@ -3154,16 +3524,10 @@ impl AppRuntime {
                 }
                 outcome
             }
-            RuntimeCommand::ReconcilePendingPayment { idempotency_key } => self
-                .security
-                .guard_wallet_native_active(trace_id)
-                .and_then(|()| {
-                    let receipt = self
-                        .wallet
-                        .reconcile_pending_payment(&idempotency_key)
-                        .map_err(|err| stamp_trace(err, trace_id))?;
-                    encode_receipt(&receipt, trace_id)
-                }),
+            RuntimeCommand::ReconcilePendingPayment {
+                idempotency_key,
+                slot,
+            } => self.reconcile_pending_payment_for_slot_inner(slot, &idempotency_key, trace_id),
             RuntimeCommand::UnlockSpendPin { pin } => {
                 let res = self.security.unlock_spend_pin(pin.as_str(), trace_id);
                 // SEC-M21-02 / QA-M21-02: durably persist incremented failed_pin_attempts & pin_locked_until
@@ -3493,6 +3857,47 @@ impl AppRuntime {
                 blossom_url.as_deref(),
                 trace_id,
             ),
+            RuntimeCommand::SetActiveWalletSlot { slot } => {
+                self.set_active_wallet_slot_inner(slot, trace_id)
+            }
+            RuntimeCommand::QueryWalletSlotSnapshot { slot } => {
+                self.query_wallet_slot_snapshot_inner(slot, trace_id)
+            }
+            RuntimeCommand::QueryHomeTiles => self.query_home_tiles_inner(trace_id),
+            RuntimeCommand::RefreshFiatRates => self.refresh_fiat_rates_inner(trace_id),
+            RuntimeCommand::ConfigureFiatPreferences { preferred_currency } => {
+                self.configure_fiat_preferences_inner(preferred_currency.as_deref(), trace_id)
+            }
+            RuntimeCommand::ConfigureQuickZapDefault { amount_sats } => {
+                self.configure_quick_zap_default_inner(amount_sats, trace_id)
+            }
+            RuntimeCommand::ClassifyPaymentTarget { mut target } => {
+                let outcome = self.classify_payment_target_inner(&target, trace_id);
+                target.zeroize();
+                outcome
+            }
+            RuntimeCommand::CreateReceiveAddress { slot, rail } => {
+                self.create_receive_address_inner(slot, &rail, trace_id)
+            }
+            RuntimeCommand::ClaimCommunityLnurlAlias {
+                slot,
+                mut handle,
+                set_active,
+            } => {
+                let outcome =
+                    self.claim_community_lnurl_alias_inner(slot, &handle, set_active, trace_id);
+                handle.zeroize();
+                outcome
+            }
+            RuntimeCommand::SelectActiveLightningAddress { slot, source } => {
+                self.select_active_lightning_address_inner(slot, source, trace_id)
+            }
+            RuntimeCommand::FormatEscposReceipt { receipt } => {
+                self.format_escpos_receipt_inner(&receipt, trace_id)
+            }
+            RuntimeCommand::DrainReceivedZapReceipts { slot } => {
+                self.drain_received_zap_receipts_inner(slot, trace_id)
+            }
             RuntimeCommand::LockAndWipeSession => {
                 self.wipe_all_volatile_state();
                 Ok("session-wiped".to_string())
@@ -3675,24 +4080,21 @@ impl AppRuntime {
             )
             .with_detail("Shop vault must be provisioned before reserving or renaming a Shop handle"));
         }
-        let active_comm = self
-            .communities
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .active();
         let backup_state = self.security.slot_backup_state(slot);
         if slot == ProfileSlot::Shop && backup_state == WalletBackupState::Active {
             self.security
                 .guard_slot_spend_pin(ProfileSlot::Shop, trace_id)?;
         }
         let now = self.security.now_unix();
+        // ADR-0006 §8 Amendment 1 (`ARCH-M2S3-001` §1.4): ALWAYS provision the permanent Kijiji
+        // platform address (`<handle>@<DEFAULT_PLATFORM_LNURL_DOMAIN>`) first as default.
         let rec = self
             .wallet_for_slot(slot)
             .reserve_lightning_handle(
                 slot,
                 handle,
-                &active_comm.lnurl_domain,
-                active_comm.address_rail_mode,
+                DEFAULT_PLATFORM_LNURL_DOMAIN,
+                CommunityLnurlMode::SharedFallbackDomain,
                 now,
                 backup_state,
                 trace_id,
@@ -3807,18 +4209,13 @@ impl AppRuntime {
             self.security
                 .guard_slot_spend_pin(ProfileSlot::Shop, trace_id)?;
         }
-        let active_comm = self
-            .communities
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .active();
         let now = self.security.now_unix();
         let rec = self
             .wallet_for_slot(slot)
             .reset_to_community_lightning_address(
                 slot,
-                &active_comm.lnurl_domain,
-                active_comm.address_rail_mode,
+                DEFAULT_PLATFORM_LNURL_DOMAIN,
+                CommunityLnurlMode::SharedFallbackDomain,
                 backup_state,
                 now,
                 trace_id,
@@ -4237,6 +4634,7 @@ impl AppRuntime {
             tr.revoked_or_closed = false;
             tr.last_error_code = None;
         }
+        self.apply_automatic_safe_fallback_for_active_community(trace_id);
         self.persist_communities_state_if_configured(trace_id)?;
 
         serde_json::to_string(&dto).map_err(|_| {
@@ -4275,6 +4673,7 @@ impl AppRuntime {
             tr.revoked_or_closed = false;
             tr.last_error_code = None;
         }
+        self.apply_automatic_safe_fallback_for_active_community(trace_id);
         self.persist_communities_state_if_configured(trace_id)?;
         serde_json::to_string(&found).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -4597,7 +4996,9 @@ impl AppRuntime {
         })?;
         self.ensure_epoch_unchanged(epoch, trace_id)?;
 
-        let (address_rail_mode, lnurl_domain) = resolve_effective_lnurl_domain(&fetched.doc);
+        let (address_rail_mode, lnurl_domain) =
+            resolve_optional_community_alias_domain(&fetched.doc)
+                .unwrap_or_else(|| resolve_effective_lnurl_domain(&fetched.doc));
         let dto = Nip11PreviewResponseDto {
             canonical_wss_url: fetched.canonical_wss_url,
             blossom_url: fetched.canonical_blossom_url,
@@ -4829,7 +5230,9 @@ impl AppRuntime {
         // Re-check session_epoch immediately before mutating any state (`SEC-M22-SPEC-04`)
         self.ensure_epoch_unchanged(epoch, trace_id)?;
 
-        let (address_rail_mode, lnurl_domain) = resolve_effective_lnurl_domain(&fetched.doc);
+        let (address_rail_mode, lnurl_domain) =
+            resolve_optional_community_alias_domain(&fetched.doc)
+                .unwrap_or_else(|| resolve_effective_lnurl_domain(&fetched.doc));
         let card = fetched.doc.circular_economy_profile.directory_card;
         let authoritative_pk = fetched
             .doc
@@ -4876,6 +5279,7 @@ impl AppRuntime {
         // Purge prior community's Class B-1 private cache & synced neighbor profiles BEFORE
         // ingesting the newly joined community's events (`SEC-M22-SPEC-03` / `COND-01` / `SEC-B1-02`).
         self.purge_private_media_if_configured();
+        self.apply_automatic_safe_fallback_for_active_community(trace_id);
 
         let mut synced_event_count: u32 = 0;
         for ev in valid_events {
@@ -5627,6 +6031,8 @@ impl AppRuntime {
     #[allow(clippy::too_many_arguments)]
     fn execute_send_payment_inner(
         &self,
+        slot: ProfileSlot,
+        confirmed_shop_wallet: bool,
         idempotency_key: &str,
         target: &str,
         amount_sats: u64,
@@ -5636,7 +6042,34 @@ impl AppRuntime {
         relay_payout_target_updated_at_unix: Option<i64>,
         trace_id: &str,
     ) -> Result<String, DomainError> {
-        self.security.guard_wallet_send(amount_sats, trace_id)?;
+        match slot {
+            ProfileSlot::Personal => {
+                self.security.guard_wallet_send(amount_sats, trace_id)?;
+            }
+            ProfileSlot::Shop => {
+                if !confirmed_shop_wallet {
+                    return Err(DomainError::new(
+                        ErrorCode::PinLockedCooldown,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail(
+                        "Shop wallet spend requires explicit confirmed_shop_wallet confirmation",
+                    ));
+                }
+                if amount_sats == 0 {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletInvoiceMalformed,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("send amount must be > 0 sats"));
+                }
+                // Unconditionally enforce independent Shop Spend PIN (never PIN-less bypass on Shop!)
+                self.security
+                    .guard_slot_spend_pin(ProfileSlot::Shop, trace_id)?;
+            }
+        }
         if let Some(pk) = merchant_pubkey {
             if !is_canonical_hex64(pk) {
                 return Err(DomainError::new(
@@ -5648,12 +6081,29 @@ impl AppRuntime {
             }
         }
 
-        // Validate Bitcoin-only payment target first so canonical rail/L1/dust errors fire unchanged.
-        let _ = validate_bitcoin_payment_target(target, amount_sats, trace_id)
-            .map_err(|err| stamp_trace(err, trace_id))?;
-
         let now = self.security.now_unix();
-        let classified = classify_and_hash_payout_target_v1(target, trace_id)?;
+        let spend_auth = Zeroizing::new(format!("runtime-spend-auth-{now}"));
+
+        #[cfg(feature = "live-spark-sdk")]
+        let live_adapter = self.ensure_live_spark_connected(slot, trace_id);
+        #[cfg(feature = "live-spark-sdk")]
+        let has_live_adapter = live_adapter.is_some();
+        #[cfg(not(feature = "live-spark-sdk"))]
+        let has_live_adapter = false;
+
+        let effective_network = if has_live_adapter {
+            self.active_bitcoin_network()
+        } else {
+            // Validate Bitcoin-only Mainnet payment target first so canonical rail/L1/dust errors fire unchanged.
+            let _ = validate_bitcoin_payment_target(target, amount_sats, trace_id)
+                .map_err(|err| stamp_trace(err, trace_id))?;
+            BitcoinNetwork::Mainnet
+        };
+
+        // SEC-M23-01 / CR-M23-02: Classify target and enforce 72h customer-side anti-swap pin
+        // strictly BEFORE any live or offline wallet spend dispatch!
+        let classified =
+            classify_and_hash_payout_target_for_network(target, effective_network, trace_id)?;
         let pending_pin = self.verify_merchant_payout_pin_before_spend(
             merchant_pubkey,
             &classified,
@@ -5663,9 +6113,31 @@ impl AppRuntime {
             trace_id,
         )?;
 
-        let spend_auth = Zeroizing::new(format!("runtime-spend-auth-{now}"));
+        #[cfg(feature = "live-spark-sdk")]
+        let receipt = if let Some(live) = live_adapter {
+            live.execute_payment(
+                idempotency_key,
+                target,
+                amount_sats,
+                Some(spend_auth.as_str()),
+                now,
+            )
+            .map_err(|err| stamp_trace(err, trace_id))?
+        } else {
+            self.wallet_for_slot(slot)
+                .execute_payment_with_label(
+                    idempotency_key,
+                    target,
+                    amount_sats,
+                    label,
+                    Some(spend_auth.as_str()),
+                    now,
+                )
+                .map_err(|err| stamp_trace(err, trace_id))?
+        };
+        #[cfg(not(feature = "live-spark-sdk"))]
         let receipt = self
-            .wallet
+            .wallet_for_slot(slot)
             .execute_payment_with_label(
                 idempotency_key,
                 target,
@@ -5684,6 +6156,1013 @@ impl AppRuntime {
         }
 
         encode_receipt(&receipt, trace_id)
+    }
+
+    // =========================================================================
+    // Milestone 2 · Slice M2.3 Live Spark, Primary Rates, Modular Home & Wallet
+    // (`ARCH-M2S3-001` §§1–6)
+    // =========================================================================
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn live_spark_for_slot(&self, slot: ProfileSlot) -> Option<Arc<LiveSparkWalletAdapter>> {
+        let lock = match slot {
+            ProfileSlot::Personal => &self.live_personal_spark,
+            ProfileSlot::Shop => &self.live_shop_spark,
+        };
+        lock.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn ensure_live_spark_connected(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Option<Arc<LiveSparkWalletAdapter>> {
+        if let Some(existing) = self.live_spark_for_slot(slot) {
+            return Some(existing);
+        }
+        if self.security.is_web_surface() {
+            return None;
+        }
+        let root = self.storage_root_dir_opt()?;
+        let vault_rec = self
+            .security
+            .export_persisted_vault_record(slot, trace_id)
+            .ok()??;
+        let mnemonic = Zeroizing::new(vault_rec.wallet_mnemonic_words.join(" "));
+        let backup_state = vault_rec.backup_state;
+        let slot_dir = match slot {
+            ProfileSlot::Personal => "personal",
+            ProfileSlot::Shop => "shop",
+        };
+        let spark_dir = root.join("spark").join(slot_dir);
+        let cfg = LiveSparkConfig::from_env(LiveSparkNetwork::Regtest, spark_dir);
+        match LiveSparkWalletAdapter::connect(cfg, mnemonic, backup_state, trace_id) {
+            Ok(adapter) => {
+                let arc = Arc::new(adapter);
+                let lock = match slot {
+                    ProfileSlot::Personal => &self.live_personal_spark,
+                    ProfileSlot::Shop => &self.live_shop_spark,
+                };
+                if let Ok(mut w) = lock.write() {
+                    *w = Some(Arc::clone(&arc));
+                }
+                self.live_spark_connected.store(true, Ordering::SeqCst);
+                Some(arc)
+            }
+            Err(_) => {
+                self.live_spark_connected.store(false, Ordering::SeqCst);
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn wipe_live_spark_slots(&self) {
+        self.live_spark_connected.store(false, Ordering::SeqCst);
+        for lock in [&self.live_personal_spark, &self.live_shop_spark] {
+            let taken = {
+                let mut w = lock
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                w.take()
+            };
+            if let Some(adapter) = taken {
+                adapter.wipe_session_state();
+                let _ = adapter.disconnect("session-wipe");
+                drop(adapter);
+            }
+        }
+    }
+
+    fn persist_wallet_prefs_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let persisted = {
+            let g = self.wallet_prefs.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            g.clone()
+        };
+        let bytes = serde_json::to_vec(&persisted).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode wallet_prefs_v1")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_WALLET_PREFS, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    fn persist_rate_history_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let persisted = {
+            let g = self.rate_history.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            g.clone()
+        };
+        let bytes = serde_json::to_vec(&persisted).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode rate_history_v1")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_RATE_HISTORY, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn persist_fiat_rates_cache_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let persisted = {
+            let g = self.fiat_rates_cache.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            g.clone()
+        };
+        let bytes = serde_json::to_vec(&persisted).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode fiat_rates_cache_v1")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_FIAT_RATES_CACHE, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    fn resolve_cached_rate_for_currency(&self, currency_code: &str) -> (u64, i64) {
+        if currency_code == "SATS_ONLY" {
+            return (0, self.rate_fetched_at_unix);
+        }
+        if let Ok(guard) = self.fiat_rates_cache.lock() {
+            if let Some(snap) = guard.get(currency_code) {
+                return (snap.sats_per_major_unit_x100, snap.fetched_at_unix);
+            }
+        }
+        (DEFAULT_SATS_PER_FIAT_MAJOR_X100, self.rate_fetched_at_unix)
+    }
+
+    fn record_rate_history_point(
+        &self,
+        currency_code: &str,
+        sats_per_fiat_major_x100: u64,
+        now_unix: i64,
+    ) -> Vec<RateHistoryPointDto> {
+        if currency_code == "SATS_ONLY" || sats_per_fiat_major_x100 == 0 {
+            return Vec::new();
+        }
+        let Ok(mut guard) = self.rate_history.lock() else {
+            return Vec::new();
+        };
+        let series = guard.entry(currency_code.to_string()).or_default();
+        let should_append = match series.last() {
+            None => true,
+            Some(last) => last.timestamp_unix.saturating_add(RATE_HISTORY_MIN_CADENCE_SECS) <= now_unix,
+        };
+        if should_append {
+            if series.len() >= RATE_HISTORY_MAX_POINTS {
+                series.remove(0);
+            }
+            series.push(RateHistoryPointDto {
+                timestamp_unix: now_unix,
+                sats_per_fiat_major_x100,
+            });
+        }
+        series.clone()
+    }
+
+    fn apply_automatic_safe_fallback_for_active_community(&self, trace_id: &str) {
+        let active_alias_dom = self
+            .communities
+            .lock()
+            .ok()
+            .and_then(|g| Self::community_optional_alias_domain(&g.active()));
+        let now = self.security.now_unix();
+        let mut any_updated = false;
+        for slot in [ProfileSlot::Personal, ProfileSlot::Shop] {
+            if let Some(restored) = self
+                .wallet_for_slot(slot)
+                .apply_automatic_safe_fallback_if_needed(slot, active_alias_dom.as_deref(), now)
+            {
+                if let Ok(mut p_guard) = self.profiles.lock() {
+                    let entry = p_guard.by_slot.entry(slot).or_default();
+                    entry.0.name = restored.handle.clone();
+                    entry.0.lud16 = Some(restored.lud16.clone());
+                    entry.0.nip05 = Some(restored.lud16.clone());
+                }
+                any_updated = true;
+            }
+        }
+        if any_updated {
+            let _ = self.persist_profiles_state_if_configured(trace_id);
+        }
+    }
+
+    fn guard_slot_wallet_receive(
+        &self,
+        slot: ProfileSlot,
+        amount_sats: u64,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        match slot {
+            ProfileSlot::Personal => self.security.guard_wallet_receive(amount_sats, trace_id),
+            ProfileSlot::Shop => {
+                let _ = self.security.loaded_slot_vault_pubkey(ProfileSlot::Shop, trace_id)?;
+                if amount_sats == 0 {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletInvoiceMalformed,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("receive amount must be > 0 sats"));
+                }
+                if self.security.slot_backup_state(ProfileSlot::Shop) != WalletBackupState::Active {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletBackupRequired,
+                        "app-runtime",
+                        trace_id,
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn create_receive_invoice_for_slot_inner(
+        &self,
+        slot: ProfileSlot,
+        amount_sats: u64,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.guard_slot_wallet_receive(slot, amount_sats, trace_id)?;
+        let now = self.security.now_unix();
+        #[cfg(feature = "live-spark-sdk")]
+        if let Some(live) = self.ensure_live_spark_connected(slot, trace_id) {
+            return live
+                .create_receive_invoice(amount_sats, now)
+                .map_err(|err| stamp_trace(err, trace_id));
+        }
+        self.wallet_for_slot(slot)
+            .create_receive_invoice(amount_sats, now)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    fn reconcile_pending_payment_for_slot_inner(
+        &self,
+        slot: ProfileSlot,
+        idempotency_key: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        match slot {
+            ProfileSlot::Personal => self.security.guard_wallet_native_active(trace_id)?,
+            ProfileSlot::Shop => {
+                let _ = self.security.loaded_slot_vault_pubkey(ProfileSlot::Shop, trace_id)?;
+                if self.security.slot_backup_state(ProfileSlot::Shop) != WalletBackupState::Active {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletBackupRequired,
+                        "app-runtime",
+                        trace_id,
+                    ));
+                }
+            }
+        }
+        #[cfg(feature = "live-spark-sdk")]
+        if let Some(live) = self.live_spark_for_slot(slot) {
+            let receipt = live
+                .reconcile_pending_payment(idempotency_key)
+                .map_err(|err| stamp_trace(err, trace_id))?;
+            return encode_receipt(&receipt, trace_id);
+        }
+        let receipt = self
+            .wallet_for_slot(slot)
+            .reconcile_pending_payment(idempotency_key)
+            .map_err(|err| stamp_trace(err, trace_id))?;
+        encode_receipt(&receipt, trace_id)
+    }
+
+    fn set_active_wallet_slot_inner(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        if slot == ProfileSlot::Shop && !self.security.has_loaded_shop_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Shop vault must be provisioned before switching to Shop wallet"));
+        }
+        {
+            let mut prefs = self.wallet_prefs.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            prefs.active_wallet_slot = slot;
+        }
+        self.persist_wallet_prefs_if_configured(trace_id)?;
+        let snap = self.query_wallet_snapshot_for_slot(slot);
+        serde_json::to_string(&snap).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode WalletSnapshotDto JSON")
+        })
+    }
+
+    fn query_wallet_slot_snapshot_inner(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        if slot == ProfileSlot::Shop && !self.security.has_loaded_shop_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Shop vault is not provisioned"));
+        }
+        let snap = self.query_wallet_snapshot_for_slot(slot);
+        serde_json::to_string(&snap).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode WalletSnapshotDto JSON")
+        })
+    }
+
+    fn query_home_tiles_inner(&self, trace_id: &str) -> Result<String, DomainError> {
+        let now_unix = self.security.now_unix();
+        let active_comm = self
+            .communities
+            .lock()
+            .map(|g| g.active())
+            .unwrap_or_else(|_| self.default_communities_state().active());
+        let is_live_community_mode =
+            self.network.is_live_enabled() || !is_example_demo_relay(&active_comm.relay_url);
+
+        let mut tiles: Vec<HomeTileDto> = Vec::with_capacity(5);
+
+        // Slot 1: BackupRequired (shown ONLY while Personal backup state == LockedUnbacked)
+        let personal_backup = self.security.wallet_backup_state();
+        if personal_backup == WalletBackupState::LockedUnbacked {
+            tiles.push(HomeTileDto::BackupRequired {
+                backup_state: personal_backup,
+            });
+        }
+
+        // Slot 2: UnreadDms (shown ONLY when unread_dm_count > 0; STRICTLY ZERO DM plaintext — INV-M23-04!)
+        let own_personal_pk = self.security.loaded_vault_pubkey("q-home-dm").ok();
+        let (unread_count, unread_senders) = {
+            let dms = self
+                .private_dms
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let synced_profiles = self
+                .profiles
+                .lock()
+                .map(|g| g.synced_by_pubkey.clone())
+                .unwrap_or_default();
+
+            let mut count: u32 = 0;
+            let mut by_sender: BTreeMap<String, UnreadDmSenderSummaryDto> = BTreeMap::new();
+            for dm in dms {
+                if own_personal_pk.as_deref() == Some(dm.sender_pubkey.as_str()) {
+                    continue;
+                }
+                count = count.saturating_add(1);
+                let prof = synced_profiles.get(&dm.sender_pubkey);
+                let display_name = prof
+                    .map(|p| {
+                        if p.display_name.trim().is_empty() {
+                            p.name.clone()
+                        } else {
+                            p.display_name.clone()
+                        }
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        let short = &dm.sender_pubkey[..dm.sender_pubkey.len().min(8)];
+                        format!("Neighbor {short}")
+                    });
+                let avatar_url = prof.and_then(|p| p.picture.clone());
+                by_sender
+                    .entry(dm.sender_pubkey.clone())
+                    .and_modify(|existing| {
+                        if dm.timestamp_unix > existing.latest_timestamp_unix {
+                            existing.latest_timestamp_unix = dm.timestamp_unix;
+                        }
+                    })
+                    .or_insert(UnreadDmSenderSummaryDto {
+                        pubkey_hex64: dm.sender_pubkey,
+                        display_name,
+                        avatar_url,
+                        latest_timestamp_unix: dm.timestamp_unix,
+                    });
+            }
+            let mut senders: Vec<UnreadDmSenderSummaryDto> = by_sender.into_values().collect();
+            senders.sort_by(|a, b| {
+                b.latest_timestamp_unix
+                    .cmp(&a.latest_timestamp_unix)
+                    .then_with(|| a.pubkey_hex64.cmp(&b.pubkey_hex64))
+            });
+            senders.truncate(5);
+            (count, senders)
+        };
+        if unread_count > 0 {
+            tiles.push(HomeTileDto::UnreadDms {
+                unread_count,
+                senders: unread_senders,
+            });
+        }
+
+        // Slot 3: BentoRow (always shown — merchant POS tile + real Spark fiat rate card)
+        let wallet_snap = self.query_wallet_snapshot_for_slot(ProfileSlot::Personal);
+        let rate_freshness = classify_rate_freshness(wallet_snap.rate_fetched_at_unix, now_unix);
+        let effective_freshness = if wallet_snap.sats_per_fiat_major_x100 == 0
+            && !wallet_snap.fiat_display_suppressed_by_user
+        {
+            RateFreshnessBand::SuppressedSatsOnly24h
+        } else {
+            rate_freshness
+        };
+        let fiat_minor_for_1000_sats = if wallet_snap.fiat_display_suppressed_by_user
+            || effective_freshness == RateFreshnessBand::SuppressedSatsOnly24h
+            || wallet_snap.sats_per_fiat_major_x100 == 0
+        {
+            None
+        } else {
+            let snap = ExchangeRateSnapshot {
+                currency_code: wallet_snap.fiat_currency.clone(),
+                sats_per_major_unit_x100: wallet_snap.sats_per_fiat_major_x100,
+                fetched_at_unix: wallet_snap.rate_fetched_at_unix,
+                divergence_guard_active: false,
+            };
+            convert_sats_to_fiat_minor(1_000, &snap, now_unix, trace_id)
+                .ok()
+                .map(|(minor, _)| minor)
+        };
+        let shop_pubkey = self.security.loaded_shop_vault_pubkey();
+        let is_merchant_or_staff =
+            shop_pubkey.is_some() || active_comm.role.can_manage_pos_display();
+        let shop_name = if is_merchant_or_staff {
+            self.profiles
+                .lock()
+                .ok()
+                .and_then(|g| g.by_slot.get(&ProfileSlot::Shop).cloned())
+                .map(|(m, _)| {
+                    if !m.display_name.trim().is_empty() {
+                        m.display_name
+                    } else {
+                        m.name
+                    }
+                })
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        tiles.push(HomeTileDto::BentoRow {
+            is_merchant_or_staff,
+            shop_name,
+            shop_pubkey,
+            fiat_currency: wallet_snap.fiat_currency,
+            sats_per_fiat_major_x100: wallet_snap.sats_per_fiat_major_x100,
+            rate_fetched_at_unix: wallet_snap.rate_fetched_at_unix,
+            rate_freshness: effective_freshness,
+            fiat_display_suppressed_by_user: wallet_snap.fiat_display_suppressed_by_user,
+            fiat_minor_for_1000_sats,
+            rate_history: wallet_snap.rate_history,
+            rate_delta_bps: wallet_snap.rate_delta_bps,
+        });
+
+        // Slot 4: AgendaSevenDay (always shown, anchored strictly to Rust ClockPort UTC day bucket)
+        let today_day_index = now_unix.div_euclid(86_400);
+        let local_feed = self.query_townsquare_feed(RelayScope::LocalCommunity);
+        let mut days: Vec<AgendaDayDto> = (0..7)
+            .map(|offset| {
+                let d_idx = today_day_index.saturating_add(offset);
+                AgendaDayDto {
+                    day_index: d_idx,
+                    day_start_unix: d_idx.saturating_mul(86_400),
+                    event_count: 0,
+                    events: Vec::new(),
+                }
+            })
+            .collect();
+        for ev in &local_feed {
+            if !matches!(ev.kind, 31922 | 31923) {
+                continue;
+            }
+            let start_unix = ev
+                .first_tag_value("start")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(ev.created_at);
+            let ev_day = start_unix.div_euclid(86_400);
+            if ev_day >= today_day_index && ev_day < today_day_index.saturating_add(7) {
+                let idx = (ev_day - today_day_index) as usize;
+                let title = ev
+                    .first_tag_value("title")
+                    .or_else(|| ev.first_tag_value("name"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Community Event")
+                    .to_string();
+                if let Some(day_slot) = days.get_mut(idx) {
+                    day_slot.events.push(AgendaEventSummaryDto {
+                        event_id: ev.id.clone(),
+                        title,
+                        start_unix,
+                        is_date_based: ev.kind == 31922,
+                    });
+                    day_slot.event_count = u32::try_from(day_slot.events.len()).unwrap_or(u32::MAX);
+                }
+            }
+        }
+        tiles.push(HomeTileDto::AgendaSevenDay {
+            today_day_index,
+            days,
+        });
+
+        // Slot 5: NextClassroomLesson (shown ONLY when active community has >= 1 real kind:30023 lesson!)
+        let lessons: Vec<&NostrEventEnvelope> = local_feed
+            .iter()
+            .filter(|ev| ev.kind == 30023)
+            .collect();
+        if let Some(first_lesson) = lessons.first() {
+            let title = first_lesson
+                .first_tag_value("title")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Bitcoin Lesson")
+                .to_string();
+            let module_label = first_lesson
+                .first_tag_value("module")
+                .or_else(|| first_lesson.first_tag_value("t"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Classroom")
+                .to_string();
+            let duration_label = first_lesson
+                .first_tag_value("duration")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Self-paced")
+                .to_string();
+            tiles.push(HomeTileDto::NextClassroomLesson {
+                event_id: first_lesson.id.clone(),
+                title,
+                module_label,
+                duration_label,
+                completed_count: 0,
+                total_count: u32::try_from(lessons.len()).unwrap_or(u32::MAX),
+            });
+        }
+
+        let snapshot = HomeTilesSnapshotDto {
+            now_unix,
+            community_id: active_comm.community_id,
+            community_name: active_comm.name,
+            is_live_community_mode,
+            tiles,
+        };
+        serde_json::to_string(&snapshot).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode HomeTilesSnapshotDto JSON")
+        })
+    }
+
+    fn refresh_fiat_rates_inner(&self, trace_id: &str) -> Result<String, DomainError> {
+        let now_unix = self.security.now_unix();
+        let active_comm = self
+            .communities
+            .lock()
+            .map(|g| g.active())
+            .unwrap_or_else(|_| self.default_communities_state().active());
+        let prefs = self
+            .wallet_prefs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let target_currency = match prefs.preferred_currency.as_deref() {
+            Some("SATS_ONLY") => active_comm.fiat_currency.clone(),
+            Some(ccy) => ccy.to_string(),
+            None => active_comm.fiat_currency.clone(),
+        };
+
+        #[cfg_attr(not(feature = "live-spark-sdk"), allow(unused_mut))]
+        let mut source = "cache";
+        #[cfg(feature = "live-spark-sdk")]
+        if let Some(live) = self.ensure_live_spark_connected(ProfileSlot::Personal, trace_id) {
+            if let Ok(quotes) = live.fetch_fiat_rates(now_unix, trace_id) {
+                if let Ok(mut cache) = self.fiat_rates_cache.lock() {
+                    for q in quotes {
+                        cache.insert(
+                            q.currency_code.clone(),
+                            ExchangeRateSnapshot {
+                                currency_code: q.currency_code,
+                                sats_per_major_unit_x100: q.sats_per_major_unit_x100,
+                                fetched_at_unix: q.fetched_at_unix,
+                                divergence_guard_active: false,
+                            },
+                        );
+                    }
+                }
+                source = "spark";
+                let _ = self.persist_fiat_rates_cache_if_configured(trace_id);
+            }
+        }
+
+        let (sats_per_fiat_major_x100, fetched_at_unix) =
+            self.resolve_cached_rate_for_currency(&target_currency);
+        let freshness = classify_rate_freshness(fetched_at_unix, now_unix);
+        let history = if freshness != RateFreshnessBand::SuppressedSatsOnly24h {
+            let h = self.record_rate_history_point(
+                &target_currency,
+                sats_per_fiat_major_x100,
+                now_unix,
+            );
+            let _ = self.persist_rate_history_if_configured(trace_id);
+            h
+        } else {
+            self.rate_history
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&target_currency).cloned())
+                .unwrap_or_default()
+        };
+
+        let payload = serde_json::json!({
+            "currency": target_currency,
+            "sats_per_fiat_major_x100": sats_per_fiat_major_x100,
+            "fetched_at_unix": fetched_at_unix,
+            "source": source,
+            "rate_history": history,
+        });
+        serde_json::to_string(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode RefreshFiatRates JSON")
+        })
+    }
+
+    fn configure_fiat_preferences_inner(
+        &self,
+        preferred_currency: Option<&str>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let normalized = match preferred_currency.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw) => {
+                let upper = raw.to_ascii_uppercase();
+                if !ALLOWED_FIAT_PREFERENCES.contains(&upper.as_str()) {
+                    return Err(DomainError::new(
+                        ErrorCode::ExchangeRateUnavailable,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail(
+                        "preferred_currency must be in ALLOWED_FIAT_PREFERENCES or null",
+                    ));
+                }
+                Some(upper)
+            }
+        };
+
+        let updated = {
+            let mut prefs = self.wallet_prefs.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            prefs.preferred_currency = normalized;
+            prefs.clone()
+        };
+        self.persist_wallet_prefs_if_configured(trace_id)?;
+        serde_json::to_string(&updated).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode PersistedWalletPrefsDto JSON")
+        })
+    }
+
+    fn configure_quick_zap_default_inner(
+        &self,
+        amount_sats: u64,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let requires_pin = validate_quick_zap_default_sats(amount_sats, trace_id)?;
+        {
+            let mut prefs = self.wallet_prefs.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            prefs.quick_zap_default_sats = amount_sats;
+        }
+        self.persist_wallet_prefs_if_configured(trace_id)?;
+        let payload = serde_json::json!({
+            "quick_zap_default_sats": amount_sats,
+            "requires_pin": requires_pin,
+        });
+        serde_json::to_string(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    fn classify_payment_target_inner(
+        &self,
+        target: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let classified = classify_smart_send_target(target, self.active_bitcoin_network(), trace_id)?;
+        serde_json::to_string(&classified).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode SmartSendTargetClassification JSON")
+        })
+    }
+
+    fn create_receive_address_inner(
+        &self,
+        slot: ProfileSlot,
+        rail: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.security.guard_native_loaded_vault(trace_id)?;
+        if slot == ProfileSlot::Shop && !self.security.has_loaded_shop_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Shop vault is not provisioned"));
+        }
+        let backup_state = self.security.slot_backup_state(slot);
+        if backup_state != WalletBackupState::Active {
+            return Err(DomainError::new(
+                ErrorCode::WalletBackupRequired,
+                "app-runtime",
+                trace_id,
+            ));
+        }
+
+        let rail_norm = rail.trim().to_ascii_lowercase();
+        if !matches!(rail_norm.as_str(), "bitcoin_l1" | "spark") {
+            return Err(DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("rail must be 'bitcoin_l1' or 'spark'"));
+        }
+
+        let now = self.security.now_unix();
+        #[cfg(feature = "live-spark-sdk")]
+        if let Some(live) = self.ensure_live_spark_connected(slot, trace_id) {
+            let address = match rail_norm.as_str() {
+                "bitcoin_l1" => live
+                    .create_onchain_receive_address(now, trace_id)
+                    .map_err(|e| stamp_trace(e, trace_id))?,
+                _ => live
+                    .create_spark_receive_address(now, trace_id)
+                    .map_err(|e| stamp_trace(e, trace_id))?,
+            };
+            let payload = serde_json::json!({
+                "slot": slot,
+                "rail": rail_norm,
+                "address": address,
+            });
+            return serde_json::to_string(&payload).map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            });
+        }
+
+        let address = self
+            .wallet_for_slot(slot)
+            .create_deterministic_receive_address(
+                slot,
+                &rail_norm,
+                self.active_bitcoin_network(),
+                now,
+                backup_state,
+                trace_id,
+            )
+            .map_err(|e| stamp_trace(e, trace_id))?;
+        let payload = serde_json::json!({
+            "slot": slot,
+            "rail": rail_norm,
+            "address": address,
+        });
+        serde_json::to_string(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    fn claim_community_lnurl_alias_inner(
+        &self,
+        slot: ProfileSlot,
+        handle: &str,
+        set_active: bool,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.security.guard_native_loaded_vault(trace_id)?;
+        if slot == ProfileSlot::Shop && !self.security.has_loaded_shop_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Shop vault is not provisioned"));
+        }
+        let backup_state = self.security.slot_backup_state(slot);
+        if backup_state != WalletBackupState::Active {
+            return Err(DomainError::new(
+                ErrorCode::WalletBackupRequired,
+                "app-runtime",
+                trace_id,
+            ));
+        }
+        if slot == ProfileSlot::Shop && set_active {
+            self.security
+                .guard_slot_spend_pin(ProfileSlot::Shop, trace_id)?;
+        }
+
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        let Some(alias_domain) = Self::community_optional_alias_domain(&active_comm) else {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("active community does not offer an optional Mode A/B LNURL alias"));
+        };
+
+        let now = self.security.now_unix();
+        let rec = self
+            .wallet_for_slot(slot)
+            .claim_community_lnurl_alias(
+                slot,
+                handle,
+                &alias_domain,
+                active_comm.address_rail_mode,
+                set_active,
+                backup_state,
+                now,
+                trace_id,
+            )
+            .map_err(|e| stamp_trace(e, trace_id))?;
+
+        if set_active {
+            if let Ok(mut p_guard) = self.profiles.lock() {
+                let entry = p_guard.by_slot.entry(slot).or_default();
+                entry.0.name = rec.handle.clone();
+                entry.0.lud16 = Some(rec.lud16.clone());
+                entry.0.nip05 = Some(rec.lud16.clone());
+            }
+            self.persist_profiles_state_if_configured(trace_id)?;
+        }
+
+        let slot_dto = self.build_profile_slot_snapshot(slot, &active_comm, now);
+        serde_json::to_string(&slot_dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode ProfileSlotSnapshotDto JSON")
+        })
+    }
+
+    fn select_active_lightning_address_inner(
+        &self,
+        slot: ProfileSlot,
+        source: ActiveLightningAddressSource,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.security.guard_native_loaded_vault(trace_id)?;
+        if slot == ProfileSlot::Shop && !self.security.has_loaded_shop_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Shop vault is not provisioned"));
+        }
+        let backup_state = self.security.slot_backup_state(slot);
+        if backup_state != WalletBackupState::Active {
+            return Err(DomainError::new(
+                ErrorCode::WalletBackupRequired,
+                "app-runtime",
+                trace_id,
+            ));
+        }
+        if slot == ProfileSlot::Shop {
+            self.security
+                .guard_slot_spend_pin(ProfileSlot::Shop, trace_id)?;
+        }
+
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        let now = self.security.now_unix();
+        let rec = self
+            .wallet_for_slot(slot)
+            .select_active_lightning_address(slot, source, backup_state, now, trace_id)
+            .map_err(|e| stamp_trace(e, trace_id))?;
+
+        if let Ok(mut p_guard) = self.profiles.lock() {
+            let entry = p_guard.by_slot.entry(slot).or_default();
+            entry.0.name = rec.handle.clone();
+            entry.0.lud16 = Some(rec.lud16.clone());
+            entry.0.nip05 = Some(rec.lud16.clone());
+        }
+        self.persist_profiles_state_if_configured(trace_id)?;
+
+        let slot_dto = self.build_profile_slot_snapshot(slot, &active_comm, now);
+        serde_json::to_string(&slot_dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode ProfileSlotSnapshotDto JSON")
+        })
+    }
+
+    fn format_escpos_receipt_inner(
+        &self,
+        receipt: &ReceiptDocument,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let bytes = format_escpos_receipt(receipt, trace_id)?;
+        let escpos_base64 = encode_base64_standard(&bytes);
+        let payload = serde_json::json!({
+            "escpos_base64": escpos_base64,
+            "byte_len": bytes.len(),
+        });
+        serde_json::to_string(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    fn drain_received_zap_receipts_inner(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.security.guard_native_loaded_vault(trace_id)?;
+        if slot == ProfileSlot::Shop && !self.security.has_loaded_shop_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Shop vault is not provisioned"));
+        }
+        if self.security.slot_backup_state(slot) != WalletBackupState::Active {
+            return Err(DomainError::new(
+                ErrorCode::WalletBackupRequired,
+                "app-runtime",
+                trace_id,
+            ));
+        }
+
+        #[cfg_attr(not(feature = "live-spark-sdk"), allow(unused_mut))]
+        let mut receipt_ids: Vec<String> = Vec::new();
+        #[cfg(feature = "live-spark-sdk")]
+        if let Some(live) = self.ensure_live_spark_connected(slot, trace_id) {
+            let active_relay_url = self
+                .communities
+                .lock()
+                .map(|g| g.active().relay_url)
+                .unwrap_or_default();
+            if !active_relay_url.is_empty() {
+                let drained = live
+                    .drain_received_zap_receipts(trace_id)
+                    .map_err(|e| stamp_trace(e, trace_id))?;
+                for ev in drained {
+                    if !is_local_community_zap_receipt_protected(&ev)
+                        || verify_nostr_event_signature(&ev, trace_id).is_err()
+                    {
+                        continue;
+                    }
+                    let id = ev.id.clone();
+                    if self
+                        .enqueue_signed_event_to_outbox(
+                            RelayScope::LocalCommunity,
+                            &active_relay_url,
+                            ev,
+                            trace_id,
+                        )
+                        .unwrap_or(false)
+                    {
+                        receipt_ids.push(id);
+                    }
+                }
+            }
+        }
+
+        let payload = serde_json::json!({
+            "relayed_count": receipt_ids.len(),
+            "receipt_ids": receipt_ids,
+        });
+        serde_json::to_string(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
     }
 
     /// Executes the full fail-closed 8-step `NIP-57` Zap flow (`SEC-P4S5-CODE-06` (a), Contract §1.2).
@@ -6071,9 +7550,32 @@ impl AppRuntime {
             }
         };
 
-        // Step 7: Slot-isolated Spark wallet debit (`SEC-P4S6-SPEC-02` — NEVER hardcoding `self.wallet`!)
+        // Step 7: Slot-isolated Spark wallet debit (`SEC-P4S6-SPEC-02`, `CR-M23-02` — NEVER hardcoding `self.wallet`!)
         let spend_auth = Zeroizing::new(format!("runtime-spend-auth-{now_unix}"));
         let sanitized_label = format!("Zap · {}", &recipient_pubkey[..8]);
+        #[cfg(feature = "live-spark-sdk")]
+        let payment_receipt = if let Some(live) = self.ensure_live_spark_connected(slot, trace_id) {
+            live.execute_payment(
+                idem,
+                pr.as_str(),
+                amount_sats,
+                Some(spend_auth.as_str()),
+                now_unix,
+            )
+            .map_err(|err| stamp_trace(err, trace_id))?
+        } else {
+            self.wallet_for_slot(slot)
+                .execute_payment_with_label(
+                    idem,
+                    pr.as_str(),
+                    amount_sats,
+                    &sanitized_label,
+                    Some(spend_auth.as_str()),
+                    now_unix,
+                )
+                .map_err(|err| stamp_trace(err, trace_id))?
+        };
+        #[cfg(not(feature = "live-spark-sdk"))]
         let payment_receipt = self
             .wallet_for_slot(slot)
             .execute_payment_with_label(
@@ -6512,11 +8014,48 @@ fn stamp_trace(mut err: DomainError, trace_id: &str) -> DomainError {
     err
 }
 
+/// Verifies that a `kind: 9735` Zap Receipt is NIP-70 protected for `RelayScope::LocalCommunity`
+/// (`SEC-M23-07`, `LIGHTNING_ADDRESS_AND_NIP57_ZAPS.md` §2.1 #3):
+/// external Breez-signed `kind: 9735` receipts omit outer `["-"]` and instead carry `["-"]` inside
+/// their embedded `description` (`kind: 9734`) with a canonical community `relays` tag.
+#[cfg_attr(not(any(test, feature = "live-spark-sdk")), allow(dead_code))]
+#[must_use]
+pub(crate) fn is_local_community_zap_receipt_protected(ev: &NostrEventEnvelope) -> bool {
+    if ev.kind != KIND_ZAP_RECEIPT {
+        return false;
+    }
+    ev.has_nip70_protected_tag() || is_valid_local_zap_receipt_wrapper(ev)
+}
+
 fn encode_receipt(receipt: &PaymentReceipt, trace_id: &str) -> Result<String, DomainError> {
     serde_json::to_string(receipt).map_err(|_| {
         DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             .with_detail("failed to encode PaymentReceipt JSON")
     })
+}
+
+fn encode_base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -7877,5 +9416,890 @@ mod tests {
             rt.query_profile_state().synced_profiles.is_empty(),
             "SwitchActiveCommunity MUST clear & zeroize prior community's synced_profiles"
         );
+    }
+
+    #[test]
+    fn m23_t2_dual_active_platform_domain_shop_pin_72h_notice_and_automatic_safe_fallback() {
+        let clock = Arc::new(VirtualClock::new(1_735_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(2302));
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+
+        // Provision Personal + Shop vaults and complete Decision A2 backup quiz on both
+        let _p_pk = rt
+            .provision_native_account(rng.as_ref(), "112233", "t-m23-p-prov")
+            .unwrap();
+        let p_words = rt
+            .security()
+            .wallet_words_for_backup("t-m23-p-words")
+            .unwrap()
+            .words()
+            .to_vec();
+        assert_eq!(
+            rt.complete_backup_quiz(
+                [0, 3, 7],
+                [&p_words[0], &p_words[3], &p_words[7]],
+                "t-m23-p-quiz"
+            )
+            .unwrap(),
+            WalletBackupState::Active
+        );
+
+        let _s_pk = rt
+            .provision_shop_account(rng.as_ref(), "445566", "t-m23-s-prov")
+            .unwrap();
+        let s_words = rt
+            .security()
+            .shop_wallet_words_for_backup("t-m23-s-words")
+            .unwrap()
+            .words()
+            .to_vec();
+        assert_eq!(
+            rt.complete_shop_backup_quiz(
+                [1, 4, 8],
+                [&s_words[1], &s_words[4], &s_words[8]],
+                "t-m23-s-quiz"
+            )
+            .unwrap(),
+            WalletBackupState::Active
+        );
+
+        // Join Kilifi (Mode B optional alias domain: kilifi.circular.example)
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::JoinCommunityWithInvite {
+                    relay_url: KILIFI_COMMUNITY_RELAY_URL.to_string(),
+                    invite_code: DEFAULT_KILIFI_INVITE_CODE.to_string(),
+                },
+                "t-m23-join-kilifi"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        let prof_before = rt.query_profile_state();
+        assert_eq!(prof_before.platform_lnurl_domain, DEFAULT_PLATFORM_LNURL_DOMAIN);
+        assert_eq!(
+            prof_before.optional_community_alias_domain.as_deref(),
+            Some("kilifi.circular.example")
+        );
+
+        // 1. ReserveLightningHandle ALWAYS provisions permanent Kijiji address first even in Mode B community!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ReserveLightningHandle {
+                    slot: ProfileSlot::Personal,
+                    handle: "grace".to_string(),
+                },
+                "t-m23-res-p"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let prof_p = rt.query_profile_state().personal_profile;
+        assert_eq!(
+            prof_p.permanent_lud16.as_deref(),
+            Some("grace@rindingvijk.com")
+        );
+        assert_eq!(prof_p.lud16.as_deref(), Some("grace@rindingvijk.com"));
+        assert_eq!(
+            prof_p.active_address_source,
+            ActiveLightningAddressSource::PermanentKijiji
+        );
+
+        // 2. Claim optional Community Alias while keeping Permanent Kijiji Address live simultaneously
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ClaimCommunityLnurlAlias {
+                    slot: ProfileSlot::Personal,
+                    handle: "grace".to_string(),
+                    set_active: true,
+                },
+                "t-m23-claim-p"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let prof_p_alias = rt.query_profile_state().personal_profile;
+        assert_eq!(
+            prof_p_alias.permanent_lud16.as_deref(),
+            Some("grace@rindingvijk.com")
+        );
+        assert_eq!(
+            prof_p_alias.community_alias_lud16.as_deref(),
+            Some("grace@kilifi.circular.example")
+        );
+        assert_eq!(
+            prof_p_alias.lud16.as_deref(),
+            Some("grace@kilifi.circular.example")
+        );
+        assert_eq!(
+            prof_p_alias.active_address_source,
+            ActiveLightningAddressSource::CommunityAlias
+        );
+
+        // 3. Shop alias switch requires Shop Spend PIN and sets 72h payout_target_changed_recently!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::UnlockShopSpendPin {
+                    pin: RedactedPin::from("445566"),
+                },
+                "t-m23-shop-pin-1"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ReserveLightningHandle {
+                    slot: ProfileSlot::Shop,
+                    handle: "mamagrace".to_string(),
+                },
+                "t-m23-res-s"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ClaimCommunityLnurlAlias {
+                    slot: ProfileSlot::Shop,
+                    handle: "mamagrace".to_string(),
+                    set_active: false,
+                },
+                "t-m23-claim-s-inactive"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        // Expire Shop Spend PIN (advance > 300s) -> SelectActiveLightningAddress MUST fail closed!
+        clock.advance_seconds(360);
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SelectActiveLightningAddress {
+                    slot: ProfileSlot::Shop,
+                    source: ActiveLightningAddressSource::CommunityAlias,
+                },
+                "t-m23-sel-s-locked"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+        ));
+        // Unlock Shop Spend PIN -> switch succeeds and sets 72h warning
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::UnlockShopSpendPin {
+                    pin: RedactedPin::from("445566"),
+                },
+                "t-m23-shop-pin-2"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SelectActiveLightningAddress {
+                    slot: ProfileSlot::Shop,
+                    source: ActiveLightningAddressSource::CommunityAlias,
+                },
+                "t-m23-sel-s-ok"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let shop_prof = rt.query_profile_state().shop_profile;
+        assert_eq!(
+            shop_prof.lud16.as_deref(),
+            Some("mamagrace@kilifi.circular.example")
+        );
+        assert!(shop_prof.payout_target_changed_recently);
+
+        // 4. Switching away to kijiji-local (no Kilifi alias domain) triggers Automatic Safe Fallback
+        //    restoring permanent_kijiji and surfacing one calm fallback_notice!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SwitchActiveCommunity {
+                    community_id: DEFAULT_COMMUNITY_ID.to_string(),
+                },
+                "t-m23-switch-fallback"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let prof_after = rt.query_profile_state();
+        assert_eq!(
+            prof_after.personal_profile.lud16.as_deref(),
+            Some("grace@rindingvijk.com")
+        );
+        assert_eq!(
+            prof_after.personal_profile.active_address_source,
+            ActiveLightningAddressSource::PermanentKijiji
+        );
+        assert!(prof_after.personal_profile.fallback_notice.is_some());
+        assert_eq!(
+            prof_after.shop_profile.lud16.as_deref(),
+            Some("mamagrace@rindingvijk.com")
+        );
+        assert_eq!(
+            prof_after.shop_profile.active_address_source,
+            ActiveLightningAddressSource::PermanentKijiji
+        );
+        assert!(prof_after.shop_profile.fallback_notice.is_some());
+    }
+
+    #[test]
+    fn m23_t4_fiat_rates_int04_bands_ring_buffer_24_cap_and_currency_allowlist() {
+        let clock = Arc::new(VirtualClock::new(1_735_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(2304));
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng)
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+
+        // 1. Unknown currency rejected fail-closed with ExchangeRateUnavailable
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureFiatPreferences {
+                    preferred_currency: Some("DOGE".to_string()),
+                },
+                "t-m23-ccy-bad"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::ExchangeRateUnavailable
+        ));
+
+        // 2. Allowlisted EUR override works; SATS_ONLY suppresses fiat display cleanly
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureFiatPreferences {
+                    preferred_currency: Some("eur".to_string()),
+                },
+                "t-m23-ccy-eur"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let snap_eur = rt.query_wallet_snapshot();
+        assert_eq!(snap_eur.fiat_currency, "EUR");
+        assert!(!snap_eur.fiat_display_suppressed_by_user);
+
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureFiatPreferences {
+                    preferred_currency: Some("SATS_ONLY".to_string()),
+                },
+                "t-m23-ccy-sats"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let snap_sats = rt.query_wallet_snapshot();
+        assert!(snap_sats.fiat_display_suppressed_by_user);
+        assert_eq!(snap_sats.rate_delta_bps, None);
+
+        // Reset to community NIP-11 default (KES)
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureFiatPreferences {
+                    preferred_currency: None,
+                },
+                "t-m23-ccy-default"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert_eq!(rt.query_wallet_snapshot().fiat_currency, "KES");
+
+        // 3. Ring buffer enforces 300s min spacing, 24-point FIFO cap, and None delta when < 2 points
+        let _ = rt.execute_command(RuntimeCommand::RefreshFiatRates, "t-m23-ref-1");
+        assert_eq!(rt.query_wallet_snapshot().rate_history.len(), 1);
+        assert_eq!(rt.query_wallet_snapshot().rate_delta_bps, None);
+
+        // Advance only 120s (< 300s) -> no duplicate point appended
+        clock.advance_seconds(120);
+        let _ = rt.execute_command(RuntimeCommand::RefreshFiatRates, "t-m23-ref-spam");
+        assert_eq!(rt.query_wallet_snapshot().rate_history.len(), 1);
+
+        // Push 26 spaced samples (each 300s apart, with rate moving from 1000 -> 900)
+        for step in 1..=26u64 {
+            clock.advance_seconds(300);
+            let now = clock.now_unix();
+            let rate = if step == 26 { 900 } else { 1_000 };
+            {
+                let mut cache = rt.fiat_rates_cache.lock().unwrap();
+                cache.insert(
+                    "KES".to_string(),
+                    ExchangeRateSnapshot {
+                        currency_code: "KES".to_string(),
+                        sats_per_major_unit_x100: rate,
+                        fetched_at_unix: now,
+                        divergence_guard_active: false,
+                    },
+                );
+            }
+            let _ = rt.execute_command(RuntimeCommand::RefreshFiatRates, "t-m23-ref-step");
+        }
+        let snap_24 = rt.query_wallet_snapshot();
+        assert_eq!(snap_24.rate_history.len(), 24);
+        // ((1000 - 900) * 10_000) / 900 = +1111 bps
+        assert_eq!(snap_24.rate_delta_bps, Some(1_111));
+
+        // 4. Advance > 24h -> INT-04 hard sats-only suppression sets rate_delta_bps = None
+        clock.advance_seconds(86_401);
+        let snap_suppressed = rt.query_wallet_snapshot();
+        assert_eq!(snap_suppressed.rate_delta_bps, None);
+    }
+
+    #[test]
+    fn m23_t5_modular_home_tiles_zero_plaintext_dm_privacy_clock_agenda_and_conditional_tiles() {
+        let clock = Arc::new(VirtualClock::new(1_735_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(2305));
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+
+        let own_pk = rt
+            .provision_native_account(rng.as_ref(), "112233", "t-m23-h-prov")
+            .unwrap();
+        let peer_pk = "e".repeat(64);
+        let secret_dm_body = "TOP_SECRET_DM_BODY_CANARY_98765";
+
+        // Seed an inbound DM from peer_pk containing a sensitive plaintext canary
+        {
+            let mut dms = rt.private_dms.lock().unwrap();
+            dms.push(PrivateDmRecordDto {
+                id: "1".repeat(64),
+                sender_pubkey: peer_pk.clone(),
+                recipient_pubkey: own_pk,
+                content: secret_dm_body.to_string(),
+                created_at_unix: clock.now_unix(),
+                timestamp_unix: clock.now_unix(),
+                protocol: "nip17".to_string(),
+                inner_kind: 14,
+                wrap_kind: 1059,
+                gift_wrap_event: NostrEventEnvelope {
+                    id: "1".repeat(64),
+                    pubkey: "f".repeat(64),
+                    created_at: clock.now_unix(),
+                    kind: 1059,
+                    tags: vec![vec!["-".to_string()]],
+                    content: "ciphertext".to_string(),
+                    sig: "0".repeat(128),
+                },
+            });
+        }
+
+        // Seed 1 NIP-52 calendar event on day +2 anchored to VirtualClock
+        let today_day = clock.now_unix().div_euclid(86_400);
+        let ev_day2_ts = (today_day + 2) * 86_400 + 3_600;
+        let cal_ev = sign_deterministic_test_event(
+            0x52,
+            clock.now_unix(),
+            31923,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "market-day".to_string()],
+                vec!["title".to_string(), "Saturday Bitcoin Market".to_string()],
+                vec!["start".to_string(), ev_day2_ts.to_string()],
+            ],
+            "Bring local produce".to_string(),
+        );
+        assert!(rt
+            .push_feed_event_bounded(RelayScope::LocalCommunity, cal_ev, "t-m23-cal")
+            .unwrap());
+
+        let home_json = match rt.execute_command(RuntimeCommand::QueryHomeTiles, "t-m23-home-1") {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected QueryHomeTiles Ok, got {other:?}"),
+        };
+
+        // INV-M23-04: STRICT ZERO BYTES of DM body plaintext in HomeTilesSnapshotDto JSON!
+        assert!(!home_json.contains(secret_dm_body));
+        assert!(!home_json.contains("+2.4%"));
+
+        let snap: HomeTilesSnapshotDto = serde_json::from_str(&home_json).unwrap();
+        // BackupRequired present before quiz; UnreadDms present; BentoRow present; AgendaSevenDay present; NextClassroomLesson HIDDEN (0 lessons)!
+        assert!(snap
+            .tiles
+            .iter()
+            .any(|t| matches!(t, HomeTileDto::BackupRequired { .. })));
+        assert!(snap.tiles.iter().any(|t| matches!(
+            t,
+            HomeTileDto::UnreadDms { unread_count: 1, senders } if senders.len() == 1 && senders[0].pubkey_hex64 == peer_pk
+        )));
+        assert!(snap.tiles.iter().any(|t| matches!(
+            t,
+            HomeTileDto::AgendaSevenDay { today_day_index, days }
+                if *today_day_index == today_day
+                    && days.len() == 7
+                    && days[2].event_count == 1
+                    && days[2].events[0].title == "Saturday Bitcoin Market"
+        )));
+        assert!(!snap
+            .tiles
+            .iter()
+            .any(|t| matches!(t, HomeTileDto::NextClassroomLesson { .. })));
+
+        // Complete 3-word quiz + add a real kind:30023 classroom lesson -> BackupRequired disappears, NextClassroomLesson appears!
+        let words = rt
+            .security()
+            .wallet_words_for_backup("t-m23-h-words")
+            .unwrap()
+            .words()
+            .to_vec();
+        rt.complete_backup_quiz([0, 2, 5], [&words[0], &words[2], &words[5]], "t-m23-h-quiz")
+            .unwrap();
+        let lesson_ev = sign_deterministic_test_event(
+            0x53,
+            clock.now_unix(),
+            30023,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "lesson-1".to_string()],
+                vec!["title".to_string(), "Self-Custody Basics".to_string()],
+                vec!["duration".to_string(), "6 min".to_string()],
+            ],
+            "Plaintext lesson body".to_string(),
+        );
+        assert!(rt
+            .push_feed_event_bounded(RelayScope::LocalCommunity, lesson_ev, "t-m23-lesson")
+            .unwrap());
+
+        let home_json_2 = match rt.execute_command(RuntimeCommand::QueryHomeTiles, "t-m23-home-2") {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected QueryHomeTiles Ok, got {other:?}"),
+        };
+        let snap2: HomeTilesSnapshotDto = serde_json::from_str(&home_json_2).unwrap();
+        assert!(!snap2
+            .tiles
+            .iter()
+            .any(|t| matches!(t, HomeTileDto::BackupRequired { .. })));
+        assert!(snap2.tiles.iter().any(|t| matches!(
+            t,
+            HomeTileDto::NextClassroomLesson { title, total_count: 1, .. } if title == "Self-Custody Basics"
+        )));
+    }
+
+    #[test]
+    fn m23_t6_t7_shop_wallet_isolation_escpos_receipt_smart_send_receive_and_quick_zap() {
+        let clock = Arc::new(VirtualClock::new(1_735_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(2306));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+
+        // Provision Personal + Shop vaults
+        let _p_pk = rt
+            .provision_native_account(rng.as_ref(), "112233", "t-m23-6-p")
+            .unwrap();
+        let _s_pk = rt
+            .provision_shop_account(rng.as_ref(), "445566", "t-m23-6-s")
+            .unwrap();
+
+        // Decision A2 blocks CreateReceiveAddress while LockedUnbacked
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::CreateReceiveAddress {
+                    slot: ProfileSlot::Personal,
+                    rail: "bitcoin_l1".to_string(),
+                },
+                "t-m23-addr-locked"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletBackupRequired
+        ));
+
+        // Activate both vaults via 3-word quizzes
+        let p_words = rt
+            .security()
+            .wallet_words_for_backup("t-m23-6-pw")
+            .unwrap()
+            .words()
+            .to_vec();
+        rt.complete_backup_quiz(
+            [0, 1, 2],
+            [&p_words[0], &p_words[1], &p_words[2]],
+            "t-m23-6-pq",
+        )
+        .unwrap();
+        let s_words = rt
+            .security()
+            .shop_wallet_words_for_backup("t-m23-6-sw")
+            .unwrap()
+            .words()
+            .to_vec();
+        rt.complete_shop_backup_quiz(
+            [0, 1, 2],
+            [&s_words[0], &s_words[1], &s_words[2]],
+            "t-m23-6-sq",
+        )
+        .unwrap();
+
+        // Receive addresses work after backup activation (L1 + Spark)
+        let l1_addr_json = match rt.execute_command(
+            RuntimeCommand::CreateReceiveAddress {
+                slot: ProfileSlot::Personal,
+                rail: "bitcoin_l1".to_string(),
+            },
+            "t-m23-addr-l1",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<serde_json::Value>(&message).unwrap()
+            }
+            other => panic!("expected L1 receive address Ok, got {other:?}"),
+        };
+        assert!(l1_addr_json["address"].as_str().unwrap().starts_with("bc1q"));
+
+        // Credit Shop wallet (isolated from Personal wallet!) and switch active wallet slot
+        rt.credit_settled_receive_for_slot(
+            ProfileSlot::Shop,
+            "idem-shop-in-1",
+            "POS Sale",
+            5_000,
+            "t-m23-shop-in",
+        )
+        .unwrap();
+        assert_eq!(rt.query_wallet_snapshot().balance_sats, 0);
+        let shop_snap_json = match rt.execute_command(
+            RuntimeCommand::SetActiveWalletSlot {
+                slot: ProfileSlot::Shop,
+            },
+            "t-m23-slot-shop",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<WalletSnapshotDto>(&message).unwrap()
+            }
+            other => panic!("expected SetActiveWalletSlot Ok, got {other:?}"),
+        };
+        assert_eq!(shop_snap_json.slot, ProfileSlot::Shop);
+        assert_eq!(shop_snap_json.active_wallet_slot, ProfileSlot::Shop);
+        assert_eq!(shop_snap_json.balance_sats, 5_000);
+        assert!(shop_snap_json.has_shop_vault);
+
+        // Shop outbound send MUST fail closed without confirmed_shop_wallet == true AND without Shop PIN!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ExecuteSendPayment {
+                    idempotency_key: "idem-shop-send-unconfirmed".to_string(),
+                    target: "grace@rindingvijk.com".to_string(),
+                    amount_sats: 500,
+                    label: "Supplier".to_string(),
+                    merchant_pubkey: None,
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: None,
+                    slot: ProfileSlot::Shop,
+                    confirmed_shop_wallet: false,
+                },
+                "t-m23-shop-unconf"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ExecuteSendPayment {
+                    idempotency_key: "idem-shop-send-nopin".to_string(),
+                    target: "grace@rindingvijk.com".to_string(),
+                    amount_sats: 500,
+                    label: "Supplier".to_string(),
+                    merchant_pubkey: None,
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: None,
+                    slot: ProfileSlot::Shop,
+                    confirmed_shop_wallet: true,
+                },
+                "t-m23-shop-nopin"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::PinLockedCooldown
+        ));
+
+        // Unlock Shop Spend PIN + confirmed_shop_wallet: true -> succeeds and debits ONLY Shop wallet!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::UnlockShopSpendPin {
+                    pin: RedactedPin::from("445566"),
+                },
+                "t-m23-shop-unlock"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ExecuteSendPayment {
+                    idempotency_key: "idem-shop-send-ok".to_string(),
+                    target: "grace@rindingvijk.com".to_string(),
+                    amount_sats: 500,
+                    label: "Supplier".to_string(),
+                    merchant_pubkey: None,
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: None,
+                    slot: ProfileSlot::Shop,
+                    confirmed_shop_wallet: true,
+                },
+                "t-m23-shop-ok"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert_eq!(rt.query_wallet_snapshot_for_slot(ProfileSlot::Shop).balance_sats, 4_500);
+
+        // FormatEscposReceipt accepts clean non-PII receipt and blocks ESC injection & PII
+        let clean_rcpt = ReceiptDocument {
+            shop_or_wallet_label: "Shop: Mama Grace".to_string(),
+            community_name: "Kijiji Community".to_string(),
+            receipt_ref_short: "rcpt-500sat".to_string(),
+            settled_at_utc_bucket: "2026-12-20 13:00 UTC".to_string(),
+            amount_sats: 500,
+            fiat_currency: Some("KES".to_string()),
+            fiat_major_label: Some("KES 50.00".to_string()),
+            payment_method_label: "Lightning".to_string(),
+            public_merchant_qr_text: Some("mamagrace@rindingvijk.com".to_string()),
+            thank_you_line: "Thank you!".to_string(),
+        };
+        let rcpt_resp = match rt.execute_command(
+            RuntimeCommand::FormatEscposReceipt {
+                receipt: clean_rcpt.clone(),
+            },
+            "t-m23-rcpt-ok",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<serde_json::Value>(&message).unwrap()
+            }
+            other => panic!("expected FormatEscposReceipt Ok, got {other:?}"),
+        };
+        assert!(rcpt_resp["byte_len"].as_u64().unwrap() > 40);
+        assert!(!rcpt_resp["escpos_base64"].as_str().unwrap().is_empty());
+
+        let mut bad_rcpt = clean_rcpt;
+        bad_rcpt.thank_you_line = "ESC \x1B@ inject".to_string();
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::FormatEscposReceipt { receipt: bad_rcpt },
+                "t-m23-rcpt-ctl"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::ReceiptPiiViolation
+        ));
+
+        // ClassifyPaymentTarget + ConfigureQuickZapDefault + DrainReceivedZapReceipts
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ClassifyPaymentTarget {
+                    target: "http://rindingvijk.com/.well-known/lnurlp/grace".to_string(),
+                },
+                "t-m23-cls-http"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletPlaintextHttpLnurlBlocked
+        ));
+        let qz_resp = match rt.execute_command(
+            RuntimeCommand::ConfigureQuickZapDefault { amount_sats: 1_500 },
+            "t-m23-qz-1500",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<serde_json::Value>(&message).unwrap()
+            }
+            other => panic!("expected ConfigureQuickZapDefault Ok, got {other:?}"),
+        };
+        assert_eq!(qz_resp["quick_zap_default_sats"], 1_500);
+        assert_eq!(qz_resp["requires_pin"], true);
+        assert_eq!(rt.query_wallet_snapshot().quick_zap_default_sats, 1_500);
+
+        let drain_resp = match rt.execute_command(
+            RuntimeCommand::DrainReceivedZapReceipts {
+                slot: ProfileSlot::Personal,
+            },
+            "t-m23-drain",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<serde_json::Value>(&message).unwrap()
+            }
+            other => panic!("expected DrainReceivedZapReceipts Ok, got {other:?}"),
+        };
+        assert_eq!(drain_resp["relayed_count"], 0);
+    }
+
+    #[test]
+    fn m23_sec01_execute_send_payment_blocks_unconfirmed_72h_and_swapped_merchant_before_wallet_dispatch() {
+        let clock = Arc::new(VirtualClock::new(1_735_500_000));
+        let rng = Arc::new(SeededDeterministicRng::new(2308));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let now = rt.security.now_unix();
+
+        let _p_pk = rt
+            .provision_native_account(rng.as_ref(), "135790", "t-sec01-prov")
+            .unwrap();
+        let p_words = rt
+            .security()
+            .wallet_words_for_backup("t-sec01-pw")
+            .unwrap()
+            .words()
+            .to_vec();
+        rt.complete_backup_quiz(
+            [0, 1, 2],
+            [&p_words[0], &p_words[1], &p_words[2]],
+            "t-sec01-qok",
+        )
+        .unwrap();
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::UnlockSpendPin {
+                    pin: RedactedPin::from("135790"),
+                },
+                "t-sec01-pin"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        rt.credit_settled_receive_for_slot(
+            ProfileSlot::Personal,
+            "idem-sec01-credit",
+            "Seed",
+            10_000,
+            "t-sec01-credit",
+        )
+        .unwrap();
+
+        let merchant_pk = "b".repeat(64);
+        let target_a = "mamagrace@rindingvijk.com";
+        let target_b = "attacker@rindingvijk.com";
+
+        // 1. Recently updated merchant (< 72h) without explicit confirmed_target_sha256 MUST fail closed BEFORE debit!
+        let err_72h = rt.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
+                idempotency_key: "idem-sec01-72h".to_string(),
+                target: target_a.to_string(),
+                amount_sats: 500,
+                label: "Coffee".to_string(),
+                merchant_pubkey: Some(merchant_pk.clone()),
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: Some(now - 3_600),
+            },
+            "t-sec01-72h",
+        );
+        assert!(matches!(
+            err_72h,
+            RuntimeCommandResponse::Err { error }
+                if error.code == ErrorCode::WalletPayoutTargetRecentlyChanged
+        ));
+        assert_eq!(rt.query_wallet_snapshot().balance_sats, 10_000);
+
+        // 2. First confirmed/aged payment (> 72h old) pins target_a cleanly
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ExecuteSendPayment {
+                    slot: ProfileSlot::Personal,
+                    confirmed_shop_wallet: false,
+                    idempotency_key: "idem-sec01-ok1".to_string(),
+                    target: target_a.to_string(),
+                    amount_sats: 500,
+                    label: "Coffee".to_string(),
+                    merchant_pubkey: Some(merchant_pk.clone()),
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: Some(now - 300_000),
+                },
+                "t-sec01-ok1"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert_eq!(rt.query_wallet_snapshot().balance_sats, 9_500);
+
+        // 3. Swapped target_b for the SAME merchant without confirmation MUST fail closed BEFORE debit!
+        let err_swap = rt.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
+                idempotency_key: "idem-sec01-swap".to_string(),
+                target: target_b.to_string(),
+                amount_sats: 500,
+                label: "Swapped".to_string(),
+                merchant_pubkey: Some(merchant_pk),
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: Some(now - 300_000),
+            },
+            "t-sec01-swap",
+        );
+        assert!(matches!(
+            err_swap,
+            RuntimeCommandResponse::Err { error }
+                if error.code == ErrorCode::WalletPayoutTargetRecentlyChanged
+        ));
+        assert_eq!(rt.query_wallet_snapshot().balance_sats, 9_500);
+    }
+
+    #[test]
+    fn m23_sec07_local_zap_receipt_protection_accepts_breez_inner_9734_and_rejects_unprotected() {
+        let clock = Arc::new(VirtualClock::new(1_735_500_000));
+        let rng = Arc::new(SeededDeterministicRng::new(2309));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let _p_pk = rt
+            .provision_native_account(rng.as_ref(), "135790", "t-sec07-prov")
+            .unwrap();
+        let now = rt.security.now_unix();
+        let active_relay = rt.query_profile_state().active_community.relay_url;
+        let recip_pk = "c".repeat(64);
+        let sender_pk = "d".repeat(64);
+
+        // Build inner kind: 9734 WITH NIP-70 ["-"] and canonical community relays tag
+        let inner_9734_protected = NostrEventEnvelope {
+            id: "1".repeat(64),
+            pubkey: sender_pk.clone(),
+            created_at: now,
+            kind: KIND_ZAP_REQUEST,
+            tags: vec![
+                vec!["-".to_string()],
+                vec!["p".to_string(), recip_pk.clone()],
+                vec!["relays".to_string(), active_relay.clone()],
+                vec!["amount".to_string(), "21000".to_string()],
+            ],
+            content: "Asante!".to_string(),
+            sig: "2".repeat(128),
+        };
+        let desc_protected = serde_json::to_string(&inner_9734_protected).unwrap();
+
+        // 1. External Breez-signed kind: 9735 (NO outer ["-"], inner 9734 carries ["-"]) MUST pass!
+        let signer_key = SigningKey::from_bytes(&[0x42u8; 32]).unwrap();
+        let signer_pk = hex::encode(signer_key.verifying_key().to_bytes());
+        let tags_9735 = vec![
+            vec!["p".to_string(), recip_pk.clone()],
+            vec!["description".to_string(), desc_protected],
+            vec!["bolt11".to_string(), "lnbc210n1p3example".to_string()],
+        ];
+        let canonical_9735 =
+            serde_json::json!([0, signer_pk, now, KIND_ZAP_RECEIPT, tags_9735, ""]).to_string();
+        let id_bytes: [u8; 32] = Sha256::digest(canonical_9735.as_bytes()).into();
+        let sig = signer_key
+            .sign_raw(&id_bytes, &[0x11u8; 32])
+            .unwrap()
+            .to_bytes();
+        let breez_9735 = NostrEventEnvelope {
+            id: hex::encode(id_bytes),
+            pubkey: signer_pk.clone(),
+            created_at: now,
+            kind: KIND_ZAP_RECEIPT,
+            tags: tags_9735,
+            content: String::new(),
+            sig: hex::encode(sig),
+        };
+        assert!(!breez_9735.has_nip70_protected_tag());
+        assert!(is_local_community_zap_receipt_protected(&breez_9735));
+        assert!(rt
+            .enqueue_signed_event_to_outbox(
+                RelayScope::LocalCommunity,
+                &active_relay,
+                breez_9735,
+                "t-sec07-enq"
+            )
+            .unwrap());
+
+        // 2. Unprotected kind: 9735 (neither outer nor inner 9734 carries ["-"]) MUST be rejected!
+        let inner_9734_unprotected = NostrEventEnvelope {
+            id: "3".repeat(64),
+            pubkey: sender_pk,
+            created_at: now,
+            kind: KIND_ZAP_REQUEST,
+            tags: vec![
+                vec!["p".to_string(), recip_pk.clone()],
+                vec!["relays".to_string(), active_relay],
+            ],
+            content: String::new(),
+            sig: "4".repeat(128),
+        };
+        let unprotected_9735 = NostrEventEnvelope {
+            id: "5".repeat(64),
+            pubkey: signer_pk,
+            created_at: now,
+            kind: KIND_ZAP_RECEIPT,
+            tags: vec![
+                vec!["p".to_string(), recip_pk],
+                vec![
+                    "description".to_string(),
+                    serde_json::to_string(&inner_9734_unprotected).unwrap(),
+                ],
+            ],
+            content: String::new(),
+            sig: "6".repeat(128),
+        };
+        assert!(!is_local_community_zap_receipt_protected(&unprotected_9735));
     }
 }

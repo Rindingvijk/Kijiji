@@ -193,11 +193,12 @@ void main() {
       await tester.pumpWidget(SovereignCommunityApp(facade: facade));
       await tester.pumpAndSettle();
 
-      // Home tab: non-merchant hides shop tile, 0 mockup strings, tapping Classroom Guide safely navigates without StateError
+      // Home tab: non-merchant hides shop tile, 0 mockup strings, Next Classroom Lesson hidden when 0 lessons exist (`ARCH-M2S3-001` §3.2)
       expect(find.byKey(const Key('home_my_shop_tile')), findsNothing);
+      expect(find.byKey(const Key('home_classroom_guide_card')), findsNothing);
       _assertNoMockupCopy(tester, 'Home');
 
-      await tester.tap(find.byKey(const Key('home_classroom_guide_card')));
+      await tester.tap(find.byKey(const Key('dock_tab_classroom')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('classroom_live_empty_state')), findsOneWidget);
       _assertNoMockupCopy(tester, 'Classroom');
@@ -1022,42 +1023,54 @@ void main() {
         isNull,
       );
 
-      // COND-02 permanent platform LNURL domain matching
-      expect(
-        AppRuntimeFacade.canonicalPlatformLnurlDomain,
-        equals('rindingvijk.com'),
-      );
+      // INV-M23-06 / COND-02 single swappable runtime-provided platform LNURL domain matching
       expect(
         AppRuntimeFacade.isPermanentPlatformLnurlAddress(
           'grace@rindingvijk.com',
+          platformDomain: 'rindingvijk.com',
         ),
-        isTrue,
-      );
-      expect(
-        AppRuntimeFacade.isPermanentPlatformLnurlAddress('GRACE@KIJIJI.APP'),
         isTrue,
       );
       expect(
         AppRuntimeFacade.isPermanentPlatformLnurlAddress(
-          'shop_01@joinkijiji.com',
+          'GRACE@FUTURE.KIJIJI.ORG',
+          platformDomain: 'future.kijiji.org',
         ),
         isTrue,
+      );
+      expect(
+        AppRuntimeFacade.isPermanentPlatformLnurlAddress(
+          'grace@kijiji.app',
+          platformDomain: 'rindingvijk.com',
+        ),
+        isFalse,
       );
       expect(
         AppRuntimeFacade.isPermanentPlatformLnurlAddress(
           'grace@kilifi.circular.example',
+          platformDomain: 'rindingvijk.com',
         ),
         isFalse,
       );
       expect(
         AppRuntimeFacade.isPermanentPlatformLnurlAddress(
           'grace@evil-rindingvijk.com',
+          platformDomain: 'rindingvijk.com',
         ),
         isFalse,
       );
-      expect(AppRuntimeFacade.isPermanentPlatformLnurlAddress(null), isFalse);
       expect(
-        AppRuntimeFacade.isPermanentPlatformLnurlAddress('not-an-address'),
+        AppRuntimeFacade.isPermanentPlatformLnurlAddress(
+          null,
+          platformDomain: 'rindingvijk.com',
+        ),
+        isFalse,
+      );
+      expect(
+        AppRuntimeFacade.isPermanentPlatformLnurlAddress(
+          'not-an-address',
+          platformDomain: 'rindingvijk.com',
+        ),
         isFalse,
       );
     });

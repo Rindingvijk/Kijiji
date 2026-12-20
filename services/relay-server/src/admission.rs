@@ -1133,8 +1133,14 @@ pub fn parse_issue_invite_cli<F: Fn(&str) -> Option<String>>(
         }
     };
 
-    // Fail closed on malformed PCA_LNURL_* OR collision between OWNER_PUBKEY and LNURL service keys (`SEC-P4S6-SPEC-06`)
+    // Fail closed on malformed PCA_LNURL_* OR collision between OWNER_PUBKEY and LNURL service keys (`SEC-P4S6-SPEC-06`, `SEC-M23-03`)
     let parsed_lnurl = parse_lnurl_env_config(&get_env, "cli-issue-invite")?;
+    if parsed_lnurl.platform_lnurl_nostr_pubkey.as_deref() == Some(owner_pubkey.as_str()) {
+        return Err(cli_cfg_err(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "OWNER_PUBKEY must not collide with configured PCA_PLATFORM_LNURL_NOSTR_PUBKEY",
+        ));
+    }
     if let Some(ref lp) = parsed_lnurl.profile {
         if lp.authoritative_lnurl_nostr_pubkey == owner_pubkey
             || lp.zap_receipt_publisher_pubkey.as_deref() == Some(owner_pubkey.as_str())

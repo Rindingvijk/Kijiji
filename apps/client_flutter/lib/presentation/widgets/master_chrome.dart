@@ -100,11 +100,13 @@ class InteractiveHeaderWeatherSlot extends StatefulWidget {
     required this.weatherCode,
     required this.temperatureCelsius,
     this.revertDuration = const Duration(seconds: 5),
+    this.accentColor = KijijiTokens.accentBitcoin,
   });
 
   final String weatherCode;
   final int temperatureCelsius;
   final Duration revertDuration;
+  final Color accentColor;
 
   @override
   State<InteractiveHeaderWeatherSlot> createState() =>
@@ -191,10 +193,10 @@ class _InteractiveHeaderWeatherSlotState
                               key: const Key('header_weather_temp'),
                               maxLines: 1,
                               softWrap: false,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 13.5,
                                 fontWeight: FontWeight.w800,
-                                color: KijijiTokens.accentBitcoin,
+                                color: widget.accentColor,
                                 fontFeatures:
                                     KijijiTokens.tabularFigures,
                               ),
@@ -206,7 +208,7 @@ class _InteractiveHeaderWeatherSlotState
                         widget.weatherCode,
                         key: const Key('header_weather_icon'),
                         size: 20,
-                        color: KijijiTokens.accentBitcoin,
+                        color: widget.accentColor,
                       ),
               ),
             ),
@@ -270,6 +272,7 @@ class EspressoMasterHeader extends StatelessWidget {
     this.syncStatus,
     this.onTapSyncStatus,
     this.onSyncPressed,
+    this.isShopWalletTheme = false,
   });
 
   final AppTab activeTab;
@@ -292,16 +295,29 @@ class EspressoMasterHeader extends StatelessWidget {
   /// Backward-compatible alias for [onTapSyncStatus].
   final VoidCallback? onSyncPressed;
 
+  /// When `true` (Shop Wallet active on Wallet tab), switches header surface to
+  /// Sun-Gold (`#F9C53D`) with dark Espresso (`#1E1512`) WCAG AAA ink (`ARCH-M2S3-001` §4.1).
+  final bool isShopWalletTheme;
+
   @override
   Widget build(BuildContext context) {
     final String headerTitle = activeTab == AppTab.home
         ? snapshot.communityName
         : AppStrings.tabLabel(language, activeTab.name);
     final VoidCallback? effectiveSyncTap = onTapSyncStatus ?? onSyncPressed;
+    final Color headerBg = isShopWalletTheme
+        ? KijijiTokens.surfaceSunGold
+        : KijijiTokens.surfaceEspresso;
+    final Color headerFg = isShopWalletTheme
+        ? KijijiTokens.surfaceEspresso
+        : const Color(0xFFFFFFFF);
+    final Color weatherAccent = isShopWalletTheme
+        ? KijijiTokens.surfaceEspresso
+        : KijijiTokens.accentBitcoin;
 
     return ColoredBox(
       key: const Key('espresso_master_header'),
-      color: KijijiTokens.surfaceEspresso,
+      color: headerBg,
       child: SafeArea(
         bottom: false,
         child: Padding(
@@ -317,6 +333,7 @@ class EspressoMasterHeader extends StatelessWidget {
                     key: const Key('header_weather_slot'),
                     weatherCode: snapshot.cityWeatherCode,
                     temperatureCelsius: snapshot.cityTemperatureCelsius,
+                    accentColor: weatherAccent,
                   ),
                   const SizedBox(width: 4),
                   Expanded(
@@ -325,10 +342,10 @@ class EspressoMasterHeader extends StatelessWidget {
                       key: const Key('header_title'),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w800,
-                        color: Color(0xFFFFFFFF),
+                        color: headerFg,
                         letterSpacing: -0.1,
                       ),
                     ),
@@ -352,10 +369,10 @@ class EspressoMasterHeader extends StatelessWidget {
                           minWidth: 44,
                           minHeight: 44,
                         ),
-                        icon: const KijijiStiftIcon(
+                        icon: KijijiStiftIcon(
                           StiftIconId.bell,
                           size: 23,
-                          color: Color(0xFFFFFFFF),
+                          color: headerFg,
                         ),
                         onPressed: onNotificationsPressed,
                       ),
@@ -764,21 +781,31 @@ class EspressoActionPill extends StatelessWidget {
     required this.label,
     required this.onPressed,
     this.isPrimary = false,
+    this.onSunGold = false,
   });
 
   final StiftIconId icon;
   final String label;
   final VoidCallback onPressed;
   final bool isPrimary;
+  final bool onSunGold;
 
   @override
   Widget build(BuildContext context) {
-    final Color bg = isPrimary
-        ? KijijiTokens.accentBitcoin
-        : KijijiTokens.surfaceEspressoElevated;
-    final Color fg = isPrimary
-        ? KijijiTokens.surfaceEspresso
-        : const Color(0xFFFFFFFF);
+    final Color bg = onSunGold
+        ? (isPrimary
+            ? KijijiTokens.surfaceEspresso
+            : const Color(0x241E1512))
+        : (isPrimary
+            ? KijijiTokens.accentBitcoin
+            : KijijiTokens.surfaceEspressoElevated);
+    final Color fg = onSunGold
+        ? (isPrimary
+            ? KijijiTokens.surfaceSunGold
+            : KijijiTokens.surfaceEspresso)
+        : (isPrimary
+            ? KijijiTokens.surfaceEspresso
+            : const Color(0xFFFFFFFF));
 
     return Material(
       color: bg,

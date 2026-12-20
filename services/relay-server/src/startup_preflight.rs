@@ -44,16 +44,20 @@ pub struct RelayServerConfig {
     pub lnurl_profile: Option<CommunityLnurlProfileV1>,
     pub lnurl_min_sendable_msats: u64,
     pub lnurl_max_sendable_msats: u64,
+    /// Server-pinned Kijiji permanent platform LNURL `nostrPubkey` (`SEC-P4S5-02`, `ARCH-M2S3-001` §1.5).
+    /// Always enforces `is_external_lnurl = true` in `handle_zap_receipt_9735` (restricted-channel comments empty).
+    pub platform_lnurl_nostr_pubkey: Option<String>,
 }
 
 /// Output of [`parse_lnurl_env_config`] separating optional NIP-11 `lnurl_profile` from
-/// server-side `minSendable`/`maxSendable` bounds (preserving strict `#[serde(deny_unknown_fields)]`
-/// compatibility on `CommunityLnurlProfileV1` — `SEC-P4S6-SPEC-06`).
+/// server-side `minSendable`/`maxSendable` bounds and optional `PCA_PLATFORM_LNURL_NOSTR_PUBKEY`
+/// (preserving strict `#[serde(deny_unknown_fields)]` compatibility on `CommunityLnurlProfileV1` — `SEC-P4S6-SPEC-06`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedLnurlEnv {
     pub profile: Option<CommunityLnurlProfileV1>,
     pub min_sendable_msats: u64,
     pub max_sendable_msats: u64,
+    pub platform_lnurl_nostr_pubkey: Option<String>,
 }
 
 /// Complete fail-closed runtime kill-switch & feature-flag configuration (`PHASE_5_EXECUTION_PLAN.md` §2.3).
@@ -486,6 +490,24 @@ pub fn parse_lnurl_env_config<F: Fn(&str) -> Option<String>>(
     let raw_allow_byo = get_env("PCA_LNURL_ALLOW_CUSTOM_BYO");
     let raw_min_msats = get_env("PCA_LNURL_MIN_SENDABLE_MSATS");
     let raw_max_msats = get_env("PCA_LNURL_MAX_SENDABLE_MSATS");
+    let raw_platform_pubkey = get_env("PCA_PLATFORM_LNURL_NOSTR_PUBKEY");
+
+    let explicit_platform_pubkey = match raw_platform_pubkey {
+        None => None,
+        Some(pk) => {
+            if !is_canonical_hex64(&pk) {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::startup_preflight",
+                    trace_id,
+                )
+                .with_detail(
+                    "PCA_PLATFORM_LNURL_NOSTR_PUBKEY must be canonical 64-char lowercase hex",
+                ));
+            }
+            Some(pk)
+        }
+    };
 
     let any_set = raw_mode.is_some()
         || raw_domain.is_some()
@@ -502,6 +524,7 @@ pub fn parse_lnurl_env_config<F: Fn(&str) -> Option<String>>(
             profile: None,
             min_sendable_msats: DEFAULT_LNURL_MIN_SENDABLE_MSATS,
             max_sendable_msats: DEFAULT_LNURL_MAX_SENDABLE_MSATS,
+            platform_lnurl_nostr_pubkey: explicit_platform_pubkey,
         });
     }
 
@@ -634,6 +657,14 @@ pub fn parse_lnurl_env_config<F: Fn(&str) -> Option<String>>(
 
     validate_lnurl_sendable_bounds(min_sendable_msats, max_sendable_msats, trace_id)?;
 
+    let platform_lnurl_nostr_pubkey = match explicit_platform_pubkey {
+        Some(pk) => Some(pk),
+        None if mode == CommunityLnurlMode::SharedFallbackDomain => {
+            Some(authoritative_lnurl_nostr_pubkey.clone())
+        }
+        None => None,
+    };
+
     Ok(ParsedLnurlEnv {
         profile: Some(CommunityLnurlProfileV1 {
             mode,
@@ -646,6 +677,7 @@ pub fn parse_lnurl_env_config<F: Fn(&str) -> Option<String>>(
         }),
         min_sendable_msats,
         max_sendable_msats,
+        platform_lnurl_nostr_pubkey,
     })
 }
 
@@ -862,6 +894,33 @@ pub fn run_startup_preflight(
         }
     }
 
+    if let Some(ref plat_pk) = cfg.platform_lnurl_nostr_pubkey {
+        if !is_canonical_hex64(plat_pk) || plat_pk == &cfg.boot.owner_pubkey_hex64 {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "relay-server::startup_preflight",
+                trace_id,
+            )
+            .with_detail(
+                "platform_lnurl_nostr_pubkey must be canonical 64-hex and distinct from owner_pubkey_hex64",
+            ));
+        }
+        if let Some(ref lp) = cfg.lnurl_profile {
+            if lp.mode == CommunityLnurlMode::SelfHostedCommunityLnurl
+                && plat_pk == &lp.authoritative_lnurl_nostr_pubkey
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::startup_preflight",
+                    trace_id,
+                )
+                .with_detail(
+                    "platform_lnurl_nostr_pubkey must not collide with Mode A authoritative_lnurl_nostr_pubkey",
+                ));
+            }
+        }
+    }
+
     // 6. Zero-GPS 7-field directory card + full NIP-11 self-check
     validate_directory_card(&cfg.directory_card, trace_id).map_err(|_| {
         DomainError::new(
@@ -931,6 +990,7 @@ mod tests {
             lnurl_profile: parsed.profile,
             lnurl_min_sendable_msats: parsed.min_sendable_msats,
             lnurl_max_sendable_msats: parsed.max_sendable_msats,
+            platform_lnurl_nostr_pubkey: parsed.platform_lnurl_nostr_pubkey,
         }
     }
 
@@ -1223,6 +1283,7 @@ mod tests {
                 profile: None,
                 min_sendable_msats: 1_500,
                 max_sendable_msats: 10_000_000_000,
+                platform_lnurl_nostr_pubkey: None,
             },
         );
         assert_eq!(
@@ -1532,5 +1593,85 @@ mod tests {
                 "safe_detail MUST NEVER echo raw env value"
             );
         }
+    }
+
+    #[test]
+    fn platform_lnurl_nostr_pubkey_parses_inherits_in_mode_c_and_fails_closed_on_bad_or_owner_collision() {
+        let owner_pk = "a".repeat(64);
+        let plat_pk = "d".repeat(64);
+        let comm_pk = "c".repeat(64);
+        let pub_pk = "e".repeat(64);
+
+        // 1. Standalone PCA_PLATFORM_LNURL_NOSTR_PUBKEY with no PCA_LNURL_* succeeds
+        let env_only_plat = env_from_pairs(&[("PCA_PLATFORM_LNURL_NOSTR_PUBKEY", &plat_pk)]);
+        let parsed = parse_lnurl_env_config(|k| env_only_plat.get(k).cloned(), "t-plat-only")
+            .unwrap();
+        assert_eq!(parsed.profile, None);
+        assert_eq!(parsed.platform_lnurl_nostr_pubkey.as_deref(), Some(plat_pk.as_str()));
+        let cfg_ok = base_relay_config(&owner_pk, parsed);
+        assert!(run_startup_preflight(&cfg_ok, "t-plat-boot").is_ok());
+
+        // 2. Mode C inherits platform_lnurl_nostr_pubkey from PCA_LNURL_NOSTR_PUBKEY when unset
+        let env_mode_c = env_from_pairs(&[
+            ("PCA_LNURL_MODE", "mode_c"),
+            ("PCA_LNURL_DOMAIN", "rindingvijk.com"),
+            ("PCA_LNURL_NOSTR_PUBKEY", &plat_pk),
+        ]);
+        let parsed_c =
+            parse_lnurl_env_config(|k| env_mode_c.get(k).cloned(), "t-plat-c").unwrap();
+        assert_eq!(
+            parsed_c.platform_lnurl_nostr_pubkey.as_deref(),
+            Some(plat_pk.as_str())
+        );
+
+        // 3. Mode A with distinct platform_lnurl_nostr_pubkey preserves both pinned signers
+        let env_mode_a = env_from_pairs(&[
+            ("PCA_LNURL_MODE", "mode_a"),
+            ("PCA_LNURL_DOMAIN", "kimbo.bitcoinbabies.org"),
+            ("PCA_LNURL_NOSTR_PUBKEY", &comm_pk),
+            ("PCA_LNURL_ZAP_PUBLISHER_PUBKEY", &pub_pk),
+            ("PCA_PLATFORM_LNURL_NOSTR_PUBKEY", &plat_pk),
+        ]);
+        let parsed_a =
+            parse_lnurl_env_config(|k| env_mode_a.get(k).cloned(), "t-plat-a").unwrap();
+        assert_eq!(
+            parsed_a.platform_lnurl_nostr_pubkey.as_deref(),
+            Some(plat_pk.as_str())
+        );
+        assert!(run_startup_preflight(&base_relay_config(&owner_pk, parsed_a), "t-a-ok").is_ok());
+
+        // 4. Malformed PCA_PLATFORM_LNURL_NOSTR_PUBKEY fails closed with zero raw echo
+        for bad in ["", "not-hex", &"A".repeat(64), &"d".repeat(63), "nsec1secret"] {
+            let env_bad = env_from_pairs(&[("PCA_PLATFORM_LNURL_NOSTR_PUBKEY", bad)]);
+            let err = parse_lnurl_env_config(|k| env_bad.get(k).cloned(), "t-plat-bad")
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RelayFailClosedMisconfigured);
+            if !bad.is_empty() {
+                assert!(!err.safe_detail.as_deref().unwrap_or("").contains(bad));
+            }
+        }
+
+        // 5. Owner pubkey collision fails closed in run_startup_preflight
+        let env_collide = env_from_pairs(&[("PCA_PLATFORM_LNURL_NOSTR_PUBKEY", &owner_pk)]);
+        let parsed_col =
+            parse_lnurl_env_config(|k| env_collide.get(k).cloned(), "t-plat-col").unwrap();
+        let err = run_startup_preflight(&base_relay_config(&owner_pk, parsed_col), "t-col-boot")
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RelayFailClosedMisconfigured);
+
+        // 6. Mode A collision between platform_lnurl_nostr_pubkey and authoritative_lnurl_nostr_pubkey fails closed (`SEC-M23-03`)
+        let env_mode_a_col = env_from_pairs(&[
+            ("PCA_LNURL_MODE", "mode_a"),
+            ("PCA_LNURL_DOMAIN", "kimbo.bitcoinbabies.org"),
+            ("PCA_LNURL_NOSTR_PUBKEY", &comm_pk),
+            ("PCA_LNURL_ZAP_PUBLISHER_PUBKEY", &pub_pk),
+            ("PCA_PLATFORM_LNURL_NOSTR_PUBKEY", &comm_pk),
+        ]);
+        let parsed_a_col =
+            parse_lnurl_env_config(|k| env_mode_a_col.get(k).cloned(), "t-a-col").unwrap();
+        let err_a_col =
+            run_startup_preflight(&base_relay_config(&owner_pk, parsed_a_col), "t-a-col-boot")
+                .unwrap_err();
+        assert_eq!(err_a_col.code, ErrorCode::RelayFailClosedMisconfigured);
     }
 }

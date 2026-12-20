@@ -17,6 +17,13 @@ live-network = [
     "adapter-relay-sync/live-relay-tls",
     "adapter-wallet-spark/live-tls",
 ]
+# Opt-in Milestone 2.3 live Bitcoin-only Spark Regtest wallet + native Breez fiat rates.
+# Default builds (`default = []`) compile 0 Spark SDK crates (`INV-M23-01`).
+# `live-spark-mainnet` is intentionally NOT forwarded until GC5-10 Production Go-Live.
+live-spark-sdk = [
+    "live-network",
+    "adapter-wallet-spark/live-spark-sdk",
+]
 # Test-only FFI harness enabling deterministic VirtualClock, fast scrypt & Spark settlement fault injection
 # strictly for local/CI host parity tests.
 # Production builds MUST compile with default or live-network features (NEVER test-ffi-harness!).

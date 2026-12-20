@@ -954,7 +954,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Mama Grace Produce'), findsOneWidget);
     expect(find.text('Kimbo Savings Deposit'), findsOneWidget);
-    expect(find.text('Settled'), findsWidgets);
+    // Slice M2.3: noisy Settled pill omitted on settled rows; tap row to view Settled on paper receipt
+    expect(find.text('Settled'), findsNothing);
   });
 
   testWidgets(
@@ -2498,6 +2499,294 @@ void main() {
       expect(unlocked.success, isTrue);
     } finally {
       session2.dispose();
+    }
+  });
+
+  test(
+      'Slice M2.3 live Rust FFI wire parity: all 12 RuntimeCommands (wallet slots, home tiles, fiat rates & prefs, quick-zap, smart send, receive addresses, dual LNURL alias, ESC/POS receipt, drain zaps) & Shop spend confirmation',
+      () {
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+      isMerchantOrStaff: true,
+    );
+    try {
+      // 1. Provision Personal + Shop vaults
+      expect(facade.provisionNativeAccount('246810')['status'], equals('ok'));
+      expect(facade.provisionShopAccount('654321')['status'], equals('ok'));
+
+      // Before backup: BackupRequiredHomeTile MUST appear in query_home_tiles
+      final HomeTilesSnapshot tilesLocked = facade.loadHomeTiles();
+      expect(tilesLocked.nowUnix, equals(1700000000));
+      expect(
+        tilesLocked.tiles.whereType<BackupRequiredHomeTile>(),
+        hasLength(1),
+      );
+
+      // Complete both 3-word backup quizzes
+      final List<String> personalWords =
+          (facade.getBackupWords()['words'] as List<dynamic>).cast<String>();
+      expect(
+        facade.completeBackupQuiz(
+          <int>[0, 3, 7],
+          <String>[personalWords[0], personalWords[3], personalWords[7]],
+        )['status'],
+        equals('ok'),
+      );
+      final List<String> shopWords =
+          (facade.getShopBackupWords()['words'] as List<dynamic>)
+              .cast<String>();
+      expect(
+        facade.completeShopBackupQuiz(
+          <int>[1, 4, 9],
+          <String>[shopWords[1], shopWords[4], shopWords[9]],
+        )['status'],
+        equals('ok'),
+      );
+
+      // 2. Single Swappable Platform Domain hydrated from Rust + Personal/Shop slot switching
+      final HomeSnapshot snap0 = facade.loadHomeSnapshot();
+      expect(snap0.platformLnurlDomain, isNotEmpty);
+      expect(facade.platformLnurlDomain, equals(snap0.platformLnurlDomain));
+      expect(snap0.hasShopVault, isTrue);
+      expect(facade.hasShopVault, isTrue);
+      expect(facade.activeWalletSlot, equals(ProfileSlot.personal));
+
+      final WalletOperationResult toShop =
+          facade.setActiveWalletSlot(ProfileSlot.shop);
+      expect(toShop.success, isTrue);
+      expect(facade.activeWalletSlot, equals(ProfileSlot.shop));
+      final List<WalletActivityItem> shopActs0 =
+          facade.loadWalletActivitiesForSlot(ProfileSlot.shop);
+      expect(shopActs0, isEmpty);
+
+      final WalletOperationResult backPersonal =
+          facade.setActiveWalletSlot(ProfileSlot.personal);
+      expect(backPersonal.success, isTrue);
+      expect(facade.activeWalletSlot, equals(ProfileSlot.personal));
+
+      // 3. Modular query_home_tiles wire parity (BackupRequired gone, BentoRow is_merchant_or_staff, 7-day Agenda today_day_index)
+      final HomeTilesSnapshot tilesActive = facade.loadHomeTiles();
+      expect(tilesActive.tiles.whereType<BackupRequiredHomeTile>(), isEmpty);
+      final BentoRowHomeTile bento =
+          tilesActive.tiles.whereType<BentoRowHomeTile>().single;
+      expect(bento.showShopPos, isTrue);
+      expect(bento.fiatCurrency, isNotEmpty);
+      final AgendaSevenDayHomeTile agenda =
+          tilesActive.tiles.whereType<AgendaSevenDayHomeTile>().single;
+      expect(agenda.days, hasLength(7));
+      expect(agenda.days.first.isToday, isTrue);
+      expect(agenda.days.where((AgendaDayItem d) => d.isToday), hasLength(1));
+      expect(
+        agenda.days.first.dayIndexUtc,
+        equals(1700000000 ~/ 86400),
+      );
+
+      // 4. RefreshFiatRates + ConfigureFiatPreferences + ConfigureQuickZapDefault
+      final FiatRateRefreshResult refreshRes = facade.refreshFiatRates();
+      expect(refreshRes.success, isTrue);
+      expect(refreshRes.currency, isNotEmpty);
+
+      final WalletOperationResult eurRes =
+          facade.configureFiatPreferences('EUR');
+      expect(eurRes.success, isTrue);
+      expect(facade.preferredCurrencyOverride, equals('EUR'));
+      expect(facade.fiatDisplaySuppressedByUser, isFalse);
+
+      final WalletOperationResult satsOnlyRes =
+          facade.configureFiatPreferences('SATS_ONLY');
+      expect(satsOnlyRes.success, isTrue);
+      expect(facade.fiatDisplaySuppressedByUser, isTrue);
+
+      final WalletOperationResult invalidPref =
+          facade.configureFiatPreferences('INVALID_XYZ');
+      expect(invalidPref.success, isFalse);
+
+      final WalletOperationResult clearPref =
+          facade.configureFiatPreferences(null);
+      expect(clearPref.success, isTrue);
+      expect(facade.preferredCurrencyOverride, isNull);
+      expect(facade.fiatDisplaySuppressedByUser, isFalse);
+
+      final WalletOperationResult qzOk = facade.configureQuickZapDefault(1500);
+      expect(qzOk.success, isTrue);
+      expect(facade.quickZapDefaultSats, equals(1500));
+      final WalletOperationResult qzOver =
+          facade.configureQuickZapDefault(5001);
+      expect(qzOver.success, isFalse);
+
+      // 5. ClassifyPaymentTarget (all 5 rails + fail-closed http://)
+      final WalletOperationResult invShop = facade.createReceiveInvoice(
+        2100,
+        slot: ProfileSlot.shop,
+      );
+      expect(invShop.success, isTrue);
+      expect(invShop.invoiceOrReceipt, isNotNull);
+
+      final SmartSendClassificationResult clsBolt11 =
+          facade.classifyPaymentTarget(invShop.invoiceOrReceipt!);
+      expect(clsBolt11.isValid, isTrue);
+      expect(clsBolt11.targetKind, equals(SmartSendTargetKind.bolt11));
+      expect(clsBolt11.embeddedAmountSats, equals(2100));
+
+      final SmartSendClassificationResult clsLud16 =
+          facade.classifyPaymentTarget('mama.grace@${facade.platformLnurlDomain}');
+      expect(clsLud16.isValid, isTrue);
+      expect(clsLud16.targetKind, equals(SmartSendTargetKind.lightningAddress));
+
+      final SmartSendClassificationResult clsLnurlHttps =
+          facade.classifyPaymentTarget(
+        'https://${facade.platformLnurlDomain}/.well-known/lnurlp/mama',
+      );
+      expect(clsLnurlHttps.isValid, isTrue);
+      expect(clsLnurlHttps.targetKind, equals(SmartSendTargetKind.lnurlHttps));
+
+      final SmartSendClassificationResult clsHttpBlocked =
+          facade.classifyPaymentTarget(
+        'http://insecure.example/.well-known/lnurlp/mama',
+      );
+      expect(clsHttpBlocked.isValid, isFalse);
+      expect(
+        clsHttpBlocked.errorCode,
+        equals('WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED'),
+      );
+
+      // 6. CreateReceiveAddress (bitcoin_l1 + spark) + classify returned addresses round-trip!
+      final ReceiveAddressResult btcAddr = facade.createReceiveAddress(
+        slot: ProfileSlot.personal,
+        rail: 'bitcoin_l1',
+      );
+      expect(btcAddr.success, isTrue);
+      expect(btcAddr.address, isNotNull);
+      final SmartSendClassificationResult clsBtc =
+          facade.classifyPaymentTarget(btcAddr.address!);
+      expect(clsBtc.isValid, isTrue);
+      expect(clsBtc.targetKind, equals(SmartSendTargetKind.bitcoinL1));
+
+      final ReceiveAddressResult sparkAddr = facade.createReceiveAddress(
+        slot: ProfileSlot.shop,
+        rail: 'spark',
+      );
+      expect(sparkAddr.success, isTrue);
+      expect(sparkAddr.address, isNotNull);
+      final SmartSendClassificationResult clsSpark =
+          facade.classifyPaymentTarget(sparkAddr.address!);
+      expect(clsSpark.isValid, isTrue);
+      expect(clsSpark.targetKind, equals(SmartSendTargetKind.sparkAddress));
+
+      // 7. Dual Lightning Address: permanent handle + optional community alias + selectActiveLightningAddress
+      final ProfileOperationResult permHandle = facade.reserveLightningHandle(
+        isShop: false,
+        handle: 'mama.grace',
+      );
+      expect(permHandle.success, isTrue);
+
+      final CommunityOperationResult joinKilifi =
+          facade.joinCommunityWithInvite(
+        relayUrl: 'wss://kilifi.circular.example',
+        inviteCode: 'KIJIJI-KILIFI-2026',
+      );
+      expect(joinKilifi.success, isTrue);
+      expect(joinKilifi.community, isNotNull);
+      expect(
+        facade.switchActiveCommunity(joinKilifi.community!.id).success,
+        isTrue,
+      );
+      expect(
+        facade.loadOwnProfile(isShop: false).permanentLud16,
+        equals('mama.grace@${facade.platformLnurlDomain}'),
+      );
+
+      final ProfileOperationResult aliasClaim = facade.claimCommunityLnurlAlias(
+        slot: ProfileSlot.personal,
+        handle: 'mama.kilifi',
+        setActive: true,
+      );
+      expect(aliasClaim.success, isTrue);
+      expect(
+        aliasClaim.profile?.activeAddressSource,
+        equals(ActiveLightningAddressSource.communityAlias),
+      );
+      expect(
+        aliasClaim.profile?.communityAliasLud16,
+        startsWith('mama.kilifi@'),
+      );
+
+      final ProfileOperationResult backPerm =
+          facade.selectActiveLightningAddress(
+        slot: ProfileSlot.personal,
+        source: ActiveLightningAddressSource.permanentKijiji,
+      );
+      expect(backPerm.success, isTrue);
+      expect(
+        backPerm.profile?.activeAddressSource,
+        equals(ActiveLightningAddressSource.permanentKijiji),
+      );
+
+      // 8. Shop Wallet ExecuteSendPayment explicit confirmation + Shop Spend PIN gate
+      final WalletOperationResult shopNoConfirm = facade.executeSendPayment(
+        'neighbor@${facade.platformLnurlDomain}',
+        500,
+        slot: ProfileSlot.shop,
+        confirmedShopWallet: false,
+        idempotencyKey: 'm23-shop-noconfirm',
+      );
+      expect(shopNoConfirm.success, isFalse);
+
+      // 9. FormatEscposReceipt (valid receipt -> ESC @ 0x1B 0x40 bytes; PII/ESC injection -> RECEIPT_PII_VIOLATION)
+      final FormattedEscposReceiptResult escOk = facade.formatEscposReceipt(
+        const ReceiptDocumentModel(
+          shopOrWalletLabel: 'Shop · Mama Grace',
+          communityName: 'Kilifi Circular',
+          receiptRefShort: 'M23-8841',
+          settledAtUtcBucket: '2026-06-15 14:00 UTC',
+          amountSats: 2100,
+          fiatCurrency: 'KES',
+          fiatMajorLabel: '210.00 KES',
+          paymentMethodLabel: 'Lightning',
+          thankYouLine: 'Thank you for supporting local trade.',
+        ),
+      );
+      expect(escOk.success, isTrue);
+      expect(escOk.escposBytes, isNotNull);
+      expect(escOk.byteLen, greaterThan(16));
+      expect(escOk.escposBytes![0], equals(0x1B));
+      expect(escOk.escposBytes![1], equals(0x40));
+
+      final FormattedEscposReceiptResult escPii = facade.formatEscposReceipt(
+        const ReceiptDocumentModel(
+          shopOrWalletLabel: 'Shop · Mama Grace',
+          communityName: 'Kilifi Circular',
+          receiptRefShort: 'M23-BAD1',
+          settledAtUtcBucket: '2026-06-15 14:00 UTC',
+          amountSats: 2100,
+          paymentMethodLabel: 'Lightning',
+          thankYouLine: 'nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq',
+        ),
+      );
+      expect(escPii.success, isFalse);
+      expect(escPii.errorCode, equals('RECEIPT_PII_VIOLATION'));
+
+      final FormattedEscposReceiptResult escCtl = facade.formatEscposReceipt(
+        const ReceiptDocumentModel(
+          shopOrWalletLabel: 'Shop \x1B@ Injection',
+          communityName: 'Kilifi Circular',
+          receiptRefShort: 'M23-CTL1',
+          settledAtUtcBucket: '2026-06-15 14:00 UTC',
+          amountSats: 2100,
+          paymentMethodLabel: 'Lightning',
+          thankYouLine: 'Thanks',
+        ),
+      );
+      expect(escCtl.success, isFalse);
+      expect(escCtl.errorCode, equals('RECEIPT_PII_VIOLATION'));
+
+      // 10. DrainReceivedZapReceipts
+      final Map<String, dynamic> drained =
+          facade.drainReceivedZapReceipts(slot: ProfileSlot.personal);
+      expect(drained['relayed_count'], equals(0));
+      expect(drained['receipt_ids'], isA<List<dynamic>>());
+    } finally {
+      facade.dispose();
     }
   });
 }

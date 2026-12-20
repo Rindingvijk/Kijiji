@@ -184,6 +184,42 @@ pub trait LnurlHttpClientPort: Send + Sync {
     fn get_https_json(&self, url: &str, trace_id: &str) -> Result<LnurlHttpResponse, DomainError>;
 }
 
+/// Primary fiat exchange rate quote normalized from Spark (`breez-sdk-spark::list_fiat_rates()`, `ARCH-M2S3-001` §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiatRateQuote {
+    pub currency_code: String,
+    pub sats_per_major_unit_x100: u64,
+    pub fetched_at_unix: i64,
+    pub fraction_size: u32,
+}
+
+/// Read-only live Spark balance & Bitcoin-only activity snapshot (`ARCH-M2S3-001` §1.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveSparkBalanceSnapshot {
+    pub balance_sats: u64,
+    pub available_balance_sats: u64,
+    pub activities: Vec<WalletActivityRecord>,
+    pub last_synced_at_unix: Option<i64>,
+}
+
+/// Deterministic fault categories for isolated ESC/POS receipt printing (`ARCH-M2S3-001` §4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrinterFaultKind {
+    BluetoothDisabled,
+    PrinterDisconnected,
+    PaperOut,
+    WriteTimeout,
+}
+
+/// Sub-port of #6 `WalletPaymentPort` (`BC-03` — `ADR-0006` §4.5 #2, `INV-M23-05`).
+/// Targets strictly OS-paired Classic BT SPP/RFCOMM (`0` `BLUETOOTH_SCAN`, `0` GPS/location).
+/// Printer failures MUST NEVER roll back or fail a settled payment.
+pub trait ReceiptPrinterPort: Send + Sync {
+    fn is_printer_paired(&self) -> bool;
+    fn print_escpos(&self, bytes: &[u8], trace_id: &str) -> Result<(), DomainError>;
+}
+
 /// 7. `MerchantDelegationPort` (`INT-04`, `INT-05`) — Tier 1 Immutable (Decision A1).
 pub trait MerchantDelegationPort: Send + Sync {
     fn issue_staff_pairing(

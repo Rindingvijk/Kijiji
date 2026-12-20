@@ -5,6 +5,10 @@ use crate::classroom::reject_raw_html_or_script;
 use crate::handles_and_profiles::{
     has_forbidden_control_or_bidi, is_canonical_hex64, validate_public_https_url,
 };
+use crate::nip57::{
+    bech32_char_to_fe5, bech32_verify_checksum, decode_bech32_lnurl_utf8, is_uniform_ascii_case,
+    parse_bolt11_amount_msat, MAX_BOLT11_AMOUNT_SATS,
+};
 use crate::ssrf::{is_valid_public_fqdn, validate_lnurl_https_url};
 use core_ports::ExchangeRateSnapshot;
 use core_redaction::contains_gps_pattern;
@@ -14,7 +18,7 @@ use core_types::{
     EXCHANGE_RATE_STALE_SECONDS, EXCHANGE_RATE_SUPPRESS_SECONDS, L1_DUST_MIN_SATS,
     L1_EXIT_FEE_RATIO_WARN_BPS, MERCHANT_BROADCAST_MAX_PER_24H,
     MERCHANT_DISCOUNT_MAX_EXPIRY_SECONDS, MERCHANT_MAX_ACTIVE_DISCOUNTS,
-    MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS, QUICK_ZAP_CAP_SATS,
+    MERCHANT_PAYOUT_TARGET_CHANGED_WARN_SECONDS, QUICK_ZAP_CAP_SATS, QUICK_ZAP_MAX_CONFIG_SATS,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -334,12 +338,15 @@ pub fn canonicalize_lnurl_recipient(
     Ok((domain.to_string(), canonical_url, digest))
 }
 
-/// Classifies and hashes any Bitcoin-only payment target into [`PayoutTargetClass`] (`SEC-P4S6-SPEC-04`).
+/// Classifies and hashes any Bitcoin-only payment target for a specific [`BitcoinNetwork`]
+/// into [`PayoutTargetClass`] (`SEC-P4S6-SPEC-04`, `SEC-M23-01`).
 ///
 /// Guarantees that `local@domain` and `https://domain[:443]/.well-known/lnurlp/local[/]`
-/// ALWAYS produce the exact same `ReusableMerchantTarget { target_sha256 }` digest!
-pub fn classify_and_hash_payout_target_v1(
+/// ALWAYS produce the exact same `ReusableMerchantTarget { target_sha256 }` digest, and
+/// rejects cross-network prefixes fail-closed with `WalletInvoiceMalformed`.
+pub fn classify_and_hash_payout_target_for_network(
     raw_target: &str,
+    network: BitcoinNetwork,
     trace_id: &str,
 ) -> Result<PayoutTargetClass, DomainError> {
     let trimmed = raw_target.trim();
@@ -398,30 +405,86 @@ pub fn classify_and_hash_payout_target_v1(
         return Ok(PayoutTargetClass::ReusableMerchantTarget { target_sha256 });
     }
 
-    // 4. Mainnet BOLT11 (`lnbc...`, excluding `lnbcrt...`) -> Ephemeral single-use invoice (NEVER overwrites pin!)
-    if lower.starts_with("lnbc") && !lower.starts_with("lnbcrt") {
-        return Ok(PayoutTargetClass::EphemeralBolt11Mainnet {
-            challenge_target_sha256: hash_ephemeral_bolt11_v1(&lower),
-        });
-    }
-
-    // 5. Static Mainnet Spark address (`spark1...`)
-    if lower.starts_with("spark1") {
-        return Ok(PayoutTargetClass::ReusableMerchantTarget {
-            target_sha256: hash_payout_target_v1(&lower),
-        });
-    }
-
-    // 6. Static Mainnet Bitcoin L1 Bech32/Bech32m (`bc1...`, lowercased) or Base58 (`1...`/`3...`, case-preserved)
-    if lower.starts_with("bc1q") || lower.starts_with("bc1p") {
-        return Ok(PayoutTargetClass::ReusableMerchantTarget {
-            target_sha256: hash_payout_target_v1(&lower),
-        });
-    }
-    if trimmed.starts_with('1') || trimmed.starts_with('3') {
-        return Ok(PayoutTargetClass::ReusableMerchantTarget {
-            target_sha256: hash_payout_target_v1(trimmed),
-        });
+    // 4–6. Network-locked BOLT11, Spark, and Bitcoin L1 targets (cross-network prefixes fail closed!)
+    match network {
+        BitcoinNetwork::Mainnet => {
+            if lower.starts_with("lnbc") && !lower.starts_with("lnbcrt") {
+                return Ok(PayoutTargetClass::EphemeralBolt11Mainnet {
+                    challenge_target_sha256: hash_ephemeral_bolt11_v1(&lower),
+                });
+            }
+            if lower.starts_with("spark1") {
+                return Ok(PayoutTargetClass::ReusableMerchantTarget {
+                    target_sha256: hash_payout_target_v1(&lower),
+                });
+            }
+            if lower.starts_with("bc1q") || lower.starts_with("bc1p") {
+                return Ok(PayoutTargetClass::ReusableMerchantTarget {
+                    target_sha256: hash_payout_target_v1(&lower),
+                });
+            }
+            if trimmed.starts_with('1') || trimmed.starts_with('3') {
+                return Ok(PayoutTargetClass::ReusableMerchantTarget {
+                    target_sha256: hash_payout_target_v1(trimmed),
+                });
+            }
+        }
+        BitcoinNetwork::Regtest => {
+            if lower.starts_with("lnbcrt") {
+                return Ok(PayoutTargetClass::EphemeralBolt11Mainnet {
+                    challenge_target_sha256: hash_ephemeral_bolt11_v1(&lower),
+                });
+            }
+            if lower.starts_with("sparkrt1") {
+                return Ok(PayoutTargetClass::ReusableMerchantTarget {
+                    target_sha256: hash_payout_target_v1(&lower),
+                });
+            }
+            if lower.starts_with("bcrt1q") || lower.starts_with("bcrt1p") {
+                return Ok(PayoutTargetClass::ReusableMerchantTarget {
+                    target_sha256: hash_payout_target_v1(&lower),
+                });
+            }
+        }
+        BitcoinNetwork::Testnet => {
+            if lower.starts_with("lntb") && !lower.starts_with("lntbs") {
+                return Ok(PayoutTargetClass::EphemeralBolt11Mainnet {
+                    challenge_target_sha256: hash_ephemeral_bolt11_v1(&lower),
+                });
+            }
+            if lower.starts_with("sparkt1") {
+                return Ok(PayoutTargetClass::ReusableMerchantTarget {
+                    target_sha256: hash_payout_target_v1(&lower),
+                });
+            }
+            if lower.starts_with("tb1q") || lower.starts_with("tb1p") {
+                return Ok(PayoutTargetClass::ReusableMerchantTarget {
+                    target_sha256: hash_payout_target_v1(&lower),
+                });
+            }
+            if trimmed.starts_with('m') || trimmed.starts_with('n') || trimmed.starts_with('2') {
+                return Ok(PayoutTargetClass::ReusableMerchantTarget {
+                    target_sha256: hash_payout_target_v1(trimmed),
+                });
+            }
+        }
+        BitcoinNetwork::Signet => {
+            if lower.starts_with("lntbs") {
+                return Ok(PayoutTargetClass::EphemeralBolt11Mainnet {
+                    challenge_target_sha256: hash_ephemeral_bolt11_v1(&lower),
+                });
+            }
+            if lower.starts_with("sparks1") {
+                return Ok(PayoutTargetClass::ReusableMerchantTarget {
+                    target_sha256: hash_payout_target_v1(&lower),
+                });
+            }
+            if lower.starts_with("tb1q") || lower.starts_with("tb1p") {
+                return Ok(PayoutTargetClass::ReusableMerchantTarget {
+                    target_sha256: hash_payout_target_v1(&lower),
+                });
+            }
+        }
     }
 
     Err(DomainError::new(
@@ -429,7 +492,18 @@ pub fn classify_and_hash_payout_target_v1(
         "core-protocol-engine::commerce",
         trace_id,
     )
-    .with_detail("unsupported payment target for payout pin classification"))
+    .with_detail("unsupported or cross-network payment target for payout pin classification"))
+}
+
+/// Classifies and hashes any Mainnet Bitcoin-only payment target into [`PayoutTargetClass`] (`SEC-P4S6-SPEC-04`).
+///
+/// Guarantees that `local@domain` and `https://domain[:443]/.well-known/lnurlp/local[/]`
+/// ALWAYS produce the exact same `ReusableMerchantTarget { target_sha256 }` digest!
+pub fn classify_and_hash_payout_target_v1(
+    raw_target: &str,
+    trace_id: &str,
+) -> Result<PayoutTargetClass, DomainError> {
+    classify_and_hash_payout_target_for_network(raw_target, BitcoinNetwork::Mainnet, trace_id)
 }
 
 /// Strictly decodes and validates a `LocalPersistencePort` `merchant_payout_pins` row (`SEC-P4S6-SPEC-04`).
@@ -862,13 +936,395 @@ pub fn can_owner_override_staff_listing(
 #[must_use]
 pub fn classify_rate_freshness(fetched_at_unix: i64, clock_now_unix: i64) -> RateFreshnessBand {
     let age = clock_now_unix.saturating_sub(fetched_at_unix);
-    if age < 0 || (age as u64) <= EXCHANGE_RATE_STALE_SECONDS {
+    if age < 0 {
+        RateFreshnessBand::SuppressedSatsOnly24h
+    } else if (age as u64) <= EXCHANGE_RATE_STALE_SECONDS {
         RateFreshnessBand::Fresh
     } else if (age as u64) <= EXCHANGE_RATE_SUPPRESS_SECONDS {
         RateFreshnessBand::StaleAmberWarn
     } else {
         RateFreshnessBand::SuppressedSatsOnly24h
     }
+}
+
+/// Pure fixed-point normalization converting a Breez Spark fiat rate (`fiat major units per 1 BTC`)
+/// into integer `sats_per_major_unit_x100` (`ARCH-M2S3-001` §2.1).
+///
+/// Rejects `NaN`, `±inf`, `<= 0.0`, or out-of-range values fail-closed with `ExchangeRateUnavailable`.
+/// Example: `1 BTC = 10_000_000.0 KES` -> `1 KES = 10.00 sats` -> `1_000`.
+pub fn fiat_major_per_btc_to_sats_per_major_x100(
+    fiat_per_btc: f64,
+    trace_id: &str,
+) -> Result<u64, DomainError> {
+    if !fiat_per_btc.is_finite() || fiat_per_btc <= 0.0 {
+        return Err(DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("fiat_per_btc rate must be finite and > 0"));
+    }
+    let raw = ((100_000_000.0_f64 * 100.0_f64) / fiat_per_btc).round();
+    if !raw.is_finite() || raw < 1.0 || raw > (u64::MAX as f64) {
+        return Err(DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("normalized sats_per_major_unit_x100 out of valid integer bounds"));
+    }
+    Ok(raw as u64)
+}
+
+/// Validates a configurable Quick-Zap default satoshi amount (`1..=QUICK_ZAP_MAX_CONFIG_SATS`)
+/// and returns `requires_pin` (`true` strictly when `amount_sats > QUICK_ZAP_CAP_SATS`, `ARCH-M2S3-001` §5.3).
+pub fn validate_quick_zap_default_sats(
+    amount_sats: u64,
+    trace_id: &str,
+) -> Result<bool, DomainError> {
+    if amount_sats == 0 || amount_sats > QUICK_ZAP_MAX_CONFIG_SATS {
+        return Err(DomainError::new(
+            ErrorCode::WalletInvoiceMalformed,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("quick_zap_default_sats must be within 1..=5_000 sats"));
+    }
+    Ok(amount_sats > QUICK_ZAP_CAP_SATS)
+}
+
+/// Unified Smart Send target classification kind (`ARCH-M2S3-001` §5.1 & §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmartSendTargetKind {
+    Bolt11,
+    LightningAddress,
+    LnurlHttps,
+    SparkAddress,
+    BitcoinL1,
+}
+
+/// Deterministic Smart Send classification result (`ARCH-M2S3-001` §5.1 & §6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartSendTargetClassification {
+    pub target_kind: SmartSendTargetKind,
+    pub canonical_target: String,
+    pub embedded_amount_sats: Option<u64>,
+    pub requires_pin: bool,
+}
+
+fn is_valid_base58_char(b: u8) -> bool {
+    matches!(
+        b,
+        b'1'..=b'9'
+            | b'A'..=b'H'
+            | b'J'..=b'N'
+            | b'P'..=b'Z'
+            | b'a'..=b'k'
+            | b'm'..=b'z'
+    )
+}
+
+fn strip_optional_payment_uri_prefix(raw: &str) -> &str {
+    if raw.len() > 10 && raw[..10].eq_ignore_ascii_case("lightning:") {
+        &raw[10..]
+    } else if raw.len() > 8 && raw[..8].eq_ignore_ascii_case("bitcoin:") {
+        let rest = &raw[8..];
+        if !rest.contains('?') {
+            rest
+        } else {
+            raw
+        }
+    } else {
+        raw
+    }
+}
+
+/// Pure Bitcoin-only Smart Send classifier accepting BOLT11, Lightning Address (`user@domain`),
+/// `https://` LNURL / Bech32 `lnurl1...`, Spark Address (`spark1...`/`sparkrt1...`), and
+/// On-Chain Bitcoin L1 (`bc1...`/`1...`/`3...` on Mainnet; `bcrt1...` on Regtest).
+///
+/// Fails closed on `http://` (`WalletPlaintextHttpLnurlBlocked`), cross-network prefixes,
+/// malformed Bech32 checksums, and all non-Bitcoin/token strings (`ARCH-M2S3-001` §5.1).
+pub fn classify_smart_send_target(
+    raw: &str,
+    active_network: BitcoinNetwork,
+    trace_id: &str,
+) -> Result<SmartSendTargetClassification, DomainError> {
+    let trimmed_outer = raw.trim();
+    if trimmed_outer.is_empty()
+        || !trimmed_outer.is_ascii()
+        || has_forbidden_control_or_bidi(trimmed_outer, false)
+        || trimmed_outer
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+    {
+        return Err(DomainError::new(
+            ErrorCode::WalletInvoiceMalformed,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("empty or malformed payment target"));
+    }
+
+    let trimmed = strip_optional_payment_uri_prefix(trimmed_outer);
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 1. Plaintext http:// hard-blocked fail-closed (`NEG-03`)
+    if lower.starts_with("http://") {
+        return Err(DomainError::new(
+            ErrorCode::WalletPlaintextHttpLnurlBlocked,
+            "core-protocol-engine::commerce",
+            trace_id,
+        )
+        .with_detail("plaintext http:// LNURL blocked fail-closed"));
+    }
+
+    // 2. Bech32 `lnurl1...` -> decode to UTF-8 URL and enforce HTTPS-only + SSRF public FQDN
+    if lower.starts_with("lnurl1") {
+        let decoded_url = decode_bech32_lnurl_utf8(trimmed).ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("malformed Bech32 lnurl1 payload or checksum")
+        })?;
+        let decoded_trimmed = decoded_url.trim();
+        let decoded_lower = decoded_trimmed.to_ascii_lowercase();
+        if decoded_lower.starts_with("http://") {
+            return Err(DomainError::new(
+                ErrorCode::WalletPlaintextHttpLnurlBlocked,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("decoded lnurl1 points to plaintext http:// (blocked fail-closed)"));
+        }
+        let validated = validate_lnurl_https_url(decoded_trimmed, trace_id)?;
+        let canonical_target = format!("https://{}{}", validated.fqdn, validated.path_and_query);
+        return Ok(SmartSendTargetClassification {
+            target_kind: SmartSendTargetKind::LnurlHttps,
+            canonical_target,
+            embedded_amount_sats: None,
+            requires_pin: false,
+        });
+    }
+
+    // 3. Direct HTTPS LNURL endpoint
+    if lower.starts_with("https://") {
+        let validated = validate_lnurl_https_url(trimmed, trace_id)?;
+        let canonical_target = format!("https://{}{}", validated.fqdn, validated.path_and_query);
+        return Ok(SmartSendTargetClassification {
+            target_kind: SmartSendTargetKind::LnurlHttps,
+            canonical_target,
+            embedded_amount_sats: None,
+            requires_pin: false,
+        });
+    }
+
+    // 4. Lightning Address (`user@public.fqdn`)
+    if trimmed.contains('@') {
+        let _ = canonicalize_lnurl_recipient(trimmed, trace_id)?;
+        return Ok(SmartSendTargetClassification {
+            target_kind: SmartSendTargetKind::LightningAddress,
+            canonical_target: lower,
+            embedded_amount_sats: None,
+            requires_pin: false,
+        });
+    }
+
+    // 5. BOLT11 Invoice (`lnbc...`, `lnbcrt...`, `lntb...`, `lntbs...`)
+    if lower.starts_with("lnbc") || lower.starts_with("lntb") {
+        if trimmed.len() < 20 || trimmed.len() > 2_048 || !is_uniform_ascii_case(trimmed) {
+            return Err(DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("BOLT11 invoice failed length or uniform ASCII case check"));
+        }
+        let Some((hrp, data_part)) = lower.rsplit_once('1') else {
+            return Err(DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("BOLT11 missing Bech32 separator '1'"));
+        };
+        if data_part.len() < 12 {
+            return Err(DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("BOLT11 data payload shorter than minimum length"));
+        }
+        let expected_prefix = match active_network {
+            BitcoinNetwork::Mainnet => "lnbc",
+            BitcoinNetwork::Regtest => "lnbcrt",
+            BitcoinNetwork::Testnet => "lntb",
+            BitcoinNetwork::Signet => "lntbs",
+        };
+        // Reject cross-network prefixes explicitly (e.g., `lnbcrt` on Mainnet, `lnbc` on Regtest)
+        let is_regtest_hrp = hrp.starts_with("lnbcrt");
+        let is_signet_hrp = hrp.starts_with("lntbs");
+        let network_matches = match active_network {
+            BitcoinNetwork::Mainnet => hrp.starts_with("lnbc") && !is_regtest_hrp,
+            BitcoinNetwork::Regtest => is_regtest_hrp,
+            BitcoinNetwork::Testnet => hrp.starts_with("lntb") && !is_signet_hrp,
+            BitcoinNetwork::Signet => is_signet_hrp,
+        };
+        if !network_matches {
+            return Err(DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("BOLT11 network HRP does not match active Bitcoin network"));
+        }
+
+        let mut data_fe5 = Vec::with_capacity(data_part.len());
+        for b in data_part.bytes() {
+            data_fe5.push(bech32_char_to_fe5(b).ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::WalletInvoiceMalformed,
+                    "core-protocol-engine::commerce",
+                    trace_id,
+                )
+                .with_detail("invalid Bech32 character in BOLT11")
+            })?);
+        }
+        if !bech32_verify_checksum(hrp, &data_fe5) {
+            return Err(DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("BOLT11 BIP-173 Bech32 checksum verification failed"));
+        }
+
+        let amount_part = &hrp[expected_prefix.len()..];
+        let parsed_msat = parse_bolt11_amount_msat(amount_part).ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("invalid BOLT11 HRP amount specification")
+        })?;
+        let embedded_amount_sats = match parsed_msat {
+            None => None,
+            Some(msat) => {
+                if msat < 1_000 || msat % 1_000 != 0 {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletInvoiceMalformed,
+                        "core-protocol-engine::commerce",
+                        trace_id,
+                    )
+                    .with_detail("BOLT11 sub-satoshi msat amount rejected"));
+                }
+                let sats = msat / 1_000;
+                if sats == 0 || sats > MAX_BOLT11_AMOUNT_SATS {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletInvoiceMalformed,
+                        "core-protocol-engine::commerce",
+                        trace_id,
+                    )
+                    .with_detail("BOLT11 amount outside 1..=100_000_000 sats"));
+                }
+                Some(sats)
+            }
+        };
+
+        return Ok(SmartSendTargetClassification {
+            target_kind: SmartSendTargetKind::Bolt11,
+            canonical_target: lower,
+            embedded_amount_sats,
+            requires_pin: embedded_amount_sats.is_some_and(|s| s > QUICK_ZAP_CAP_SATS),
+        });
+    }
+
+    // 6. Spark Address (`spark1...`, `sparkrt1...`, `sparkt1...`, `sparks1...`)
+    if lower.starts_with("spark1")
+        || lower.starts_with("sparkrt1")
+        || lower.starts_with("sparkt1")
+        || lower.starts_with("sparks1")
+    {
+        let expected_prefix = match active_network {
+            BitcoinNetwork::Mainnet => "spark1",
+            BitcoinNetwork::Regtest => "sparkrt1",
+            BitcoinNetwork::Testnet => "sparkt1",
+            BitcoinNetwork::Signet => "sparks1",
+        };
+        if !lower.starts_with(expected_prefix)
+            || !is_uniform_ascii_case(trimmed)
+            || lower.len() < 16
+            || lower.len() > 256
+        {
+            return Err(DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("Spark address prefix or format does not match active Bitcoin network"));
+        }
+        let data_part = &lower[expected_prefix.len()..];
+        if data_part.len() < 8 || !data_part.bytes().all(|b| bech32_char_to_fe5(b).is_some()) {
+            return Err(DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "core-protocol-engine::commerce",
+                trace_id,
+            )
+            .with_detail("invalid Bech32 payload characters in Spark address"));
+        }
+        return Ok(SmartSendTargetClassification {
+            target_kind: SmartSendTargetKind::SparkAddress,
+            canonical_target: lower,
+            embedded_amount_sats: None,
+            requires_pin: false,
+        });
+    }
+
+    // 7. On-Chain Bitcoin L1 (`bc1q`/`bc1p`/`1`/`3` on Mainnet; `bcrt1q`/`bcrt1p` on Regtest; `tb1` on Testnet/Signet)
+    let looks_like_bech32_l1 =
+        lower.starts_with("bc1") || lower.starts_with("bcrt1") || lower.starts_with("tb1");
+    let looks_like_base58_l1 = (26..=35).contains(&trimmed.len())
+        && (trimmed.starts_with('1')
+            || trimmed.starts_with('3')
+            || trimmed.starts_with('m')
+            || trimmed.starts_with('n')
+            || trimmed.starts_with('2'))
+        && trimmed.bytes().all(is_valid_base58_char);
+    if looks_like_bech32_l1 || looks_like_base58_l1 {
+        let candidate = if looks_like_bech32_l1 {
+            if !is_uniform_ascii_case(trimmed) {
+                return Err(DomainError::new(
+                    ErrorCode::WalletOnchainAddressInvalid,
+                    "core-protocol-engine::commerce",
+                    trace_id,
+                )
+                .with_detail("mixed-case Bech32 Bitcoin L1 address rejected"));
+            }
+            lower.as_str()
+        } else {
+            trimmed
+        };
+        validate_l1_address_network(candidate, active_network, trace_id)?;
+        return Ok(SmartSendTargetClassification {
+            target_kind: SmartSendTargetKind::BitcoinL1,
+            canonical_target: candidate.to_string(),
+            embedded_amount_sats: None,
+            requires_pin: true,
+        });
+    }
+
+    // 8. Anything else (tokens, EVM 0x..., Solana, arbitrary strings) fails closed (`SEC-P3-05`)
+    Err(DomainError::new(
+        ErrorCode::WalletInvoiceMalformed,
+        "core-protocol-engine::commerce",
+        trace_id,
+    )
+    .with_detail("unrecognized or non-Bitcoin payment target rejected fail-closed"))
 }
 
 /// Multi-source exchange-rate divergence guard (`> 5%` = `> 500 bps` holds prior known-good median — `NEG-03`).
@@ -2024,6 +2480,249 @@ mod market_listing_30402_tests {
         assert!(
             decode_and_verify_payout_pin_record(&serde_json::to_vec(&bad_ver).unwrap(), &pk)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn fiat_rate_normalization_quick_zap_bounds_and_smart_send_classifier_enforce_invariants() {
+        // 1. Fixed-point fiat normalization (`1 BTC = 10_000_000 KES` -> `1_000` x100 sats/KES)
+        assert_eq!(
+            fiat_major_per_btc_to_sats_per_major_x100(10_000_000.0, "t-rate-1").unwrap(),
+            1_000
+        );
+        assert_eq!(
+            fiat_major_per_btc_to_sats_per_major_x100(100_000.0, "t-rate-2").unwrap(),
+            100_000
+        );
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e20] {
+            assert_eq!(
+                fiat_major_per_btc_to_sats_per_major_x100(bad, "t-rate-bad")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ExchangeRateUnavailable
+            );
+        }
+
+        // Future-dated rate fails closed to SuppressedSatsOnly24h
+        assert_eq!(
+            classify_rate_freshness(2_000, 1_900),
+            RateFreshnessBand::SuppressedSatsOnly24h
+        );
+
+        // 2. Quick-Zap default bounds (`1..=5_000`, `requires_pin = amount > 1_000`)
+        assert_eq!(
+            validate_quick_zap_default_sats(0, "t-qz-0").unwrap_err().code,
+            ErrorCode::WalletInvoiceMalformed
+        );
+        assert!(!validate_quick_zap_default_sats(21, "t-qz-21").unwrap());
+        assert!(!validate_quick_zap_default_sats(1_000, "t-qz-1000").unwrap());
+        assert!(validate_quick_zap_default_sats(1_001, "t-qz-1001").unwrap());
+        assert!(validate_quick_zap_default_sats(5_000, "t-qz-5000").unwrap());
+        assert_eq!(
+            validate_quick_zap_default_sats(5_001, "t-qz-5001").unwrap_err().code,
+            ErrorCode::WalletInvoiceMalformed
+        );
+
+        // 3. Smart Send classifier across all 5 rails + cross-network & http:// blocks
+        let mainnet_bolt11 = crate::nip57::encode_deterministic_bolt11_for_nip57(
+            Some(2_100_000),
+            1_700_000_000,
+            3_600,
+            &[0x11; 32],
+            &[0x22; 32],
+            &[0x33; 65],
+        );
+        let c_bolt = classify_smart_send_target(&mainnet_bolt11, BitcoinNetwork::Mainnet, "t-b11")
+            .unwrap();
+        assert_eq!(c_bolt.target_kind, SmartSendTargetKind::Bolt11);
+        assert_eq!(c_bolt.embedded_amount_sats, Some(2_100));
+        assert!(c_bolt.requires_pin); // 2_100 > 1_000 cap
+
+        // Mainnet BOLT11 rejected on Regtest
+        assert_eq!(
+            classify_smart_send_target(&mainnet_bolt11, BitcoinNetwork::Regtest, "t-b11-cross")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletInvoiceMalformed
+        );
+
+        // Lightning Address
+        let c_lud16 =
+            classify_smart_send_target("Grace@rindingvijk.com", BitcoinNetwork::Regtest, "t-lud")
+                .unwrap();
+        assert_eq!(c_lud16.target_kind, SmartSendTargetKind::LightningAddress);
+        assert_eq!(c_lud16.canonical_target, "grace@rindingvijk.com");
+
+        // HTTPS LNURL accepted; HTTP LNURL blocked fail-closed (`NEG-03`)
+        let c_https = classify_smart_send_target(
+            "https://rindingvijk.com/.well-known/lnurlp/grace",
+            BitcoinNetwork::Regtest,
+            "t-https",
+        )
+        .unwrap();
+        assert_eq!(c_https.target_kind, SmartSendTargetKind::LnurlHttps);
+        assert_eq!(
+            classify_smart_send_target(
+                "http://rindingvijk.com/.well-known/lnurlp/grace",
+                BitcoinNetwork::Regtest,
+                "t-http"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletPlaintextHttpLnurlBlocked
+        );
+
+        // Spark Address network-locked
+        let c_spark_rt = classify_smart_send_target(
+            "sparkrt1pgssx8q9z4y2v6w3n5k8h2c6m7u4a9l0p2q3r4",
+            BitcoinNetwork::Regtest,
+            "t-spark-rt",
+        )
+        .unwrap();
+        assert_eq!(c_spark_rt.target_kind, SmartSendTargetKind::SparkAddress);
+        assert_eq!(
+            classify_smart_send_target(
+                "spark1pgssx8q9z4y2v6w3n5k8h2c6m7u4a9l0p2q3r4",
+                BitcoinNetwork::Regtest,
+                "t-spark-cross"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletInvoiceMalformed
+        );
+
+        // On-chain Bitcoin L1 network-locked and ALWAYS requires_pin = true
+        let c_l1_rt = classify_smart_send_target(
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+            BitcoinNetwork::Regtest,
+            "t-l1-rt",
+        )
+        .unwrap();
+        assert_eq!(c_l1_rt.target_kind, SmartSendTargetKind::BitcoinL1);
+        assert!(c_l1_rt.requires_pin);
+        assert_eq!(
+            classify_smart_send_target(
+                "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+                BitcoinNetwork::Regtest,
+                "t-l1-cross"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletOnchainAddressInvalid
+        );
+
+        // Non-Bitcoin / token / EVM address fails closed
+        for bad in [
+            "0x742d35Cc6634C0532925a3b844Bc454e4438f44e",
+            "usdt:TRC20:abcdef",
+            "not-a-bitcoin-target",
+        ] {
+            assert_eq!(
+                classify_smart_send_target(bad, BitcoinNetwork::Regtest, "t-nonbtc")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::WalletInvoiceMalformed
+            );
+        }
+    }
+
+    #[test]
+    fn classify_payout_target_for_network_accepts_matching_and_rejects_cross_network() {
+        // Regtest: lnbcrt is ephemeral; sparkrt1, bcrt1, lud16, https:// are reusable merchant targets
+        assert!(matches!(
+            classify_and_hash_payout_target_for_network(
+                "lnbcrt100u1p3example",
+                BitcoinNetwork::Regtest,
+                "t-rt-b11"
+            )
+            .unwrap(),
+            PayoutTargetClass::EphemeralBolt11Mainnet { .. }
+        ));
+        assert!(matches!(
+            classify_and_hash_payout_target_for_network(
+                "sparkrt1pgssx8q9z4y2v6w3n5k8h2c6m7u4a9l0p2q3r4",
+                BitcoinNetwork::Regtest,
+                "t-rt-spark"
+            )
+            .unwrap(),
+            PayoutTargetClass::ReusableMerchantTarget { .. }
+        ));
+        assert!(matches!(
+            classify_and_hash_payout_target_for_network(
+                "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+                BitcoinNetwork::Regtest,
+                "t-rt-l1"
+            )
+            .unwrap(),
+            PayoutTargetClass::ReusableMerchantTarget { .. }
+        ));
+        let lud = classify_and_hash_payout_target_for_network(
+            "shop@rindingvijk.com",
+            BitcoinNetwork::Regtest,
+            "t-rt-lud",
+        )
+        .unwrap();
+        let https = classify_and_hash_payout_target_for_network(
+            "https://rindingvijk.com/.well-known/lnurlp/shop",
+            BitcoinNetwork::Regtest,
+            "t-rt-https",
+        )
+        .unwrap();
+        assert_eq!(lud, https);
+
+        // Regtest rejects Mainnet & Testnet prefixes fail-closed
+        for cross in [
+            "lnbc100u1p3example",
+            "lntb100u1p3example",
+            "spark1pgssx8q9z4y2v6w3n5k8h2c6m7u4a9l0p2q3r4",
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        ] {
+            assert_eq!(
+                classify_and_hash_payout_target_for_network(
+                    cross,
+                    BitcoinNetwork::Regtest,
+                    "t-rt-cross"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::WalletInvoiceMalformed,
+                "cross-network target {cross} must fail closed on Regtest"
+            );
+        }
+
+        // Mainnet rejects Regtest & Testnet prefixes fail-closed
+        for cross in [
+            "lnbcrt100u1p3example",
+            "lntb100u1p3example",
+            "sparkrt1pgssx8q9z4y2v6w3n5k8h2c6m7u4a9l0p2q3r4",
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        ] {
+            assert_eq!(
+                classify_and_hash_payout_target_for_network(
+                    cross,
+                    BitcoinNetwork::Mainnet,
+                    "t-mn-cross"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::WalletInvoiceMalformed,
+                "cross-network target {cross} must fail closed on Mainnet"
+            );
+        }
+
+        // Plaintext http:// always returns WalletPlaintextHttpLnurlBlocked on all networks
+        assert_eq!(
+            classify_and_hash_payout_target_for_network(
+                "http://rindingvijk.com/.well-known/lnurlp/shop",
+                BitcoinNetwork::Regtest,
+                "t-rt-http"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletPlaintextHttpLnurlBlocked
         );
     }
 }

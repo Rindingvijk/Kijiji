@@ -87,7 +87,7 @@ pub struct VerifiedZapReceipt {
 
 const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
-fn bech32_char_to_fe5(b: u8) -> Option<u8> {
+pub(crate) fn bech32_char_to_fe5(b: u8) -> Option<u8> {
     BECH32_CHARSET
         .iter()
         .position(|&c| c == b)
@@ -122,7 +122,7 @@ fn bech32_hrp_expand(hrp: &str) -> Vec<u8> {
     out
 }
 
-fn bech32_verify_checksum(hrp: &str, data: &[u8]) -> bool {
+pub(crate) fn bech32_verify_checksum(hrp: &str, data: &[u8]) -> bool {
     let mut values = bech32_hrp_expand(hrp);
     values.extend_from_slice(data);
     bech32_polymod(&values) == 1
@@ -182,13 +182,51 @@ fn convert_bytes_to_5bit_padded(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn is_uniform_ascii_case(s: &str) -> bool {
+pub(crate) fn decode_bech32_lnurl_utf8(raw: &str) -> Option<String> {
+    if raw.len() < 12 || raw.len() > MAX_BOLT11_LEN || !raw.is_ascii() || !is_uniform_ascii_case(raw)
+    {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let (hrp, data_part) = lower.rsplit_once('1')?;
+    if hrp != "lnurl" || data_part.len() < 7 {
+        return None;
+    }
+    let mut data_fe5 = Vec::with_capacity(data_part.len());
+    for b in data_part.bytes() {
+        data_fe5.push(bech32_char_to_fe5(b)?);
+    }
+    if !bech32_verify_checksum(hrp, &data_fe5) {
+        return None;
+    }
+    let payload = &data_fe5[..data_fe5.len() - 6];
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut out = Vec::with_capacity((payload.len() * 5) / 8);
+    for &v in payload {
+        if v >= 32 {
+            return None;
+        }
+        acc = (acc << 5) | u32::from(v);
+        bits += 5;
+        while bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 5 || ((acc << (8 - bits)) & 0xff) != 0 {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+pub(crate) fn is_uniform_ascii_case(s: &str) -> bool {
     let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
     let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
     !(has_upper && has_lower)
 }
 
-fn parse_bolt11_amount_msat(amount_str: &str) -> Option<Option<u64>> {
+pub(crate) fn parse_bolt11_amount_msat(amount_str: &str) -> Option<Option<u64>> {
     if amount_str.is_empty() {
         return Some(None);
     }

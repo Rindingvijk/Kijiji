@@ -179,6 +179,7 @@ fn build_test_relay_cfg(
         lnurl_profile: None,
         lnurl_min_sendable_msats: 1_000,
         lnurl_max_sendable_msats: 10_000_000_000,
+        platform_lnurl_nostr_pubkey: None,
     }
 }
 

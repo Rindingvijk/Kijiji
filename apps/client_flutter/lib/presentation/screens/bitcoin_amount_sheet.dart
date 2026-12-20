@@ -10,6 +10,8 @@
 ///
 /// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi` or `lib/core/security/` imports.
 
+import 'dart:convert' show jsonDecode;
+
 import 'package:flutter/services.dart'
     show
         Clipboard,
@@ -25,6 +27,7 @@ import '../widgets/qr_code_view.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 import 'customer_pos_display_screen.dart';
+import 'wallet_receipt_sheet.dart';
 
 enum BitcoinAmountSheetMode { send, receive, marketPay, profileZap, shopPos }
 
@@ -34,6 +37,7 @@ Future<WalletOperationResult?> showBitcoinAmountSheet({
   required BitcoinAmountSheetMode mode,
   required AppRuntimeFacade facade,
   required HomeSnapshot snapshot,
+  ProfileSlot walletSlot = ProfileSlot.personal,
   String? recipientTarget,
   String? recipientDisplayName,
   String? recipientPubkey,
@@ -65,6 +69,7 @@ Future<WalletOperationResult?> showBitcoinAmountSheet({
         mode: mode,
         facade: facade,
         snapshot: snapshot,
+        walletSlot: walletSlot,
         recipientTarget: recipientTarget,
         recipientDisplayName: recipientDisplayName,
         recipientPubkey: recipientPubkey,
@@ -99,6 +104,7 @@ class BitcoinAmountSheet extends StatefulWidget {
     required this.mode,
     required this.facade,
     required this.snapshot,
+    this.walletSlot = ProfileSlot.personal,
     this.recipientTarget,
     this.recipientDisplayName,
     this.recipientPubkey,
@@ -127,6 +133,7 @@ class BitcoinAmountSheet extends StatefulWidget {
   final BitcoinAmountSheetMode mode;
   final AppRuntimeFacade facade;
   final HomeSnapshot snapshot;
+  final ProfileSlot walletSlot;
   final String? recipientTarget;
   final String? recipientDisplayName;
   final String? recipientPubkey;
@@ -195,6 +202,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   WalletOperationResult? _completedResult;
   int _completedSats = 0;
   int? _completedFiatMinor;
+  bool _hasCompletedSensitiveLock = false;
+  ScreenSecurityController? _completedSecurityController;
   String? _errorMessage;
   String? _errorTraceId;
 
@@ -210,7 +219,22 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   String? _dmRequestError;
   String? _dmRequestErrorTraceId;
 
+  // Slice M2.3 Unified Smart Send classifier & Shop Wallet confirmation state
+  SmartSendClassificationResult? _smartSendClassification;
+  int? _autoLockedBolt11Sats;
+  bool _confirmedShopWallet = false;
+  String? _resolvedOnChainAddress;
+  String? _onChainAddressError;
+
+  bool get _isShopSlotActive =>
+      widget.walletSlot == ProfileSlot.shop && widget.snapshot.hasShopVault;
+
+  bool get _isAmountLocked =>
+      widget.lockAmountToInvoice ||
+      (_autoLockedBolt11Sats != null && _autoLockedBolt11Sats! > 0);
+
   bool get _isSatsOnlyLocked =>
+      widget.snapshot.fiatDisplaySuppressedByUser ||
       widget.snapshot.fiatRateFreshness ==
           RateFreshnessBand.suppressedSatsOnly24h ||
       widget.snapshot.satsPerFiatMajorX100 <= 0;
@@ -219,6 +243,51 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       widget.mode == BitcoinAmountSheetMode.send ||
       widget.mode == BitcoinAmountSheetMode.marketPay ||
       widget.mode == BitcoinAmountSheetMode.profileZap;
+
+  void _reclassifySmartSendTarget(String raw) {
+    final String trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      _smartSendClassification = null;
+      _autoLockedBolt11Sats = null;
+      return;
+    }
+    try {
+      final SmartSendClassificationResult res =
+          widget.facade.classifyPaymentTarget(trimmed);
+      _smartSendClassification = res;
+      if (res.isValid &&
+          res.targetKind == SmartSendTargetKind.bolt11 &&
+          res.embeddedAmountSats != null &&
+          res.embeddedAmountSats! > 0) {
+        _autoLockedBolt11Sats = res.embeddedAmountSats;
+        _rawInput = _initialInputFromSats(res.embeddedAmountSats);
+      } else {
+        _autoLockedBolt11Sats = null;
+      }
+    } on Object {
+      _smartSendClassification = null;
+      _autoLockedBolt11Sats = null;
+    }
+  }
+
+  void _ensureOnChainReceiveAddressLoaded() {
+    if (_resolvedOnChainAddress != null || _onChainAddressError != null) {
+      return;
+    }
+    try {
+      final ReceiveAddressResult res = widget.facade.createReceiveAddress(
+        slot: widget.walletSlot,
+        rail: 'bitcoin_l1',
+      );
+      if (res.success && res.address != null && res.address!.isNotEmpty) {
+        _resolvedOnChainAddress = res.address;
+      } else {
+        _onChainAddressError = res.message;
+      }
+    } on Object {
+      _resolvedOnChainAddress = _defaultOnChainAddress;
+    }
+  }
 
   @override
   void initState() {
@@ -233,6 +302,13 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     _memoController =
         TextEditingController(text: widget.itemTitle?.trim() ?? '');
     _rawInput = _initialInputFromSats(widget.initialAmountSats);
+    if (widget.mode == BitcoinAmountSheetMode.send &&
+        _recipientController.text.trim().isNotEmpty) {
+      _reclassifySmartSendTarget(_recipientController.text);
+    }
+    if (_receiveOnChainTab) {
+      _ensureOnChainReceiveAddressLoaded();
+    }
   }
 
   @override
@@ -246,6 +322,15 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           ScreenSecurityScope.readOf(context) ??
           ScreenSecurityController.shared;
       _pinSecurityController!.acquireSensitiveLock().ignore();
+    }
+    if (_hasCompletedSensitiveLock &&
+        !identical(oldWidget.screenSecurity, widget.screenSecurity)) {
+      _completedSecurityController?.releaseSensitiveLock().ignore();
+      _completedSecurityController =
+          widget.screenSecurity ??
+          ScreenSecurityScope.readOf(context) ??
+          ScreenSecurityController.shared;
+      _completedSecurityController!.acquireSensitiveLock().ignore();
     }
     if (oldWidget.recipientTarget != widget.recipientTarget ||
         oldWidget.recipientPubkey != widget.recipientPubkey ||
@@ -284,9 +369,27 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     _pinSecurityController = null;
   }
 
+  void _acquireCompletedSensitiveLock() {
+    if (_hasCompletedSensitiveLock) return;
+    _completedSecurityController =
+        widget.screenSecurity ??
+        ScreenSecurityScope.readOf(context) ??
+        ScreenSecurityController.shared;
+    _hasCompletedSensitiveLock = true;
+    _completedSecurityController!.acquireSensitiveLock().ignore();
+  }
+
+  void _releaseCompletedSensitiveLock() {
+    if (!_hasCompletedSensitiveLock) return;
+    _hasCompletedSensitiveLock = false;
+    _completedSecurityController?.releaseSensitiveLock().ignore();
+    _completedSecurityController = null;
+  }
+
   @override
   void dispose() {
     _releasePinSensitiveLock();
+    _releaseCompletedSensitiveLock();
     _clearPendingPayoutConfirmation();
     _spendPinController.clear();
     _spendPinController.dispose();
@@ -379,6 +482,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   int get _currentAmountSats {
+    if (_autoLockedBolt11Sats != null && _autoLockedBolt11Sats! > 0) {
+      return _autoLockedBolt11Sats!;
+    }
     if (widget.lockAmountToInvoice) {
       return widget.initialAmountSats ?? 0;
     }
@@ -390,7 +496,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
 
   int? get _currentFiatMinor {
     if (_isSatsOnlyLocked) return null;
-    if (widget.lockAmountToInvoice) {
+    if (_isAmountLocked) {
       return _satsToFiatMinor(_currentAmountSats);
     }
     if (!_isSatsPrimary) {
@@ -400,7 +506,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   String get _primaryDisplayText {
-    if (widget.lockAmountToInvoice) {
+    if (_isAmountLocked) {
       if (_isSatsPrimary || _isSatsOnlyLocked) {
         return '${formatGroupedInt(_currentAmountSats)} sats';
       }
@@ -439,7 +545,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   void _pressDigit(String digit) {
-    if (widget.lockAmountToInvoice) return;
+    if (_isAmountLocked) return;
     setState(() {
       _errorMessage = null;
       _errorTraceId = null;
@@ -466,7 +572,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   void _pressDot() {
-    if (widget.lockAmountToInvoice || _isSatsPrimary) return;
+    if (_isAmountLocked || _isSatsPrimary) return;
     setState(() {
       _errorMessage = null;
       _errorTraceId = null;
@@ -477,7 +583,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   void _pressBackspace() {
-    if (widget.lockAmountToInvoice) return;
+    if (_isAmountLocked) return;
     setState(() {
       _errorMessage = null;
       _errorTraceId = null;
@@ -490,7 +596,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   void _clearAmount() {
-    if (widget.lockAmountToInvoice) return;
+    if (_isAmountLocked) return;
     setState(() {
       _errorMessage = null;
       _errorTraceId = null;
@@ -511,7 +617,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       return KeyEventResult.ignored;
     }
     final LogicalKeyboardKey key = event.logicalKey;
-    if (!widget.lockAmountToInvoice) {
+    if (!widget.lockAmountToInvoice && !_isAmountLocked) {
       final String? label = event.character;
       if (label != null && label.length == 1) {
         final int code = label.codeUnitAt(0);
@@ -568,6 +674,14 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   bool get _canSubmit {
     if (_currentAmountSats <= 0) return false;
     if (_isSendLike && _effectiveRecipientTarget.isEmpty) {
+      return false;
+    }
+    if (widget.mode == BitcoinAmountSheetMode.send &&
+        _smartSendClassification != null &&
+        !_smartSendClassification!.isValid) {
+      return false;
+    }
+    if (_isShopSlotActive && _isSendLike && !_confirmedShopWallet) {
       return false;
     }
     return true;
@@ -670,6 +784,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             targetAddress: widget.zapTargetAddress,
             channelScope: widget.zapChannelScope,
             comment: memo,
+            isShopSlot: _isShopSlotActive,
             relayPayoutTargetUpdatedAtUnix: effectiveRelayUpdatedAt,
             confirmedTargetSha256: confirmedHash,
           );
@@ -681,11 +796,17 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             merchantPubkey: effectiveMerchantPubkey,
             relayPayoutTargetUpdatedAtUnix: effectiveRelayUpdatedAt,
             confirmedTargetSha256: confirmedHash,
+            slot: widget.walletSlot,
+            confirmedShopWallet: _isShopSlotActive ? _confirmedShopWallet : false,
           );
         }
         break;
       case BitcoinAmountSheetMode.receive:
-        res = widget.facade.createReceiveInvoice(sats, memo: memo);
+        res = widget.facade.createReceiveInvoice(
+          sats,
+          memo: memo,
+          slot: widget.walletSlot,
+        );
         break;
       case BitcoinAmountSheetMode.shopPos:
         res = widget.facade.createMerchantPosInvoice(
@@ -763,6 +884,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       return;
     }
 
+    // Retain/acquire FLAG_SECURE BEFORE releasing PIN lock so there is zero
+    // unguarded gap while rendering inline Paid Receipt or Receive Invoice QR (`SEC-M23-02`).
+    _acquireCompletedSensitiveLock();
     _releasePinSensitiveLock();
     widget.onStateChanged?.call();
     setState(() {
@@ -805,7 +929,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     }
     late final WalletOperationResult unlockRes;
     try {
-      unlockRes = widget.facade.unlockSpendPin(enteredPin);
+      unlockRes = _isShopSlotActive
+          ? widget.facade.unlockShopSpendPin(enteredPin)
+          : widget.facade.unlockSpendPin(enteredPin);
     } finally {
       _spendPinController.clear();
     }
@@ -836,18 +962,20 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          const Row(
+          Row(
             children: <Widget>[
-              KijijiStiftIcon(
+              const KijijiStiftIcon(
                 StiftIconId.padlock,
                 size: 16,
                 color: KijijiTokens.surfaceEspresso,
               ),
-              SizedBox(width: 6),
+              const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  'Enter Spend PIN',
-                  style: TextStyle(
+                  _isShopSlotActive
+                      ? 'Enter Shop Spend PIN'
+                      : 'Enter Spend PIN',
+                  style: const TextStyle(
                     fontSize: 13.5,
                     fontWeight: FontWeight.w800,
                     color: KijijiTokens.inkPrimary,
@@ -857,9 +985,11 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             ],
           ),
           const SizedBox(height: 4),
-          const Text(
-            'Confirm your Spend PIN to unlock this payment.',
-            style: TextStyle(
+          Text(
+            _isShopSlotActive
+                ? 'Confirm your Shop Spend PIN to pay from ${widget.snapshot.shopName}.'
+                : 'Confirm your Spend PIN to unlock this payment.',
+            style: const TextStyle(
               fontSize: 12,
               color: KijijiTokens.inkSecondary,
             ),
@@ -1534,7 +1664,12 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             key: const Key('receive_mode_onchain_btn'),
             label: 'On-Chain',
             selected: _receiveOnChainTab,
-            onTap: () => setState(() => _receiveOnChainTab = true),
+            onTap: () {
+              setState(() {
+                _receiveOnChainTab = true;
+                _ensureOnChainReceiveAddressLoaded();
+              });
+            },
           ),
         ],
       ),
@@ -1585,7 +1720,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
 
   UserProfileModel? _safeOwnPersonalProfile() {
     try {
-      return widget.facade.loadOwnProfile(isShop: false);
+      return widget.facade.loadOwnProfile(isShop: _isShopSlotActive);
     } on StateError {
       return null;
     }
@@ -1795,8 +1930,13 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   Widget _buildOnChainAddressView() {
+    _ensureOnChainReceiveAddressLoaded();
+    final String activeAddr =
+        (_resolvedOnChainAddress != null && _resolvedOnChainAddress!.isNotEmpty)
+            ? _resolvedOnChainAddress!
+            : _defaultOnChainAddress;
     final String chunked =
-        widget.facade.formatL1AddressChunks(_defaultOnChainAddress);
+        widget.facade.formatL1AddressChunks(activeAddr);
     return Column(
       key: const Key('receive_onchain_view'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1820,7 +1960,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               boxShadow: KijijiTokens.cardShadow,
             ),
             child: QrCodeView(
-              data: 'BITCOIN:${_defaultOnChainAddress.toUpperCase()}',
+              data: 'BITCOIN:${activeAddr.toUpperCase()}',
               size: 148,
               semanticLabel: 'Bitcoin On-Chain address QR code',
             ),
@@ -1863,7 +2003,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           key: const Key('copy_onchain_address_btn'),
           onPressed: () {
             Clipboard.setData(
-              const ClipboardData(text: _defaultOnChainAddress),
+              ClipboardData(text: activeAddr),
             ).ignore();
             setState(() => _copiedPrimary = true);
           },
@@ -1924,8 +2064,79 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           const SizedBox(height: 8),
         ],
 
-        // Locked invoice confirmation header when paying an incoming DM request
-        if (widget.lockAmountToInvoice) ...<Widget>[
+        // Unmistakable Shop Wallet Outbound Confirmation Banner & Checkbox (`ARCH-M2S3-001` §4.1)
+        if (_isShopSlotActive && _isSendLike) ...<Widget>[
+          Container(
+            key: const Key('send_shop_wallet_confirm_banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: KijijiTokens.surfaceSunGold,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    const KijijiStiftIcon(
+                      StiftIconId.marketStall,
+                      size: 18,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Paying from Shop Wallet (${widget.snapshot.shopName})',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.surfaceEspresso,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                InkWell(
+                  key: const Key('send_shop_wallet_confirm_checkbox'),
+                  onTap: () => setState(
+                    () => _confirmedShopWallet = !_confirmedShopWallet,
+                  ),
+                  borderRadius: BorderRadius.circular(8),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: <Widget>[
+                        KijijiStiftIcon(
+                          _confirmedShopWallet
+                              ? StiftIconId.checkCircle
+                              : StiftIconId.radioOff,
+                          size: 18,
+                          color: KijijiTokens.surfaceEspresso,
+                        ),
+                        const SizedBox(width: 8),
+                        const Expanded(
+                          child: Text(
+                            'I confirm spending from Shop Wallet (requires Shop PIN)',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.surfaceEspresso,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
+
+        // Locked invoice confirmation header when paying an incoming DM request or embedded BOLT11
+        if (_isAmountLocked) ...<Widget>[
           Container(
             key: const Key('amount_sheet_locked_invoice_banner'),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -2062,7 +2273,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     ),
                   ),
                 ),
-              ] else if (_isSatsOnlyLocked) ...<Widget>[
+              ] else if (_isSatsOnlyLocked &&
+                  !widget.snapshot.fiatDisplaySuppressedByUser) ...<Widget>[
                 const SizedBox(height: 6),
                 Container(
                   key: const Key('amount_sheet_sats_only_pill'),
@@ -2245,7 +2457,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           ),
         ],
 
-        if (!widget.lockAmountToInvoice) ...<Widget>[
+        if (!_isAmountLocked) ...<Widget>[
           const SizedBox(height: 10),
           // Built-in spacious 3×4 numeric keypad (zero OS keyboard pop!)
           _buildNumericKeypad(keyHeight: keyHeight),
@@ -2410,14 +2622,15 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             controller: _recipientController,
             focusNode: _recipientFocus,
             autocorrect: false,
-            onChanged: (_) => setState(() {
+            onChanged: (String val) => setState(() {
               _clearPendingPayoutConfirmation();
               _selectedContactPubkey = null;
               _selectedContactPayoutUpdatedAtUnix = null;
+              _reclassifySmartSendTarget(val);
             }),
             decoration: InputDecoration(
-              labelText: 'Lightning Address or Neighbor',
-              hintText: 'e.g. mamagrace@rindingvijk.com',
+              labelText: 'Address, Invoice, LNURL, or Spark',
+              hintText: 'Lightning Address, Invoice, Spark, or bc1…',
               filled: true,
               fillColor: KijijiTokens.surfacePaper,
               isDense: true,
@@ -2427,6 +2640,61 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               ),
             ),
           ),
+          if (_smartSendClassification != null) ...<Widget>[
+            const SizedBox(height: 6),
+            if (_smartSendClassification!.isValid &&
+                _smartSendClassification!.targetKind != null)
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: Container(
+                  key: const Key('smart_send_detected_rail_pill'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.statusPositiveTint,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      const KijijiStiftIcon(
+                        StiftIconId.bolt,
+                        size: 13,
+                        color: KijijiTokens.statusPositive,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        _smartSendClassification!.targetKind!.displayLabel,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.statusPositive,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else
+              Container(
+                key: const Key('smart_send_invalid_target_banner'),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.statusDangerTint,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  _smartSendClassification!.errorMessage ??
+                      'Invalid payment target.',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: KijijiTokens.statusDanger,
+                  ),
+                ),
+              ),
+          ],
           if (contacts.isNotEmpty) ...<Widget>[
             const SizedBox(height: 6),
             SingleChildScrollView(
@@ -2455,6 +2723,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                         setState(() {
                           _clearPendingPayoutConfirmation();
                           _recipientController.text = c.lud16;
+                          _reclassifySmartSendTarget(c.lud16);
                           _selectedContactPubkey = c.pubkey;
                           _selectedContactPayoutUpdatedAtUnix =
                               contactProfile?.payoutTargetUpdatedAtUnix;
@@ -2621,89 +2890,81 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         .first
         .trim();
 
+    String rawRef = (res.invoiceOrReceipt ?? res.traceId ?? 'REF-0001').trim();
+    if (rawRef.startsWith('{')) {
+      try {
+        final Object? decoded = jsonDecode(rawRef);
+        if (decoded is Map<String, dynamic>) {
+          final Object? candidate =
+              decoded['idempotency_key'] ?? decoded['payment_ref'];
+          if (candidate is String && candidate.trim().isNotEmpty) {
+            rawRef = candidate.trim();
+          } else {
+            rawRef = (res.traceId ?? 'REF-0001').trim();
+          }
+        }
+      } on Object {
+        rawRef = (res.traceId ?? 'REF-0001').trim();
+      }
+    }
+    final String safeShortRef = rawRef.length <= 16
+        ? rawRef
+        : '${rawRef.substring(0, 8)}…${rawRef.substring(rawRef.length - 4)}';
+    final ReceiptDocumentModel receiptDoc = ReceiptDocumentModel(
+      shopOrWalletLabel: _isShopSlotActive
+          ? 'Shop · ${widget.snapshot.shopName}'
+          : 'Personal Wallet',
+      communityName: widget.snapshot.communityName,
+      receiptRefShort: safeShortRef,
+      settledAtUtcBucket: 'Just now',
+      amountSats: _completedSats,
+      isIncoming: false,
+      statusLabel: 'Settled',
+      counterpartyLabel: _effectiveRecipientDisplay,
+      fiatCurrency: (!_isSatsOnlyLocked &&
+              _completedFiatMinor != null &&
+              _completedFiatMinor! > 0)
+          ? widget.snapshot.fiatCurrency
+          : null,
+      fiatMajorLabel: (!_isSatsOnlyLocked &&
+              _completedFiatMinor != null &&
+              _completedFiatMinor! > 0)
+          ? _formatFiatMinorForDisplay(_completedFiatMinor!)
+          : null,
+      paymentMethodLabel:
+          _smartSendClassification?.targetKind?.displayLabel ?? 'Lightning',
+    );
+
     return Column(
       key: const Key('amount_sheet_paid_view'),
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        const SizedBox(height: 8),
-        Center(
-          child: Container(
-            width: 64,
-            height: 64,
-            decoration: const BoxDecoration(
+        const SizedBox(height: 4),
+        const Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: <Widget>[
+            KijijiStiftIcon(
+              StiftIconId.checkCircle,
+              size: 24,
               color: KijijiTokens.statusPaidCelebration,
-              shape: BoxShape.circle,
             ),
-            child: const KijijiStiftIcon(
-              StiftIconId.check,
-              size: 36,
-              color: Color(0xFFFFFFFF),
-            ),
-          ),
-        ),
-        const SizedBox(height: 12),
-        const Text(
-          'Paid!',
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            fontSize: 24,
-            fontWeight: FontWeight.w800,
-            color: KijijiTokens.statusPaidCelebration,
-          ),
-        ),
-        const SizedBox(height: 8),
-        if (_completedFiatMinor != null && _completedFiatMinor! > 0) ...<Widget>[
-          Directionality(
-            textDirection: TextDirection.ltr,
-            child: Text(
-              '${_formatFiatMinorForDisplay(_completedFiatMinor!)} ${widget.snapshot.fiatCurrency}',
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 20,
+            SizedBox(width: 8),
+            Text(
+              'Paid!',
+              style: TextStyle(
+                fontSize: 22,
                 fontWeight: FontWeight.w800,
-                color: KijijiTokens.inkPrimary,
-                fontFeatures: KijijiTokens.tabularFigures,
+                color: KijijiTokens.statusPaidCelebration,
               ),
             ),
-          ),
-          const SizedBox(height: 2),
-          Directionality(
-            textDirection: TextDirection.ltr,
-            child: Text(
-              '${formatGroupedInt(_completedSats)} sats',
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 13.5,
-                fontWeight: FontWeight.w700,
-                color: KijijiTokens.inkSecondary,
-                fontFeatures: KijijiTokens.tabularFigures,
-              ),
-            ),
-          ),
-        ] else
-          Directionality(
-            textDirection: TextDirection.ltr,
-            child: Text(
-              '${formatGroupedInt(_completedSats)} sats',
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.w800,
-                color: KijijiTokens.inkPrimary,
-                fontFeatures: KijijiTokens.tabularFigures,
-              ),
-            ),
-          ),
-        const SizedBox(height: 8),
-        Text(
-          'Paid to $_effectiveRecipientDisplay',
-          textAlign: TextAlign.center,
-          style: const TextStyle(
-            fontSize: 13.5,
-            fontWeight: FontWeight.w600,
-            color: KijijiTokens.inkSecondary,
-          ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        WalletReceiptCard(
+          receipt: receiptDoc,
+          facade: widget.facade,
+          showSignPrefix: false,
         ),
         if (hint != null) ...<Widget>[
           const SizedBox(height: 16),

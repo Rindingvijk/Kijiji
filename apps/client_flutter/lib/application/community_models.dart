@@ -57,6 +57,10 @@ class WalletActivityItem {
     required this.timestampLabel,
     required this.isIncoming,
     this.status = 'Confirmed',
+    this.timestampUnix,
+    this.walletSlot = ProfileSlot.personal,
+    this.paymentMethodLabel = 'Lightning',
+    this.receiptRefShort,
   });
 
   final String id;
@@ -66,6 +70,18 @@ class WalletActivityItem {
   final String timestampLabel;
   final bool isIncoming;
   final String status;
+  final int? timestampUnix;
+  final ProfileSlot walletSlot;
+  final String paymentMethodLabel;
+  final String? receiptRefShort;
+
+  /// Short non-secret receipt reference derived from [receiptRefShort] or [id].
+  String get safeReceiptRefShort {
+    final String candidate = (receiptRefShort ?? id).trim();
+    if (candidate.isEmpty) return 'REF-0000';
+    if (candidate.length <= 16) return candidate;
+    return '${candidate.substring(0, 8)}…${candidate.substring(candidate.length - 4)}';
+  }
 }
 
 /// Organic post-payment suggestion when a member pays a merchant belonging to
@@ -508,6 +524,10 @@ class UserProfileModel {
     this.lud16,
     this.lud16State = Lud16States.unclaimed,
     this.addressRailMode = 'COMMUNITY_SPARK_MANAGED',
+    this.permanentLud16,
+    this.communityAliasLud16,
+    this.activeAddressSource = ActiveLightningAddressSource.permanentKijiji,
+    this.fallbackNotice,
     this.nip05,
     this.about = '',
     this.pictureAssetPath,
@@ -534,6 +554,10 @@ class UserProfileModel {
   final String? lud16;
   final String lud16State;
   final String addressRailMode;
+  final String? permanentLud16;
+  final String? communityAliasLud16;
+  final ActiveLightningAddressSource activeAddressSource;
+  final String? fallbackNotice;
   final String? nip05;
   final String about;
   final String? pictureAssetPath;
@@ -599,6 +623,13 @@ class UserProfileModel {
     bool clearLud16 = false,
     String? lud16State,
     String? addressRailMode,
+    String? permanentLud16,
+    bool clearPermanentLud16 = false,
+    String? communityAliasLud16,
+    bool clearCommunityAliasLud16 = false,
+    ActiveLightningAddressSource? activeAddressSource,
+    String? fallbackNotice,
+    bool clearFallbackNotice = false,
     String? nip05,
     bool clearNip05 = false,
     String? about,
@@ -635,6 +666,16 @@ class UserProfileModel {
       lud16: clearLud16 ? null : (lud16 ?? this.lud16),
       lud16State: lud16State ?? this.lud16State,
       addressRailMode: addressRailMode ?? this.addressRailMode,
+      permanentLud16: clearPermanentLud16
+          ? null
+          : (permanentLud16 ?? this.permanentLud16),
+      communityAliasLud16: clearCommunityAliasLud16
+          ? null
+          : (communityAliasLud16 ?? this.communityAliasLud16),
+      activeAddressSource: activeAddressSource ?? this.activeAddressSource,
+      fallbackNotice: clearFallbackNotice
+          ? null
+          : (fallbackNotice ?? this.fallbackNotice),
       nip05: clearNip05 ? null : (nip05 ?? this.nip05),
       about: about ?? this.about,
       pictureAssetPath: clearPictureAssetPath
@@ -1484,4 +1525,738 @@ String formatFeedTimestamp(
     return '$month ${dt.day}';
   }
   return '$month ${dt.day}, ${dt.year}';
+}
+
+// ============================================================================
+// Milestone 2 · Slice M2.3 Models (`ARCH-M2S3-001` §§1–6)
+// ============================================================================
+
+/// Canonical allowlist of user-selectable fiat display preferences (`ARCH-M2S3-001` §2.3).
+const List<String> allowedFiatPreferences = <String>[
+  'KES',
+  'EUR',
+  'USD',
+  'TZS',
+  'UGX',
+  'BIF',
+  'PKR',
+  'SATS_ONLY',
+];
+
+/// Canonical Quick-Zap default & bounds matching Rust `core-types::constants` (`ARCH-M2S3-001` §5.3).
+const int defaultQuickZapSats = 21;
+const int quickZapPinlessCapSats = 1000;
+const int quickZapMaxConfigSats = 5000;
+
+/// Independent non-custodial wallet & profile slot (`ProfileSlot::Personal` | `ProfileSlot::Shop`).
+enum ProfileSlot {
+  personal('personal'),
+  shop('shop');
+
+  const ProfileSlot(this.wireName);
+  final String wireName;
+
+  static ProfileSlot fromWire(Object? raw) {
+    final String normalized = (raw ?? '').toString().trim().toLowerCase();
+    return normalized == 'shop' ? ProfileSlot.shop : ProfileSlot.personal;
+  }
+}
+
+/// Active Lightning Address source (`ARCH-M2S3-001` §1.4).
+enum ActiveLightningAddressSource {
+  permanentKijiji('permanent_kijiji'),
+  communityAlias('community_alias'),
+  customByo('custom_byo');
+
+  const ActiveLightningAddressSource(this.wireName);
+  final String wireName;
+
+  static ActiveLightningAddressSource fromWire(Object? raw) {
+    switch ((raw ?? '').toString().trim().toLowerCase()) {
+      case 'community_alias':
+        return ActiveLightningAddressSource.communityAlias;
+      case 'custom_byo':
+        return ActiveLightningAddressSource.customByo;
+      case 'permanent_kijiji':
+      default:
+        return ActiveLightningAddressSource.permanentKijiji;
+    }
+  }
+}
+
+/// Real local rate-history sample (`ARCH-M2S3-001` §2.2, max 24 points, >=300s cadence).
+class RateHistoryPoint {
+  const RateHistoryPoint({
+    required this.timestampUnix,
+    required this.satsPerFiatMajorX100,
+  });
+
+  factory RateHistoryPoint.fromJson(Map<String, dynamic> json) {
+    return RateHistoryPoint(
+      timestampUnix: (json['timestamp_unix'] as num?)?.toInt() ?? 0,
+      satsPerFiatMajorX100:
+          (json['sats_per_fiat_major_x100'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  final int timestampUnix;
+  final int satsPerFiatMajorX100;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'timestamp_unix': timestampUnix,
+        'sats_per_fiat_major_x100': satsPerFiatMajorX100,
+      };
+}
+
+/// Unified Smart Send payment rail classification (`ARCH-M2S3-001` §5.1).
+enum SmartSendTargetKind {
+  bolt11('bolt11', 'Lightning Invoice'),
+  lightningAddress('lightning_address', 'Lightning Address'),
+  lnurlHttps('lnurl_https', 'HTTPS LNURL'),
+  sparkAddress('spark_address', 'Spark Address'),
+  bitcoinL1('bitcoin_l1', 'On-Chain Bitcoin');
+
+  const SmartSendTargetKind(this.wireName, this.displayLabel);
+  final String wireName;
+  final String displayLabel;
+
+  static SmartSendTargetKind? fromWire(Object? raw) {
+    switch ((raw ?? '').toString().trim().toLowerCase()) {
+      case 'bolt11':
+        return SmartSendTargetKind.bolt11;
+      case 'lightning_address':
+        return SmartSendTargetKind.lightningAddress;
+      case 'lnurl_https':
+        return SmartSendTargetKind.lnurlHttps;
+      case 'spark_address':
+        return SmartSendTargetKind.sparkAddress;
+      case 'bitcoin_l1':
+        return SmartSendTargetKind.bitcoinL1;
+      default:
+        return null;
+    }
+  }
+}
+
+/// Deterministic Smart Send classification result (`classify_payment_target`).
+class SmartSendClassificationResult {
+  const SmartSendClassificationResult({
+    required this.isValid,
+    this.targetKind,
+    this.canonicalTarget,
+    this.embeddedAmountSats,
+    this.requiresPin = false,
+    this.errorCode,
+    this.errorMessage,
+    this.traceId,
+  });
+
+  final bool isValid;
+  final SmartSendTargetKind? targetKind;
+  final String? canonicalTarget;
+  final int? embeddedAmountSats;
+  final bool requiresPin;
+  final String? errorCode;
+  final String? errorMessage;
+  final String? traceId;
+}
+
+/// Result of `create_receive_address` (`bitcoin_l1` or `spark`, Decision A2 gated).
+class ReceiveAddressResult {
+  const ReceiveAddressResult({
+    required this.success,
+    required this.slot,
+    required this.rail,
+    this.address,
+    required this.message,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final ProfileSlot slot;
+  final String rail;
+  final String? address;
+  final String message;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Result of `refresh_fiat_rates` (`ARCH-M2S3-001` §6.2).
+class FiatRateRefreshResult {
+  const FiatRateRefreshResult({
+    required this.success,
+    required this.currency,
+    required this.satsPerFiatMajorX100,
+    required this.fetchedAtUnix,
+    required this.source,
+    required this.rateHistory,
+    required this.message,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String currency;
+  final int satsPerFiatMajorX100;
+  final int fetchedAtUnix;
+  final String source;
+  final List<RateHistoryPoint> rateHistory;
+  final String message;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Zero-plaintext Unread DM sender summary (`INV-M23-04` — strictly ZERO message body/snippet!).
+class UnreadDmSenderSummary {
+  const UnreadDmSenderSummary({
+    required this.pubkeyHex64,
+    required this.displayName,
+    this.avatarUrl,
+    required this.latestTimestampUnix,
+  });
+
+  factory UnreadDmSenderSummary.fromJson(
+    Map<String, dynamic> json, {
+    String? Function(String? rawUrl)? sanitizeAvatarUrl,
+  }) {
+    final String? rawAvatar = (json['avatar_url'] as String?)?.trim();
+    final String? safeAvatar = sanitizeAvatarUrl != null
+        ? sanitizeAvatarUrl(rawAvatar)
+        : null;
+    return UnreadDmSenderSummary(
+      pubkeyHex64: (json['pubkey_hex64'] ?? '').toString().trim(),
+      displayName: (json['display_name'] ?? 'Neighbor').toString().trim(),
+      avatarUrl: safeAvatar,
+      latestTimestampUnix: (json['latest_timestamp_unix'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  final String pubkeyHex64;
+  final String displayName;
+  final String? avatarUrl;
+  final int latestTimestampUnix;
+
+  String get initials {
+    final List<String> parts = displayName
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((String p) => p.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return 'N';
+    if (parts.length == 1) {
+      return parts.first.length >= 2
+          ? parts.first.substring(0, 2).toUpperCase()
+          : parts.first.toUpperCase();
+    }
+    return '${parts.first[0]}${parts[1][0]}'.toUpperCase();
+  }
+}
+
+/// Real `NIP-52` (`kind: 31922`/`31923`) event summary for the 7-day Home Agenda Strip.
+class AgendaEventSummary {
+  const AgendaEventSummary({
+    required this.id,
+    required this.title,
+    required this.timeLabel,
+    this.locationLabel,
+    required this.startUnix,
+  });
+
+  factory AgendaEventSummary.fromJson(Map<String, dynamic> json) {
+    final String? loc = (json['location_label'] as String?)?.trim();
+    final int startUnix = (json['start_unix'] as num?)?.toInt() ?? 0;
+    final bool isDateBased = json['is_date_based'] == true;
+    final String rawTimeLabel = (json['time_label'] ?? '').toString().trim();
+    String resolvedTimeLabel = rawTimeLabel;
+    if (resolvedTimeLabel.isEmpty) {
+      if (isDateBased) {
+        resolvedTimeLabel = 'All day';
+      } else if (startUnix > 0) {
+        final DateTime utc = DateTime.fromMillisecondsSinceEpoch(
+          startUnix * 1000,
+          isUtc: true,
+        );
+        final String hh = utc.hour.toString().padLeft(2, '0');
+        final String mm = utc.minute.toString().padLeft(2, '0');
+        resolvedTimeLabel = '$hh:$mm UTC';
+      }
+    }
+    return AgendaEventSummary(
+      id: (json['event_id'] ?? json['id'] ?? '').toString(),
+      title: (json['title'] ?? '').toString(),
+      timeLabel: resolvedTimeLabel,
+      locationLabel: (loc != null && loc.isNotEmpty) ? loc : null,
+      startUnix: startUnix,
+    );
+  }
+
+  final String id;
+  final String title;
+  final String timeLabel;
+  final String? locationLabel;
+  final int startUnix;
+}
+
+const List<String> _shortWeekdayLabels = <String>[
+  'Mon',
+  'Tue',
+  'Wed',
+  'Thu',
+  'Fri',
+  'Sat',
+  'Sun',
+];
+
+/// Single UTC calendar day in the deterministic `ClockPort` 7-day Home Agenda Strip.
+class AgendaDayItem {
+  const AgendaDayItem({
+    required this.dayIndexUtc,
+    required this.dayNumber,
+    required this.weekdayShort,
+    required this.isToday,
+    this.events = const <AgendaEventSummary>[],
+  });
+
+  factory AgendaDayItem.fromUtcDayIndex(
+    int dayIndexUtc, {
+    required bool isToday,
+    List<AgendaEventSummary> events = const <AgendaEventSummary>[],
+  }) {
+    final DateTime utcDay = DateTime.fromMillisecondsSinceEpoch(
+      dayIndexUtc * 86400 * 1000,
+      isUtc: true,
+    );
+    return AgendaDayItem(
+      dayIndexUtc: dayIndexUtc,
+      dayNumber: utcDay.day,
+      weekdayShort: _shortWeekdayLabels[(utcDay.weekday - 1) % 7],
+      isToday: isToday,
+      events: List<AgendaEventSummary>.unmodifiable(events),
+    );
+  }
+
+  factory AgendaDayItem.fromJson(
+    Map<String, dynamic> json, {
+    int? todayDayIndex,
+  }) {
+    final int dayIndexUtc =
+        ((json['day_index'] ?? json['day_index_utc']) as num?)?.toInt() ?? 0;
+    final DateTime utcDay = DateTime.fromMillisecondsSinceEpoch(
+      dayIndexUtc * 86400 * 1000,
+      isUtc: true,
+    );
+    final List<AgendaEventSummary> parsedEvents =
+        ((json['events'] as List<dynamic>?) ?? const <dynamic>[])
+            .whereType<Map<Object?, Object?>>()
+            .map((Map<Object?, Object?> m) =>
+                AgendaEventSummary.fromJson(Map<String, dynamic>.from(m)))
+            .toList(growable: false);
+    final String rawWeekday = (json['weekday_short'] ?? '').toString().trim();
+    final bool isToday = todayDayIndex != null
+        ? (dayIndexUtc == todayDayIndex)
+        : (json['is_today'] == true);
+    return AgendaDayItem(
+      dayIndexUtc: dayIndexUtc,
+      dayNumber: (json['day_number'] as num?)?.toInt() ?? utcDay.day,
+      weekdayShort: rawWeekday.isNotEmpty
+          ? rawWeekday
+          : _shortWeekdayLabels[(utcDay.weekday - 1) % 7],
+      isToday: isToday,
+      events: List<AgendaEventSummary>.unmodifiable(parsedEvents),
+    );
+  }
+
+  final int dayIndexUtc;
+  final int dayNumber;
+  final String weekdayShort;
+  final bool isToday;
+  final List<AgendaEventSummary> events;
+
+  bool get hasEvents => events.isNotEmpty;
+}
+
+/// Extensible tagged modular `HomeTile` hierarchy (`ARCH-M2S3-001` §3.2).
+sealed class HomeTileModel {
+  const HomeTileModel();
+
+  static HomeTileModel? fromJson(
+    Map<String, dynamic> json, {
+    String? Function(String? rawUrl)? sanitizeAvatarUrl,
+  }) {
+    final String kind = (json['tile_kind'] ?? '').toString().trim().toLowerCase();
+    switch (kind) {
+      case 'backup_required':
+        return BackupRequiredHomeTile(
+          title: (json['title'] ?? 'Back up your 12 recovery words').toString(),
+          subtitle: (json['subtitle'] ??
+                  'Complete your 3-word check to unlock sending and receiving Bitcoin.')
+              .toString(),
+        );
+      case 'unread_dms':
+        final int unreadCount = (json['unread_count'] as num?)?.toInt() ?? 0;
+        final List<UnreadDmSenderSummary> senders =
+            ((json['senders'] as List<dynamic>?) ?? const <dynamic>[])
+                .whereType<Map<Object?, Object?>>()
+                .take(5)
+                .map(
+                  (Map<Object?, Object?> m) => UnreadDmSenderSummary.fromJson(
+                    Map<String, dynamic>.from(m),
+                    sanitizeAvatarUrl: sanitizeAvatarUrl,
+                  ),
+                )
+                .toList(growable: false);
+        if (unreadCount <= 0) return null;
+        return UnreadDmsHomeTile(
+          unreadCount: unreadCount,
+          senders: List<UnreadDmSenderSummary>.unmodifiable(senders),
+        );
+      case 'bento_row':
+        final List<RateHistoryPoint> history =
+            ((json['rate_history'] as List<dynamic>?) ?? const <dynamic>[])
+                .whereType<Map<Object?, Object?>>()
+                .map(
+                  (Map<Object?, Object?> m) =>
+                      RateHistoryPoint.fromJson(Map<String, dynamic>.from(m)),
+                )
+                .toList(growable: false);
+        final int? rawDelta = (json['rate_delta_bps'] as num?)?.toInt();
+        return BentoRowHomeTile(
+          showShopPos: json['is_merchant_or_staff'] == true ||
+              json['show_shop_pos'] == true,
+          shopName: (json['shop_name'] as String?)?.trim(),
+          shopPubkey: (json['shop_pubkey'] as String?)?.trim(),
+          fiatCurrency: (json['fiat_currency'] ?? 'KES').toString(),
+          satsPerFiatMajorX100:
+              (json['sats_per_fiat_major_x100'] as num?)?.toInt() ?? 0,
+          rateFetchedAtUnix:
+              (json['rate_fetched_at_unix'] as num?)?.toInt() ?? 0,
+          fiatDisplaySuppressedByUser:
+              json['fiat_display_suppressed_by_user'] == true,
+          rateHistory: List<RateHistoryPoint>.unmodifiable(history),
+          rateDeltaBps: history.length >= 2 ? rawDelta : null,
+        );
+      case 'agenda_seven_day':
+        final int? todayDayIndex = (json['today_day_index'] as num?)?.toInt();
+        final List<AgendaDayItem> days =
+            ((json['days'] as List<dynamic>?) ?? const <dynamic>[])
+                .whereType<Map<Object?, Object?>>()
+                .take(7)
+                .map(
+                  (Map<Object?, Object?> m) => AgendaDayItem.fromJson(
+                    Map<String, dynamic>.from(m),
+                    todayDayIndex: todayDayIndex,
+                  ),
+                )
+                .toList(growable: false);
+        return AgendaSevenDayHomeTile(
+          days: List<AgendaDayItem>.unmodifiable(days),
+        );
+      case 'next_classroom_lesson':
+        final String title = (json['title'] ?? '').toString().trim();
+        if (title.isEmpty) return null;
+        final String moduleLabel =
+            (json['module_label'] ?? '').toString().trim();
+        final String durationLabel =
+            (json['duration_label'] ?? '').toString().trim();
+        final String rawMeta = (json['meta_label'] ?? '').toString().trim();
+        final String resolvedMeta;
+        if (moduleLabel.isNotEmpty && durationLabel.isNotEmpty) {
+          resolvedMeta = '$moduleLabel · $durationLabel';
+        } else if (moduleLabel.isNotEmpty) {
+          resolvedMeta = moduleLabel;
+        } else if (durationLabel.isNotEmpty) {
+          resolvedMeta = durationLabel;
+        } else {
+          resolvedMeta = rawMeta;
+        }
+        return NextClassroomLessonHomeTile(
+          lessonId: (json['event_id'] ?? json['lesson_id'] ?? '').toString(),
+          title: title,
+          metaLabel: resolvedMeta,
+          completedLessons:
+              ((json['completed_count'] ?? json['completed_lessons']) as num?)
+                      ?.toInt() ??
+                  0,
+          totalLessons:
+              ((json['total_count'] ?? json['total_lessons']) as num?)
+                      ?.toInt() ??
+                  0,
+        );
+      default:
+        // Forward-compatible unknown tile_kind skip (`ARCH-M2S3-001` §3.2).
+        return null;
+    }
+  }
+}
+
+class BackupRequiredHomeTile extends HomeTileModel {
+  const BackupRequiredHomeTile({
+    this.title = 'Back up your 12 recovery words',
+    this.subtitle =
+        'Complete your 3-word check to unlock sending and receiving Bitcoin.',
+  });
+
+  final String title;
+  final String subtitle;
+}
+
+class UnreadDmsHomeTile extends HomeTileModel {
+  const UnreadDmsHomeTile({
+    required this.unreadCount,
+    required this.senders,
+  });
+
+  final int unreadCount;
+  final List<UnreadDmSenderSummary> senders;
+}
+
+class BentoRowHomeTile extends HomeTileModel {
+  const BentoRowHomeTile({
+    required this.showShopPos,
+    this.shopName,
+    this.shopPubkey,
+    required this.fiatCurrency,
+    required this.satsPerFiatMajorX100,
+    required this.rateFetchedAtUnix,
+    this.fiatDisplaySuppressedByUser = false,
+    this.rateHistory = const <RateHistoryPoint>[],
+    this.rateDeltaBps,
+  });
+
+  final bool showShopPos;
+  final String? shopName;
+  final String? shopPubkey;
+  final String fiatCurrency;
+  final int satsPerFiatMajorX100;
+  final int rateFetchedAtUnix;
+  final bool fiatDisplaySuppressedByUser;
+  final List<RateHistoryPoint> rateHistory;
+  final int? rateDeltaBps;
+}
+
+class AgendaSevenDayHomeTile extends HomeTileModel {
+  const AgendaSevenDayHomeTile({required this.days});
+
+  final List<AgendaDayItem> days;
+}
+
+class NextClassroomLessonHomeTile extends HomeTileModel {
+  const NextClassroomLessonHomeTile({
+    required this.lessonId,
+    required this.title,
+    required this.metaLabel,
+    required this.completedLessons,
+    required this.totalLessons,
+  });
+
+  final String lessonId;
+  final String title;
+  final String metaLabel;
+  final int completedLessons;
+  final int totalLessons;
+}
+
+/// Ordered Home tiles projection (`query_home_tiles`, `ARCH-M2S3-001` §3.2 & §6.2).
+class HomeTilesSnapshot {
+  const HomeTilesSnapshot({
+    required this.nowUnix,
+    required this.tiles,
+  });
+
+  factory HomeTilesSnapshot.fromJson(
+    Map<String, dynamic> json, {
+    String? Function(String? rawUrl)? sanitizeAvatarUrl,
+  }) {
+    final List<HomeTileModel> parsed = <HomeTileModel>[];
+    final List<dynamic> rawTiles =
+        (json['tiles'] as List<dynamic>?) ?? const <dynamic>[];
+    for (final dynamic item in rawTiles) {
+      if (item is Map<Object?, Object?>) {
+        final HomeTileModel? tile = HomeTileModel.fromJson(
+          Map<String, dynamic>.from(item),
+          sanitizeAvatarUrl: sanitizeAvatarUrl,
+        );
+        if (tile != null) {
+          parsed.add(tile);
+        }
+      }
+    }
+    return HomeTilesSnapshot(
+      nowUnix: (json['now_unix'] as num?)?.toInt() ?? 0,
+      tiles: List<HomeTileModel>.unmodifiable(parsed),
+    );
+  }
+
+  final int nowUnix;
+  final List<HomeTileModel> tiles;
+}
+
+/// Strictly non-secret paper & ESC/POS receipt model (`ARCH-M2S3-001` §4.3).
+class ReceiptDocumentModel {
+  const ReceiptDocumentModel({
+    required this.shopOrWalletLabel,
+    required this.communityName,
+    required this.receiptRefShort,
+    required this.settledAtUtcBucket,
+    required this.amountSats,
+    this.isIncoming = false,
+    this.statusLabel = 'Settled',
+    this.counterpartyLabel = '',
+    this.fiatCurrency,
+    this.fiatMajorLabel,
+    this.paymentMethodLabel = 'Lightning',
+    this.publicMerchantQrText,
+    this.thankYouLine = 'Thank you for supporting local circular trade.',
+  });
+
+  final String shopOrWalletLabel;
+  final String communityName;
+  final String receiptRefShort;
+  final String settledAtUtcBucket;
+  final int amountSats;
+  final bool isIncoming;
+  final String statusLabel;
+  final String counterpartyLabel;
+  final String? fiatCurrency;
+  final String? fiatMajorLabel;
+  final String paymentMethodLabel;
+  final String? publicMerchantQrText;
+  final String thankYouLine;
+
+  static String _asciiSafeEscposText(String value) {
+    // Convert harmless display punctuation & accented Latin characters to 58mm
+    // thermal printable ASCII (0x20..=0x7E) (`CR-M23-NB-01`).
+    // Intentionally leaves ALL control bytes (0x00..=0x1F, 0x7F, including ESC
+    // 0x1B / GS 0x1D) and secrets untouched so Rust Tier-1 `format_escpos_receipt`
+    // always fails closed on ESC/POS injection or PII.
+    final String normalized = value
+        .replaceAll('·', '-')
+        .replaceAll('•', '*')
+        .replaceAll('—', '-')
+        .replaceAll('–', '-')
+        .replaceAll('≈', '~')
+        .replaceAll('…', '...');
+    final StringBuffer out = StringBuffer();
+    for (final int rune in normalized.runes) {
+      if (rune <= 0x7F) {
+        out.writeCharCode(rune);
+      } else {
+        out.write(_transliterateNonAsciiRune(rune));
+      }
+    }
+    return out.toString();
+  }
+
+  static String _transliterateNonAsciiRune(int rune) {
+    switch (rune) {
+      case 0x00C0:
+      case 0x00C1:
+      case 0x00C2:
+      case 0x00C3:
+      case 0x00C4:
+      case 0x00C5:
+        return 'A';
+      case 0x00E0:
+      case 0x00E1:
+      case 0x00E2:
+      case 0x00E3:
+      case 0x00E4:
+      case 0x00E5:
+        return 'a';
+      case 0x00C7:
+        return 'C';
+      case 0x00E7:
+        return 'c';
+      case 0x00C8:
+      case 0x00C9:
+      case 0x00CA:
+      case 0x00CB:
+        return 'E';
+      case 0x00E8:
+      case 0x00E9:
+      case 0x00EA:
+      case 0x00EB:
+        return 'e';
+      case 0x00CC:
+      case 0x00CD:
+      case 0x00CE:
+      case 0x00CF:
+        return 'I';
+      case 0x00EC:
+      case 0x00ED:
+      case 0x00EE:
+      case 0x00EF:
+        return 'i';
+      case 0x00D1:
+        return 'N';
+      case 0x00F1:
+        return 'n';
+      case 0x00D2:
+      case 0x00D3:
+      case 0x00D4:
+      case 0x00D5:
+      case 0x00D6:
+        return 'O';
+      case 0x00F2:
+      case 0x00F3:
+      case 0x00F4:
+      case 0x00F5:
+      case 0x00F6:
+        return 'o';
+      case 0x00D9:
+      case 0x00DA:
+      case 0x00DB:
+      case 0x00DC:
+        return 'U';
+      case 0x00F9:
+      case 0x00FA:
+      case 0x00FB:
+      case 0x00FC:
+        return 'u';
+      case 0x00DD:
+        return 'Y';
+      case 0x00FD:
+      case 0x00FF:
+        return 'y';
+      default:
+        return '?';
+    }
+  }
+
+  /// Exact 10-field wire JSON matching Rust `core_types::ReceiptDocument` (`#[serde(deny_unknown_fields)]`).
+  Map<String, dynamic> toRustWireJson() => <String, dynamic>{
+        'shop_or_wallet_label': _asciiSafeEscposText(shopOrWalletLabel),
+        'community_name': _asciiSafeEscposText(communityName),
+        'receipt_ref_short': _asciiSafeEscposText(receiptRefShort),
+        'settled_at_utc_bucket': _asciiSafeEscposText(settledAtUtcBucket),
+        'amount_sats': amountSats,
+        'fiat_currency':
+            fiatCurrency == null ? null : _asciiSafeEscposText(fiatCurrency!),
+        'fiat_major_label': fiatMajorLabel == null
+            ? null
+            : _asciiSafeEscposText(fiatMajorLabel!),
+        'payment_method_label': _asciiSafeEscposText(paymentMethodLabel),
+        'public_merchant_qr_text': publicMerchantQrText,
+        'thank_you_line': _asciiSafeEscposText(thankYouLine),
+      };
+}
+
+/// Result of Tier-1 ESC/POS receipt formatting & zero-PII validation (`format_escpos_receipt`).
+class FormattedEscposReceiptResult {
+  const FormattedEscposReceiptResult({
+    required this.success,
+    this.escposBytes,
+    this.byteLen = 0,
+    required this.message,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final Uint8List? escposBytes;
+  final int byteLen;
+  final String message;
+  final String? errorCode;
+  final String? traceId;
 }

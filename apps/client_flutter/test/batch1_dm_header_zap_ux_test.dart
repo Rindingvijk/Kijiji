@@ -77,6 +77,8 @@ class _TrackingBatch1Facade extends FakeAppRuntimeFacade {
     int? relayPayoutTargetUpdatedAtUnix,
     String? confirmedTargetSha256,
     String? idempotencyKey,
+    ProfileSlot slot = ProfileSlot.personal,
+    bool confirmedShopWallet = false,
   }) {
     if (requireSpendPinOnSend) {
       return const WalletOperationResult(
@@ -94,6 +96,8 @@ class _TrackingBatch1Facade extends FakeAppRuntimeFacade {
       relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
       confirmedTargetSha256: confirmedTargetSha256,
       idempotencyKey: idempotencyKey,
+      slot: slot,
+      confirmedShopWallet: confirmedShopWallet,
     );
   }
 
@@ -1094,6 +1098,13 @@ void main() {
           findsNothing,
         );
         expect(find.byKey(const Key('amount_sheet_paid_view')), findsOneWidget);
+        // SEC-M23-02: inline Paid Receipt retains FLAG_SECURE until sheet is dismissed!
+        expect(security.activeSensitiveLocks, equals(1));
+        expect(transport.calls.last, isTrue);
+
+        await tester.tap(find.byKey(const Key('amount_sheet_close_btn')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('amount_sheet_paid_view')), findsNothing);
         expect(security.activeSensitiveLocks, equals(0));
         expect(transport.calls.last, isFalse);
         expect(tester.takeException(), isNull);

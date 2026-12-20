@@ -34,7 +34,7 @@ void main() {
       expect(find.byKey(const Key('home_rate_bento_card')), findsOneWidget);
       expect(find.byKey(const Key('home_rate_sparkline')), findsOneWidget);
       expect(find.byKey(const Key('price_fiat_ltr')), findsOneWidget);
-      expect(find.text('+2.4%'), findsOneWidget);
+      expect(find.byKey(const Key('home_rate_delta_pill')), findsOneWidget);
 
       // Verify My Shop & Rate cards sit side-by-side in 2 columns
       final Rect shopRect =
@@ -43,11 +43,11 @@ void main() {
           tester.getRect(find.byKey(const Key('home_rate_bento_card')));
       expect(shopRect.right, lessThanOrEqualTo(rateRect.left));
 
-      // Verify Borderless 7-Day Agenda Strip (10..16 with [14 Sat])
+      // Verify Borderless 7-Day Agenda Strip anchored strictly to ClockPort today (nowUnix=1700000300 -> Tue 14 Nov 2023 UTC)
       expect(find.byKey(const Key('home_agenda_strip_card')), findsOneWidget);
       expect(find.byKey(const Key('home_agenda_selected_day')), findsOneWidget);
       expect(find.text('14'), findsOneWidget);
-      expect(find.text('Sat'), findsOneWidget);
+      expect(find.text('Tue'), findsOneWidget);
 
       // Verify 82x82 rounded-16px Alignment.topCenter Classroom Guide thumbnail
       await tester.scrollUntilVisible(

@@ -6,10 +6,83 @@
 use core_ports::{ExchangeRateSnapshot, WalletActivityRecord};
 use core_protocol_engine::commerce::{classify_rate_freshness, convert_sats_to_fiat_minor};
 use core_types::{
-    CommunityLnurlMode, CommunityRole, DomainError, LightningAddressState, ListingType,
-    NostrEventEnvelope, NostrProfileMetadata, ProfileSlot, RateFreshnessBand, WalletBackupState,
+    ActiveLightningAddressSource, BitcoinNetwork, CommunityLnurlMode, CommunityRole, DomainError,
+    LightningAddressState, ListingType, NostrEventEnvelope, NostrProfileMetadata, ProfileSlot,
+    RateFreshnessBand, WalletBackupState, DEFAULT_PLATFORM_LNURL_DOMAIN, DEFAULT_QUICK_ZAP_SATS,
 };
 use serde::{Deserialize, Serialize};
+
+fn default_platform_lnurl_domain() -> String {
+    DEFAULT_PLATFORM_LNURL_DOMAIN.to_string()
+}
+
+const fn default_bitcoin_network() -> BitcoinNetwork {
+    #[cfg(feature = "live-spark-sdk")]
+    {
+        BitcoinNetwork::Regtest
+    }
+    #[cfg(not(feature = "live-spark-sdk"))]
+    {
+        BitcoinNetwork::Mainnet
+    }
+}
+
+const fn default_quick_zap_sats() -> u64 {
+    DEFAULT_QUICK_ZAP_SATS
+}
+
+/// Persisted wallet display & Quick-Zap preferences (`NS_APP_STATE` / `"wallet_prefs_v1"`, `ARCH-M2S3-001` §2.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWalletPrefsDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_currency: Option<String>,
+    #[serde(default = "default_quick_zap_sats")]
+    pub quick_zap_default_sats: u64,
+    #[serde(default)]
+    pub active_wallet_slot: ProfileSlot,
+}
+
+impl Default for PersistedWalletPrefsDto {
+    fn default() -> Self {
+        Self {
+            preferred_currency: None,
+            quick_zap_default_sats: DEFAULT_QUICK_ZAP_SATS,
+            active_wallet_slot: ProfileSlot::Personal,
+        }
+    }
+}
+
+/// Single timestamped fiat rate sample in the local 24-point ring buffer (`ARCH-M2S3-001` §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateHistoryPointDto {
+    pub timestamp_unix: i64,
+    pub sats_per_fiat_major_x100: u64,
+}
+
+/// Computes integer basis-point change in fiat-per-BTC from first to last history point (`ARCH-M2S3-001` §2.2).
+/// Strictly returns `None` when `< 2` samples, suppressed `> 24h`, or `SATS_ONLY` user override.
+#[must_use]
+pub fn compute_rate_delta_bps(
+    history: &[RateHistoryPointDto],
+    rate_freshness: RateFreshnessBand,
+    fiat_display_suppressed_by_user: bool,
+) -> Option<i32> {
+    if history.len() < 2
+        || rate_freshness == RateFreshnessBand::SuppressedSatsOnly24h
+        || fiat_display_suppressed_by_user
+    {
+        return None;
+    }
+    let first = history.first()?.sats_per_fiat_major_x100;
+    let last = history.last()?.sats_per_fiat_major_x100;
+    if first == 0 || last == 0 {
+        return None;
+    }
+    // Fewer sats per 1 fiat major unit means BTC rose in fiat: ((first - last) * 10_000) / last
+    let delta_num = (i128::from(first) - i128::from(last)).saturating_mul(10_000);
+    let bps = delta_num / i128::from(last);
+    i32::try_from(bps).ok()
+}
 
 /// Strictly Zero-GPS city-level ambient weather code (`NEG-05` — never stores GPS/lat/lon).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -36,6 +109,30 @@ pub struct WalletSnapshotDto {
     pub community_name: String,
     pub city_weather_code: CityWeatherCode,
     pub activities: Vec<WalletActivityRecord>,
+    #[serde(default)]
+    pub slot: ProfileSlot,
+    #[serde(default = "default_platform_lnurl_domain")]
+    pub platform_lnurl_domain: String,
+    #[serde(default = "default_bitcoin_network")]
+    pub bitcoin_network: BitcoinNetwork,
+    #[serde(default)]
+    pub live_spark_enabled: bool,
+    #[serde(default)]
+    pub live_spark_connected: bool,
+    #[serde(default)]
+    pub fiat_display_suppressed_by_user: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_currency_override: Option<String>,
+    #[serde(default = "default_quick_zap_sats")]
+    pub quick_zap_default_sats: u64,
+    #[serde(default)]
+    pub rate_history: Vec<RateHistoryPointDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_delta_bps: Option<i32>,
+    #[serde(default)]
+    pub has_shop_vault: bool,
+    #[serde(default)]
+    pub active_wallet_slot: ProfileSlot,
 }
 
 /// Projects a read-only `WalletSnapshotDto` with strictly Zero-GPS city-level weather metadata
@@ -65,6 +162,18 @@ pub fn build_wallet_snapshot(
         community_name: community_name.to_string(),
         city_weather_code,
         activities,
+        slot: ProfileSlot::Personal,
+        platform_lnurl_domain: default_platform_lnurl_domain(),
+        bitcoin_network: default_bitcoin_network(),
+        live_spark_enabled: cfg!(feature = "live-spark-sdk"),
+        live_spark_connected: false,
+        fiat_display_suppressed_by_user: false,
+        preferred_currency_override: None,
+        quick_zap_default_sats: DEFAULT_QUICK_ZAP_SATS,
+        rate_history: Vec::new(),
+        rate_delta_bps: None,
+        has_shop_vault: false,
+        active_wallet_slot: ProfileSlot::Personal,
     }
 }
 
@@ -183,6 +292,14 @@ pub struct ProfileSlotSnapshotDto {
     pub linked_owner_pubkey: Option<String>,
     pub metadata: NostrProfileMetadata,
     pub signed_event: Option<NostrEventEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permanent_lud16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_alias_lud16: Option<String>,
+    #[serde(default)]
+    pub active_address_source: ActiveLightningAddressSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_notice: Option<String>,
 }
 
 /// Read-only snapshot of a synced neighbor's `kind: 0` profile metadata (`NIP-01` replaceable).
@@ -212,6 +329,93 @@ pub struct ProfileStateSnapshotDto {
     pub communities: Vec<CommunityStateDto>,
     #[serde(default)]
     pub synced_profiles: Vec<SyncedProfileSnapshotDto>,
+    #[serde(default = "default_platform_lnurl_domain")]
+    pub platform_lnurl_domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional_community_alias_domain: Option<String>,
+}
+
+/// Strictly zero-plaintext unread DM sender summary projected to the `Home` tab (`INV-M23-04`).
+/// `Home` runs with `FLAG_SECURE = false`, so this struct intentionally carries ZERO message body,
+/// snippet, or preview fields and rejects unknown fields via `deny_unknown_fields`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnreadDmSenderSummaryDto {
+    pub pubkey_hex64: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    pub latest_timestamp_unix: i64,
+}
+
+/// Single `NIP-52` calendar event summary for the 7-day Home agenda strip (`ARCH-M2S3-001` §3.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgendaEventSummaryDto {
+    pub event_id: String,
+    pub title: String,
+    pub start_unix: i64,
+    pub is_date_based: bool,
+}
+
+/// Single UTC calendar day bucket in the 7-day Home agenda strip anchored strictly to `ClockPort`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgendaDayDto {
+    pub day_index: i64,
+    pub day_start_unix: i64,
+    pub event_count: u32,
+    pub events: Vec<AgendaEventSummaryDto>,
+}
+
+/// Ordered modular `Home` tab tile projected by `RuntimeCommand::QueryHomeTiles` (`ARCH-M2S3-001` §3.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tile_kind", rename_all = "snake_case")]
+pub enum HomeTileDto {
+    BackupRequired {
+        backup_state: WalletBackupState,
+    },
+    UnreadDms {
+        unread_count: u32,
+        senders: Vec<UnreadDmSenderSummaryDto>,
+    },
+    BentoRow {
+        is_merchant_or_staff: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shop_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shop_pubkey: Option<String>,
+        fiat_currency: String,
+        sats_per_fiat_major_x100: u64,
+        rate_fetched_at_unix: i64,
+        rate_freshness: RateFreshnessBand,
+        fiat_display_suppressed_by_user: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fiat_minor_for_1000_sats: Option<u64>,
+        rate_history: Vec<RateHistoryPointDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate_delta_bps: Option<i32>,
+    },
+    AgendaSevenDay {
+        today_day_index: i64,
+        days: Vec<AgendaDayDto>,
+    },
+    NextClassroomLesson {
+        event_id: String,
+        title: String,
+        module_label: String,
+        duration_label: String,
+        completed_count: u32,
+        total_count: u32,
+    },
+}
+
+/// Read-only modular `Home` tab snapshot returned by `RuntimeCommand::QueryHomeTiles` (`ARCH-M2S3-001` §3.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeTilesSnapshotDto {
+    pub now_unix: i64,
+    pub community_id: String,
+    pub community_name: String,
+    pub is_live_community_mode: bool,
+    pub tiles: Vec<HomeTileDto>,
 }
 
 /// Volatile NIP-17 (`kind: 14` + `kind: 1059` gift wrap) DM record projected by `pca_runtime_query_private_dms_json`.

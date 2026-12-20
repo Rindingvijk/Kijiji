@@ -1044,6 +1044,23 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   );
   int _contactCounter = 100;
 
+  // Milestone 2 · Slice M2.3 hydrated wallet/profile state caches (`ARCH-M2S3-001` §6)
+  String _cachedPlatformLnurlDomain = '';
+  String? _cachedOptionalCommunityAliasDomain;
+  ProfileSlot _cachedActiveWalletSlot = ProfileSlot.personal;
+  bool _cachedHasShopVault = false;
+  WalletBackupState _cachedShopBackupState = WalletBackupState.lockedUnbacked;
+  int _cachedShopBalanceSats = 0;
+  String _cachedBitcoinNetwork = 'mainnet';
+  bool _cachedLiveSparkEnabled = false;
+  bool _cachedLiveSparkConnected = false;
+  bool _cachedFiatDisplaySuppressedByUser = false;
+  String? _cachedPreferredCurrencyOverride;
+  int _cachedQuickZapDefaultSats = defaultQuickZapSats;
+  List<RateHistoryPoint> _cachedRateHistory = const <RateHistoryPoint>[];
+  int? _cachedRateDeltaBps;
+  String? _cachedFallbackNotice;
+
   @override
   final bool isWebSurface;
 
@@ -1173,6 +1190,69 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       (isLiveCommunityMode ? '' : FakeAppRuntimeFacade.defaultShopPubkey);
 
   @override
+  String get platformLnurlDomain {
+    if (_cachedPlatformLnurlDomain.isEmpty &&
+        !_disposing &&
+        !_disposed &&
+        _handle != nullptr) {
+      try {
+        _hydrateWalletMetaFromMap(_queryRawWalletSnapshot());
+      } on Object {
+        // Ignore if runtime is uninitialized or locked.
+      }
+    }
+    return _cachedPlatformLnurlDomain;
+  }
+
+  @override
+  String? get optionalCommunityAliasDomain =>
+      _cachedOptionalCommunityAliasDomain;
+
+  @override
+  ProfileSlot get activeWalletSlot =>
+      _cachedHasShopVault ? _cachedActiveWalletSlot : ProfileSlot.personal;
+
+  @override
+  bool get hasShopVault => _cachedHasShopVault;
+
+  @override
+  WalletBackupState get shopBackupState => _cachedShopBackupState;
+
+  @override
+  int get shopBalanceSats => _cachedShopBalanceSats;
+
+  @override
+  UserProfileModel? get shopProfile =>
+      _cachedHasShopVault ? _cachedShopProfile : null;
+
+  @override
+  List<WalletActivityItem> get shopActivities =>
+      loadWalletActivitiesForSlot(ProfileSlot.shop);
+
+  @override
+  List<RateHistoryPoint> get rateHistory => _cachedRateHistory;
+
+  @override
+  int? get rateDeltaBps => _cachedRateDeltaBps;
+
+  @override
+  String? get preferredCurrencyOverride => _cachedPreferredCurrencyOverride;
+
+  @override
+  bool get fiatDisplaySuppressedByUser => _cachedFiatDisplaySuppressedByUser;
+
+  @override
+  int get quickZapDefaultSats => _cachedQuickZapDefaultSats;
+
+  @override
+  String? get fallbackNotice => _cachedFallbackNotice;
+
+  @override
+  void clearFallbackNotice() {
+    _cachedFallbackNotice = null;
+  }
+
+  @override
   bool get supportsDemoBackupUnlock => false;
 
   @visibleForTesting
@@ -1222,6 +1302,21 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedActiveCommunity = null;
     _cachedActiveCommunityRole = null;
     _cachedActiveBlossomUrl = null;
+    _cachedPlatformLnurlDomain = '';
+    _cachedOptionalCommunityAliasDomain = null;
+    _cachedActiveWalletSlot = ProfileSlot.personal;
+    _cachedHasShopVault = false;
+    _cachedShopBackupState = WalletBackupState.lockedUnbacked;
+    _cachedShopBalanceSats = 0;
+    _cachedBitcoinNetwork = 'mainnet';
+    _cachedLiveSparkEnabled = false;
+    _cachedLiveSparkConnected = false;
+    _cachedFiatDisplaySuppressedByUser = false;
+    _cachedPreferredCurrencyOverride = null;
+    _cachedQuickZapDefaultSats = defaultQuickZapSats;
+    _cachedRateHistory = const <RateHistoryPoint>[];
+    _cachedRateDeltaBps = null;
+    _cachedFallbackNotice = null;
     _cachedSyncedProfiles.clear();
     _cachedCommunities.clear();
     _cachedPrivateDms.clear();
@@ -1513,6 +1608,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _lib.provisionShop(_handle, initialShopPin, traceId);
     if (resp['status'] == 'ok' && resp['message'] is String) {
       _provisionedShopPubkey = resp['message'] as String;
+      _cachedHasShopVault = true;
     }
     return resp;
   }
@@ -1542,7 +1638,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     for (int i = 0; i < 3; i++) {
       _guardNoNul(words[i], 'words[$i]');
     }
-    return _lib.completeShopBackupQuiz(_handle, indices, words, traceId);
+    final Map<String, dynamic> resp =
+        _lib.completeShopBackupQuiz(_handle, indices, words, traceId);
+    if (resp['status'] == 'ok') {
+      _cachedShopBackupState = WalletBackupState.active;
+    }
+    return resp;
   }
 
   /// Unlocks the 300s Spend PIN session inside Rust `core-custody`.
@@ -1670,6 +1771,71 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
+  void _hydrateWalletMetaFromMap(Map<String, dynamic> w) {
+    final String? domain = _nonEmptyString(w['platform_lnurl_domain']);
+    if (domain != null) {
+      _cachedPlatformLnurlDomain = domain.toLowerCase();
+    }
+    if (w.containsKey('active_wallet_slot')) {
+      _cachedActiveWalletSlot = ProfileSlot.fromWire(w['active_wallet_slot']);
+    }
+    if (w.containsKey('has_shop_vault')) {
+      _cachedHasShopVault = w['has_shop_vault'] == true;
+    } else if (_provisionedShopPubkey != null &&
+        _provisionedShopPubkey!.isNotEmpty) {
+      _cachedHasShopVault = true;
+    }
+    if (w.containsKey('shop_balance_sats') && w['shop_balance_sats'] is num) {
+      _cachedShopBalanceSats = (w['shop_balance_sats'] as num).toInt();
+    } else if (ProfileSlot.fromWire(w['slot']) == ProfileSlot.shop &&
+        w['balance_sats'] is num) {
+      _cachedShopBalanceSats = (w['balance_sats'] as num).toInt();
+    }
+    if (ProfileSlot.fromWire(w['slot']) == ProfileSlot.shop &&
+        w['backup_state'] is String) {
+      _cachedShopBackupState = _parseBackupState(w['backup_state'] as String);
+    }
+    final String? net = _nonEmptyString(w['bitcoin_network']);
+    if (net != null) {
+      _cachedBitcoinNetwork = net.toLowerCase();
+    }
+    if (w.containsKey('live_spark_enabled')) {
+      _cachedLiveSparkEnabled = w['live_spark_enabled'] == true;
+    }
+    if (w.containsKey('live_spark_connected')) {
+      _cachedLiveSparkConnected = w['live_spark_connected'] == true;
+    }
+    if (w.containsKey('fiat_display_suppressed_by_user')) {
+      _cachedFiatDisplaySuppressedByUser =
+          w['fiat_display_suppressed_by_user'] == true;
+    }
+    if (w.containsKey('preferred_currency_override')) {
+      _cachedPreferredCurrencyOverride =
+          _nonEmptyString(w['preferred_currency_override']);
+    }
+    if (w['quick_zap_default_sats'] is num) {
+      final int qz = (w['quick_zap_default_sats'] as num).toInt();
+      if (qz >= 1 && qz <= quickZapMaxConfigSats) {
+        _cachedQuickZapDefaultSats = qz;
+      }
+    }
+    if (w['rate_history'] is List<dynamic>) {
+      final List<RateHistoryPoint> pts = (w['rate_history'] as List<dynamic>)
+          .whereType<Map<Object?, Object?>>()
+          .map(
+            (Map<Object?, Object?> m) =>
+                RateHistoryPoint.fromJson(Map<String, dynamic>.from(m)),
+          )
+          .toList(growable: false);
+      _cachedRateHistory = List<RateHistoryPoint>.unmodifiable(pts);
+    }
+    if (w.containsKey('rate_delta_bps')) {
+      _cachedRateDeltaBps = _cachedRateHistory.length >= 2
+          ? (w['rate_delta_bps'] as num?)?.toInt()
+          : null;
+    }
+  }
+
   Map<String, dynamic> _queryRawWalletSnapshot() {
     _ensureOpen();
     final Map<String, dynamic> resp =
@@ -1677,7 +1843,36 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (resp['status'] != 'ok') {
       throw StateError('Failed to query Rust wallet snapshot: $resp');
     }
-    return resp['wallet'] as Map<String, dynamic>;
+    final Map<String, dynamic> wallet = resp['wallet'] as Map<String, dynamic>;
+    _hydrateWalletMetaFromMap(wallet);
+    return wallet;
+  }
+
+  Map<String, dynamic>? _tryQuerySlotWalletSnapshot(ProfileSlot slot) {
+    if (slot == ProfileSlot.personal) {
+      return _queryRawWalletSnapshot();
+    }
+    _ensureOpen();
+    final String traceId = 'dart-ffi-slot-snap-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'query_wallet_slot_snapshot',
+        'slot': slot.wireName,
+      },
+      traceId,
+    );
+    if (resp['status'] != 'ok') {
+      return null;
+    }
+    final Map<String, dynamic>? decoded = _tryDecodeJsonMap(resp['message']);
+    if (decoded != null) {
+      if (decoded['balance_sats'] is num) {
+        _cachedShopBalanceSats = (decoded['balance_sats'] as num).toInt();
+      }
+      _hydrateWalletMetaFromMap(decoded);
+    }
+    return decoded;
   }
 
   WalletBackupState _parseBackupState(String raw) {
@@ -1689,6 +1884,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @override
   HomeSnapshot loadHomeSnapshot() {
     final Map<String, dynamic> w = _queryRawWalletSnapshot();
+    if (_cachedHasShopVault) {
+      _tryQuerySlotWalletSnapshot(ProfileSlot.shop);
+    }
     final bool liveMode = isLiveCommunityMode;
     if (liveMode) {
       if (_cachedActiveCommunity == null) {
@@ -1772,6 +1970,18 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         latestNewsTitle: 'No community lessons published yet',
         completedLessons: 0,
         totalLessons: 0,
+        activeWalletSlot: activeWalletSlot,
+        hasShopVault: _cachedHasShopVault,
+        shopBalanceSats: _cachedShopBalanceSats,
+        platformLnurlDomain: _cachedPlatformLnurlDomain,
+        bitcoinNetwork: _cachedBitcoinNetwork,
+        liveSparkEnabled: _cachedLiveSparkEnabled,
+        liveSparkConnected: _cachedLiveSparkConnected,
+        fiatDisplaySuppressedByUser: _cachedFiatDisplaySuppressedByUser,
+        preferredCurrencyOverride: _cachedPreferredCurrencyOverride,
+        quickZapDefaultSats: _cachedQuickZapDefaultSats,
+        rateHistory: _cachedRateHistory,
+        rateDeltaBps: _cachedRateDeltaBps,
       );
     }
 
@@ -1814,14 +2024,28 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       latestNewsTitle: 'Weekly Sats Savings',
       completedLessons: contentSnap.completedLessons,
       totalLessons: contentSnap.totalLessons,
+      activeWalletSlot: activeWalletSlot,
+      hasShopVault: _cachedHasShopVault,
+      shopBalanceSats: _cachedShopBalanceSats,
+      platformLnurlDomain: _cachedPlatformLnurlDomain,
+      bitcoinNetwork: _cachedBitcoinNetwork,
+      liveSparkEnabled: _cachedLiveSparkEnabled,
+      liveSparkConnected: _cachedLiveSparkConnected,
+      fiatDisplaySuppressedByUser: _cachedFiatDisplaySuppressedByUser,
+      preferredCurrencyOverride: _cachedPreferredCurrencyOverride,
+      quickZapDefaultSats: _cachedQuickZapDefaultSats,
+      rateHistory: _cachedRateHistory,
+      rateDeltaBps: _cachedRateDeltaBps,
     );
   }
 
-  @override
-  List<WalletActivityItem> loadWalletActivities() {
-    final Map<String, dynamic> w = _queryRawWalletSnapshot();
+  List<WalletActivityItem> _parseWalletActivitiesFromMap(
+    Map<String, dynamic> w, {
+    required ProfileSlot slot,
+  }) {
     final int? nowUnix = (w['now_unix'] as num?)?.toInt();
-    final List<dynamic> rawList = w['activities'] as List<dynamic>;
+    final List<dynamic> rawList =
+        (w['activities'] as List<dynamic>?) ?? const <dynamic>[];
     return rawList.map((dynamic entry) {
       final Map<String, dynamic> m = entry as Map<String, dynamic>;
       final bool isIncoming = (m['direction'] as String) == 'receive';
@@ -1837,8 +2061,23 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         timestampLabel: formatFeedTimestamp(tsUnix, nowUnix: nowUnix),
         isIncoming: isIncoming,
         status: m['status'] as String,
+        timestampUnix: tsUnix > 0 ? tsUnix : null,
+        walletSlot: slot,
       );
     }).toList(growable: false);
+  }
+
+  @override
+  List<WalletActivityItem> loadWalletActivities() =>
+      loadWalletActivitiesForSlot(activeWalletSlot);
+
+  @override
+  List<WalletActivityItem> loadWalletActivitiesForSlot(ProfileSlot slot) {
+    final Map<String, dynamic>? w = _tryQuerySlotWalletSnapshot(slot);
+    if (w == null) {
+      return const <WalletActivityItem>[];
+    }
+    return _parseWalletActivitiesFromMap(w, slot: slot);
   }
 
   @override
@@ -1879,6 +2118,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   WalletOperationResult createReceiveInvoice(
     int amountSats, {
     String memo = '',
+    ProfileSlot slot = ProfileSlot.personal,
   }) {
     _ensureOpen();
     final String traceId = 'dart-ffi-create-inv-${_cmdCounter++}';
@@ -1887,6 +2127,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       <String, dynamic>{
         'command': 'create_receive_invoice',
         'amount_sats': amountSats,
+        if (slot == ProfileSlot.shop) 'slot': slot.wireName,
       },
       traceId,
     );
@@ -1923,6 +2164,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     int? relayPayoutTargetUpdatedAtUnix,
     String? confirmedTargetSha256,
     String? idempotencyKey,
+    ProfileSlot slot = ProfileSlot.personal,
+    bool confirmedShopWallet = false,
   }) {
     _ensureOpen();
     _guardNoNul(target, 'target');
@@ -1942,6 +2185,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       'target': target,
       'amount_sats': amountSats,
       'label': memo.isEmpty ? target : memo,
+      if (slot == ProfileSlot.shop) 'slot': slot.wireName,
+      if (slot == ProfileSlot.shop) 'confirmed_shop_wallet': confirmedShopWallet,
       if (merchantPubkey != null && merchantPubkey.trim().isNotEmpty)
         'merchant_pubkey': merchantPubkey.trim(),
       if (relayPayoutTargetUpdatedAtUnix != null)
@@ -1963,11 +2208,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         target: target,
         allowDemoInviteCode: supportsDemoBackupUnlock,
         knownCommunities: _cachedCommunities,
+        platformDomain: _cachedPlatformLnurlDomain,
       );
+      final String rawMsg = (resp['message'] as String?) ?? key;
+      final Map<String, dynamic>? msgDto = _tryDecodeJsonMap(rawMsg);
+      final String cleanReceiptRef = _nonEmptyString(msgDto?['idempotency_key']) ??
+          _nonEmptyString(msgDto?['payment_ref']) ??
+          (msgDto != null ? key : rawMsg);
       return WalletOperationResult(
         success: true,
         message: 'Payment sent.',
-        invoiceOrReceipt: resp['message'] as String,
+        invoiceOrReceipt: cleanReceiptRef,
         traceId: traceId,
         crossCommunitySwitchHint: switchHint,
       );
@@ -3379,6 +3630,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       lud16: displayLud16,
       lud16State: state,
       addressRailMode: railMode,
+      permanentLud16: _nonEmptyString(map['permanent_lud16']),
+      communityAliasLud16: _nonEmptyString(map['community_alias_lud16']),
+      activeAddressSource: ActiveLightningAddressSource.fromWire(
+        map['active_address_source'],
+      ),
+      fallbackNotice: _nonEmptyString(map['fallback_notice']),
       nip05: _nonEmptyString(map['nip05']) ?? activeLud16,
       about: (map['about'] ?? map['bio'] ?? '').toString(),
       pictureAssetPath: picAssetOrUrl ??
@@ -3459,17 +3716,20 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _deriveShortName(name);
     final String relayUrl =
         rawRelay ?? (liveMode ? '' : 'wss://relay.kijiji.example');
+    final String hydratedPlatformDomain = _cachedPlatformLnurlDomain;
     final String lnurlDomain = _nonEmptyString(map['lnurl_domain']) ??
         _nonEmptyString(map['domain']) ??
-        (liveMode ? '' : 'rindingvijk.com');
+        (liveMode ? '' : hydratedPlatformDomain);
+    final bool matchesPlatformDomain = hydratedPlatformDomain.isNotEmpty &&
+        lnurlDomain.toLowerCase() == hydratedPlatformDomain;
     final String railMode = _nonEmptyString(map['address_rail_mode']) ??
-        (lnurlDomain == 'rindingvijk.com'
+        (matchesPlatformDomain
             ? 'MOCKUP_FALLBACK_DOMAIN'
             : 'COMMUNITY_SPARK_MANAGED');
     final bool isMockupFallback =
         (map['is_mockup_fallback_domain'] as bool?) ??
             (!liveMode &&
-                (lnurlDomain.toLowerCase() == 'rindingvijk.com' ||
+                (matchesPlatformDomain ||
                     railMode.toUpperCase().contains('MOCKUP')));
     final int approxMembers =
         ((map['approx_member_count'] ?? map['member_count']) as num?)?.toInt() ??
@@ -3587,6 +3847,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         '${err.message} [trace_id=${err.traceId ?? traceId}]',
       );
     }
+    final String? statePlatformDomain =
+        _nonEmptyString(resp['platform_lnurl_domain']);
+    if (statePlatformDomain != null) {
+      _cachedPlatformLnurlDomain = statePlatformDomain.toLowerCase();
+    }
+    _cachedOptionalCommunityAliasDomain =
+        _nonEmptyString(resp['optional_community_alias_domain']);
     // Parse active community FIRST so `_cachedActiveBlossomUrl` is populated
     // before `_parseProfileMap` pins own and synced profile image URLs (`SEC-B1-02`).
     final Map<String, dynamic>? activeCommMap =
@@ -3623,6 +3890,16 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _provisionedShopPubkey = hydratedShopPk;
       }
       _cachedShopProfile = _parseProfileMap(shopMap, isShopFallback: true);
+      if (_cachedShopProfile != null && _cachedShopProfile!.pubkey.isNotEmpty) {
+        _cachedHasShopVault = true;
+      }
+      final String? notice = _cachedPersonalProfile?.fallbackNotice ??
+          _cachedShopProfile?.fallbackNotice;
+      if (notice != null && notice.isNotEmpty) {
+        _cachedFallbackNotice = notice;
+      }
+    } else if (_cachedPersonalProfile?.fallbackNotice != null) {
+      _cachedFallbackNotice = _cachedPersonalProfile!.fallbackNotice;
     }
     final List<dynamic>? rawCommunities = resp['communities'] as List<dynamic>?;
     if (rawCommunities != null) {
@@ -5067,5 +5344,561 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       traceId,
     );
     return BlossomFetchResultDto.fromJson(_parseOkJsonPayload(resp, traceId));
+  }
+
+  // ==========================================================================
+  // Milestone 2 · Slice M2.3 RuntimeCommand FFI Dispatch (`0` New C-ABI Exports)
+  // ==========================================================================
+
+  @override
+  WalletOperationResult setActiveWalletSlot(ProfileSlot slot) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-set-slot-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'set_active_wallet_slot',
+        'slot': slot.wireName,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null) {
+        _hydrateWalletMetaFromMap(dto);
+      }
+      _cachedActiveWalletSlot = slot;
+      return WalletOperationResult(
+        success: true,
+        message: slot == ProfileSlot.shop
+            ? 'Switched to Shop Wallet'
+            : 'Switched to Personal Wallet',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return WalletOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  FiatRateRefreshResult refreshFiatRates() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-refresh-rates-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{'command': 'refresh_fiat_rates'},
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final List<RateHistoryPoint> pts = ((dto?['rate_history'] as List<dynamic>?) ??
+              const <dynamic>[])
+          .whereType<Map<Object?, Object?>>()
+          .map(
+            (Map<Object?, Object?> m) =>
+                RateHistoryPoint.fromJson(Map<String, dynamic>.from(m)),
+          )
+          .toList(growable: false);
+      if (pts.isNotEmpty) {
+        _cachedRateHistory = List<RateHistoryPoint>.unmodifiable(pts);
+      }
+      return FiatRateRefreshResult(
+        success: true,
+        currency: (dto?['currency'] ?? 'KES').toString(),
+        satsPerFiatMajorX100:
+            (dto?['sats_per_fiat_major_x100'] as num?)?.toInt() ?? 0,
+        fetchedAtUnix: (dto?['fetched_at_unix'] as num?)?.toInt() ?? 0,
+        source: (dto?['source'] ?? 'cache').toString(),
+        rateHistory: _cachedRateHistory,
+        message: 'Fiat rates refreshed.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return FiatRateRefreshResult(
+      success: false,
+      currency: _cachedPreferredCurrencyOverride ?? 'KES',
+      satsPerFiatMajorX100: 0,
+      fetchedAtUnix: 0,
+      source: 'cache',
+      rateHistory: _cachedRateHistory,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult configureFiatPreferences(String? currency) {
+    _ensureOpen();
+    final String? clean =
+        (currency == null || currency.trim().isEmpty) ? null : currency.trim().toUpperCase();
+    if (clean != null) {
+      _guardNoNul(clean, 'preferred_currency');
+    }
+    final String traceId = 'dart-ffi-fiat-pref-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'configure_fiat_preferences',
+        'preferred_currency': clean,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      _cachedPreferredCurrencyOverride = clean;
+      _cachedFiatDisplaySuppressedByUser = clean == 'SATS_ONLY';
+      return WalletOperationResult(
+        success: true,
+        message: clean == null
+            ? 'Using community default currency.'
+            : (clean == 'SATS_ONLY'
+                ? 'Showing sats only.'
+                : 'Currency preference updated to $clean.'),
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return WalletOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult configureQuickZapDefault(int amountSats) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-quick-zap-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'configure_quick_zap_default',
+        'amount_sats': amountSats,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      _cachedQuickZapDefaultSats = amountSats;
+      return WalletOperationResult(
+        success: true,
+        message:
+            'Quick-Zap default set to ${formatGroupedInt(amountSats)} sats.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return WalletOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  SmartSendClassificationResult classifyPaymentTarget(String raw) {
+    _ensureOpen();
+    _guardNoNul(raw, 'target');
+    final String traceId = 'dart-ffi-classify-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'classify_payment_target',
+        'target': raw,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final SmartSendTargetKind? kind =
+          SmartSendTargetKind.fromWire(dto?['target_kind']);
+      if (kind != null) {
+        return SmartSendClassificationResult(
+          isValid: true,
+          targetKind: kind,
+          canonicalTarget:
+              _nonEmptyString(dto?['canonical_target']) ?? raw.trim(),
+          embeddedAmountSats: (dto?['embedded_amount_sats'] as num?)?.toInt(),
+          requiresPin: dto?['requires_pin'] == true,
+          traceId: traceId,
+        );
+      }
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return SmartSendClassificationResult(
+      isValid: false,
+      errorCode: err.code,
+      errorMessage: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  ReceiveAddressResult createReceiveAddress({
+    required ProfileSlot slot,
+    required String rail,
+  }) {
+    _ensureOpen();
+    _guardNoNul(rail, 'rail');
+    final String traceId = 'dart-ffi-recv-addr-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'create_receive_address',
+        'slot': slot.wireName,
+        'rail': rail,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final String? addr = _nonEmptyString(dto?['address']);
+      return ReceiveAddressResult(
+        success: addr != null,
+        slot: slot,
+        rail: rail,
+        address: addr,
+        message: 'Receive address ready.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return ReceiveAddressResult(
+      success: false,
+      slot: slot,
+      rail: rail,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  ProfileOperationResult claimCommunityLnurlAlias({
+    required ProfileSlot slot,
+    required String handle,
+    bool setActive = false,
+  }) {
+    _ensureOpen();
+    _guardNoNul(handle, 'handle');
+    final String traceId = 'dart-ffi-claim-alias-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'claim_community_lnurl_alias',
+        'slot': slot.wireName,
+        'handle': handle,
+        'set_active': setActive,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      _refreshProfileStateFromRust();
+      final UserProfileModel? updated = slot == ProfileSlot.shop
+          ? _cachedShopProfile
+          : _cachedPersonalProfile;
+      return ProfileOperationResult(
+        success: true,
+        profile: updated,
+        lud16: updated?.lud16,
+        lud16State: updated?.lud16State,
+        message: 'Community alias claimed.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return ProfileOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  ProfileOperationResult selectActiveLightningAddress({
+    required ProfileSlot slot,
+    required ActiveLightningAddressSource source,
+  }) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-select-addr-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'select_active_lightning_address',
+        'slot': slot.wireName,
+        'source': source.wireName,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      _refreshProfileStateFromRust();
+      final UserProfileModel? updated = slot == ProfileSlot.shop
+          ? _cachedShopProfile
+          : _cachedPersonalProfile;
+      return ProfileOperationResult(
+        success: true,
+        profile: updated,
+        lud16: updated?.lud16,
+        lud16State: updated?.lud16State,
+        message: 'Active Lightning Address updated.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return ProfileOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  HomeTilesSnapshot loadHomeTiles() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-home-tiles-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{'command': 'query_home_tiles'},
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null) {
+        final String? blossomOrigin = activeBlossomOriginUrl;
+        final HomeTilesSnapshot parsed = HomeTilesSnapshot.fromJson(
+          dto,
+          sanitizeAvatarUrl: (String? raw) =>
+              AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            raw,
+            allowedBlossomOriginUrl: blossomOrigin,
+          ),
+        );
+        if (!isLiveCommunityMode && isMerchantOrStaff) {
+          final List<HomeTileModel> adjusted = parsed.tiles.map((HomeTileModel t) {
+            if (t is BentoRowHomeTile && !t.showShopPos) {
+              return BentoRowHomeTile(
+                showShopPos: true,
+                shopName: t.shopName ?? _cachedShopProfile?.displayName ?? 'Mama Grace',
+                shopPubkey: t.shopPubkey ?? activeShopPubkey,
+                fiatCurrency: t.fiatCurrency,
+                satsPerFiatMajorX100: t.satsPerFiatMajorX100,
+                rateFetchedAtUnix: t.rateFetchedAtUnix,
+                fiatDisplaySuppressedByUser: t.fiatDisplaySuppressedByUser,
+                rateHistory: t.rateHistory,
+                rateDeltaBps: t.rateDeltaBps,
+              );
+            }
+            return t;
+          }).toList(growable: false);
+          return HomeTilesSnapshot(
+            nowUnix: parsed.nowUnix,
+            tiles: List<HomeTileModel>.unmodifiable(adjusted),
+          );
+        }
+        return parsed;
+      }
+    }
+    // Graceful projection fallback if cdylib predates M2.3 rebuild; strictly ZERO DM plaintext!
+    final HomeSnapshot snap = loadHomeSnapshot();
+    final List<HomeTileModel> tiles = <HomeTileModel>[];
+    if (!snap.isWalletUnlocked) {
+      tiles.add(const BackupRequiredHomeTile());
+    }
+    final List<PrivateDmMessage> incomingDms =
+        loadPrivateDms().where((PrivateDmMessage m) => !m.isOutgoing).toList();
+    if (incomingDms.isNotEmpty) {
+      final Map<String, UnreadDmSenderSummary> senders =
+          <String, UnreadDmSenderSummary>{};
+      final String? blossomOrigin = activeBlossomOriginUrl;
+      for (final PrivateDmMessage dm in incomingDms.reversed) {
+        if (senders.containsKey(dm.peerPubkey)) continue;
+        senders[dm.peerPubkey] = UnreadDmSenderSummary(
+          pubkeyHex64: dm.peerPubkey,
+          displayName: dm.peerName,
+          avatarUrl: AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            dm.peerPictureUrl,
+            allowedBlossomOriginUrl: blossomOrigin,
+          ),
+          latestTimestampUnix: dm.createdAtUnix ?? snap.nowUnix,
+        );
+        if (senders.length >= 5) break;
+      }
+      tiles.add(
+        UnreadDmsHomeTile(
+          unreadCount: incomingDms.length,
+          senders: List<UnreadDmSenderSummary>.unmodifiable(senders.values),
+        ),
+      );
+    }
+    tiles.add(
+      BentoRowHomeTile(
+        showShopPos: snap.isMerchantOrStaff,
+        shopName: snap.shopName,
+        shopPubkey: snap.shopPubkey,
+        fiatCurrency: snap.fiatCurrency,
+        satsPerFiatMajorX100: snap.satsPerFiatMajorX100,
+        rateFetchedAtUnix: snap.rateFetchedAtUnix,
+        fiatDisplaySuppressedByUser: snap.fiatDisplaySuppressedByUser,
+        rateHistory: snap.rateHistory,
+        rateDeltaBps: snap.rateDeltaBps,
+      ),
+    );
+    final int todayUtcIndex = snap.nowUnix >= 0 ? (snap.nowUnix ~/ 86400) : 0;
+    final List<AgendaDayItem> days = List<AgendaDayItem>.generate(
+      7,
+      (int offset) => AgendaDayItem.fromUtcDayIndex(
+        todayUtcIndex + offset,
+        isToday: offset == 0,
+      ),
+      growable: false,
+    );
+    tiles.add(AgendaSevenDayHomeTile(days: days));
+    if (!isLiveCommunityMode) {
+      final List<ClassroomTrackItem> tracks = loadClassroomTracks();
+      for (final ClassroomTrackItem t in tracks) {
+        if (!t.isCompleted && !t.isDripLocked) {
+          tiles.add(
+            NextClassroomLessonHomeTile(
+              lessonId: t.id,
+              title: t.title,
+              metaLabel: '${t.formatLabel} · ${t.durationLabel}',
+              completedLessons: snap.completedLessons,
+              totalLessons: snap.totalLessons,
+            ),
+          );
+          break;
+        }
+      }
+    }
+    return HomeTilesSnapshot(
+      nowUnix: snap.nowUnix,
+      tiles: List<HomeTileModel>.unmodifiable(tiles),
+    );
+  }
+
+  @override
+  FormattedEscposReceiptResult formatEscposReceipt(
+    ReceiptDocumentModel receipt,
+  ) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-escpos-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'format_escpos_receipt',
+        'receipt': receipt.toRustWireJson(),
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final String? b64 = _nonEmptyString(dto?['escpos_base64']);
+      if (b64 != null) {
+        final Uint8List decoded = base64Decode(b64);
+        return FormattedEscposReceiptResult(
+          success: true,
+          escposBytes: decoded,
+          byteLen: (dto?['byte_len'] as num?)?.toInt() ?? decoded.length,
+          message: 'Receipt formatted.',
+          traceId: traceId,
+        );
+      }
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return FormattedEscposReceiptResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  /// Drains verified incoming `kind: 9735` zap receipts for `slot` (`drain_received_zap_receipts`).
+  Map<String, dynamic> drainReceivedZapReceipts({
+    ProfileSlot slot = ProfileSlot.personal,
+    String? traceId,
+  }) {
+    _ensureOpen();
+    final String effectiveTraceId =
+        traceId ?? 'dart-ffi-drain-zaps-${_cmdCounter++}';
+    _guardNoNul(effectiveTraceId, 'traceId');
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'drain_received_zap_receipts',
+        'slot': slot.wireName,
+      },
+      effectiveTraceId,
+    );
+    if (resp['status'] == 'ok') {
+      return _tryDecodeJsonMap(resp['message']) ??
+          <String, dynamic>{
+            'relayed_count': 0,
+            'receipt_ids': const <String>[],
+          };
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    throw StateError(
+      'drain_received_zap_receipts failed (${err.code}): ${err.message}',
+    );
   }
 }

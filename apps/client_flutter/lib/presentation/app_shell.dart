@@ -29,6 +29,7 @@ import 'screens/public_profile_sheet.dart';
 import 'screens/report_content_sheet.dart';
 import 'screens/sovereign_backup_sheet.dart';
 import 'screens/wallet_contacts_sheet.dart';
+import 'screens/wallet_receipt_sheet.dart';
 import 'screens/zap_sheet.dart';
 import 'theme.dart';
 import 'widgets/empty_state_sticker.dart';
@@ -295,14 +296,20 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         final bool showFab = widget.initialViewState == ViewState.normal &&
             (_activeTab == AppTab.market || _activeTab == AppTab.townsquare);
 
+        final bool isShopWalletHeader = _activeTab == AppTab.wallet &&
+            snapshot.hasShopVault &&
+            snapshot.activeWalletSlot == ProfileSlot.shop;
         final Widget mainColumn = ColoredBox(
-          color: KijijiTokens.surfaceEspresso,
+          color: isShopWalletHeader
+              ? KijijiTokens.surfaceSunGold
+              : KijijiTokens.surfaceEspresso,
           child: Column(
             children: <Widget>[
               EspressoMasterHeader(
                 activeTab: _activeTab,
                 snapshot: snapshot,
                 language: _language,
+                isShopWalletTheme: isShopWalletHeader,
                 syncStatus: _effectiveSyncStatus(),
                 onTapSyncStatus: () {
                   _handleSyncRefresh().ignore();
@@ -1024,31 +1031,122 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     BuildContext context,
     HomeSnapshot snapshot,
   ) {
-    final int? balanceFiat = snapshot.balanceFiatMajor;
+    final bool isShopActive =
+        snapshot.hasShopVault && snapshot.activeWalletSlot == ProfileSlot.shop;
+    final int activeSats = snapshot.activeBalanceSats;
+    final int? balanceFiat = snapshot.activeBalanceFiatMajor;
+    final Color primaryInk =
+        isShopActive ? KijijiTokens.surfaceEspresso : const Color(0xFFFFFFFF);
+    final Color mutedInk = isShopActive
+        ? KijijiTokens.surfaceEspressoElevated
+        : KijijiTokens.inkOnEspressoMuted;
+    final Color toggleIconInk = isShopActive
+        ? KijijiTokens.surfaceEspresso
+        : KijijiTokens.inkOnEspresso;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
+        // Personal vs. Shop Wallet Switcher (visible strictly for Verified Merchants with Shop Vault)
+        if (snapshot.hasShopVault) ...<Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                key: const Key('wallet_slot_switcher'),
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: isShopActive
+                      ? const Color(0x241E1512)
+                      : KijijiTokens.surfaceEspressoElevated,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    _buildWalletSlotPill(
+                      key: const Key('wallet_slot_personal_btn'),
+                      label: 'Personal',
+                      selected: !isShopActive,
+                      onSunGold: isShopActive,
+                      onTap: () {
+                        if (!isShopActive) return;
+                        widget.facade.setActiveWalletSlot(ProfileSlot.personal);
+                        setState(() {});
+                      },
+                    ),
+                    const SizedBox(width: 2),
+                    _buildWalletSlotPill(
+                      key: const Key('wallet_slot_shop_btn'),
+                      label: 'Shop',
+                      selected: isShopActive,
+                      onSunGold: isShopActive,
+                      onTap: () {
+                        if (isShopActive) return;
+                        widget.facade.setActiveWalletSlot(ProfileSlot.shop);
+                        setState(() {});
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (isShopActive)
+                Flexible(
+                  child: Container(
+                    key: const Key('wallet_active_shop_badge'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: KijijiTokens.surfaceEspresso,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      'SHOP WALLET · ${snapshot.shopName}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.3,
+                        color: KijijiTokens.surfaceSunGold,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+        ],
         Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: <Widget>[
             Expanded(
-              child: Directionality(
-                textDirection: TextDirection.ltr,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: AlignmentDirectional.centerStart,
-                  child: Text(
-                    _hideBalance
-                        ? '•••••• sats'
-                        : '${formatGroupedInt(snapshot.balanceSats)} sats',
-                    key: const Key('wallet_tab_balance_ltr'),
-                    style: const TextStyle(
-                      fontSize: 26,
-                      fontWeight: FontWeight.w800,
-                      color: Color(0xFFFFFFFF),
-                      letterSpacing: -0.4,
-                      fontFeatures: KijijiTokens.tabularFigures,
+              child: InkWell(
+                key: const Key('wallet_balance_privacy_toggle'),
+                onTap: () => setState(() => _hideBalance = !_hideBalance),
+                borderRadius: BorderRadius.circular(10),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: AlignmentDirectional.centerStart,
+                      child: Text(
+                        _hideBalance
+                            ? '•••••• sats'
+                            : '${formatGroupedInt(activeSats)} sats',
+                        key: const Key('wallet_tab_balance_ltr'),
+                        style: TextStyle(
+                          fontSize: 26,
+                          fontWeight: FontWeight.w800,
+                          color: primaryInk,
+                          letterSpacing: -0.4,
+                          fontFeatures: KijijiTokens.tabularFigures,
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -1061,24 +1159,23 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               padding: EdgeInsets.zero,
               icon: KijijiStiftIcon(
                 _hideBalance ? StiftIconId.eyeOff : StiftIconId.eye,
-                color: KijijiTokens.inkOnEspresso,
+                color: toggleIconInk,
                 size: 21,
               ),
               onPressed: () => setState(() => _hideBalance = !_hideBalance),
             ),
           ],
         ),
-        if (balanceFiat != null)
+        if (balanceFiat != null && !_hideBalance)
           Directionality(
             textDirection: TextDirection.ltr,
             child: Text(
-              _hideBalance
-                  ? '≈ ••••• ${snapshot.fiatCurrency}'
-                  : '≈ ${formatGroupedInt(balanceFiat)} ${snapshot.fiatCurrency}',
-              style: const TextStyle(
+              '≈ ${formatGroupedInt(balanceFiat)} ${snapshot.fiatCurrency}',
+              key: const Key('wallet_tab_fiat_ltr'),
+              style: TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.w600,
-                color: KijijiTokens.inkOnEspressoMuted,
+                color: mutedInk,
                 fontFeatures: KijijiTokens.tabularFigures,
               ),
             ),
@@ -1092,10 +1189,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 icon: StiftIconId.arrowUp,
                 label: 'Send',
                 isPrimary: true,
+                onSunGold: isShopActive,
                 onPressed: () => _openAmountSheet(
                   context,
                   snapshot: snapshot,
                   mode: BitcoinAmountSheetMode.send,
+                  walletSlot: snapshot.activeWalletSlot,
                 ),
               ),
             ),
@@ -1105,10 +1204,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 key: const Key('wallet_action_receive_btn'),
                 icon: StiftIconId.arrowDown,
                 label: 'Receive',
+                onSunGold: isShopActive,
                 onPressed: () => _openAmountSheet(
                   context,
                   snapshot: snapshot,
                   mode: BitcoinAmountSheetMode.receive,
+                  walletSlot: snapshot.activeWalletSlot,
                 ),
               ),
             ),
@@ -1117,16 +1218,72 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               key: const Key('wallet_action_qr_btn'),
               icon: StiftIconId.qrCode,
               label: 'QR',
+              onSunGold: isShopActive,
               onPressed: () => _openAmountSheet(
                 context,
                 snapshot: snapshot,
                 mode: BitcoinAmountSheetMode.receive,
+                walletSlot: snapshot.activeWalletSlot,
               ),
             ),
           ],
         ),
       ],
     );
+  }
+
+  Widget _buildWalletSlotPill({
+    required Key key,
+    required String label,
+    required bool selected,
+    required bool onSunGold,
+    required VoidCallback onTap,
+  }) {
+    final Color bg = selected
+        ? (onSunGold ? KijijiTokens.surfaceEspresso : KijijiTokens.accentBitcoin)
+        : Colors.transparent;
+    final Color fg = selected
+        ? (onSunGold ? KijijiTokens.surfaceSunGold : KijijiTokens.surfaceEspresso)
+        : (onSunGold
+            ? KijijiTokens.surfaceEspresso
+            : KijijiTokens.inkOnEspresso);
+    return Material(
+      color: bg,
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        key: key,
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(999),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+          child: Text(
+            label,
+            maxLines: 1,
+            softWrap: false,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w800,
+              color: fg,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showWalletConfirmationToast(BuildContext context, String message) {
+    final String clean = message.trim();
+    if (clean.isEmpty) return;
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          key: const Key('wallet_confirmation_toast'),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 3),
+          content: Text(clean),
+        ),
+      );
   }
 
   static String _initialsForName(String displayName) {
@@ -1391,11 +1548,34 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             snapshot: snapshot,
             language: _language,
             connectivity: widget.initialConnectivity,
+            homeTiles: widget.facade.loadHomeTiles(),
+            activeBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+            onOpenBackupKit: () => _openSovereignBackupSheet(context, snapshot),
+            onOpenDms: () {
+              setState(() {
+                _activeTab = AppTab.townsquare;
+                _townsquareScope = TownsquareScope.dms;
+              });
+              _syncSensitiveTabSecurityLock();
+            },
             onOpenPos: () => _openAmountSheet(
               context,
               snapshot: snapshot,
               mode: BitcoinAmountSheetMode.shopPos,
             ),
+            onOpenClassroomLesson: (String lessonId) {
+              final List<ClassroomTrackItem> tracks =
+                  widget.facade.loadClassroomTracks();
+              if (tracks.isEmpty) {
+                _selectTab(AppTab.classroom);
+                return;
+              }
+              final ClassroomTrackItem target = tracks.firstWhere(
+                (ClassroomTrackItem t) => t.id == lessonId,
+                orElse: () => tracks.first,
+              );
+              _openClassroomLessonSheet(context, target);
+            },
             onOpenClassroom: () {
               final List<ClassroomTrackItem> tracks =
                   widget.facade.loadClassroomTracks();
@@ -1404,7 +1584,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 return;
               }
               final ClassroomTrackItem target = tracks.firstWhere(
-                (ClassroomTrackItem t) => t.id == 'lesson_4',
+                (ClassroomTrackItem t) => !t.isCompleted && !t.isDripLocked,
                 orElse: () => tracks.first,
               );
               _openClassroomLessonSheet(context, target);
@@ -1640,22 +1820,52 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           plainTextAiAnswer: _workshopPlainTextAnswer,
         );
       case AppTab.wallet:
-        final String? lockCode = widget.facade.tryRequestReceiveInvoice(1000);
+        final bool isShopSlot =
+            snapshot.hasShopVault && snapshot.activeWalletSlot == ProfileSlot.shop;
+        final String? lockCode = isShopSlot
+            ? (widget.facade.shopBackupState == WalletBackupState.active
+                ? null
+                : 'WALLET_BACKUP_REQUIRED')
+            : widget.facade.tryRequestReceiveInvoice(1000);
+        final UserProfileModel slotProfile =
+            widget.facade.loadOwnProfile(isShop: isShopSlot);
         return WalletTabBody(
           snapshot: snapshot,
           language: _language,
           lockCode: lockCode,
           activities: widget.facade.loadWalletActivities(),
           lastOperation: _lastWalletOperation,
-          personalProfile: widget.facade.loadOwnProfile(isShop: false),
+          personalProfile: slotProfile,
+          fallbackNotice: widget.facade.fallbackNotice,
+          onDismissFallbackNotice: () => setState(() {
+            widget.facade.clearFallbackNotice();
+          }),
+          onCopyLud16: (_) =>
+              _showWalletConfirmationToast(context, 'Address copied'),
+          onSelectActivity: (WalletActivityItem tx) {
+            final ReceiptDocumentModel doc = buildReceiptDocumentFromActivity(
+              activity: tx,
+              snapshot: snapshot,
+              publicMerchantQrText: isShopSlot ? slotProfile.lud16 : null,
+            );
+            showWalletReceiptSheet(
+              context: context,
+              receipt: doc,
+              facade: widget.facade,
+            ).ignore();
+          },
           onGoToBackupKit: () => _openSovereignBackupSheet(context, snapshot),
           onOpenReceive: () => _openAmountSheet(
             context,
             snapshot: snapshot,
             mode: BitcoinAmountSheetMode.receive,
+            walletSlot: snapshot.activeWalletSlot,
           ),
           onOpenContacts: () => _openWalletContactsSheet(context),
-          onOpenProfiles: () => _openProfilesSettingsSheet(context),
+          onOpenProfiles: () => _openProfilesSettingsSheet(
+            context,
+            initialShopTab: isShopSlot,
+          ),
           onOpenShopPos: snapshot.isMerchantOrStaff
               ? () => _openAmountSheet(
                     context,
@@ -1761,6 +1971,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           post.isInternational ? null : widget.facade.activeBlossomOriginUrl,
       targetPreview: post.body,
       channelScope: post.channelScope,
+      initialAmountSats: snapshot.quickZapDefaultSats,
     );
     if (!mounted || picked == null) {
       return;
@@ -1776,9 +1987,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   Future<void> _handleTownsquarePostZap(
     BuildContext context,
     String postId, {
-    int amountSats = 21,
+    int? amountSats,
     String comment = '',
   }) async {
+    final int effectiveAmountSats =
+        amountSats ?? widget.facade.quickZapDefaultSats;
     final List<TownsquarePostItem> feed =
         widget.facade.loadTownsquareFeed(scope: _townsquareScope);
     final TownsquarePostItem? post = feed.cast<TownsquarePostItem?>().firstWhere(
@@ -1801,7 +2014,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       res = widget.facade.sendNip57Zap(
         recipientPubkey: post.authorPubkey!,
         recipientLud16: authorProfile.lud16!,
-        amountSats: amountSats,
+        amountSats: effectiveAmountSats,
         comment: comment,
         scope: postScope,
         originScope: postScope,
@@ -1812,7 +2025,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     } else {
       res = widget.facade.zapTownsquarePost(
         postId,
-        amountSats,
+        effectiveAmountSats,
         relayPayoutTargetUpdatedAtUnix: authorProfile?.payoutTargetUpdatedAtUnix,
       );
     }
@@ -1847,7 +2060,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               ),
             ),
             content: Text(
-              'The payment address for $recipientLabel changed within the last 72 hours. Verify directly with them before sending $amountSats sats.',
+              'The payment address for $recipientLabel changed within the last 72 hours. Verify directly with them before sending $effectiveAmountSats sats.',
               style: const TextStyle(
                 fontSize: 13.5,
                 height: 1.4,
@@ -1885,7 +2098,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           ? widget.facade.sendNip57Zap(
               recipientPubkey: post.authorPubkey!,
               recipientLud16: authorProfile.lud16!,
-              amountSats: amountSats,
+              amountSats: effectiveAmountSats,
               comment: comment,
               scope: postScope,
               originScope: postScope,
@@ -1897,7 +2110,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             )
           : widget.facade.zapTownsquarePost(
               postId,
-              amountSats,
+              effectiveAmountSats,
               relayPayoutTargetUpdatedAtUnix:
                   authorProfile?.payoutTargetUpdatedAtUnix,
               confirmedTargetSha256: pendingHash,
@@ -2170,6 +2383,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     BuildContext context, {
     required HomeSnapshot snapshot,
     required BitcoinAmountSheetMode mode,
+    ProfileSlot walletSlot = ProfileSlot.personal,
     String? recipientTarget,
     String? recipientDisplayName,
     String? recipientPubkey,
@@ -2189,6 +2403,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       mode: mode,
       facade: widget.facade,
       snapshot: snapshot,
+      walletSlot: walletSlot,
       recipientTarget: recipientTarget,
       recipientDisplayName: recipientDisplayName,
       recipientPubkey: recipientPubkey,
@@ -2221,6 +2436,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     ).then((WalletOperationResult? result) {
       if (mounted && result != null) {
         setState(() => _lastWalletOperation = result);
+        if (result.success) {
+          _showWalletConfirmationToast(context, result.message);
+        }
       }
     }).ignore();
   }

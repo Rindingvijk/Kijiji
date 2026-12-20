@@ -109,6 +109,9 @@ struct ProfileStateResponseJson {
     active_community: CommunityStateDto,
     communities: Vec<CommunityStateDto>,
     synced_profiles: Vec<SyncedProfileSnapshotDto>,
+    platform_lnurl_domain: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    optional_community_alias_domain: Option<String>,
 }
 
 /// Read-only serialization wrapper for volatile NIP-17 private DMs query.
@@ -740,6 +743,8 @@ pub unsafe extern "C" fn pca_runtime_query_profile_state_json(
             active_community: snap.active_community,
             communities: snap.communities,
             synced_profiles: snap.synced_profiles,
+            platform_lnurl_domain: snap.platform_lnurl_domain,
+            optional_community_alias_domain: snap.optional_community_alias_domain,
         }) {
             Ok(payload) => json_to_cstr(payload),
             Err(_) => err_response_json(
@@ -1669,6 +1674,11 @@ mod tests {
             assert_eq!(prof["communities"].as_array().unwrap().len(), 1);
         }
         assert_eq!(prof["active_community"]["lnurl_domain"], "rindingvijk.com");
+        assert_eq!(
+            prof["platform_lnurl_domain"],
+            core_types::DEFAULT_PLATFORM_LNURL_DOMAIN
+        );
+        assert!(prof["optional_community_alias_domain"].is_null());
         assert_eq!(prof["personal_profile"]["address_state"], "UNCLAIMED");
         assert_eq!(prof["shop_profile"]["address_state"], "UNCLAIMED");
 
@@ -2256,6 +2266,33 @@ mod tests {
         let prof2 =
             unsafe { read_and_free(pca_runtime_query_profile_state_json(h2, trace.as_ptr())) };
         assert_eq!(prof2["personal_profile"]["pubkey_hex64"], personal_pk);
+        assert_eq!(
+            prof2["platform_lnurl_domain"],
+            core_types::DEFAULT_PLATFORM_LNURL_DOMAIN
+        );
+        assert!(prof2["optional_community_alias_domain"].is_null());
+
+        // Verify optional_community_alias_domain serializes when active community offers a custom alias domain (`CR-M23-01`)
+        let snap = unsafe { (&*h2).runtime.query_profile_state() };
+        let with_alias = serde_json::to_value(ProfileStateResponseJson {
+            status: "ok",
+            personal_profile: snap.personal_profile,
+            shop_profile: snap.shop_profile,
+            active_community: snap.active_community,
+            communities: snap.communities,
+            synced_profiles: snap.synced_profiles,
+            platform_lnurl_domain: snap.platform_lnurl_domain,
+            optional_community_alias_domain: Some("kimbo.bitcoinbabies.org".to_string()),
+        })
+        .unwrap();
+        assert_eq!(
+            with_alias["platform_lnurl_domain"],
+            core_types::DEFAULT_PLATFORM_LNURL_DOMAIN
+        );
+        assert_eq!(
+            with_alias["optional_community_alias_domain"],
+            "kimbo.bitcoinbabies.org"
+        );
 
         unsafe { pca_runtime_drop(h2) };
     }

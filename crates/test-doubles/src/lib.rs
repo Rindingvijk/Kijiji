@@ -12,8 +12,8 @@ use adapter_push_allowlist::{
 use core_ports::{
     AiAssistantPort, AiAssistantRequest, AiAssistantResponse, BlindWakeFrame, BlobDescriptor,
     ClockPort, EntropyPort, LnurlHttpClientPort, LnurlHttpResponse, LocalPersistencePort,
-    MediaBlobPort, MediaScanVerdict, ModerationSafetyPort, PaymentReceipt, PushNotificationPort,
-    WalletPaymentPort,
+    MediaBlobPort, MediaScanVerdict, ModerationSafetyPort, PaymentReceipt, PrinterFaultKind,
+    PushNotificationPort, ReceiptPrinterPort, WalletPaymentPort,
 };
 use core_protocol_engine::{
     channel_acl::{
@@ -1617,4 +1617,111 @@ fn hex_to_32_bytes(hex_str: &str) -> [u8; 32] {
         *slot = (hi << 4) | lo;
     }
     out
+}
+
+/// Deterministic offline `ReceiptPrinterPort` test double (`ARCH-M2S3-001` §4.3, `INV-M23-05`)
+/// with injectable Classic BT SPP faults (`BluetoothDisabled`, `PrinterDisconnected`, `PaperOut`, `WriteTimeout`).
+#[derive(Default)]
+pub struct MockReceiptPrinterAdapter {
+    paired: Mutex<bool>,
+    injected_fault: Mutex<Option<PrinterFaultKind>>,
+    printed_payloads: Mutex<Vec<Vec<u8>>>,
+}
+
+impl MockReceiptPrinterAdapter {
+    #[must_use]
+    pub fn new(paired: bool) -> Self {
+        Self {
+            paired: Mutex::new(paired),
+            injected_fault: Mutex::new(None),
+            printed_payloads: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn set_paired(&self, paired: bool) {
+        if let Ok(mut g) = self.paired.lock() {
+            *g = paired;
+        }
+    }
+
+    pub fn set_fault(&self, fault: Option<PrinterFaultKind>) {
+        if let Ok(mut g) = self.injected_fault.lock() {
+            *g = fault;
+        }
+    }
+
+    #[must_use]
+    pub fn printed_payloads(&self) -> Vec<Vec<u8>> {
+        self.printed_payloads
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl ReceiptPrinterPort for MockReceiptPrinterAdapter {
+    fn is_printer_paired(&self) -> bool {
+        self.paired.lock().map(|g| *g).unwrap_or(false)
+    }
+
+    fn print_escpos(&self, bytes: &[u8], trace_id: &str) -> Result<(), DomainError> {
+        if let Some(fault) = self.injected_fault.lock().ok().and_then(|g| *g) {
+            let detail = match fault {
+                PrinterFaultKind::BluetoothDisabled => "printer fault: bluetooth_disabled",
+                PrinterFaultKind::PrinterDisconnected => "printer fault: printer_disconnected",
+                PrinterFaultKind::PaperOut => "printer fault: paper_out",
+                PrinterFaultKind::WriteTimeout => "printer fault: write_timeout",
+            };
+            return Err(
+                DomainError::new(ErrorCode::ToolsSandboxBridgeDenied, "test-doubles::printer", trace_id)
+                    .with_detail(detail),
+            );
+        }
+        if !self.is_printer_paired() {
+            return Err(DomainError::new(
+                ErrorCode::ToolsSandboxBridgeDenied,
+                "test-doubles::printer",
+                trace_id,
+            )
+            .with_detail("printer fault: printer_disconnected"));
+        }
+        if bytes.is_empty() {
+            return Err(
+                DomainError::new(ErrorCode::ReceiptPiiViolation, "test-doubles::printer", trace_id)
+                    .with_detail("empty ESC/POS payload rejected"),
+            );
+        }
+        if let Ok(mut g) = self.printed_payloads.lock() {
+            g.push(bytes.to_vec());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod receipt_printer_double_tests {
+    use super::*;
+
+    #[test]
+    fn mock_receipt_printer_handles_all_four_faults_and_records_successful_prints() {
+        let printer = MockReceiptPrinterAdapter::new(false);
+        assert!(!printer.is_printer_paired());
+        assert!(printer.print_escpos(b"\x1B@ok", "t-unpaired").is_err());
+
+        printer.set_paired(true);
+        assert!(printer.is_printer_paired());
+        for fault in [
+            PrinterFaultKind::BluetoothDisabled,
+            PrinterFaultKind::PrinterDisconnected,
+            PrinterFaultKind::PaperOut,
+            PrinterFaultKind::WriteTimeout,
+        ] {
+            printer.set_fault(Some(fault));
+            assert!(printer.print_escpos(b"\x1B@ok", "t-fault").is_err());
+        }
+        printer.set_fault(None);
+        printer.print_escpos(b"\x1B@receipt", "t-ok").unwrap();
+        assert_eq!(printer.printed_payloads(), vec![b"\x1B@receipt".to_vec()]);
+    }
 }

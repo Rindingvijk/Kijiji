@@ -90,6 +90,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
   final TextEditingController _neighborhoodController = TextEditingController();
   final TextEditingController _websiteController = TextEditingController();
   final TextEditingController _handleController = TextEditingController();
+  final TextEditingController _aliasHandleController = TextEditingController();
   final TextEditingController _shopPinController = TextEditingController();
 
   final FocusNode _nameFocus = FocusNode();
@@ -97,6 +98,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
   final FocusNode _neighborhoodFocus = FocusNode();
   final FocusNode _websiteFocus = FocusNode();
   final FocusNode _handleFocus = FocusNode();
+  final FocusNode _aliasHandleFocus = FocusNode();
   final FocusNode _shopPinFocus = FocusNode();
 
   bool _copiedLud16 = false;
@@ -168,6 +170,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
         _neighborhoodFocus,
         _websiteFocus,
         _handleFocus,
+        _aliasHandleFocus,
         _shopPinFocus,
       ];
 
@@ -198,6 +201,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
     _neighborhoodController.dispose();
     _websiteController.dispose();
     _handleController.dispose();
+    _aliasHandleController.dispose();
     _shopPinController.clear();
     _shopPinController.dispose();
     for (final FocusNode node in _allFocusNodes) {
@@ -214,6 +218,12 @@ class _EditProfilePageState extends State<EditProfilePage> {
     _neighborhoodController.text = _activeProfile.neighborhoodLabel ?? '';
     _websiteController.text = _activeProfile.website ?? '';
     _handleController.text = _activeProfile.handle ?? '';
+    final String? aliasLud16 = _activeProfile.communityAliasLud16;
+    if (aliasLud16 != null && aliasLud16.contains('@')) {
+      _aliasHandleController.text = aliasLud16.split('@').first;
+    } else {
+      _aliasHandleController.text = '';
+    }
   }
 
   void _switchSlot(bool isShop) {
@@ -416,6 +426,96 @@ class _EditProfilePageState extends State<EditProfilePage> {
         _statusMessage = _activeProfile.isLud16Active
             ? 'Lightning Address ${_activeProfile.lud16 ?? ''} is ready to receive.'
             : 'Address ${_activeProfile.lud16 ?? ''} reserved — complete your backup to activate.';
+        _statusTraceId = null;
+        _statusIsError = false;
+      } else {
+        _statusMessage = res.errorCode != null
+            ? '${res.message} (${res.errorCode})'
+            : res.message;
+        _statusTraceId = res.traceId;
+        _statusIsError = true;
+      }
+    });
+    if (res.success) {
+      widget.onStateChanged();
+    }
+  }
+
+  Future<void> _claimCommunityAlias() async {
+    if (!_unlockShopPinIfEntered()) {
+      return;
+    }
+    final ProfileSlot slot = _isShop ? ProfileSlot.shop : ProfileSlot.personal;
+    ProfileOperationResult res = widget.facade.claimCommunityLnurlAlias(
+      slot: slot,
+      handle: _aliasHandleController.text,
+      setActive: true,
+    );
+    if (!res.success &&
+        _isShop &&
+        res.errorCode == 'PIN_LOCKED_COOLDOWN' &&
+        mounted) {
+      final bool unlocked = await _promptShopPinDialog();
+      if (!mounted) return;
+      if (unlocked) {
+        res = widget.facade.claimCommunityLnurlAlias(
+          slot: slot,
+          handle: _aliasHandleController.text,
+          setActive: true,
+        );
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      if (res.success) {
+        _loadCurrentSlot();
+        _statusMessage =
+            'Community alias ${_activeProfile.communityAliasLud16 ?? ''} is now active.';
+        _statusTraceId = null;
+        _statusIsError = false;
+      } else {
+        _statusMessage = res.errorCode != null
+            ? '${res.message} (${res.errorCode})'
+            : res.message;
+        _statusTraceId = res.traceId;
+        _statusIsError = true;
+      }
+    });
+    if (res.success) {
+      widget.onStateChanged();
+    }
+  }
+
+  Future<void> _selectActiveAddressSource(
+    ActiveLightningAddressSource source,
+  ) async {
+    if (!_unlockShopPinIfEntered()) {
+      return;
+    }
+    final ProfileSlot slot = _isShop ? ProfileSlot.shop : ProfileSlot.personal;
+    ProfileOperationResult res = widget.facade.selectActiveLightningAddress(
+      slot: slot,
+      source: source,
+    );
+    if (!res.success &&
+        _isShop &&
+        res.errorCode == 'PIN_LOCKED_COOLDOWN' &&
+        mounted) {
+      final bool unlocked = await _promptShopPinDialog();
+      if (!mounted) return;
+      if (unlocked) {
+        res = widget.facade.selectActiveLightningAddress(
+          slot: slot,
+          source: source,
+        );
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      if (res.success) {
+        _loadCurrentSlot();
+        _statusMessage =
+            'Active Lightning Address set to ${_activeProfile.lud16 ?? ''}.';
         _statusTraceId = null;
         _statusIsError = false;
       } else {
@@ -1115,7 +1215,10 @@ class _EditProfilePageState extends State<EditProfilePage> {
     if (_activeProfile.lud16State == Lud16States.activeByoOverride) {
       return 'External Address';
     }
-    if (AppRuntimeFacade.isPermanentPlatformLnurlAddress(address)) {
+    if (AppRuntimeFacade.isPermanentPlatformLnurlAddress(
+      address,
+      platformDomain: widget.facade.platformLnurlDomain,
+    )) {
       return 'Permanent Kijiji Address (always yours)';
     }
     return 'Community Alias';
@@ -1194,8 +1297,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
                 ),
                 if (hasAddress)
                   SizedBox(
-                    width: 40,
-                    height: 36,
+                    width: 44,
+                    height: 44,
                     child: IconButton(
                       key: const Key('profile_copy_lud16_btn'),
                       tooltip: 'Copy Lightning Address',
@@ -1368,7 +1471,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   scrollPadding: _keyboardSafeScrollPadding,
                   decoration: _softInputDecoration(
                     label: 'Choose your name',
-                    suffixText: '@${_activeCommunity.lnurlDomain}',
+                    suffixText: '@${widget.facade.platformLnurlDomain}',
                   ),
                 ),
               ),
@@ -1391,6 +1494,86 @@ class _EditProfilePageState extends State<EditProfilePage> {
               ),
             ],
           ),
+
+          // Optional Community Alias & Active Address Selector (`ADR-0006` §8 Amendment 1, `CR-M23-04`)
+          if (widget.facade.optionalCommunityAliasDomain != null) ...<Widget>[
+            const SizedBox(height: 12),
+            Text(
+              'Optional community alias (@${widget.facade.optionalCommunityAliasDomain})',
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: TextField(
+                    key: const Key('profile_alias_handle_input'),
+                    controller: _aliasHandleController,
+                    focusNode: _aliasHandleFocus,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    scrollPadding: _keyboardSafeScrollPadding,
+                    decoration: _softInputDecoration(
+                      label: 'Community alias',
+                      suffixText:
+                          '@${widget.facade.optionalCommunityAliasDomain}',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton(
+                  key: const Key('profile_claim_alias_btn'),
+                  onPressed: _claimCommunityAlias,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(44, 46),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                  ),
+                  child: const Text(
+                    'Claim Alias',
+                    maxLines: 1,
+                    softWrap: false,
+                  ),
+                ),
+              ],
+            ),
+          ],
+
+          if (_activeProfile.communityAliasLud16 != null &&
+              _activeProfile.communityAliasLud16!.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 10),
+            Wrap(
+              key: const Key('profile_active_address_selector'),
+              spacing: 8,
+              runSpacing: 6,
+              children: <Widget>[
+                ChoiceChip(
+                  key: const Key('profile_select_addr_permanent'),
+                  label: const Text('Permanent Address'),
+                  selected: _activeProfile.activeAddressSource ==
+                      ActiveLightningAddressSource.permanentKijiji,
+                  onSelected: (_) => _selectActiveAddressSource(
+                    ActiveLightningAddressSource.permanentKijiji,
+                  ),
+                ),
+                ChoiceChip(
+                  key: const Key('profile_select_addr_alias'),
+                  label: const Text('Community Alias'),
+                  selected: _activeProfile.activeAddressSource ==
+                      ActiveLightningAddressSource.communityAlias,
+                  onSelected: (_) => _selectActiveAddressSource(
+                    ActiveLightningAddressSource.communityAlias,
+                  ),
+                ),
+              ],
+            ),
+          ],
 
           if (_isShop && !widget.facade.supportsDemoBackupUnlock) ...<Widget>[
             const SizedBox(height: 10),

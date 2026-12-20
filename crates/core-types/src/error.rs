@@ -127,6 +127,9 @@ pub enum ErrorCode {
     HandleReservedOrImpersonation,
     HandleAlreadyTaken,
     ProfileMetadataInvalid,
+
+    // Paper Receipt & Isolated ESC/POS Printing (Milestone 2 · Slice M2.3, ADR-0006 §4.5 #2)
+    ReceiptPiiViolation,
 }
 
 impl ErrorCode {
@@ -236,6 +239,7 @@ impl ErrorCode {
             Self::HandleReservedOrImpersonation => "HANDLE_RESERVED_OR_IMPERSONATION",
             Self::HandleAlreadyTaken => "HANDLE_ALREADY_TAKEN",
             Self::ProfileMetadataInvalid => "PROFILE_METADATA_INVALID",
+            Self::ReceiptPiiViolation => "RECEIPT_PII_VIOLATION",
         }
     }
 }

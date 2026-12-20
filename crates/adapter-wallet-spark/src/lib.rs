@@ -27,9 +27,10 @@ use core_protocol_engine::{
     },
 };
 use core_types::{
-    BitcoinNetwork, CommunityLnurlMode, DomainError, ErrorCode, LightningAddressState,
-    PaymentStatus, ProfileSlot, WalletBackupState, DEFAULT_HANDLE_RESERVATION_TTL_SECONDS,
-    L1_DUST_MIN_SATS, L1_EXIT_FEE_RATIO_WARN_BPS, PAYMENT_DUPLICATE_WINDOW_SECONDS,
+    ActiveLightningAddressSource, BitcoinNetwork, CommunityLnurlMode, DomainError, ErrorCode,
+    LightningAddressState, PaymentStatus, ProfileSlot, WalletBackupState,
+    DEFAULT_HANDLE_RESERVATION_TTL_SECONDS, DEFAULT_PLATFORM_LNURL_DOMAIN, L1_DUST_MIN_SATS,
+    L1_EXIT_FEE_RATIO_WARN_BPS, PAYMENT_DUPLICATE_WINDOW_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -74,6 +75,8 @@ pub struct PendingInvoiceRecord {
 }
 
 /// Deterministic offline wallet-bound Lightning Address state per `ProfileSlot` (`Personal` / `Shop`).
+/// Supports dual-active bindings (`permanent_lud16` + optional `community_alias_lud16`) simultaneously
+/// without overwriting each other (`ADR-0006` §8 Amendment 1, `ARCH-M2S3-001` §1.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundLightningAddressRecord {
     pub slot: ProfileSlot,
@@ -87,6 +90,18 @@ pub struct BoundLightningAddressRecord {
     pub payout_target_changed_at_unix: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_community_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permanent_lud16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_alias_lud16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_alias_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_alias_mode: Option<CommunityLnurlMode>,
+    #[serde(default)]
+    pub active_address_source: ActiveLightningAddressSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_notice: Option<String>,
 }
 
 /// Deterministic settlement behavior hook for offline rail & crash-reconciliation tests.
@@ -286,13 +301,12 @@ impl SparkWalletAdapter {
         })?;
 
         let lud16 = format!("{norm_handle}@{domain_lower}");
-        let prior_changed_at = guard
-            .bound_addresses
-            .get(&slot)
+        let existing_rec = guard.bound_addresses.get(&slot).cloned();
+        let prior_changed_at = existing_rec
+            .as_ref()
             .and_then(|r| r.payout_target_changed_at_unix);
-        let prior_active_lud16 = guard
-            .bound_addresses
-            .get(&slot)
+        let prior_active_lud16 = existing_rec
+            .as_ref()
             .filter(|r| {
                 matches!(
                     r.state,
@@ -320,6 +334,48 @@ impl SparkWalletAdapter {
             }
         };
 
+        let is_platform_domain = domain_lower.eq_ignore_ascii_case(DEFAULT_PLATFORM_LNURL_DOMAIN)
+            || mode == CommunityLnurlMode::SharedFallbackDomain;
+        let permanent_lud16 = if is_platform_domain {
+            if state == LightningAddressState::ActiveSparkBound {
+                Some(lud16.clone())
+            } else {
+                existing_rec.as_ref().and_then(|r| r.permanent_lud16.clone())
+            }
+        } else {
+            existing_rec.as_ref().and_then(|r| r.permanent_lud16.clone())
+        };
+        let community_alias_lud16 = if !is_platform_domain {
+            if state == LightningAddressState::ActiveSparkBound {
+                Some(lud16.clone())
+            } else {
+                existing_rec
+                    .as_ref()
+                    .and_then(|r| r.community_alias_lud16.clone())
+            }
+        } else {
+            existing_rec
+                .as_ref()
+                .and_then(|r| r.community_alias_lud16.clone())
+        };
+        let community_alias_domain = if !is_platform_domain {
+            Some(domain_lower.clone())
+        } else {
+            existing_rec
+                .as_ref()
+                .and_then(|r| r.community_alias_domain.clone())
+        };
+        let community_alias_mode = if !is_platform_domain {
+            Some(mode)
+        } else {
+            existing_rec.as_ref().and_then(|r| r.community_alias_mode)
+        };
+        let active_address_source = if is_platform_domain {
+            ActiveLightningAddressSource::PermanentKijiji
+        } else {
+            ActiveLightningAddressSource::CommunityAlias
+        };
+
         let record = BoundLightningAddressRecord {
             slot,
             handle: norm_handle.clone(),
@@ -331,6 +387,12 @@ impl SparkWalletAdapter {
             updated_at_unix: now_unix,
             payout_target_changed_at_unix,
             prior_community_handle: Some(norm_handle),
+            permanent_lud16,
+            community_alias_lud16,
+            community_alias_domain,
+            community_alias_mode,
+            active_address_source,
+            fallback_notice: None,
         };
         if let Some(mut old) = guard.bound_addresses.insert(slot, record.clone()) {
             zeroize_bound_address(&mut old);
@@ -357,10 +419,385 @@ impl SparkWalletAdapter {
                 rec.state = LightningAddressState::ActiveSparkBound;
                 rec.reserved_until_unix = None;
                 rec.updated_at_unix = now_unix;
+                let is_platform = rec.domain.eq_ignore_ascii_case(DEFAULT_PLATFORM_LNURL_DOMAIN)
+                    || rec.address_rail_mode == CommunityLnurlMode::SharedFallbackDomain;
+                if is_platform {
+                    rec.permanent_lud16 = Some(rec.lud16.clone());
+                    rec.active_address_source = ActiveLightningAddressSource::PermanentKijiji;
+                } else {
+                    rec.community_alias_lud16 = Some(rec.lud16.clone());
+                    rec.community_alias_domain = Some(rec.domain.clone());
+                    rec.community_alias_mode = Some(rec.address_rail_mode);
+                    rec.active_address_source = ActiveLightningAddressSource::CommunityAlias;
+                }
                 promoted.push(rec.clone());
             }
         }
         promoted
+    }
+
+    /// Claims an optional Mode A/B Community LNURL Alias alongside the permanent Kijiji address
+    /// without overwriting `permanent_lud16` (`ADR-0006` §8 Amendment 1, `ARCH-M2S3-001` §1.4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_community_lnurl_alias(
+        &self,
+        slot: ProfileSlot,
+        handle: &str,
+        community_domain: &str,
+        mode: CommunityLnurlMode,
+        set_active: bool,
+        backup_state: WalletBackupState,
+        now_unix: i64,
+        trace_id: &str,
+    ) -> Result<BoundLightningAddressRecord, DomainError> {
+        require_wallet_backup_active(backup_state, trace_id)?;
+        if now_unix <= 0 {
+            return Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+                    .with_detail("community alias claim timestamp must be > 0"),
+            );
+        }
+        let norm_handle = normalize_and_validate_handle(handle, trace_id)?;
+        let domain_lower = community_domain.trim().to_ascii_lowercase();
+        if mode == CommunityLnurlMode::SharedFallbackDomain
+            || !is_valid_public_fqdn(&domain_lower)
+            || domain_lower.eq_ignore_ascii_case(DEFAULT_PLATFORM_LNURL_DOMAIN)
+        {
+            return Err(
+                DomainError::new(ErrorCode::ProfileMetadataInvalid, MODULE_BOUNDARY, trace_id)
+                    .with_detail("active community does not advertise an optional Mode A/B alias domain"),
+            );
+        }
+
+        let mut guard = self.state.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+        })?;
+
+        let alias_lud16 = format!("{norm_handle}@{domain_lower}");
+        let existing = guard.bound_addresses.get(&slot).cloned();
+        let permanent_lud16 = existing
+            .as_ref()
+            .and_then(|r| r.permanent_lud16.clone())
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .filter(|r| {
+                        r.state == LightningAddressState::ActiveSparkBound
+                            && r.domain.eq_ignore_ascii_case(DEFAULT_PLATFORM_LNURL_DOMAIN)
+                    })
+                    .map(|r| r.lud16.clone())
+            })
+            .unwrap_or_else(|| format!("{norm_handle}@{DEFAULT_PLATFORM_LNURL_DOMAIN}"));
+
+        let prior_active_lud16 = existing
+            .as_ref()
+            .filter(|r| {
+                matches!(
+                    r.state,
+                    LightningAddressState::ActiveSparkBound
+                        | LightningAddressState::ActiveByoOverride
+                )
+            })
+            .map(|r| r.lud16.clone());
+        let prior_changed_at = existing
+            .as_ref()
+            .and_then(|r| r.payout_target_changed_at_unix);
+
+        let record = if set_active {
+            let changed_at = if slot == ProfileSlot::Shop
+                && prior_active_lud16.as_deref() != Some(alias_lud16.as_str())
+            {
+                Some(now_unix)
+            } else {
+                prior_changed_at
+            };
+            BoundLightningAddressRecord {
+                slot,
+                handle: norm_handle.clone(),
+                domain: domain_lower.clone(),
+                lud16: alias_lud16.clone(),
+                state: LightningAddressState::ActiveSparkBound,
+                address_rail_mode: mode,
+                reserved_until_unix: None,
+                updated_at_unix: now_unix,
+                payout_target_changed_at_unix: changed_at,
+                prior_community_handle: existing
+                    .as_ref()
+                    .and_then(|r| r.prior_community_handle.clone())
+                    .or(Some(norm_handle)),
+                permanent_lud16: Some(permanent_lud16),
+                community_alias_lud16: Some(alias_lud16),
+                community_alias_domain: Some(domain_lower),
+                community_alias_mode: Some(mode),
+                active_address_source: ActiveLightningAddressSource::CommunityAlias,
+                fallback_notice: None,
+            }
+        } else if let Some(mut cur) = existing {
+            if cur.permanent_lud16.is_none() {
+                cur.permanent_lud16 = Some(permanent_lud16);
+            }
+            cur.community_alias_lud16 = Some(alias_lud16);
+            cur.community_alias_domain = Some(domain_lower);
+            cur.community_alias_mode = Some(mode);
+            cur.updated_at_unix = now_unix;
+            cur
+        } else {
+            BoundLightningAddressRecord {
+                slot,
+                handle: norm_handle.clone(),
+                domain: DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+                lud16: permanent_lud16.clone(),
+                state: LightningAddressState::ActiveSparkBound,
+                address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
+                reserved_until_unix: None,
+                updated_at_unix: now_unix,
+                payout_target_changed_at_unix: prior_changed_at,
+                prior_community_handle: Some(norm_handle),
+                permanent_lud16: Some(permanent_lud16),
+                community_alias_lud16: Some(alias_lud16),
+                community_alias_domain: Some(domain_lower),
+                community_alias_mode: Some(mode),
+                active_address_source: ActiveLightningAddressSource::PermanentKijiji,
+                fallback_notice: None,
+            }
+        };
+
+        if let Some(mut old) = guard.bound_addresses.insert(slot, record.clone()) {
+            zeroize_bound_address(&mut old);
+        }
+        Ok(record)
+    }
+
+    /// Switches `slot`'s active Lightning Address between `PermanentKijiji` and `CommunityAlias`
+    /// while keeping both addresses live on the Spark wallet (`ARCH-M2S3-001` §1.4 & §6.2).
+    pub fn select_active_lightning_address(
+        &self,
+        slot: ProfileSlot,
+        source: ActiveLightningAddressSource,
+        backup_state: WalletBackupState,
+        now_unix: i64,
+        trace_id: &str,
+    ) -> Result<BoundLightningAddressRecord, DomainError> {
+        require_wallet_backup_active(backup_state, trace_id)?;
+        if now_unix <= 0 {
+            return Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+                    .with_detail("address selection timestamp must be > 0"),
+            );
+        }
+
+        let mut guard = self.state.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+        })?;
+        let Some(existing) = guard.bound_addresses.get(&slot).cloned() else {
+            return Err(
+                DomainError::new(ErrorCode::ProfileMetadataInvalid, MODULE_BOUNDARY, trace_id)
+                    .with_detail("no bound Lightning Address exists for this slot"),
+            );
+        };
+
+        let (target_lud16, target_mode) = match source {
+            ActiveLightningAddressSource::PermanentKijiji => {
+                let perm = existing.permanent_lud16.clone().ok_or_else(|| {
+                    DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("permanent Kijiji address is not provisioned for this slot")
+                })?;
+                (perm, CommunityLnurlMode::SharedFallbackDomain)
+            }
+            ActiveLightningAddressSource::CommunityAlias => {
+                let alias = existing.community_alias_lud16.clone().ok_or_else(|| {
+                    DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("no community LNURL alias has been claimed for this slot")
+                })?;
+                let mode = existing
+                    .community_alias_mode
+                    .unwrap_or(CommunityLnurlMode::BreezManagedCustomDomain);
+                (alias, mode)
+            }
+            ActiveLightningAddressSource::CustomByo => {
+                return Err(DomainError::new(
+                    ErrorCode::ProfileMetadataInvalid,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("use set_custom_byo_lightning_address for BYO overrides"));
+            }
+        };
+
+        let (new_handle, new_domain) = target_lud16
+            .split_once('@')
+            .map(|(h, d)| (h.to_string(), d.to_string()))
+            .ok_or_else(|| {
+                DomainError::new(ErrorCode::ProfileMetadataInvalid, MODULE_BOUNDARY, trace_id)
+            })?;
+
+        let payout_target_changed_at_unix = if slot == ProfileSlot::Shop
+            && existing.lud16 != target_lud16
+        {
+            Some(now_unix)
+        } else {
+            existing.payout_target_changed_at_unix
+        };
+
+        let updated = BoundLightningAddressRecord {
+            slot,
+            handle: new_handle,
+            domain: new_domain,
+            lud16: target_lud16,
+            state: LightningAddressState::ActiveSparkBound,
+            address_rail_mode: target_mode,
+            reserved_until_unix: None,
+            updated_at_unix: now_unix,
+            payout_target_changed_at_unix,
+            prior_community_handle: existing.prior_community_handle,
+            permanent_lud16: existing.permanent_lud16,
+            community_alias_lud16: existing.community_alias_lud16,
+            community_alias_domain: existing.community_alias_domain,
+            community_alias_mode: existing.community_alias_mode,
+            active_address_source: source,
+            fallback_notice: None,
+        };
+        if let Some(mut old) = guard.bound_addresses.insert(slot, updated.clone()) {
+            zeroize_bound_address(&mut old);
+        }
+        Ok(updated)
+    }
+
+    /// Automatic Safe Fallback (`ADR-0006` §8 Amendment 1, `ARCH-M2S3-001` §1.4):
+    /// Whenever `slot`'s active address is a `CommunityAlias` whose domain no longer matches the
+    /// active community's available alias domain (e.g., after leaving/switching communities or
+    /// domain revocation), restores `permanent_lud16` automatically and surfaces one calm notice.
+    pub fn apply_automatic_safe_fallback_if_needed(
+        &self,
+        slot: ProfileSlot,
+        active_community_alias_domain: Option<&str>,
+        now_unix: i64,
+    ) -> Option<BoundLightningAddressRecord> {
+        let Ok(mut guard) = self.state.lock() else {
+            return None;
+        };
+        let rec = guard.bound_addresses.get_mut(&slot)?;
+        if rec.active_address_source != ActiveLightningAddressSource::CommunityAlias {
+            return None;
+        }
+        let alias_still_matches = match (
+            rec.community_alias_domain.as_deref(),
+            active_community_alias_domain,
+        ) {
+            (Some(bound_dom), Some(active_dom)) => bound_dom.eq_ignore_ascii_case(active_dom),
+            _ => false,
+        };
+        if alias_still_matches {
+            return None;
+        }
+        let perm = rec.permanent_lud16.clone()?;
+        let (perm_handle, perm_domain) = perm.split_once('@')?;
+        rec.handle = perm_handle.to_string();
+        rec.domain = perm_domain.to_string();
+        rec.lud16 = perm.clone();
+        rec.state = LightningAddressState::ActiveSparkBound;
+        rec.address_rail_mode = CommunityLnurlMode::SharedFallbackDomain;
+        rec.active_address_source = ActiveLightningAddressSource::PermanentKijiji;
+        rec.updated_at_unix = now_unix;
+        rec.fallback_notice = Some(format!(
+            "Active Lightning Address restored to your permanent Kijiji address ({perm})."
+        ));
+        Some(rec.clone())
+    }
+
+    /// Generates a deterministic Bitcoin-only L1 or Spark receive address for offline/default builds,
+    /// strictly enforcing Decision A2 (`WALLET_BACKUP_REQUIRED`) and network prefix parity.
+    pub fn create_deterministic_receive_address(
+        &self,
+        slot: ProfileSlot,
+        rail: &str,
+        network: BitcoinNetwork,
+        now_unix: i64,
+        backup_state: WalletBackupState,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        require_wallet_backup_active(backup_state, trace_id)?;
+        if now_unix <= 0 {
+            return Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+                    .with_detail("receive address timestamp must be > 0"),
+            );
+        }
+        let seq = {
+            let mut guard = self.state.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+            })?;
+            guard.invoice_seq = guard.invoice_seq.saturating_add(1);
+            guard.invoice_seq
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(b"pca:offline-receive-addr:v1:");
+        hasher.update(match slot {
+            ProfileSlot::Personal => b"personal" as &[u8],
+            ProfileSlot::Shop => b"shop" as &[u8],
+        });
+        hasher.update(rail.as_bytes());
+        hasher.update(seq.to_le_bytes());
+        hasher.update(now_unix.to_le_bytes());
+        let digest = hasher.finalize();
+
+        match rail.trim().to_ascii_lowercase().as_str() {
+            "bitcoin_l1" => {
+                let hrp_str = match network {
+                    BitcoinNetwork::Mainnet => "bc",
+                    BitcoinNetwork::Regtest => "bcrt",
+                    BitcoinNetwork::Testnet | BitcoinNetwork::Signet => "tb",
+                };
+                let hrp = Hrp::parse(hrp_str).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::WalletOnchainAddressInvalid,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                })?;
+                let mut fe5_payload: Vec<Fe32> = Vec::with_capacity(33);
+                fe5_payload.push(Fe32::Q); // witness version 0 (P2WPKH)
+                fe5_payload.extend(digest[..20].iter().copied().bytes_to_fes());
+                let encoded = fe5_payload
+                    .into_iter()
+                    .with_checksum::<Bech32>(&hrp)
+                    .chars()
+                    .collect::<String>();
+                validate_l1_address_network(&encoded, network, trace_id)?;
+                Ok(encoded)
+            }
+            "spark" => {
+                let hrp_str = match network {
+                    BitcoinNetwork::Mainnet => "spark",
+                    BitcoinNetwork::Regtest => "sparkrt",
+                    BitcoinNetwork::Testnet => "sparkt",
+                    BitcoinNetwork::Signet => "sparks",
+                };
+                let hrp = Hrp::parse(hrp_str).map_err(|_| {
+                    DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+                })?;
+                let encoded = digest[..24]
+                    .iter()
+                    .copied()
+                    .bytes_to_fes()
+                    .with_checksum::<Bech32>(&hrp)
+                    .chars()
+                    .collect::<String>();
+                Ok(encoded)
+            }
+            _ => Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, MODULE_BOUNDARY, trace_id)
+                    .with_detail("receive rail must be 'bitcoin_l1' or 'spark'"),
+            ),
+        }
     }
 
     /// Overrides `slot`'s Lightning Address with a verified BYO public-FQDN `lud16`.
@@ -393,13 +830,13 @@ impl SparkWalletAdapter {
             DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
         })?;
 
-        let existing_mode = guard
-            .bound_addresses
-            .get(&slot)
+        let existing_rec = guard.bound_addresses.get(&slot).cloned();
+        let existing_mode = existing_rec
+            .as_ref()
             .map(|r| r.address_rail_mode)
             .unwrap_or(CommunityLnurlMode::SharedFallbackDomain);
 
-        let prior_community_handle = guard.bound_addresses.get(&slot).and_then(|r| {
+        let prior_community_handle = existing_rec.as_ref().and_then(|r| {
             if r.prior_community_handle.is_some() {
                 r.prior_community_handle.clone()
             } else if matches!(
@@ -429,6 +866,16 @@ impl SparkWalletAdapter {
                 None
             },
             prior_community_handle,
+            permanent_lud16: existing_rec.as_ref().and_then(|r| r.permanent_lud16.clone()),
+            community_alias_lud16: existing_rec
+                .as_ref()
+                .and_then(|r| r.community_alias_lud16.clone()),
+            community_alias_domain: existing_rec
+                .as_ref()
+                .and_then(|r| r.community_alias_domain.clone()),
+            community_alias_mode: existing_rec.as_ref().and_then(|r| r.community_alias_mode),
+            active_address_source: ActiveLightningAddressSource::CustomByo,
+            fallback_notice: None,
         };
         if let Some(mut old) = guard.bound_addresses.insert(slot, record.clone()) {
             zeroize_bound_address(&mut old);
@@ -470,7 +917,8 @@ impl SparkWalletAdapter {
             DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
         })?;
 
-        let existing_prior = guard.bound_addresses.get(&slot).and_then(|r| {
+        let existing_rec = guard.bound_addresses.get(&slot).cloned();
+        let existing_prior = existing_rec.as_ref().and_then(|r| {
             r.prior_community_handle.clone().or_else(|| {
                 if matches!(
                     r.state,
@@ -494,17 +942,37 @@ impl SparkWalletAdapter {
         let record = if let Some(raw_prior) = existing_prior {
             let prior_h = normalize_and_validate_handle(&raw_prior, trace_id)?;
             let lud16 = format!("{prior_h}@{domain_lower}");
+            let is_platform = domain_lower.eq_ignore_ascii_case(DEFAULT_PLATFORM_LNURL_DOMAIN)
+                || mode == CommunityLnurlMode::SharedFallbackDomain;
             BoundLightningAddressRecord {
                 slot,
                 handle: prior_h.clone(),
                 domain: domain_lower,
-                lud16,
+                lud16: lud16.clone(),
                 state: LightningAddressState::ActiveSparkBound,
                 address_rail_mode: mode,
                 reserved_until_unix: None,
                 updated_at_unix: now_unix,
                 payout_target_changed_at_unix,
                 prior_community_handle: Some(prior_h),
+                permanent_lud16: if is_platform {
+                    Some(lud16)
+                } else {
+                    existing_rec.as_ref().and_then(|r| r.permanent_lud16.clone())
+                },
+                community_alias_lud16: existing_rec
+                    .as_ref()
+                    .and_then(|r| r.community_alias_lud16.clone()),
+                community_alias_domain: existing_rec
+                    .as_ref()
+                    .and_then(|r| r.community_alias_domain.clone()),
+                community_alias_mode: existing_rec.as_ref().and_then(|r| r.community_alias_mode),
+                active_address_source: if is_platform {
+                    ActiveLightningAddressSource::PermanentKijiji
+                } else {
+                    ActiveLightningAddressSource::CommunityAlias
+                },
+                fallback_notice: None,
             }
         } else {
             BoundLightningAddressRecord {
@@ -518,6 +986,16 @@ impl SparkWalletAdapter {
                 updated_at_unix: now_unix,
                 payout_target_changed_at_unix,
                 prior_community_handle: None,
+                permanent_lud16: None,
+                community_alias_lud16: existing_rec
+                    .as_ref()
+                    .and_then(|r| r.community_alias_lud16.clone()),
+                community_alias_domain: existing_rec
+                    .as_ref()
+                    .and_then(|r| r.community_alias_domain.clone()),
+                community_alias_mode: existing_rec.as_ref().and_then(|r| r.community_alias_mode),
+                active_address_source: ActiveLightningAddressSource::PermanentKijiji,
+                fallback_notice: None,
             }
         };
 
@@ -1267,6 +1745,23 @@ fn zeroize_bound_address(addr: &mut BoundLightningAddressRecord) {
         prior.zeroize();
     }
     addr.prior_community_handle = None;
+    if let Some(ref mut perm) = addr.permanent_lud16 {
+        perm.zeroize();
+    }
+    addr.permanent_lud16 = None;
+    if let Some(ref mut alias) = addr.community_alias_lud16 {
+        alias.zeroize();
+    }
+    addr.community_alias_lud16 = None;
+    if let Some(ref mut dom) = addr.community_alias_domain {
+        dom.zeroize();
+    }
+    addr.community_alias_domain = None;
+    addr.community_alias_mode = None;
+    if let Some(ref mut notice) = addr.fallback_notice {
+        notice.zeroize();
+    }
+    addr.fallback_notice = None;
     addr.updated_at_unix = 0;
     addr.reserved_until_unix = None;
     addr.payout_target_changed_at_unix = None;

@@ -392,6 +392,7 @@ async fn main() -> ExitCode {
         lnurl_profile: parsed_lnurl.profile,
         lnurl_min_sendable_msats: parsed_lnurl.min_sendable_msats,
         lnurl_max_sendable_msats: parsed_lnurl.max_sendable_msats,
+        platform_lnurl_nostr_pubkey: parsed_lnurl.platform_lnurl_nostr_pubkey,
     };
 
     let pool = match init_relay_db_pool(&db_url, "boot").await {

@@ -366,6 +366,13 @@ class SettingsTabBody extends StatelessWidget {
             isWebSurface: isWebSurface,
             onStateChanged: onStateChanged,
           ),
+          const SizedBox(height: 12),
+          _WalletPreferencesCard(
+            facade: facade!,
+            snapshot: snapshot,
+            activeCommunityCurrency: activeCommunity?.localCurrency ?? 'KES',
+            onStateChanged: onStateChanged,
+          ),
         ],
 
         // Native In-App Lock & Session Wipe Card (`ARCH-M2S2-001` §3, `CR-M21-N4(b)`)
@@ -1211,6 +1218,344 @@ class _AdvancedWalletSettingsCardState
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Settings -> Wallet Preferences card hosting Fiat Currency override & Quick-Zap default
+/// (`ARCH-M2S3-001` §2.3 & §5.3).
+///
+/// Placed strictly BELOW Preferences so `Key('toggle_dock_labels')` stays visible
+/// above the fold at `320×640`.
+class _WalletPreferencesCard extends StatefulWidget {
+  const _WalletPreferencesCard({
+    required this.facade,
+    required this.snapshot,
+    required this.activeCommunityCurrency,
+    this.onStateChanged,
+  });
+
+  final AppRuntimeFacade facade;
+  final HomeSnapshot snapshot;
+  final String activeCommunityCurrency;
+  final VoidCallback? onStateChanged;
+
+  @override
+  State<_WalletPreferencesCard> createState() => _WalletPreferencesCardState();
+}
+
+class _WalletPreferencesCardState extends State<_WalletPreferencesCard> {
+  static const List<int> _quickZapPresets = <int>[21, 50, 100, 500];
+
+  late final TextEditingController _customZapController;
+  bool _expanded = false;
+  String? _statusMessage;
+  bool _statusIsError = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _customZapController = TextEditingController(
+      text: '${widget.facade.quickZapDefaultSats}',
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _WalletPreferencesCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.facade != widget.facade) {
+      _customZapController.text = '${widget.facade.quickZapDefaultSats}';
+    }
+  }
+
+  @override
+  void dispose() {
+    _customZapController.dispose();
+    super.dispose();
+  }
+
+  void _selectCurrency(String? currency) {
+    final WalletOperationResult res =
+        widget.facade.configureFiatPreferences(currency);
+    setState(() {
+      _statusMessage = res.message;
+      _statusIsError = !res.success;
+    });
+    if (res.success) {
+      widget.onStateChanged?.call();
+    }
+  }
+
+  void _applyQuickZap(int sats) {
+    final WalletOperationResult res =
+        widget.facade.configureQuickZapDefault(sats);
+    setState(() {
+      if (res.success) {
+        _customZapController.text = '$sats';
+      }
+      _statusMessage = res.message;
+      _statusIsError = !res.success;
+    });
+    if (res.success) {
+      widget.onStateChanged?.call();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final String? currentOverride = widget.facade.preferredCurrencyOverride;
+    final int currentZap = widget.facade.quickZapDefaultSats;
+    final int? typedZap = int.tryParse(_customZapController.text.trim());
+    final bool showPinNote =
+        currentZap > quickZapPinlessCapSats ||
+        (typedZap != null && typedZap > quickZapPinlessCapSats);
+    final String summaryCcy = (currentOverride == null || currentOverride.isEmpty)
+        ? widget.activeCommunityCurrency
+        : (currentOverride == 'SATS_ONLY' ? 'Sats only' : currentOverride);
+
+    return BorderlessCard(
+      key: const Key('settings_wallet_preferences_card'),
+      padding: EdgeInsets.zero,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          InkWell(
+            key: const Key('settings_wallet_preferences_toggle'),
+            onTap: () => setState(() => _expanded = !_expanded),
+            borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 52),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                child: Row(
+                  children: <Widget>[
+                    const CircleAvatar(
+                      radius: 18,
+                      backgroundColor: KijijiTokens.surfacePaper,
+                      child: KijijiStiftIcon(
+                        StiftIconId.wallet,
+                        size: 18,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          const Text(
+                            'Wallet Preferences',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.inkPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '$summaryCcy · Quick-Zap $currentZap sats',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    KijijiStiftIcon(
+                      _expanded
+                          ? StiftIconId.chevronUp
+                          : StiftIconId.chevronDown,
+                      color: KijijiTokens.inkMuted,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (_expanded) ...<Widget>[
+            const Divider(height: 1, indent: 16, endIndent: 16),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Text(
+                    'Fiat Currency',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    key: const Key('settings_fiat_currency_selector'),
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: <Widget>[
+                      ChoiceChip(
+                        key: const Key('settings_fiat_chip_default'),
+                        label: Text('Default (${widget.activeCommunityCurrency})'),
+                        selected:
+                            currentOverride == null || currentOverride.isEmpty,
+                        selectedColor: KijijiTokens.surfaceSunGold,
+                        backgroundColor: KijijiTokens.surfacePaper,
+                        side: BorderSide.none,
+                        onSelected: (_) => _selectCurrency(null),
+                      ),
+                      ...allowedFiatPreferences.map((String code) {
+                        final bool isSatsOnly = code == 'SATS_ONLY';
+                        final bool selected =
+                            currentOverride?.toUpperCase() == code;
+                        return ChoiceChip(
+                          key: Key('settings_fiat_chip_$code'),
+                          label: Text(isSatsOnly ? 'Sats only' : code),
+                          selected: selected,
+                          selectedColor: KijijiTokens.surfaceSunGold,
+                          backgroundColor: KijijiTokens.surfacePaper,
+                          side: BorderSide.none,
+                          onSelected: (_) => _selectCurrency(code),
+                        );
+                      }),
+                    ],
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 14),
+                    child: Divider(height: 1),
+                  ),
+                  const Text(
+                    'Quick-Zap Default (sats)',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    key: const Key('settings_quick_zap_selector'),
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: _quickZapPresets.map((int preset) {
+                      return ChoiceChip(
+                        key: Key('settings_quick_zap_chip_$preset'),
+                        label: Text('$preset sats'),
+                        selected: currentZap == preset,
+                        selectedColor: KijijiTokens.surfaceSunGold,
+                        backgroundColor: KijijiTokens.surfacePaper,
+                        side: BorderSide.none,
+                        onSelected: (_) => _applyQuickZap(preset),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: TextField(
+                          key: const Key('settings_quick_zap_custom_input'),
+                          controller: _customZapController,
+                          keyboardType: TextInputType.number,
+                          onChanged: (_) => setState(() {}),
+                          decoration: InputDecoration(
+                            labelText: 'Custom (1–5,000 sats)',
+                            isDense: true,
+                            filled: true,
+                            fillColor: KijijiTokens.surfacePaper,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        key: const Key('settings_quick_zap_save_btn'),
+                        onPressed: () {
+                          final int? parsed =
+                              int.tryParse(_customZapController.text.trim());
+                          if (parsed == null) {
+                            setState(() {
+                              _statusMessage =
+                                  'Enter a whole number between 1 and 5,000 sats.';
+                              _statusIsError = true;
+                            });
+                            return;
+                          }
+                          _applyQuickZap(parsed);
+                        },
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(64, 44),
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                        ),
+                        child: const Text('Save'),
+                      ),
+                    ],
+                  ),
+                  if (showPinNote) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Container(
+                      key: const Key('settings_quick_zap_pin_note'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.statusCautionTint,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: const Row(
+                        children: <Widget>[
+                          KijijiStiftIcon(
+                            StiftIconId.padlock,
+                            size: 14,
+                            color: KijijiTokens.statusCaution,
+                          ),
+                          SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              'Amounts above 1,000 sats require Spend PIN.',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: KijijiTokens.statusCaution,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  if (_statusMessage != null) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Text(
+                      _statusMessage!,
+                      key: const Key('settings_wallet_prefs_status'),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: _statusIsError
+                            ? KijijiTokens.statusDanger
+                            : KijijiTokens.statusPositive,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

@@ -118,6 +118,7 @@ fn make_config(owner_pk: &str, lnurl_signer_pk: &str) -> RelayServerConfig {
         }),
         lnurl_min_sendable_msats: 1_000,
         lnurl_max_sendable_msats: 10_000_000_000,
+        platform_lnurl_nostr_pubkey: None,
     }
 }
 

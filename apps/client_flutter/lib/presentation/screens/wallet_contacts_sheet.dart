@@ -127,8 +127,13 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
       return;
     }
     if (!_isValidLud16(rawLud16)) {
+      final String exampleDomain =
+          widget.facade.platformLnurlDomain.trim().isNotEmpty
+              ? widget.facade.platformLnurlDomain.trim()
+              : 'community.example';
       setState(
-        () => _error = 'Enter a valid Lightning Address (e.g. mama@rindingvijk.com).',
+        () => _error =
+            'Enter a valid Lightning Address (e.g. mama@$exampleDomain).',
       );
       return;
     }
@@ -277,7 +282,8 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                       enableSuggestions: false,
                       decoration: InputDecoration(
                         labelText: 'Lightning Address',
-                        hintText: 'njeri@rindingvijk.com',
+                        hintText:
+                            'njeri@${widget.facade.platformLnurlDomain.trim().isNotEmpty ? widget.facade.platformLnurlDomain.trim() : 'community.example'}',
                         isDense: true,
                         filled: true,
                         fillColor: KijijiTokens.surfaceCardWhite,

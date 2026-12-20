@@ -427,3 +427,33 @@ pub struct WalletContactRecord {
     pub is_verified_merchant: bool,
     pub last_interacted_unix: i64,
 }
+
+/// Active Lightning Address source for a wallet profile slot (`ADR-0006` §8 Amendment 1, `ARCH-M2S3-001` §1.4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveLightningAddressSource {
+    #[default]
+    PermanentKijiji,
+    CommunityAlias,
+    CustomByo,
+}
+
+/// Zero-PII structured digital/paper receipt payload for Tier-1 ESC/POS formatting (`ADR-0006` §4.5 #2, `ARCH-M2S3-001` §4.3).
+/// `deny_unknown_fields` fails closed on any unexpected PII or secret field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptDocument {
+    pub shop_or_wallet_label: String,
+    pub community_name: String,
+    pub receipt_ref_short: String,
+    pub settled_at_utc_bucket: String,
+    pub amount_sats: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fiat_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fiat_major_label: Option<String>,
+    pub payment_method_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_merchant_qr_text: Option<String>,
+    pub thank_you_line: String,
+}

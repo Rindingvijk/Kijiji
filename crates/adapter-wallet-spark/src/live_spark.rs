@@ -613,11 +613,15 @@ impl LivePaymentRecord {
     }
 }
 
+#[cfg(feature = "live-spark-sdk")]
+const MAX_SEEN_ZAP_PAYMENT_IDS: usize = 1_024;
+
 #[cfg(any(test, feature = "live-spark-sdk"))]
 struct LiveSparkGuardState {
     backup_state: WalletBackupState,
     wiped: bool,
     payments_by_key: BTreeMap<String, LivePaymentRecord>,
+    seen_zap_payment_ids: Vec<String>,
 }
 
 #[cfg(any(test, feature = "live-spark-sdk"))]
@@ -627,7 +631,49 @@ impl LiveSparkGuardState {
             backup_state,
             wiped: false,
             payments_by_key: BTreeMap::new(),
+            seen_zap_payment_ids: Vec::new(),
         }
+    }
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn preflight_active_backup(
+        &self,
+        now_unix: Option<i64>,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        if self.wiped {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("Spark wallet session state has been wiped"));
+        }
+        require_wallet_backup_active(self.backup_state, trace_id)?;
+        if let Some(ts) = now_unix {
+            if ts <= 0 {
+                return Err(DomainError::new(
+                    ErrorCode::WalletInvoiceMalformed,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("timestamp must be > 0"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn mark_zap_payment_seen(&mut self, payment_id: &str) -> bool {
+        if self.seen_zap_payment_ids.iter().any(|id| id == payment_id) {
+            return false;
+        }
+        if self.seen_zap_payment_ids.len() >= MAX_SEEN_ZAP_PAYMENT_IDS {
+            let mut evicted = self.seen_zap_payment_ids.remove(0);
+            evicted.zeroize();
+        }
+        self.seen_zap_payment_ids.push(payment_id.to_string());
+        true
     }
 
     fn preflight_receive(
@@ -896,6 +942,10 @@ impl LiveSparkGuardState {
         for (_, mut rec) in std::mem::take(&mut self.payments_by_key) {
             rec.zeroize_fields();
         }
+        for id in &mut self.seen_zap_payment_ids {
+            id.zeroize();
+        }
+        self.seen_zap_payment_ids.clear();
         self.wiped = true;
         self.backup_state = WalletBackupState::LockedUnbacked;
     }
@@ -919,7 +969,15 @@ enum PreflightSendOutcome {
 #[cfg(feature = "live-spark-sdk")]
 mod sdk_bridge {
     use super::*;
-    use core_ports::{PaymentReceipt, WalletPaymentPort};
+    use core_ports::{
+        ActivityDirection, FiatRateQuote, LiveSparkBalanceSnapshot, PaymentReceipt,
+        WalletActivityRecord, WalletPaymentPort,
+    };
+    use core_protocol_engine::{
+        commerce::fiat_major_per_btc_to_sats_per_major_x100,
+        handles_and_profiles::{normalize_and_validate_handle, validate_lud16_format},
+    };
+    use core_types::NostrEventEnvelope;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -1354,6 +1412,339 @@ mod sdk_bridge {
         pub fn disconnect(&self, trace_id: &str) -> Result<(), DomainError> {
             let sdk = self.sdk_ref(trace_id)?;
             run_on_owned_runtime(&self.runtime, sdk.disconnect(), trace_id)
+        }
+
+        /// Fetches native Breez Spark fiat currencies & exchange rates (`ARCH-M2S3-001` §1.3 & §2.1)
+        /// and normalizes every finite positive quote into integer `sats_per_major_unit_x100`.
+        pub fn fetch_fiat_rates(
+            &self,
+            now_unix: i64,
+            trace_id: &str,
+        ) -> Result<Vec<FiatRateQuote>, DomainError> {
+            let sdk = self.sdk_ref(trace_id)?;
+            let currencies_resp =
+                run_on_owned_runtime(&self.runtime, sdk.list_fiat_currencies(), trace_id)?;
+            let rates_resp = run_on_owned_runtime(&self.runtime, sdk.list_fiat_rates(), trace_id)?;
+
+            let mut fraction_by_id: BTreeMap<String, u32> = BTreeMap::new();
+            for c in currencies_resp.currencies {
+                fraction_by_id.insert(c.id.to_ascii_uppercase(), c.info.fraction_size);
+            }
+
+            let mut quotes = Vec::new();
+            for rate in rates_resp.rates {
+                let code = rate.coin.trim().to_ascii_uppercase();
+                if code.is_empty() || code.len() > 8 {
+                    continue;
+                }
+                if let Ok(sats_x100) =
+                    fiat_major_per_btc_to_sats_per_major_x100(rate.value, trace_id)
+                {
+                    let fraction_size = fraction_by_id.get(&code).copied().unwrap_or(2);
+                    quotes.push(FiatRateQuote {
+                        currency_code: code,
+                        sats_per_major_unit_x100: sats_x100,
+                        fetched_at_unix: now_unix,
+                        fraction_size,
+                    });
+                }
+            }
+            if quotes.is_empty() {
+                return Err(DomainError::new(
+                    ErrorCode::ExchangeRateUnavailable,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("Spark SDK returned zero valid positive fiat rates"));
+            }
+            quotes.sort_by(|a, b| a.currency_code.cmp(&b.currency_code));
+            Ok(quotes)
+        }
+
+        /// Syncs Bitcoin-only wallet balance and payment activity from Spark (`ARCH-M2S3-001` §1.3).
+        /// Filters every payment through `reject_non_bitcoin_payment` so zero token/conversion
+        /// entries ever cross the `WalletPaymentPort` boundary.
+        pub fn sync_balance_and_payments(
+            &self,
+            trace_id: &str,
+        ) -> Result<LiveSparkBalanceSnapshot, DomainError> {
+            let sdk = self.sdk_ref(trace_id)?;
+            let info = run_on_owned_runtime(
+                &self.runtime,
+                sdk.get_info(breez_sdk_spark::GetInfoRequest {
+                    ensure_synced: Some(false),
+                }),
+                trace_id,
+            )?;
+            let payments_resp = run_on_owned_runtime(
+                &self.runtime,
+                sdk.list_payments(breez_sdk_spark::ListPaymentsRequest {
+                    asset_filter: Some(breez_sdk_spark::AssetFilter::Bitcoin),
+                    limit: Some(50),
+                    sort_ascending: Some(false),
+                    ..Default::default()
+                }),
+                trace_id,
+            )?;
+
+            let mut activities = Vec::new();
+            let mut pending_outbound_sats = 0u64;
+            for payment in payments_resp.payments {
+                if reject_non_bitcoin_payment(&payment, trace_id).is_err() {
+                    continue;
+                }
+                let Ok(amount_sats) = u64::try_from(payment.amount) else {
+                    continue;
+                };
+                let direction = match payment.payment_type {
+                    breez_sdk_spark::PaymentType::Send => ActivityDirection::Send,
+                    breez_sdk_spark::PaymentType::Receive => ActivityDirection::Receive,
+                };
+                let status = map_sdk_payment_status(payment.status);
+                if direction == ActivityDirection::Send
+                    && status == PaymentStatus::PendingVerification
+                {
+                    pending_outbound_sats = pending_outbound_sats.saturating_add(amount_sats);
+                }
+                let label = match (direction, payment.method) {
+                    (ActivityDirection::Receive, breez_sdk_spark::PaymentMethod::Lightning) => {
+                        "Lightning Receive"
+                    }
+                    (ActivityDirection::Send, breez_sdk_spark::PaymentMethod::Lightning) => {
+                        "Lightning Send"
+                    }
+                    (ActivityDirection::Receive, breez_sdk_spark::PaymentMethod::Spark) => {
+                        "Spark Receive"
+                    }
+                    (ActivityDirection::Send, breez_sdk_spark::PaymentMethod::Spark) => {
+                        "Spark Transfer"
+                    }
+                    (_, breez_sdk_spark::PaymentMethod::Deposit) => "Bitcoin On-Chain Deposit",
+                    (_, breez_sdk_spark::PaymentMethod::Withdraw) => "Bitcoin On-Chain Withdraw",
+                    _ => "Bitcoin Payment",
+                }
+                .to_string();
+                activities.push(WalletActivityRecord {
+                    idempotency_key: payment.id,
+                    direction,
+                    label,
+                    amount_sats,
+                    status,
+                    timestamp_unix: i64::try_from(payment.timestamp).unwrap_or(0),
+                });
+            }
+
+            Ok(LiveSparkBalanceSnapshot {
+                balance_sats: info.balance_sats,
+                available_balance_sats: info.balance_sats.saturating_sub(pending_outbound_sats),
+                activities,
+                last_synced_at_unix: info.last_synced_at.and_then(|v| i64::try_from(v).ok()),
+            })
+        }
+
+        /// Creates a network-validated Bitcoin L1 on-chain receive address (`ARCH-M2S3-001` §1.3).
+        /// Strictly enforces Decision A2 (`WALLET_BACKUP_REQUIRED`) and `bcrt1...` on Regtest.
+        pub fn create_onchain_receive_address(
+            &self,
+            now_unix: i64,
+            trace_id: &str,
+        ) -> Result<String, DomainError> {
+            {
+                let guard = self.state.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                })?;
+                guard.preflight_active_backup(Some(now_unix), trace_id)?;
+            }
+            let sdk = self.sdk_ref(trace_id)?;
+            let req = breez_sdk_spark::ReceivePaymentRequest {
+                payment_method: breez_sdk_spark::ReceivePaymentMethod::BitcoinAddress {
+                    new_address: Some(false),
+                },
+            };
+            let resp = run_on_owned_runtime(&self.runtime, sdk.receive_payment(req), trace_id)?;
+            if resp.cross_chain_info.is_some() {
+                return Err(DomainError::new(
+                    ErrorCode::WalletOnchainAddressInvalid,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("non-Bitcoin cross-chain receive response rejected"));
+            }
+            let addr = resp.payment_request.trim().to_string();
+            let expected_btc_net = match self.config.network {
+                LiveSparkNetwork::Regtest => BitcoinNetwork::Regtest,
+                #[cfg(feature = "live-spark-mainnet")]
+                LiveSparkNetwork::Mainnet => BitcoinNetwork::Mainnet,
+            };
+            validate_l1_address_network(&addr, expected_btc_net, trace_id)?;
+            Ok(addr)
+        }
+
+        /// Creates a network-validated Spark receive address (`ARCH-M2S3-001` §1.3).
+        /// Strictly enforces Decision A2 (`WALLET_BACKUP_REQUIRED`) and `sparkrt1...` on Regtest.
+        pub fn create_spark_receive_address(
+            &self,
+            now_unix: i64,
+            trace_id: &str,
+        ) -> Result<String, DomainError> {
+            {
+                let guard = self.state.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                })?;
+                guard.preflight_active_backup(Some(now_unix), trace_id)?;
+            }
+            let sdk = self.sdk_ref(trace_id)?;
+            let req = breez_sdk_spark::ReceivePaymentRequest {
+                payment_method: breez_sdk_spark::ReceivePaymentMethod::SparkAddress,
+            };
+            let resp = run_on_owned_runtime(&self.runtime, sdk.receive_payment(req), trace_id)?;
+            if resp.cross_chain_info.is_some() {
+                return Err(DomainError::new(
+                    ErrorCode::WalletInvoiceMalformed,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("non-Bitcoin cross-chain receive response rejected"));
+            }
+            let addr = resp.payment_request.trim().to_ascii_lowercase();
+            let prefix_ok = match self.config.network {
+                LiveSparkNetwork::Regtest => addr.starts_with("sparkrt1"),
+                #[cfg(feature = "live-spark-mainnet")]
+                LiveSparkNetwork::Mainnet => addr.starts_with("spark1"),
+            };
+            if !prefix_ok || addr.len() < 16 || addr.len() > 256 {
+                return Err(DomainError::new(
+                    ErrorCode::WalletInvoiceMalformed,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("Spark receive address prefix mismatches active network"));
+            }
+            Ok(addr)
+        }
+
+        /// Checks Lightning Address username availability after Decision A2 backup activation.
+        pub fn check_lightning_address_available(
+            &self,
+            handle: &str,
+            trace_id: &str,
+        ) -> Result<bool, DomainError> {
+            {
+                let guard = self.state.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                })?;
+                guard.preflight_active_backup(None, trace_id)?;
+            }
+            let norm = normalize_and_validate_handle(handle, trace_id)?;
+            let sdk = self.sdk_ref(trace_id)?;
+            let req = breez_sdk_spark::CheckLightningAddressRequest { username: norm };
+            run_on_owned_runtime(
+                &self.runtime,
+                sdk.check_lightning_address_available(req),
+                trace_id,
+            )
+        }
+
+        /// Registers a Lightning Address on an active backed-up Spark wallet.
+        pub fn register_lightning_address(
+            &self,
+            handle: &str,
+            description: Option<&str>,
+            trace_id: &str,
+        ) -> Result<String, DomainError> {
+            {
+                let guard = self.state.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                })?;
+                guard.preflight_active_backup(None, trace_id)?;
+            }
+            let norm = normalize_and_validate_handle(handle, trace_id)?;
+            let sdk = self.sdk_ref(trace_id)?;
+            let req = breez_sdk_spark::RegisterLightningAddressRequest {
+                username: norm,
+                description: description.map(ToString::to_string),
+            };
+            let info = run_on_owned_runtime(
+                &self.runtime,
+                sdk.register_lightning_address(req),
+                trace_id,
+            )?;
+            validate_lud16_format(&info.lightning_address, trace_id)
+        }
+
+        /// Returns the currently registered Lightning Address on the Spark wallet, if any.
+        pub fn get_lightning_address(&self, trace_id: &str) -> Result<Option<String>, DomainError> {
+            {
+                let guard = self.state.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                })?;
+                guard.preflight_active_backup(None, trace_id)?;
+            }
+            let sdk = self.sdk_ref(trace_id)?;
+            let info_opt =
+                run_on_owned_runtime(&self.runtime, sdk.get_lightning_address(), trace_id)?;
+            match info_opt {
+                Some(info) => Ok(Some(validate_lud16_format(&info.lightning_address, trace_id)?)),
+                None => Ok(None),
+            }
+        }
+
+        /// Extracts newly received signed `NIP-57` `kind: 9735` Zap Receipts from completed
+        /// incoming Spark Lightning payments with bounded RAM dedup (`ARCH-M2S3-001` §1.3 #6).
+        pub fn drain_received_zap_receipts(
+            &self,
+            trace_id: &str,
+        ) -> Result<Vec<NostrEventEnvelope>, DomainError> {
+            {
+                let guard = self.state.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                })?;
+                guard.preflight_active_backup(None, trace_id)?;
+            }
+            let sdk = self.sdk_ref(trace_id)?;
+            let resp = run_on_owned_runtime(
+                &self.runtime,
+                sdk.list_payments(breez_sdk_spark::ListPaymentsRequest {
+                    type_filter: Some(vec![breez_sdk_spark::PaymentType::Receive]),
+                    status_filter: Some(vec![breez_sdk_spark::PaymentStatus::Completed]),
+                    asset_filter: Some(breez_sdk_spark::AssetFilter::Bitcoin),
+                    limit: Some(50),
+                    sort_ascending: Some(false),
+                    ..Default::default()
+                }),
+                trace_id,
+            )?;
+
+            let mut drained = Vec::new();
+            let mut guard = self.state.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+            })?;
+            for payment in resp.payments {
+                if reject_non_bitcoin_payment(&payment, trace_id).is_err() {
+                    continue;
+                }
+                let Some(breez_sdk_spark::PaymentDetails::Lightning {
+                    lnurl_receive_metadata: Some(meta),
+                    conversion_info: None,
+                    ..
+                }) = payment.details
+                else {
+                    continue;
+                };
+                let Some(receipt_json) = meta.nostr_zap_receipt else {
+                    continue;
+                };
+                let Ok(envelope) = serde_json::from_str::<NostrEventEnvelope>(&receipt_json) else {
+                    continue;
+                };
+                if envelope.kind != 9735 {
+                    continue;
+                }
+                if guard.mark_zap_payment_seen(&payment.id) {
+                    drained.push(envelope);
+                }
+            }
+            Ok(drained)
         }
     }
 

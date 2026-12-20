@@ -5,7 +5,7 @@ use crate::classroom::reject_raw_html_or_script;
 use core_redaction::contains_gps_pattern;
 use core_types::{
     CircularEconomyNip11V1, CommunityLnurlMode, DomainError, ErrorCode, NostrEventEnvelope,
-    NostrProfileMetadata, RelayScope, DEFAULT_FALLBACK_LNURL_DOMAIN, HANDLE_MAX_LEN,
+    NostrProfileMetadata, RelayScope, DEFAULT_PLATFORM_LNURL_DOMAIN, HANDLE_MAX_LEN,
     HANDLE_MIN_LEN,
 };
 
@@ -280,21 +280,39 @@ pub fn is_valid_public_fqdn(domain: &str) -> bool {
     crate::ssrf::is_valid_public_fqdn(domain)
 }
 
-/// Resolves the effective `(CommunityLnurlMode, domain)` from a Community Relay's `NIP-11` document,
-/// falling back deterministically to `(SharedFallbackDomain, DEFAULT_FALLBACK_LNURL_DOMAIN)` (`SEC-P4S5-03`).
+/// Resolves the canonical default `(CommunityLnurlMode, domain)` for permanent Kijiji identity
+/// provisioning (`ADR-0006` §8 Amendment 1, `ARCH-M2S3-001` §1.4).
+/// ALWAYS returns `(CommunityLnurlMode::SharedFallbackDomain, DEFAULT_PLATFORM_LNURL_DOMAIN)` so
+/// every member and merchant receives a permanent portable Kijiji address first, regardless of
+/// whether the active community also advertises an optional Mode A/B alias domain.
 #[must_use]
-pub fn resolve_effective_lnurl_domain(nip11: &CircularEconomyNip11V1) -> (CommunityLnurlMode, String) {
-    if let Some(ref lp) = nip11.circular_economy_profile.lnurl_profile {
-        if lp.mode != CommunityLnurlMode::SharedFallbackDomain
-            && is_valid_public_fqdn(&lp.lnurl_domain)
-        {
-            return (lp.mode, lp.lnurl_domain.clone());
-        }
-    }
+pub fn resolve_effective_lnurl_domain(
+    _nip11: &CircularEconomyNip11V1,
+) -> (CommunityLnurlMode, String) {
     (
         CommunityLnurlMode::SharedFallbackDomain,
-        DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(),
+        DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
     )
+}
+
+/// Resolves an optional community-branded LNURL alias `(CommunityLnurlMode, domain)` from a
+/// Community Relay's `NIP-11` document (`ADR-0006` §8 Amendment 1, `ARCH-M2S3-001` §1.4).
+/// Returns `Some((mode, domain_lower))` strictly when `mode != SharedFallbackDomain`,
+/// `lnurl_domain` is a valid public FQDN, and it differs from `DEFAULT_PLATFORM_LNURL_DOMAIN`.
+#[must_use]
+pub fn resolve_optional_community_alias_domain(
+    nip11: &CircularEconomyNip11V1,
+) -> Option<(CommunityLnurlMode, String)> {
+    let lp = nip11.circular_economy_profile.lnurl_profile.as_ref()?;
+    let domain_lower = lp.lnurl_domain.trim().to_ascii_lowercase();
+    if lp.mode != CommunityLnurlMode::SharedFallbackDomain
+        && is_valid_public_fqdn(&domain_lower)
+        && !domain_lower.eq_ignore_ascii_case(DEFAULT_PLATFORM_LNURL_DOMAIN)
+    {
+        Some((lp.mode, domain_lower))
+    } else {
+        None
+    }
 }
 
 /// Returns `true` if `s` contains disallowed ASCII control characters or Unicode BiDi override,
@@ -823,5 +841,134 @@ mod tests {
         assert!(is_mutual_shop_link_verified(&personal_ev, &shop_ev, true, true));
         assert!(!is_mutual_shop_link_verified(&personal_ev, &shop_ev, false, true));
         assert!(!is_mutual_shop_link_verified(&personal_ev, &personal_ev, true, true));
+    }
+
+    #[test]
+    fn resolve_effective_always_defaults_to_platform_domain_and_optional_alias_detects_mode_a_b() {
+        use core_types::{
+            BoardPolicySummary, CircularEconomyProfileV1, CommunityLnurlProfileV1,
+            DirectoryCard7Fields, Nip11Limitation,
+        };
+
+        let make_nip11 = |lp: Option<CommunityLnurlProfileV1>| CircularEconomyNip11V1 {
+            supported_nips: vec![1, 42, 57],
+            limitation: Nip11Limitation {
+                auth_required: true,
+                restricted_writes: true,
+            },
+            circular_economy_profile: CircularEconomyProfileV1 {
+                version: "1.0".to_string(),
+                relay_auth_mode: "closed_nip42_req_event".to_string(),
+                nip42_max_skew_seconds: 300,
+                admission_modes: vec!["invite_qr".to_string()],
+                blossom_url: "https://media.kilifi.example".to_string(),
+                blossom_private_class: "hybrid_b1_b2".to_string(),
+                steward_report_delivery: "multi_steward_fanout_nip59".to_string(),
+                directory_card: DirectoryCard7Fields {
+                    name: "Kilifi".to_string(),
+                    welcome_summary: "Closed community".to_string(),
+                    approx_member_count: 50,
+                    verified_merchant_count: 5,
+                    supported_languages: vec!["en".to_string()],
+                    local_currency: "KES".to_string(),
+                    public_classroom_preview_refs: vec![],
+                },
+                board_policy_summary: BoardPolicySummary {
+                    merchant_max_active_discounts: 3,
+                    merchant_broadcast_max_per_24h: 1,
+                    merchant_discount_max_expiry_seconds: 2_592_000,
+                },
+                lnurl_profile: lp,
+            },
+        };
+
+        let mode_a = make_nip11(Some(CommunityLnurlProfileV1 {
+            mode: CommunityLnurlMode::SelfHostedCommunityLnurl,
+            lnurl_domain: "kilifi.circular.example".to_string(),
+            nip05_domain: None,
+            authoritative_lnurl_nostr_pubkey: "a".repeat(64),
+            zap_receipt_publisher_pubkey: Some("b".repeat(64)),
+            expose_public_nip05: false,
+            allow_custom_byo_lud16: true,
+        }));
+        assert_eq!(
+            resolve_effective_lnurl_domain(&mode_a),
+            (
+                CommunityLnurlMode::SharedFallbackDomain,
+                DEFAULT_PLATFORM_LNURL_DOMAIN.to_string()
+            )
+        );
+        assert_eq!(
+            resolve_optional_community_alias_domain(&mode_a),
+            Some((
+                CommunityLnurlMode::SelfHostedCommunityLnurl,
+                "kilifi.circular.example".to_string()
+            ))
+        );
+
+        let mode_b = make_nip11(Some(CommunityLnurlProfileV1 {
+            mode: CommunityLnurlMode::BreezManagedCustomDomain,
+            lnurl_domain: "pay.coastal.org".to_string(),
+            nip05_domain: None,
+            authoritative_lnurl_nostr_pubkey: "a".repeat(64),
+            zap_receipt_publisher_pubkey: None,
+            expose_public_nip05: false,
+            allow_custom_byo_lud16: true,
+        }));
+        assert_eq!(
+            resolve_effective_lnurl_domain(&mode_b),
+            (
+                CommunityLnurlMode::SharedFallbackDomain,
+                DEFAULT_PLATFORM_LNURL_DOMAIN.to_string()
+            )
+        );
+        assert_eq!(
+            resolve_optional_community_alias_domain(&mode_b),
+            Some((
+                CommunityLnurlMode::BreezManagedCustomDomain,
+                "pay.coastal.org".to_string()
+            ))
+        );
+
+        // Mode C or matching platform domain or non-public FQDN yields None for optional alias
+        let mode_c = make_nip11(Some(CommunityLnurlProfileV1 {
+            mode: CommunityLnurlMode::SharedFallbackDomain,
+            lnurl_domain: DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+            nip05_domain: None,
+            authoritative_lnurl_nostr_pubkey: "a".repeat(64),
+            zap_receipt_publisher_pubkey: None,
+            expose_public_nip05: false,
+            allow_custom_byo_lud16: true,
+        }));
+        assert_eq!(resolve_optional_community_alias_domain(&mode_c), None);
+
+        let mode_b_same_as_platform = make_nip11(Some(CommunityLnurlProfileV1 {
+            mode: CommunityLnurlMode::BreezManagedCustomDomain,
+            lnurl_domain: DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+            nip05_domain: None,
+            authoritative_lnurl_nostr_pubkey: "a".repeat(64),
+            zap_receipt_publisher_pubkey: None,
+            expose_public_nip05: false,
+            allow_custom_byo_lud16: true,
+        }));
+        assert_eq!(
+            resolve_optional_community_alias_domain(&mode_b_same_as_platform),
+            None
+        );
+
+        let mode_b_private_lan = make_nip11(Some(CommunityLnurlProfileV1 {
+            mode: CommunityLnurlMode::BreezManagedCustomDomain,
+            lnurl_domain: "relay.local".to_string(),
+            nip05_domain: None,
+            authoritative_lnurl_nostr_pubkey: "a".repeat(64),
+            zap_receipt_publisher_pubkey: None,
+            expose_public_nip05: false,
+            allow_custom_byo_lud16: true,
+        }));
+        assert_eq!(
+            resolve_optional_community_alias_domain(&mode_b_private_lan),
+            None
+        );
+        assert_eq!(resolve_optional_community_alias_domain(&make_nip11(None)), None);
     }
 }

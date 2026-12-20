@@ -823,13 +823,15 @@ impl RelayAppState {
             .unwrap_or(0)
     }
 
-    /// Returns `true` if `pubkey_hex64` matches the configured non-human LNURL signer or Mode A zap publisher (`SEC-P4S6-SPEC-06`).
+    /// Returns `true` if `pubkey_hex64` matches the configured non-human LNURL signer,
+    /// Mode A zap publisher, or platform LNURL signer (`SEC-P4S6-SPEC-06`, `SEC-M23-03`).
     #[must_use]
     fn is_configured_lnurl_service_pubkey(&self, pubkey_hex64: &str) -> bool {
-        self.config.lnurl_profile.as_ref().is_some_and(|lp| {
-            lp.authoritative_lnurl_nostr_pubkey == pubkey_hex64
-                || lp.zap_receipt_publisher_pubkey.as_deref() == Some(pubkey_hex64)
-        })
+        self.config.platform_lnurl_nostr_pubkey.as_deref() == Some(pubkey_hex64)
+            || self.config.lnurl_profile.as_ref().is_some_and(|lp| {
+                lp.authoritative_lnurl_nostr_pubkey == pubkey_hex64
+                    || lp.zap_receipt_publisher_pubkey.as_deref() == Some(pubkey_hex64)
+            })
     }
 
     /// Returns live atomic `FF_INT06_STRICT_QUARANTINE` flag state (`CR-P4S1-02`, `PHASE_5_EXECUTION_PLAN.md` §2.3).
@@ -4590,12 +4592,74 @@ async fn handle_zap_receipt_9735(
         return;
     };
 
-    let Some(ref lp) = state.config.lnurl_profile else {
-        send_zap_invalid(state, tx, &ev.id);
-        return;
+    // Resolve recipient's active handle row(s) from `community_handles` and determine server-pinned
+    // dual-domain signer (`SEC-P4S5-02`, `ARCH-M2S3-001` §1.5) strictly from server config.
+    let active_handle_domains: Vec<String> = match state
+        .pool
+        .fetch_all(
+            "SELECT lnurl_domain FROM community_handles WHERE pubkey_hex64 = ?1 AND status = 'active'",
+            &[BindParam::Text(recipient_pk)],
+        )
+        .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .filter_map(|r| r.try_get_string("lnurl_domain").ok())
+            .map(|d| d.trim().to_ascii_lowercase())
+            .collect(),
+        Err(_) => {
+            send_zap_invalid(state, tx, &ev.id);
+            return;
+        }
     };
-    let pinned_signer = lp.authoritative_lnurl_nostr_pubkey.as_str();
-    let is_external_lnurl = lp.mode != CommunityLnurlMode::SelfHostedCommunityLnurl;
+
+    let community_signer_opt = state
+        .config
+        .lnurl_profile
+        .as_ref()
+        .filter(|lp| lp.mode != CommunityLnurlMode::SharedFallbackDomain)
+        .map(|lp| {
+            (
+                lp.authoritative_lnurl_nostr_pubkey.as_str(),
+                lp.mode != CommunityLnurlMode::SelfHostedCommunityLnurl,
+                lp.lnurl_domain.as_str(),
+            )
+        });
+
+    let platform_signer_opt = state
+        .config
+        .platform_lnurl_nostr_pubkey
+        .as_deref()
+        .or_else(|| {
+            state
+                .config
+                .lnurl_profile
+                .as_ref()
+                .filter(|lp| lp.mode == CommunityLnurlMode::SharedFallbackDomain)
+                .map(|lp| lp.authoritative_lnurl_nostr_pubkey.as_str())
+        });
+
+    let has_community_alias_handle = community_signer_opt.is_some_and(|(_, _, comm_dom)| {
+        active_handle_domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(comm_dom))
+    });
+    let has_only_non_community_handle =
+        !active_handle_domains.is_empty() && !has_community_alias_handle;
+
+    let (pinned_signer, is_external_lnurl) =
+        if let Some((comm_pk, comm_is_external, _)) = community_signer_opt.filter(|(comm_pk, _, _)| {
+            !has_only_non_community_handle && ev.pubkey.as_str() == *comm_pk
+        }) {
+            (comm_pk, comm_is_external)
+        } else if let Some(plat_pk) =
+            platform_signer_opt.filter(|plat_pk| ev.pubkey.as_str() == *plat_pk)
+        {
+            (plat_pk, true)
+        } else {
+            send_zap_invalid(state, tx, &ev.id);
+            return;
+        };
 
     // 3. Resolve optional target event (`e`-tag and/or `a`-tag) against positive zappable-kind allowlist
     let e_tags = ev.tag_values("e");
@@ -7299,6 +7363,7 @@ mod tests {
             lnurl_profile: None,
             lnurl_min_sendable_msats: DEFAULT_LNURL_MIN_SENDABLE_MSATS,
             lnurl_max_sendable_msats: DEFAULT_LNURL_MAX_SENDABLE_MSATS,
+            platform_lnurl_nostr_pubkey: None,
         };
         let state = RelayAppState::try_new(pool, cfg, clock, rng, "t-cr07")
             .await

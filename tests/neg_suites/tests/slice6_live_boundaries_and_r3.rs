@@ -144,6 +144,7 @@ fn make_relay_cfg(
         lnurl_profile,
         lnurl_min_sendable_msats: min_msats,
         lnurl_max_sendable_msats: max_msats,
+        platform_lnurl_nostr_pubkey: None,
     }
 }
 
@@ -641,6 +642,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-n16-1",
         ),
@@ -660,6 +663,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-n16-2",
         ),
@@ -672,7 +677,10 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
         .unwrap()
         .unwrap();
     let ephemeral_inv = match rt.execute_command(
-        RuntimeCommand::CreateReceiveInvoice { amount_sats: 1_200 },
+        RuntimeCommand::CreateReceiveInvoice {
+            amount_sats: 1_200,
+            slot: ProfileSlot::Personal,
+        },
         "t-n16-inv",
     ) {
         RuntimeCommandResponse::Ok { message } => message,
@@ -687,6 +695,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
             merchant_pubkey: Some(merchant_pk.clone()),
             confirmed_target_sha256: None,
             relay_payout_target_updated_at_unix: Some(clock.now_unix() - 30),
+            slot: ProfileSlot::Personal,
+            confirmed_shop_wallet: false,
         },
         "t-n16-b11-w",
     ) {
@@ -711,6 +721,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: Some(b11_sha),
                 relay_payout_target_updated_at_unix: Some(clock.now_unix() - 30),
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-n16-b11-ok",
         ),
@@ -805,6 +817,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: Some(swap_hash.clone()),
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-n16-toctou",
         ),
@@ -822,6 +836,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: Some(swap_hash.clone()),
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-n16-confirm",
         ),
@@ -840,6 +856,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: Some(swap_hash),
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-n16-replay",
         ),
@@ -867,6 +885,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 merchant_pubkey: Some(merchant_pk),
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-n16-post72h",
         ),

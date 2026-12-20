@@ -86,6 +86,18 @@ class HomeSnapshot {
     this.totalLessons = 5,
     this.shopPubkey =
         'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    this.activeWalletSlot = ProfileSlot.personal,
+    this.hasShopVault = false,
+    this.shopBalanceSats = 0,
+    this.platformLnurlDomain = '',
+    this.bitcoinNetwork = 'mainnet',
+    this.liveSparkEnabled = false,
+    this.liveSparkConnected = false,
+    this.fiatDisplaySuppressedByUser = false,
+    this.preferredCurrencyOverride,
+    this.quickZapDefaultSats = defaultQuickZapSats,
+    this.rateHistory = const <RateHistoryPoint>[],
+    this.rateDeltaBps,
   });
 
   final String communityName;
@@ -113,6 +125,25 @@ class HomeSnapshot {
   final String shopPubkey;
   final String nextEventTitle;
   final String latestNewsTitle;
+  final ProfileSlot activeWalletSlot;
+  final bool hasShopVault;
+  final int shopBalanceSats;
+  final String platformLnurlDomain;
+  final String bitcoinNetwork;
+  final bool liveSparkEnabled;
+  final bool liveSparkConnected;
+  final bool fiatDisplaySuppressedByUser;
+  final String? preferredCurrencyOverride;
+  final int quickZapDefaultSats;
+  final List<RateHistoryPoint> rateHistory;
+  final int? rateDeltaBps;
+
+  int get activeBalanceSats =>
+      activeWalletSlot == ProfileSlot.shop && hasShopVault
+          ? shopBalanceSats
+          : balanceSats;
+
+  int? get activeBalanceFiatMajor => fiatMajorForSats(activeBalanceSats);
 
   RateFreshnessBand get rateFreshness => classifyRateFreshness(
         fetchedAtUnix: rateFetchedAtUnix,
@@ -125,27 +156,30 @@ class HomeSnapshot {
   bool get isWalletUnlocked =>
       WalletActivationGuard.canReceiveOrSend(walletBackupState);
 
-  /// Pure integer fiat major estimate for 1,000 sats (returns null when >24h suppressed).
+  /// Pure integer fiat major estimate for 1,000 sats (returns null when >24h or user suppressed).
   int? get fiatMajorFor1000Sats {
-    if (rateFreshness == RateFreshnessBand.suppressedSatsOnly24h ||
+    if (fiatDisplaySuppressedByUser ||
+        rateFreshness == RateFreshnessBand.suppressedSatsOnly24h ||
         satsPerFiatMajorX100 <= 0) {
       return null;
     }
     return (1000 * 100) ~/ satsPerFiatMajorX100;
   }
 
-  /// Pure integer fiat major estimate for the current wallet balance (null when >24h suppressed).
+  /// Pure integer fiat major estimate for the current wallet balance (null when >24h or user suppressed).
   int? get balanceFiatMajor {
-    if (rateFreshness == RateFreshnessBand.suppressedSatsOnly24h ||
+    if (fiatDisplaySuppressedByUser ||
+        rateFreshness == RateFreshnessBand.suppressedSatsOnly24h ||
         satsPerFiatMajorX100 <= 0) {
       return null;
     }
     return (balanceSats * 100) ~/ satsPerFiatMajorX100;
   }
 
-  /// Pure integer fiat major estimate for any sats amount (null when >24h suppressed).
+  /// Pure integer fiat major estimate for any sats amount (null when >24h or user suppressed).
   int? fiatMajorForSats(int sats) {
-    if (rateFreshness == RateFreshnessBand.suppressedSatsOnly24h ||
+    if (fiatDisplaySuppressedByUser ||
+        rateFreshness == RateFreshnessBand.suppressedSatsOnly24h ||
         satsPerFiatMajorX100 <= 0) {
       return null;
     }
@@ -178,22 +212,30 @@ abstract class AppRuntimeFacade {
   /// origin-pinned (`SEC-B1-02`, `SEC-B1-04`).
   String? get activeBlossomOriginUrl => null;
 
-  /// Canonical interim platform LNURL domain (`constants.rs`, `COND-02`).
-  static const String canonicalPlatformLnurlDomain = 'rindingvijk.com';
+  /// Single swappable platform LNURL domain hydrated from Rust runtime snapshots
+  /// (`DEFAULT_PLATFORM_LNURL_DOMAIN`, `INV-M23-06`).
+  String get platformLnurlDomain;
 
-  /// Returns `true` when [lud16] uses a permanent platform LNURL domain
-  /// (`rindingvijk.com`, `kijiji.app`, or `joinkijiji.com`) case-insensitively
-  /// (`COND-02`).
-  static bool isPermanentPlatformLnurlAddress(String? lud16) {
+  /// Optional active community alias LNURL domain (Mode A/B), or `null` when unavailable.
+  String? get optionalCommunityAliasDomain => null;
+
+  /// Returns `true` when [lud16] uses the runtime-provided permanent [platformDomain]
+  /// case-insensitively (`INV-M23-06` — zero hardcoded platform domain literals).
+  static bool isPermanentPlatformLnurlAddress(
+    String? lud16, {
+    required String platformDomain,
+  }) {
     if (lud16 == null) return false;
+    final String cleanPlatform = platformDomain.trim().toLowerCase();
+    if (cleanPlatform.isEmpty || !isValidPublicFqdn(cleanPlatform)) {
+      return false;
+    }
     final String? canonical = validateLud16FormatStrict(lud16);
     if (canonical == null) return false;
     final int atIdx = canonical.indexOf('@');
     if (atIdx <= 0 || atIdx != canonical.lastIndexOf('@')) return false;
     final String domain = canonical.substring(atIdx + 1);
-    return domain == canonicalPlatformLnurlDomain ||
-        domain == 'kijiji.app' ||
-        domain == 'joinkijiji.com';
+    return domain == cleanPlatform;
   }
 
   static final RegExp _forbiddenBlossomUrlChars = RegExp(
@@ -340,7 +382,48 @@ abstract class AppRuntimeFacade {
 
   /// Interactive Wallet & Sovereign Backup Kit actions routed cleanly via Tier-2 Facade.
   List<WalletActivityItem> loadWalletActivities();
-  WalletOperationResult createReceiveInvoice(int amountSats, {String memo = ''});
+  List<WalletActivityItem> loadWalletActivitiesForSlot(ProfileSlot slot);
+  List<WalletActivityItem> get shopActivities =>
+      loadWalletActivitiesForSlot(ProfileSlot.shop);
+  ProfileSlot get activeWalletSlot => ProfileSlot.personal;
+  bool get hasShopVault => false;
+  WalletBackupState get shopBackupState => loadHomeSnapshot().walletBackupState;
+  int get shopBalanceSats => 0;
+  UserProfileModel? get shopProfile => null;
+  List<RateHistoryPoint> get rateHistory => const <RateHistoryPoint>[];
+  int? get rateDeltaBps => null;
+  String? get preferredCurrencyOverride => null;
+  bool get fiatDisplaySuppressedByUser => false;
+  int get quickZapDefaultSats => defaultQuickZapSats;
+  String? get fallbackNotice => null;
+  void clearFallbackNotice() {}
+
+  WalletOperationResult setActiveWalletSlot(ProfileSlot slot);
+  FiatRateRefreshResult refreshFiatRates();
+  WalletOperationResult configureFiatPreferences(String? currency);
+  WalletOperationResult configureQuickZapDefault(int amountSats);
+  SmartSendClassificationResult classifyPaymentTarget(String raw);
+  ReceiveAddressResult createReceiveAddress({
+    required ProfileSlot slot,
+    required String rail,
+  });
+  ProfileOperationResult claimCommunityLnurlAlias({
+    required ProfileSlot slot,
+    required String handle,
+    bool setActive = false,
+  });
+  ProfileOperationResult selectActiveLightningAddress({
+    required ProfileSlot slot,
+    required ActiveLightningAddressSource source,
+  });
+  HomeTilesSnapshot loadHomeTiles();
+  FormattedEscposReceiptResult formatEscposReceipt(ReceiptDocumentModel receipt);
+
+  WalletOperationResult createReceiveInvoice(
+    int amountSats, {
+    String memo = '',
+    ProfileSlot slot = ProfileSlot.personal,
+  });
   WalletOperationResult executeSendPayment(
     String target,
     int amountSats, {
@@ -349,6 +432,8 @@ abstract class AppRuntimeFacade {
     int? relayPayoutTargetUpdatedAtUnix,
     String? confirmedTargetSha256,
     String? idempotencyKey,
+    ProfileSlot slot = ProfileSlot.personal,
+    bool confirmedShopWallet = false,
   });
 
   /// Signed NIP-57 Zap execution (`SEC-P4S5-CODE-06` (a)(b), `ARCH-P4S6-001` §1.3).
@@ -511,6 +596,7 @@ abstract class AppRuntimeFacade {
     required bool allowDemoInviteCode,
     List<CommunitySummaryModel> knownCommunities =
         const <CommunitySummaryModel>[],
+    String? platformDomain,
   }) {
     final String activeNorm = activeCommunityId.trim().toLowerCase();
     final String targetNorm = target.trim().toLowerCase();
@@ -550,9 +636,11 @@ abstract class AppRuntimeFacade {
       );
     }
 
+    final String cleanPlatformDomain = (platformDomain ?? '').trim().toLowerCase();
     if (activeNorm.contains('kilifi') &&
         (targetNorm.contains('kijiji') ||
-            targetNorm.contains('rindingvijk.com'))) {
+            (cleanPlatformDomain.isNotEmpty &&
+                targetNorm.contains(cleanPlatformDomain)))) {
       return CrossCommunitySwitchHint(
         communityId: 'kijiji-local',
         communityName: 'Kijiji Community',
@@ -1190,7 +1278,19 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     this.joinLiveOverride,
     this.syncOverride,
     bool isLiveCommunityMode = false,
+    String platformLnurlDomain = 'rindingvijk.com',
+    bool? hasShopVault,
+    List<WalletActivityItem>? initialShopActivities,
+    List<RateHistoryPoint>? initialRateHistory,
+    String? preferredCurrencyOverride,
+    int quickZapDefaultSats = defaultQuickZapSats,
+    String bitcoinNetwork = 'mainnet',
   })  : _isLiveCommunityMode = isLiveCommunityMode,
+        _platformLnurlDomain = platformLnurlDomain,
+        _hasShopVault = hasShopVault ?? isMerchantOrStaff,
+        _bitcoinNetwork = bitcoinNetwork,
+        _preferredCurrencyOverride = preferredCurrencyOverride,
+        _quickZapDefaultSats = quickZapDefaultSats,
         _webGuard = WebCompanionSecurityGuard(isWebSurface: isWebSurface),
         _configuredSpendPin = configuredSpendPin,
         _accountProvisioned = configuredSpendPin != null,
@@ -1208,6 +1308,24 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
             ),
         _activities = List<WalletActivityItem>.of(
           initialActivities ?? const <WalletActivityItem>[],
+        ),
+        _shopActivities = List<WalletActivityItem>.of(
+          initialShopActivities ?? const <WalletActivityItem>[],
+        ),
+        _rateHistory = List<RateHistoryPoint>.of(
+          initialRateHistory ??
+              (isLiveCommunityMode
+                  ? const <RateHistoryPoint>[]
+                  : <RateHistoryPoint>[
+                      RateHistoryPoint(
+                        timestampUnix: rateFetchedAtUnix - 3600,
+                        satsPerFiatMajorX100: satsPerFiatMajorX100 + 24,
+                      ),
+                      RateHistoryPoint(
+                        timestampUnix: rateFetchedAtUnix,
+                        satsPerFiatMajorX100: satsPerFiatMajorX100,
+                      ),
+                    ]),
         ),
         _communityFeed = List<TownsquarePostItem>.of(
           isLiveCommunityMode
@@ -1464,8 +1582,17 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final bool isWebSurface;
 
   final bool _isLiveCommunityMode;
+  final String _platformLnurlDomain;
+  final bool _hasShopVault;
+  final String _bitcoinNetwork;
+  ProfileSlot _activeWalletSlot = ProfileSlot.personal;
+  String? _preferredCurrencyOverride;
+  int _quickZapDefaultSats;
+  String? _fallbackNotice;
   final WebCompanionSecurityGuard _webGuard;
   final List<WalletActivityItem> _activities;
+  final List<WalletActivityItem> _shopActivities;
+  final List<RateHistoryPoint> _rateHistory;
   final List<TownsquarePostItem> _communityFeed;
   final List<TownsquarePostItem> _internationalFeed;
   final List<MarketProductItem> _products;
@@ -2290,8 +2417,93 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   String get activeShopPubkey => defaultShopPubkey;
 
   @override
+  String get platformLnurlDomain => _platformLnurlDomain;
+
+  @override
+  String? get optionalCommunityAliasDomain {
+    final CommunitySummaryModel activeComm = loadActiveCommunity();
+    final String domain = activeComm.lnurlDomain.trim().toLowerCase();
+    if (domain.isEmpty ||
+        domain == _platformLnurlDomain.trim().toLowerCase() ||
+        activeComm.isMockupFallbackDomain ||
+        !AppRuntimeFacade.isValidPublicFqdn(domain)) {
+      return null;
+    }
+    return domain;
+  }
+
+  @override
+  ProfileSlot get activeWalletSlot =>
+      _hasShopVault ? _activeWalletSlot : ProfileSlot.personal;
+
+  @override
+  bool get hasShopVault => _hasShopVault;
+
+  @override
+  WalletBackupState get shopBackupState => walletBackupState;
+
+  @override
+  UserProfileModel? get shopProfile => _hasShopVault ? _shopProfile : null;
+
+  @override
+  List<WalletActivityItem> get shopActivities =>
+      loadWalletActivitiesForSlot(ProfileSlot.shop);
+
+  @override
+  List<RateHistoryPoint> get rateHistory =>
+      List<RateHistoryPoint>.unmodifiable(_rateHistory);
+
+  @override
+  String? get preferredCurrencyOverride => _preferredCurrencyOverride;
+
+  @override
+  bool get fiatDisplaySuppressedByUser =>
+      _preferredCurrencyOverride?.toUpperCase() == 'SATS_ONLY';
+
+  @override
+  int get quickZapDefaultSats => _quickZapDefaultSats;
+
+  @override
+  String? get fallbackNotice => _fallbackNotice;
+
+  @override
+  void clearFallbackNotice() {
+    _fallbackNotice = null;
+  }
+
+  String _effectiveFiatCurrency(CommunitySummaryModel activeComm) {
+    final String? override = _preferredCurrencyOverride?.trim().toUpperCase();
+    if (override != null &&
+        override.isNotEmpty &&
+        override != 'SATS_ONLY' &&
+        allowedFiatPreferences.contains(override)) {
+      return override;
+    }
+    return activeComm.localCurrency.trim().isEmpty
+        ? 'KES'
+        : activeComm.localCurrency.trim().toUpperCase();
+  }
+
+  @override
+  int? get rateDeltaBps {
+    if (fiatDisplaySuppressedByUser) return null;
+    final RateFreshnessBand band = classifyRateFreshness(
+      fetchedAtUnix: rateFetchedAtUnix,
+      nowUnix: nowUnix,
+    );
+    if (band == RateFreshnessBand.suppressedSatsOnly24h) return null;
+    if (_rateHistory.length < 2) return null;
+    final int first = _rateHistory.first.satsPerFiatMajorX100;
+    final int last = _rateHistory.last.satsPerFiatMajorX100;
+    if (first <= 0 || last <= 0) return null;
+    return ((first - last) * 10000) ~/ last;
+  }
+
+  @override
   HomeSnapshot loadHomeSnapshot() {
     final CommunitySummaryModel activeComm = loadActiveCommunity();
+    final String effectiveCurrency = _effectiveFiatCurrency(activeComm);
+    final int? deltaBps = rateDeltaBps;
     if (_isLiveCommunityMode) {
       return HomeSnapshot(
         communityName: activeComm.name,
@@ -2302,19 +2514,31 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         memberNpubShort: _personalProfile.shortNpub,
         walletBackupState: walletBackupState,
         balanceSats: balanceSats,
-        fiatCurrency: activeComm.localCurrency,
+        fiatCurrency: effectiveCurrency,
         satsPerFiatMajorX100: satsPerFiatMajorX100,
         rateFetchedAtUnix: rateFetchedAtUnix,
         nowUnix: nowUnix,
         isMerchantOrStaff: isMerchantOrStaff,
         shopName: _shopProfile.displayName,
         shopPubkey: activeShopPubkey,
-        nextEventTitle: 'No upcoming community events yet',
+        nextEventTitle: 'No upcoming events this week',
         latestNewsTitle: 'No community lessons published yet',
         completedLessons: _classroomTracks
             .where((ClassroomTrackItem t) => t.isCompleted)
             .length,
         totalLessons: _classroomTracks.length,
+        activeWalletSlot: activeWalletSlot,
+        hasShopVault: _hasShopVault,
+        shopBalanceSats: shopBalanceSats,
+        platformLnurlDomain: _platformLnurlDomain,
+        bitcoinNetwork: _bitcoinNetwork,
+        liveSparkEnabled: false,
+        liveSparkConnected: false,
+        fiatDisplaySuppressedByUser: fiatDisplaySuppressedByUser,
+        preferredCurrencyOverride: _preferredCurrencyOverride,
+        quickZapDefaultSats: _quickZapDefaultSats,
+        rateHistory: rateHistory,
+        rateDeltaBps: deltaBps,
       );
     }
     return HomeSnapshot(
@@ -2326,7 +2550,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       memberNpubShort: _personalProfile.shortNpub,
       walletBackupState: walletBackupState,
       balanceSats: balanceSats,
-      fiatCurrency: activeComm.localCurrency,
+      fiatCurrency: effectiveCurrency,
       satsPerFiatMajorX100: satsPerFiatMajorX100,
       rateFetchedAtUnix: rateFetchedAtUnix,
       nowUnix: nowUnix,
@@ -2338,6 +2562,18 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       completedLessons:
           _classroomTracks.where((ClassroomTrackItem t) => t.isCompleted).length,
       totalLessons: _classroomTracks.length,
+      activeWalletSlot: activeWalletSlot,
+      hasShopVault: _hasShopVault,
+      shopBalanceSats: shopBalanceSats,
+      platformLnurlDomain: _platformLnurlDomain,
+      bitcoinNetwork: _bitcoinNetwork,
+      liveSparkEnabled: false,
+      liveSparkConnected: false,
+      fiatDisplaySuppressedByUser: fiatDisplaySuppressedByUser,
+      preferredCurrencyOverride: _preferredCurrencyOverride,
+      quickZapDefaultSats: _quickZapDefaultSats,
+      rateHistory: rateHistory,
+      rateDeltaBps: deltaBps,
     );
   }
 
@@ -2381,7 +2617,13 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
 
   @override
   List<WalletActivityItem> loadWalletActivities() =>
-      List<WalletActivityItem>.unmodifiable(_activities);
+      loadWalletActivitiesForSlot(activeWalletSlot);
+
+  @override
+  List<WalletActivityItem> loadWalletActivitiesForSlot(ProfileSlot slot) =>
+      slot == ProfileSlot.shop
+          ? List<WalletActivityItem>.unmodifiable(_shopActivities)
+          : List<WalletActivityItem>.unmodifiable(_activities);
 
   /// Encodes a deterministic mainnet BOLT11 invoice with a REAL BIP-173 Bech32 polymod checksum
   /// (`SEC-FT2-01` — unconditional real checksum, 0 test bypasses).
@@ -2418,6 +2660,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   WalletOperationResult createReceiveInvoice(
     int amountSats, {
     String memo = '',
+    ProfileSlot slot = ProfileSlot.personal,
   }) {
     final String traceId = _nextTrace('wallet');
     final String? blockCode =
@@ -2427,6 +2670,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         success: false,
         errorCode: blockCode,
         message: 'Back up your 12 recovery words before receiving Bitcoin.',
+        traceId: traceId,
+      );
+    }
+    if (slot == ProfileSlot.shop && !_hasShopVault) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Shop wallet is not provisioned on this device.',
         traceId: traceId,
       );
     }
@@ -2442,20 +2693,26 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     final String invoice = _encodeFakeMainnetBolt11(
       amountSats: amountSats,
       seq: seq,
-      domainTag: 7,
+      domainTag: slot == ProfileSlot.shop ? 8 : 7,
     );
-    balanceSats += amountSats;
-    _activities.insert(
-      0,
-      WalletActivityItem(
-        id: 'rx_$seq',
-        title: memo.trim().isEmpty ? 'Received Bitcoin' : memo.trim(),
-        counterparty: 'Neighbor Payment',
-        amountSats: amountSats,
-        timestampLabel: 'Just now',
-        isIncoming: true,
-      ),
+    final WalletActivityItem item = WalletActivityItem(
+      id: 'rx_$seq',
+      title: memo.trim().isEmpty ? 'Received Bitcoin' : memo.trim(),
+      counterparty: 'Neighbor Payment',
+      amountSats: amountSats,
+      timestampLabel: 'Just now',
+      isIncoming: true,
+      timestampUnix: nowUnix,
+      walletSlot: slot,
+      paymentMethodLabel: 'Lightning',
     );
+    if (slot == ProfileSlot.shop) {
+      shopBalanceSats += amountSats;
+      _shopActivities.insert(0, item);
+    } else {
+      balanceSats += amountSats;
+      _activities.insert(0, item);
+    }
     return WalletOperationResult(
       success: true,
       invoiceOrReceipt: invoice,
@@ -2473,6 +2730,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     int? relayPayoutTargetUpdatedAtUnix,
     String? confirmedTargetSha256,
     String? idempotencyKey,
+    ProfileSlot slot = ProfileSlot.personal,
+    bool confirmedShopWallet = false,
   }) {
     final String traceId = _nextTrace('wallet');
     final String? blockCode =
@@ -2485,7 +2744,32 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    if (!_isPersonalPinSessionActive) {
+    if (slot == ProfileSlot.shop) {
+      if (!_hasShopVault) {
+        return WalletOperationResult(
+          success: false,
+          errorCode: 'KEYSTORE_UNAVAILABLE',
+          message: 'Shop wallet is not provisioned on this device.',
+          traceId: traceId,
+        );
+      }
+      if (!confirmedShopWallet) {
+        return WalletOperationResult(
+          success: false,
+          errorCode: 'PIN_LOCKED_COOLDOWN',
+          message: 'Confirm paying from your Shop Wallet before sending.',
+          traceId: traceId,
+        );
+      }
+      if (!_isShopPinSessionActive) {
+        return WalletOperationResult(
+          success: false,
+          errorCode: 'PIN_LOCKED_COOLDOWN',
+          message: 'Unlock your Shop Spend PIN before sending from your Shop Wallet.',
+          traceId: traceId,
+        );
+      }
+    } else if (!_isPersonalPinSessionActive) {
       return WalletOperationResult(
         success: false,
         errorCode: 'PIN_LOCKED_COOLDOWN',
@@ -2507,6 +2791,28 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         success: false,
         errorCode: 'WALLET_INVOICE_MALFORMED',
         message: 'Enter an amount above 0.',
+        traceId: traceId,
+      );
+    }
+
+    // Fail-closed L1 dust check (< 546 sats) & plaintext HTTP LNURL check (`ARCH-M2S3-001` §5.1)
+    final SmartSendClassificationResult smartClass =
+        classifyPaymentTarget(cleanTarget);
+    if (smartClass.errorCode == 'WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED') {
+      return WalletOperationResult(
+        success: false,
+        errorCode: smartClass.errorCode,
+        message: 'Plaintext http:// LNURL endpoints are blocked for your security.',
+        traceId: traceId,
+      );
+    }
+    if (smartClass.isValid &&
+        smartClass.targetKind == SmartSendTargetKind.bitcoinL1 &&
+        amountSats < 546) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_ONCHAIN_DUST_BELOW_MIN',
+        message: 'On-chain Bitcoin sends must be at least 546 sats.',
         traceId: traceId,
       );
     }
@@ -2539,7 +2845,9 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       return pinCheck.error!;
     }
 
-    if (amountSats > balanceSats) {
+    final int available =
+        slot == ProfileSlot.shop ? shopBalanceSats : balanceSats;
+    if (amountSats > available) {
       return WalletOperationResult(
         success: false,
         errorCode: 'WALLET_INSUFFICIENT_BALANCE',
@@ -2548,32 +2856,43 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       );
     }
     final int seq = _txCounter++;
-    balanceSats -= amountSats;
+    if (slot == ProfileSlot.shop) {
+      shopBalanceSats -= amountSats;
+    } else {
+      balanceSats -= amountSats;
+    }
     _commitMerchantPayoutPinAfterSuccess(
       merchantPubkey: cleanMerchantPk,
       classified: classified,
       wasSwapConfirmed: pinCheck.wasSwapConfirmed,
       relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
     );
-    _activities.insert(
-      0,
-      WalletActivityItem(
-        id: idempotencyKey?.trim().isNotEmpty == true
-            ? idempotencyKey!.trim()
-            : 'tx_$seq',
-        title: memo.trim().isEmpty ? 'Paid $cleanTarget' : memo.trim(),
-        counterparty: cleanTarget,
-        amountSats: amountSats,
-        timestampLabel: 'Just now',
-        isIncoming: false,
-      ),
+    final WalletActivityItem txItem = WalletActivityItem(
+      id: idempotencyKey?.trim().isNotEmpty == true
+          ? idempotencyKey!.trim()
+          : 'tx_$seq',
+      title: memo.trim().isEmpty ? 'Paid $cleanTarget' : memo.trim(),
+      counterparty: cleanTarget,
+      amountSats: amountSats,
+      timestampLabel: 'Just now',
+      isIncoming: false,
+      status: 'SETTLED',
+      timestampUnix: nowUnix,
+      walletSlot: slot,
+      paymentMethodLabel: smartClass.targetKind?.displayLabel ?? 'Lightning',
     );
+    if (slot == ProfileSlot.shop) {
+      _shopActivities.insert(0, txItem);
+    } else {
+      _activities.insert(0, txItem);
+    }
     final CrossCommunitySwitchHint? switchHint =
         AppRuntimeFacade.detectCrossCommunitySwitchHint(
       activeCommunityId: _activeCommunityId,
       target: cleanTarget,
       allowDemoInviteCode: supportsDemoBackupUnlock,
       knownCommunities: _communities,
+      platformDomain: _platformLnurlDomain,
     );
     return WalletOperationResult(
       success: true,
@@ -2907,6 +3226,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       target: recipientLud16,
       allowDemoInviteCode: supportsDemoBackupUnlock,
       knownCommunities: _communities,
+      platformDomain: _platformLnurlDomain,
     );
 
     return WalletOperationResult(
@@ -4073,7 +4393,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       );
     }
     final CommunitySummaryModel activeComm = loadActiveCommunity();
-    final String lud16 = '$normalized@${activeComm.lnurlDomain}';
+    final String lud16 = '$normalized@$_platformLnurlDomain';
     final String nextState = walletBackupState == WalletBackupState.active
         ? Lud16States.activeSparkBound
         : Lud16States.reservedPendingBackup;
@@ -4083,6 +4403,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     final UserProfileModel updated = current.copyWith(
       handle: normalized,
       lud16: lud16,
+      permanentLud16: lud16,
+      activeAddressSource: ActiveLightningAddressSource.permanentKijiji,
       lud16State: nextState,
       addressRailMode: activeComm.addressRailMode,
       nip05: nextState == Lud16States.activeSparkBound ? lud16 : null,
@@ -4230,10 +4552,12 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         isShop ? _priorShopCommunityHandle : _priorPersonalCommunityHandle;
     final UserProfileModel updated;
     if (priorHandle != null && _handlePattern.hasMatch(priorHandle)) {
-      final String restoredLud16 = '$priorHandle@${activeComm.lnurlDomain}';
+      final String restoredLud16 = '$priorHandle@$_platformLnurlDomain';
       updated = current.copyWith(
         handle: priorHandle,
         lud16: restoredLud16,
+        permanentLud16: restoredLud16,
+        activeAddressSource: ActiveLightningAddressSource.permanentKijiji,
         lud16State: Lud16States.activeSparkBound,
         addressRailMode: activeComm.addressRailMode,
         nip05: restoredLud16,
@@ -5317,5 +5641,821 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   Future<void> disposeAndDrain() async {
     disposedAndDrained = true;
     dispose();
+  }
+
+  // ==========================================================================
+  // Milestone 2 · Slice M2.3 Offline Fake Runtime Implementations
+  // ==========================================================================
+
+  @override
+  WalletOperationResult setActiveWalletSlot(ProfileSlot slot) {
+    final String traceId = _nextTrace('slot');
+    if (slot == ProfileSlot.shop && !_hasShopVault) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Shop wallet is not provisioned on this device.',
+        traceId: traceId,
+      );
+    }
+    _activeWalletSlot = slot;
+    return WalletOperationResult(
+      success: true,
+      message: slot == ProfileSlot.shop
+          ? 'Switched to Shop Wallet'
+          : 'Switched to Personal Wallet',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  FiatRateRefreshResult refreshFiatRates() {
+    final String traceId = _nextTrace('rates');
+    final CommunitySummaryModel activeComm = loadActiveCommunity();
+    final String currency = _effectiveFiatCurrency(activeComm);
+    rateFetchedAtUnix = nowUnix;
+    if (_rateHistory.isEmpty ||
+        (_rateHistory.last.timestampUnix + 300 <= nowUnix)) {
+      _rateHistory.add(
+        RateHistoryPoint(
+          timestampUnix: nowUnix,
+          satsPerFiatMajorX100: satsPerFiatMajorX100,
+        ),
+      );
+      while (_rateHistory.length > 24) {
+        _rateHistory.removeAt(0);
+      }
+    }
+    return FiatRateRefreshResult(
+      success: true,
+      currency: currency,
+      satsPerFiatMajorX100: satsPerFiatMajorX100,
+      fetchedAtUnix: rateFetchedAtUnix,
+      source: 'cache',
+      rateHistory: rateHistory,
+      message: 'Rates refreshed.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult configureFiatPreferences(String? currency) {
+    final String traceId = _nextTrace('fiat-pref');
+    if (currency == null || currency.trim().isEmpty) {
+      _preferredCurrencyOverride = null;
+      return WalletOperationResult(
+        success: true,
+        message: 'Using community default currency.',
+        traceId: traceId,
+      );
+    }
+    final String normalized = currency.trim().toUpperCase();
+    if (!allowedFiatPreferences.contains(normalized)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'EXCHANGE_RATE_UNAVAILABLE',
+        message: 'Unsupported currency preference.',
+        traceId: traceId,
+      );
+    }
+    _preferredCurrencyOverride = normalized;
+    return WalletOperationResult(
+      success: true,
+      message: normalized == 'SATS_ONLY'
+          ? 'Showing sats only.'
+          : 'Currency preference updated to $normalized.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult configureQuickZapDefault(int amountSats) {
+    final String traceId = _nextTrace('quick-zap');
+    if (amountSats < 1 || amountSats > quickZapMaxConfigSats) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Quick-Zap default must be between 1 and 5,000 sats.',
+        traceId: traceId,
+      );
+    }
+    _quickZapDefaultSats = amountSats;
+    return WalletOperationResult(
+      success: true,
+      message: 'Quick-Zap default set to ${formatGroupedInt(amountSats)} sats.',
+      traceId: traceId,
+    );
+  }
+
+  static const String _bech32Charset = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+
+  static String? _tryDecodeBech32LnurlUrl(String rawLower) {
+    if (!rawLower.startsWith('lnurl1') || rawLower.length < 14) {
+      return null;
+    }
+    final String dataPart = rawLower.substring(6);
+    if (dataPart.length <= 6) return null;
+    final String payloadPart = dataPart.substring(0, dataPart.length - 6);
+    final List<int> words = <int>[];
+    for (int i = 0; i < payloadPart.length; i++) {
+      final int idx = _bech32Charset.indexOf(payloadPart[i]);
+      if (idx < 0) return null;
+      words.add(idx);
+    }
+    int acc = 0;
+    int bits = 0;
+    final List<int> out = <int>[];
+    for (final int v in words) {
+      acc = (acc << 5) | v;
+      bits += 5;
+      while (bits >= 8) {
+        bits -= 8;
+        out.add((acc >> bits) & 0xFF);
+      }
+    }
+    try {
+      return utf8.decode(out, allowMalformed: false);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  static int? _parseBolt11AmountSats(String invLower, String prefix) {
+    final int sep = invLower.lastIndexOf('1');
+    if (sep <= prefix.length) return null;
+    final String amountStr = invLower.substring(prefix.length, sep);
+    if (amountStr.isEmpty) return null;
+    final RegExpMatch? m = RegExp(r'^(\d+)([munp]?)$').firstMatch(amountStr);
+    if (m == null) return null;
+    final int? numVal = int.tryParse(m.group(1)!);
+    if (numVal == null || numVal <= 0) return null;
+    final String mult = m.group(2) ?? '';
+    switch (mult) {
+      case '':
+        return numVal * 100000000;
+      case 'm':
+        return numVal * 100000;
+      case 'u':
+        return numVal * 100;
+      case 'n':
+        return (numVal % 10 == 0) ? (numVal ~/ 10) : null;
+      case 'p':
+        return (numVal % 10000 == 0) ? (numVal ~/ 10000) : null;
+      default:
+        return null;
+    }
+  }
+
+  @override
+  SmartSendClassificationResult classifyPaymentTarget(String raw) {
+    final String traceId = _nextTrace('classify');
+    final String trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return SmartSendClassificationResult(
+        isValid: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        errorMessage: 'Enter or paste a payment target.',
+        traceId: traceId,
+      );
+    }
+    final bool isRegtest = _bitcoinNetwork.toLowerCase() == 'regtest';
+    String candidate = trimmed;
+    final String lowerOrig = trimmed.toLowerCase();
+    if (lowerOrig.startsWith('lightning:')) {
+      candidate = trimmed.substring('lightning:'.length).trim();
+    } else if (lowerOrig.startsWith('bitcoin:')) {
+      candidate = trimmed.substring('bitcoin:'.length).trim();
+      final int qIdx = candidate.indexOf('?');
+      if (qIdx >= 0) {
+        candidate = candidate.substring(0, qIdx).trim();
+      }
+    }
+    final String lower = candidate.toLowerCase();
+
+    // 1. Hard-block plaintext http:// LNURL (`NEG-03`)
+    if (lower.startsWith('http://')) {
+      return SmartSendClassificationResult(
+        isValid: false,
+        errorCode: 'WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED',
+        errorMessage: 'Plaintext http:// LNURL links are blocked for your security.',
+        traceId: traceId,
+      );
+    }
+
+    // 2. Bech32 lnurl1... (decode and verify https:// only!)
+    if (lower.startsWith('lnurl1')) {
+      final String? decoded = _tryDecodeBech32LnurlUrl(lower);
+      if (decoded == null) {
+        return SmartSendClassificationResult(
+          isValid: false,
+          errorCode: 'WALLET_INVOICE_MALFORMED',
+          errorMessage: 'Invalid LNURL code.',
+          traceId: traceId,
+        );
+      }
+      if (decoded.trim().toLowerCase().startsWith('http://')) {
+        return SmartSendClassificationResult(
+          isValid: false,
+          errorCode: 'WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED',
+          errorMessage: 'Plaintext http:// LNURL links are blocked for your security.',
+          traceId: traceId,
+        );
+      }
+      return classifyPaymentTarget(decoded);
+    }
+
+    // 3. HTTPS LNURL
+    if (lower.startsWith('https://')) {
+      try {
+        final ClassifiedPayoutTarget parsed =
+            AppRuntimeFacade.classifyAndHashPayoutTargetV1(candidate);
+        return SmartSendClassificationResult(
+          isValid: true,
+          targetKind: SmartSendTargetKind.lnurlHttps,
+          canonicalTarget: parsed.canonicalTarget,
+          requiresPin: false,
+          traceId: traceId,
+        );
+      } on FormatException catch (e) {
+        return SmartSendClassificationResult(
+          isValid: false,
+          errorCode: e.message,
+          errorMessage: 'That HTTPS LNURL address cannot be reached safely.',
+          traceId: traceId,
+        );
+      }
+    }
+
+    // 4. Lightning Address (user@public.fqdn)
+    if (candidate.contains('@')) {
+      final String? validLud16 =
+          AppRuntimeFacade.validateLud16FormatStrict(candidate);
+      if (validLud16 == null) {
+        return SmartSendClassificationResult(
+          isValid: false,
+          errorCode: 'HANDLE_FORMAT_INVALID',
+          errorMessage: 'Enter a valid Lightning Address (user@domain.com).',
+          traceId: traceId,
+        );
+      }
+      return SmartSendClassificationResult(
+        isValid: true,
+        targetKind: SmartSendTargetKind.lightningAddress,
+        canonicalTarget: validLud16,
+        requiresPin: false,
+        traceId: traceId,
+      );
+    }
+
+    // 5. BOLT11 invoice (`lnbcrt` on Regtest, `lnbc` excl. `lnbcrt` on Mainnet)
+    if (lower.startsWith('lnbcrt') ||
+        lower.startsWith('lnbc') ||
+        lower.startsWith('lntb')) {
+      final bool isInvoiceRegtest = lower.startsWith('lnbcrt');
+      final bool isInvoiceMainnet =
+          lower.startsWith('lnbc') && !isInvoiceRegtest;
+      if ((isRegtest && !isInvoiceRegtest) ||
+          (!isRegtest && !isInvoiceMainnet)) {
+        return SmartSendClassificationResult(
+          isValid: false,
+          errorCode: 'WALLET_INVOICE_MALFORMED',
+          errorMessage: 'Invoice network does not match this wallet.',
+          traceId: traceId,
+        );
+      }
+      final String prefix = isRegtest ? 'lnbcrt' : 'lnbc';
+      final int sep = lower.lastIndexOf('1');
+      if (sep <= prefix.length - 1 || lower.length - sep < 8) {
+        return SmartSendClassificationResult(
+          isValid: false,
+          errorCode: 'WALLET_INVOICE_MALFORMED',
+          errorMessage: 'Lightning invoice is malformed.',
+          traceId: traceId,
+        );
+      }
+      final int? embeddedSats = _parseBolt11AmountSats(lower, prefix);
+      return SmartSendClassificationResult(
+        isValid: true,
+        targetKind: SmartSendTargetKind.bolt11,
+        canonicalTarget: lower,
+        embeddedAmountSats: embeddedSats,
+        requiresPin: false,
+        traceId: traceId,
+      );
+    }
+
+    // 6. Spark address (`sparkrt1...` on Regtest, `spark1...` on Mainnet)
+    if (lower.startsWith('sparkrt1') ||
+        lower.startsWith('spark1') ||
+        lower.startsWith('sparkt1')) {
+      final bool isSparkRegtest = lower.startsWith('sparkrt1');
+      final bool isSparkMainnet = lower.startsWith('spark1');
+      if ((isRegtest && !isSparkRegtest) ||
+          (!isRegtest && !isSparkMainnet) ||
+          lower.length < 16) {
+        return SmartSendClassificationResult(
+          isValid: false,
+          errorCode: 'WALLET_INVOICE_MALFORMED',
+          errorMessage: 'Spark address network does not match this wallet.',
+          traceId: traceId,
+        );
+      }
+      return SmartSendClassificationResult(
+        isValid: true,
+        targetKind: SmartSendTargetKind.sparkAddress,
+        canonicalTarget: lower,
+        requiresPin: false,
+        traceId: traceId,
+      );
+    }
+
+    // 7. On-chain Bitcoin L1 (`bcrt1...` on Regtest, `bc1...`/`1...`/`3...` on Mainnet)
+    final bool isL1Regtest =
+        (lower.startsWith('bcrt1q') || lower.startsWith('bcrt1p')) &&
+            lower.length >= 20 &&
+            lower.length <= 90;
+    final bool isL1Mainnet =
+        ((lower.startsWith('bc1q') || lower.startsWith('bc1p')) &&
+                lower.length >= 20 &&
+                lower.length <= 90) ||
+            ((candidate.startsWith('1') || candidate.startsWith('3')) &&
+                RegExp(r'^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$')
+                    .hasMatch(candidate));
+    if (isL1Regtest || isL1Mainnet || lower.startsWith('tb1')) {
+      if ((isRegtest && !isL1Regtest) || (!isRegtest && !isL1Mainnet)) {
+        return SmartSendClassificationResult(
+          isValid: false,
+          errorCode: 'WALLET_ONCHAIN_ADDRESS_INVALID',
+          errorMessage: 'Bitcoin address network does not match this wallet.',
+          traceId: traceId,
+        );
+      }
+      return SmartSendClassificationResult(
+        isValid: true,
+        targetKind: SmartSendTargetKind.bitcoinL1,
+        canonicalTarget: lower.startsWith('bc') ? lower : candidate,
+        requiresPin: true,
+        traceId: traceId,
+      );
+    }
+
+    return SmartSendClassificationResult(
+      isValid: false,
+      errorCode: 'WALLET_INVOICE_MALFORMED',
+      errorMessage: 'Unsupported or invalid Bitcoin payment target.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  ReceiveAddressResult createReceiveAddress({
+    required ProfileSlot slot,
+    required String rail,
+  }) {
+    final String traceId = _nextTrace('recv-addr');
+    final String? blockCode =
+        WalletActivationGuard.blockReasonCode(walletBackupState);
+    if (blockCode != null) {
+      return ReceiveAddressResult(
+        success: false,
+        slot: slot,
+        rail: rail,
+        errorCode: blockCode,
+        message: 'Back up your 12 recovery words before receiving Bitcoin.',
+        traceId: traceId,
+      );
+    }
+    if (slot == ProfileSlot.shop && !_hasShopVault) {
+      return ReceiveAddressResult(
+        success: false,
+        slot: slot,
+        rail: rail,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Shop wallet is not provisioned on this device.',
+        traceId: traceId,
+      );
+    }
+    final bool isRegtest = _bitcoinNetwork.toLowerCase() == 'regtest';
+    final String cleanRail = rail.trim().toLowerCase();
+    if (cleanRail == 'bitcoin_l1') {
+      final String addr = isRegtest
+          ? (slot == ProfileSlot.shop
+              ? 'bcrt1qshop0kijiji0regtest0addr00000000000001'
+              : 'bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080')
+          : (slot == ProfileSlot.shop
+              ? 'bc1qshop0kijiji0mainnet0addr00000000000001'
+              : 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4');
+      return ReceiveAddressResult(
+        success: true,
+        slot: slot,
+        rail: 'bitcoin_l1',
+        address: addr,
+        message: 'Bitcoin deposit address ready.',
+        traceId: traceId,
+      );
+    }
+    if (cleanRail == 'spark') {
+      final String addr = isRegtest
+          ? (slot == ProfileSlot.shop
+              ? 'sparkrt1qshop0kijiji0regtest00000000000001'
+              : 'sparkrt1qpersonal0kijiji0regtest0000000001')
+          : (slot == ProfileSlot.shop
+              ? 'spark1qshop0kijiji0mainnet000000000000001'
+              : 'spark1qpersonal0kijiji0mainnet00000000001');
+      return ReceiveAddressResult(
+        success: true,
+        slot: slot,
+        rail: 'spark',
+        address: addr,
+        message: 'Spark receive address ready.',
+        traceId: traceId,
+      );
+    }
+    return ReceiveAddressResult(
+      success: false,
+      slot: slot,
+      rail: rail,
+      errorCode: 'WALLET_INVOICE_MALFORMED',
+      message: 'Unsupported receive rail.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  ProfileOperationResult claimCommunityLnurlAlias({
+    required ProfileSlot slot,
+    required String handle,
+    bool setActive = false,
+  }) {
+    final String traceId = _nextTrace('claim-alias');
+    final String? blockCode =
+        WalletActivationGuard.blockReasonCode(walletBackupState);
+    if (blockCode != null) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: blockCode,
+        message: 'Back up your 12 recovery words first.',
+        traceId: traceId,
+      );
+    }
+    final String? aliasDomain = optionalCommunityAliasDomain;
+    if (aliasDomain == null) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'HANDLE_FORMAT_INVALID',
+        message: 'Active community does not offer a separate alias domain.',
+        traceId: traceId,
+      );
+    }
+    final String cleanHandle = handle.trim().toLowerCase();
+    if (!_handlePattern.hasMatch(cleanHandle) ||
+        _reservedHandles.contains(cleanHandle)) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'HANDLE_FORMAT_INVALID',
+        message: 'Invalid handle format.',
+        traceId: traceId,
+      );
+    }
+    final bool isShop = slot == ProfileSlot.shop;
+    if (isShop && setActive && !_isShopPinSessionActive) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Enter your Shop Spend PIN to switch your shop address.',
+        traceId: traceId,
+      );
+    }
+    final UserProfileModel current = isShop ? _shopProfile : _personalProfile;
+    final String aliasLud16 = '$cleanHandle@$aliasDomain';
+    final String permLud16 =
+        current.permanentLud16 ?? '$cleanHandle@$_platformLnurlDomain';
+    final UserProfileModel updated = current.copyWith(
+      permanentLud16: permLud16,
+      communityAliasLud16: aliasLud16,
+      lud16: setActive ? aliasLud16 : (current.lud16 ?? permLud16),
+      lud16State: Lud16States.activeSparkBound,
+      activeAddressSource: setActive
+          ? ActiveLightningAddressSource.communityAlias
+          : current.activeAddressSource,
+      payoutTargetChangedRecently:
+          isShop && setActive ? true : current.payoutTargetChangedRecently,
+      payoutTargetUpdatedAtUnix:
+          isShop && setActive ? nowUnix : current.payoutTargetUpdatedAtUnix,
+    );
+    if (isShop) {
+      _shopProfile = updated;
+    } else {
+      _personalProfile = updated;
+    }
+    return ProfileOperationResult(
+      success: true,
+      profile: updated,
+      lud16: updated.lud16,
+      lud16State: updated.lud16State,
+      message: 'Community alias $aliasLud16 claimed.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  ProfileOperationResult selectActiveLightningAddress({
+    required ProfileSlot slot,
+    required ActiveLightningAddressSource source,
+  }) {
+    final String traceId = _nextTrace('select-addr');
+    final String? blockCode =
+        WalletActivationGuard.blockReasonCode(walletBackupState);
+    if (blockCode != null) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: blockCode,
+        message: 'Back up your 12 recovery words first.',
+        traceId: traceId,
+      );
+    }
+    final bool isShop = slot == ProfileSlot.shop;
+    if (isShop && !_isShopPinSessionActive) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Enter your Shop Spend PIN to change your shop address.',
+        traceId: traceId,
+      );
+    }
+    final UserProfileModel current = isShop ? _shopProfile : _personalProfile;
+    final String? nextLud16 = source == ActiveLightningAddressSource.communityAlias
+        ? current.communityAliasLud16
+        : (current.permanentLud16 ?? current.lud16);
+    if (nextLud16 == null || nextLud16.isEmpty) {
+      return ProfileOperationResult(
+        success: false,
+        errorCode: 'HANDLE_FORMAT_INVALID',
+        message: 'Requested Lightning Address is not available yet.',
+        traceId: traceId,
+      );
+    }
+    final UserProfileModel updated = current.copyWith(
+      lud16: nextLud16,
+      lud16State: Lud16States.activeSparkBound,
+      activeAddressSource: source,
+      payoutTargetChangedRecently:
+          isShop ? true : current.payoutTargetChangedRecently,
+      payoutTargetUpdatedAtUnix:
+          isShop ? nowUnix : current.payoutTargetUpdatedAtUnix,
+    );
+    if (isShop) {
+      _shopProfile = updated;
+    } else {
+      _personalProfile = updated;
+    }
+    return ProfileOperationResult(
+      success: true,
+      profile: updated,
+      lud16: updated.lud16,
+      lud16State: updated.lud16State,
+      message: 'Active Lightning Address updated to $nextLud16.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  HomeTilesSnapshot loadHomeTiles() {
+    final HomeSnapshot snap = loadHomeSnapshot();
+    final List<HomeTileModel> tiles = <HomeTileModel>[];
+
+    // Slot 1: Backup Required (ONLY while LockedUnbacked)
+    if (walletBackupState == WalletBackupState.lockedUnbacked) {
+      tiles.add(const BackupRequiredHomeTile());
+    }
+
+    // Slot 2: Unread DMs (ONLY when > 0; STRICTLY ZERO DM plaintext body!)
+    final List<PrivateDmMessage> incomingDms =
+        _privateDms.where((PrivateDmMessage m) => !m.isOutgoing).toList();
+    if (incomingDms.isNotEmpty) {
+      final Map<String, UnreadDmSenderSummary> byPeer =
+          <String, UnreadDmSenderSummary>{};
+      for (final PrivateDmMessage dm in incomingDms.reversed) {
+        if (byPeer.containsKey(dm.peerPubkey)) continue;
+        final String? pinnedAvatar =
+            AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+          dm.peerPictureUrl,
+          allowedBlossomOriginUrl: activeBlossomOriginUrl,
+        );
+        byPeer[dm.peerPubkey] = UnreadDmSenderSummary(
+          pubkeyHex64: dm.peerPubkey,
+          displayName: dm.peerName,
+          avatarUrl: pinnedAvatar,
+          latestTimestampUnix: dm.createdAtUnix ?? nowUnix,
+        );
+        if (byPeer.length >= 5) break;
+      }
+      tiles.add(
+        UnreadDmsHomeTile(
+          unreadCount: incomingDms.length,
+          senders: List<UnreadDmSenderSummary>.unmodifiable(byPeer.values),
+        ),
+      );
+    }
+
+    // Slot 3: Bento Row (Shop POS + Live Spark Rate)
+    tiles.add(
+      BentoRowHomeTile(
+        showShopPos: snap.isMerchantOrStaff,
+        shopName: snap.shopName,
+        shopPubkey: snap.shopPubkey,
+        fiatCurrency: snap.fiatCurrency,
+        satsPerFiatMajorX100: snap.satsPerFiatMajorX100,
+        rateFetchedAtUnix: snap.rateFetchedAtUnix,
+        fiatDisplaySuppressedByUser: snap.fiatDisplaySuppressedByUser,
+        rateHistory: snap.rateHistory,
+        rateDeltaBps: snap.rateDeltaBps,
+      ),
+    );
+
+    // Slot 4: 7-Day Agenda Strip anchored strictly to ClockPort `nowUnix`
+    final int todayUtcIndex = nowUnix >= 0 ? (nowUnix ~/ 86400) : 0;
+    final Map<int, List<AgendaEventSummary>> eventsByDay =
+        <int, List<AgendaEventSummary>>{};
+    for (final TownsquarePostItem post in _communityFeed) {
+      if (post.kind != TownsquarePostKind.event) continue;
+      final int evUnix = post.createdAtUnix > 0 ? post.createdAtUnix : nowUnix;
+      final int evDay = evUnix ~/ 86400;
+      if (evDay >= todayUtcIndex && evDay < todayUtcIndex + 7) {
+        final String title =
+            (post.eventTitle ?? post.eventMeta ?? post.body).trim();
+        if (title.isEmpty) continue;
+        eventsByDay.putIfAbsent(evDay, () => <AgendaEventSummary>[]).add(
+              AgendaEventSummary(
+                id: post.id,
+                title: title,
+                timeLabel: (post.eventMeta ?? formatDmClockTime(evUnix, useUtc: true)),
+                startUnix: evUnix,
+              ),
+            );
+      }
+    }
+    final List<AgendaDayItem> days = List<AgendaDayItem>.generate(
+      7,
+      (int offset) {
+        final int dayIdx = todayUtcIndex + offset;
+        return AgendaDayItem.fromUtcDayIndex(
+          dayIdx,
+          isToday: offset == 0,
+          events: eventsByDay[dayIdx] ?? const <AgendaEventSummary>[],
+        );
+      },
+      growable: false,
+    );
+    tiles.add(AgendaSevenDayHomeTile(days: days));
+
+    // Slot 5: Next Classroom Lesson (ONLY when >= 1 real uncompleted unlocked lesson exists)
+    ClassroomTrackItem? nextLesson;
+    for (final ClassroomTrackItem track in _classroomTracks) {
+      if (!track.isCompleted && !track.isDripLocked) {
+        nextLesson = track;
+        break;
+      }
+    }
+    if (nextLesson != null) {
+      tiles.add(
+        NextClassroomLessonHomeTile(
+          lessonId: nextLesson.id,
+          title: nextLesson.title,
+          metaLabel: '${nextLesson.formatLabel} · ${nextLesson.durationLabel}',
+          completedLessons: snap.completedLessons,
+          totalLessons: snap.totalLessons,
+        ),
+      );
+    }
+
+    return HomeTilesSnapshot(
+      nowUnix: nowUnix,
+      tiles: List<HomeTileModel>.unmodifiable(tiles),
+    );
+  }
+
+  static final RegExp _receiptForbiddenHex64 = RegExp(r'[0-9a-fA-F]{64}');
+  static final RegExp _receiptForbiddenPrefix = RegExp(
+    r'(?:npub1|nsec1|ncryptsec1|lnbc|lntb|lnbcrt|spark1|sparkrt1|sparkt1|sparks1|nostr\+walletconnect://|pos_|inv_|pair_|del_|xfer_|pqr_|pop_|adm_|spend_pin|spend pin|pin:|pin=|passphrase)',
+    caseSensitive: false,
+  );
+  static final RegExp _receiptGpsPattern = RegExp(
+    r'(?:geo:|lat\s*[:=]|lon\s*[:=]|lng\s*[:=]|-?\d{1,2}\.\d{4,}\s*,\s*-?\d{1,3}\.\d{4,})',
+    caseSensitive: false,
+  );
+
+  static bool _containsBip39LikePhrase(String lower) {
+    int consecutive = 0;
+    for (final String rawTok in lower.split(RegExp(r'\s+'))) {
+      final String clean = rawTok.replaceAll(RegExp(r'^[,.;:]+|[,.;:]+$'), '');
+      if (clean.length >= 3 &&
+          clean.length <= 8 &&
+          RegExp(r'^[a-z]+$').hasMatch(clean)) {
+        consecutive += 1;
+        if (consecutive >= 12) return true;
+      } else {
+        consecutive = 0;
+      }
+    }
+    return false;
+  }
+
+  static bool _hasReceiptControlOrPiiViolation(String value) {
+    for (int i = 0; i < value.length; i++) {
+      final int c = value.codeUnitAt(i);
+      if (c < 0x20 || c >= 0x7F) {
+        return true;
+      }
+    }
+    final String lower = value.toLowerCase();
+    return _receiptForbiddenHex64.hasMatch(lower) ||
+        _receiptForbiddenPrefix.hasMatch(lower) ||
+        _receiptGpsPattern.hasMatch(lower) ||
+        _containsBip39LikePhrase(lower);
+  }
+
+  static bool _isAllowedPublicHttpsQr(String raw) {
+    final Uri? parsed = Uri.tryParse(raw.trim());
+    if (parsed == null ||
+        parsed.scheme.toLowerCase() != 'https' ||
+        parsed.userInfo.isNotEmpty ||
+        parsed.host.isEmpty) {
+      return false;
+    }
+    return AppRuntimeFacade.isValidPublicFqdn(parsed.host);
+  }
+
+  @override
+  FormattedEscposReceiptResult formatEscposReceipt(
+    ReceiptDocumentModel receipt,
+  ) {
+    final String traceId = _nextTrace('escpos');
+    final Map<String, dynamic> wire = receipt.toRustWireJson();
+    final List<String> checkedFields = <String>[
+      (wire['shop_or_wallet_label'] as String?) ?? '',
+      (wire['community_name'] as String?) ?? '',
+      (wire['receipt_ref_short'] as String?) ?? '',
+      (wire['settled_at_utc_bucket'] as String?) ?? '',
+      (wire['payment_method_label'] as String?) ?? '',
+      (wire['thank_you_line'] as String?) ?? '',
+      if (wire['fiat_currency'] is String) wire['fiat_currency'] as String,
+      if (wire['fiat_major_label'] is String)
+        wire['fiat_major_label'] as String,
+    ];
+    for (final String field in checkedFields) {
+      if (_hasReceiptControlOrPiiViolation(field)) {
+        return FormattedEscposReceiptResult(
+          success: false,
+          errorCode: 'RECEIPT_PII_VIOLATION',
+          message: 'Receipt contains restricted control bytes or private data.',
+          traceId: traceId,
+        );
+      }
+    }
+    final String? qr = wire['public_merchant_qr_text'] as String?;
+    if (qr != null && qr.isNotEmpty) {
+      final bool isAllowedQr =
+          AppRuntimeFacade.validateLud16FormatStrict(qr) != null ||
+              _isAllowedPublicHttpsQr(qr);
+      if (!isAllowedQr || _hasReceiptControlOrPiiViolation(qr)) {
+        return FormattedEscposReceiptResult(
+          success: false,
+          errorCode: 'RECEIPT_PII_VIOLATION',
+          message: 'Receipt QR payload must be a public address or HTTPS URL.',
+          traceId: traceId,
+        );
+      }
+    }
+    final StringBuffer text = StringBuffer()
+      ..writeln(receipt.shopOrWalletLabel)
+      ..writeln(receipt.communityName)
+      ..writeln('--------------------------------')
+      ..writeln('Amount: ${formatGroupedInt(receipt.amountSats)} sats');
+    if (receipt.fiatMajorLabel != null &&
+        receipt.fiatMajorLabel!.isNotEmpty &&
+        receipt.fiatCurrency != null) {
+      text.writeln('Fiat: ${receipt.fiatMajorLabel} ${receipt.fiatCurrency}');
+    }
+    text
+      ..writeln('Method: ${receipt.paymentMethodLabel}')
+      ..writeln('Time: ${receipt.settledAtUtcBucket}')
+      ..writeln('Ref: ${receipt.receiptRefShort}')
+      ..writeln('--------------------------------')
+      ..writeln(receipt.thankYouLine);
+    final List<int> rawBytes = <int>[
+      0x1B, 0x40, // ESC @ initialize printer
+      ...utf8.encode(text.toString()),
+      0x0A, 0x0A, 0x0A, // feed
+      0x1D, 0x56, 0x01, // GS V 1 partial cut
+    ];
+    final Uint8List out = Uint8List.fromList(rawBytes);
+    return FormattedEscposReceiptResult(
+      success: true,
+      escposBytes: out,
+      byteLen: out.length,
+      message: 'Receipt formatted.',
+      traceId: traceId,
+    );
   }
 }

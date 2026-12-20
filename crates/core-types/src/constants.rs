@@ -15,8 +15,21 @@ pub const SPEND_PIN_MAX_FAILED_ATTEMPTS: u32 = 5;
 pub const SPEND_PIN_BACKOFF_SECONDS: [u64; 5] = [30, 60, 120, 300, 900];
 
 /// Quick-Zap PIN-less ceiling in sats (never bypasses L1 withdraw or anti-swap warnings).
+pub const DEFAULT_QUICK_ZAP_SATS: u64 = 21;
 pub const QUICK_ZAP_CAP_SATS: u64 = 1_000;
 pub const QUICK_ZAP_MAX_CONFIG_SATS: u64 = 5_000;
+
+/// Allowlisted per-user fiat display preferences (`ARCH-M2S3-001` §2.3).
+pub const ALLOWED_FIAT_PREFERENCES: &[&str] = &[
+    "KES",
+    "EUR",
+    "USD",
+    "TZS",
+    "UGX",
+    "BIF",
+    "PKR",
+    "SATS_ONLY",
+];
 
 /// Anti-double-spend payment windows (seconds).
 pub const PAYMENT_DUPLICATE_WINDOW_SECONDS: u64 = 120;
@@ -98,10 +111,13 @@ pub const REQUIRED_SUPPORTED_NIPS: &[u16] = &[
 /// Canonical NIP-11 circular economy profile version.
 pub const CIRCULAR_ECONOMY_PROFILE_VERSION: &str = "1.0";
 
-/// Human Operator Ramon Korpel's approved interim default shared fallback LNURL domain
-/// (`ADR-0006` §4.1) for communities without a custom domain yet, pending final Kijiji
-/// brand domain lock (always overridable per community via `NIP-11` / `PCA_LNURL_DOMAIN`).
+/// Canonical permanent Kijiji platform LNURL domain (`ADR-0006` §4.1 & §8 Amendment 1).
+/// Interim Staging/pilot domain `"rindingvijk.com"` — swapping to `<PENDING_FINAL_KIJIJI_DOMAIN>`
+/// requires editing ONLY this single line across the entire Rust, Relay, and Flutter workspace.
 pub const DEFAULT_FALLBACK_LNURL_DOMAIN: &str = "rindingvijk.com";
+
+/// Canonical platform LNURL domain alias pointing strictly to [`DEFAULT_FALLBACK_LNURL_DOMAIN`].
+pub const DEFAULT_PLATFORM_LNURL_DOMAIN: &str = DEFAULT_FALLBACK_LNURL_DOMAIN;
 
 /// Handle registration length bounds (`3..=32` lowercase ASCII `a-z0-9._-`).
 pub const HANDLE_MIN_LEN: usize = 3;

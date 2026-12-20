@@ -311,7 +311,7 @@ fn web_companion_runtime_enforces_dart_parity_and_forbids_seeds_and_nip04() {
     // Slice 3 Spark Wallet commands also strictly fail closed on Web Companion (`KeystoreUnavailable`)
     assert!(matches!(
         web_rt.execute_command(
-            RuntimeCommand::CreateReceiveInvoice { amount_sats: 1_000 },
+            RuntimeCommand::CreateReceiveInvoice { amount_sats: 1_000 , slot: ProfileSlot::Personal },
             "t-web-spark-recv",
         ),
         RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
@@ -326,6 +326,8 @@ fn web_companion_runtime_enforces_dart_parity_and_forbids_seeds_and_nip04() {
                 merchant_pubkey: None,
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-web-spark-send",
         ),
@@ -334,7 +336,7 @@ fn web_companion_runtime_enforces_dart_parity_and_forbids_seeds_and_nip04() {
     assert!(matches!(
         web_rt.execute_command(
             RuntimeCommand::ReconcilePendingPayment {
-                idempotency_key: "idem-web-rec".to_string(),
+                idempotency_key: "idem-web-rec".to_string(), slot: ProfileSlot::Personal,
             },
             "t-web-spark-rec",
         ),
@@ -379,7 +381,7 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
     // 2. Decision A2 blocks CreateReceiveInvoice, ExecuteSendPayment, ReconcilePendingPayment & incoming credit
     assert!(matches!(
         rt.execute_command(
-            RuntimeCommand::CreateReceiveInvoice { amount_sats: 2_500 },
+            RuntimeCommand::CreateReceiveInvoice { amount_sats: 2_500 , slot: ProfileSlot::Personal },
             "t-s3-a2-recv",
         ),
         RuntimeCommandResponse::Err { error }
@@ -395,6 +397,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 merchant_pubkey: None,
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-s3-a2-send",
         ),
@@ -403,7 +407,7 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
     assert!(matches!(
         rt.execute_command(
             RuntimeCommand::ReconcilePendingPayment {
-                idempotency_key: "idem-a2".to_string(),
+                idempotency_key: "idem-a2".to_string(), slot: ProfileSlot::Personal,
             },
             "t-s3-a2-rec",
         ),
@@ -429,7 +433,7 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
     assert_eq!(active, WalletBackupState::Active);
 
     // 4. CreateReceiveInvoice succeeds and returns deterministic mainnet BOLT11 invoice
-    let create_cmd = RuntimeCommand::CreateReceiveInvoice { amount_sats: 4_200 };
+    let create_cmd = RuntimeCommand::CreateReceiveInvoice { amount_sats: 4_200 , slot: ProfileSlot::Personal };
     let cmd_json = serde_json::to_string(&create_cmd).unwrap();
     assert_eq!(
         serde_json::from_str::<RuntimeCommand>(&cmd_json).unwrap(),
@@ -460,6 +464,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 merchant_pubkey: None,
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-s3-send-nopin",
         ),
@@ -485,6 +491,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
         merchant_pubkey: None,
         confirmed_target_sha256: None,
         relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
     };
     let send_dbg = format!("{send_cmd:?}");
     assert!(send_dbg.contains("<REDACTED_TARGET>"));
@@ -520,6 +528,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 merchant_pubkey: None,
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-s3-dup",
         ),
@@ -538,6 +548,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
             merchant_pubkey: None,
             confirmed_target_sha256: None,
             relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
         },
         "t-s3-replay",
     );
@@ -557,6 +569,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 merchant_pubkey: None,
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-s3-pend-spark",
         ),
@@ -572,6 +586,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 merchant_pubkey: None,
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-s3-pend-l1",
         ),
@@ -580,7 +596,7 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
     assert!(matches!(
         rt.execute_command(
             RuntimeCommand::ReconcilePendingPayment {
-                idempotency_key: "idem-unknown-key".to_string(),
+                idempotency_key: "idem-unknown-key".to_string(), slot: ProfileSlot::Personal,
             },
             "t-s3-rec-unknown",
         ),
@@ -600,6 +616,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 merchant_pubkey: None,
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-s3-http",
         ),
@@ -615,6 +633,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 merchant_pubkey: None,
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-s3-dust",
         ),
@@ -642,6 +662,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 merchant_pubkey: None,
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-s3-post-wipe",
         ),
@@ -689,6 +711,8 @@ fn spark_wallet_test_harness_pending_settlement_mode_and_reconcile_parity() {
             merchant_pubkey: None,
             confirmed_target_sha256: None,
             relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
         },
         "t-pend-send-1",
     );
@@ -703,7 +727,7 @@ fn spark_wallet_test_harness_pending_settlement_mode_and_reconcile_parity() {
 
     let r1 = rt.execute_command(
         RuntimeCommand::ReconcilePendingPayment {
-            idempotency_key: "idem-pend-settle".to_string(),
+            idempotency_key: "idem-pend-settle".to_string(), slot: ProfileSlot::Personal,
         },
         "t-pend-rec-1",
     );
@@ -718,7 +742,7 @@ fn spark_wallet_test_harness_pending_settlement_mode_and_reconcile_parity() {
     // Idempotent second reconcile does not double-debit
     let r2 = rt.execute_command(
         RuntimeCommand::ReconcilePendingPayment {
-            idempotency_key: "idem-pend-settle".to_string(),
+            idempotency_key: "idem-pend-settle".to_string(), slot: ProfileSlot::Personal,
         },
         "t-pend-rec-2",
     );
@@ -736,6 +760,8 @@ fn spark_wallet_test_harness_pending_settlement_mode_and_reconcile_parity() {
             merchant_pubkey: None,
             confirmed_target_sha256: None,
             relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
         },
         "t-pend-fail-send",
     );
@@ -745,7 +771,7 @@ fn spark_wallet_test_harness_pending_settlement_mode_and_reconcile_parity() {
 
     let rf = rt.execute_command(
         RuntimeCommand::ReconcilePendingPayment {
-            idempotency_key: "idem-pend-fail".to_string(),
+            idempotency_key: "idem-pend-fail".to_string(), slot: ProfileSlot::Personal,
         },
         "t-pend-fail-rec",
     );
@@ -1119,6 +1145,8 @@ fn slice4_backup_quiz_indices_nip49_townsquare_signing_merchant_pos_and_redactio
                 merchant_pubkey: None,
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-s4-b58-ok",
         ),
@@ -1134,6 +1162,8 @@ fn slice4_backup_quiz_indices_nip49_townsquare_signing_merchant_pos_and_redactio
                 merchant_pubkey: None,
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-s4-b58-testnet",
         ),
@@ -2520,6 +2550,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-as-1",
         ),
@@ -2540,6 +2572,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-as-2",
         ),
@@ -2548,7 +2582,7 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
 
     // 3. Ephemeral BOLT11 invoice with recent relay_ts warns WITHOUT overwriting `merchant_payout_pins[merchant_pk]`!
     let bolt11_inv = match rt.execute_command(
-        RuntimeCommand::CreateReceiveInvoice { amount_sats: 1_200 },
+        RuntimeCommand::CreateReceiveInvoice { amount_sats: 1_200 , slot: ProfileSlot::Personal },
         "t-as-inv",
     ) {
         RuntimeCommandResponse::Ok { message } => message,
@@ -2567,6 +2601,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
             merchant_pubkey: Some(merchant_pk.clone()),
             confirmed_target_sha256: None,
             relay_payout_target_updated_at_unix: Some(clock.now_unix() - 60),
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
         },
         "t-as-b11-warn",
     ) {
@@ -2591,6 +2627,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: Some(b11_hash),
                 relay_payout_target_updated_at_unix: Some(clock.now_unix() - 60),
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-as-b11-ok",
         ),
@@ -2616,6 +2654,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 merchant_pubkey: None,
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: Some(clock.now_unix() - 10),
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-as-none-pk",
         ),
@@ -2633,6 +2673,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 merchant_pubkey: Some("not-hex64".to_string()),
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-as-bad-pk",
         ),
@@ -2681,6 +2723,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
             merchant_pubkey: Some(merchant_pk.clone()),
             confirmed_target_sha256: None,
             relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
         },
         "t-as-swap-blk",
     ) {
@@ -2708,6 +2752,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: Some(swap_hash.clone()),
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-as-toctou",
         ),
@@ -2725,6 +2771,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: Some(swap_hash.clone()),
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-as-swap-ok",
         ),
@@ -2743,6 +2791,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: Some(swap_hash),
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-as-swap-replay",
         ),
@@ -2771,6 +2821,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-as-post-72h",
         ),
@@ -2790,6 +2842,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
             merchant_pubkey: Some(merchant_pk.clone()),
             confirmed_target_sha256: None,
             relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
         },
         "t-as-corrupt-1",
     ) {
@@ -2814,6 +2868,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: Some(heal_hash),
                 relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
             },
             "t-as-corrupt-heal",
         ),
@@ -3102,6 +3158,8 @@ mod m21_native_storage_suite {
                         merchant_pubkey: Some(merchant_pk.clone()),
                         confirmed_target_sha256: None,
                         relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
                     },
                     "t-m21-01-pay",
                 ),
@@ -3224,6 +3282,8 @@ mod m21_native_storage_suite {
                     merchant_pubkey: Some(merchant_pk),
                     confirmed_target_sha256: None,
                     relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
                 },
                 "t-m21-01-swap",
             ),
@@ -3357,6 +3417,8 @@ mod m21_native_storage_suite {
                     merchant_pubkey: Some("c".repeat(64)),
                     confirmed_target_sha256: None,
                     relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
                 },
                 "t-m21-02-pay",
             ),
