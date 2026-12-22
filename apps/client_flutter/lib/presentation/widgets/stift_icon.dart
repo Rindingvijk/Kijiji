@@ -1,6 +1,6 @@
 /// Canonical Kijiji hand-drawn "stift" (marker) icon widget (`docs/design/DESIGN.md`).
 ///
-/// Renders filled vector shapes from the 48×48 `moodboard/icons/svg-stift/` canon
+/// Renders filled vector shapes from the 48×48 `design/icons/svg-stift/` canon
 /// directly onto a Flutter [Canvas] with zero external package dependencies and
 /// synchronous frame-1 painting (lazy per-icon [Path] decoding + caching).
 

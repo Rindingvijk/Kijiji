@@ -1,5 +1,5 @@
 /// Verification suite for Step 1 — Canonical Kijiji Hand-Drawn Stift Icon Set
-/// (`docs/design/DESIGN.md` §1.B + `moodboard/icons/svg-stift/*.svg`).
+/// (`docs/design/DESIGN.md` §1.B + `design/icons/svg-stift/*.svg`).
 
 import 'dart:io' show Directory, File, FileSystemEntity;
 

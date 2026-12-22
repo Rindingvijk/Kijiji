@@ -1,6 +1,6 @@
 /// Canonical Kijiji hand-drawn "stift" (marker) icon vector registry.
 ///
-/// Generated deterministically from `moodboard/icons/svg-stift/*.svg` (48x48 grid,
+/// Generated deterministically from `design/icons/svg-stift/*.svg` (48x48 grid,
 /// `fill="currentColor"`, `fill-rule="nonzero"`, lossless 0.1px coordinate encoding).
 /// Zero external dependencies (`dart:convert` + `dart:typed_data` + `dart:ui` only);
 /// `DAG-03` & `NEG-19` compliant.
@@ -229,7 +229,7 @@ enum StiftIconId {
 
   const StiftIconId(this.svgName, this.encodedGeometry);
 
-  /// Canonical kebab-case SVG basename (matching `moodboard/icons/svg-stift/<svgName>.svg`).
+  /// Canonical kebab-case SVG basename (matching `design/icons/svg-stift/<svgName>.svg`).
   final String svgName;
 
   /// Lossless compact binary geometry payload (base64, 48x48 viewBox, 0.1px precision).

@@ -1,0 +1,16 @@
+﻿# Catalog groups: "<Group title>: icon-name icon-name ..."  (order = display order)
+Navigatiebalk (tabs): house market-stall graduation-cap megaphone wrench bitcoin gear
+Merk & Nostr: kijiji-k ostrich ostrich-head ostrich-running
+Navigatie & acties: arrow-left arrow-right arrow-up arrow-down chevron-left chevron-right chevron-up chevron-down close plus check search more menu grid list edit compose trash copy refresh sync filter link external-link expand collapse swap-horiz send share upload download login logout translate hash radio-off radio-checked
+Wallet, betalen & kassa: wallet bolt coins qr-code qr-scan key swap padlock fingerprint history receipt calculator piggy-bank percent trending-up shopping-cart shopping-bag package camera pos display banknote dialpad backspace
+Sociaal & reacties: chat-bubble reply repost bookmark bookmark-check heart star thumbs-up smile pin mail bell volume volume-off block flag calendar calendar-check tag image add-photo verified newspaper handshake
+Mensen & rollen: person people person-plus contacts id-card user-shield crown chief tourist chef-hat mother baby pacifier baby-bottle stroller
+Boodschappen & eten: groceries basket bread cheese milk egg sugar salt flour-sack maize banana apple carrot lemon pepper mushroom fish meat soup cutlery coffee
+Classroom & leren: book chalkboard file clipboard-check checklist quiz help-circle lock-open headphones microphone play pause rewind-15 forward-15 paperclip fork
+Beloningen: gift trophy medal certificate
+Workshop & AI: robot sparkle lightbulb hammer video map relay sprout palette gavel scissors needle-thread shirt
+Huis, apparaten & energie: home-heart tv antenna radio laptop mouse printer fridge bed plug droplet flame signal-low battery-low
+Vervoer: bike motorbike bus car truck tractor
+Gezondheid, natuur & vrije tijd: pill first-aid stethoscope tree paw music football
+Status & veiligheid: shield shield-alert lock-pending check-circle alert-circle info warning eye eye-off clock hourglass wifi-off cloud-off location-off link-off
+Weer & plaats: sun cloud-sun cloud rain storm moon compass globe location city

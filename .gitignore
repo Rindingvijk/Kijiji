@@ -27,6 +27,8 @@ mcp_config.json
 
 # Local design/reference scratch (never commit)
 moodboard/
+design/_moodboard/
+design/app-icon/export/
 
 # OS / Editor clutter
 .DS_Store

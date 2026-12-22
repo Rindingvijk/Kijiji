@@ -14,6 +14,7 @@ class KijijiTokens {
   static const Color surfaceEspressoElevated = Color(0xFF33251F);
   static const Color surfacePaper = Color(0xFFF7F1E8);
   static const Color surfaceCardWhite = Color(0xFFFFFFFF);
+  static const Color brandMustard = Color(0xFFE5B22D);
   static const Color surfaceSunGold = Color(0xFFF9C53D);
   static const Color surfaceEditorialTint = Color(0xFFFDFBF7);
   static const Color surfaceCappuccino = Color(0xFFE2D2BE);

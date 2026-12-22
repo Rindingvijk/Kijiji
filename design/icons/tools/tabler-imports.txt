@@ -1,0 +1,73 @@
+# our-name = tabler-outline-name   (https://tabler.io/icons — MIT)
+# Only for icons we have not hand-drawn. Hand-drawn files in svg-lijn/ are never overwritten.
+
+# Mensen & rollen
+chef-hat = chef-hat
+baby-bottle = baby-bottle
+stroller = baby-carriage
+
+# Boodschappen & eten
+basket = basket
+bread = bread
+cheese = cheese
+milk = milk
+egg = egg
+salt = salt
+apple = apple
+carrot = carrot
+lemon = lemon
+pepper = pepper
+mushroom = mushroom
+fish = fish
+meat = meat
+soup = bowl-spoon
+cutlery = tools-kitchen-2
+
+# Huis, apparaten & energie
+home-heart = home-heart
+tv = device-tv
+antenna = antenna
+radio = radio
+laptop = device-laptop
+mouse = mouse
+printer = printer
+fridge = fridge
+bed = bed
+plug = plug
+droplet = droplet
+flame = flame
+
+# Vervoer
+bike = bike
+motorbike = motorbike
+bus = bus
+car = car
+truck = truck
+tractor = tractor
+
+# Werk, ambacht & samenleving
+palette = palette
+gavel = gavel
+handshake = heart-handshake
+scissors = scissors
+needle-thread = needle-thread
+shirt = shirt
+
+# Gezondheid, natuur & vrije tijd
+pill = pill
+first-aid = first-aid-kit
+stethoscope = stethoscope
+tree = tree
+paw = paw
+music = music
+football = ball-football
+
+# App-specifieke UI-aanvullingen (Flutter presentatielaag)
+arrow-right = arrow-right
+collapse = arrows-minimize
+swap-horiz = arrows-left-right
+shield-alert = shield-exclamation
+lock-pending = lock-pause
+radio-checked = circle-dot
+radio-off = circle
+bookmark-check = bookmark-check

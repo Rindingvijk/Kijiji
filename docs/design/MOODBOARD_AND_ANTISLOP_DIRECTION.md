@@ -7,7 +7,7 @@
 
 ## 1. Moodboard DNA Extraction
 
-Distilled from all 9 curated visual references in `moodboard/App design/` to break permanently from generic SaaS card stacks into warm, tactile, editorial community craft.
+Distilled from all 9 curated visual references in `design/_moodboard/app-design/` to break permanently from generic SaaS card stacks into warm, tactile, editorial community craft.
 
 ### 1.1 Reference-to-Pattern Matrix
 

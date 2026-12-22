@@ -141,6 +141,9 @@ const TIER_1_EXPLICIT_GLOBS = [
   "infra/start9/**",
   "infra/umbrel/**",
   "docs-site/scripts/**",
+  "design/tools/**",
+  "design/**/tools/**",
+  "design/**/*.{ps1,psm1,psd1,js,mjs,cjs,sh,bash,bat,cmd,py}",
   "docs/security/**",
   "docs/adr/ADR-*.md",
 ];
@@ -172,6 +175,8 @@ const TIER_2_GLOBS = [
 const TIER_3_GLOBS = [
   "apps/client_flutter/lib/presentation/**",
   "apps/client_flutter/l10n/**",
+  "apps/client_flutter/assets/**",
+  "design/**",
   "tests/fixtures/**",
   "docs/design/**",
   "docs/qa/**",

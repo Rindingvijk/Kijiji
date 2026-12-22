@@ -1,10 +1,11 @@
-# Kijiji — Official Design System (`DESIGN.md` v2.1)
+# Kijiji — Official Design System (`DESIGN.md` v2.2)
 
-> **Status:** Living Master-Shell Design Standard (v2.1 — Neutral Kijiji Platform + Milestone 2 Surfaces)  
+> **Status:** Living Master-Shell Design Standard (v2.2 — Neutral Kijiji Platform, Canonical `design/` Source & Cross-Surface Contract)  
 > **Platform Identity:** **Kijiji** (`org.kijiji.community` — Neutral, multi-community circular-economy platform via Nostr Relays; *Bitcoin Babies · Kimbo, Ruiru* is Community #1)  
-> **Logo Asset (canonical, only):** `moodboard/Logo/kijiji_combined_v2.jpeg` — hand-lettered lowercase "kijiji" wordmark with doodle crown (sprout, house with chimney smoke, smiley, Bitcoin coin, graduation cap) in bold `#1E1512` marker ink on a white die-cut sticker, on Kijiji Mustard (`#E5B22D`). Never redraw, recolor, or replace it with a generic emblem.  
-> **Icon Set (canonical — Single Source of Truth):** Hand-drawn **"stift" (marker) icons** — `moodboard/icons/svg-stift/*.svg` (216 canonical filled vector shapes, variable stroke ~2.6–4.6 on a 48×48 grid, tapered ends, slight hand wobble, `fill="currentColor"`). `svg-lijn/` is a fallback only. See **§1.B (Icon Source-of-Truth & Codegen Contract)** below for the mandatory Flutter & Web pipeline.  
-> **Core Principle:** Every screen shares **one exact App Shell** (Adaptive Espresso Header + Borderless Card Grammar + 7-Tab Floating Cappuccino Dock). Zero per-screen style drift, zero black card outlines, zero emoji action bars, zero AI-slop. *(Note: Typography and custom icon refinements are actively explored in Stitch before syncing back to `apps/client_flutter`.)*
+> **Logo Asset (canonical, only):** `design/logo/kijiji_combined_v2.jpeg` (plus vector trace `design/logo/k-trace.json` & app export `design/logo/kijiji_logo.png`) — hand-lettered lowercase "kijiji" wordmark with doodle crown (sprout, house with chimney smoke, smiley, Bitcoin coin, graduation cap) in bold `#1E1512` marker ink on a white die-cut sticker, on Kijiji Mustard (`#E5B22D`). Never redraw, recolor, or replace it with a generic emblem.  
+> **Icon Set (canonical — Single Source of Truth):** Hand-drawn **"stift" (marker) icons** — `design/icons/svg-stift/*.svg` (**220 canonical filled vector shapes**, incl. `kijiji-k`, `ostrich`, `ostrich-head`, `ostrich-running`; variable stroke ~2.6–4.6 on a 48×48 grid, tapered ends, slight hand wobble, `fill="currentColor"`). `design/icons/svg-lijn/` is the editable line source; `design/icons/tools/export-flutter.ps1` generates Flutter vectors; `design/icons/tools/LICENSE-tabler-icons.txt` (MIT) is preserved in Git. See **§1.B** & **§5**.  
+> **Design Tokens & Visual Assets:** `design/tokens.json` → `design/tools/build-tokens.ps1` → `design/tokens.css` (`:root --kijiji-*`, synced with `apps/client_flutter/lib/presentation/theme.dart`). Canonical stickers & illustrations live in `design/stickers/` & `design/illustrations/` (Flutter runtime bundle: `apps/client_flutter/assets/{branding,illustrations,stickers}/`); raw scratch/style/watermarks live strictly in gitignored `design/_moodboard/` (never committed).  
+> **Core Principle:** Every surface shares **one unified Kijiji visual grammar** (Warm Paper + Borderless White Cards + Deep Espresso anchors + Kijiji Mustard & Bitcoin Orange highlights; App uses Adaptive Espresso Header + 7-Tab Floating Cappuccino Dock). Zero per-screen style drift, zero black card outlines, zero emoji action bars, zero AI-slop.
 
 ---
 
@@ -28,7 +29,7 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
 
 ### B. Unified 7-Tab Floating Cappuccino Dock (`#E2D2BE`)
 - **Container:** Detached rounded pill capsule (`h-16`, `rounded-full`, `bg-[#E2D2BE]`), **ZERO black outline**, soft warm shadow (`0 8px 24px rgba(30,21,18,0.14)`), inset `12px` left/right and `18px` bottom (`366px` wide inside `390px` viewport; scales cleanly down to `320×640` with `0px` horizontal overflow).
-- **Fixed 7-Tab Order & Hand-Drawn Stift Icons (`moodboard/icons/svg-stift/`, `fill="currentColor"`):**
+- **Fixed 7-Tab Order & Hand-Drawn Stift Icons (`design/icons/svg-stift/`, `fill="currentColor"`):**
   1. **Home** — `house.svg`
   2. **Market** — `market-stall.svg`
   3. **Classroom** — `graduation-cap.svg`
@@ -38,10 +39,10 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
   7. **Settings** — `gear.svg`
   - **Utility glyphs:** Notifications → `bell.svg`, QR scan / photo → `camera.svg`, Backup / security / locked states → `padlock.svg`.
   - **Icon Source-of-Truth & Codegen Contract (Mandatory Across All UIs):**
-    - **Single Source of Truth:** `moodboard/icons/svg-stift/*.svg` (currently 216 canonical glyphs, 48×48 viewBox, `fill="currentColor"`). Whenever a new UI icon is needed, author or update the SVG in `moodboard/icons/svg-stift/` first; never hand-code one-off vector painters or pull in third-party icon fonts.
-    - **Flutter Generation Pipeline:** Run `moodboard/icons/tools/export-flutter.ps1` to regenerate `apps/client_flutter/lib/presentation/widgets/stift_icons_data.dart` (pure Dart binary path registry, zero additional `pubspec.yaml` dependencies).
+    - **Single Source of Truth:** `design/icons/svg-stift/*.svg` (**220 canonical filled vector shapes**, incl. `kijiji-k`, `ostrich`, `ostrich-head`, `ostrich-running`; 48×48 viewBox, `fill="currentColor"`, per-`<path>` layers). Author or edit raw strokes in `design/icons/svg-lijn/` first, build into `design/icons/svg-stift/`, and retain `design/icons/tools/LICENSE-tabler-icons.txt` (MIT) in Git. Never hand-code one-off vector painters or pull in third-party icon fonts.
+    - **Flutter Generation Pipeline:** Run `design/icons/tools/export-flutter.ps1` to regenerate `apps/client_flutter/lib/presentation/widgets/stift_icons_data.dart` (pure Dart binary path registry, zero additional `pubspec.yaml` dependencies).
     - **Flutter Usage & CI Guard:** Every icon in `apps/client_flutter/lib/presentation/**` MUST use `KijijiStiftIcon(StiftIconId.<name>)`. `Icons.*`, `CupertinoIcons.*`, and retired legacy painters (`HandsawIcon`, `RainCloudIcon`) are strictly forbidden and automatically blocked by `apps/client_flutter/test/stift_icon_set_test.dart`.
-    - **Web & Admin Dashboard Alignment (`apps/admin_web` *(planned Milestone 3)* / landing):** Web surfaces MUST render icons from the exact same `moodboard/icons/svg-stift/*.svg` canon (48×48 `fill="currentColor"` via safe DOM `createElementNS`, never `innerHTML` injection) and mirror canonical tab/semantic icon assignments (including Workshop → `wrench.svg`).
+    - **Web & Admin Dashboard Alignment (`/admin/` & Website):** Web surfaces MUST render icons from the exact same `design/icons/svg-stift/*.svg` canon (48×48 `fill="currentColor"`, strictly via safe DOM `createElementNS` or external `<img src>` with zero `innerHTML` per `ADR-0006` §4.3) and mirror canonical tab/semantic icon assignments (including Workshop → `wrench.svg`).
 - **Strict Icon Color Invariant:**
   - **Inactive tabs:** `#261A16` stift icon (`24px`).
   - **Active tab:** Circular `#F7931A` Bitcoin-Orange medallion (`48×48px`, rising `-16px` above the top rim with subtle drop shadow) containing a **`#1E1512` Deep Espresso stift icon (`26px`)**. **NEVER white on orange!**
@@ -53,6 +54,8 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
 
 ## 2. Borderless Surface, Ink & WCAG 2.1 AA/AAA Token Grammar
 
+> **Token Source of Truth:** `design/tokens.json` → `design/tools/build-tokens.ps1` → `design/tokens.css` (`:root --kijiji-*` custom properties for `/admin/` & Website), kept in lockstep with `KijijiTokens` in `apps/client_flutter/lib/presentation/theme.dart`.
+
 **ZERO hard black borders on any card, tile, or dock.** Hierarchy comes cleanly from surface contrast, consistent **`22px` card radius** (`28px` top sheet radius), generous spacing, `>= 48×48px` touch targets, and subtle warm elevation (`0 2px 10px rgba(30,21,18,0.05)`).
 
 | Token | Hex | Usage & Contrast Rules |
@@ -61,7 +64,7 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
 | `surfaceEspressoElevated` | `#33251F` | Secondary buttons & inputs inside Espresso headers |
 | `surfacePaper` | `#F7F1E8` | Main app canvas (Warm Daylight Paper) & `inkOnEspresso` |
 | `surfaceCardWhite` | `#FFFFFF` | All standard rounded cards & QR quiet zone (`>= 16px` padding, `#1E1512` modules) |
-| `brandMustard` | `#E5B22D` | **Kijiji brand canvas** sampled from the logo & sticker moodboard — landing page hero/feature bands, logo backdrop, splash screen. `#1E1512` ink only (~9:1 AAA). |
+| `brandMustard` | `#E5B22D` | **Kijiji brand canvas** sampled from `design/logo/` & `design/stickers/` — landing page hero/feature bands, logo backdrop, splash screen. `#1E1512` ink only (9.2:1 AAA). |
 | `surfaceSunGold` | `#F9C53D` | Accent tiles (`My Shop · POS`, `Backup`, `Visitor` banner, `Paid` celebration, `Builder` stamps) + **Landing Page Hero/Highlight canvas** |
 | `surfaceEditorialTint` | `#FDFBF7` | Subtle matte backgrounds behind editorial thumbnails & long-form excerpts |
 | `surfaceCappuccino` | `#E2D2BE` | Floating 7-tab navigation capsule & secondary/provenance pills (`View only`) |
@@ -72,7 +75,7 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
 | `statusDanger` | `#C62828` | Error banners & `<= 15 s` critical QR countdown on `#FDECEC` (`statusDangerTint`) |
 | `inkSecondary` / `inkMuted` | `#5D4B43` / `#7D6B62` | Supporting labels & timestamps on light surfaces |
 
-> **WCAG Hard Rule:** **NEVER** place `#FFFFFF` text or icons on `surfaceSunGold` (`#F9C53D`, 1.6:1 FAIL) or `accentBitcoin` (`#F7931A`, 2.3:1 FAIL). Always use `inkPrimary` (`#1E1512`, 11.2:1 / 7.8:1 AAA).
+> **WCAG Hard Rule:** **NEVER** place `#FFFFFF` text or icons on `brandMustard` (`#E5B22D`, ~2.0:1 FAIL), `surfaceSunGold` (`#F9C53D`, 1.6:1 FAIL), or `accentBitcoin` (`#F7931A`, 2.3:1 FAIL). Always use `inkPrimary` (`#1E1512`, 9.2:1 / 11.2:1 / 7.8:1 AAA).
 
 ---
 
@@ -88,7 +91,8 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
 
 ## 4. Illustration, Die-Cut Sticker & Web Marketing System
 
-- **Die-Cut Vinyl Stickers (`moodboard/style/` → `apps/client_flutter/assets/stickers/`):**
+- **Die-Cut Vinyl Stickers & Illustrations (`design/stickers/` & `design/illustrations/` → runtime Flutter bundle `apps/client_flutter/assets/{branding,illustrations,stickers}/`):**
+  - **Git Hygiene Boundary:** Only curated, license-clean Kijiji artwork lives in Git under `design/`. Raw scratch renders, external style inspiration, and watermarked references live strictly in gitignored `design/_moodboard/` and are **never** committed.
   - **Style:** Loose, confident hand-drawn `#1E1512` marker linework (slightly wobbly, sketchbook feel), `#FFFFFF` and mustard/gold (`#E5B22D` → `#F9C53D`) fills with light hatching and dashed stitch details, doodle sparkles and motion lines, wrapped in a thick `#FFFFFF` die-cut sticker margin with a soft offset shadow.
   - **App Empty-State Mapping:**
     - *Notifications Empty* → `Gemini_Generated_Image11` | *DMs Empty* → `Gemini_Generated_Image4`
@@ -98,5 +102,22 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
     - *Classroom Empty* → `Image3` | *Workshop Empty* → `Image2` | *Contacts Empty* → `Image10`
     - *Settings* → `Image12` | *Future Spaces* → `Image6` (Garden), `Image7` (Kitchen Café), `Image9` (Tool Library)
 - **Sticker Labels & Badges:** Labels, callouts, and section eyebrows are mini die-cut stickers — `#FFFFFF` fill, `#1E1512` hand-drawn marker outline, thick white sticker margin, slight rotation (±2–4°), and a hard offset shadow (`3px 4px 0 rgba(120,80,0,.35)`). Never glassmorphism, gradients, neon, or 3D renders.
-- **Web / Landing Page Visual Direction:** Bold, scroll-driven, poster-like layout anchored by **full-bleed `#E5B22D` Kijiji Mustard** bands (matching the logo/sticker backgrounds), `#1E1512` Espresso contrast sections, `#F7F1E8` Warm Paper breathing room, `#F7931A` Bitcoin Orange CTAs (`#1E1512` ink). Every section is triggered by a large hand-drawn die-cut sticker illustration (from `moodboard/style/`), hand-drawn stift icons, sticker labels, and doodle accents (sparkles, motion lines, chimney smoke swirls), alongside real app mockups.
+- **Web / Landing Page Visual Direction:** Bold, scroll-driven, poster-like layout anchored by **full-bleed `#E5B22D` Kijiji Mustard** bands (matching the logo/sticker backgrounds), `#1E1512` Espresso contrast sections, `#F7F1E8` Warm Paper breathing room, `#F7931A` Bitcoin Orange CTAs (`#1E1512` ink). Every section is triggered by a large hand-drawn die-cut sticker illustration (from `design/stickers/` & `design/illustrations/`), hand-drawn stift icons, sticker labels, and doodle accents (sparkles, motion lines, chimney smoke swirls), alongside real app mockups.
 - **Typography:** `Public Sans` baseline with mandatory `tabular-nums` on all sats, fiat amounts, timers, and numbered recovery words; all pill CTA labels `whitespace-nowrap` on wide phones (`<= 2` lines on `320×640`).
+
+---
+
+## 5. Shared Look & Feel Contract (Flutter App, Admin Dashboard & Website)
+
+All three Kijiji surfaces share one canonical open-source asset and token tree (`design/`) so members, community stewards, and visitors experience one unmistakable brand without style drift.
+
+- **Single Token Source:** `design/tokens.json` is the sole canonical definition. Run `design/tools/build-tokens.ps1` to generate `design/tokens.css` (`:root --kijiji-*` CSS custom properties) for `/admin/` and the Website, and keep `KijijiTokens` in `apps/client_flutter/lib/presentation/theme.dart` synchronized with `design/tokens.json`.
+- **Single Icon Canon:** All three surfaces consume `design/icons/svg-stift/*.svg` (**220 glyphs**, 48×48 viewBox, `fill="currentColor"`, per-`<path>` layers; MIT attribution preserved in `design/icons/tools/LICENSE-tabler-icons.txt`). Never introduce third-party icon fonts or emoji UI controls. On `/admin/`, render SVGs strictly via safe DOM `createElementNS` or external `<img src>` with **zero `innerHTML`** per `ADR-0006` §4.3.
+- **Shared Visual Grammar & Contrast Invariants:**
+  - **Surfaces:** Warm Paper (`#F7F1E8`) canvas + White (`#FFFFFF`) borderless cards (`22px` radius, soft Espresso warm shadow `0 2px 10px rgba(30,21,18,0.05)`, **`0` hard black card borders**).
+  - **Brand & Action Anchors:** Deep Espresso (`#1E1512`) dark headers/navigation anchors, Kijiji Mustard (`#E5B22D`) & Sun-Gold (`#F9C53D`) brand/highlight moments, and Bitcoin Orange (`#F7931A`) primary CTAs.
+  - **Typography & Accessibility:** `Public Sans` + `tabular-nums` on numeric metrics, timestamps, and sats; pair every color status cue with text/icon labels, preserve keyboard focus rings and reduced-motion fallbacks (`DESIGN_AND_SAFETY_PRINCIPLES.md`), and enforce the **non-negotiable WCAG AAA rule**: **`#1E1512` Espresso ink ONLY on `#E5B22D`, `#F9C53D`, and `#F7931A` — NEVER `#FFFFFF`!**
+- **Channel-Specific Framing:**
+  - **Flutter App (`apps/client_flutter`):** 7-tab floating Cappuccino dock (`#E2D2BE`), Adaptive Espresso header (`#1E1512`), `28px` expandable sheets, runtime assets bundled under `apps/client_flutter/assets/{branding,illustrations,stickers}/`, and generated `stift_icons_data.dart`.
+  - **Self-Hosted Admin Dashboard (`/admin/`):** Same Deep Espresso (`#1E1512`) left/top navigation anchor + Warm Paper (`#F7F1E8`) workspace + borderless white `22px` cards powered directly by `design/tokens.css` and `design/icons/svg-stift/*.svg` — zero extra RAM overhead, zero external CDN fonts, strict `/admin/` CSP, and safe DOM-only icon rendering (`ADR-0006` §4.3).
+  - **Private Kijiji Website:** Syncs read-only from `design/` (`tokens.css`, `tokens.json`, `icons/svg-stift/`, `logo/`, `illustrations/`, `stickers/`, `app-icon/definitief/web/`) + `docs/design/DESIGN.md`; uses bold poster-like `#E5B22D` Mustard bands, die-cut vinyl stickers, and `#1E1512` Espresso contrast sections.

@@ -328,3 +328,62 @@ test("ADR-0006 Tier-1/2/3 path enforcement + NTFS case-variant precedence over T
     assert.equal(denied.decision, "deny", `Expected Default-Deny block under PCA_AUTONOMOUS_R3=1 for ${rel}`);
   }
 });
+
+test("Design architecture Tier-1 tools precedence over Tier-3 design/** & apps/client_flutter/assets/**", () => {
+  const autoEnv = { PCA_AUTONOMOUS_R3: "1" };
+
+  const designTier1ToolPaths = [
+    "design/tools/build-tokens.ps1",
+    "design/icons/tools/export-flutter.ps1",
+    "design/app-icon/tools/build.ps1",
+    "design/icons/tools/marker.js",
+    "DESIGN/ICONS/TOOLS/EXPORT-FLUTTER.PS1",
+    "DESIGN/TOOLS/BUILD-TOKENS.PS1",
+    // SEC-DES-01: executable scripts anywhere under Tier-3 design/** stay Explicit Tier-1
+    "design/pwn.ps1",
+    "DESIGN/PWN.PS1",
+    "design/scripts/run.mjs",
+    "design/icons/helper.SH",
+    "design/evil.PY",
+  ];
+
+  for (const rel of designTier1ToolPaths) {
+    const cls = classifyPath(rel);
+    assert.equal(cls.tier, 1, `Expected Tier 1 for ${rel}, got Tier ${cls.tier} (${cls.reason})`);
+    assert.match(
+      cls.reason,
+      /^Explicit Tier-1 immutable path:/,
+      `Expected Explicit Tier-1 classification (preceding Tier-3 design/**) for ${rel}, got: ${cls.reason}`
+    );
+
+    const denied = evaluateHookPayload(
+      {
+        hookEventName: "PreToolUse",
+        workspacePaths: [ROOT],
+        toolCall: {
+          name: "edit_file",
+          args: { Path: `${ROOT}/${rel}`, Replacement: "// blocked" },
+        },
+      },
+      autoEnv
+    );
+    assert.equal(denied.decision, "deny", `Expected deny under PCA_AUTONOMOUS_R3=1 for ${rel}`);
+    assert.match(denied.reason, /Explicit Tier-1 immutable path:/);
+  }
+
+  const designTier3AssetPaths = [
+    "design/README.md",
+    "design/tokens.json",
+    "design/tokens.css",
+    "design/icons/svg-stift/kijiji-k.svg",
+    "design/logo/k-trace.json",
+    "design/stickers/welcome_village.png",
+    "apps/client_flutter/assets/stickers/welcome_village.png",
+    "apps/client_flutter/assets/branding/kijiji_logo.png",
+  ];
+
+  for (const rel of designTier3AssetPaths) {
+    const cls = classifyPath(rel);
+    assert.equal(cls.tier, 3, `Expected Tier 3 for ${rel}, got Tier ${cls.tier} (${cls.reason})`);
+  }
+});
