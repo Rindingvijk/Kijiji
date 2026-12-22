@@ -13,8 +13,15 @@ import 'package:project_communty_app/presentation/widgets/stift_icon.dart';
 
 void main() {
   group('Canonical Kijiji Stift Icon Set (Zero-Dependency Registry)', () {
-    test('All 216 canonical stift icons decode cleanly inside 48x48 bounds and round-trip by svgName', () {
-      expect(StiftIconId.values.length, greaterThanOrEqualTo(216));
+    test('All 220 canonical stift icons decode cleanly inside 48x48 bounds and round-trip by svgName', () {
+      expect(StiftIconId.values.length, greaterThanOrEqualTo(220));
+      expect(StiftIconId.fromSvgName('kijiji-k'), StiftIconId.kijijiK);
+      expect(StiftIconId.fromSvgName('ostrich'), StiftIconId.ostrich);
+      expect(StiftIconId.fromSvgName('ostrich-head'), StiftIconId.ostrichHead);
+      expect(
+        StiftIconId.fromSvgName('ostrich-running'),
+        StiftIconId.ostrichRunning,
+      );
 
       final Set<String> seenSvgNames = <String>{};
       for (final StiftIconId id in StiftIconId.values) {
