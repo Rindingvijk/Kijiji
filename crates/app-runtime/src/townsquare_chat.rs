@@ -9,10 +9,16 @@
 //! - Encrypted SQLite persistence under `NS_APP_STATE` (`townsquare_chat_v1`) and clean reset on `LockAndWipeSession` & community switch.
 
 use super::{
-    outbox::MAX_FEED_EVENTS_IN_RAM, security::NS_APP_STATE, sign_ephemeral_nostr_event, stamp_trace,
-    validate_pinned_community_blossom_url, zeroize_envelope, AppRuntime,
-    APP_STATE_KEY_TOWNSQUARE_CHAT, MAX_CHANNEL_H_LEN, MAX_PRIVATE_DM_BYTES,
-    MAX_TOWNSQUARE_POST_BYTES,
+    network::{read_bounded_staged_file, validate_staged_file_path, StagingFileCleanupGuard},
+    outbox::MAX_FEED_EVENTS_IN_RAM,
+    security::NS_APP_STATE,
+    sign_ephemeral_nostr_event, stamp_trace, validate_pinned_community_blossom_url,
+    zeroize_envelope, AppRuntime, APP_STATE_KEY_TOWNSQUARE_CHAT, MAX_CHANNEL_H_LEN,
+    MAX_PRIVATE_DM_BYTES, MAX_TOWNSQUARE_POST_BYTES,
+};
+use adapter_blossom_security::strip_image_metadata_strict;
+use adapter_relay_sync::http_client::{
+    validate_http_header_value_strict, PUBLIC_BLOSSOM_IMAGE_MAX_BYTES,
 };
 use core_protocol_engine::{
     channel_acl::{
@@ -26,9 +32,10 @@ use core_protocol_engine::{
     directory_and_gps::enforce_zero_gps_on_event,
     handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64},
     scope_firewall::{
-        validate_outbound_scope, validate_repost_scope, KIND_DELETION, KIND_NIP29_CHAT_MESSAGE,
-        KIND_REPOST,
+        validate_outbound_scope, validate_reaction_scope, validate_repost_scope, KIND_DELETION,
+        KIND_NIP29_CHAT_MESSAGE, KIND_REACTION, KIND_REPOST,
     },
+    ssrf::{is_valid_public_fqdn, REQUIRED_HTTPS_PORT},
 };
 use core_redaction::contains_gps_pattern;
 use core_types::{
@@ -39,6 +46,8 @@ use core_types::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use zeroize::Zeroize;
 
 const MAX_REPLIES_PER_POST: usize = 256;
@@ -53,6 +62,43 @@ const MAX_GROUP_NAME_CHARS: usize = 64;
 const MAX_GROUP_DESCRIPTION_CHARS: usize = 280;
 const MAX_ENTITY_ID_CHARS: usize = 128;
 const MAX_PREVIEW_CHARS: usize = 80;
+const MAX_PUBLIC_IMAGE_URL_LEN: usize = 2_048;
+
+/// Default user-configurable `BUD-03` Public Blossom Server for `PublicInternational` media uploads (`ADR-0006` §10.6 #5).
+pub const DEFAULT_PUBLIC_BLOSSOM_SERVER_URL: &str = "https://blossom.primal.net";
+
+fn default_public_blossom_server_url() -> String {
+    DEFAULT_PUBLIC_BLOSSOM_SERVER_URL.to_string()
+}
+
+const fn default_show_international_images() -> bool {
+    true
+}
+
+/// Zero-dependency RFC 4648 standard Base64 encoder for `BUD-01` `Authorization: Nostr <base64>` headers.
+fn base64_encode_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
 
 /// Structured parameter bundle for `PublishTownsquarePost` avoiding excess positional arguments.
 pub(crate) struct PublishTownsquarePostParams<'a> {
@@ -118,9 +164,13 @@ pub struct TownsquareStateDto {
     pub hidden_post_ids: Vec<String>,
     pub reposted_post_ids: Vec<String>,
     pub repost_counts: BTreeMap<String, u64>,
+    pub liked_post_ids: Vec<String>,
+    pub like_counts: BTreeMap<String, u64>,
     pub event_rsvps: BTreeMap<String, EventRsvpSummaryDto>,
     pub replies: BTreeMap<String, Vec<NostrEventEnvelope>>,
     pub tourist_can_post_general: bool,
+    pub public_blossom_server_url: String,
+    pub show_international_images: bool,
 }
 
 /// Canonical DTO for an Official Role Channel, `NIP-29` Community Group, or `NIP-17` Private E2EE Group.
@@ -245,8 +295,8 @@ impl StoredChatGroup {
     }
 }
 
-/// Encrypted durable snapshot stored inside `NS_APP_STATE` / `"townsquare_chat_v1"` (`CR Important #9`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Encrypted durable snapshot stored inside `NS_APP_STATE` / `"townsquare_chat_v1"` (`CR Important #9`, `ADR-0006` §10.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PersistedTownsquareChatState {
     #[serde(default)]
@@ -260,13 +310,38 @@ pub(crate) struct PersistedTownsquareChatState {
     #[serde(default)]
     pub hidden_post_ids: Vec<String>,
     #[serde(default)]
+    pub liked_post_ids: Vec<String>,
+    #[serde(default)]
+    pub like_counts: BTreeMap<String, u64>,
+    #[serde(default)]
     pub chat_last_read_unix: BTreeMap<String, i64>,
     #[serde(default)]
     pub groups: Vec<StoredChatGroup>,
+    #[serde(default = "default_public_blossom_server_url")]
+    pub public_blossom_server_url: String,
+    #[serde(default = "default_show_international_images")]
+    pub show_international_images: bool,
+}
+
+impl Default for PersistedTownsquareChatState {
+    fn default() -> Self {
+        Self {
+            community_id: String::new(),
+            saved_post_ids: Vec::new(),
+            muted_pubkeys: Vec::new(),
+            pinned_post_ids: Vec::new(),
+            hidden_post_ids: Vec::new(),
+            liked_post_ids: Vec::new(),
+            like_counts: BTreeMap::new(),
+            chat_last_read_unix: BTreeMap::new(),
+            groups: Vec::new(),
+            public_blossom_server_url: default_public_blossom_server_url(),
+            show_international_images: default_show_international_images(),
+        }
+    }
 }
 
 /// Volatile runtime state for `ADR-0006` §10 Townsquare interactions & Hybrid Group Chats.
-#[derive(Default)]
 pub(crate) struct TownsquareAndChatState {
     pub pinned_post_ids: Vec<String>,
     pub saved_post_ids: BTreeSet<String>,
@@ -276,6 +351,12 @@ pub(crate) struct TownsquareAndChatState {
     pub repost_counts: BTreeMap<String, u64>,
     /// Deduplicated set of reposter pubkeys per target `post_id`.
     pub repost_actors: BTreeMap<String, BTreeSet<String>>,
+    /// Active member's liked `post_id` set (`NIP-25` `kind:7`, `ADR-0006` §10.6 #1).
+    pub liked_post_ids: BTreeSet<String>,
+    /// Deduplicated set of liker pubkeys per target `post_id`.
+    pub like_actors: BTreeMap<String, BTreeSet<String>>,
+    /// Aggregate like counts per target `post_id`.
+    pub like_counts: BTreeMap<String, u64>,
     /// `event_post_id -> (attendee_pubkey -> status)`
     pub event_rsvps: BTreeMap<String, BTreeMap<String, String>>,
     /// `parent_post_id -> Vec<(RelayScope, NostrEventEnvelope)>`
@@ -286,10 +367,41 @@ pub(crate) struct TownsquareAndChatState {
     pub member_group_create_timestamps: Vec<i64>,
     pub chat_last_read_unix: BTreeMap<String, i64>,
     pub tourist_can_post_general: bool,
+    /// User-configurable `BUD-03` Public Blossom server URL for `PublicInternational` media (`ADR-0006` §10.6 #5).
+    pub public_blossom_server_url: String,
+    /// Opt-out privacy toggle for direct external `https://` images on `PublicInternational` (default `true`).
+    pub show_international_images: bool,
+}
+
+impl Default for TownsquareAndChatState {
+    fn default() -> Self {
+        Self {
+            pinned_post_ids: Vec::new(),
+            saved_post_ids: BTreeSet::new(),
+            muted_pubkeys: BTreeSet::new(),
+            hidden_post_ids: BTreeSet::new(),
+            reposted_post_ids: BTreeSet::new(),
+            repost_counts: BTreeMap::new(),
+            repost_actors: BTreeMap::new(),
+            liked_post_ids: BTreeSet::new(),
+            like_actors: BTreeMap::new(),
+            like_counts: BTreeMap::new(),
+            event_rsvps: BTreeMap::new(),
+            townsquare_replies: BTreeMap::new(),
+            moderation_audit_entries: Vec::new(),
+            groups: BTreeMap::new(),
+            group_messages: BTreeMap::new(),
+            member_group_create_timestamps: Vec::new(),
+            chat_last_read_unix: BTreeMap::new(),
+            tourist_can_post_general: false,
+            public_blossom_server_url: default_public_blossom_server_url(),
+            show_international_images: default_show_international_images(),
+        }
+    }
 }
 
 impl TownsquareAndChatState {
-    /// Resets all community-scoped pins, hides, RSVPs, groups, group messages, rate-limit history,
+    /// Resets all community-scoped pins, hides, likes, RSVPs, groups, group messages, rate-limit history,
     /// and local Townsquare interaction caches on community switch/join/revocation so community-scoped
     /// state NEVER bleeds across communities (`SEC-T4-01`, `ADR-0006` §10).
     pub(crate) fn reset_community_scoped_state(&mut self) {
@@ -302,6 +414,9 @@ impl TownsquareAndChatState {
         self.reposted_post_ids.clear();
         self.repost_counts.clear();
         self.repost_actors.clear();
+        self.liked_post_ids.clear();
+        self.like_actors.clear();
+        self.like_counts.clear();
         self.event_rsvps.clear();
         for replies in self.townsquare_replies.values_mut() {
             for (_, ev) in replies.iter_mut() {
@@ -330,11 +445,14 @@ impl TownsquareAndChatState {
         self.tourist_can_post_general = false;
     }
 
-    /// Unconditionally zeroizes and wipes ALL volatile Townsquare & Chat state (including mutes)
-    /// on `LockAndWipeSession` or `Drop`.
+    /// Unconditionally zeroizes and wipes ALL volatile Townsquare & Chat state (including mutes
+    /// and international media config) on `LockAndWipeSession` or `Drop`.
     pub(crate) fn zeroize_and_clear(&mut self) {
         self.reset_community_scoped_state();
         self.muted_pubkeys.clear();
+        self.public_blossom_server_url.zeroize();
+        self.public_blossom_server_url = default_public_blossom_server_url();
+        self.show_international_images = default_show_international_images();
     }
 }
 
@@ -411,6 +529,258 @@ fn contains_any_private_origin(haystack: &str, origins: &[String]) -> bool {
         let norm = orig.trim().trim_end_matches('/').to_ascii_lowercase();
         !norm.is_empty() && lower.contains(&norm)
     })
+}
+
+fn extract_host_lower_from_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+    } else {
+        host_port.split_once(':').map(|(h, _)| h).unwrap_or(host_port)
+    };
+    let lower = host.trim().to_ascii_lowercase();
+    (!lower.is_empty()).then_some(lower)
+}
+
+fn matches_private_community_host(
+    host_lower: &str,
+    known_private_origins: &[String],
+    active_blossom_url: &str,
+) -> bool {
+    if let Some(blossom_host) = extract_host_lower_from_url(active_blossom_url) {
+        if host_lower == blossom_host {
+            return true;
+        }
+    }
+    known_private_origins
+        .iter()
+        .any(|orig| extract_host_lower_from_url(orig).as_deref() == Some(host_lower))
+}
+
+/// Validates a user-configurable `BUD-03` Public Blossom Server bare HTTPS origin (`ADR-0006` §10.6 #5):
+/// - Strictly `https://` scheme, `is_valid_public_fqdn`, port 443 only, zero path/userinfo/query/fragment/control/BiDi
+///   (`ErrorCode::WalletLnurlSsrfBlocked` on malformed/private/non-public host).
+/// - Fails closed with `ErrorCode::RelayScopeLeakBlocked` if the host matches ANY known private community relay
+///   or active community Blossom host.
+fn validate_public_blossom_server_url(
+    raw: &str,
+    known_private_origins: &[String],
+    active_blossom_url: &str,
+    trace_id: &str,
+) -> Result<String, DomainError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || has_forbidden_control_or_bidi(trimmed, false)
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'#' || b == b'?')
+    {
+        return Err(DomainError::new(
+            ErrorCode::WalletLnurlSsrfBlocked,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("public_blossom_server_url failed hygiene validation"));
+    }
+    let Some(authority) = trimmed
+        .get(8..)
+        .filter(|_| trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
+    else {
+        return Err(DomainError::new(
+            ErrorCode::WalletLnurlSsrfBlocked,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("public_blossom_server_url must use https:// scheme"));
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+    {
+        return Err(DomainError::new(
+            ErrorCode::WalletLnurlSsrfBlocked,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("public_blossom_server_url must be a bare https://<public_fqdn> origin"));
+    }
+    let (host_raw, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(DomainError::new(
+                ErrorCode::WalletLnurlSsrfBlocked,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("malformed host/port in public_blossom_server_url"));
+        }
+        let parsed_port = p_str.parse::<u16>().map_err(|_| {
+            DomainError::new(ErrorCode::WalletLnurlSsrfBlocked, "app-runtime", trace_id)
+                .with_detail("invalid port in public_blossom_server_url")
+        })?;
+        (h, parsed_port)
+    } else {
+        (authority, REQUIRED_HTTPS_PORT)
+    };
+    if port != REQUIRED_HTTPS_PORT {
+        return Err(DomainError::new(
+            ErrorCode::WalletLnurlSsrfBlocked,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("public_blossom_server_url must use HTTPS port 443 only"));
+    }
+    let host_lower = host_raw.to_ascii_lowercase();
+    if !is_valid_public_fqdn(&host_lower) {
+        return Err(DomainError::new(
+            ErrorCode::WalletLnurlSsrfBlocked,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("public_blossom_server_url host must be a valid public FQDN"));
+    }
+    let canonical = format!("https://{host_lower}");
+    if matches_private_community_host(&host_lower, known_private_origins, active_blossom_url)
+        || contains_any_private_origin(&canonical, known_private_origins)
+    {
+        return Err(DomainError::new(
+            ErrorCode::RelayScopeLeakBlocked,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("private community relay or Blossom host cannot be configured as Public Blossom Server"));
+    }
+    Ok(canonical)
+}
+
+/// Validates a public `https://` image URL for `RelayScope::PublicInternational` `imeta` attachment (`ADR-0006` §10.6 #5):
+/// - Rejects `blossom://` and ANY URL matching private community relay or Blossom hosts with `ErrorCode::RelayScopeLeakBlocked`.
+/// - Rejects `http://`, non-public FQDNs, IP literals, non-443 ports, userinfo, fragments, control/BiDi, or missing path
+///   with `ErrorCode::BlossomOriginInsecure`.
+fn validate_public_international_image_url(
+    raw: &str,
+    known_private_origins: &[String],
+    active_blossom_url: &str,
+    trace_id: &str,
+) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("blossom://")
+        || contains_any_private_origin(trimmed, known_private_origins)
+        || (!active_blossom_url.is_empty()
+            && trimmed
+                .to_ascii_lowercase()
+                .contains(&active_blossom_url.trim().trim_end_matches('/').to_ascii_lowercase()))
+    {
+        return Err(DomainError::new(
+            ErrorCode::RelayScopeLeakBlocked,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("private community Blossom image blocked on PublicInternational"));
+    }
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_PUBLIC_IMAGE_URL_LEN
+        || has_forbidden_control_or_bidi(trimmed, false)
+        || trimmed
+            .bytes()
+            .any(|b| !(0x21..=0x7e).contains(&b) || b == b'\\' || b == b'#')
+    {
+        return Err(DomainError::new(
+            ErrorCode::BlossomOriginInsecure,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("invalid PublicInternational image URL"));
+    }
+    let Some(rest) = trimmed
+        .get(8..)
+        .filter(|_| trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
+    else {
+        return Err(DomainError::new(
+            ErrorCode::BlossomOriginInsecure,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("PublicInternational image URL must use https:// scheme"));
+    };
+    let Some(slash_idx) = rest.find('/') else {
+        return Err(DomainError::new(
+            ErrorCode::BlossomOriginInsecure,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("PublicInternational image URL must include an image path"));
+    };
+    let authority = &rest[..slash_idx];
+    let path_and_query = &rest[slash_idx..];
+    if authority.is_empty()
+        || path_and_query.len() < 2
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+        || authority.contains('?')
+    {
+        return Err(DomainError::new(
+            ErrorCode::BlossomOriginInsecure,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("invalid authority or path in PublicInternational image URL"));
+    }
+    let (host_raw, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(DomainError::new(
+                ErrorCode::BlossomOriginInsecure,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("malformed host/port in PublicInternational image URL"));
+        }
+        let parsed_port = p_str.parse::<u16>().map_err(|_| {
+            DomainError::new(ErrorCode::BlossomOriginInsecure, "app-runtime", trace_id)
+                .with_detail("invalid port in PublicInternational image URL")
+        })?;
+        (h, parsed_port)
+    } else {
+        (authority, REQUIRED_HTTPS_PORT)
+    };
+    if port != REQUIRED_HTTPS_PORT {
+        return Err(DomainError::new(
+            ErrorCode::BlossomOriginInsecure,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("PublicInternational image URL must use HTTPS port 443 only"));
+    }
+    let host_lower = host_raw.to_ascii_lowercase();
+    if !is_valid_public_fqdn(&host_lower) {
+        return Err(DomainError::new(
+            ErrorCode::BlossomOriginInsecure,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("PublicInternational image URL host must be a valid public FQDN"));
+    }
+    if matches_private_community_host(&host_lower, known_private_origins, active_blossom_url) {
+        return Err(DomainError::new(
+            ErrorCode::RelayScopeLeakBlocked,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("private community relay or Blossom host blocked on PublicInternational"));
+    }
+    Ok(format!("https://{host_lower}{path_and_query}"))
 }
 
 fn derive_member_group_slug_from_name(name: &str) -> String {
@@ -524,11 +894,37 @@ fn extract_nip10_reply_root_id(ev: &NostrEventEnvelope) -> Option<String> {
 
 impl AppRuntime {
     pub(crate) fn reset_community_scoped_townsquare_and_chat_state(&self) {
-        let mut guard = self
-            .townsquare_chat
+        // SEC-S106-02: Snapshot newly active community private origins BEFORE locking townsquare_chat
+        // so we re-validate `public_blossom_server_url` without inverting lock order!
+        let (known_private_origins, active_blossom_url) = self
+            .communities
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.reset_community_scoped_state();
+            .map(|g| (g.known_private_origins(), g.active().blossom_url))
+            .unwrap_or_default();
+        let blossom_url_collided = {
+            let mut guard = self
+                .townsquare_chat
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.reset_community_scoped_state();
+            if validate_public_blossom_server_url(
+                &guard.public_blossom_server_url,
+                &known_private_origins,
+                &active_blossom_url,
+                "sec-s106-02",
+            )
+            .is_err()
+            {
+                guard.public_blossom_server_url.zeroize();
+                guard.public_blossom_server_url = default_public_blossom_server_url();
+                true
+            } else {
+                false
+            }
+        };
+        if blossom_url_collided {
+            let _ = self.persist_townsquare_chat_state_if_configured("sec-s106-02");
+        }
     }
 
     pub(crate) fn wipe_townsquare_and_chat_state(&self) {
@@ -564,8 +960,12 @@ impl AppRuntime {
                 muted_pubkeys: st.muted_pubkeys.iter().cloned().collect(),
                 pinned_post_ids: st.pinned_post_ids.clone(),
                 hidden_post_ids: st.hidden_post_ids.iter().cloned().collect(),
+                liked_post_ids: st.liked_post_ids.iter().cloned().collect(),
+                like_counts: st.like_counts.clone(),
                 chat_last_read_unix: st.chat_last_read_unix.clone(),
                 groups: st.groups.values().cloned().collect(),
+                public_blossom_server_url: st.public_blossom_server_url.clone(),
+                show_international_images: st.show_international_images,
             }
         };
         let bytes = serde_json::to_vec(&persisted).map_err(|_| {
@@ -585,10 +985,25 @@ impl AppRuntime {
         active_community_id: &str,
         trace_id: &str,
     ) -> Result<(), DomainError> {
+        let (known_private_origins, active_blossom_url) = self
+            .communities
+            .lock()
+            .map(|g| (g.known_private_origins(), g.active().blossom_url))
+            .unwrap_or_default();
+        let own_pk = self.security.loaded_vault_pubkey(trace_id).ok();
         let mut st = self.townsquare_chat.lock().map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
         })?;
         st.zeroize_and_clear();
+        st.show_international_images = persisted.show_international_images;
+        if let Ok(clean_blossom) = validate_public_blossom_server_url(
+            &persisted.public_blossom_server_url,
+            &known_private_origins,
+            &active_blossom_url,
+            trace_id,
+        ) {
+            st.public_blossom_server_url = clean_blossom;
+        }
         for pk in persisted.muted_pubkeys {
             if is_canonical_hex64(pk.trim()) {
                 st.muted_pubkeys.insert(pk.trim().to_string());
@@ -614,6 +1029,30 @@ impl AppRuntime {
             for hid in persisted.hidden_post_ids {
                 if !hid.trim().is_empty() && hid.len() <= MAX_ENTITY_ID_CHARS {
                     st.hidden_post_ids.insert(hid);
+                }
+            }
+            for lid in persisted
+                .liked_post_ids
+                .into_iter()
+                .take(MAX_FEED_EVENTS_IN_RAM)
+            {
+                if !lid.trim().is_empty() && lid.len() <= MAX_ENTITY_ID_CHARS {
+                    if let Some(ref pk) = own_pk {
+                        st.like_actors
+                            .entry(lid.clone())
+                            .or_default()
+                            .insert(pk.clone());
+                    }
+                    st.liked_post_ids.insert(lid);
+                }
+            }
+            for (lid, cnt) in persisted
+                .like_counts
+                .into_iter()
+                .take(MAX_FEED_EVENTS_IN_RAM)
+            {
+                if !lid.trim().is_empty() && lid.len() <= MAX_ENTITY_ID_CHARS && cnt > 0 {
+                    st.like_counts.insert(lid, cnt);
                 }
             }
             st.chat_last_read_unix = persisted.chat_last_read_unix;
@@ -1244,6 +1683,77 @@ impl AppRuntime {
         inserted
     }
 
+    pub(crate) fn ingest_synced_reaction_kind7(
+        &self,
+        scope: RelayScope,
+        ev: &NostrEventEnvelope,
+        trace_id: &str,
+    ) -> bool {
+        if ev.kind != KIND_REACTION || !is_canonical_hex64(&ev.pubkey) {
+            return false;
+        }
+        let trimmed_content = ev.content.trim();
+        if trimmed_content == "-"
+            || trimmed_content.len() > 32
+            || reject_raw_html_or_script(trimmed_content, trace_id).is_err()
+            || has_forbidden_body_control_or_bidi(trimmed_content)
+        {
+            return false;
+        }
+        let Some(target_raw) = ev.first_tag_value("e") else {
+            return false;
+        };
+        let Ok(target_id) = validate_entity_id(target_raw, "reaction target e-tag", trace_id)
+        else {
+            return false;
+        };
+        let (active_comm, known_priv) = match self.communities.lock() {
+            Ok(g) => (g.active(), g.known_private_origins()),
+            Err(_) => return false,
+        };
+        let priv_refs: Vec<&str> = known_priv.iter().map(String::as_str).collect();
+        if validate_reaction_scope(scope, scope, ev, &priv_refs, trace_id).is_err() {
+            return false;
+        }
+        let own_pk = self.security.loaded_vault_pubkey(trace_id).ok();
+        let Ok(mut st) = self.townsquare_chat.lock() else {
+            return false;
+        };
+        if scope == RelayScope::LocalCommunity {
+            if active_comm.community_id.is_empty() {
+                return false;
+            }
+            let policy = self.build_channel_acl_policy(
+                &active_comm.community_id,
+                active_comm.role,
+                own_pk.as_deref(),
+                &st,
+            );
+            if !can_read_event(ev, &[active_comm.role], &policy) {
+                return false;
+            }
+        }
+        // SEC-T4-R2-03: bound outer map keys (`<= MAX_FEED_EVENTS_IN_RAM`) and per-target actor sets (`<= 256`).
+        if (!st.like_actors.contains_key(&target_id)
+            && st.like_actors.len() >= MAX_FEED_EVENTS_IN_RAM)
+            || (!st.like_counts.contains_key(&target_id)
+                && st.like_counts.len() >= MAX_FEED_EVENTS_IN_RAM)
+        {
+            return false;
+        }
+        let actors = st.like_actors.entry(target_id.clone()).or_default();
+        if !actors.contains(&ev.pubkey) && actors.len() >= MAX_SYNC_ACTORS_PER_TARGET {
+            return false;
+        }
+        let inserted = actors.insert(ev.pubkey.clone());
+        let new_count = actors.len() as u64;
+        st.like_counts.insert(target_id.clone(), new_count);
+        if own_pk.as_deref() == Some(ev.pubkey.as_str()) {
+            st.liked_post_ids.insert(target_id);
+        }
+        inserted
+    }
+
     pub(crate) fn ingest_synced_rsvp_kind31925(
         &self,
         ev: &NostrEventEnvelope,
@@ -1341,6 +1851,9 @@ impl AppRuntime {
                 st.reposted_post_ids.remove(post_id);
                 st.repost_counts.remove(post_id);
                 st.repost_actors.remove(post_id);
+                st.liked_post_ids.remove(post_id);
+                st.like_counts.remove(post_id);
+                st.like_actors.remove(post_id);
                 st.event_rsvps.remove(post_id);
                 if let Some(mut child_replies) = st.townsquare_replies.remove(post_id) {
                     for (_, r_ev) in &mut child_replies {
@@ -1705,24 +2218,14 @@ impl AppRuntime {
                 .with_detail("invalid image_ref format"));
             }
             if params.scope == RelayScope::PublicInternational {
-                if trimmed.starts_with("blossom://")
-                    || contains_any_private_origin(trimmed, &known_private_origins)
-                {
-                    return Err(DomainError::new(
-                        ErrorCode::RelayScopeLeakBlocked,
-                        "app-runtime",
-                        trace_id,
-                    )
-                    .with_detail(
-                        "private community Blossom image blocked on PublicInternational",
-                    ));
-                }
-                return Err(DomainError::new(
-                    ErrorCode::BlossomOriginInsecure,
-                    "app-runtime",
+                let clean_public_img = validate_public_international_image_url(
+                    trimmed,
+                    &known_private_origins,
+                    &active_comm.blossom_url,
                     trace_id,
-                )
-                .with_detail("unpinned external media URLs are rejected on PublicInternational"));
+                )?;
+                validated_images.push(clean_public_img);
+                continue;
             }
             if let Some(digest) = trimmed.strip_prefix("blossom://") {
                 if trimmed.len() == 74 && is_canonical_hex64(digest) {
@@ -1985,7 +2488,11 @@ impl AppRuntime {
         }
 
         for img in validated_images {
-            tags.push(vec!["image".to_string(), img]);
+            if params.scope == RelayScope::PublicInternational {
+                tags.push(vec!["imeta".to_string(), format!("url {img}")]);
+            } else {
+                tags.push(vec!["image".to_string(), img]);
+            }
         }
         if let Some((ref parent_id, ref parent_pk, _)) = validated_reply_target {
             tags.push(vec![
@@ -2183,8 +2690,9 @@ impl AppRuntime {
             }
         }
 
-        // CR Minor #16: Toggle off cleanly on repeat tap without emitting duplicate kind:6 outbox event!
-        {
+        // CR Minor #16 & CR Minor #6: Toggle off cleanly on repeat tap without emitting duplicate kind:6 outbox event,
+        // and persist updated state in encrypted SQLite!
+        let toggled_off_count: Option<u64> = {
             let mut st = self.townsquare_chat.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
@@ -2197,19 +2705,29 @@ impl AppRuntime {
                     *entry = entry.saturating_sub(1);
                     *entry
                 };
-                return serde_json::to_string(&serde_json::json!({
-                    "post_id": post_id,
-                    "scope": scope,
-                    "reposts_count": next_count,
-                    "count": next_count,
-                    "reposted": false,
-                    "active": false,
-                    "repost_event": serde_json::Value::Null,
-                }))
-                .map_err(|_| {
-                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-                });
+                if next_count == 0 {
+                    st.repost_counts.remove(&post_id);
+                    st.repost_actors.remove(&post_id);
+                }
+                Some(next_count)
+            } else {
+                None
             }
+        };
+        if let Some(next_count) = toggled_off_count {
+            self.persist_townsquare_chat_state_if_configured(trace_id)?;
+            return serde_json::to_string(&serde_json::json!({
+                "post_id": post_id,
+                "scope": scope,
+                "reposts_count": next_count,
+                "count": next_count,
+                "reposted": false,
+                "active": false,
+                "repost_event": serde_json::Value::Null,
+            }))
+            .map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            });
         }
 
         let tags = match scope {
@@ -2294,6 +2812,467 @@ impl AppRuntime {
             "reposted": true,
             "active": true,
             "repost_event": repost_event,
+        }))
+        .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+    }
+
+    /// Toggles a `NIP-25` `kind:7` reaction/like on a Townsquare post (`ADR-0006` §10.6 #1).
+    pub(crate) fn toggle_like_townsquare_post_inner(
+        &self,
+        scope: RelayScope,
+        post_id_raw: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let post_id = validate_entity_id(post_id_raw, "post_id", trace_id)?;
+        let caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let (active_comm, known_private_origins) = {
+            let c_guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (c_guard.active(), c_guard.known_private_origins())
+        };
+        let priv_refs: Vec<&str> = known_private_origins.iter().map(String::as_str).collect();
+
+        if active_comm.role == CommunityRole::Tourist {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("tourist role cannot like Townsquare posts"));
+        }
+
+        let Some((authoritative_scope, orig_ev)) =
+            self.lookup_post_authoritative_scope_and_event(&post_id, trace_id)?
+        else {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("target post not found for reaction"));
+        };
+        if authoritative_scope != scope {
+            return Err(DomainError::new(
+                ErrorCode::RelayScopeLeakBlocked,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("cross-scope reaction blocked against authoritative post scope"));
+        }
+
+        let policy = {
+            let st = self.townsquare_chat.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            self.build_channel_acl_policy(
+                &active_comm.community_id,
+                active_comm.role,
+                Some(&caller_pk),
+                &st,
+            )
+        };
+        if scope == RelayScope::LocalCommunity {
+            if active_comm.relay_url.is_empty() {
+                return Err(DomainError::new(
+                    ErrorCode::RelayMembershipDenied,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("join a community before liking posts locally"));
+            }
+            if !can_read_event(&orig_ev, &[active_comm.role], &policy) {
+                return Err(DomainError::new(
+                    ErrorCode::RelayChannelAclDenied,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("caller lacks read access to target post"));
+            }
+            let orig_scopes = extract_event_channel_scopes(&orig_ev);
+            if orig_scopes
+                .iter()
+                .any(|s| !is_public_townsquare_channel_slug(s))
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayChannelAclDenied,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail(
+                    "liking restricted channel events (board-private/merchants/program-mothers/classroom/group) is forbidden",
+                ));
+            }
+        }
+
+        // Toggle OFF cleanly on repeat tap without emitting duplicate kind:7 outbox event!
+        let toggled_off_count: Option<u64> = {
+            let mut st = self.townsquare_chat.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            if st.liked_post_ids.remove(&post_id) {
+                if let Some(actors) = st.like_actors.get_mut(&post_id) {
+                    actors.remove(&caller_pk);
+                }
+                let next_count = {
+                    let entry = st.like_counts.entry(post_id.clone()).or_insert(0);
+                    *entry = entry.saturating_sub(1);
+                    *entry
+                };
+                if next_count == 0 {
+                    st.like_counts.remove(&post_id);
+                    st.like_actors.remove(&post_id);
+                }
+                Some(next_count)
+            } else {
+                None
+            }
+        };
+        if let Some(next_count) = toggled_off_count {
+            self.persist_townsquare_chat_state_if_configured(trace_id)?;
+            return serde_json::to_string(&serde_json::json!({
+                "post_id": post_id,
+                "scope": scope,
+                "likes_count": next_count,
+                "count": next_count,
+                "liked": false,
+                "active": false,
+                "reaction_event": serde_json::Value::Null,
+            }))
+            .map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            });
+        }
+
+        let tags = match scope {
+            RelayScope::LocalCommunity => vec![
+                vec!["-".to_string()],
+                vec!["h".to_string(), "general".to_string()],
+                vec!["e".to_string(), post_id.clone()],
+                vec!["p".to_string(), orig_ev.pubkey.clone()],
+            ],
+            RelayScope::PublicInternational => vec![
+                vec!["e".to_string(), post_id.clone()],
+                vec!["p".to_string(), orig_ev.pubkey.clone()],
+            ],
+        };
+
+        let now = self.security.now_unix();
+        let candidate = NostrEventEnvelope {
+            id: String::new(),
+            pubkey: caller_pk.clone(),
+            created_at: now,
+            kind: KIND_REACTION,
+            tags: tags.clone(),
+            content: "+".to_string(),
+            sig: String::new(),
+        };
+        if scope == RelayScope::LocalCommunity {
+            check_community_event_write(&candidate, &[active_comm.role], &policy, trace_id)?;
+        }
+        validate_reaction_scope(authoritative_scope, scope, &candidate, &priv_refs, trace_id)?;
+
+        let reaction_event = self.security.sign_and_validate_egress_event_for_slot(
+            ProfileSlot::Personal,
+            authoritative_scope,
+            scope,
+            &priv_refs,
+            KIND_REACTION,
+            tags,
+            "+".to_string(),
+            self.entropy.as_ref(),
+            trace_id,
+        )?;
+        validate_reaction_scope(
+            authoritative_scope,
+            scope,
+            &reaction_event,
+            &priv_refs,
+            trace_id,
+        )?;
+
+        match scope {
+            RelayScope::LocalCommunity => {
+                let _ = self.enqueue_signed_event_to_outbox(
+                    RelayScope::LocalCommunity,
+                    &active_comm.relay_url,
+                    reaction_event.clone(),
+                    trace_id,
+                )?;
+            }
+            RelayScope::PublicInternational => {
+                let pub_relays = self.query_public_relays();
+                if let Some(first_pub) = pub_relays.first() {
+                    let _ = self.enqueue_signed_event_to_outbox(
+                        RelayScope::PublicInternational,
+                        first_pub,
+                        reaction_event.clone(),
+                        trace_id,
+                    )?;
+                }
+            }
+        }
+
+        let likes_count = {
+            let mut st = self.townsquare_chat.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            if st.liked_post_ids.len() >= MAX_FEED_EVENTS_IN_RAM
+                && !st.liked_post_ids.contains(&post_id)
+            {
+                if let Some(oldest) = st.liked_post_ids.iter().next().cloned() {
+                    st.liked_post_ids.remove(&oldest);
+                }
+            }
+            st.liked_post_ids.insert(post_id.clone());
+            if st.like_actors.len() >= MAX_FEED_EVENTS_IN_RAM && !st.like_actors.contains_key(&post_id) {
+                if let Some(oldest) = st.like_actors.keys().next().cloned() {
+                    st.like_actors.remove(&oldest);
+                    st.like_counts.remove(&oldest);
+                }
+            }
+            let actors = st.like_actors.entry(post_id.clone()).or_default();
+            if actors.len() < MAX_SYNC_ACTORS_PER_TARGET {
+                actors.insert(caller_pk);
+            }
+            let actor_count = actors.len() as u64;
+            let entry = st.like_counts.entry(post_id.clone()).or_insert(0);
+            *entry = (*entry).max(actor_count);
+            *entry
+        };
+        self.persist_townsquare_chat_state_if_configured(trace_id)?;
+
+        serde_json::to_string(&serde_json::json!({
+            "post_id": post_id,
+            "scope": scope,
+            "likes_count": likes_count,
+            "count": likes_count,
+            "liked": true,
+            "active": true,
+            "reaction_event": reaction_event,
+        }))
+        .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+    }
+
+    /// Configures the user's `BUD-03` Public Blossom Server URL & external international images toggle (`ADR-0006` §10.6 #5).
+    pub(crate) fn configure_international_media_inner(
+        &self,
+        public_blossom_server_url: Option<&str>,
+        show_international_images: Option<bool>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let (active_comm, known_private_origins) = {
+            let c_guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (c_guard.active(), c_guard.known_private_origins())
+        };
+        let validated_url = if let Some(raw) = public_blossom_server_url {
+            Some(validate_public_blossom_server_url(
+                raw,
+                &known_private_origins,
+                &active_comm.blossom_url,
+                trace_id,
+            )?)
+        } else {
+            None
+        };
+
+        let (current_url, current_show) = {
+            let mut st = self.townsquare_chat.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            if let Some(clean_url) = validated_url {
+                st.public_blossom_server_url = clean_url;
+            }
+            if let Some(show) = show_international_images {
+                st.show_international_images = show;
+            }
+            (
+                st.public_blossom_server_url.clone(),
+                st.show_international_images,
+            )
+        };
+        self.persist_townsquare_chat_state_if_configured(trace_id)?;
+
+        serde_json::to_string(&serde_json::json!({
+            "public_blossom_server_url": current_url,
+            "show_international_images": current_show,
+        }))
+        .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+    }
+
+    /// Uploads an EXIF-stripped `<= 2 MiB` image file to the user-configured public `BUD-02` Blossom Server
+    /// (`PUT <public_blossom_server_url>/upload`) authenticated with a Personal BIP-340 `BUD-01` `kind:24242`
+    /// `Authorization: Nostr <base64>` header (`ADR-0006` §10.6 #5, `CR Blocking #2`).
+    pub(crate) fn upload_public_blossom_image_file_inner(
+        &self,
+        staged_file_path: &str,
+        mime: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        if self.security.is_web_surface() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Web Companion forbids native staged media uploads"));
+        }
+        let (active_comm, known_private_origins) = {
+            let c_guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (c_guard.active(), c_guard.known_private_origins())
+        };
+        if active_comm.role == CommunityRole::Tourist {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("tourist role cannot upload public international Blossom media"));
+        }
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let root = self.storage_root_dir_opt().ok_or_else(|| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("native storage must be configured before Blossom media operations")
+        })?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+
+        let configured_server_url = {
+            let st = self.townsquare_chat.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            st.public_blossom_server_url.clone()
+        };
+        let canonical_public_origin = validate_public_blossom_server_url(
+            &configured_server_url,
+            &known_private_origins,
+            &active_comm.blossom_url,
+            trace_id,
+        )?;
+
+        // Anti-symlink staging path validation + RAII unlink guard guarantees cleanup on success or error!
+        let validated_path = validate_staged_file_path(&root, staged_file_path, trace_id)?;
+        let _cleanup_guard = StagingFileCleanupGuard::new(validated_path.clone());
+
+        let norm_mime = mime.trim().to_ascii_lowercase();
+        if !matches!(norm_mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
+            return Err(DomainError::new(
+                ErrorCode::BlossomMimeRejected,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("public Blossom image upload accepts only image/jpeg, image/png, or image/webp"));
+        }
+
+        let mut raw_bytes = read_bounded_staged_file(&validated_path, trace_id)?;
+        if (raw_bytes.len() as u64) > PUBLIC_BLOSSOM_IMAGE_MAX_BYTES {
+            raw_bytes.zeroize();
+            return Err(DomainError::new(
+                ErrorCode::BlossomQuotaExceeded,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("public Blossom image upload exceeded 2 MiB limit"));
+        }
+
+        let strip_res = strip_image_metadata_strict(&raw_bytes, &norm_mime, trace_id);
+        raw_bytes.zeroize();
+        let mut stripped = strip_res?;
+        if stripped.bytes.is_empty() || (stripped.bytes.len() as u64) > PUBLIC_BLOSSOM_IMAGE_MAX_BYTES
+        {
+            stripped.bytes.zeroize();
+            return Err(DomainError::new(
+                ErrorCode::BlossomQuotaExceeded,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("EXIF-stripped public Blossom image must be 1..=2_097_152 bytes"));
+        }
+        let sha256 = hex::encode(Sha256::digest(&stripped.bytes));
+
+        // Sign real BIP-340 BUD-01 kind:24242 auth event with Personal key (ZERO ["-"] or private community tags!)
+        let priv_refs: Vec<&str> = known_private_origins.iter().map(String::as_str).collect();
+        let expiration_unix = self.security.now_unix().saturating_add(300);
+        let auth_tags = vec![
+            vec!["t".to_string(), "upload".to_string()],
+            vec!["x".to_string(), sha256.clone()],
+            vec!["expiration".to_string(), expiration_unix.to_string()],
+        ];
+        let auth_ev = self.security.sign_and_validate_egress_event(
+            RelayScope::PublicInternational,
+            RelayScope::PublicInternational,
+            &priv_refs,
+            24242,
+            auth_tags,
+            "Upload image".to_string(),
+            self.entropy.as_ref(),
+            trace_id,
+        )?;
+        let mut auth_json = serde_json::to_string(&auth_ev).map_err(|_| {
+            DomainError::new(ErrorCode::RelayAuthChallengeFailed, "app-runtime", trace_id)
+                .with_detail("failed serializing BUD-01 kind:24242 auth JSON")
+        })?;
+        let mut auth_header = format!("Nostr {}", base64_encode_standard(auth_json.as_bytes()));
+        auth_json.zeroize();
+        validate_http_header_value_strict(
+            &auth_header,
+            ErrorCode::RelayAuthChallengeFailed,
+            trace_id,
+        )?;
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let origin_owned = canonical_public_origin;
+        let mime_owned = norm_mime.clone();
+        let bytes_owned = std::mem::take(&mut stripped.bytes);
+        let sha_owned = sha256.clone();
+        let auth_hdr_owned = std::mem::take(&mut auth_header);
+        let tid = trace_id.to_string();
+
+        let wire = self.run_async(trace_id, async move {
+            let mut bytes_buf = bytes_owned;
+            let mut auth_buf = auth_hdr_owned;
+            let res = net
+                .upload_public_blossom(
+                    &origin_owned,
+                    &mime_owned,
+                    &bytes_buf,
+                    &sha_owned,
+                    &auth_buf,
+                    cancel_rx,
+                    &tid,
+                )
+                .await;
+            bytes_buf.zeroize();
+            auth_buf.zeroize();
+            res
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        if !wire.sha256.trim().eq_ignore_ascii_case(&sha256) {
+            return Err(DomainError::new(
+                ErrorCode::BlossomHashMismatch,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("public Blossom server returned mismatched SHA-256"));
+        }
+        let validated_url = validate_public_international_image_url(
+            &wire.url,
+            &known_private_origins,
+            &active_comm.blossom_url,
+            trace_id,
+        )?;
+
+        serde_json::to_string(&serde_json::json!({
+            "sha256": sha256,
+            "url": validated_url,
+            "mime": wire.mime,
+            "size_bytes": wire.size_bytes,
+            "auth_event_kind": 24242,
         }))
         .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
     }
@@ -2608,6 +3587,9 @@ impl AppRuntime {
             st.reposted_post_ids.remove(&post_id);
             st.repost_counts.remove(&post_id);
             st.repost_actors.remove(&post_id);
+            st.liked_post_ids.remove(&post_id);
+            st.like_counts.remove(&post_id);
+            st.like_actors.remove(&post_id);
             st.event_rsvps.remove(&post_id);
             if let Some(mut child_replies) = st.townsquare_replies.remove(&post_id) {
                 for (_, ev) in &mut child_replies {
@@ -2864,9 +3846,13 @@ impl AppRuntime {
                 hidden_post_ids: st.hidden_post_ids.iter().cloned().collect(),
                 reposted_post_ids: st.reposted_post_ids.iter().cloned().collect(),
                 repost_counts: st.repost_counts.clone(),
+                liked_post_ids: st.liked_post_ids.iter().cloned().collect(),
+                like_counts: st.like_counts.clone(),
                 event_rsvps,
                 replies,
                 tourist_can_post_general: st.tourist_can_post_general,
+                public_blossom_server_url: st.public_blossom_server_url.clone(),
+                show_international_images: st.show_international_images,
             }
         };
 
@@ -5553,6 +6539,947 @@ mod tests {
                 Some(now)
             );
         }
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn adr0006_s10_6_nip25_likes_agenda_is_going_and_international_media() {
+        // UTC 2026-12-23T12:00:00Z = 1_798_027_200
+        let now = 1_798_027_200i64;
+        let (rt, _clock, _rng, _own_pk) = mk_runtime(now, 6006);
+        set_active_role(&rt, CommunityRole::Owner);
+
+        // 1. Default international media state
+        let init_state = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({ "command": "load_townsquare_state" }),
+        ));
+        assert_eq!(
+            init_state["public_blossom_server_url"],
+            DEFAULT_PUBLIC_BLOSSOM_SERVER_URL
+        );
+        assert_eq!(init_state["show_international_images"], true);
+        assert_eq!(init_state["liked_post_ids"].as_array().unwrap().len(), 0);
+
+        // 2. Publish LocalCommunity note, restricted #board-private note, and PublicInternational note with 2 public https:// photos!
+        let local_post = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "publish_townsquare_post",
+                "scope": "local_community",
+                "channel_h": "general",
+                "content": "Fresh local harvest today!"
+            }),
+        ));
+        let local_id = local_post["id"].as_str().unwrap().to_string();
+
+        let board_post = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "publish_townsquare_post",
+                "scope": "local_community",
+                "channel_h": "board-private",
+                "content": "Steward planning note"
+            }),
+        ));
+        let board_id = board_post["id"].as_str().unwrap().to_string();
+
+        let pub_img_1 = format!("https://blossom.primal.net/{}.jpg", "a".repeat(64));
+        let pub_img_2 = "https://image.nostr.build/demo-photo.png".to_string();
+        let pub_post = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "publish_townsquare_post",
+                "scope": "public_international",
+                "content": "Worldwide Nostr photo post!",
+                "image_refs": [pub_img_1, pub_img_2]
+            }),
+        ));
+        let pub_env: NostrEventEnvelope = serde_json::from_value(pub_post.clone()).unwrap();
+        verify_nostr_event_signature(&pub_env, "t-106-pub-img").unwrap();
+        assert!(!pub_env.has_nip70_protected_tag());
+        assert!(pub_env.first_tag_value("h").is_none());
+        let imeta_vals = pub_env.tag_values("imeta");
+        assert_eq!(imeta_vals.len(), 2);
+        assert_eq!(imeta_vals[0], format!("url {pub_img_1}"));
+        assert_eq!(imeta_vals[1], format!("url {pub_img_2}"));
+        let pub_id = pub_env.id.clone();
+
+        // International image negative checks: private blossom://, private community host, http://, IP literal, non-443 port, >4 images
+        let active_blossom = rt.communities.lock().unwrap().active().blossom_url;
+        let active_relay_host = extract_host_lower_from_url(&rt.communities.lock().unwrap().active().relay_url).unwrap();
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "publish_townsquare_post",
+                    "scope": "public_international",
+                    "content": "Leak blossom://",
+                    "image_refs": [format!("blossom://{}", "b".repeat(64))]
+                }),
+            ),
+            ErrorCode::RelayScopeLeakBlocked,
+        );
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "publish_townsquare_post",
+                    "scope": "public_international",
+                    "content": "Leak private community blossom",
+                    "image_refs": [format!("{active_blossom}/{}.jpg", "c".repeat(64))]
+                }),
+            ),
+            ErrorCode::RelayScopeLeakBlocked,
+        );
+        for bad_img in [
+            "http://blossom.primal.net/a.jpg",
+            "https://127.0.0.1/a.jpg",
+            "https://localhost/a.jpg",
+            "https://blossom.primal.net:8443/a.jpg",
+            "javascript:alert(1)",
+        ] {
+            expect_err_code(
+                dispatch_json(
+                    &rt,
+                    serde_json::json!({
+                        "command": "publish_townsquare_post",
+                        "scope": "public_international",
+                        "content": "Bad public img",
+                        "image_refs": [bad_img]
+                    }),
+                ),
+                ErrorCode::BlossomOriginInsecure,
+            );
+        }
+
+        // 3. ConfigureInternationalMedia validation & persistence
+        for bad_server in [
+            "http://blossom.primal.net",
+            "https://127.0.0.1",
+            "https://localhost",
+            "https://blossom.primal.net:8443",
+            "https://user@blossom.primal.net",
+            "https://blossom.primal.net/upload",
+            "https://blossom.primal.net?foo=bar",
+        ] {
+            expect_err_code(
+                dispatch_json(
+                    &rt,
+                    serde_json::json!({
+                        "command": "configure_international_media",
+                        "public_blossom_server_url": bad_server
+                    }),
+                ),
+                ErrorCode::WalletLnurlSsrfBlocked,
+            );
+        }
+        // Private community relay or Blossom host MUST fail closed with RelayScopeLeakBlocked!
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "configure_international_media",
+                    "public_blossom_server_url": format!("https://{active_relay_host}")
+                }),
+            ),
+            ErrorCode::RelayScopeLeakBlocked,
+        );
+        if !active_blossom.is_empty() {
+            expect_err_code(
+                dispatch_json(
+                    &rt,
+                    serde_json::json!({
+                        "command": "configure_international_media",
+                        "public_blossom_server_url": active_blossom
+                    }),
+                ),
+                ErrorCode::RelayScopeLeakBlocked,
+            );
+        }
+        let cfg_ok = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "configure_international_media",
+                "public_blossom_server_url": "https://blossom.nostr.build/",
+                "show_international_images": false
+            }),
+        ));
+        assert_eq!(cfg_ok["public_blossom_server_url"], "https://blossom.nostr.build");
+        assert_eq!(cfg_ok["show_international_images"], false);
+
+        // 4. NIP-25 Likes (kind:7): ACL, cross-scope, toggle ON/OFF, live sync & caps
+        // Tourist denied
+        set_active_role(&rt, CommunityRole::Tourist);
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "toggle_like_townsquare_post",
+                    "scope": "local_community",
+                    "post_id": local_id
+                }),
+            ),
+            ErrorCode::RelayChannelAclDenied,
+        );
+        set_active_role(&rt, CommunityRole::Owner);
+
+        // Missing post -> RelayChannelAclDenied
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "toggle_like_townsquare_post",
+                    "scope": "local_community",
+                    "post_id": "f".repeat(64)
+                }),
+            ),
+            ErrorCode::RelayChannelAclDenied,
+        );
+
+        // Cross-scope -> RelayScopeLeakBlocked
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "toggle_like_townsquare_post",
+                    "scope": "public_international",
+                    "post_id": local_id
+                }),
+            ),
+            ErrorCode::RelayScopeLeakBlocked,
+        );
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "toggle_like_townsquare_post",
+                    "scope": "local_community",
+                    "post_id": pub_id
+                }),
+            ),
+            ErrorCode::RelayScopeLeakBlocked,
+        );
+
+        // Restricted channel (#board-private) like denied!
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "toggle_like_townsquare_post",
+                    "scope": "local_community",
+                    "post_id": board_id
+                }),
+            ),
+            ErrorCode::RelayChannelAclDenied,
+        );
+
+        // LocalCommunity like ON -> valid signed kind:7 with ["-"] & ["h", "general"]
+        let like_local_on = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "toggle_like_townsquare_post",
+                "scope": "local_community",
+                "post_id": local_id
+            }),
+        ));
+        assert_eq!(like_local_on["liked"], true);
+        assert_eq!(like_local_on["likes_count"], 1);
+        let local_k7: NostrEventEnvelope =
+            serde_json::from_value(like_local_on["reaction_event"].clone()).unwrap();
+        verify_nostr_event_signature(&local_k7, "t-106-k7-local").unwrap();
+        assert_eq!(local_k7.kind, KIND_REACTION);
+        assert_eq!(local_k7.content, "+");
+        assert!(local_k7.has_nip70_protected_tag());
+        assert_eq!(local_k7.first_tag_value("h"), Some("general"));
+        assert_eq!(local_k7.first_tag_value("e"), Some(local_id.as_str()));
+
+        // Toggle OFF cleanly (reaction_event null, likes_count 0)
+        let like_local_off = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "toggle_like_townsquare_post",
+                "scope": "local_community",
+                "post_id": local_id
+            }),
+        ));
+        assert_eq!(like_local_off["liked"], false);
+        assert_eq!(like_local_off["likes_count"], 0);
+        assert!(like_local_off["reaction_event"].is_null());
+
+        // PublicInternational like ON -> valid signed kind:7 with ZERO ["-"] & ZERO h-tags
+        let like_pub_on = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "toggle_like_townsquare_post",
+                "scope": "public_international",
+                "post_id": pub_id
+            }),
+        ));
+        assert_eq!(like_pub_on["liked"], true);
+        assert_eq!(like_pub_on["likes_count"], 1);
+        let pub_k7: NostrEventEnvelope =
+            serde_json::from_value(like_pub_on["reaction_event"].clone()).unwrap();
+        verify_nostr_event_signature(&pub_k7, "t-106-k7-pub").unwrap();
+        assert_eq!(pub_k7.kind, KIND_REACTION);
+        assert!(!pub_k7.has_nip70_protected_tag());
+        assert!(pub_k7.first_tag_value("h").is_none());
+
+        // Live sync ingestion for kind:7 (dedup, dislike "-" ignored, NIP-70 enforced!)
+        let sync_like = sign_test_ev(
+            0x51,
+            now + 5,
+            KIND_REACTION,
+            vec![
+                vec!["-".to_string()],
+                vec!["h".to_string(), "general".to_string()],
+                vec!["e".to_string(), local_id.clone()],
+            ],
+            "+".to_string(),
+        );
+        let sync_dislike = sign_test_ev(
+            0x52,
+            now + 6,
+            KIND_REACTION,
+            vec![
+                vec!["-".to_string()],
+                vec!["h".to_string(), "general".to_string()],
+                vec!["e".to_string(), local_id.clone()],
+            ],
+            "-".to_string(),
+        );
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, sync_like.clone(), "t-k7-1")
+            .unwrap());
+        assert!(!rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, sync_like, "t-k7-dup")
+            .unwrap());
+        assert!(!rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, sync_dislike, "t-k7-neg")
+            .unwrap());
+
+        let state_after = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({ "command": "load_townsquare_state" }),
+        ));
+        assert_eq!(state_after["like_counts"][&local_id], 1);
+        assert_eq!(state_after["like_counts"][&pub_id], 1);
+        assert_eq!(state_after["liked_post_ids"][0], pub_id);
+
+        // 5. Home Agenda `is_going` RSVP surfacing for both kind:31923 (Unix) and kind:31922 (YYYY-MM-DD)!
+        let time_ev_json = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "publish_townsquare_post",
+                "scope": "local_community",
+                "post_kind": "event",
+                "content": "Saturday Bitcoin Coffee",
+                "event_title": "Bitcoin Coffee",
+                "event_start_unix": now + 86_400,
+                "event_location_label": "Town Center Cafe"
+            }),
+        ));
+        let time_ev_id = time_ev_json["id"].as_str().unwrap().to_string();
+
+        // Ingest a kind:31922 date-based event for 2026-12-25 (day offset +2 from 2026-12-23!)
+        let date_ev = sign_test_ev(
+            0x55,
+            now + 10,
+            KIND_NIP52_DATE_EVENT,
+            vec![
+                vec!["-".to_string()],
+                vec!["h".to_string(), "general".to_string()],
+                vec!["d".to_string(), "ev-date-1".to_string()],
+                vec!["title".to_string(), "Community Potluck".to_string()],
+                vec!["start".to_string(), "2026-12-25".to_string()],
+            ],
+            "Bring a dish!".to_string(),
+        );
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, date_ev.clone(), "t-ev-date")
+            .unwrap());
+
+        // Before RSVP: both projected on AgendaSevenDay with is_going == false
+        let tiles_before = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({ "command": "query_home_tiles" }),
+        ));
+        let agenda_before = tiles_before["tiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["tile_kind"] == "agenda_seven_day")
+            .unwrap();
+        assert_eq!(agenda_before["days"][1]["events"][0]["event_id"], time_ev_id);
+        assert_eq!(agenda_before["days"][1]["events"][0]["is_going"], false);
+        assert_eq!(agenda_before["days"][2]["events"][0]["event_id"], date_ev.id);
+        assert_eq!(agenda_before["days"][2]["events"][0]["is_date_based"], true);
+        assert_eq!(agenda_before["days"][2]["events"][0]["is_going"], false);
+
+        // RSVP "accepted" on time_ev_id -> Home Agenda flips is_going == true!
+        let _rsvp = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "rsvp_townsquare_event",
+                "event_post_id": time_ev_id,
+                "status": "accepted"
+            }),
+        ));
+        let tiles_after = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({ "command": "query_home_tiles" }),
+        ));
+        let agenda_after = tiles_after["tiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["tile_kind"] == "agenda_seven_day")
+            .unwrap();
+        assert_eq!(agenda_after["days"][1]["events"][0]["event_id"], time_ev_id);
+        assert_eq!(agenda_after["days"][1]["events"][0]["is_going"], true);
+        assert_eq!(agenda_after["days"][2]["events"][0]["is_going"], false);
+    }
+
+    #[test]
+    fn sec_s106_02_and_cr_blocking_2_public_blossom_upload_and_switch_reset() {
+        use crate::network::{
+            LiveNetworkTransport, Nip42SignerFn, RelayPublishResult, RelaySyncBatchResult,
+            TransportFuture, MEDIA_STAGING_DIR_NAME,
+        };
+        use adapter_relay_sync::http_client::{
+            parse_public_blossom_upload_http_response, AdmissionRedeemWireResult,
+            BlossomFetchWireResult, BlossomUploadWireResult, Nip11FetchedDocument,
+            PublicBlossomUploadWireResult,
+        };
+        use core_types::MediaClass;
+        use std::sync::Mutex;
+
+        fn base64_decode_standard(input: &str) -> Vec<u8> {
+            let mut vals = Vec::with_capacity(input.len());
+            for b in input.bytes() {
+                if b == b'=' {
+                    break;
+                }
+                let v = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => panic!("invalid base64 byte {b}"),
+                };
+                vals.push(v);
+            }
+            let mut out = Vec::new();
+            for chunk in vals.chunks(4) {
+                let n0 = chunk[0];
+                let n1 = chunk[1];
+                out.push((n0 << 2) | (n1 >> 4));
+                if chunk.len() > 2 {
+                    let n2 = chunk[2];
+                    out.push((n1 << 4) | (n2 >> 2));
+                    if chunk.len() > 3 {
+                        let n3 = chunk[3];
+                        out.push((n2 << 6) | n3);
+                    }
+                }
+            }
+            out
+        }
+
+        #[derive(Clone)]
+        enum MockUploadMode {
+            Valid,
+            BadSha256,
+            SpoofPrivateUrl(String),
+            SpoofHttpUrl,
+        }
+
+        struct CapturedUpload {
+            origin: String,
+            mime: String,
+            sha256: String,
+            auth_header: String,
+            bytes_len: usize,
+        }
+
+        struct MockPublicBlossomTransport {
+            mode: Mutex<MockUploadMode>,
+            captured: Mutex<Option<CapturedUpload>>,
+        }
+
+        impl LiveNetworkTransport for MockPublicBlossomTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                relay_url: &'a str,
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, Nip11FetchedDocument> {
+                DisabledLiveNetworkTransport.fetch_nip11(relay_url, cancel_rx, trace_id)
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                relay_url: &'a str,
+                invite_code: &'a str,
+                x_nostr_auth_json: &'a str,
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, AdmissionRedeemWireResult> {
+                DisabledLiveNetworkTransport.redeem_admission_invite(
+                    relay_url,
+                    invite_code,
+                    x_nostr_auth_json,
+                    cancel_rx,
+                    trace_id,
+                )
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                canonical_relay_url: &'a str,
+                since_unix: Option<i64>,
+                sign_nip42: Nip42SignerFn,
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, RelaySyncBatchResult> {
+                DisabledLiveNetworkTransport.sync_community_relay(
+                    canonical_relay_url,
+                    since_unix,
+                    sign_nip42,
+                    cancel_rx,
+                    trace_id,
+                )
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                canonical_relay_url: &'a str,
+                event: &'a NostrEventEnvelope,
+                sign_nip42: Nip42SignerFn,
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, RelayPublishResult> {
+                DisabledLiveNetworkTransport.publish_community_event(
+                    canonical_relay_url,
+                    event,
+                    sign_nip42,
+                    cancel_rx,
+                    trace_id,
+                )
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                public_relay_url: &'a str,
+                since_unix: Option<i64>,
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                DisabledLiveNetworkTransport.sync_public_relay(
+                    public_relay_url,
+                    since_unix,
+                    cancel_rx,
+                    trace_id,
+                )
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                public_relay_url: &'a str,
+                event: &'a NostrEventEnvelope,
+                known_private_origins: &'a [String],
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, (bool, String)> {
+                DisabledLiveNetworkTransport.publish_public_event(
+                    public_relay_url,
+                    event,
+                    known_private_origins,
+                    cancel_rx,
+                    trace_id,
+                )
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                blossom_origin: &'a str,
+                storage_class: MediaClass,
+                mime: &'a str,
+                stripped_bytes: &'a [u8],
+                expected_sha256: &'a str,
+                x_nostr_auth_json: &'a str,
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, BlossomUploadWireResult> {
+                DisabledLiveNetworkTransport.upload_blossom(
+                    blossom_origin,
+                    storage_class,
+                    mime,
+                    stripped_bytes,
+                    expected_sha256,
+                    x_nostr_auth_json,
+                    cancel_rx,
+                    trace_id,
+                )
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                blossom_origin: &'a str,
+                sha256: &'a str,
+                storage_class: MediaClass,
+                x_nostr_auth_json: Option<&'a str>,
+                cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, BlossomFetchWireResult> {
+                DisabledLiveNetworkTransport.fetch_blossom(
+                    blossom_origin,
+                    sha256,
+                    storage_class,
+                    x_nostr_auth_json,
+                    cancel_rx,
+                    trace_id,
+                )
+            }
+            fn upload_public_blossom<'a>(
+                &'a self,
+                blossom_origin: &'a str,
+                mime: &'a str,
+                stripped_bytes: &'a [u8],
+                expected_sha256: &'a str,
+                authorization_header: &'a str,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                _trace_id: &'a str,
+            ) -> TransportFuture<'a, PublicBlossomUploadWireResult> {
+                let origin = blossom_origin.to_string();
+                let mime_s = mime.to_string();
+                let sha = expected_sha256.to_string();
+                let auth = authorization_header.to_string();
+                let size_bytes = stripped_bytes.len() as u64;
+                *self.captured.lock().unwrap() = Some(CapturedUpload {
+                    origin: origin.clone(),
+                    mime: mime_s.clone(),
+                    sha256: sha.clone(),
+                    auth_header: auth,
+                    bytes_len: stripped_bytes.len(),
+                });
+                let mode = self.mode.lock().unwrap().clone();
+                Box::pin(async move {
+                    match mode {
+                        MockUploadMode::Valid => Ok(PublicBlossomUploadWireResult {
+                            url: format!("{origin}/{sha}.png"),
+                            sha256: sha,
+                            mime: mime_s,
+                            size_bytes,
+                        }),
+                        MockUploadMode::BadSha256 => Ok(PublicBlossomUploadWireResult {
+                            url: format!("{origin}/{sha}.png"),
+                            sha256: "f".repeat(64),
+                            mime: mime_s,
+                            size_bytes,
+                        }),
+                        MockUploadMode::SpoofPrivateUrl(priv_url) => {
+                            Ok(PublicBlossomUploadWireResult {
+                                url: priv_url,
+                                sha256: sha,
+                                mime: mime_s,
+                                size_bytes,
+                            })
+                        }
+                        MockUploadMode::SpoofHttpUrl => Ok(PublicBlossomUploadWireResult {
+                            url: format!("http://blossom.primal.net/{sha}.png"),
+                            sha256: sha,
+                            mime: mime_s,
+                            size_bytes,
+                        }),
+                    }
+                })
+            }
+        }
+
+        let now = 1_798_030_000i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(7007));
+        let transport = Arc::new(MockPublicBlossomTransport {
+            mode: Mutex::new(MockUploadMode::Valid),
+            captured: Mutex::new(None),
+        });
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(transport.clone());
+
+        let uniq = format!("pca_s106_bud02_{}", std::process::id());
+        let root_dir = std::env::temp_dir().join(uniq);
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let staging_dir = root_dir.join(MEDIA_STAGING_DIR_NAME);
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let db_path = root_dir.join("runtime.db");
+        let msk_hex = "b2".repeat(32);
+
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: root_dir.to_string_lossy().to_string(),
+                    db_path: db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::from(msk_hex.as_str()),
+                },
+                "t-bud02-cfg",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let own_pk = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-bud02-prov")
+            .unwrap();
+        // Seed live-mode Community A (since live transport prunes RFC 2606 `.example` demo communities!)
+        {
+            let mut c_guard = rt.communities.lock().unwrap();
+            let mut comm_a = c_guard.active();
+            comm_a.community_id = "comm-a".to_string();
+            comm_a.name = "Community A".to_string();
+            comm_a.relay_url = "wss://relay.comm-a.org".to_string();
+            comm_a.blossom_url = "https://media.comm-a.org".to_string();
+            comm_a.lnurl_domain = "comm-a.org".to_string();
+            comm_a.role = CommunityRole::Neighbor;
+            c_guard.active_community_id = comm_a.community_id.clone();
+            c_guard
+                .catalog_by_relay
+                .insert(comm_a.relay_url.clone(), comm_a.clone());
+            c_guard.joined.push(comm_a);
+        }
+
+        let minimal_png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        #[allow(clippy::disallowed_methods)]
+        let write_staged = |name: &str, bytes: &[u8]| -> std::path::PathBuf {
+            let p = staging_dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+
+        // 1. Happy path: valid PNG upload signs BUD-01 kind:24242 auth event (zero ["-"]), verifies BIP-340 sig & unlinks staged file!
+        let p_ok = write_staged("photo_ok.png", minimal_png);
+        let up_ok = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "upload_public_blossom_image_file",
+                "staged_file_path": p_ok.to_string_lossy().to_string(),
+                "mime": "image/png"
+            }),
+        ));
+        assert_eq!(up_ok["auth_event_kind"], 24242);
+        assert_eq!(up_ok["mime"], "image/png");
+        assert!(!p_ok.exists(), "staged file MUST be unlinked after upload");
+
+        let cap = transport.captured.lock().unwrap().take().unwrap();
+        assert_eq!(cap.origin, DEFAULT_PUBLIC_BLOSSOM_SERVER_URL);
+        assert_eq!(cap.mime, "image/png");
+        assert_eq!(up_ok["sha256"], cap.sha256);
+        assert_eq!(
+            up_ok["url"],
+            format!("{}/{}.png", DEFAULT_PUBLIC_BLOSSOM_SERVER_URL, cap.sha256)
+        );
+        assert!(cap.bytes_len > 0);
+        let b64_payload = cap
+            .auth_header
+            .strip_prefix("Nostr ")
+            .expect("Authorization header must start with 'Nostr '");
+        let auth_ev: NostrEventEnvelope =
+            serde_json::from_slice(&base64_decode_standard(b64_payload)).unwrap();
+        verify_nostr_event_signature(&auth_ev, "t-bud02-sig").unwrap();
+        assert_eq!(auth_ev.kind, 24242);
+        assert_eq!(auth_ev.pubkey, own_pk);
+        assert_eq!(auth_ev.content, "Upload image");
+        assert!(!auth_ev.has_nip70_protected_tag());
+        assert!(auth_ev.first_tag_value("h").is_none());
+        assert_eq!(auth_ev.first_tag_value("t"), Some("upload"));
+        assert_eq!(auth_ev.first_tag_value("x"), Some(cap.sha256.as_str()));
+        assert_eq!(
+            auth_ev.first_tag_value("expiration"),
+            Some((now + 300).to_string().as_str())
+        );
+
+        // 2. Negative: Tourist denied fail-closed (`RelayChannelAclDenied`)
+        set_active_role(&rt, CommunityRole::Tourist);
+        let p_tour = write_staged("photo_tour.png", minimal_png);
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "upload_public_blossom_image_file",
+                    "staged_file_path": p_tour.to_string_lossy().to_string(),
+                    "mime": "image/png"
+                }),
+            ),
+            ErrorCode::RelayChannelAclDenied,
+        );
+        set_active_role(&rt, CommunityRole::Neighbor);
+
+        // 3. Negative: Unsupported MIME (`BlossomMimeRejected`) & oversized > 2 MiB (`BlossomQuotaExceeded`)
+        let p_mime = write_staged("photo_bad_mime.gif", minimal_png);
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "upload_public_blossom_image_file",
+                    "staged_file_path": p_mime.to_string_lossy().to_string(),
+                    "mime": "image/gif"
+                }),
+            ),
+            ErrorCode::BlossomMimeRejected,
+        );
+        let oversized = vec![0u8; (PUBLIC_BLOSSOM_IMAGE_MAX_BYTES as usize) + 1];
+        let p_big = write_staged("photo_big.png", &oversized);
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "upload_public_blossom_image_file",
+                    "staged_file_path": p_big.to_string_lossy().to_string(),
+                    "mime": "image/png"
+                }),
+            ),
+            ErrorCode::BlossomQuotaExceeded,
+        );
+
+        // 4. Negative: Descriptor SHA-256 mismatch, spoofed private community URL, spoofed http:// URL
+        *transport.mode.lock().unwrap() = MockUploadMode::BadSha256;
+        let p_sha = write_staged("photo_sha.png", minimal_png);
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "upload_public_blossom_image_file",
+                    "staged_file_path": p_sha.to_string_lossy().to_string(),
+                    "mime": "image/png"
+                }),
+            ),
+            ErrorCode::BlossomHashMismatch,
+        );
+
+        let active_blossom = rt.communities.lock().unwrap().active().blossom_url;
+        *transport.mode.lock().unwrap() =
+            MockUploadMode::SpoofPrivateUrl(format!("{active_blossom}/{}.png", "d".repeat(64)));
+        let p_priv = write_staged("photo_priv.png", minimal_png);
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "upload_public_blossom_image_file",
+                    "staged_file_path": p_priv.to_string_lossy().to_string(),
+                    "mime": "image/png"
+                }),
+            ),
+            ErrorCode::RelayScopeLeakBlocked,
+        );
+
+        *transport.mode.lock().unwrap() = MockUploadMode::SpoofHttpUrl;
+        let p_http = write_staged("photo_http.png", minimal_png);
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "upload_public_blossom_image_file",
+                    "staged_file_path": p_http.to_string_lossy().to_string(),
+                    "mime": "image/png"
+                }),
+            ),
+            ErrorCode::BlossomOriginInsecure,
+        );
+
+        // 5. Negative: HTTP parser blocks 3xx redirects (`BlossomSsrfBlocked`) & SHA-256 mismatches (`BlossomHashMismatch`)
+        assert_eq!(
+            parse_public_blossom_upload_http_response(
+                302,
+                b"",
+                &cap.sha256,
+                "image/png",
+                67,
+                "t-bud02-302"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::BlossomSsrfBlocked
+        );
+        assert_eq!(
+            parse_public_blossom_upload_http_response(
+                200,
+                format!(
+                    "{{\"url\":\"https://blossom.primal.net/{}.png\",\"sha256\":\"{}\"}}",
+                    cap.sha256,
+                    "e".repeat(64)
+                )
+                .as_bytes(),
+                &cap.sha256,
+                "image/png",
+                67,
+                "t-bud02-badsha"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::BlossomHashMismatch
+        );
+
+        // 6. Negative: Private-community-host collision fails closed on upload (`RelayScopeLeakBlocked`)
+        {
+            rt.townsquare_chat.lock().unwrap().public_blossom_server_url = active_blossom;
+        }
+        let p_coll = write_staged("photo_coll.png", minimal_png);
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "upload_public_blossom_image_file",
+                    "staged_file_path": p_coll.to_string_lossy().to_string(),
+                    "mime": "image/png"
+                }),
+            ),
+            ErrorCode::RelayScopeLeakBlocked,
+        );
+
+        // 7. SEC-S106-02: Configure `https://media.comm-b.org` while in Community A, then switch to Community B
+        // whose Blossom host is `media.comm-b.org` -> automatically resets to `DEFAULT_PUBLIC_BLOSSOM_SERVER_URL`!
+        let cfg_b = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "configure_international_media",
+                "public_blossom_server_url": "https://media.comm-b.org"
+            }),
+        ));
+        assert_eq!(
+            cfg_b["public_blossom_server_url"],
+            "https://media.comm-b.org"
+        );
+        {
+            let mut c_guard = rt.communities.lock().unwrap();
+            let mut comm_b = c_guard.active();
+            comm_b.community_id = "comm-b".to_string();
+            comm_b.name = "Community B".to_string();
+            comm_b.relay_url = "wss://relay.comm-b.org".to_string();
+            comm_b.blossom_url = "https://media.comm-b.org".to_string();
+            comm_b.lnurl_domain = "comm-b.org".to_string();
+            comm_b.role = CommunityRole::Neighbor;
+            c_guard
+                .catalog_by_relay
+                .insert(comm_b.relay_url.clone(), comm_b.clone());
+            c_guard.joined.push(comm_b);
+        }
+        let _switched = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "switch_active_community",
+                "community_id": "comm-b"
+            }),
+        ));
+        let state_after_switch = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({ "command": "load_townsquare_state" }),
+        ));
+        assert_eq!(
+            state_after_switch["public_blossom_server_url"],
+            DEFAULT_PUBLIC_BLOSSOM_SERVER_URL
+        );
 
         let _ = std::fs::remove_dir_all(&root_dir);
     }

@@ -10,6 +10,7 @@ import 'dart:typed_data' show Uint8List;
 
 import 'package:cupertino_ui/cupertino_ui.dart'
     show GlobalCupertinoLocalizations;
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:flutter_localizations/flutter_localizations.dart'
     show GlobalWidgetsLocalizations;
 import 'package:material_ui/material_ui.dart';
@@ -1757,6 +1758,14 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               _selectTab(AppTab.classroom);
             },
             onOpenTownsquare: () => _selectTab(AppTab.townsquare),
+            onOpenTownsquareEvents: () {
+              setState(() {
+                _activeTab = AppTab.townsquare;
+                _townsquareScope = TownsquareScope.community;
+                _townsquareFilter = TownsquareFilter.events;
+              });
+              _syncSensitiveTabSecurityLock();
+            },
           ),
         );
       case AppTab.market:
@@ -1939,6 +1948,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 _openTownsquareThreadSheet(context, snapshot, post),
             onRepostPost: (TownsquarePostItem post) =>
                 _handleTownsquareRepost(context, post),
+            onLikePost: (TownsquarePostItem post) =>
+                _handleTownsquareLike(context, post),
+            onSharePost: (TownsquarePostItem post) =>
+                _handleShareTownsquarePost(context, post),
             onDeletePost: (TownsquarePostItem post) =>
                 _confirmAndDeleteTownsquarePost(context, post).ignore(),
             onModeratePost: (TownsquarePostItem post, String action) =>
@@ -2018,6 +2031,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 _townsquareScope == TownsquareScope.international
                     ? null
                     : widget.facade.activeBlossomOriginUrl,
+            showInternationalImages: widget.facade.showInternationalImages,
+            privateCommunityHosts: widget.facade.privateCommunityHosts,
           ),
         );
       case AppTab.workshop:
@@ -2831,6 +2846,39 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     _showTownsquareNoticeSnackBar(context, res.message);
   }
 
+  void _handleTownsquareLike(BuildContext context, TownsquarePostItem post) {
+    final TownsquareScope postScope = post.isInternational
+        ? TownsquareScope.international
+        : TownsquareScope.community;
+    final TownsquareActionResult res = widget.facade.toggleLikeTownsquarePost(
+      postId: post.id,
+      scope: postScope,
+    );
+    if (res.success) {
+      setState(() {});
+      _triggerPostPublishSync();
+    } else {
+      _showTownsquareNoticeSnackBar(context, res.message);
+    }
+  }
+
+  void _handleShareTownsquarePost(
+    BuildContext context,
+    TownsquarePostItem post,
+  ) {
+    final String shareLink = ExternalMediaLinkSanitizer.buildShareLinkForPost(
+      postId: post.id,
+      isInternational: post.isInternational,
+      authorPubkey: post.authorPubkey,
+    );
+    Clipboard.setData(ClipboardData(text: shareLink)).ignore();
+    _showTownsquareNoticeSnackBar(
+      context,
+      post.isInternational ? 'Link copied' : 'Community post link copied',
+      key: const Key('share_post_copied_snackbar'),
+    );
+  }
+
   Future<void> _confirmAndDeleteTownsquarePost(
     BuildContext context,
     TownsquarePostItem post,
@@ -3048,6 +3096,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       context: context,
       facade: widget.facade,
       initialGroup: group,
+      onOpenProfile: (String pubkey) => _openPublicProfileSheet(
+        context,
+        pubkey,
+        zapScope: 'LOCAL_COMMUNITY',
+        zapOriginScope: 'LOCAL_COMMUNITY',
+      ),
       onThreadRead: () {
         if (!mounted) return;
         setState(() {});
@@ -3091,6 +3145,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       canPublishMerchantDeals: widget.facade.canPublishMerchantDeals,
       canPublishAnnouncements: widget.facade.canPublishAnnouncements,
       isSteward: widget.facade.isActiveMemberSteward,
+      isWebSurface: widget.facade.isWebSurface,
+      isLiveNetworkEnabled: widget.facade.isLiveNetworkEnabled,
+      onUploadInternationalPhotos: widget.facade.uploadInternationalPostPhotos,
       personalLabel: ownPersonal.displayName,
       shopLabel: ownShop.displayName.trim().isNotEmpty
           ? ownShop.displayName
@@ -3104,6 +3161,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         required ProfileSlot authorSlot,
         int? discountPercent,
         List<Uint8List>? photoBytesList,
+        List<String>? imageRefs,
         String? linkedListingId,
         int? discountExpiresAtUnix,
         String? eventTitle,
@@ -3119,6 +3177,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           authorSlot: authorSlot,
           discountPercent: discountPercent,
           photoBytesList: photoBytesList,
+          imageRefs: imageRefs,
           linkedListingId: linkedListingId,
           discountExpiresAtUnix: discountExpiresAtUnix,
           eventTitle: eventTitle,

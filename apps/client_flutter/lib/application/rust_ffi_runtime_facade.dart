@@ -1032,6 +1032,11 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   final Set<String> _cachedPinnedPostIds = <String>{};
   final Set<String> _cachedRepostedPostIds = <String>{};
   final Map<String, int> _cachedRepostCounts = <String, int>{};
+  final Set<String> _cachedLikedPostIds = <String>{};
+  final Map<String, int> _cachedLikeCounts = <String, int>{};
+  String _cachedPublicBlossomServerUrl =
+      AppRuntimeFacade.defaultPublicBlossomServerUrl;
+  bool _cachedShowInternationalImages = true;
   final Map<String, int> _cachedEventRsvpCounts = <String, int>{};
   final Set<String> _cachedEventGoingIds = <String>{};
   final Map<String, List<TownsquareReplyItem>> _cachedRepliesByPost =
@@ -1318,6 +1323,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedPinnedPostIds.clear();
     _cachedRepostedPostIds.clear();
     _cachedRepostCounts.clear();
+    _cachedLikedPostIds.clear();
+    _cachedLikeCounts.clear();
     _cachedEventRsvpCounts.clear();
     _cachedEventGoingIds.clear();
     _cachedRepliesByPost.clear();
@@ -1372,6 +1379,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _followedPubkeys.clear();
     _clearCommunityScopedTownsquareAndChatCaches();
     _cachedMutedPubkeys.clear();
+    _cachedPublicBlossomServerUrl =
+        AppRuntimeFacade.defaultPublicBlossomServerUrl;
+    _cachedShowInternationalImages = true;
     _publicRelays
       ..clear()
       ..addAll(const <String>['wss://relay.damus.io', 'wss://nos.lol']);
@@ -2650,6 +2660,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     bool isShopSlot = false;
     bool hasDiscountTag = false;
     final List<String> imageRefs = <String>[];
+    final List<String> imetaImageHintUrls = <String>[];
 
     for (final dynamic rawTag in rawTags) {
       if (rawTag is List<dynamic> && rawTag.length >= 2) {
@@ -2680,6 +2691,28 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           eventLocationLabel = val;
         } else if (key == 'image' && val.isNotEmpty && imageRefs.length < 4) {
           if (!imageRefs.contains(val)) imageRefs.add(val);
+          if (!imetaImageHintUrls.contains(val)) imetaImageHintUrls.add(val);
+        } else if (key == 'imeta' && imageRefs.length < 4) {
+          String? imetaUrl;
+          bool imetaIsImage = false;
+          for (int idx = 1; idx < rawTag.length; idx++) {
+            final String entry = rawTag[idx].toString().trim();
+            final String lowerEntry = entry.toLowerCase();
+            if (lowerEntry.startsWith('url ')) {
+              final String urlVal = entry.substring(4).trim();
+              if (urlVal.isNotEmpty) {
+                imetaUrl = urlVal;
+              }
+            } else if (lowerEntry.startsWith('m image/')) {
+              imetaIsImage = true;
+            }
+          }
+          if (imetaUrl != null && imageRefs.length < 4) {
+            if (!imageRefs.contains(imetaUrl)) imageRefs.add(imetaUrl);
+            if (imetaIsImage && !imetaImageHintUrls.contains(imetaUrl)) {
+              imetaImageHintUrls.add(imetaUrl);
+            }
+          }
         } else if (key == 't' && val.toLowerCase() == 'announcement') {
           isAnnouncement = true;
         } else if (key == 't' && val.toLowerCase() == 'discount') {
@@ -2810,9 +2843,61 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         eventMeta = parts.join(' · ');
       }
     }
+    final Set<String> blockedHosts =
+        isInternational ? privateCommunityHosts : const <String>{};
     final List<String> externalMediaUrls = isInternational
-        ? ExternalMediaLinkSanitizer.extractSanitizedUrls(content)
+        ? List<String>.unmodifiable(<String>{
+            ...ExternalMediaLinkSanitizer.extractSanitizedUrls(
+              content,
+              blockedHosts: blockedHosts,
+            ),
+            ...imageRefs
+                .map(
+                  (String rawRef) => ExternalMediaLinkSanitizer.sanitizeUrl(
+                    rawRef,
+                    blockedHosts: blockedHosts,
+                  ),
+                )
+                .whereType<SanitizedExternalUrl>()
+                .map((SanitizedExternalUrl u) => u.url),
+          })
         : const <String>[];
+    final List<String> externalImageUrls = isInternational
+        ? List<String>.unmodifiable(<String>{
+            ...imetaImageHintUrls
+                .map(
+                  (String rawRef) => ExternalMediaLinkSanitizer.sanitizeUrl(
+                    rawRef,
+                    blockedHosts: blockedHosts,
+                    forceImageKind: true,
+                  ),
+                )
+                .whereType<SanitizedExternalUrl>()
+                .map((SanitizedExternalUrl u) => u.url),
+            ...externalMediaUrls
+                .map(
+                  (String rawRef) => ExternalMediaLinkSanitizer.sanitizeUrl(
+                    rawRef,
+                    blockedHosts: blockedHosts,
+                  ),
+                )
+                .whereType<SanitizedExternalUrl>()
+                .where((SanitizedExternalUrl u) => u.kind == ExternalUrlKind.image)
+                .map((SanitizedExternalUrl u) => u.url),
+          })
+        : const <String>[];
+    if (isInternational && externalMediaUrls.isNotEmpty) {
+      for (final String url in externalMediaUrls) {
+        final RegExpMatch? m =
+            RegExp(r'([0-9a-f]{64})(?:\.[a-z0-9]+)?$').firstMatch(url);
+        final String? digest = m?.group(1);
+        final Uint8List? cached =
+            digest != null ? _listingPhotoCache.get(digest) : null;
+        if (cached != null) {
+          cachedPhotos.add(cached);
+        }
+      }
+    }
 
     return TownsquarePostItem(
       id: id,
@@ -2828,8 +2913,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       body: content,
       repliesCount: postReplies.length,
       repostsCount: _cachedRepostCounts[id] ?? 0,
+      likesCount: _cachedLikeCounts[id] ?? 0,
       zapsSats: _rustPostZapDeltas[id] ?? 0,
-      hasPhoto: resolvedImageRefs.isNotEmpty || cachedPhotos.isNotEmpty,
+      hasPhoto: resolvedImageRefs.isNotEmpty ||
+          cachedPhotos.isNotEmpty ||
+          externalMediaUrls.isNotEmpty ||
+          externalImageUrls.isNotEmpty,
       imageRefs: List<String>.unmodifiable(resolvedImageRefs),
       photoBytesList: List<Uint8List>.unmodifiable(cachedPhotos),
       isPinned: _cachedPinnedPostIds.contains(id),
@@ -2845,9 +2934,11 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       rsvpGoingCount: _cachedEventRsvpCounts[id] ?? 0,
       isGoing: _cachedEventGoingIds.contains(id),
       isRepostedByMe: _cachedRepostedPostIds.contains(id),
+      isLikedByMe: _cachedLikedPostIds.contains(id),
       isSaved: _cachedSavedPostIds.contains(id),
       isOwnPost: isOwnPost,
       externalMediaUrls: externalMediaUrls,
+      externalImageUrls: externalImageUrls,
       discountBadge: isDiscount
           ? (discountPct != null && discountPct.isNotEmpty
               ? '$discountPct% OFF · SATS'
@@ -2925,6 +3016,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (dto['tourist_can_post_general'] is bool) {
       _cachedTouristCanPostGeneral = dto['tourist_can_post_general'] as bool;
     }
+    if (dto['show_international_images'] is bool) {
+      _cachedShowInternationalImages =
+          dto['show_international_images'] as bool;
+    }
+    final String? pubBlossom =
+        ExternalMediaLinkSanitizer.sanitizePublicBlossomOriginUrl(
+      dto['public_blossom_server_url'] as String?,
+    );
+    if (pubBlossom != null) {
+      _cachedPublicBlossomServerUrl = pubBlossom;
+    }
 
     _cachedPinnedPostIds
       ..clear()
@@ -2953,6 +3055,22 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           final int? count = (v as num?)?.toInt();
           if (key.isNotEmpty && count != null) {
             _cachedRepostCounts[key] = count;
+          }
+        },
+      );
+    }
+
+    _cachedLikedPostIds
+      ..clear()
+      ..addAll(_parseStringList(dto['liked_post_ids']));
+    _cachedLikeCounts.clear();
+    if (dto['like_counts'] is Map<dynamic, dynamic>) {
+      (dto['like_counts'] as Map<dynamic, dynamic>).forEach(
+        (dynamic k, dynamic v) {
+          final String key = k.toString().trim();
+          final int? count = (v as num?)?.toInt();
+          if (key.isNotEmpty && count != null) {
+            _cachedLikeCounts[key] = count;
           }
         },
       );
@@ -3110,8 +3228,27 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final List<({String digest, Uint8List bytes, String mimeType})> stagedPhotos =
         <({String digest, Uint8List bytes, String mimeType})>[];
     final List<String> finalImageRefs = <String>[];
+    final List<String> providedImageRefs = <String>[
+      if (imageRefs != null)
+        ...imageRefs.map((String r) => r.trim()).where((String r) => r.isNotEmpty),
+    ];
 
     try {
+      // CR Blocking #2: in live network mode on International, NEVER fabricate an
+      // unuploaded 404 URL from raw photoBytesList without verified pre-uploaded imageRefs!
+      if (scope == TownsquareScope.international &&
+          isLiveNetworkEnabled &&
+          photoBytesList != null &&
+          photoBytesList.isNotEmpty &&
+          providedImageRefs.isEmpty) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'MEDIA_UPLOAD_FAILED',
+          message:
+              'Upload photos to your public Blossom server before publishing to International.',
+          traceId: traceId,
+        );
+      }
       if (photoBytesList != null && photoBytesList.isNotEmpty) {
         for (final Uint8List rawPhoto in photoBytesList.take(4)) {
           try {
@@ -3124,7 +3261,16 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               bytes: sanitizedBytes,
               mimeType: sanitized.mimeType,
             ));
-            finalImageRefs.add('blossom://$digest');
+            if (scope == TownsquareScope.international) {
+              if (!isLiveNetworkEnabled && providedImageRefs.isEmpty) {
+                final String ext = sanitized.mimeType == 'image/jpeg'
+                    ? 'jpg'
+                    : (sanitized.mimeType == 'image/webp' ? 'webp' : 'png');
+                finalImageRefs.add('$_cachedPublicBlossomServerUrl/$digest.$ext');
+              }
+            } else {
+              finalImageRefs.add('blossom://$digest');
+            }
           } on ImageValidationException catch (e) {
             return TownsquarePublishResult(
               success: false,
@@ -3142,15 +3288,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           }
         }
       }
-      if (imageRefs != null) {
-        for (final String rawRef in imageRefs) {
-          _guardNoNul(rawRef, 'imageRefs');
-          final String cleanRef = rawRef.trim();
-          if (cleanRef.isNotEmpty &&
-              !finalImageRefs.contains(cleanRef) &&
-              finalImageRefs.length < 4) {
-            finalImageRefs.add(cleanRef);
-          }
+      for (final String cleanRef in providedImageRefs) {
+        _guardNoNul(cleanRef, 'imageRefs');
+        if (!finalImageRefs.contains(cleanRef) && finalImageRefs.length < 4) {
+          finalImageRefs.add(cleanRef);
         }
       }
 
@@ -3189,7 +3330,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         for (final ({String digest, Uint8List bytes, String mimeType}) photo
             in stagedPhotos) {
           _listingPhotoCache.putOwnedCopy(photo.digest, photo.bytes);
-          if (isLiveNetworkEnabled && _storageRootDir != null) {
+          // Strictly upload to private community Blossom ONLY for LocalCommunity posts (`ADR-0006` §10.6 #5)!
+          if (scope == TownsquareScope.community &&
+              isLiveNetworkEnabled &&
+              _storageRootDir != null) {
             final Uint8List uploadCopy = Uint8List.fromList(photo.bytes);
             _uploadListingPhotoToBlossomBackground(
               bytes: uploadCopy,
@@ -3402,6 +3546,188 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         message: active ? 'Reposted.' : 'Repost removed.',
         count: count,
         active: active,
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return TownsquareActionResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  TownsquareActionResult toggleLikeTownsquarePost({
+    required String postId,
+    required TownsquareScope scope,
+  }) {
+    _ensureOpen();
+    _guardNoNul(postId, 'postId');
+    final String traceId = 'dart-ffi-ts-like-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'toggle_like_townsquare_post',
+        'scope': _scopeToWire(scope),
+        'post_id': postId,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final int? count = (dto?['likes_count'] as num?)?.toInt() ??
+          (dto?['count'] as num?)?.toInt();
+      final bool active = (dto?['liked'] as bool?) ??
+          (dto?['active'] as bool?) ??
+          !_cachedLikedPostIds.contains(postId);
+      if (active) {
+        _cachedLikedPostIds.add(postId);
+      } else {
+        _cachedLikedPostIds.remove(postId);
+      }
+      if (count != null) {
+        _cachedLikeCounts[postId] = count;
+      }
+      return TownsquareActionResult(
+        success: true,
+        message: active ? 'Liked.' : 'Like removed.',
+        count: count,
+        active: active,
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return TownsquareActionResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  String get publicBlossomServerUrl => _cachedPublicBlossomServerUrl;
+
+  @override
+  bool get showInternationalImages => _cachedShowInternationalImages;
+
+  @override
+  Set<String> get privateCommunityHosts {
+    final Set<String> hosts = <String>{};
+    void addHostFromUrl(String? rawUrl) {
+      if (rawUrl == null || rawUrl.trim().isEmpty) return;
+      final Uri? u = Uri.tryParse(rawUrl.trim());
+      if (u != null && u.host.trim().isNotEmpty) {
+        hosts.add(u.host.trim().toLowerCase());
+      }
+    }
+
+    if (activeRelayHost != null && activeRelayHost!.trim().isNotEmpty) {
+      hosts.add(activeRelayHost!.trim().toLowerCase());
+    }
+    addHostFromUrl(_cachedActiveCommunity?.relayUrl);
+    addHostFromUrl(_cachedActiveCommunity?.blossomUrl);
+    addHostFromUrl(_cachedActiveBlossomUrl);
+    addHostFromUrl(_activeBlossomOriginUrl());
+    for (final CommunitySummaryModel c in _cachedCommunities) {
+      addHostFromUrl(c.relayUrl);
+      addHostFromUrl(c.blossomUrl);
+    }
+    return Set<String>.unmodifiable(hosts);
+  }
+
+  @override
+  TownsquareActionResult configureInternationalMedia({
+    String? publicBlossomServerUrl,
+    bool? showInternationalImages,
+  }) {
+    _ensureOpen();
+    if (publicBlossomServerUrl != null) {
+      _guardNoNul(publicBlossomServerUrl, 'publicBlossomServerUrl');
+    }
+    final String traceId = 'dart-ffi-intl-media-${_cmdCounter++}';
+    String? canonicalUrl;
+    if (publicBlossomServerUrl != null) {
+      canonicalUrl = ExternalMediaLinkSanitizer.sanitizePublicBlossomOriginUrl(
+        publicBlossomServerUrl,
+      );
+      if (canonicalUrl == null) {
+        return TownsquareActionResult(
+          success: false,
+          errorCode: 'WALLET_LNURL_SSRF_BLOCKED',
+          message: 'Enter a valid HTTPS public Blossom server URL.',
+          traceId: traceId,
+        );
+      }
+      final String? host = Uri.tryParse(canonicalUrl)?.host.toLowerCase();
+      final Set<String> privateHosts = <String>{
+        'relay.kijiji.example',
+        'kilifi.circular.example',
+      };
+      for (final CommunitySummaryModel c in _cachedCommunities) {
+        final String? rh = _canonicalWssHost(c.relayUrl);
+        if (rh != null) privateHosts.add(rh);
+      }
+      final String? activeBlossomHost = _cachedActiveBlossomUrl != null
+          ? Uri.tryParse(_cachedActiveBlossomUrl!)?.host.toLowerCase()
+          : null;
+      if (activeBlossomHost != null && activeBlossomHost.isNotEmpty) {
+        privateHosts.add(activeBlossomHost);
+      }
+      if (host != null && privateHosts.contains(host)) {
+        return TownsquareActionResult(
+          success: false,
+          errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+          message:
+              'Private community servers cannot be used as your public International media host.',
+          traceId: traceId,
+        );
+      }
+    }
+
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'configure_international_media',
+        if (canonicalUrl != null) 'public_blossom_server_url': canonicalUrl,
+        if (showInternationalImages != null)
+          'show_international_images': showInternationalImages,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final String? updatedUrl =
+          ExternalMediaLinkSanitizer.sanitizePublicBlossomOriginUrl(
+        dto?['public_blossom_server_url'] as String?,
+      );
+      if (updatedUrl != null) {
+        _cachedPublicBlossomServerUrl = updatedUrl;
+      } else if (canonicalUrl != null) {
+        _cachedPublicBlossomServerUrl = canonicalUrl;
+      }
+      if (dto?['show_international_images'] is bool) {
+        _cachedShowInternationalImages =
+            dto!['show_international_images'] as bool;
+      } else if (showInternationalImages != null) {
+        _cachedShowInternationalImages = showInternationalImages;
+      }
+      return TownsquareActionResult(
+        success: true,
+        message: 'International media settings updated.',
+        active: _cachedShowInternationalImages,
         traceId: traceId,
       );
     }
@@ -5985,11 +6311,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final bool isJoined =
         (map['is_joined'] as bool?) ?? (relayUrl.isNotEmpty && isJoinedDefault);
 
+    final String? blossomUrl = _nonEmptyString(map['blossom_url']);
     return CommunitySummaryModel(
       id: id,
       name: name,
       shortName: shortName,
       relayUrl: relayUrl,
+      blossomUrl: blossomUrl,
       lnurlDomain: lnurlDomain,
       addressRailMode: railMode,
       isMockupFallbackDomain: isMockupFallback,
@@ -7580,6 +7908,194 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       traceId,
     );
     return BlossomUploadResultDto.fromJson(_parseOkJsonPayload(resp, traceId));
+  }
+
+  @override
+  Future<BlossomUploadResultDto> uploadPublicBlossomImageFile({
+    required String stagedFilePath,
+    required String mime,
+  }) async {
+    _ensureOpen();
+    _guardNoNul(stagedFilePath, 'stagedFilePath');
+    _guardNoNul(mime, 'mime');
+    final String traceId = 'dart-ffi-pub-blossom-up-${_cmdCounter++}';
+    final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+      <String, dynamic>{
+        'command': 'upload_public_blossom_image_file',
+        'staged_file_path': stagedFilePath,
+        'mime': mime,
+      },
+      traceId,
+    );
+    return BlossomUploadResultDto.fromJson(_parseOkJsonPayload(resp, traceId));
+  }
+
+  @override
+  Future<TownsquarePhotoUploadBatchResult> uploadInternationalPostPhotos(
+    List<Uint8List> photos,
+  ) async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-intl-photo-batch-${_cmdCounter++}';
+    if (isWebSurface && isLiveNetworkEnabled) {
+      return TownsquarePhotoUploadBatchResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message:
+            'Public photo uploads to Nostr Blossom servers require the Android/iOS app.',
+        traceId: traceId,
+      );
+    }
+    if (photos.isEmpty) {
+      return TownsquarePhotoUploadBatchResult(
+        success: true,
+        urls: const <String>[],
+        traceId: traceId,
+      );
+    }
+    final List<({String digest, Uint8List bytes, String mimeType})> sanitizedList =
+        <({String digest, Uint8List bytes, String mimeType})>[];
+    try {
+      for (final Uint8List raw in photos.take(4)) {
+        try {
+          final PickedProfileImage sanitized = sanitizePickedImageBytes(raw);
+          sanitizedList.add((
+            digest: sha256Hex(sanitized.bytes),
+            bytes: sanitized.bytes,
+            mimeType: sanitized.mimeType,
+          ));
+        } on ImageValidationException catch (e) {
+          return TownsquarePhotoUploadBatchResult(
+            success: false,
+            errorCode: e.errorCode,
+            message: e.message,
+            traceId: traceId,
+          );
+        } on FormatException catch (e) {
+          return TownsquarePhotoUploadBatchResult(
+            success: false,
+            errorCode: 'IMAGE_FORMAT_UNSUPPORTED',
+            message: e.message,
+            traceId: traceId,
+          );
+        }
+      }
+
+      if (!isLiveNetworkEnabled) {
+        final List<String> offlineUrls = <String>[];
+        for (final ({String digest, Uint8List bytes, String mimeType}) item
+            in sanitizedList) {
+          _listingPhotoCache.putOwnedCopy(item.digest, item.bytes);
+          final String ext = _safeImageExtensionForMime(item.mimeType) ?? 'jpg';
+          offlineUrls.add('$_cachedPublicBlossomServerUrl/${item.digest}.$ext');
+        }
+        return TownsquarePhotoUploadBatchResult(
+          success: true,
+          urls: List<String>.unmodifiable(offlineUrls),
+          message: 'Photos prepared for International preview.',
+          traceId: traceId,
+        );
+      }
+
+      final String? rootDir = _storageRootDir;
+      if (rootDir == null || rootDir.trim().isEmpty) {
+        return TownsquarePhotoUploadBatchResult(
+          success: false,
+          errorCode: 'MEDIA_UPLOAD_FAILED',
+          message:
+              'Local media staging storage is unavailable. Cannot upload public photo.',
+          traceId: traceId,
+        );
+      }
+
+      final Directory stagingDir =
+          Directory('$rootDir${Platform.pathSeparator}media_staging');
+      await stagingDir.create(recursive: true);
+      final Set<String> blockedHosts = privateCommunityHosts;
+      final List<String> verifiedUrls = <String>[];
+
+      for (final ({String digest, Uint8List bytes, String mimeType}) item
+          in sanitizedList) {
+        final String? ext = _safeImageExtensionForMime(item.mimeType);
+        if (ext == null) {
+          return TownsquarePhotoUploadBatchResult(
+            success: false,
+            errorCode: 'IMAGE_FORMAT_UNSUPPORTED',
+            message: 'Only JPEG, PNG, and WebP photos are supported.',
+            traceId: traceId,
+          );
+        }
+        final File stagedFile = File(
+          '${stagingDir.path}${Platform.pathSeparator}intl_post_${++_stagingFileCounter}.$ext',
+        );
+        try {
+          await stagedFile.writeAsBytes(item.bytes, flush: true);
+          final BlossomUploadResultDto uploaded =
+              await uploadPublicBlossomImageFile(
+            stagedFilePath: stagedFile.path,
+            mime: item.mimeType,
+          );
+          final SanitizedExternalUrl? verified =
+              ExternalMediaLinkSanitizer.sanitizeUrl(
+            uploaded.fullUrl,
+            blockedHosts: blockedHosts,
+            forceImageKind: true,
+          );
+          if (verified == null) {
+            return TownsquarePhotoUploadBatchResult(
+              success: false,
+              errorCode: 'MEDIA_UPLOAD_FAILED',
+              message:
+                  'Public Blossom server returned an unverified or restricted URL.',
+              traceId: traceId,
+            );
+          }
+          _listingPhotoCache.putOwnedCopy(item.digest, item.bytes);
+          if (uploaded.sha256.trim().isNotEmpty &&
+              uploaded.sha256.trim().toLowerCase() != item.digest) {
+            _listingPhotoCache.putOwnedCopy(
+              uploaded.sha256.trim().toLowerCase(),
+              item.bytes,
+            );
+          }
+          verifiedUrls.add(verified.url);
+        } on RuntimeCommandException catch (e) {
+          return TownsquarePhotoUploadBatchResult(
+            success: false,
+            errorCode: e.errorCode,
+            message: e.message,
+            traceId: e.traceId ?? traceId,
+          );
+        } on Object {
+          return TownsquarePhotoUploadBatchResult(
+            success: false,
+            errorCode: 'MEDIA_UPLOAD_FAILED',
+            message:
+                'Could not upload photo to public Blossom server. Post was not published.',
+            traceId: traceId,
+          );
+        } finally {
+          if (await stagedFile.exists()) {
+            try {
+              await stagedFile.delete();
+            } on Object {
+              // Best-effort temp cleanup.
+            }
+          }
+        }
+      }
+
+      return TownsquarePhotoUploadBatchResult(
+        success: true,
+        urls: List<String>.unmodifiable(verifiedUrls),
+        message: 'Photos uploaded to public Blossom server.',
+        traceId: traceId,
+      );
+    } finally {
+      for (final ({String digest, Uint8List bytes, String mimeType}) item
+          in sanitizedList) {
+        AppRuntimeFacade.zeroizeByteBuffer(item.bytes);
+      }
+    }
   }
 
   @override

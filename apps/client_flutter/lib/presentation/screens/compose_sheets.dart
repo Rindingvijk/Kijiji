@@ -19,6 +19,7 @@ typedef TownsquareRichPublishCallback = TownsquarePublishResult Function({
   required ProfileSlot authorSlot,
   int? discountPercent,
   List<Uint8List>? photoBytesList,
+  List<String>? imageRefs,
   String? linkedListingId,
   int? discountExpiresAtUnix,
   String? eventTitle,
@@ -39,6 +40,11 @@ Future<void> showTownsquareComposeSheet({
   bool canPublishMerchantDeals = true,
   bool canPublishAnnouncements = false,
   bool isSteward = false,
+  bool isWebSurface = false,
+  bool isLiveNetworkEnabled = false,
+  Future<TownsquarePhotoUploadBatchResult> Function(List<Uint8List> photos)?
+      onUploadInternationalPhotos,
+  Future<PickedProfileImage?> Function()? pickPhotoOverride,
   String personalLabel = 'Personal',
   String shopLabel = 'Shop',
   List<MarketProductItem> marketListings = const <MarketProductItem>[],
@@ -56,6 +62,10 @@ Future<void> showTownsquareComposeSheet({
         canPublishMerchantDeals: canPublishMerchantDeals,
         canPublishAnnouncements: canPublishAnnouncements,
         isSteward: isSteward,
+        isWebSurface: isWebSurface,
+        isLiveNetworkEnabled: isLiveNetworkEnabled,
+        onUploadInternationalPhotos: onUploadInternationalPhotos,
+        pickPhotoOverride: pickPhotoOverride,
         personalLabel: personalLabel,
         shopLabel: shopLabel,
         marketListings: marketListings,
@@ -76,6 +86,10 @@ class TownsquareComposeSheet extends StatefulWidget {
     this.canPublishMerchantDeals = true,
     this.canPublishAnnouncements = false,
     this.isSteward = false,
+    this.isWebSurface = false,
+    this.isLiveNetworkEnabled = false,
+    this.onUploadInternationalPhotos,
+    this.pickPhotoOverride,
     this.personalLabel = 'Personal',
     this.shopLabel = 'Shop',
     this.marketListings = const <MarketProductItem>[],
@@ -93,6 +107,12 @@ class TownsquareComposeSheet extends StatefulWidget {
   final bool canPublishMerchantDeals;
   final bool canPublishAnnouncements;
   final bool isSteward;
+  final bool isWebSurface;
+  final bool isLiveNetworkEnabled;
+  final Future<TownsquarePhotoUploadBatchResult> Function(
+    List<Uint8List> photos,
+  )? onUploadInternationalPhotos;
+  final Future<PickedProfileImage?> Function()? pickPhotoOverride;
   final String personalLabel;
   final String shopLabel;
   final List<MarketProductItem> marketListings;
@@ -119,6 +139,7 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
   bool _pinAnnouncement = false;
   final List<Uint8List> _pickedPhotos = <Uint8List>[];
   bool _isPickingPhoto = false;
+  bool _isUploadingPhotos = false;
   bool _isPolishingText = false;
   String? _prePolishContent;
   String? _error;
@@ -153,12 +174,24 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
   }
 
   Future<void> _pickPhoto() async {
-    if (_isInternational || _isPickingPhoto || _pickedPhotos.length >= _kMaxPhotos) {
+    if (_isPickingPhoto ||
+        _isUploadingPhotos ||
+        _pickedPhotos.length >= _kMaxPhotos) {
+      return;
+    }
+    if (_isInternational && widget.isWebSurface && widget.isLiveNetworkEnabled) {
+      setState(() {
+        _error =
+            'Public photo uploads to Nostr Blossom servers require the Android/iOS app.';
+        _errorTraceId = null;
+      });
       return;
     }
     setState(() => _isPickingPhoto = true);
     try {
-      final PickedProfileImage? picked = await ProfileImagePicker.pickImage();
+      final PickedProfileImage? picked = await (widget.pickPhotoOverride != null
+          ? widget.pickPhotoOverride!()
+          : ProfileImagePicker.pickImage());
       if (!mounted) {
         if (picked != null) {
           AppRuntimeFacade.zeroizeByteBuffer(picked.bytes);
@@ -258,7 +291,8 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
     });
   }
 
-  void _submit() {
+  Future<void> _submit() async {
+    if (_isUploadingPhotos) return;
     final TownsquarePostKind effectiveKind =
         _isInternational ? TownsquarePostKind.note : _postKind;
     final ProfileSlot effectiveSlot =
@@ -273,15 +307,67 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
     final int? eventStartUnix =
         isEvent ? widget.nowUnix + (_eventStartOffsetHours * 3600) : null;
 
+    List<String>? verifiedImageRefs;
+    if (_isInternational &&
+        _pickedPhotos.isNotEmpty &&
+        widget.isLiveNetworkEnabled) {
+      if (widget.isWebSurface) {
+        setState(() {
+          _error =
+              'Public photo uploads to Nostr Blossom servers require the Android/iOS app.';
+          _errorTraceId = null;
+        });
+        return;
+      }
+      if (widget.onUploadInternationalPhotos == null) {
+        setState(() {
+          _error =
+              'Public Blossom photo upload is unavailable right now. Post was not published.';
+          _errorTraceId = null;
+        });
+        return;
+      }
+      setState(() {
+        _isUploadingPhotos = true;
+        _error = null;
+        _errorTraceId = null;
+      });
+      try {
+        final TownsquarePhotoUploadBatchResult uploaded =
+            await widget.onUploadInternationalPhotos!(
+          List<Uint8List>.unmodifiable(_pickedPhotos),
+        );
+        if (!mounted) return;
+        if (!uploaded.success || uploaded.urls.isEmpty) {
+          setState(() {
+            _isUploadingPhotos = false;
+            _error = uploaded.errorCode != null
+                ? '${uploaded.message} (${uploaded.errorCode})'
+                : (uploaded.message.isNotEmpty
+                    ? uploaded.message
+                    : 'Could not upload photo to public Blossom server.');
+            _errorTraceId = uploaded.traceId;
+          });
+          return;
+        }
+        verifiedImageRefs = uploaded.urls;
+      } finally {
+        if (mounted && _isUploadingPhotos) {
+          setState(() => _isUploadingPhotos = false);
+        }
+      }
+    }
+
     final TownsquarePublishResult res = widget.onPublishRich != null
         ? widget.onPublishRich!(
             content: _contentController.text.trim(),
             postKind: effectiveKind,
             authorSlot: effectiveSlot,
             discountPercent: isDiscount ? _discountPercent : null,
-            photoBytesList: (!_isInternational && _pickedPhotos.isNotEmpty)
+            photoBytesList: _pickedPhotos.isNotEmpty
                 ? List<Uint8List>.unmodifiable(_pickedPhotos)
                 : null,
+            imageRefs: verifiedImageRefs,
             linkedListingId: isDiscount ? _selectedListingId : null,
             discountExpiresAtUnix: discountExpiresAtUnix,
             eventTitle: isEvent ? _eventTitleController.text.trim() : null,
@@ -298,7 +384,9 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
 
     if (res.success) {
       _zeroizeAndClearPickedPhotos();
-      Navigator.of(context).pop();
+      if (mounted) {
+        Navigator.of(context).maybePop();
+      }
       return;
     }
     setState(() {
@@ -406,49 +494,40 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          // Explicit Community vs International Scope Badge
-          Container(
-            key: const Key('compose_scope_badge'),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: isInternational
-                  ? KijijiTokens.statusCautionTint
-                  : KijijiTokens.surfaceSunGold,
-              borderRadius: BorderRadius.circular(999),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                KijijiStiftIcon(
-                  isInternational ? StiftIconId.globe : StiftIconId.shield,
-                  size: 15,
-                  color: isInternational
-                      ? KijijiTokens.statusCaution
-                      : KijijiTokens.surfaceEspresso,
-                ),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    isInternational
-                        ? 'International · Public Worldwide'
-                        : '${widget.communityShortName} · Community Relay',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w800,
-                      color: isInternational
-                          ? KijijiTokens.statusCaution
-                          : KijijiTokens.surfaceEspresso,
+          // International Scope Badge + Non-dismissible warning banner (`ADR-0006` §10.3 & §10.6 #4:
+          // redundant yellow Local Community Relay pill removed cleanly!)
+          if (isInternational) ...<Widget>[
+            Container(
+              key: const Key('compose_scope_badge'),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusCautionTint,
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  KijijiStiftIcon(
+                    StiftIconId.globe,
+                    size: 15,
+                    color: KijijiTokens.statusCaution,
+                  ),
+                  SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      'International · Public Worldwide',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.statusCaution,
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-
-          // Non-dismissible International warning banner (`ADR-0006` §10.3)
-          if (isInternational) ...<Widget>[
             const SizedBox(height: 10),
             Container(
               key: const Key('compose_international_warning_banner'),
@@ -481,11 +560,11 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                 ],
               ),
             ),
+            const SizedBox(height: 10),
           ],
 
           // Prominent Post As Personal (Espresso) vs Shop (Sun-Gold) for Merchants on Community
           if (!isInternational && widget.canPublishMerchantDeals) ...<Widget>[
-            const SizedBox(height: 12),
             const Text(
               'Post as',
               style: TextStyle(
@@ -523,239 +602,10 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                 ),
               ],
             ),
-          ],
-
-          // Role-gated 4-type selector pills (Community only; International is plain note)
-          if (!isInternational) ...<Widget>[
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: <Widget>[
-                ChoiceChip(
-                  key: const Key('compose_kind_note'),
-                  label: const Text('Note'),
-                  showCheckmark: false,
-                  selected: effectiveKind == TownsquarePostKind.note,
-                  selectedColor: KijijiTokens.surfaceSunGold,
-                  backgroundColor: KijijiTokens.surfacePaper,
-                  side: BorderSide.none,
-                  onSelected: (_) => setState(
-                    () => _postKind = TownsquarePostKind.note,
-                  ),
-                ),
-                ChoiceChip(
-                  key: const Key('compose_kind_event'),
-                  label: const Text('Event'),
-                  showCheckmark: false,
-                  selected: effectiveKind == TownsquarePostKind.event,
-                  selectedColor: KijijiTokens.surfaceSunGold,
-                  backgroundColor: KijijiTokens.surfacePaper,
-                  side: BorderSide.none,
-                  onSelected: (_) => setState(
-                    () => _postKind = TownsquarePostKind.event,
-                  ),
-                ),
-                if (widget.canPublishMerchantDeals)
-                  ChoiceChip(
-                    key: const Key('compose_kind_discount'),
-                    label: const Text('Merchant Deal'),
-                    showCheckmark: false,
-                    selected: effectiveKind == TownsquarePostKind.discount,
-                    selectedColor: KijijiTokens.surfaceSunGold,
-                    backgroundColor: KijijiTokens.surfacePaper,
-                    side: BorderSide.none,
-                    onSelected: (_) => setState(() {
-                      _postKind = TownsquarePostKind.discount;
-                      _authorSlot = ProfileSlot.shop;
-                    }),
-                  ),
-                if (widget.canPublishAnnouncements)
-                  ChoiceChip(
-                    key: const Key('compose_kind_announcement'),
-                    label: const Text('Announcement'),
-                    showCheckmark: false,
-                    selected: effectiveKind == TownsquarePostKind.announcement,
-                    selectedColor: KijijiTokens.surfaceSunGold,
-                    backgroundColor: KijijiTokens.surfacePaper,
-                    side: BorderSide.none,
-                    onSelected: (_) => setState(
-                      () => _postKind = TownsquarePostKind.announcement,
-                    ),
-                  ),
-              ],
-            ),
-          ],
-
-          // Event fields (title, date/time presets, coarse neighborhood Zero-GPS label)
-          if (showEvent) ...<Widget>[
             const SizedBox(height: 10),
-            TextField(
-              key: const Key('compose_event_title_input'),
-              controller: _eventTitleController,
-              maxLength: 80,
-              decoration: InputDecoration(
-                labelText: 'Event Title',
-                hintText: 'e.g. Saturday Produce Market',
-                filled: true,
-                fillColor: KijijiTokens.surfaceEditorialTint,
-                isDense: true,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide.none,
-                ),
-              ),
-            ),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: const <({String label, int hours})>[
-                (label: 'Today +3h', hours: 3),
-                (label: 'Tomorrow 10:00', hours: 24),
-                (label: 'In 3 days', hours: 72),
-              ].map((({String label, int hours}) preset) {
-                return ChoiceChip(
-                  key: Key('compose_event_time_${preset.hours}h'),
-                  label: Text(preset.label),
-                  showCheckmark: false,
-                  selected: _eventStartOffsetHours == preset.hours,
-                  selectedColor: KijijiTokens.accentBitcoin,
-                  backgroundColor: KijijiTokens.surfacePaper,
-                  side: BorderSide.none,
-                  onSelected: (_) =>
-                      setState(() => _eventStartOffsetHours = preset.hours),
-                );
-              }).toList(),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              key: const Key('compose_event_location_input'),
-              controller: _eventLocationController,
-              maxLength: 64,
-              decoration: InputDecoration(
-                labelText: 'Neighborhood / Meeting Place',
-                hintText: 'e.g. Town Square · Community Center',
-                helperText:
-                    'Coarse neighborhood only — exact GPS coordinates and map links are blocked.',
-                helperMaxLines: 2,
-                filled: true,
-                fillColor: KijijiTokens.surfaceEditorialTint,
-                isDense: true,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide.none,
-                ),
-              ),
-            ),
           ],
 
-          // Merchant Deal options (discount %, optional linked Market listing, optional expiry preset)
-          if (showDiscount) ...<Widget>[
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: const <int>[10, 15, 20].map((int pct) {
-                return ChoiceChip(
-                  key: Key('compose_discount_$pct'),
-                  label: Text('$pct% OFF'),
-                  showCheckmark: false,
-                  selected: _discountPercent == pct,
-                  selectedColor: KijijiTokens.accentBitcoin,
-                  backgroundColor: KijijiTokens.surfacePaper,
-                  side: BorderSide.none,
-                  onSelected: (_) => setState(() => _discountPercent = pct),
-                );
-              }).toList(),
-            ),
-            if (widget.marketListings.isNotEmpty) ...<Widget>[
-              const SizedBox(height: 10),
-              DropdownButtonFormField<String?>(
-                key: const Key('compose_deal_listing_picker'),
-                initialValue: _selectedListingId,
-                isExpanded: true,
-                decoration: InputDecoration(
-                  labelText: 'Link Market Product (optional)',
-                  filled: true,
-                  fillColor: KijijiTokens.surfaceEditorialTint,
-                  isDense: true,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide.none,
-                  ),
-                ),
-                items: <DropdownMenuItem<String?>>[
-                  const DropdownMenuItem<String?>(
-                    value: null,
-                    child: Text('Link to my Shop profile'),
-                  ),
-                  ...widget.marketListings.map((MarketProductItem item) {
-                    final String itemId = item.listingId ?? item.id;
-                    return DropdownMenuItem<String?>(
-                      value: itemId,
-                      child: Text(
-                        item.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    );
-                  }),
-                ],
-                onChanged: (String? v) =>
-                    setState(() => _selectedListingId = v),
-              ),
-            ],
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: const <({String key, String label, int? days})>[
-                (key: 'none', label: 'No expiry', days: null),
-                (key: 'today', label: 'Today', days: 1),
-                (key: '3d', label: '3 days', days: 3),
-                (key: '7d', label: '7 days', days: 7),
-              ].map((({String key, String label, int? days}) preset) {
-                return ChoiceChip(
-                  key: Key('compose_deal_expiry_${preset.key}'),
-                  label: Text(preset.label),
-                  showCheckmark: false,
-                  selected: _expiryOffsetDays == preset.days,
-                  selectedColor: KijijiTokens.surfaceSunGold,
-                  backgroundColor: KijijiTokens.surfacePaper,
-                  side: BorderSide.none,
-                  onSelected: (_) =>
-                      setState(() => _expiryOffsetDays = preset.days),
-                );
-              }).toList(),
-            ),
-          ],
-
-          // Steward Pin toggle for Official Announcements
-          if (showAnnouncement && widget.isSteward) ...<Widget>[
-            const SizedBox(height: 8),
-            SwitchListTile(
-              key: const Key('compose_pin_announcement_switch'),
-              contentPadding: EdgeInsets.zero,
-              title: const Text(
-                'Pin to top of Townsquare',
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w700,
-                  color: KijijiTokens.inkPrimary,
-                ),
-              ),
-              subtitle: const Text(
-                'Up to 2 announcements can stay pinned at the top.',
-                style: TextStyle(fontSize: 11.5, color: KijijiTokens.inkMuted),
-              ),
-              value: _pinAnnouncement,
-              activeThumbColor: KijijiTokens.accentBitcoin,
-              onChanged: (bool v) => setState(() => _pinAnnouncement = v),
-            ),
-          ],
-
-          const SizedBox(height: 12),
+          // Direct X-style text input (defaults directly to plain post — zero extra "Note" tap!)
           TextField(
             key: const Key('compose_post_content_input'),
             controller: _contentController,
@@ -768,7 +618,7 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                       ? 'Describe your Bitcoin deal for local neighbors…'
                       : (showEvent
                           ? 'What should neighbors bring or expect?'
-                          : 'Share a community update, market tip, or hello…')),
+                          : 'What’s happening in your community?')),
               filled: true,
               fillColor: KijijiTokens.surfaceEditorialTint,
               border: OutlineInputBorder(
@@ -778,40 +628,8 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
             ),
           ),
 
-          // Opt-in BC-09 AI Text Polish seam (strictly disabled/hidden by default!)
-          if (widget.textPolishService.isEnabled) ...<Widget>[
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: <Widget>[
-                OutlinedButton.icon(
-                  key: const Key('polish_text_btn'),
-                  onPressed: _isPolishingText ? null : _polishPostText,
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(44, 40),
-                    backgroundColor: KijijiTokens.surfacePaper,
-                    side: BorderSide.none,
-                  ),
-                  icon: const KijijiStiftIcon(
-                    StiftIconId.sparkle,
-                    size: 16,
-                    color: KijijiTokens.accentBitcoin,
-                  ),
-                  label: Text(_isPolishingText ? 'Improving…' : 'Improve text'),
-                ),
-                if (_prePolishContent != null)
-                  TextButton(
-                    key: const Key('polish_text_undo_btn'),
-                    onPressed: _undoPolish,
-                    child: const Text('Undo'),
-                  ),
-              ],
-            ),
-          ],
-
-          // 1-4 Photo attachment strip (Community only — zero local Blossom leaks to International!)
-          if (!isInternational) ...<Widget>[
+          // Attached 1-4 Photo thumbnails (BOTH Community & International!)
+          if (_pickedPhotos.isNotEmpty) ...<Widget>[
             const SizedBox(height: 10),
             Wrap(
               spacing: 8,
@@ -856,32 +674,456 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                       ),
                     ],
                   ),
-                OutlinedButton.icon(
-                  key: const Key('compose_upload_photo_btn'),
-                  onPressed:
-                      _isPickingPhoto || _pickedPhotos.length >= _kMaxPhotos
-                          ? null
-                          : _pickPhoto,
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(44, 42),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                  ),
-                  icon: const KijijiStiftIcon(StiftIconId.addPhoto, size: 17),
-                  label: Text(
-                    _pickedPhotos.isEmpty
-                        ? 'Add Photos (up to 4)'
-                        : 'Add Photo (${_pickedPhotos.length}/$_kMaxPhotos)',
-                  ),
-                ),
               ],
             ),
-            const SizedBox(height: 4),
-            const Text(
-              'Location info is automatically removed from photos.',
-              style: TextStyle(fontSize: 11, color: KijijiTokens.inkMuted),
+          ],
+
+          // Sleek Compact X-Style Toolbar Row (`ADR-0006` §10.6 #4–5):
+          // [Add <image>] + optional [+ Event] [+ Deal] [+ Pin] + opt-in BC-09 AI polish
+          const SizedBox(height: 10),
+          Wrap(
+            key: const Key('compose_action_toolbar'),
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              OutlinedButton(
+                key: const Key('compose_add_photo_btn'),
+                onPressed: _isPickingPhoto ||
+                        _isUploadingPhotos ||
+                        _pickedPhotos.length >= _kMaxPhotos
+                    ? null
+                    : _pickPhoto,
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(44, 38),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 6,
+                  ),
+                  backgroundColor: KijijiTokens.surfacePaper,
+                  foregroundColor: KijijiTokens.inkPrimary,
+                  side: BorderSide.none,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      _pickedPhotos.isEmpty
+                          ? 'Add'
+                          : 'Add (${_pickedPhotos.length}/$_kMaxPhotos)',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    const KijijiStiftIcon(
+                      StiftIconId.image,
+                      size: 16,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ],
+                ),
+              ),
+              if (!isInternational)
+                ChoiceChip(
+                  key: const Key('compose_kind_event'),
+                  label: const Text('+ Event'),
+                  showCheckmark: false,
+                  selected: effectiveKind == TownsquarePostKind.event,
+                  selectedColor: KijijiTokens.surfaceSunGold,
+                  backgroundColor: KijijiTokens.surfacePaper,
+                  side: BorderSide.none,
+                  onSelected: (_) => setState(
+                    () => _postKind = effectiveKind == TownsquarePostKind.event
+                        ? TownsquarePostKind.note
+                        : TownsquarePostKind.event,
+                  ),
+                ),
+              if (!isInternational && widget.canPublishMerchantDeals)
+                ChoiceChip(
+                  key: const Key('compose_kind_discount'),
+                  label: const Text('+ Deal'),
+                  showCheckmark: false,
+                  selected: effectiveKind == TownsquarePostKind.discount,
+                  selectedColor: KijijiTokens.surfaceSunGold,
+                  backgroundColor: KijijiTokens.surfacePaper,
+                  side: BorderSide.none,
+                  onSelected: (_) => setState(() {
+                    if (effectiveKind == TownsquarePostKind.discount) {
+                      _postKind = TownsquarePostKind.note;
+                    } else {
+                      _postKind = TownsquarePostKind.discount;
+                      _authorSlot = ProfileSlot.shop;
+                    }
+                  }),
+                ),
+              if (!isInternational && widget.canPublishAnnouncements)
+                ChoiceChip(
+                  key: const Key('compose_kind_announcement'),
+                  label: const Text('+ Pin'),
+                  showCheckmark: false,
+                  selected: effectiveKind == TownsquarePostKind.announcement,
+                  selectedColor: KijijiTokens.surfaceSunGold,
+                  backgroundColor: KijijiTokens.surfacePaper,
+                  side: BorderSide.none,
+                  onSelected: (_) => setState(() {
+                    if (effectiveKind == TownsquarePostKind.announcement) {
+                      _postKind = TownsquarePostKind.note;
+                      _pinAnnouncement = false;
+                    } else {
+                      _postKind = TownsquarePostKind.announcement;
+                      _pinAnnouncement = widget.isSteward;
+                    }
+                  }),
+                ),
+              if (widget.textPolishService.isEnabled) ...<Widget>[
+                OutlinedButton(
+                  key: const Key('polish_text_btn'),
+                  onPressed: _isPolishingText ? null : _polishPostText,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(44, 38),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    backgroundColor: KijijiTokens.surfacePaper,
+                    side: BorderSide.none,
+                  ),
+                  child: const KijijiStiftIcon(
+                    StiftIconId.sparkle,
+                    size: 16,
+                    color: KijijiTokens.accentBitcoin,
+                  ),
+                ),
+                if (_prePolishContent != null)
+                  TextButton(
+                    key: const Key('polish_text_undo_btn'),
+                    onPressed: _undoPolish,
+                    child: const Text('Undo'),
+                  ),
+              ],
+            ],
+          ),
+
+          // Compact Expandable Event Card (toggled by [+ Event], dismissible via ×)
+          if (showEvent) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              key: const Key('compose_event_panel'),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: KijijiTokens.surfacePaper,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      const KijijiStiftIcon(
+                        StiftIconId.calendar,
+                        size: 15,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                      const SizedBox(width: 6),
+                      const Expanded(
+                        child: Text(
+                          'Event Details',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ),
+                      InkWell(
+                        key: const Key('compose_close_event_panel'),
+                        onTap: () =>
+                            setState(() => _postKind = TownsquarePostKind.note),
+                        borderRadius: BorderRadius.circular(999),
+                        child: const Padding(
+                          padding: EdgeInsets.all(4),
+                          child: KijijiStiftIcon(
+                            StiftIconId.close,
+                            size: 15,
+                            color: KijijiTokens.inkMuted,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    key: const Key('compose_event_title_input'),
+                    controller: _eventTitleController,
+                    maxLength: 80,
+                    decoration: InputDecoration(
+                      labelText: 'Event Title',
+                      hintText: 'e.g. Saturday Produce Market',
+                      filled: true,
+                      fillColor: KijijiTokens.surfaceCardWhite,
+                      isDense: true,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: const <({String label, int hours})>[
+                      (label: 'Today +3h', hours: 3),
+                      (label: 'Tomorrow 10:00', hours: 24),
+                      (label: 'In 3 days', hours: 72),
+                    ].map((({String label, int hours}) preset) {
+                      return ChoiceChip(
+                        key: Key('compose_event_time_${preset.hours}h'),
+                        label: Text(preset.label),
+                        showCheckmark: false,
+                        selected: _eventStartOffsetHours == preset.hours,
+                        selectedColor: KijijiTokens.accentBitcoin,
+                        backgroundColor: KijijiTokens.surfaceCardWhite,
+                        side: BorderSide.none,
+                        onSelected: (_) => setState(
+                          () => _eventStartOffsetHours = preset.hours,
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    key: const Key('compose_event_location_input'),
+                    controller: _eventLocationController,
+                    maxLength: 64,
+                    decoration: InputDecoration(
+                      labelText: 'Neighborhood / Meeting Place',
+                      hintText: 'e.g. Town Square · Community Center',
+                      helperText:
+                          'Coarse neighborhood only — exact GPS coordinates and map links are blocked.',
+                      helperMaxLines: 2,
+                      filled: true,
+                      fillColor: KijijiTokens.surfaceCardWhite,
+                      isDense: true,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
+          // Compact Expandable Merchant Deal Card (toggled by [+ Deal], dismissible via ×)
+          if (showDiscount) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              key: const Key('compose_deal_panel'),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: KijijiTokens.surfacePaper,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      const KijijiStiftIcon(
+                        StiftIconId.tag,
+                        size: 15,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                      const SizedBox(width: 6),
+                      const Expanded(
+                        child: Text(
+                          'Merchant Deal',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ),
+                      InkWell(
+                        key: const Key('compose_close_deal_panel'),
+                        onTap: () =>
+                            setState(() => _postKind = TownsquarePostKind.note),
+                        borderRadius: BorderRadius.circular(999),
+                        child: const Padding(
+                          padding: EdgeInsets.all(4),
+                          child: KijijiStiftIcon(
+                            StiftIconId.close,
+                            size: 15,
+                            color: KijijiTokens.inkMuted,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: const <int>[10, 15, 20].map((int pct) {
+                      return ChoiceChip(
+                        key: Key('compose_discount_$pct'),
+                        label: Text('$pct% OFF'),
+                        showCheckmark: false,
+                        selected: _discountPercent == pct,
+                        selectedColor: KijijiTokens.accentBitcoin,
+                        backgroundColor: KijijiTokens.surfaceCardWhite,
+                        side: BorderSide.none,
+                        onSelected: (_) =>
+                            setState(() => _discountPercent = pct),
+                      );
+                    }).toList(),
+                  ),
+                  if (widget.marketListings.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 8),
+                    DropdownButtonFormField<String?>(
+                      key: const Key('compose_deal_listing_picker'),
+                      initialValue: _selectedListingId,
+                      isExpanded: true,
+                      decoration: InputDecoration(
+                        labelText: 'Link Market Product (optional)',
+                        filled: true,
+                        fillColor: KijijiTokens.surfaceCardWhite,
+                        isDense: true,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                      items: <DropdownMenuItem<String?>>[
+                        const DropdownMenuItem<String?>(
+                          value: null,
+                          child: Text('Link to my Shop profile'),
+                        ),
+                        ...widget.marketListings.map((MarketProductItem item) {
+                          final String itemId = item.listingId ?? item.id;
+                          return DropdownMenuItem<String?>(
+                            value: itemId,
+                            child: Text(
+                              item.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          );
+                        }),
+                      ],
+                      onChanged: (String? v) =>
+                          setState(() => _selectedListingId = v),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: const <({String key, String label, int? days})>[
+                      (key: 'none', label: 'No expiry', days: null),
+                      (key: 'today', label: 'Today', days: 1),
+                      (key: '3d', label: '3 days', days: 3),
+                      (key: '7d', label: '7 days', days: 7),
+                    ].map((({String key, String label, int? days}) preset) {
+                      return ChoiceChip(
+                        key: Key('compose_deal_expiry_${preset.key}'),
+                        label: Text(preset.label),
+                        showCheckmark: false,
+                        selected: _expiryOffsetDays == preset.days,
+                        selectedColor: KijijiTokens.surfaceSunGold,
+                        backgroundColor: KijijiTokens.surfaceCardWhite,
+                        side: BorderSide.none,
+                        onSelected: (_) =>
+                            setState(() => _expiryOffsetDays = preset.days),
+                      );
+                    }).toList(),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
+          // Compact Expandable Announcement / Pin Card (toggled by [+ Pin], dismissible via ×)
+          if (showAnnouncement) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              key: const Key('compose_announcement_panel'),
+              padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+              decoration: BoxDecoration(
+                color: KijijiTokens.surfacePaper,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      const KijijiStiftIcon(
+                        StiftIconId.pin,
+                        size: 15,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                      const SizedBox(width: 6),
+                      const Expanded(
+                        child: Text(
+                          'Official Announcement',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ),
+                      InkWell(
+                        key: const Key('compose_close_announcement_panel'),
+                        onTap: () => setState(() {
+                          _postKind = TownsquarePostKind.note;
+                          _pinAnnouncement = false;
+                        }),
+                        borderRadius: BorderRadius.circular(999),
+                        child: const Padding(
+                          padding: EdgeInsets.all(4),
+                          child: KijijiStiftIcon(
+                            StiftIconId.close,
+                            size: 15,
+                            color: KijijiTokens.inkMuted,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (widget.isSteward)
+                    SwitchListTile(
+                      key: const Key('compose_pin_announcement_switch'),
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: const Text(
+                        'Pin to top of Townsquare',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                      subtitle: const Text(
+                        'Up to 2 announcements can stay pinned at the top.',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: KijijiTokens.inkMuted,
+                        ),
+                      ),
+                      value: _pinAnnouncement,
+                      activeThumbColor: KijijiTokens.accentBitcoin,
+                      onChanged: (bool v) =>
+                          setState(() => _pinAnnouncement = v),
+                    ),
+                ],
+              ),
             ),
           ],
 
@@ -931,8 +1173,10 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
             width: double.infinity,
             child: FilledButton(
               key: const Key('compose_publish_btn'),
-              onPressed: _submit,
-              child: Text(publishButtonLabel),
+              onPressed: _isUploadingPhotos ? null : _submit,
+              child: Text(
+                _isUploadingPhotos ? 'Uploading photos…' : publishButtonLabel,
+              ),
             ),
           ),
         ],
@@ -1509,7 +1753,9 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
     );
     if (res.success) {
       _zeroizeAndClearPickedPhotos();
-      Navigator.of(context).pop();
+      if (mounted) {
+        Navigator.of(context).maybePop();
+      }
       return;
     }
     setState(() {

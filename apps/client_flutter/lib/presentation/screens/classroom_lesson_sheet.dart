@@ -1295,13 +1295,27 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Text(
-            quiz != null ? 'Mastery Complete ✓ · $score%' : 'Lesson Complete ✓',
-            style: const TextStyle(
-              fontSize: 13.5,
-              fontWeight: FontWeight.w800,
-              color: KijijiTokens.statusPositive,
-            ),
+          Row(
+            children: <Widget>[
+              const KijijiStiftIcon(
+                StiftIconId.check,
+                size: 15,
+                color: KijijiTokens.statusPositive,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  quiz != null
+                      ? 'Mastery Complete · $score%'
+                      : 'Lesson Complete',
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.statusPositive,
+                  ),
+                ),
+              ),
+            ],
           ),
           if (quiz != null)
             for (final ClassroomQuizQuestionModel q in quiz.questions)

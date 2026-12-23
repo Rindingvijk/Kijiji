@@ -761,7 +761,8 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
 
     final List<Widget> threadChildren = <Widget>[];
     String? lastDayKey;
-    for (final PrivateDmMessage msg in messages) {
+    for (int i = 0; i < messages.length; i++) {
+      final PrivateDmMessage msg = messages[i];
       final String? dayKey = _calendarDayKey(msg.createdAtUnix);
       if (dayKey != null && dayKey != lastDayKey) {
         lastDayKey = dayKey;
@@ -772,6 +773,10 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
           ),
         );
       }
+      final bool nextSameSender = (i + 1) < messages.length &&
+          messages[i + 1].isOutgoing == msg.isOutgoing &&
+          _calendarDayKey(messages[i + 1].createdAtUnix) == dayKey;
+      final double bottomGap = nextSameSender ? 3.0 : 8.0;
       final ParsedDmPaymentRequest? parsedRequest =
           parseDmPaymentRequest(msg.body);
       if (parsedRequest != null) {
@@ -788,6 +793,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
           _buildTextMessageBubble(
             msg: msg,
             maxWidth: maxBubbleWidth,
+            bottomMargin: bottomGap,
           ),
         );
       }
@@ -1191,58 +1197,71 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
   Widget _buildTextMessageBubble({
     required PrivateDmMessage msg,
     required double maxWidth,
+    double bottomMargin = 8.0,
   }) {
     final String timeLabel = _cleanDmTimeLabel(msg);
-    return Align(
-      alignment: msg.isOutgoing ? Alignment.centerRight : Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: maxWidth),
-        child: Container(
-          key: Key('dm_msg_bubble_${msg.id}'),
-          margin: const EdgeInsets.only(bottom: 8),
-          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
-          decoration: BoxDecoration(
+    final Widget timeWidget = Directionality(
+      textDirection: TextDirection.ltr,
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 2),
+        child: Text(
+          timeLabel,
+          key: Key('dm_msg_time_${msg.id}'),
+          style: const TextStyle(
+            fontSize: 10,
+            fontWeight: FontWeight.w600,
+            fontFeatures: KijijiTokens.tabularFigures,
+            color: KijijiTokens.inkMuted,
+          ),
+        ),
+      ),
+    );
+    final Widget bubble = ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: maxWidth),
+      child: Container(
+        key: Key('dm_msg_bubble_${msg.id}'),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+        decoration: BoxDecoration(
+          color: msg.isOutgoing
+              ? KijijiTokens.surfaceEspresso
+              : KijijiTokens.surfacePaper,
+          borderRadius: BorderRadius.only(
+            topLeft: const Radius.circular(16),
+            topRight: const Radius.circular(16),
+            bottomLeft: Radius.circular(msg.isOutgoing ? 16 : 5),
+            bottomRight: Radius.circular(msg.isOutgoing ? 5 : 16),
+          ),
+        ),
+        child: Text(
+          msg.body,
+          style: TextStyle(
+            fontSize: 13.5,
+            height: 1.32,
             color: msg.isOutgoing
-                ? KijijiTokens.surfaceEspresso
-                : KijijiTokens.surfacePaper,
-            borderRadius: BorderRadius.only(
-              topLeft: const Radius.circular(18),
-              topRight: const Radius.circular(18),
-              bottomLeft: Radius.circular(msg.isOutgoing ? 18 : 6),
-              bottomRight: Radius.circular(msg.isOutgoing ? 6 : 18),
-            ),
+                ? const Color(0xFFFFFFFF)
+                : KijijiTokens.inkPrimary,
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: <Widget>[
-              Text(
-                msg.body,
-                style: TextStyle(
-                  fontSize: 14,
-                  height: 1.35,
-                  color: msg.isOutgoing
-                      ? const Color(0xFFFFFFFF)
-                      : KijijiTokens.inkPrimary,
-                ),
-              ),
-              const SizedBox(height: 3),
-              Directionality(
-                textDirection: TextDirection.ltr,
-                child: Text(
-                  timeLabel,
-                  key: Key('dm_msg_time_${msg.id}'),
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    fontFeatures: KijijiTokens.tabularFigures,
-                    color: msg.isOutgoing
-                        ? KijijiTokens.inkOnEspressoMuted
-                        : KijijiTokens.inkMuted,
-                  ),
-                ),
-              ),
-            ],
-          ),
+        ),
+      ),
+    );
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomMargin),
+      child: Align(
+        alignment: msg.isOutgoing ? Alignment.centerRight : Alignment.centerLeft,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: msg.isOutgoing
+              ? <Widget>[
+                  timeWidget,
+                  const SizedBox(width: 5),
+                  Flexible(child: bubble),
+                ]
+              : <Widget>[
+                  Flexible(child: bubble),
+                  const SizedBox(width: 5),
+                  timeWidget,
+                ],
         ),
       ),
     );

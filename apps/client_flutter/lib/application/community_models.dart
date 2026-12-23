@@ -430,6 +430,7 @@ class TownsquarePostItem {
     required this.body,
     required this.repliesCount,
     required this.repostsCount,
+    this.likesCount = 0,
     required this.zapsSats,
     this.authorPubkey,
     this.authorPictureUrl,
@@ -447,9 +448,11 @@ class TownsquarePostItem {
     this.rsvpGoingCount = 0,
     this.isGoing = false,
     this.isRepostedByMe = false,
+    this.isLikedByMe = false,
     this.isSaved = false,
     this.isOwnPost = false,
     this.externalMediaUrls = const <String>[],
+    this.externalImageUrls = const <String>[],
     this.discountBadge,
     this.discountCtaLabel,
     this.eventDayBadge,
@@ -472,6 +475,7 @@ class TownsquarePostItem {
   final String body;
   final int repliesCount;
   final int repostsCount;
+  final int likesCount;
   final int zapsSats;
   final bool hasPhoto;
   final String? photoAssetPath;
@@ -487,9 +491,11 @@ class TownsquarePostItem {
   final int rsvpGoingCount;
   final bool isGoing;
   final bool isRepostedByMe;
+  final bool isLikedByMe;
   final bool isSaved;
   final bool isOwnPost;
   final List<String> externalMediaUrls;
+  final List<String> externalImageUrls;
   final String? discountBadge;
   final String? discountCtaLabel;
   final String? eventDayBadge;
@@ -505,7 +511,8 @@ class TownsquarePostItem {
       hasPhoto ||
       photoAssetPath != null ||
       imageRefs.isNotEmpty ||
-      photoBytesList.isNotEmpty;
+      photoBytesList.isNotEmpty ||
+      externalImageUrls.isNotEmpty;
 
   TownsquarePostItem copyWith({
     TownsquarePostKind? kind,
@@ -513,6 +520,7 @@ class TownsquarePostItem {
     String? authorInitials,
     int? repliesCount,
     int? repostsCount,
+    int? likesCount,
     int? zapsSats,
     String? authorPubkey,
     String? authorPictureUrl,
@@ -530,9 +538,11 @@ class TownsquarePostItem {
     int? rsvpGoingCount,
     bool? isGoing,
     bool? isRepostedByMe,
+    bool? isLikedByMe,
     bool? isSaved,
     bool? isOwnPost,
     List<String>? externalMediaUrls,
+    List<String>? externalImageUrls,
     String? discountBadge,
     String? discountCtaLabel,
     String? eventDayBadge,
@@ -552,6 +562,7 @@ class TownsquarePostItem {
       body: body,
       repliesCount: repliesCount ?? this.repliesCount,
       repostsCount: repostsCount ?? this.repostsCount,
+      likesCount: likesCount ?? this.likesCount,
       zapsSats: zapsSats ?? this.zapsSats,
       hasPhoto: hasPhoto ?? this.hasPhoto,
       photoAssetPath: photoAssetPath ?? this.photoAssetPath,
@@ -568,9 +579,11 @@ class TownsquarePostItem {
       rsvpGoingCount: rsvpGoingCount ?? this.rsvpGoingCount,
       isGoing: isGoing ?? this.isGoing,
       isRepostedByMe: isRepostedByMe ?? this.isRepostedByMe,
+      isLikedByMe: isLikedByMe ?? this.isLikedByMe,
       isSaved: isSaved ?? this.isSaved,
       isOwnPost: isOwnPost ?? this.isOwnPost,
       externalMediaUrls: externalMediaUrls ?? this.externalMediaUrls,
+      externalImageUrls: externalImageUrls ?? this.externalImageUrls,
       discountBadge: discountBadge ?? this.discountBadge,
       discountCtaLabel: discountCtaLabel ?? this.discountCtaLabel,
       eventDayBadge: eventDayBadge ?? this.eventDayBadge,
@@ -1641,6 +1654,7 @@ class CommunitySummaryModel {
     required this.name,
     required this.shortName,
     required this.relayUrl,
+    this.blossomUrl,
     required this.lnurlDomain,
     required this.addressRailMode,
     required this.isMockupFallbackDomain,
@@ -1658,6 +1672,7 @@ class CommunitySummaryModel {
   final String name;
   final String shortName;
   final String relayUrl;
+  final String? blossomUrl;
   final String lnurlDomain;
   final String addressRailMode;
   final bool isMockupFallbackDomain;
@@ -2163,7 +2178,7 @@ class BlossomUploadResultDto {
     return BlossomUploadResultDto(
       sha256: (json['sha256'] ?? '').toString(),
       blossomUrl: (json['blossom_url'] ?? '').toString(),
-      fullUrl: (json['full_url'] ?? '').toString(),
+      fullUrl: (json['full_url'] ?? json['url'] ?? '').toString(),
       mime: (json['mime'] ?? '').toString(),
       sizeBytes: (json['size_bytes'] as num?)?.toInt() ?? 0,
       storageClass: (json['storage_class'] ?? 'B-1').toString(),
@@ -2706,14 +2721,33 @@ class UnreadDmSenderSummary {
   }
 }
 
+/// Batch upload result for International `BUD-02` public Blossom post photos (`ADR-0006` §10.6).
+class TownsquarePhotoUploadBatchResult {
+  const TownsquarePhotoUploadBatchResult({
+    required this.success,
+    this.urls = const <String>[],
+    this.errorCode,
+    this.message = '',
+    this.traceId,
+  });
+
+  final bool success;
+  final List<String> urls;
+  final String? errorCode;
+  final String message;
+  final String? traceId;
+}
+
 /// Real `NIP-52` (`kind: 31922`/`31923`) event summary for the 7-day Home Agenda Strip.
 class AgendaEventSummary {
   const AgendaEventSummary({
     required this.id,
+    this.eventPostId,
     required this.title,
     required this.timeLabel,
     this.locationLabel,
     required this.startUnix,
+    this.isGoing = false,
   });
 
   factory AgendaEventSummary.fromJson(Map<String, dynamic> json) {
@@ -2735,20 +2769,27 @@ class AgendaEventSummary {
         resolvedTimeLabel = '$hh:$mm UTC';
       }
     }
+    final String rawId = (json['event_id'] ?? json['id'] ?? '').toString();
+    final String rawEventPostId =
+        (json['event_post_id'] ?? json['event_id'] ?? '').toString().trim();
     return AgendaEventSummary(
-      id: (json['event_id'] ?? json['id'] ?? '').toString(),
+      id: rawId,
+      eventPostId: rawEventPostId.isNotEmpty ? rawEventPostId : null,
       title: (json['title'] ?? '').toString(),
       timeLabel: resolvedTimeLabel,
       locationLabel: (loc != null && loc.isNotEmpty) ? loc : null,
       startUnix: startUnix,
+      isGoing: json['is_going'] == true,
     );
   }
 
   final String id;
+  final String? eventPostId;
   final String title;
   final String timeLabel;
   final String? locationLabel;
   final int startUnix;
+  final bool isGoing;
 }
 
 const List<String> _shortWeekdayLabels = <String>[

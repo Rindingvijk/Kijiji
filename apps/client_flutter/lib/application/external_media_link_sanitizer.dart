@@ -78,9 +78,16 @@ class ExternalMediaLinkSanitizer {
   ///
   /// Rejects `javascript:`, `data:`, `vbscript:`, `http://`, `file:`, `blob:`,
   /// credentials (`user:pass@`), explicit non-443 ports, IPv4/IPv6 literals,
-  /// non-public FQDNs (via [AppRuntimeFacade.isValidPublicFqdn]), and
-  /// control/BiDi/whitespace/backslash characters.
-  static SanitizedExternalUrl? sanitizeUrl(String? raw) {
+  /// non-public FQDNs (via [AppRuntimeFacade.isValidPublicFqdn]), any host in
+  /// [blockedHosts] (`SEC-S106-01`), and control/BiDi/whitespace/backslash characters.
+  ///
+  /// When [forceImageKind] is `true` (e.g., from an `imeta` `m image/...` MIME hint),
+  /// classifies extensionless validated HTTPS URLs as [ExternalUrlKind.image].
+  static SanitizedExternalUrl? sanitizeUrl(
+    String? raw, {
+    Set<String> blockedHosts = const <String>{},
+    bool forceImageKind = false,
+  }) {
     if (raw == null) return null;
     final String stripped = raw
         .trim()
@@ -131,6 +138,13 @@ class ExternalMediaLinkSanitizer {
         !AppRuntimeFacade.isValidPublicFqdn(host)) {
       return null;
     }
+    if (blockedHosts.isNotEmpty) {
+      for (final String blocked in blockedHosts) {
+        if (blocked.trim().toLowerCase() == host) {
+          return null;
+        }
+      }
+    }
 
     final String rawAuthorityLower = rawAuthority.toLowerCase();
     if (rawAuthorityLower != host && rawAuthorityLower != '$host:443') {
@@ -139,11 +153,14 @@ class ExternalMediaLinkSanitizer {
 
     final String canonicalPath = uri.path;
     final String lowerPath = canonicalPath.toLowerCase();
-    ExternalUrlKind kind = ExternalUrlKind.link;
-    for (final String ext in _imageExtensions) {
-      if (lowerPath.endsWith(ext)) {
-        kind = ExternalUrlKind.image;
-        break;
+    ExternalUrlKind kind =
+        forceImageKind ? ExternalUrlKind.image : ExternalUrlKind.link;
+    if (kind == ExternalUrlKind.link) {
+      for (final String ext in _imageExtensions) {
+        if (lowerPath.endsWith(ext)) {
+          kind = ExternalUrlKind.image;
+          break;
+        }
       }
     }
     if (kind == ExternalUrlKind.link) {
@@ -175,6 +192,7 @@ class ExternalMediaLinkSanitizer {
   static List<SanitizedExternalUrl> extractFromText(
     String text, {
     int maxUrls = 4,
+    Set<String> blockedHosts = const <String>{},
   }) {
     if (text.trim().isEmpty || maxUrls <= 0) {
       return const <SanitizedExternalUrl>[];
@@ -183,7 +201,10 @@ class ExternalMediaLinkSanitizer {
     final Set<String> seen = <String>{};
     for (final String token in text.split(RegExp(r'\s+'))) {
       if (token.isEmpty) continue;
-      final SanitizedExternalUrl? sanitized = sanitizeUrl(token);
+      final SanitizedExternalUrl? sanitized = sanitizeUrl(
+        token,
+        blockedHosts: blockedHosts,
+      );
       if (sanitized != null && seen.add(sanitized.url)) {
         results.add(sanitized);
         if (results.length >= maxUrls) break;
@@ -196,10 +217,14 @@ class ExternalMediaLinkSanitizer {
   static List<String> extractSanitizedUrls(
     String text, {
     int maxUrls = 4,
+    Set<String> blockedHosts = const <String>{},
   }) {
     return List<String>.unmodifiable(
-      extractFromText(text, maxUrls: maxUrls)
-          .map((SanitizedExternalUrl u) => u.url),
+      extractFromText(
+        text,
+        maxUrls: maxUrls,
+        blockedHosts: blockedHosts,
+      ).map((SanitizedExternalUrl u) => u.url),
     );
   }
 
@@ -220,5 +245,170 @@ class ExternalMediaLinkSanitizer {
       if (tags.length >= maxTags) break;
     }
     return List<String>.unmodifiable(tags);
+  }
+
+  /// Validates and canonicalizes a user-configured public Blossom origin URL
+  /// (`ADR-0006` §10.6 #5, e.g. `https://blossom.primal.net`).
+  ///
+  /// Strictly enforces `https://`, public FQDN via [AppRuntimeFacade.isValidPublicFqdn],
+  /// port `443` only, zero credentials/query/fragment/path, and zero IP literals.
+  static String? sanitizePublicBlossomOriginUrl(String? raw) {
+    if (raw == null) return null;
+    final String trimmed = raw.trim().replaceAll(RegExp(r'/+$'), '');
+    if (trimmed.isEmpty ||
+        trimmed.length > 256 ||
+        _forbiddenChars.hasMatch(trimmed) ||
+        !trimmed.toLowerCase().startsWith('https://')) {
+      return null;
+    }
+    final SanitizedExternalUrl? parsed = sanitizeUrl(trimmed);
+    if (parsed == null) return null;
+    final Uri? uri = Uri.tryParse(parsed.url);
+    if (uri == null ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.path.isNotEmpty && uri.path != '/')) {
+      return null;
+    }
+    return 'https://${parsed.host}';
+  }
+
+  // ---- Pure-Dart NIP-19 Bech32 TLV (`nevent1...`) & Scope-Safe Share Links (`ADR-0006` §10.6 #2) ----
+
+  static const String _bech32Charset = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+  static final RegExp _hex64Pattern = RegExp(r'^[0-9a-fA-F]{64}$');
+
+  static List<int>? _hexToBytes32(String hex) {
+    final String clean = hex.trim();
+    if (!_hex64Pattern.hasMatch(clean)) return null;
+    final List<int> out = List<int>.filled(32, 0);
+    for (int i = 0; i < 32; i++) {
+      out[i] = int.parse(clean.substring(i * 2, i * 2 + 2), radix: 16);
+    }
+    return out;
+  }
+
+  static int _bech32Polymod(List<int> values) {
+    const List<int> gen = <int>[
+      0x3b6a57b2,
+      0x26508e6d,
+      0x1ea119fa,
+      0x3d4233dd,
+      0x2a1462b3,
+    ];
+    int chk = 1;
+    for (final int v in values) {
+      final int top = chk >> 25;
+      chk = ((chk & 0x1ffffff) << 5) ^ v;
+      for (int i = 0; i < 5; i++) {
+        if (((top >> i) & 1) != 0) {
+          chk ^= gen[i];
+        }
+      }
+    }
+    return chk;
+  }
+
+  static List<int> _bech32HrpExpand(String hrp) {
+    final List<int> out = <int>[];
+    for (int i = 0; i < hrp.length; i++) {
+      out.add(hrp.codeUnitAt(i) >> 5);
+    }
+    out.add(0);
+    for (int i = 0; i < hrp.length; i++) {
+      out.add(hrp.codeUnitAt(i) & 31);
+    }
+    return out;
+  }
+
+  static List<int> _bech32CreateChecksum(String hrp, List<int> data5) {
+    final List<int> values = <int>[
+      ..._bech32HrpExpand(hrp),
+      ...data5,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+    ];
+    final int mod = _bech32Polymod(values) ^ 1;
+    return List<int>.generate(6, (int i) => (mod >> (5 * (5 - i))) & 31);
+  }
+
+  static List<int> _convert8To5Bits(List<int> bytes) {
+    int acc = 0;
+    int bits = 0;
+    final List<int> ret = <int>[];
+    for (final int value in bytes) {
+      acc = (acc << 8) | (value & 0xff);
+      bits += 8;
+      while (bits >= 5) {
+        bits -= 5;
+        ret.add((acc >> bits) & 31);
+      }
+    }
+    if (bits > 0) {
+      ret.add((acc << (5 - bits)) & 31);
+    }
+    return ret;
+  }
+
+  /// Pure-Dart NIP-19 `nevent1...` Bech32 TLV encoder (`type 0` event id + optional `type 2` author pubkey).
+  /// Returns `null` if [eventIdHex64] is not a canonical 64-character hex string.
+  static String? encodeNip19Nevent({
+    required String eventIdHex64,
+    String? authorPubkeyHex64,
+  }) {
+    final List<int>? eventBytes = _hexToBytes32(eventIdHex64);
+    if (eventBytes == null) return null;
+    final List<int> tlv = <int>[
+      0x00, // TLV type 0: special (32-byte event id)
+      32,
+      ...eventBytes,
+    ];
+    if (authorPubkeyHex64 != null) {
+      final List<int>? authorBytes = _hexToBytes32(authorPubkeyHex64);
+      if (authorBytes != null) {
+        tlv
+          ..add(0x02) // TLV type 2: author (32-byte pubkey)
+          ..add(32)
+          ..addAll(authorBytes);
+      }
+    }
+    final List<int> data5 = _convert8To5Bits(tlv);
+    final List<int> checksum = _bech32CreateChecksum('nevent', data5);
+    final StringBuffer sb = StringBuffer('nevent1');
+    for (final int v in data5) {
+      sb.write(_bech32Charset[v]);
+    }
+    for (final int v in checksum) {
+      sb.write(_bech32Charset[v]);
+    }
+    return sb.toString();
+  }
+
+  /// Builds a scope-safe share link for a Townsquare post (`ADR-0006` §10.6 #2):
+  /// - `International`: `https://njump.me/nevent1...` (real NIP-19 Bech32 TLV for 64-hex IDs,
+  ///   or `https://njump.me/<encodedId>` for synthetic demo IDs).
+  /// - `LocalCommunity`: `kijiji://community/post/<encodedId>` — NEVER emits `njump.me`,
+  ///   private relay URLs, or `NIP-70` content!
+  static String buildShareLinkForPost({
+    required String postId,
+    required bool isInternational,
+    String? authorPubkey,
+  }) {
+    final String cleanId = postId.trim();
+    if (!isInternational) {
+      return 'kijiji://community/post/${Uri.encodeComponent(cleanId)}';
+    }
+    final String? nevent = encodeNip19Nevent(
+      eventIdHex64: cleanId,
+      authorPubkeyHex64: authorPubkey,
+    );
+    if (nevent != null) {
+      return 'https://njump.me/$nevent';
+    }
+    return 'https://njump.me/${Uri.encodeComponent(cleanId)}';
   }
 }

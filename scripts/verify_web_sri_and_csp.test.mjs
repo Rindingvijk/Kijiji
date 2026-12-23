@@ -47,11 +47,11 @@ test("SEC-P4S6-CODE-04: rejects wildcards, broad schemes, external origins, and 
   const badDirectives = [
     ["font-src *", "wildcard"],
     ["font-src *.example.com", "wildcard"],
-    ["img-src 'self' https:", "https"],
     ["img-src 'self' http:", "http"],
     ["img-src 'self' data: https://cdn.example.com", "https"],
     ["img-src 'self' blob:", "blob:"],
     ["img-src 'none' data:", "cannot combine 'none'"],
+    ["img-src 'none' https:", "cannot combine 'none'"],
     ["style-src 'self' http://evil.example", "http"],
     ["style-src 'self' https://fonts.googleapis.com", "https"],
     ["style-src 'self' //cdn.evil.example", "protocol-relative"],
@@ -395,4 +395,90 @@ test("ADR-0006 §9.2: allows frame-src https://www.youtube-nocookie.com ONLY in 
     deferredRes.errors.some((e) => e.includes("auto-defers") && e.includes("-server")),
     `Expected Caddy v2 auto-defer error, got: ${deferredRes.errors.join(" | ")}`,
   );
+});
+
+test("ADR-0006 §10.6 #5: allows img-src 'self' data: https: ONLY in Web Companion index.html & Caddy /app/*, rejecting root, /admin/*, media host & all other directives fail-closed", () => {
+  const indexHtml = fs.readFileSync(
+    path.join(REPO_ROOT, "apps", "client_flutter", "web", "index.html"),
+    "utf8",
+  );
+  assert.ok(
+    indexHtml.includes("img-src 'self' data: https:; connect-src 'self' wss:"),
+    "index.html must include exact narrow img-src 'self' data: https:",
+  );
+  assert.equal(verifyStrictCsp(indexHtml).ok, true);
+
+  const httpsImgCsp = VALID_WEB_CSP.replace("img-src 'self' data:", "img-src 'self' data: https:");
+
+  // Positive: permitted ONLY when opted in for /app/* Web Companion
+  assert.equal(
+    verifyStrictCspValue(httpsImgCsp, { allowYoutubeNoCookieFrame: true }).ok,
+    true,
+  );
+  assert.equal(
+    verifyStrictCspValue(httpsImgCsp, { allowHttpsImages: true }).ok,
+    true,
+  );
+
+  // Negative: default & non-/app/* contexts MUST reject https: in img-src!
+  assert.equal(
+    verifyStrictCspValue(httpsImgCsp).ok,
+    false,
+    "default verifyStrictCspValue MUST fail closed on img-src https:",
+  );
+  assert.equal(
+    verifyStrictCspValue(httpsImgCsp, { allowYoutubeNoCookieFrame: false, allowHttpsImages: false }).ok,
+    false,
+    "allowHttpsImages=false MUST fail closed on img-src https:",
+  );
+
+  // Negative: https: in ANY non-img-src directive (script-src, connect-src, style-src, frame-src, media-src, font-src) MUST fail closed even inside /app/*!
+  for (const badDirective of [
+    "script-src 'self' 'wasm-unsafe-eval' https:",
+    "connect-src 'self' wss: https:",
+    "style-src 'self' https:",
+    "frame-src https:",
+    "media-src 'self' https:",
+    "font-src 'self' https:",
+  ]) {
+    const dirName = badDirective.split(/\s+/)[0];
+    const baseParts = httpsImgCsp
+      .split(";")
+      .map((p) => p.trim())
+      .filter((p) => !p.startsWith(`${dirName} `) && p !== dirName);
+    const mutated = [...baseParts, badDirective].join("; ");
+    const res = verifyStrictCsp(htmlWithCsp(mutated));
+    assert.equal(res.ok, false, `Expected "${badDirective}" to fail closed inside /app/*`);
+  }
+
+  // Negative: Caddy site-level (root) CSP MUST NOT allow img-src https:!
+  const prodCaddy = fs.readFileSync(path.join(REPO_ROOT, "infra", "caddy", "Caddyfile"), "utf8");
+  const rootHttpsImgCaddy = prodCaddy.replace(
+    'Content-Security-Policy "default-src \'self\'; script-src \'self\' \'wasm-unsafe-eval\'; style-src \'self\'; img-src \'self\' data:; connect-src \'self\' wss:; object-src \'none\'; base-uri \'none\'; frame-ancestors \'none\'"',
+    'Content-Security-Policy "default-src \'self\'; script-src \'self\' \'wasm-unsafe-eval\'; style-src \'self\'; img-src \'self\' data: https:; connect-src \'self\' wss:; object-src \'none\'; base-uri \'none\'; frame-ancestors \'none\'"',
+  );
+  assert.notEqual(rootHttpsImgCaddy, prodCaddy);
+  const rootRes = verifyCaddySecurityHeaders(rootHttpsImgCaddy, { requireTlsAndHsts: true });
+  assert.equal(rootRes.ok, false, "Root Caddy CSP must NOT allow img-src https:");
+  assert.ok(
+    rootRes.errors.some((e) => e.toLowerCase().includes("https")),
+    `Expected root https rejection, got: ${rootRes.errors.join(" | ")}`,
+  );
+
+  // Negative: /admin/* scoped Caddy CSP MUST NOT allow img-src https:!
+  const adminHttpsImgCaddy = prodCaddy.replace(
+    "handle_path /app/* {",
+    'handle_path /admin/* {\n\t\theader Content-Security-Policy "default-src \'self\'; script-src \'self\' \'wasm-unsafe-eval\'; style-src \'self\'; img-src \'self\' data: https:; connect-src \'self\' wss:; object-src \'none\'; base-uri \'none\'; frame-ancestors \'none\'"\n\t}\n\thandle_path /app/* {',
+  );
+  const adminRes = verifyCaddySecurityHeaders(adminHttpsImgCaddy, { requireTlsAndHsts: true });
+  assert.equal(adminRes.ok, false, "/admin/* Caddy CSP must NOT allow img-src https:");
+
+  // Negative: isolated Blossom media host MUST remain strictly default-src 'none'; sandbox!
+  const mediaHttpsImgCaddy = prodCaddy.replace(
+    'Content-Security-Policy "default-src \'none\'; sandbox"',
+    'Content-Security-Policy "default-src \'none\'; img-src https:; sandbox"',
+  );
+  assert.notEqual(mediaHttpsImgCaddy, prodCaddy);
+  const mediaRes = verifyCaddySecurityHeaders(mediaHttpsImgCaddy, { requireTlsAndHsts: true });
+  assert.equal(mediaRes.ok, false, "Isolated media host CSP must remain default-src 'none'; sandbox");
 });

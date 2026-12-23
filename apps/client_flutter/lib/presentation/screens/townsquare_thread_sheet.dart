@@ -208,7 +208,6 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
   }
 
   Widget _buildPhotoStrip(BuildContext context, TownsquarePostItem post) {
-    if (post.isInternational) return const SizedBox.shrink();
     final List<Widget> tiles = <Widget>[];
     for (int i = 0; i < post.photoBytesList.length; i++) {
       final Uint8List bytes = post.photoBytesList[i];
@@ -261,6 +260,7 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
       }
     }
     if (tiles.isEmpty &&
+        !post.isInternational &&
         post.photoAssetPath != null &&
         post.photoAssetPath!.startsWith('assets/')) {
       final String path = post.photoAssetPath!;
@@ -313,8 +313,54 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
     final bool isSaved =
         widget.facade.loadSavedTownsquarePostIds().contains(post.id) ||
             post.isSaved;
-    final List<SanitizedExternalUrl> externalLinks = post.isInternational
-        ? ExternalMediaLinkSanitizer.extractFromText(post.body)
+    final Set<String> blockedHosts = widget.facade.privateCommunityHosts;
+    final List<SanitizedExternalUrl> externalLinks = <SanitizedExternalUrl>[];
+    if (post.isInternational) {
+      final Set<String> seenUrls = <String>{};
+      for (final String rawImg in post.externalImageUrls) {
+        final SanitizedExternalUrl? u = ExternalMediaLinkSanitizer.sanitizeUrl(
+          rawImg,
+          blockedHosts: blockedHosts,
+          forceImageKind: true,
+        );
+        if (u != null && seenUrls.add(u.url)) {
+          externalLinks.add(u);
+        }
+      }
+      for (final SanitizedExternalUrl u in ExternalMediaLinkSanitizer.extractFromText(
+        post.body,
+        blockedHosts: blockedHosts,
+      )) {
+        if (seenUrls.add(u.url)) {
+          externalLinks.add(u);
+        }
+      }
+      for (final String raw in post.externalMediaUrls) {
+        final SanitizedExternalUrl? u = ExternalMediaLinkSanitizer.sanitizeUrl(
+          raw,
+          blockedHosts: blockedHosts,
+        );
+        if (u != null && seenUrls.add(u.url)) {
+          externalLinks.add(u);
+        }
+      }
+    }
+    final bool showIntlImages = widget.facade.showInternationalImages;
+    final List<SanitizedExternalUrl> directExternalImages =
+        (post.isInternational && showIntlImages && post.photoBytesList.isEmpty)
+            ? externalLinks
+                .where((SanitizedExternalUrl u) => u.kind == ExternalUrlKind.image)
+                .toList()
+            : const <SanitizedExternalUrl>[];
+    final List<SanitizedExternalUrl> externalLinkCards = post.isInternational
+        ? externalLinks
+            .where(
+              (SanitizedExternalUrl u) => !showIntlImages
+                  ? (post.photoBytesList.isEmpty ||
+                      u.kind != ExternalUrlKind.image)
+                  : (u.kind != ExternalUrlKind.image),
+            )
+            .toList()
         : const <SanitizedExternalUrl>[];
     final List<String> hashtags =
         ExternalMediaLinkSanitizer.extractHashtags(post.body);
@@ -371,6 +417,42 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                           style: TextStyle(
                             fontSize: 17,
                             fontWeight: FontWeight.w800,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ),
+                      SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: IconButton(
+                          key: Key('thread_share_btn_${post.id}'),
+                          tooltip: 'Share Post',
+                          onPressed: () {
+                            final String link = ExternalMediaLinkSanitizer
+                                .buildShareLinkForPost(
+                              postId: post.id,
+                              isInternational: post.isInternational,
+                              authorPubkey: post.authorPubkey,
+                            );
+                            Clipboard.setData(ClipboardData(text: link))
+                                .ignore();
+                            ScaffoldMessenger.maybeOf(context)
+                              ?..hideCurrentSnackBar()
+                              ..showSnackBar(
+                                SnackBar(
+                                  key: const Key('share_post_copied_snackbar'),
+                                  content: Text(
+                                    post.isInternational
+                                        ? 'Link copied'
+                                        : 'Community post link copied',
+                                  ),
+                                  behavior: SnackBarBehavior.floating,
+                                ),
+                              );
+                          },
+                          icon: const KijijiStiftIcon(
+                            StiftIconId.share,
+                            size: 19,
                             color: KijijiTokens.inkPrimary,
                           ),
                         ),
@@ -586,12 +668,25 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                                       vertical: 6,
                                     ),
                                   ),
-                                  child: Text(
-                                    post.isGoing ? 'Going ✓' : 'Going',
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w800,
-                                    ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      if (post.isGoing) ...<Widget>[
+                                        const KijijiStiftIcon(
+                                          StiftIconId.check,
+                                          size: 13,
+                                          color: Color(0xFFFFFFFF),
+                                        ),
+                                        const SizedBox(width: 4),
+                                      ],
+                                      const Text(
+                                        'Going',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                             ],
@@ -648,8 +743,51 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
 
                       _buildPhotoStrip(context, post),
 
-                      // Privacy-safe external link cards on International (0 auto-fetches!)
-                      for (final SanitizedExternalUrl ext in externalLinks) ...<Widget>[
+                      // Direct Worldwide Nostr Images on International (`ADR-0006` §10.6 #5)
+                      if (directExternalImages.isNotEmpty &&
+                          post.photoBytesList.isEmpty) ...<Widget>[
+                        const SizedBox(height: 10),
+                        for (int i = 0; i < directExternalImages.length; i++) ...<Widget>[
+                          GestureDetector(
+                            key: Key('thread_intl_image_${post.id}_$i'),
+                            onTap: () => _openLightbox(
+                              context,
+                              Image.network(
+                                directExternalImages[i].url,
+                                fit: BoxFit.contain,
+                              ),
+                            ),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(14),
+                              child: Image.network(
+                                directExternalImages[i].url,
+                                width: double.infinity,
+                                height: 190,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) => Container(
+                                  padding: const EdgeInsets.all(11),
+                                  decoration: BoxDecoration(
+                                    color: KijijiTokens.surfacePaper,
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
+                                  child: Text(
+                                    directExternalImages[i].displayLabel,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      color: KijijiTokens.inkSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          if (i + 1 < directExternalImages.length)
+                            const SizedBox(height: 8),
+                        ],
+                      ],
+
+                      // External link cards / opt-out media cards on International
+                      for (final SanitizedExternalUrl ext in externalLinkCards) ...<Widget>[
                         const SizedBox(height: 10),
                         InkWell(
                           onTap: () {
@@ -820,6 +958,63 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                                           fontWeight: FontWeight.w700,
                                           color: post.isRepostedByMe
                                               ? KijijiTokens.statusPositive
+                                              : KijijiTokens.inkSecondary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              if (!widget.facade.isActiveMemberTourist)
+                                InkWell(
+                                  key: Key('thread_like_btn_${post.id}'),
+                                  onTap: () {
+                                    final TownsquareActionResult res =
+                                        widget.facade.toggleLikeTownsquarePost(
+                                      postId: post.id,
+                                      scope: widget.scope,
+                                    );
+                                    if (res.success) {
+                                      setState(() {
+                                        _errorMessage = null;
+                                        _errorTraceId = null;
+                                      });
+                                      widget.onStateChanged();
+                                    } else {
+                                      setState(() {
+                                        _errorMessage = res.errorCode != null
+                                            ? '${res.message} (${res.errorCode})'
+                                            : res.message;
+                                        _errorTraceId = res.traceId;
+                                      });
+                                      ScaffoldMessenger.maybeOf(context)
+                                        ?..hideCurrentSnackBar()
+                                        ..showSnackBar(
+                                          SnackBar(
+                                            content: Text(res.message),
+                                            behavior: SnackBarBehavior.floating,
+                                          ),
+                                        );
+                                    }
+                                  },
+                                  borderRadius: BorderRadius.circular(999),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      KijijiStiftIcon(
+                                        StiftIconId.heart,
+                                        size: 16,
+                                        color: post.isLikedByMe
+                                            ? KijijiTokens.accentBitcoin
+                                            : KijijiTokens.inkSecondary,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        '${post.likesCount}',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: post.isLikedByMe
+                                              ? KijijiTokens.accentBitcoin
                                               : KijijiTokens.inkSecondary,
                                         ),
                                       ),

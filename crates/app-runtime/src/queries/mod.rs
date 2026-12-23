@@ -365,13 +365,17 @@ pub struct UnreadDmSenderSummaryDto {
     pub latest_timestamp_unix: i64,
 }
 
-/// Single `NIP-52` calendar event summary for the 7-day Home agenda strip (`ARCH-M2S3-001` §3.2).
+/// Single `NIP-52` calendar event summary for the 7-day Home agenda strip (`ARCH-M2S3-001` §3.2, `ADR-0006` §10.6 #4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgendaEventSummaryDto {
     pub event_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_post_id: Option<String>,
     pub title: String,
     pub start_unix: i64,
     pub is_date_based: bool,
+    #[serde(default)]
+    pub is_going: bool,
 }
 
 /// Single UTC calendar day bucket in the 7-day Home agenda strip anchored strictly to `ClockPort`.

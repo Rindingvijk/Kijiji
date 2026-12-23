@@ -95,6 +95,18 @@ pub struct BlossomUploadWireResult {
     pub scan_status: String,
 }
 
+/// Hard per-image byte ceiling for `BUD-02` Public International Blossom uploads (`2 MiB`, `ADR-0006` §10.6 #5).
+pub const PUBLIC_BLOSSOM_IMAGE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Validated `BUD-02` `PUT /upload` `200 OK` / `201 Created` Blob Descriptor wire response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicBlossomUploadWireResult {
+    pub url: String,
+    pub sha256: String,
+    pub mime: String,
+    pub size_bytes: u64,
+}
+
 /// Verified `GET /blossom/{sha256}` `200 OK` response (SHA-256 & image magic bytes verified!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlossomFetchWireResult {
@@ -110,6 +122,17 @@ struct BlossomUploadServerJson {
     mime: String,
     size_bytes: u64,
     scan_status: String,
+}
+
+#[derive(Deserialize)]
+struct PublicBlossomUploadServerJson {
+    url: String,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default, rename = "type")]
+    mime_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -548,6 +571,107 @@ pub fn parse_blossom_upload_http_response(
     }
 }
 
+/// Maps HTTP status & verifies JSON Blob Descriptor payload from `BUD-02` `PUT /upload` (`ADR-0006` §10.6 #5).
+pub fn parse_public_blossom_upload_http_response(
+    status: u16,
+    body: &[u8],
+    expected_sha256: &str,
+    fallback_mime: &str,
+    fallback_size: u64,
+    trace_id: &str,
+) -> Result<PublicBlossomUploadWireResult, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(
+            DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("HTTP redirects are strictly blocked on public Blossom upload"),
+        );
+    }
+    match status {
+        200 | 201 => {
+            let parsed: PublicBlossomUploadServerJson =
+                serde_json::from_slice(body).map_err(|_| {
+                    DomainError::new(ErrorCode::BlossomHashMismatch, MODULE_BOUNDARY, trace_id)
+                        .with_detail("public Blossom upload 2xx response failed JSON parsing")
+                })?;
+            if let Some(ref returned_sha) = parsed.sha256 {
+                if !returned_sha.trim().eq_ignore_ascii_case(expected_sha256) {
+                    return Err(DomainError::new(
+                        ErrorCode::BlossomHashMismatch,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail(
+                        "public Blossom server returned SHA-256 mismatched with local stripped bytes",
+                    ));
+                }
+            }
+            let clean_url = parsed.url.trim();
+            if clean_url.is_empty() {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomOriginInsecure,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("public Blossom upload descriptor missing url"));
+            }
+            let mime = parsed
+                .mime_type
+                .map(|m| m.trim().to_ascii_lowercase())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| fallback_mime.to_string());
+            let size_bytes = parsed.size.unwrap_or(fallback_size);
+            Ok(PublicBlossomUploadWireResult {
+                url: clean_url.to_string(),
+                sha256: expected_sha256.to_string(),
+                mime,
+                size_bytes,
+            })
+        }
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("public Blossom BUD-01 kind:24242 authentication failed")),
+        403 => Err(DomainError::new(
+            ErrorCode::RelayChannelAclDenied,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("public Blossom upload forbidden by server policy")),
+        409 => Err(DomainError::new(
+            ErrorCode::BlossomHashMismatch,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("public Blossom upload SHA-256 conflict (409)")),
+        413 => Err(DomainError::new(
+            ErrorCode::BlossomQuotaExceeded,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("public Blossom upload exceeded server size limit")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("public Blossom upload rate-limited")),
+        400 | 415 => Err(DomainError::new(
+            ErrorCode::BlossomMimeRejected,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("public Blossom upload rejected by server validation")),
+        _ => Err(DomainError::new(
+            ErrorCode::RelayUnreachable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("public Blossom upload returned unexpected HTTP status")),
+    }
+}
+
 /// Maps HTTP status & verifies SHA-256 + image magic bytes from `GET /blossom/{sha256}` (`SEC-M22-04`).
 pub fn verify_blossom_fetch_http_response(
     status: u16,
@@ -899,6 +1023,95 @@ impl PinnedRelayHttpsClient {
         }
     }
 
+    /// Uploads EXIF-stripped `<= 2 MiB` image bytes to a public `BUD-02` Blossom server at
+    /// `PUT <blossom_origin>/upload` with `Authorization: Nostr <base64(kind:24242)>` and `Content-Type: <mime>`
+    /// (`ADR-0006` §10.6 #5). Strictly SSRF-pinned (`is_valid_public_fqdn` + global-unicast IPv4/IPv6) and
+    /// never follows HTTP redirects.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_public_blossom_bytes(
+        &self,
+        blossom_origin: &str,
+        mime: &str,
+        stripped_bytes: &[u8],
+        expected_sha256: &str,
+        authorization_header: &str,
+        trace_id: &str,
+    ) -> Result<PublicBlossomUploadWireResult, DomainError> {
+        let host =
+            validate_blossom_origin_for_https(blossom_origin, ErrorCode::BlossomSsrfBlocked, trace_id)?;
+        let norm_mime = mime.trim().to_ascii_lowercase();
+        if !matches!(norm_mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
+            return Err(
+                DomainError::new(ErrorCode::BlossomMimeRejected, MODULE_BOUNDARY, trace_id)
+                    .with_detail("unsupported public Blossom image MIME type"),
+            );
+        }
+        if stripped_bytes.is_empty() || (stripped_bytes.len() as u64) > PUBLIC_BLOSSOM_IMAGE_MAX_BYTES
+        {
+            return Err(
+                DomainError::new(ErrorCode::BlossomQuotaExceeded, MODULE_BOUNDARY, trace_id)
+                    .with_detail("public Blossom upload size must be within 1..=2_097_152 bytes"),
+            );
+        }
+        if !is_canonical_hex64(expected_sha256) || sha256_hex(stripped_bytes) != expected_sha256 {
+            return Err(
+                DomainError::new(ErrorCode::BlossomHashMismatch, MODULE_BOUNDARY, trace_id)
+                    .with_detail("local SHA-256 mismatch prior to public Blossom upload"),
+            );
+        }
+        if !authorization_header.starts_with("Nostr ") {
+            return Err(DomainError::new(
+                ErrorCode::RelayAuthChallengeFailed,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("public Blossom Authorization header must use 'Nostr <base64>' scheme"));
+        }
+        validate_http_header_value_strict(
+            authorization_header,
+            ErrorCode::RelayAuthChallengeFailed,
+            trace_id,
+        )?;
+        validate_http_header_value_strict(&norm_mime, ErrorCode::BlossomMimeRejected, trace_id)?;
+
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = &host;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::BlossomSsrfBlocked,
+                    trace_id,
+                )?;
+                self.upload_public_blossom_bytes_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    &norm_mime,
+                    stripped_bytes,
+                    expected_sha256,
+                    authorization_header,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(BLOSSOM_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("public Blossom upload exceeded 30s deadline")
+                })?
+        }
+    }
+
     /// Downloads and verifies image bytes from `GET <blossom_origin>/blossom/<sha256>` (`<= 5 MiB`,
     /// `0` redirects, exact SHA-256 + image magic-byte check).
     pub async fn fetch_blossom_bytes(
@@ -1144,6 +1357,46 @@ impl PinnedRelayHttpsClient {
         )
         .await?;
         parse_blossom_upload_http_response(resp.status, &resp.body, expected_sha256, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_public_blossom_bytes_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        mime: &str,
+        stripped_bytes: &[u8],
+        expected_sha256: &str,
+        authorization_header: &str,
+        trace_id: &str,
+    ) -> Result<PublicBlossomUploadWireResult, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "PUT",
+            host,
+            "/upload",
+            &[
+                ("Content-Type", mime),
+                ("Accept", "application/json"),
+                ("Authorization", authorization_header),
+            ],
+            stripped_bytes,
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::BlossomSsrfBlocked,
+            ErrorCode::BlossomQuotaExceeded,
+            trace_id,
+        )
+        .await?;
+        parse_public_blossom_upload_http_response(
+            resp.status,
+            &resp.body,
+            expected_sha256,
+            mime,
+            stripped_bytes.len() as u64,
+            trace_id,
+        )
     }
 
     #[cfg(feature = "live-relay-tls")]

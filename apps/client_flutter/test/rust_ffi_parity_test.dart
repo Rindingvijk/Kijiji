@@ -3502,4 +3502,213 @@ void main() {
       facade.dispose();
     }
   });
+
+  test(
+      'ADR-0006 §10.6 live Rust cdylib FFI parity: NIP-25 Likes (kind:7), BUD-03 International Media config & image_refs/imeta hydration, and Home Agenda is_going RSVP surfacing',
+      () {
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+    );
+    try {
+      expect(facade.provisionNativeAccount('246810')['status'], equals('ok'));
+
+      // 1. Default International Media settings hydrated cleanly
+      expect(
+        facade.publicBlossomServerUrl,
+        equals(AppRuntimeFacade.defaultPublicBlossomServerUrl),
+      );
+      expect(facade.showInternationalImages, isTrue);
+
+      // Invalid URL -> WALLET_LNURL_SSRF_BLOCKED; private community relay -> RELAY_SCOPE_LEAK_BLOCKED
+      expect(
+        facade
+            .configureInternationalMedia(
+              publicBlossomServerUrl: 'http://blossom.primal.net',
+            )
+            .errorCode,
+        equals('WALLET_LNURL_SSRF_BLOCKED'),
+      );
+      expect(
+        facade
+            .configureInternationalMedia(
+              publicBlossomServerUrl: 'https://127.0.0.1',
+            )
+            .errorCode,
+        equals('WALLET_LNURL_SSRF_BLOCKED'),
+      );
+      expect(
+        facade
+            .configureInternationalMedia(
+              publicBlossomServerUrl: 'https://relay.kijiji.example',
+            )
+            .errorCode,
+        equals('RELAY_SCOPE_LEAK_BLOCKED'),
+      );
+      final TownsquareActionResult cfgOk = facade.configureInternationalMedia(
+        publicBlossomServerUrl: 'https://blossom.nostr.build/',
+        showInternationalImages: false,
+      );
+      expect(cfgOk.success, isTrue, reason: cfgOk.message);
+      expect(
+        facade.publicBlossomServerUrl,
+        equals('https://blossom.nostr.build'),
+      );
+      expect(facade.showInternationalImages, isFalse);
+
+      // 2. Publish LocalCommunity note + Event + PublicInternational note with BUD-03 photo
+      final TownsquarePublishResult localNote = facade.publishTownsquarePost(
+        scope: TownsquareScope.community,
+        content: 'Fresh avocados at Market Square!',
+      );
+      expect(localNote.success, isTrue, reason: localNote.message);
+      final String localId = localNote.post!.id;
+
+      final Uint8List validPng = Uint8List.fromList(<int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54,
+        0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+        0x0D, 0x0A, 0x2D, 0xB4,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+      ]);
+      final TownsquarePublishResult intlPhoto = facade.publishTownsquarePost(
+        scope: TownsquareScope.international,
+        content: 'Worldwide photo via BUD-03!',
+        photoBytesList: <Uint8List>[validPng],
+      );
+      expect(intlPhoto.success, isTrue, reason: intlPhoto.message);
+      final String intlId = intlPhoto.post!.id;
+      expect(
+        intlPhoto.post!.externalMediaUrls.first,
+        startsWith('https://blossom.nostr.build/'),
+      );
+      expect(intlPhoto.post!.photoBytesList.length, equals(1));
+
+      // 3. NIP-25 Likes (kind:7): Local toggle ON/OFF, Public toggle ON, Cross-scope RELAY_SCOPE_LEAK_BLOCKED
+      final TownsquareActionResult likeLocalOn =
+          facade.toggleLikeTownsquarePost(
+        postId: localId,
+        scope: TownsquareScope.community,
+      );
+      expect(likeLocalOn.success, isTrue, reason: likeLocalOn.message);
+      expect(likeLocalOn.active, isTrue);
+      expect(likeLocalOn.count, equals(1));
+
+      final TownsquareActionResult likeLocalOff =
+          facade.toggleLikeTownsquarePost(
+        postId: localId,
+        scope: TownsquareScope.community,
+      );
+      expect(likeLocalOff.success, isTrue);
+      expect(likeLocalOff.active, isFalse);
+      expect(likeLocalOff.count, equals(0));
+
+      final TownsquareActionResult likeIntlOn = facade.toggleLikeTownsquarePost(
+        postId: intlId,
+        scope: TownsquareScope.international,
+      );
+      expect(likeIntlOn.success, isTrue, reason: likeIntlOn.message);
+      expect(likeIntlOn.active, isTrue);
+      expect(likeIntlOn.count, equals(1));
+
+      expect(
+        facade
+            .toggleLikeTownsquarePost(
+              postId: localId,
+              scope: TownsquareScope.international,
+            )
+            .errorCode,
+        equals('RELAY_SCOPE_LEAK_BLOCKED'),
+      );
+
+      // 4. Home Agenda 7-day strip flips is_going: false -> true when event is RSVP'd!
+      final TownsquarePublishResult evPost = facade.publishTownsquarePost(
+        scope: TownsquareScope.community,
+        postKind: TownsquarePostKind.event,
+        eventTitle: 'Community Harvest Fair',
+        eventStartUnix: 1700000000 + 86400, // tomorrow
+        eventLocationLabel: 'Town Square',
+        content: 'Bring baskets and fresh produce!',
+      );
+      expect(evPost.success, isTrue, reason: evPost.message);
+      final String evId = evPost.post!.id;
+
+      AgendaEventSummary? findAgendaEvent(HomeTilesSnapshot snap, String id) {
+        for (final HomeTileModel tile in snap.tiles) {
+          if (tile is AgendaSevenDayHomeTile) {
+            for (final AgendaDayItem day in tile.days) {
+              for (final AgendaEventSummary ev in day.events) {
+                if (ev.id == id) return ev;
+              }
+            }
+          }
+        }
+        return null;
+      }
+
+      final AgendaEventSummary? beforeEv =
+          findAgendaEvent(facade.loadHomeTiles(), evId);
+      expect(beforeEv, isNotNull);
+      expect(beforeEv!.isGoing, isFalse);
+
+      expect(
+        facade.toggleEventRsvp(eventPostId: evId, going: true).success,
+        isTrue,
+      );
+      final AgendaEventSummary? afterEv =
+          findAgendaEvent(facade.loadHomeTiles(), evId);
+      expect(afterEv, isNotNull);
+      expect(afterEv!.isGoing, isTrue);
+      expect(afterEv.eventPostId, equals(evId));
+
+      // 5. SEC-S106-01 & CR Minor #5/#6: Extensionless imeta `m image/jpeg` hydrates into
+      //    externalImageUrls + hasPhoto == true while private community Blossom host is blocked!
+      final String pubHash = 'e' * 64;
+      final TownsquarePostItem parsedImeta = facade.envelopeToPostForTest(
+        <String, dynamic>{
+          'id': 'evt_intl_imeta_1',
+          'pubkey': '1'.padLeft(64, 'a'),
+          'created_at': 1700000120,
+          'kind': 1,
+          'content':
+              'Public post with link https://bitcoin.org and leaked https://relay.kijiji.example/hidden.jpg',
+          'tags': <List<String>>[
+            <String>[
+              'imeta',
+              'url https://blossom.primal.net/$pubHash',
+              'm image/jpeg',
+            ],
+          ],
+        },
+        isInternational: true,
+      );
+      expect(parsedImeta.hasPhoto, isTrue);
+      expect(
+        parsedImeta.externalImageUrls,
+        contains('https://blossom.primal.net/$pubHash'),
+      );
+      expect(
+        parsedImeta.externalMediaUrls,
+        contains('https://bitcoin.org'),
+      );
+      expect(
+        parsedImeta.externalMediaUrls,
+        isNot(contains('https://relay.kijiji.example/hidden.jpg')),
+      );
+
+      // 6. CR Blocking #2: In live network mode, unuploaded International photoBytesList fails closed (0 dead 404 URL fabrication!)
+      facade.setLiveNetworkEnabledForTest(true);
+      final TownsquarePublishResult liveBlocked = facade.publishTownsquarePost(
+        scope: TownsquareScope.international,
+        content: 'Must not fabricate unuploaded 404 URL',
+        photoBytesList: <Uint8List>[validPng],
+      );
+      expect(liveBlocked.success, isFalse);
+      expect(liveBlocked.errorCode, equals('MEDIA_UPLOAD_FAILED'));
+    } finally {
+      facade.dispose();
+    }
+  });
 }

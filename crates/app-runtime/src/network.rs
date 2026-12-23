@@ -15,7 +15,7 @@
 
 use adapter_relay_sync::http_client::{
     AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
-    Nip11FetchedDocument,
+    Nip11FetchedDocument, PublicBlossomUploadWireResult,
 };
 #[cfg(feature = "live-network")]
 use adapter_relay_sync::{
@@ -302,6 +302,34 @@ pub trait LiveNetworkTransport: Send + Sync {
         cancel_rx: tokio::sync::watch::Receiver<u64>,
         trace_id: &'a str,
     ) -> TransportFuture<'a, BlossomFetchWireResult>;
+
+    /// Uploads EXIF-stripped `<= 2 MiB` image bytes to a public `BUD-02` Blossom server (`PUT /upload`)
+    /// with `Authorization: Nostr <base64(kind:24242)>` (`ADR-0006` §10.6 #5).
+    /// Defaults to fail-closed `RelayUnreachable` after strict origin validation when live network is disabled.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_public_blossom<'a>(
+        &'a self,
+        blossom_origin: &'a str,
+        mime: &'a str,
+        stripped_bytes: &'a [u8],
+        expected_sha256: &'a str,
+        authorization_header: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PublicBlossomUploadWireResult> {
+        let _ = (mime, stripped_bytes, expected_sha256, authorization_header, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_blossom_origin_for_https(
+                blossom_origin,
+                ErrorCode::BlossomSsrfBlocked,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
 }
 
 /// Fail-closed default transport active whenever `live-network` is NOT compiled (`0` TLS crates!).
@@ -762,6 +790,33 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                     sha256,
                     storage_class,
                     x_nostr_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+
+    fn upload_public_blossom<'a>(
+        &'a self,
+        blossom_origin: &'a str,
+        mime: &'a str,
+        stripped_bytes: &'a [u8],
+        expected_sha256: &'a str,
+        authorization_header: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PublicBlossomUploadWireResult> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.upload_public_blossom_bytes(
+                    blossom_origin,
+                    mime,
+                    stripped_bytes,
+                    expected_sha256,
+                    authorization_header,
                     trace_id,
                 ),
             )

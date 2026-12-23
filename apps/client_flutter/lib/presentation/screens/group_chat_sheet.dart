@@ -30,6 +30,7 @@ Future<void> showGroupChatSheet({
   required ChatGroupModel initialGroup,
   required VoidCallback onStateChanged,
   VoidCallback? onThreadRead,
+  ValueChanged<String>? onOpenProfile,
   ScreenSecurityController? screenSecurity,
 }) {
   return showExpandableCommunitySheet<void>(
@@ -40,6 +41,7 @@ Future<void> showGroupChatSheet({
         initialGroup: initialGroup,
         onStateChanged: onStateChanged,
         onThreadRead: onThreadRead,
+        onOpenProfile: onOpenProfile,
         screenSecurity: screenSecurity,
       );
     },
@@ -53,6 +55,7 @@ class GroupChatSheet extends StatefulWidget {
     required this.initialGroup,
     required this.onStateChanged,
     this.onThreadRead,
+    this.onOpenProfile,
     this.screenSecurity,
   });
 
@@ -60,6 +63,7 @@ class GroupChatSheet extends StatefulWidget {
   final ChatGroupModel initialGroup;
   final VoidCallback onStateChanged;
   final VoidCallback? onThreadRead;
+  final ValueChanged<String>? onOpenProfile;
   final ScreenSecurityController? screenSecurity;
 
   @override
@@ -393,79 +397,188 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                             ),
                           ],
                         )
-                      : ListView.separated(
+                      : ListView.builder(
                           controller: scrollController,
-                          padding: const EdgeInsets.fromLTRB(14, 14, 14, 16),
+                          padding: const EdgeInsets.fromLTRB(12, 12, 12, 14),
                           itemCount: messages.length,
-                          separatorBuilder: (_, __) =>
-                              const SizedBox(height: 8),
                           itemBuilder: (_, int i) {
                             final GroupChatMessageModel msg = messages[i];
                             final bool outgoing = msg.isOutgoing;
-                            return Align(
-                              alignment: outgoing
-                                  ? AlignmentDirectional.centerEnd
-                                  : AlignmentDirectional.centerStart,
-                              child: ConstrainedBox(
-                                constraints:
-                                    BoxConstraints(maxWidth: maxBubbleWidth),
-                                child: Container(
-                                  key: Key('group_msg_bubble_${msg.id}'),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 9,
+                            final bool prevSameSender = i > 0 &&
+                                messages[i - 1].isOutgoing == outgoing &&
+                                messages[i - 1].senderPubkey ==
+                                    msg.senderPubkey;
+                            final bool nextSameSender =
+                                (i + 1) < messages.length &&
+                                    messages[i + 1].isOutgoing == outgoing &&
+                                    messages[i + 1].senderPubkey ==
+                                        msg.senderPubkey;
+                            final double bottomGap =
+                                nextSameSender ? 3.0 : 8.0;
+
+                            final Widget timeWidget = Directionality(
+                              textDirection: TextDirection.ltr,
+                              child: Padding(
+                                padding: const EdgeInsets.only(bottom: 2),
+                                child: Text(
+                                  msg.timestampLabel,
+                                  key: Key('group_msg_time_${msg.id}'),
+                                  style: const TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                    color: KijijiTokens.inkMuted,
+                                    fontFeatures: KijijiTokens.tabularFigures,
                                   ),
-                                  decoration: BoxDecoration(
-                                    color: outgoing
-                                        ? KijijiTokens.surfaceEspresso
-                                        : KijijiTokens.surfacePaper,
-                                    borderRadius: BorderRadius.circular(16),
+                                ),
+                              ),
+                            );
+
+                            final Widget bubble = ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxWidth: math.max(120, maxBubbleWidth - 46),
+                              ),
+                              child: Container(
+                                key: Key('group_msg_bubble_${msg.id}'),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 11,
+                                  vertical: 6,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: outgoing
+                                      ? KijijiTokens.surfaceEspresso
+                                      : KijijiTokens.surfacePaper,
+                                  borderRadius: BorderRadius.only(
+                                    topLeft: const Radius.circular(16),
+                                    topRight: const Radius.circular(16),
+                                    bottomLeft:
+                                        Radius.circular(outgoing ? 16 : 5),
+                                    bottomRight:
+                                        Radius.circular(outgoing ? 5 : 16),
                                   ),
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: <Widget>[
-                                      if (!outgoing) ...<Widget>[
-                                        Text(
-                                          msg.senderName,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w800,
-                                            color: KijijiTokens.accentBitcoin,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 2),
-                                      ],
+                                ),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    if (!outgoing && !prevSameSender) ...<Widget>[
                                       Text(
-                                        msg.body,
-                                        style: TextStyle(
-                                          fontSize: 13.5,
-                                          height: 1.38,
-                                          color: outgoing
-                                              ? const Color(0xFFFFFFFF)
-                                              : KijijiTokens.inkPrimary,
+                                        msg.senderName,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w800,
+                                          color: KijijiTokens.accentBitcoin,
                                         ),
                                       ),
-                                      const SizedBox(height: 3),
-                                      Align(
-                                        alignment:
-                                            AlignmentDirectional.centerEnd,
-                                        child: Text(
-                                          msg.timestampLabel,
-                                          style: TextStyle(
-                                            fontSize: 10.5,
-                                            color: outgoing
-                                                ? KijijiTokens.inkOnEspressoMuted
-                                                : KijijiTokens.inkMuted,
-                                            fontFeatures:
-                                                KijijiTokens.tabularFigures,
-                                          ),
-                                        ),
+                                      const SizedBox(height: 1),
+                                    ],
+                                    Text(
+                                      msg.body,
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        height: 1.32,
+                                        color: outgoing
+                                            ? const Color(0xFFFFFFFF)
+                                            : KijijiTokens.inkPrimary,
                                       ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+
+                            if (outgoing) {
+                              return Padding(
+                                padding: EdgeInsets.only(bottom: bottomGap),
+                                child: Align(
+                                  alignment: AlignmentDirectional.centerEnd,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    children: <Widget>[
+                                      timeWidget,
+                                      const SizedBox(width: 5),
+                                      Flexible(child: bubble),
                                     ],
                                   ),
+                                ),
+                              );
+                            }
+
+                            final UserProfileModel? senderProfile =
+                                msg.senderPubkey.isNotEmpty
+                                    ? widget.facade
+                                        .loadPublicProfile(msg.senderPubkey)
+                                    : null;
+                            final String? pinnedAvatarUrl =
+                                AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+                              senderProfile?.pictureUrl,
+                              allowedBlossomOriginUrl:
+                                  widget.facade.activeBlossomOriginUrl,
+                            );
+
+                            final Widget avatarSlot = !prevSameSender
+                                ? GestureDetector(
+                                    key: Key('group_msg_avatar_${msg.id}'),
+                                    onTap: widget.onOpenProfile != null &&
+                                            msg.senderPubkey.isNotEmpty
+                                        ? () {
+                                            Navigator.of(context).pop();
+                                            widget.onOpenProfile!(
+                                              msg.senderPubkey,
+                                            );
+                                          }
+                                        : null,
+                                    child: CircleAvatar(
+                                      radius: 14,
+                                      backgroundColor:
+                                          KijijiTokens.surfacePaper,
+                                      child: pinnedAvatarUrl != null
+                                          ? ClipOval(
+                                              child: Image.network(
+                                                pinnedAvatarUrl,
+                                                width: 28,
+                                                height: 28,
+                                                fit: BoxFit.cover,
+                                                errorBuilder: (_, __, ___) =>
+                                                    Text(
+                                                  msg.senderInitials,
+                                                  style: const TextStyle(
+                                                    fontSize: 10.5,
+                                                    fontWeight: FontWeight.w800,
+                                                    color:
+                                                        KijijiTokens.inkPrimary,
+                                                  ),
+                                                ),
+                                              ),
+                                            )
+                                          : Text(
+                                              msg.senderInitials,
+                                              style: const TextStyle(
+                                                fontSize: 10.5,
+                                                fontWeight: FontWeight.w800,
+                                                color: KijijiTokens.inkPrimary,
+                                              ),
+                                            ),
+                                    ),
+                                  )
+                                : const SizedBox(width: 28);
+
+                            return Padding(
+                              padding: EdgeInsets.only(bottom: bottomGap),
+                              child: Align(
+                                alignment: AlignmentDirectional.centerStart,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: <Widget>[
+                                    avatarSlot,
+                                    const SizedBox(width: 7),
+                                    Flexible(child: bubble),
+                                    const SizedBox(width: 5),
+                                    timeWidget,
+                                  ],
                                 ),
                               ),
                             );

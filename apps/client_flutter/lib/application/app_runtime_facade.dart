@@ -645,10 +645,42 @@ abstract class AppRuntimeFacade {
     required String content,
     String? rootAuthorPubkey,
   });
+  /// Default public Blossom server for Worldwide International media uploads (`ADR-0006` §10.6 #5).
+  static const String defaultPublicBlossomServerUrl =
+      'https://blossom.primal.net';
+
   TownsquareActionResult repostTownsquarePost({
     required String postId,
     required TownsquareScope scope,
   });
+  TownsquareActionResult toggleLikeTownsquarePost({
+    required String postId,
+    required TownsquareScope scope,
+  });
+  String get publicBlossomServerUrl;
+  bool get showInternationalImages;
+
+  /// Lowercase hosts of active and all joined private community relays & Blossom servers
+  /// excluded from public International `Image.network` fetches (`SEC-S106-01`).
+  Set<String> get privateCommunityHosts;
+
+  TownsquareActionResult configureInternationalMedia({
+    String? publicBlossomServerUrl,
+    bool? showInternationalImages,
+  });
+
+  /// Uploads an EXIF-stripped staged image file to the user's configured `BUD-02`/`BUD-03`
+  /// public Blossom server for `PublicInternational` posts (`ADR-0006` §10.6 #5).
+  Future<BlossomUploadResultDto> uploadPublicBlossomImageFile({
+    required String stagedFilePath,
+    required String mime,
+  });
+
+  /// Stages & uploads 1–4 EXIF-stripped compressed photos to the configured public Blossom
+  /// server (`BUD-02`), caching bytes in volatile RAM and returning verified `https://` URLs.
+  Future<TownsquarePhotoUploadBatchResult> uploadInternationalPostPhotos(
+    List<Uint8List> photos,
+  );
   TownsquareActionResult toggleEventRsvp({
     required String eventPostId,
     required bool going,
@@ -1924,8 +1956,12 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final Set<String> _savedTownsquarePostIds = <String>{};
   final Set<String> _rsvpEventPostIds = <String>{};
   final Set<String> _repostedPostIds = <String>{};
+  final Set<String> _likedPostIds = <String>{};
   final Set<String> _mutedPubkeys = <String>{};
   final Set<String> _hiddenPostIds = <String>{};
+  String _publicBlossomServerUrl =
+      AppRuntimeFacade.defaultPublicBlossomServerUrl;
+  bool _showInternationalImages = true;
   final List<ChatGroupModel> _chatGroups = <ChatGroupModel>[];
   final Map<String, List<GroupChatMessageModel>> _groupChatMessages =
       <String, List<GroupChatMessageModel>>{};
@@ -4610,6 +4646,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       isSaved: _savedTownsquarePostIds.contains(p.id),
       isGoing: _rsvpEventPostIds.contains(p.id),
       isRepostedByMe: _repostedPostIds.contains(p.id),
+      isLikedByMe: _likedPostIds.contains(p.id),
       isOwnPost: ownPost,
       externalMediaUrls: extUrls,
     );
@@ -4819,16 +4856,41 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         );
       }
       if (resolvedKind == TownsquarePostKind.event ||
-          resolvedKind == TownsquarePostKind.announcement ||
-          (photoBytesList != null && photoBytesList.isNotEmpty) ||
-          (imageRefs != null && imageRefs.isNotEmpty)) {
+          resolvedKind == TownsquarePostKind.announcement) {
         return TownsquarePublishResult(
           success: false,
           errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
           message:
-              'Local community media, events, and announcements stay strictly inside your community.',
+              'Local community events and announcements stay strictly inside your community.',
           traceId: traceId,
         );
+      }
+      if (imageRefs != null) {
+        for (final String rawRef in imageRefs) {
+          final String cleanRef = rawRef.trim();
+          if (cleanRef.isEmpty) continue;
+          if (cleanRef.startsWith('blossom://') ||
+              _isPrivateCommunityMediaRef(cleanRef)) {
+            return TownsquarePublishResult(
+              success: false,
+              errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+              message:
+                  'Private community Blossom media stays strictly inside your community.',
+              traceId: traceId,
+            );
+          }
+          final SanitizedExternalUrl? pubUrl =
+              ExternalMediaLinkSanitizer.sanitizeUrl(cleanRef);
+          if (pubUrl == null) {
+            return TownsquarePublishResult(
+              success: false,
+              errorCode: 'BLOSSOM_ORIGIN_INSECURE',
+              message:
+                  'International media URLs must use HTTPS on a public domain.',
+              traceId: traceId,
+            );
+          }
+        }
       }
     }
 
@@ -4977,7 +5039,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       );
     }
 
-    // Optional 1-4 EXIF-stripped photos (Community only)
+    // Optional 1-4 EXIF-stripped photos
     final List<String> resolvedRefs = <String>[
       if (imageRefs != null)
         ...imageRefs
@@ -4985,6 +5047,19 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
             .where((String r) => r.isNotEmpty)
             .take(4),
     ];
+    if (scope == TownsquareScope.international &&
+        isLiveNetworkEnabled &&
+        photoBytesList != null &&
+        photoBytesList.isNotEmpty &&
+        resolvedRefs.isEmpty) {
+      return TownsquarePublishResult(
+        success: false,
+        errorCode: 'MEDIA_UPLOAD_FAILED',
+        message:
+            'Upload photos to your public Blossom server before publishing to International.',
+        traceId: traceId,
+      );
+    }
     final List<Uint8List> resolvedPhotos = <Uint8List>[];
     if (photoBytesList != null && photoBytesList.isNotEmpty) {
       for (final Uint8List raw in photoBytesList.take(4)) {
@@ -4995,9 +5070,21 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
               _listingPhotoCache.putOwnedCopy(digest, sanitized.bytes);
           if (stored != null) {
             resolvedPhotos.add(stored);
-            final String ref = 'blossom://$digest';
-            if (!resolvedRefs.contains(ref) && resolvedRefs.length < 4) {
-              resolvedRefs.add(ref);
+            if (scope == TownsquareScope.international) {
+              if (!isLiveNetworkEnabled && resolvedRefs.length < 4) {
+                final String ext = sanitized.mimeType == 'image/jpeg'
+                    ? 'jpg'
+                    : (sanitized.mimeType == 'image/webp' ? 'webp' : 'png');
+                final String ref = '$_publicBlossomServerUrl/$digest.$ext';
+                if (!resolvedRefs.contains(ref)) {
+                  resolvedRefs.add(ref);
+                }
+              }
+            } else {
+              final String ref = 'blossom://$digest';
+              if (!resolvedRefs.contains(ref) && resolvedRefs.length < 4) {
+                resolvedRefs.add(ref);
+              }
             }
           }
         } on ImageValidationException catch (e) {
@@ -5054,8 +5141,37 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       _enforceMaxPinnedCommunityPosts(maxExisting: 1);
     }
 
+    final Set<String> blockedHosts = privateCommunityHosts;
     final List<String> externalUrls = scope == TownsquareScope.international
-        ? ExternalMediaLinkSanitizer.extractSanitizedUrls(cleanContent)
+        ? List<String>.unmodifiable(<String>{
+            ...ExternalMediaLinkSanitizer.extractSanitizedUrls(
+              cleanContent,
+              blockedHosts: blockedHosts,
+            ),
+            ...resolvedRefs
+                .map(
+                  (String r) => ExternalMediaLinkSanitizer.sanitizeUrl(
+                    r,
+                    blockedHosts: blockedHosts,
+                  ),
+                )
+                .whereType<SanitizedExternalUrl>()
+                .map((SanitizedExternalUrl u) => u.url),
+          })
+        : const <String>[];
+    final List<String> externalImgUrls = scope == TownsquareScope.international
+        ? List<String>.unmodifiable(
+            resolvedRefs
+                .map(
+                  (String r) => ExternalMediaLinkSanitizer.sanitizeUrl(
+                    r,
+                    blockedHosts: blockedHosts,
+                    forceImageKind: true,
+                  ),
+                )
+                .whereType<SanitizedExternalUrl>()
+                .map((SanitizedExternalUrl u) => u.url),
+          )
         : const <String>[];
 
     final TownsquarePostItem post = TownsquarePostItem(
@@ -5101,6 +5217,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       isOwnPost: true,
       isInternational: scope == TownsquareScope.international,
       externalMediaUrls: externalUrls,
+      externalImageUrls: externalImgUrls,
       createdAtUnix: nowUnix,
       channelScope: isAnnouncement
           ? 'announcements'
@@ -5219,7 +5336,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     if (commIdx < 0 && intlIdx < 0) {
       return TownsquareActionResult(
         success: false,
-        errorCode: 'RELAY_EVENT_NOT_FOUND',
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
         message: 'Post could not be found.',
         traceId: traceId,
       );
@@ -5261,6 +5378,158 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       message: newlyReposted ? 'Reposted in this feed.' : 'Repost removed.',
       count: updatedCount,
       active: newlyReposted,
+      traceId: traceId,
+    );
+  }
+
+  bool _isPrivateCommunityMediaRef(String rawUrl) {
+    final String lower = rawUrl.trim().toLowerCase();
+    for (final CommunitySummaryModel c in _communities) {
+      final String? relayHost = _canonicalWssHost(c.relayUrl);
+      if (relayHost != null && lower.contains(relayHost)) {
+        return true;
+      }
+      final String? blossomOrigin = _deriveFakeBlossomOriginForCommunity(c);
+      if (blossomOrigin != null &&
+          lower.contains(blossomOrigin.toLowerCase())) {
+        return true;
+      }
+    }
+    return lower.contains('relay.kijiji.example') ||
+        lower.contains('kilifi.circular.example');
+  }
+
+  @override
+  TownsquareActionResult toggleLikeTownsquarePost({
+    required String postId,
+    required TownsquareScope scope,
+  }) {
+    final String traceId = _nextTrace('ts-like');
+    if (isActiveMemberTourist) {
+      return TownsquareActionResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Guest visitors cannot like posts.',
+        traceId: traceId,
+      );
+    }
+    final int commIdx =
+        _communityFeed.indexWhere((TownsquarePostItem p) => p.id == postId);
+    final int intlIdx =
+        _internationalFeed.indexWhere((TownsquarePostItem p) => p.id == postId);
+    if (commIdx < 0 && intlIdx < 0) {
+      return TownsquareActionResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Post could not be found.',
+        traceId: traceId,
+      );
+    }
+    if ((commIdx >= 0 && scope != TownsquareScope.community) ||
+        (intlIdx >= 0 && scope != TownsquareScope.international)) {
+      return TownsquareActionResult(
+        success: false,
+        errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+        message:
+            'Community Privacy Protection blocked reacting across feed scopes.',
+        traceId: traceId,
+      );
+    }
+    final bool newlyLiked = _likedPostIds.add(postId);
+    if (!newlyLiked) {
+      _likedPostIds.remove(postId);
+    }
+    int updatedCount;
+    if (commIdx >= 0) {
+      final TownsquarePostItem cur = _communityFeed[commIdx];
+      updatedCount =
+          (cur.likesCount + (newlyLiked ? 1 : -1)).clamp(0, 999999);
+      _communityFeed[commIdx] = cur.copyWith(
+        likesCount: updatedCount,
+        isLikedByMe: newlyLiked,
+      );
+    } else {
+      final TownsquarePostItem cur = _internationalFeed[intlIdx];
+      updatedCount =
+          (cur.likesCount + (newlyLiked ? 1 : -1)).clamp(0, 999999);
+      _internationalFeed[intlIdx] = cur.copyWith(
+        likesCount: updatedCount,
+        isLikedByMe: newlyLiked,
+      );
+    }
+    return TownsquareActionResult(
+      success: true,
+      message: newlyLiked ? 'Liked.' : 'Like removed.',
+      count: updatedCount,
+      active: newlyLiked,
+      traceId: traceId,
+    );
+  }
+
+  @override
+  String get publicBlossomServerUrl => _publicBlossomServerUrl;
+
+  @override
+  bool get showInternationalImages => _showInternationalImages;
+
+  @override
+  Set<String> get privateCommunityHosts {
+    final Set<String> hosts = <String>{};
+    void addHostFromUrl(String? rawUrl) {
+      if (rawUrl == null || rawUrl.trim().isEmpty) return;
+      final Uri? u = Uri.tryParse(rawUrl.trim());
+      if (u != null && u.host.trim().isNotEmpty) {
+        hosts.add(u.host.trim().toLowerCase());
+      }
+    }
+
+    addHostFromUrl(_syncStatus.activeRelayUrl);
+    addHostFromUrl(_syncStatus.activeBlossomUrl);
+    addHostFromUrl(activeBlossomOriginUrl);
+    for (final CommunitySummaryModel c in _communities) {
+      addHostFromUrl(c.relayUrl);
+      addHostFromUrl(c.blossomUrl);
+    }
+    return Set<String>.unmodifiable(hosts);
+  }
+
+  @override
+  TownsquareActionResult configureInternationalMedia({
+    String? publicBlossomServerUrl,
+    bool? showInternationalImages,
+  }) {
+    final String traceId = _nextTrace('intl-media');
+    if (publicBlossomServerUrl != null) {
+      final String? canonical =
+          ExternalMediaLinkSanitizer.sanitizePublicBlossomOriginUrl(
+        publicBlossomServerUrl,
+      );
+      if (canonical == null) {
+        return TownsquareActionResult(
+          success: false,
+          errorCode: 'WALLET_LNURL_SSRF_BLOCKED',
+          message: 'Enter a valid HTTPS public Blossom server URL.',
+          traceId: traceId,
+        );
+      }
+      if (_isPrivateCommunityMediaRef(canonical)) {
+        return TownsquareActionResult(
+          success: false,
+          errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+          message:
+              'Private community servers cannot be used as your public International media host.',
+          traceId: traceId,
+        );
+      }
+      _publicBlossomServerUrl = canonical;
+    }
+    if (showInternationalImages != null) {
+      _showInternationalImages = showInternationalImages;
+    }
+    return TownsquareActionResult(
+      success: true,
+      message: 'International media settings updated.',
+      active: _showInternationalImages,
       traceId: traceId,
     );
   }
@@ -8331,6 +8600,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       _savedTownsquarePostIds.clear();
       _rsvpEventPostIds.clear();
       _repostedPostIds.clear();
+      _likedPostIds.clear();
       _hiddenPostIds.clear();
       _chatGroups.clear();
       _groupChatMessages.clear();
@@ -8901,6 +9171,106 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       sizeBytes: 128,
       storageClass: storageClass,
       scanStatus: 'CLEAN',
+    );
+  }
+
+  @override
+  Future<BlossomUploadResultDto> uploadPublicBlossomImageFile({
+    required String stagedFilePath,
+    required String mime,
+  }) async {
+    final String cleanMime = mime.trim().toLowerCase();
+    if (cleanMime != 'image/jpeg' &&
+        cleanMime != 'image/png' &&
+        cleanMime != 'image/webp') {
+      throw RuntimeCommandException(
+        errorCode: 'BLOSSOM_MIME_REJECTED',
+        message: 'Unsupported image format.',
+        traceId: _nextTrace('pub-blossom-mime'),
+      );
+    }
+    if (stagedFilePath.trim().isEmpty || stagedFilePath.contains('..')) {
+      throw RuntimeCommandException(
+        errorCode: 'BLOSSOM_SSRF_BLOCKED',
+        message: 'Invalid media staging file path.',
+        traceId: _nextTrace('pub-blossom-path'),
+      );
+    }
+    if (_isPrivateCommunityMediaRef(_publicBlossomServerUrl)) {
+      throw RuntimeCommandException(
+        errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+        message: 'Private community servers cannot host public International media.',
+        traceId: _nextTrace('pub-blossom-scope'),
+      );
+    }
+    final String digest =
+        sha256Hex(Uint8List.fromList(utf8.encode(stagedFilePath)));
+    final String ext = cleanMime == 'image/jpeg'
+        ? 'jpg'
+        : (cleanMime == 'image/webp' ? 'webp' : 'png');
+    return BlossomUploadResultDto(
+      sha256: digest,
+      blossomUrl: _publicBlossomServerUrl,
+      fullUrl: '$_publicBlossomServerUrl/$digest.$ext',
+      mime: cleanMime,
+      sizeBytes: 128,
+      storageClass: 'PUBLIC_INTERNATIONAL',
+      scanStatus: 'CLEAN',
+    );
+  }
+
+  @override
+  Future<TownsquarePhotoUploadBatchResult> uploadInternationalPostPhotos(
+    List<Uint8List> photos,
+  ) async {
+    final String traceId = _nextTrace('intl-photo-batch');
+    if (isWebSurface && isLiveNetworkEnabled) {
+      return TownsquarePhotoUploadBatchResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message:
+            'Public photo uploads to Nostr Blossom servers require the Android/iOS app.',
+        traceId: traceId,
+      );
+    }
+    if (photos.isEmpty) {
+      return TownsquarePhotoUploadBatchResult(
+        success: true,
+        urls: const <String>[],
+        traceId: traceId,
+      );
+    }
+    final List<String> uploadedUrls = <String>[];
+    for (final Uint8List raw in photos.take(4)) {
+      try {
+        final PickedProfileImage sanitized = sanitizePickedImageBytes(raw);
+        final String digest = sha256Hex(sanitized.bytes);
+        _listingPhotoCache.putOwnedCopy(digest, sanitized.bytes);
+        final String ext = sanitized.mimeType == 'image/jpeg'
+            ? 'jpg'
+            : (sanitized.mimeType == 'image/webp' ? 'webp' : 'png');
+        uploadedUrls.add('$_publicBlossomServerUrl/$digest.$ext');
+      } on ImageValidationException catch (e) {
+        return TownsquarePhotoUploadBatchResult(
+          success: false,
+          errorCode: e.errorCode,
+          message: e.message,
+          traceId: traceId,
+        );
+      } on FormatException catch (e) {
+        return TownsquarePhotoUploadBatchResult(
+          success: false,
+          errorCode: 'IMAGE_FORMAT_UNSUPPORTED',
+          message: e.message,
+          traceId: traceId,
+        );
+      }
+    }
+    return TownsquarePhotoUploadBatchResult(
+      success: true,
+      urls: List<String>.unmodifiable(uploadedUrls),
+      message: 'Photos uploaded to public Blossom server.',
+      traceId: traceId,
     );
   }
 
@@ -9582,7 +9952,9 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         <int, List<AgendaEventSummary>>{};
     for (final TownsquarePostItem post in _communityFeed) {
       if (post.kind != TownsquarePostKind.event) continue;
-      final int evUnix = post.createdAtUnix > 0 ? post.createdAtUnix : nowUnix;
+      final int evUnix = (post.eventStartUnix != null && post.eventStartUnix! > 0)
+          ? post.eventStartUnix!
+          : (post.createdAtUnix > 0 ? post.createdAtUnix : nowUnix);
       final int evDay = evUnix ~/ 86400;
       if (evDay >= todayUtcIndex && evDay < todayUtcIndex + 7) {
         final String title =
@@ -9591,9 +9963,13 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         eventsByDay.putIfAbsent(evDay, () => <AgendaEventSummary>[]).add(
               AgendaEventSummary(
                 id: post.id,
+                eventPostId: post.id,
                 title: title,
-                timeLabel: (post.eventMeta ?? formatDmClockTime(evUnix, useUtc: true)),
+                timeLabel:
+                    (post.eventMeta ?? formatDmClockTime(evUnix, useUtc: true)),
+                locationLabel: post.eventLocationLabel,
                 startUnix: evUnix,
+                isGoing: _rsvpEventPostIds.contains(post.id) || post.isGoing,
               ),
             );
       }

@@ -1,12 +1,16 @@
 /// Comprehensive Verification Suite for `ADR-0006` §10:
 /// Tab 4 Townsquare Feed, X-Style International Experience & Hybrid Group Chats.
 
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:project_communty_app/application/app_runtime_facade.dart';
 import 'package:project_communty_app/application/screen_security_controller.dart';
 import 'package:project_communty_app/presentation/app_shell.dart';
+import 'package:project_communty_app/presentation/screens/compose_sheets.dart';
 import 'package:project_communty_app/presentation/screens/group_chat_sheet.dart';
+import 'package:project_communty_app/presentation/widgets/stift_icon.dart';
 
 class _RecordingScreenSecurityTransport implements ScreenSecurityTransport {
   final List<bool> calls = <bool>[];
@@ -190,7 +194,16 @@ void main() {
       await tester.tap(find.byKey(const Key('event_rsvp_ts_event_1')));
       await tester.pumpAndSettle();
       expect(find.text('9 going'), findsOneWidget);
-      expect(find.text('Going ✓'), findsOneWidget);
+      expect(find.text('Going ✓'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('event_rsvp_ts_event_1')),
+          matching: find.byWidgetPredicate(
+            (Widget w) => w is KijijiStiftIcon && w.icon == StiftIconId.check,
+          ),
+        ),
+        findsOneWidget,
+      );
 
       expect(tester.takeException(), isNull);
     });
@@ -199,7 +212,7 @@ void main() {
   group('3. Redesigned Composer, Zero-GPS, International Privacy Card & Hashtags',
       () {
     testWidgets(
-        'Community composer supports Post As Personal/Shop, 4 post types, Zero-GPS rejection, disabled BC-09 AI seam, and International shows explicit Dutch warning + privacy-safe external link card with 0 Image.network',
+        'Community composer supports Post As Personal/Shop, decluttered X-style toolbar (zero Note pill, zero EXIF slop, zero Local Hub pill), Zero-GPS rejection, disabled BC-09 AI seam, and International shows direct validated Image.network + explicit warning + Add Photo button',
         (WidgetTester tester) async {
       tester.view.physicalSize = const Size(390, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -220,12 +233,19 @@ void main() {
       await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
       await tester.pumpAndSettle();
 
-      // Open Community composer -> shows Post As Personal/Shop + all 4 types; BC-09 polish hidden by default
+      // Open Community composer -> shows Post As Personal/Shop + compact X-style toolbar (NO Note pill, NO Local Hub pill, NO EXIF slop!)
       await tester.tap(find.byKey(const Key('primary_add_fab')));
       await tester.pumpAndSettle();
+      expect(find.byKey(const Key('compose_scope_badge')), findsNothing);
+      expect(find.text('Local Hub · Community Relay'), findsNothing);
+      expect(
+        find.textContaining('Location info is automatically removed'),
+        findsNothing,
+      );
       expect(find.byKey(const Key('compose_post_as_personal')), findsOneWidget);
       expect(find.byKey(const Key('compose_post_as_shop')), findsOneWidget);
-      expect(find.byKey(const Key('compose_kind_note')), findsOneWidget);
+      expect(find.byKey(const Key('compose_kind_note')), findsNothing);
+      expect(find.byKey(const Key('compose_add_photo_btn')), findsOneWidget);
       expect(find.byKey(const Key('compose_kind_event')), findsOneWidget);
       expect(find.byKey(const Key('compose_kind_discount')), findsOneWidget);
       expect(find.byKey(const Key('compose_kind_announcement')), findsOneWidget);
@@ -262,16 +282,15 @@ void main() {
       await tester.tap(find.byKey(const Key('townsquare_scope_international')));
       await tester.pumpAndSettle();
 
-      // Privacy-safe external media card renders with ZERO Image.network widgets!
+      // Default showInternationalImages == true renders validated https:// image directly via Image.network!
       expect(
-        find.byKey(const Key('external_media_privacy_card')),
+        find.byKey(const Key('intl_direct_image_ts_intl_1_0')),
         findsOneWidget,
       );
-      expect(find.byType(Image), findsWidgets); // local demo article asset only
       final Iterable<Image> netImages = tester
           .widgetList<Image>(find.byType(Image))
           .where((Image img) => img.image is NetworkImage);
-      expect(netImages, isEmpty);
+      expect(netImages, isNotEmpty);
 
       // Tapping #bitcoin hashtag chip filters International feed cleanly
       await tester.tap(find.byKey(const Key('post_hashtag_ts_intl_1_bitcoin')));
@@ -285,7 +304,7 @@ void main() {
         findsNothing,
       );
 
-      // Open International composer -> explicit warning banner, NO Shop selector, NO Deal/Event
+      // Open International composer -> explicit warning banner, [Add <image>] enabled, NO Shop/Deal/Event/Pin
       await tester.tap(find.byKey(const Key('primary_add_fab')));
       await tester.pumpAndSettle();
       expect(
@@ -298,9 +317,11 @@ void main() {
         ),
         findsOneWidget,
       );
+      expect(find.byKey(const Key('compose_add_photo_btn')), findsOneWidget);
       expect(find.byKey(const Key('compose_post_as_shop')), findsNothing);
       expect(find.byKey(const Key('compose_kind_discount')), findsNothing);
-      expect(find.byKey(const Key('compose_upload_photo_btn')), findsNothing);
+      expect(find.byKey(const Key('compose_kind_event')), findsNothing);
+      expect(find.byKey(const Key('compose_kind_announcement')), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });
@@ -875,6 +896,624 @@ void main() {
       expect(facade.loadChatGroups(), isEmpty);
       expect(facade.loadSavedTownsquarePostIds(), isEmpty);
       expect(facade.loadPrivateDms(), isEmpty);
+    });
+  });
+
+  group('7. ADR-0006 §10.6 — All 8 Founder Polish Points & International Media',
+      () {
+    test(
+        'NIP-25 Like toggle, same-scope firewall, Tourist local deny, BUD-03 Public Blossom upload & pure-Dart NIP-19 nevent1 Share Post link',
+        () {
+      final FakeAppRuntimeFacade member = FakeAppRuntimeFacade(
+        activeMemberRoles: const <String>['neighbor'],
+      );
+      final TownsquareActionResult likeOn = member.toggleLikeTownsquarePost(
+        postId: 'ts_note_1',
+        scope: TownsquareScope.community,
+      );
+      expect(likeOn.success, isTrue);
+      expect(likeOn.active, isTrue);
+      expect(likeOn.count, equals(1));
+      final TownsquareActionResult likeOff = member.toggleLikeTownsquarePost(
+        postId: 'ts_note_1',
+        scope: TownsquareScope.community,
+      );
+      expect(likeOff.success, isTrue);
+      expect(likeOff.active, isFalse);
+      expect(likeOff.count, equals(0));
+
+      // Cross-scope like MUST fail closed!
+      expect(
+        member
+            .toggleLikeTownsquarePost(
+              postId: 'ts_note_1',
+              scope: TownsquareScope.international,
+            )
+            .errorCode,
+        equals('RELAY_SCOPE_LEAK_BLOCKED'),
+      );
+
+      // Tourist denied on LocalCommunity likes
+      final FakeAppRuntimeFacade tourist = FakeAppRuntimeFacade(
+        isMerchantOrStaff: false,
+        activeMemberRoles: const <String>['tourist'],
+      );
+      expect(
+        tourist
+            .toggleLikeTownsquarePost(
+              postId: 'ts_note_1',
+              scope: TownsquareScope.community,
+            )
+            .errorCode,
+        equals('RELAY_CHANNEL_ACL_DENIED'),
+      );
+
+      // International photo upload uses BUD-03 Public Blossom server (NEVER private community Blossom!)
+      final Uint8List tinyPng = Uint8List.fromList(<int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54,
+        0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+        0x0D, 0x0A, 0x2D, 0xB4,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+      ]);
+      expect(
+        member.publicBlossomServerUrl,
+        equals('https://blossom.primal.net'),
+      );
+      final TownsquarePublishResult intlPhoto = member.publishTownsquarePost(
+        scope: TownsquareScope.international,
+        content: 'Worldwide photo from circular hub!',
+        photoBytesList: <Uint8List>[tinyPng],
+      );
+      expect(intlPhoto.success, isTrue);
+      expect(intlPhoto.post!.photoBytesList.length, equals(1));
+      expect(
+        intlPhoto.post!.externalMediaUrls.first,
+        startsWith('https://blossom.primal.net/'),
+      );
+      expect(
+        intlPhoto.post!.externalMediaUrls.first,
+        isNot(contains('media.kijiji.example')),
+      );
+
+      // Private community host rejected for Public Blossom Server config!
+      expect(
+        member
+            .configureInternationalMedia(
+              publicBlossomServerUrl: 'https://relay.kijiji.example',
+            )
+            .errorCode,
+        equals('RELAY_SCOPE_LEAK_BLOCKED'),
+      );
+      expect(
+        member
+            .configureInternationalMedia(
+              publicBlossomServerUrl: 'http://blossom.primal.net',
+            )
+            .errorCode,
+        equals('WALLET_LNURL_SSRF_BLOCKED'),
+      );
+      expect(
+        member
+            .configureInternationalMedia(
+              publicBlossomServerUrl: 'https://blossom.nostr.build/',
+              showInternationalImages: false,
+            )
+            .success,
+        isTrue,
+      );
+      expect(
+        member.publicBlossomServerUrl,
+        equals('https://blossom.nostr.build'),
+      );
+      expect(member.showInternationalImages, isFalse);
+
+      // Share Post: Pure-Dart NIP-19 Bech32 nevent1 on International vs kijiji://community/post/ on Local
+      final String hex64Event = 'a' * 64;
+      final String hex64Author = 'b' * 64;
+      final String intlShare = ExternalMediaLinkSanitizer.buildShareLinkForPost(
+        postId: hex64Event,
+        isInternational: true,
+        authorPubkey: hex64Author,
+      );
+      expect(intlShare, startsWith('https://njump.me/nevent1'));
+      expect(intlShare.length, greaterThan('https://njump.me/nevent1'.length + 60));
+
+      final String localShare =
+          ExternalMediaLinkSanitizer.buildShareLinkForPost(
+        postId: hex64Event,
+        isInternational: false,
+        authorPubkey: hex64Author,
+      );
+      expect(localShare, equals('kijiji://community/post/$hex64Event'));
+      expect(localShare, isNot(contains('njump.me')));
+      expect(localShare, isNot(contains('relay.kijiji.example')));
+    });
+
+    testWidgets(
+        'Like button, Community-only Report bar, Share Post menu, Home Agenda Going strip/dot, Settings International Media toggle & Public Blossom dialog, and Group Avatars vs no DM Avatars',
+        (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
+        walletBackupState: WalletBackupState.active,
+        activeMemberRoles: const <String>['neighbor', 'verified_merchant'],
+      );
+      // Inject two consecutive messages from same sender in group + DM to verify grouping & avatars!
+      facade.injectIncomingGroupMessageForTest(
+        groupId: 'e2ee_school_parents',
+        senderPubkey: FakeAppRuntimeFacade.faithPubkey,
+        senderName: 'Educator Faith',
+        body: 'First grouped update from Faith',
+      );
+      facade.injectIncomingGroupMessageForTest(
+        groupId: 'e2ee_school_parents',
+        senderPubkey: FakeAppRuntimeFacade.faithPubkey,
+        senderName: 'Educator Faith',
+        body: 'Second consecutive update from Faith',
+      );
+      facade.injectIncomingDmForTest(
+        peerPubkey: FakeAppRuntimeFacade.aminaPubkey,
+        peerName: 'Amina Otieno',
+        body: 'Quick DM note from Amina',
+      );
+
+      await tester.pumpWidget(SovereignCommunityApp(facade: facade));
+      await tester.pumpAndSettle();
+
+      // Initially 0 Going events -> green Home Agenda Going strip auto-hidden
+      expect(find.byKey(const Key('home_agenda_going_strip')), findsNothing);
+
+      // Go to Townsquare -> verify Like button & Community Report flag on non-own post + Share Post in ...
+      await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('like_post_ts_note_1')),
+        220,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('report_post_ts_note_1')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('like_post_ts_note_1')));
+      await tester.pumpAndSettle();
+      expect(
+        facade
+            .loadTownsquareFeed(scope: TownsquareScope.community)
+            .firstWhere((TownsquarePostItem p) => p.id == 'ts_note_1')
+            .isLikedByMe,
+        isTrue,
+      );
+
+      // Share Post in ... menu on Local Community
+      await tester.ensureVisible(
+        find.byKey(const Key('post_more_menu_ts_note_1')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('post_more_menu_ts_note_1')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('post_menu_share_ts_note_1')), findsOneWidget);
+      expect(
+        find.byKey(const Key('post_menu_report_ts_note_1')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('post_menu_share_ts_note_1')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('share_post_copied_snackbar')),
+        findsOneWidget,
+      );
+
+      // RSVP Going on ts_event_1 -> switch to Tab 1 Home -> green Going strip, green dot & Going pill appear!
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('event_rsvp_ts_event_1')),
+        240,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('event_rsvp_ts_event_1')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('dock_tab_home')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('home_agenda_going_strip')),
+        220,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('home_agenda_going_strip')), findsOneWidget);
+      expect(
+        find.byKey(const Key('home_agenda_day_going_dot_2')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('home_agenda_day_2')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('home_agenda_event_going_pill_ts_event_1')),
+        findsOneWidget,
+      );
+
+      // Tap Home Agenda Going strip -> jumps directly to Townsquare Events!
+      await tester.tap(find.byKey(const Key('home_agenda_going_strip')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('event_rsvp_ts_event_1')), findsOneWidget);
+
+      // Switch to International -> ZERO Report flag button & ZERO Report Post in ... menu, Share Post present!
+      await tester.tap(find.byKey(const Key('townsquare_scope_international')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('report_post_ts_intl_1')), findsNothing);
+      expect(find.byKey(const Key('like_post_ts_intl_1')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('post_more_menu_ts_intl_1')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('post_menu_report_ts_intl_1')), findsNothing);
+      expect(find.byKey(const Key('post_menu_mute_ts_intl_1')), findsOneWidget);
+      expect(
+        find.byKey(const Key('post_menu_share_ts_intl_1')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('post_menu_share_ts_intl_1')));
+      await tester.pumpAndSettle();
+
+      // Open Chats -> GroupChatSheet shows tappable 28px avatar ONLY on first grouped message of sender run!
+      await tester.tap(find.byKey(const Key('townsquare_chats_pill')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const Key('chat_group_card_e2ee_school_parents')),
+      );
+      await tester.pumpAndSettle();
+      final List<GroupChatMessageModel> grpMsgs =
+          facade.loadGroupChatMessages('e2ee_school_parents');
+      final GroupChatMessageModel firstFaith = grpMsgs.firstWhere(
+        (GroupChatMessageModel m) =>
+            m.body == 'First grouped update from Faith',
+      );
+      final GroupChatMessageModel secondFaith = grpMsgs.firstWhere(
+        (GroupChatMessageModel m) =>
+            m.body == 'Second consecutive update from Faith',
+      );
+      expect(
+        find.byKey(Key('group_msg_avatar_${firstFaith.id}')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(Key('group_msg_avatar_${secondFaith.id}')),
+        findsNothing,
+      );
+      await tester.tap(find.byKey(const Key('group_chat_close_btn')));
+      await tester.pumpAndSettle();
+
+      // Open 1-on-1 DM -> ZERO group avatars!
+      await tester.tap(
+        find.byKey(
+          const Key('dm_thread_card_${FakeAppRuntimeFacade.aminaPubkey}'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byWidgetPredicate(
+          (Widget w) =>
+              w.key is ValueKey<String> &&
+              (w.key! as ValueKey<String>).value.startsWith('group_msg_avatar_'),
+        ),
+        findsNothing,
+      );
+      await tester.tap(find.byKey(const Key('private_dms_close_btn')));
+      await tester.pumpAndSettle();
+
+      // Settings -> International Media card: expand accordion, toggle Show photos OFF & verify International falls back to privacy link card!
+      await tester.tap(find.byKey(const Key('dock_tab_settings')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_international_media_toggle')),
+        240,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const Key('settings_international_media_toggle')),
+      );
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_intl_images_switch')),
+        120,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('settings_intl_images_switch')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('settings_intl_images_switch')));
+      await tester.pumpAndSettle();
+      expect(facade.showInternationalImages, isFalse);
+
+      // Edit Public Blossom Server dialog: reject private relay, save valid https://blossom.nostr.build
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_public_blossom_row')),
+        120,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_public_blossom_row')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('settings_public_blossom_dialog')),
+        findsOneWidget,
+      );
+      await tester.enterText(
+        find.byKey(const Key('settings_public_blossom_input')),
+        'https://relay.kijiji.example',
+      );
+      await tester.tap(find.byKey(const Key('settings_public_blossom_save_btn')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('settings_public_blossom_error')),
+        findsOneWidget,
+      );
+      await tester.enterText(
+        find.byKey(const Key('settings_public_blossom_input')),
+        'https://blossom.nostr.build',
+      );
+      await tester.tap(find.byKey(const Key('settings_public_blossom_save_btn')));
+      await tester.pumpAndSettle();
+      expect(
+        facade.publicBlossomServerUrl,
+        equals('https://blossom.nostr.build'),
+      );
+
+      // Return to Townsquare International -> direct Image.network is OFF, privacy link card is rendered!
+      await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('townsquare_scope_international')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('intl_direct_image_ts_intl_1_0')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('external_media_privacy_card')),
+        findsOneWidget,
+      );
+      final Iterable<Image> netImagesAfterOptOut = tester
+          .widgetList<Image>(find.byType(Image))
+          .where((Image img) => img.image is NetworkImage);
+      expect(netImagesAfterOptOut, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'Remediation pass (CR Blocking #1/#2, SEC-S106-01, SEC-S106-03, Minor #4/#5/#6): International photoBytesList + web link both render, blockedHosts strips private hosts, extensionless imeta image renders, International Add Photo opens picker, Tourist Like denied both scopes & live-mode unuploaded International photo fails closed',
+        (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final Uint8List tinyPng = Uint8List.fromList(<int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54,
+        0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+        0x0D, 0x0A, 0x2D, 0xB4,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+      ]);
+
+      // 1. SEC-S106-01: ExternalMediaLinkSanitizer rejects private community hosts when in blockedHosts
+      //    and Minor #5: forceImageKind classifies extensionless Blossom URL as image!
+      final Set<String> privHosts = <String>{
+        'relay.kijiji.example',
+        'media.kijiji.example',
+      };
+      expect(
+        ExternalMediaLinkSanitizer.sanitizeUrl(
+          'https://media.kijiji.example/blossom/${'a' * 64}.jpg',
+          blockedHosts: privHosts,
+        ),
+        isNull,
+      );
+      expect(
+        ExternalMediaLinkSanitizer.extractSanitizedUrls(
+          'Leak https://relay.kijiji.example/img.png and ok https://bitcoin.org',
+          blockedHosts: privHosts,
+        ),
+        equals(<String>['https://bitcoin.org']),
+      );
+      final SanitizedExternalUrl? extensionlessImg =
+          ExternalMediaLinkSanitizer.sanitizeUrl(
+        'https://blossom.primal.net/${'d' * 64}',
+        blockedHosts: privHosts,
+        forceImageKind: true,
+      );
+      expect(extensionlessImg, isNotNull);
+      expect(extensionlessImg!.kind, equals(ExternalUrlKind.image));
+
+      // 2. SEC-S106-03: Tourist Like denied consistently across BOTH scopes (Local + International)
+      final FakeAppRuntimeFacade tourist = FakeAppRuntimeFacade(
+        isMerchantOrStaff: false,
+        activeMemberRoles: const <String>['tourist'],
+      );
+      expect(
+        tourist
+            .toggleLikeTownsquarePost(
+              postId: 'ts_note_1',
+              scope: TownsquareScope.community,
+            )
+            .errorCode,
+        equals('RELAY_CHANNEL_ACL_DENIED'),
+      );
+      expect(
+        tourist
+            .toggleLikeTownsquarePost(
+              postId: 'ts_intl_1',
+              scope: TownsquareScope.international,
+            )
+            .errorCode,
+        equals('RELAY_CHANNEL_ACL_DENIED'),
+      );
+
+      // Verify Tourist hides Like button on International feed too!
+      await tester.pumpWidget(SovereignCommunityApp(facade: tourist));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('townsquare_scope_international')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('like_post_ts_intl_1')), findsNothing);
+
+      // 3. CR Blocking #2: Live-mode unuploaded International photoBytesList MUST fail closed (0 dead 404 URLs!)
+      final FakeAppRuntimeFacade liveFacade = FakeAppRuntimeFacade(
+        isLiveCommunityMode: true,
+      );
+      final TownsquarePublishResult liveUnuploaded =
+          liveFacade.publishTownsquarePost(
+        scope: TownsquareScope.international,
+        content: 'Must not publish unuploaded dead URL',
+        photoBytesList: <Uint8List>[tinyPng],
+      );
+      expect(liveUnuploaded.success, isFalse);
+      expect(liveUnuploaded.errorCode, equals('MEDIA_UPLOAD_FAILED'));
+
+      // 4. CR Blocking #1: International post with photoBytesList + https://bitcoin.org renders BOTH photo AND link card (feed + thread!)
+      final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
+        walletBackupState: WalletBackupState.active,
+      );
+      final TownsquarePublishResult intlCombined = facade.publishTownsquarePost(
+        scope: TownsquareScope.international,
+        content:
+            'Field notes from hub + open guide https://bitcoin.org and private leak https://media.kijiji.example/secret.jpg',
+        photoBytesList: <Uint8List>[tinyPng],
+      );
+      expect(intlCombined.success, isTrue);
+      final String combinedId = intlCombined.post!.id;
+      expect(
+        intlCombined.post!.externalMediaUrls,
+        isNot(contains('https://media.kijiji.example/secret.jpg')),
+      );
+      expect(
+        intlCombined.post!.externalMediaUrls,
+        contains('https://bitcoin.org'),
+      );
+
+      await tester.pumpWidget(SovereignCommunityApp(facade: facade));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('townsquare_scope_international')));
+      await tester.pumpAndSettle();
+
+      // Both in-memory photo AND bitcoin.org web link card render on International feed!
+      expect(find.byKey(Key('post_photo_${combinedId}_0')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(Key('townsquare_card_note_$combinedId')),
+          matching: find.text('bitcoin.org'),
+        ),
+        findsOneWidget,
+      );
+
+      // Open Thread Sheet -> both thread photo strip AND bitcoin.org web link card render!
+      await tester.tap(find.byKey(Key('post_card_tap_$combinedId')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('thread_photo_tile_0')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('townsquare_thread_sheet')),
+          matching: find.text('bitcoin.org'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('townsquare_thread_close_btn')));
+      await tester.pumpAndSettle();
+
+      // 5. CR Blocking #1: International [Add <image>] opens photo picker (no longer early-returning on _isInternational!)
+      //    AND live Web Companion shows calm inline notice instead of publishing dead URL!
+      int pickerCalls = 0;
+      List<Uint8List>? publishedBytes;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: TownsquareComposeSheet(
+              scope: TownsquareScope.international,
+              communityShortName: 'Local Hub',
+              pickPhotoOverride: () async {
+                pickerCalls += 1;
+                return PickedProfileImage(
+                  bytes: Uint8List.fromList(tinyPng),
+                  mimeType: 'image/png',
+                );
+              },
+              onPublishRich: ({
+                required String content,
+                required TownsquarePostKind postKind,
+                required ProfileSlot authorSlot,
+                int? discountPercent,
+                List<Uint8List>? photoBytesList,
+                List<String>? imageRefs,
+                String? linkedListingId,
+                int? discountExpiresAtUnix,
+                String? eventTitle,
+                int? eventStartUnix,
+                String? eventLocationLabel,
+                bool pinAnnouncement = false,
+              }) {
+                publishedBytes = photoBytesList;
+                return const TownsquarePublishResult(
+                  success: true,
+                  message: 'Published',
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('compose_add_photo_btn')));
+      await tester.pumpAndSettle();
+      expect(pickerCalls, equals(1));
+      expect(find.text('Add (1/4)'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const Key('compose_post_content_input')),
+        'Picked photo on International!',
+      );
+      await tester.tap(find.byKey(const Key('compose_publish_btn')));
+      await tester.pumpAndSettle();
+      expect(publishedBytes, isNotNull);
+      expect(publishedBytes!.length, equals(1));
+
+      // Live Web Companion shows calm inline notice on International [Add <image>]
+      await tester.pumpWidget(
+        MaterialApp(
+          key: const Key('live_web_compose_test_app'),
+          home: Scaffold(
+            body: TownsquareComposeSheet(
+              scope: TownsquareScope.international,
+              communityShortName: 'Local Hub',
+              isWebSurface: true,
+              isLiveNetworkEnabled: true,
+              onPublish: ({required String content, int? discountPercent}) =>
+                  const TownsquarePublishResult(success: true, message: 'OK'),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('compose_add_photo_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('compose_error_banner')), findsOneWidget);
+      expect(
+        find.textContaining('require the Android/iOS app'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
     });
   });
 }

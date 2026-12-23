@@ -373,6 +373,11 @@ class SettingsTabBody extends StatelessWidget {
             activeCommunityCurrency: activeCommunity?.localCurrency ?? 'KES',
             onStateChanged: onStateChanged,
           ),
+          const SizedBox(height: 12),
+          _InternationalMediaSettingsCard(
+            facade: facade!,
+            onStateChanged: onStateChanged,
+          ),
         ],
 
         // Native In-App Lock & Session Wipe Card (`ARCH-M2S2-001` §3, `CR-M21-N4(b)`)
@@ -1557,6 +1562,336 @@ class _WalletPreferencesCardState extends State<_WalletPreferencesCard> {
           ],
         ],
       ),
+    );
+  }
+}
+
+/// Configurable International Media & `BUD-03` Public Blossom Server card (`ADR-0006` §10.6 #5).
+/// Placed strictly below Preferences so `toggle_dock_labels` stays above fold at `320x640`.
+class _InternationalMediaSettingsCard extends StatefulWidget {
+  const _InternationalMediaSettingsCard({
+    required this.facade,
+    this.onStateChanged,
+  });
+
+  final AppRuntimeFacade facade;
+  final VoidCallback? onStateChanged;
+
+  @override
+  State<_InternationalMediaSettingsCard> createState() =>
+      _InternationalMediaSettingsCardState();
+}
+
+class _InternationalMediaSettingsCardState
+    extends State<_InternationalMediaSettingsCard> {
+  bool _expanded = false;
+
+  Future<void> _openPublicBlossomDialog(BuildContext context) async {
+    final bool? updated = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext _) => _PublicBlossomServerDialog(
+        facade: widget.facade,
+        initialUrl: widget.facade.publicBlossomServerUrl,
+      ),
+    );
+    if (!mounted || updated != true) return;
+    setState(() {});
+    widget.onStateChanged?.call();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool showImages = widget.facade.showInternationalImages;
+    final String blossomServer = widget.facade.publicBlossomServerUrl;
+    final String hostShort =
+        Uri.tryParse(blossomServer)?.host ?? blossomServer;
+    return BorderlessCard(
+      key: const Key('settings_international_media_card'),
+      padding: EdgeInsets.zero,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          InkWell(
+            key: const Key('settings_international_media_toggle'),
+            onTap: () => setState(() => _expanded = !_expanded),
+            borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 52),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                child: Row(
+                  children: <Widget>[
+                    const CircleAvatar(
+                      radius: 18,
+                      backgroundColor: KijijiTokens.surfacePaper,
+                      child: KijijiStiftIcon(
+                        StiftIconId.globe,
+                        size: 18,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          const Text(
+                            'International Media',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.inkPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${showImages ? 'Photos On' : 'Photos Off'} · $hostShort',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    KijijiStiftIcon(
+                      _expanded
+                          ? StiftIconId.chevronUp
+                          : StiftIconId.chevronDown,
+                      size: 18,
+                      color: KijijiTokens.inkMuted,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (_expanded) ...<Widget>[
+            const Divider(height: 1, color: KijijiTokens.surfacePaper),
+            SwitchListTile(
+              key: const Key('settings_intl_images_switch'),
+              title: const Text(
+                'Show photos on International',
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w700,
+                  color: KijijiTokens.inkPrimary,
+                ),
+              ),
+              subtitle: const Text(
+                'Display validated HTTPS photos directly in the public worldwide feed.',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: KijijiTokens.inkSecondary,
+                ),
+              ),
+              value: showImages,
+              activeThumbColor: KijijiTokens.accentBitcoin,
+              onChanged: (bool next) {
+                widget.facade.configureInternationalMedia(
+                  showInternationalImages: next,
+                );
+                setState(() {});
+                widget.onStateChanged?.call();
+              },
+            ),
+            const Divider(height: 1, color: KijijiTokens.surfacePaper),
+            InkWell(
+              key: const Key('settings_public_blossom_row'),
+              onTap: () => _openPublicBlossomDialog(context),
+              borderRadius: const BorderRadius.vertical(
+                bottom: Radius.circular(22),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 14, 14),
+                child: Row(
+                  children: <Widget>[
+                    const KijijiStiftIcon(
+                      StiftIconId.image,
+                      size: 18,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          const Text(
+                            'Public Blossom Server',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: Text(
+                              blossomServer,
+                              key: const Key('settings_public_blossom_value'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontFamily: 'monospace',
+                                color: KijijiTokens.inkSecondary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    const KijijiStiftIcon(
+                      StiftIconId.chevronRight,
+                      size: 16,
+                      color: KijijiTokens.inkMuted,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _PublicBlossomServerDialog extends StatefulWidget {
+  const _PublicBlossomServerDialog({
+    required this.facade,
+    required this.initialUrl,
+  });
+
+  final AppRuntimeFacade facade;
+  final String initialUrl;
+
+  @override
+  State<_PublicBlossomServerDialog> createState() =>
+      _PublicBlossomServerDialogState();
+}
+
+class _PublicBlossomServerDialogState
+    extends State<_PublicBlossomServerDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialUrl);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final TownsquareActionResult res = widget.facade.configureInternationalMedia(
+      publicBlossomServerUrl: _controller.text.trim(),
+    );
+    if (res.success) {
+      Navigator.of(context).pop(true);
+      return;
+    }
+    setState(() {
+      _errorText = res.errorCode != null
+          ? '${res.message} (${res.errorCode})'
+          : res.message;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      key: const Key('settings_public_blossom_dialog'),
+      backgroundColor: KijijiTokens.surfaceCardWhite,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: const Text(
+        'Public Blossom Server',
+        style: TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.w800,
+          color: KijijiTokens.inkPrimary,
+        ),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const Text(
+            'HTTPS host used when uploading photos to the public International feed. Private community servers are never allowed here.',
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.38,
+              color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const Key('settings_public_blossom_input'),
+            controller: _controller,
+            keyboardType: TextInputType.url,
+            autocorrect: false,
+            decoration: InputDecoration(
+              hintText: AppRuntimeFacade.defaultPublicBlossomServerUrl,
+              filled: true,
+              fillColor: KijijiTokens.surfacePaper,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide.none,
+              ),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 10,
+              ),
+            ),
+            onSubmitted: (_) => _save(),
+          ),
+          if (_errorText != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(
+              _errorText!,
+              key: const Key('settings_public_blossom_error'),
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.statusDanger,
+              ),
+            ),
+          ],
+        ],
+      ),
+      actions: <Widget>[
+        TextButton(
+          key: const Key('settings_public_blossom_reset_btn'),
+          onPressed: () {
+            _controller.text = AppRuntimeFacade.defaultPublicBlossomServerUrl;
+            setState(() => _errorText = null);
+          },
+          child: const Text('Default'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          key: const Key('settings_public_blossom_save_btn'),
+          onPressed: _save,
+          child: const Text('Save'),
+        ),
+      ],
     );
   }
 }

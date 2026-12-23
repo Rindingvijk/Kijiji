@@ -20,6 +20,7 @@ import '../widgets/empty_state_sticker.dart';
 import '../widgets/stift_icon.dart';
 
 enum _PostOverflowAction {
+  sharePost,
   deleteOwn,
   pinToggle,
   stewardHide,
@@ -60,6 +61,10 @@ class TownsquareTabBody extends StatelessWidget {
     this.isActiveMemberSteward = false,
     this.onOpenThread,
     this.onRepostPost,
+    this.onLikePost,
+    this.onSharePost,
+    this.showInternationalImages = true,
+    this.privateCommunityHosts = const <String>{},
     this.onDeletePost,
     this.onModeratePost,
     this.onMuteAuthor,
@@ -99,6 +104,10 @@ class TownsquareTabBody extends StatelessWidget {
   final bool isActiveMemberSteward;
   final ValueChanged<TownsquarePostItem>? onOpenThread;
   final ValueChanged<TownsquarePostItem>? onRepostPost;
+  final ValueChanged<TownsquarePostItem>? onLikePost;
+  final ValueChanged<TownsquarePostItem>? onSharePost;
+  final bool showInternationalImages;
+  final Set<String> privateCommunityHosts;
   final ValueChanged<TownsquarePostItem>? onDeletePost;
   final void Function(TownsquarePostItem post, String action)? onModeratePost;
   final ValueChanged<TownsquarePostItem>? onMuteAuthor;
@@ -111,7 +120,10 @@ class TownsquareTabBody extends StatelessWidget {
       scope == TownsquareScope.international ? null : activeBlossomOriginUrl;
 
   static int _engagementScore(TownsquarePostItem p) =>
-      p.zapsSats + (p.repostsCount * 100) + (p.repliesCount * 50);
+      p.zapsSats +
+      (p.repostsCount * 100) +
+      (p.likesCount * 60) +
+      (p.repliesCount * 50);
 
   static String _initialsForName(String name) {
     final List<String> parts = name
@@ -874,9 +886,6 @@ class TownsquareTabBody extends StatelessWidget {
   }
 
   Widget _buildPhotoGallery(BuildContext context, TownsquarePostItem post) {
-    // Strictly ZERO automatic third-party image loads on International (`NEG-01` & CSP)!
-    if (post.isInternational) return const SizedBox.shrink();
-
     final List<Widget> tiles = <Widget>[];
     for (int i = 0; i < post.photoBytesList.length; i++) {
       final Uint8List bytes = post.photoBytesList[i];
@@ -929,6 +938,7 @@ class TownsquareTabBody extends StatelessWidget {
       }
     }
     if (tiles.isEmpty &&
+        !post.isInternational &&
         post.kind != TownsquarePostKind.article &&
         post.photoAssetPath != null &&
         post.photoAssetPath!.startsWith('assets/')) {
@@ -978,11 +988,13 @@ class TownsquareTabBody extends StatelessWidget {
     );
   }
 
-  Widget _buildOverflowMenu(TownsquarePostItem post) {
+  Widget _buildOverflowMenu(BuildContext context, TownsquarePostItem post) {
     final bool showStewardActions =
         !post.isInternational && isActiveMemberSteward;
     final bool showOwnDelete = post.isOwnPost && onDeletePost != null;
     final bool showNonOwnActions = !post.isOwnPost;
+    final bool showCommunityReport =
+        !post.isInternational && showNonOwnActions && onReportPost != null;
 
     return PopupMenuButton<_PostOverflowAction>(
       key: Key('post_more_menu_${post.id}'),
@@ -990,6 +1002,31 @@ class TownsquareTabBody extends StatelessWidget {
       padding: EdgeInsets.zero,
       onSelected: (_PostOverflowAction action) {
         switch (action) {
+          case _PostOverflowAction.sharePost:
+            if (onSharePost != null) {
+              onSharePost!(post);
+            } else {
+              final String shareLink =
+                  ExternalMediaLinkSanitizer.buildShareLinkForPost(
+                postId: post.id,
+                isInternational: post.isInternational,
+                authorPubkey: post.authorPubkey,
+              );
+              Clipboard.setData(ClipboardData(text: shareLink)).ignore();
+              ScaffoldMessenger.maybeOf(context)
+                ?..hideCurrentSnackBar()
+                ..showSnackBar(
+                  SnackBar(
+                    key: const Key('share_post_copied_snackbar'),
+                    content: Text(
+                      post.isInternational
+                          ? 'Link copied'
+                          : 'Community post link copied',
+                    ),
+                    behavior: SnackBarBehavior.floating,
+                  ),
+                );
+            }
           case _PostOverflowAction.deleteOwn:
             onDeletePost?.call(post);
           case _PostOverflowAction.pinToggle:
@@ -1003,6 +1040,22 @@ class TownsquareTabBody extends StatelessWidget {
         }
       },
       itemBuilder: (_) => <PopupMenuEntry<_PostOverflowAction>>[
+        PopupMenuItem<_PostOverflowAction>(
+          key: Key('post_menu_share_${post.id}'),
+          value: _PostOverflowAction.sharePost,
+          child: const Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              KijijiStiftIcon(
+                StiftIconId.share,
+                size: 16,
+                color: KijijiTokens.inkPrimary,
+              ),
+              SizedBox(width: 8),
+              Text('Share Post'),
+            ],
+          ),
+        ),
         if (showOwnDelete)
           PopupMenuItem<_PostOverflowAction>(
             key: Key('post_menu_delete_${post.id}'),
@@ -1067,7 +1120,7 @@ class TownsquareTabBody extends StatelessWidget {
             ),
           ),
         ],
-        if (showNonOwnActions && onReportPost != null)
+        if (showCommunityReport)
           PopupMenuItem<_PostOverflowAction>(
             key: Key('post_menu_report_${post.id}'),
             value: _PostOverflowAction.reportPost,
@@ -1122,8 +1175,54 @@ class TownsquareTabBody extends StatelessWidget {
         _formatDiscountExpiryChip(post.discountExpiresAtUnix);
     final List<String> hashtags =
         ExternalMediaLinkSanitizer.extractHashtags(post.body);
-    final List<SanitizedExternalUrl> externalLinks = post.isInternational
-        ? ExternalMediaLinkSanitizer.extractFromText(post.body)
+    final List<SanitizedExternalUrl> externalLinks = <SanitizedExternalUrl>[];
+    if (post.isInternational) {
+      final Set<String> seenUrls = <String>{};
+      for (final String rawImg in post.externalImageUrls) {
+        final SanitizedExternalUrl? u = ExternalMediaLinkSanitizer.sanitizeUrl(
+          rawImg,
+          blockedHosts: privateCommunityHosts,
+          forceImageKind: true,
+        );
+        if (u != null && seenUrls.add(u.url)) {
+          externalLinks.add(u);
+        }
+      }
+      for (final SanitizedExternalUrl u in ExternalMediaLinkSanitizer.extractFromText(
+        post.body,
+        blockedHosts: privateCommunityHosts,
+      )) {
+        if (seenUrls.add(u.url)) {
+          externalLinks.add(u);
+        }
+      }
+      for (final String raw in post.externalMediaUrls) {
+        final SanitizedExternalUrl? u = ExternalMediaLinkSanitizer.sanitizeUrl(
+          raw,
+          blockedHosts: privateCommunityHosts,
+        );
+        if (u != null && seenUrls.add(u.url)) {
+          externalLinks.add(u);
+        }
+      }
+    }
+    final List<SanitizedExternalUrl> directExternalImages =
+        (post.isInternational &&
+                showInternationalImages &&
+                post.photoBytesList.isEmpty)
+            ? externalLinks
+                .where((SanitizedExternalUrl u) => u.kind == ExternalUrlKind.image)
+                .toList()
+            : const <SanitizedExternalUrl>[];
+    final List<SanitizedExternalUrl> externalLinkCards = post.isInternational
+        ? externalLinks
+            .where(
+              (SanitizedExternalUrl u) => !showInternationalImages
+                  ? (post.photoBytesList.isEmpty ||
+                      u.kind != ExternalUrlKind.image)
+                  : (u.kind != ExternalUrlKind.image),
+            )
+            .toList()
         : const <SanitizedExternalUrl>[];
 
     // Compact Pinned Official Announcement banner-card so pinned notices stay calm
@@ -1207,7 +1306,7 @@ class TownsquareTabBody extends StatelessWidget {
                                 ),
                               ),
                             ),
-                            _buildOverflowMenu(post),
+                            _buildOverflowMenu(context, post),
                           ],
                         ),
                         const SizedBox(height: 6),
@@ -1407,7 +1506,7 @@ class TownsquareTabBody extends StatelessWidget {
                   ),
                 ),
               ),
-              _buildOverflowMenu(post),
+              _buildOverflowMenu(context, post),
             ],
           ),
           if (post.discountBadge != null) ...<Widget>[
@@ -1569,14 +1668,27 @@ class TownsquareTabBody extends StatelessWidget {
                           vertical: 6,
                         ),
                       ),
-                      child: Text(
-                        isGoing ? 'Going ✓' : 'Going',
-                        maxLines: 1,
-                        softWrap: false,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w800,
-                        ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          if (isGoing) ...<Widget>[
+                            const KijijiStiftIcon(
+                              StiftIconId.check,
+                              size: 13,
+                              color: Color(0xFFFFFFFF),
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          const Text(
+                            'Going',
+                            maxLines: 1,
+                            softWrap: false,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
@@ -1691,87 +1803,84 @@ class TownsquareTabBody extends StatelessWidget {
             ),
           ],
 
-          // Community multi-photo gallery (1-4 photos + lightbox; 0 on International!)
+          // Community or locally-cached International multi-photo gallery (1-4 photos + lightbox)
           _buildPhotoGallery(context, post),
 
-          // International Privacy-Safe External Media / Link Cards (ZERO auto-fetches!)
-          if (externalLinks.isNotEmpty) ...<Widget>[
+          // Direct Worldwide Nostr Images on International (`ADR-0006` §10.6 #5: strictly validated https:// + opt-out toggle!)
+          if (directExternalImages.isNotEmpty &&
+              post.photoBytesList.isEmpty) ...<Widget>[
+            const SizedBox(height: 10),
+            if (directExternalImages.length == 1)
+              GestureDetector(
+                key: Key('intl_direct_image_${post.id}_0'),
+                onTap: () => _openLightbox(
+                  context,
+                  Image.network(
+                    directExternalImages.first.url,
+                    fit: BoxFit.contain,
+                  ),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Image.network(
+                    directExternalImages.first.url,
+                    width: double.infinity,
+                    height: 180,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => _buildExternalLinkCardItem(
+                      context,
+                      directExternalImages.first,
+                    ),
+                  ),
+                ),
+              )
+            else
+              SizedBox(
+                height: 132,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: directExternalImages.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 8),
+                  itemBuilder: (_, int i) {
+                    final SanitizedExternalUrl img = directExternalImages[i];
+                    return GestureDetector(
+                      key: Key('intl_direct_image_${post.id}_$i'),
+                      onTap: () => _openLightbox(
+                        context,
+                        Image.network(img.url, fit: BoxFit.contain),
+                      ),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(14),
+                        child: Image.network(
+                          img.url,
+                          width: 172,
+                          height: 130,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) => SizedBox(
+                            width: 172,
+                            child: _buildExternalLinkCardItem(context, img),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+          ],
+
+          // International Privacy-Safe External Link / Opt-Out Media Cards
+          if (externalLinkCards.isNotEmpty) ...<Widget>[
             const SizedBox(height: 10),
             Column(
               key: const Key('external_media_privacy_card'),
-              children: externalLinks.map((SanitizedExternalUrl ext) {
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: InkWell(
-                    onTap: () {
-                      Clipboard.setData(ClipboardData(text: ext.url)).ignore();
-                      ScaffoldMessenger.maybeOf(context)
-                        ?..hideCurrentSnackBar()
-                        ..showSnackBar(
-                          const SnackBar(
-                            key: Key('external_media_copied_snackbar'),
-                            content: Text('External link copied'),
-                            behavior: SnackBarBehavior.floating,
-                          ),
-                        );
-                    },
-                    borderRadius: BorderRadius.circular(14),
-                    child: Container(
-                      padding: const EdgeInsets.all(11),
-                      decoration: BoxDecoration(
-                        color: KijijiTokens.surfacePaper,
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: Row(
-                        children: <Widget>[
-                          KijijiStiftIcon(
-                            ext.kind == ExternalUrlKind.image
-                                ? StiftIconId.image
-                                : (ext.kind == ExternalUrlKind.video
-                                    ? StiftIconId.video
-                                    : StiftIconId.externalLink),
-                            size: 18,
-                            color: KijijiTokens.inkSecondary,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: <Widget>[
-                                Text(
-                                  '${ext.mediaTypeLabel} · Preview paused for privacy',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w800,
-                                    color: KijijiTokens.inkPrimary,
-                                  ),
-                                ),
-                                Text(
-                                  ext.displayLabel,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 11.5,
-                                    color: KijijiTokens.inkSecondary,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          const KijijiStiftIcon(
-                            StiftIconId.copy,
-                            size: 16,
-                            color: KijijiTokens.inkMuted,
-                          ),
-                        ],
-                      ),
+              children: externalLinkCards
+                  .map(
+                    (SanitizedExternalUrl ext) => Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: _buildExternalLinkCardItem(context, ext),
                     ),
-                  ),
-                );
-              }).toList(),
+                  )
+                  .toList(),
             ),
           ],
 
@@ -1838,6 +1947,21 @@ class TownsquareTabBody extends StatelessWidget {
                             ? () => onRepostPost!(post)
                             : () {},
                       ),
+                    if (!isActiveMemberTourist)
+                      _PostActionChip(
+                        key: Key('like_post_${post.id}'),
+                        icon: StiftIconId.heart,
+                        iconColor: post.isLikedByMe
+                            ? KijijiTokens.accentBitcoin
+                            : KijijiTokens.inkSecondary,
+                        labelColor: post.isLikedByMe
+                            ? KijijiTokens.accentBitcoin
+                            : KijijiTokens.inkSecondary,
+                        label: '${post.likesCount}',
+                        onTap: onLikePost != null
+                            ? () => onLikePost!(post)
+                            : () {},
+                      ),
                     _PostActionChip(
                       key: Key('zap_post_${post.id}'),
                       icon: StiftIconId.bolt,
@@ -1852,7 +1976,7 @@ class TownsquareTabBody extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 4),
-              if (onReportPost != null && !post.isOwnPost)
+              if (onReportPost != null && !post.isInternational && !post.isOwnPost)
                 InkWell(
                   key: Key('report_post_${post.id}'),
                   onTap: () => onReportPost!(post),
@@ -1915,6 +2039,82 @@ class TownsquareTabBody extends StatelessWidget {
       key: Key('townsquare_card_${post.kind.name}_${post.id}'),
       padding: EdgeInsets.zero,
       child: cardInner,
+    );
+  }
+
+  Widget _buildExternalLinkCardItem(
+    BuildContext context,
+    SanitizedExternalUrl ext,
+  ) {
+    return InkWell(
+      onTap: () {
+        Clipboard.setData(ClipboardData(text: ext.url)).ignore();
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              key: Key('external_media_copied_snackbar'),
+              content: Text('External link copied'),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+      },
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.all(11),
+        decoration: BoxDecoration(
+          color: KijijiTokens.surfacePaper,
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Row(
+          children: <Widget>[
+            KijijiStiftIcon(
+              ext.kind == ExternalUrlKind.image
+                  ? StiftIconId.image
+                  : (ext.kind == ExternalUrlKind.video
+                      ? StiftIconId.video
+                      : StiftIconId.externalLink),
+              size: 18,
+              color: KijijiTokens.inkSecondary,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    ext.kind == ExternalUrlKind.image
+                        ? '${ext.mediaTypeLabel} · Preview paused for privacy'
+                        : ext.mediaTypeLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ),
+                  Text(
+                    ext.displayLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            const KijijiStiftIcon(
+              StiftIconId.copy,
+              size: 16,
+              color: KijijiTokens.inkMuted,
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

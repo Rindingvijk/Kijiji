@@ -1316,9 +1316,11 @@ void main() {
         expect(security.activeSensitiveLocks, equals(1));
         expect(transport.calls.last, isTrue);
 
-        await tester.ensureVisible(
-          find.byKey(const Key('settings_advanced_wallet_toggle')),
+        await tester.drag(
+          find.byType(Scrollable).first,
+          const Offset(0, 180),
         );
+        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const Key('settings_advanced_wallet_toggle')),
         );

@@ -174,7 +174,11 @@ void main() {
     await tester.tap(find.byKey(const Key('profiles_sheet_close_btn')));
     await tester.pumpAndSettle();
 
-    await tester.drag(find.byType(ListView).first, const Offset(0, -600));
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('settings_external_ln_slot_shop')),
+      180,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('settings_external_ln_slot_shop')));
     await tester.pumpAndSettle();

@@ -8,6 +8,7 @@ pub const KIND_LEGACY_NIP04_DM: u16 = 4;
 /// Nostr social & `NIP-29` group chat kinds governed by `ADR-0006` §10 scope firewall.
 pub const KIND_DELETION: u16 = 5;
 pub const KIND_REPOST: u16 = 6;
+pub const KIND_REACTION: u16 = 7;
 pub const KIND_NIP29_CHAT_MESSAGE: u16 = 9;
 
 /// Public-leakage-sensitive kinds checked for private community relay URLs.
@@ -70,7 +71,7 @@ pub fn validate_outbound_scope(
                 .with_detail("LOCAL_COMMUNITY, NIP-70 ['-'], or community-only kind blocked from PublicRelayPool"));
             }
 
-            // Block leaking private community relay/Blossom URLs across kind:0, 1, 3, 5, 6, 10002, 9734, 9735 (`SEC-P4S5-02`, `ADR-0006` §10.3)
+            // Block leaking private community relay/Blossom URLs across kind:0, 1, 3, 5, 6, 7, 10002, 9734, 9735 (`SEC-P4S5-02`, `ADR-0006` §10.3 & §10.6)
             if matches!(
                 event.kind,
                 KIND_PROFILE_METADATA
@@ -78,6 +79,7 @@ pub fn validate_outbound_scope(
                     | KIND_FOLLOW_LIST
                     | KIND_DELETION
                     | KIND_REPOST
+                    | KIND_REACTION
                     | KIND_RELAY_LIST_METADATA
                     | KIND_ZAP_REQUEST
                     | KIND_ZAP_RECEIPT
@@ -216,6 +218,42 @@ pub fn validate_repost_scope(
     }
     validate_outbound_scope(
         repost_event,
+        original_scope,
+        target_scope,
+        known_private_community_relays,
+        trace_id,
+    )
+}
+
+/// Validates a `NIP-25` `kind:7` reaction/like against strict same-scope isolation (`ADR-0006` §10.6 #1).
+/// Fails closed with `ErrorCode::RelayScopeLeakBlocked` if `original_scope != target_scope`
+/// (especially `LocalCommunity -> PublicInternational`) or if `reaction_event.kind != KIND_REACTION`,
+/// and delegates to [`validate_outbound_scope`].
+pub fn validate_reaction_scope(
+    original_scope: RelayScope,
+    target_scope: RelayScope,
+    reaction_event: &NostrEventEnvelope,
+    known_private_community_relays: &[&str],
+    trace_id: &str,
+) -> Result<(), DomainError> {
+    if reaction_event.kind != KIND_REACTION {
+        return Err(DomainError::new(
+            ErrorCode::RelayScopeLeakBlocked,
+            "core-protocol-engine::scope_firewall",
+            trace_id,
+        )
+        .with_detail("reaction event must be NIP-25 kind:7"));
+    }
+    if original_scope != target_scope {
+        return Err(DomainError::new(
+            ErrorCode::RelayScopeLeakBlocked,
+            "core-protocol-engine::scope_firewall",
+            trace_id,
+        )
+        .with_detail("cross-scope reaction is strictly blocked fail-closed"));
+    }
+    validate_outbound_scope(
+        reaction_event,
         original_scope,
         target_scope,
         known_private_community_relays,
@@ -395,6 +433,112 @@ mod tests {
                 &wrong_kind,
                 &priv_relays,
                 "t-rep-wrong-kind"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+    }
+
+    #[test]
+    fn validate_reaction_scope_blocks_cross_scope_private_urls_and_allows_matching_scopes() {
+        let priv_relays = ["wss://relay.community.example", "https://media.community.example"];
+        let post_id = "c".repeat(64);
+        let author_pk = "d".repeat(64);
+
+        let local_like = mk_event(
+            KIND_REACTION,
+            vec![
+                vec!["-"],
+                vec!["h", "general"],
+                vec!["e", &post_id],
+                vec!["p", &author_pk],
+            ],
+            "+",
+        );
+        assert!(validate_reaction_scope(
+            RelayScope::LocalCommunity,
+            RelayScope::LocalCommunity,
+            &local_like,
+            &priv_relays,
+            "t-like-local-ok"
+        )
+        .is_ok());
+
+        let public_like = mk_event(
+            KIND_REACTION,
+            vec![vec!["e", &post_id], vec!["p", &author_pk]],
+            "+",
+        );
+        // LocalCommunity -> PublicInternational MUST fail closed even without ["-"]
+        assert_eq!(
+            validate_reaction_scope(
+                RelayScope::LocalCommunity,
+                RelayScope::PublicInternational,
+                &public_like,
+                &priv_relays,
+                "t-like-cross-leak"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+
+        // PublicInternational -> LocalCommunity blocked fail-closed
+        assert_eq!(
+            validate_reaction_scope(
+                RelayScope::PublicInternational,
+                RelayScope::LocalCommunity,
+                &local_like,
+                &priv_relays,
+                "t-like-rev-leak"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+
+        // PublicInternational -> PublicInternational clean kind:7 allowed
+        assert!(validate_reaction_scope(
+            RelayScope::PublicInternational,
+            RelayScope::PublicInternational,
+            &public_like,
+            &priv_relays,
+            "t-like-pub-ok"
+        )
+        .is_ok());
+
+        // PublicInternational kind:7 leaking private relay/Blossom URL in tag or content blocked
+        let leaky_pub_like = mk_event(
+            KIND_REACTION,
+            vec![
+                vec!["e", &post_id, "wss://relay.community.example"],
+                vec!["p", &author_pk],
+            ],
+            "+",
+        );
+        assert_eq!(
+            validate_reaction_scope(
+                RelayScope::PublicInternational,
+                RelayScope::PublicInternational,
+                &leaky_pub_like,
+                &priv_relays,
+                "t-like-priv-url"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+
+        // Non-kind:7 rejected fail-closed
+        let wrong_kind = mk_event(KIND_REPOST, vec![vec!["-"], vec!["e", &post_id]], "+");
+        assert_eq!(
+            validate_reaction_scope(
+                RelayScope::LocalCommunity,
+                RelayScope::LocalCommunity,
+                &wrong_kind,
+                &priv_relays,
+                "t-like-wrong-kind"
             )
             .unwrap_err()
             .code,

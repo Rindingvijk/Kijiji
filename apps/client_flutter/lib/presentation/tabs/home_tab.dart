@@ -31,6 +31,7 @@ class HomeTabBody extends StatefulWidget {
     required this.onOpenPos,
     required this.onOpenClassroom,
     required this.onOpenTownsquare,
+    this.onOpenTownsquareEvents,
     this.homeTiles,
     this.activeBlossomOriginUrl,
     this.onOpenBackupKit,
@@ -44,6 +45,7 @@ class HomeTabBody extends StatefulWidget {
   final VoidCallback onOpenPos;
   final VoidCallback onOpenClassroom;
   final VoidCallback onOpenTownsquare;
+  final VoidCallback? onOpenTownsquareEvents;
   final HomeTilesSnapshot? homeTiles;
   final String? activeBlossomOriginUrl;
   final VoidCallback? onOpenBackupKit;
@@ -764,6 +766,15 @@ class _HomeTabBodyState extends State<HomeTabBody> {
         _selectedAgendaDayOffset.clamp(0, days.length - 1);
     final AgendaDayItem selectedDay = days[safeSelectedIdx];
     final bool anyWeekEvents = days.any((AgendaDayItem d) => d.hasEvents);
+    final List<({AgendaDayItem day, AgendaEventSummary event})> goingEntries =
+        <({AgendaDayItem day, AgendaEventSummary event})>[];
+    for (final AgendaDayItem d in days) {
+      for (final AgendaEventSummary ev in d.events) {
+        if (ev.isGoing) {
+          goingEntries.add((day: d, event: ev));
+        }
+      }
+    }
 
     return BorderlessCard(
       key: const Key('home_agenda_strip_card'),
@@ -771,6 +782,59 @@ class _HomeTabBodyState extends State<HomeTabBody> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
+          if (goingEntries.isNotEmpty) ...<Widget>[
+            InkWell(
+              key: const Key('home_agenda_going_strip'),
+              onTap: widget.onOpenTownsquareEvents ?? widget.onOpenTownsquare,
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.statusPositiveTint,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Row(
+                  children: <Widget>[
+                    const KijijiStiftIcon(
+                      StiftIconId.check,
+                      size: 13,
+                      color: KijijiTokens.statusPositive,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'Going · ${goingEntries.first.day.weekdayShort} ${goingEntries.first.day.dayNumber} · ${goingEntries.first.event.title}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.statusPositive,
+                        ),
+                      ),
+                    ),
+                    if (goingEntries.length > 1) ...<Widget>[
+                      const SizedBox(width: 6),
+                      Text(
+                        '+${goingEntries.length - 1}',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.statusPositive,
+                          fontFeatures: KijijiTokens.tabularFigures,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
           Row(
             children: <Widget>[
               for (int i = 0; i < days.length; i++)
@@ -816,7 +880,20 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                                       height: 1.15,
                                     ),
                                   ),
-                                  if (days[i].hasEvents)
+                                  if (days[i].events.any(
+                                    (AgendaEventSummary e) => e.isGoing,
+                                  ))
+                                    Container(
+                                      key: Key('home_agenda_day_going_dot_$i'),
+                                      margin: const EdgeInsets.only(top: 2),
+                                      width: 5,
+                                      height: 5,
+                                      decoration: const BoxDecoration(
+                                        color: KijijiTokens.statusPositive,
+                                        shape: BoxShape.circle,
+                                      ),
+                                    )
+                                  else if (days[i].hasEvents)
                                     Container(
                                       key: Key('home_agenda_day_dot_$i'),
                                       margin: const EdgeInsets.only(top: 2),
@@ -847,7 +924,20 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                                       fontFeatures: KijijiTokens.tabularFigures,
                                     ),
                                   ),
-                                  if (days[i].hasEvents)
+                                  if (days[i].events.any(
+                                    (AgendaEventSummary e) => e.isGoing,
+                                  ))
+                                    Container(
+                                      key: Key('home_agenda_day_going_dot_$i'),
+                                      margin: const EdgeInsets.only(top: 3),
+                                      width: 5,
+                                      height: 5,
+                                      decoration: const BoxDecoration(
+                                        color: KijijiTokens.statusPositive,
+                                        shape: BoxShape.circle,
+                                      ),
+                                    )
+                                  else if (days[i].hasEvents)
                                     Container(
                                       key: Key('home_agenda_day_dot_$i'),
                                       margin: const EdgeInsets.only(top: 3),
@@ -888,8 +978,10 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                         Container(
                           width: 8,
                           height: 8,
-                          decoration: const BoxDecoration(
-                            color: KijijiTokens.accentBitcoin,
+                          decoration: BoxDecoration(
+                            color: ev.isGoing
+                                ? KijijiTokens.statusPositive
+                                : KijijiTokens.accentBitcoin,
                             shape: BoxShape.circle,
                           ),
                         ),
@@ -910,6 +1002,39 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                             ),
                           ),
                         ),
+                        if (ev.isGoing) ...<Widget>[
+                          const SizedBox(width: 6),
+                          Container(
+                            key: Key('home_agenda_event_going_pill_${ev.id}'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: KijijiTokens.statusPositiveTint,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                KijijiStiftIcon(
+                                  StiftIconId.check,
+                                  size: 11,
+                                  color: KijijiTokens.statusPositive,
+                                ),
+                                SizedBox(width: 3),
+                                Text(
+                                  'Going',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.statusPositive,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                         const SizedBox(width: 4),
                         const KijijiStiftIcon(
                           StiftIconId.chevronRight,

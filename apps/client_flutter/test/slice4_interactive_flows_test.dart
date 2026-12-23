@@ -165,12 +165,12 @@ void main() {
     await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
     await tester.pumpAndSettle();
 
-    // Tap + FAB -> opens TownsquareComposeSheet with Local Hub Community scope badge
+    // Tap + FAB -> opens TownsquareComposeSheet cleanly WITHOUT redundant Local Hub Community Relay pill (`ADR-0006` §10.6 #4)
     await tester.tap(find.byKey(const Key('primary_add_fab')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('townsquare_compose_sheet')), findsOneWidget);
-    expect(find.byKey(const Key('compose_scope_badge')), findsOneWidget);
-    expect(find.text('Local Hub · Community Relay'), findsOneWidget);
+    expect(find.byKey(const Key('compose_scope_badge')), findsNothing);
+    expect(find.text('Local Hub · Community Relay'), findsNothing);
 
     await tester.enterText(
       find.byKey(const Key('compose_post_content_input')),
@@ -221,7 +221,7 @@ void main() {
       findsOneWidget,
     );
 
-    // Interactive Event RSVP toggles Going -> Going ✓
+    // Interactive Event RSVP toggles Going -> Going + vector StiftIconId.check (zero Unicode ✓!)
     await tester.scrollUntilVisible(
       find.byKey(const Key('event_rsvp_ts_event_1')),
       240,
@@ -231,7 +231,16 @@ void main() {
     expect(find.text('Going'), findsOneWidget);
     await tester.tap(find.byKey(const Key('event_rsvp_ts_event_1')));
     await tester.pumpAndSettle();
-    expect(find.text('Going ✓'), findsOneWidget);
+    expect(find.text('Going ✓'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('event_rsvp_ts_event_1')),
+        matching: find.byWidgetPredicate(
+          (Widget w) => w is KijijiStiftIcon && w.icon == StiftIconId.check,
+        ),
+      ),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 

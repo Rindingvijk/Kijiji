@@ -788,6 +788,21 @@ pub enum RuntimeCommand {
         #[serde(default, deserialize_with = "deserialize_opt_relay_scope_compat")]
         origin_scope: Option<RelayScope>,
     },
+    ToggleLikeTownsquarePost {
+        #[serde(deserialize_with = "deserialize_relay_scope_compat")]
+        scope: RelayScope,
+        post_id: String,
+    },
+    ConfigureInternationalMedia {
+        #[serde(default)]
+        public_blossom_server_url: Option<String>,
+        #[serde(default)]
+        show_international_images: Option<bool>,
+    },
+    UploadPublicBlossomImageFile {
+        staged_file_path: String,
+        mime: String,
+    },
     RsvpTownsquareEvent {
         event_post_id: String,
         status: String,
@@ -1238,6 +1253,24 @@ impl fmt::Debug for RuntimeCommand {
                 .field("scope", scope)
                 .field("post_id", &"<REDACTED_POST_ID>")
                 .field("origin_scope", origin_scope)
+                .finish(),
+            Self::ToggleLikeTownsquarePost { scope, .. } => f
+                .debug_struct("ToggleLikeTownsquarePost")
+                .field("scope", scope)
+                .field("post_id", &"<REDACTED_POST_ID>")
+                .finish(),
+            Self::ConfigureInternationalMedia {
+                public_blossom_server_url,
+                show_international_images,
+            } => f
+                .debug_struct("ConfigureInternationalMedia")
+                .field("has_public_blossom_server_url", &public_blossom_server_url.is_some())
+                .field("show_international_images", show_international_images)
+                .finish(),
+            Self::UploadPublicBlossomImageFile { mime, .. } => f
+                .debug_struct("UploadPublicBlossomImageFile")
+                .field("staged_file_path", &"<REDACTED_PATH>")
+                .field("mime", mime)
                 .finish(),
             Self::RsvpTownsquareEvent { status, .. } => f
                 .debug_struct("RsvpTownsquareEvent")
@@ -2542,6 +2575,11 @@ impl AppRuntime {
             }
             6 => {
                 let ingested = self.ingest_synced_repost_kind6(scope, &ev, trace_id);
+                zeroize_envelope(&mut ev);
+                Ok(ingested)
+            }
+            7 => {
+                let ingested = self.ingest_synced_reaction_kind7(scope, &ev, trace_id);
                 zeroize_envelope(&mut ev);
                 Ok(ingested)
             }
@@ -4718,6 +4756,34 @@ impl AppRuntime {
                 let outcome =
                     self.repost_townsquare_post_inner(scope, &post_id, origin_scope, trace_id);
                 post_id.zeroize();
+                outcome
+            }
+            RuntimeCommand::ToggleLikeTownsquarePost { scope, mut post_id } => {
+                let outcome = self.toggle_like_townsquare_post_inner(scope, &post_id, trace_id);
+                post_id.zeroize();
+                outcome
+            }
+            RuntimeCommand::ConfigureInternationalMedia {
+                mut public_blossom_server_url,
+                show_international_images,
+            } => {
+                let outcome = self.configure_international_media_inner(
+                    public_blossom_server_url.as_deref(),
+                    show_international_images,
+                    trace_id,
+                );
+                if let Some(ref mut u) = public_blossom_server_url {
+                    u.zeroize();
+                }
+                outcome
+            }
+            RuntimeCommand::UploadPublicBlossomImageFile {
+                mut staged_file_path,
+                mime,
+            } => {
+                let outcome =
+                    self.upload_public_blossom_image_file_inner(&staged_file_path, &mime, trace_id);
+                staged_file_path.zeroize();
                 outcome
             }
             RuntimeCommand::RsvpTownsquareEvent {
@@ -7856,8 +7922,57 @@ impl AppRuntime {
         });
 
         // Slot 4: AgendaSevenDay (always shown, anchored strictly to Rust ClockPort UTC day bucket)
+        fn parse_nip52_start_unix(raw: &str) -> Option<i64> {
+            let trimmed = raw.trim();
+            if let Ok(ts) = trimmed.parse::<i64>() {
+                return Some(ts);
+            }
+            // NIP-52 kind:31922 date-based `YYYY-MM-DD` -> UTC midnight Unix timestamp
+            let mut parts = trimmed.split('-');
+            let year: i64 = parts.next()?.parse().ok()?;
+            let month: u32 = parts.next()?.parse().ok()?;
+            let day: u32 = parts.next()?.parse().ok()?;
+            if parts.next().is_some()
+                || !(1970..=9999).contains(&year)
+                || !(1..=12).contains(&month)
+                || !(1..=31).contains(&day)
+            {
+                return None;
+            }
+            let y = year - i64::from(month <= 2);
+            let era = y.div_euclid(400);
+            let yoe = y - era * 400;
+            let m = i64::from(month);
+            let d = i64::from(day);
+            let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            let days = era * 146_097 + doe - 719_468;
+            Some(days.saturating_mul(86_400))
+        }
         let today_day_index = now_unix.div_euclid(86_400);
         let local_feed = self.query_townsquare_feed(RelayScope::LocalCommunity);
+        let own_pk_for_rsvp = self.security.loaded_vault_pubkey(trace_id).ok();
+        let (accepted_rsvp_event_ids, hidden_post_ids): (
+            std::collections::BTreeSet<String>,
+            std::collections::BTreeSet<String>,
+        ) = match self.townsquare_chat.lock() {
+            Ok(st) => {
+                let accepted = match own_pk_for_rsvp.as_deref() {
+                    Some(pk) => st
+                        .event_rsvps
+                        .iter()
+                        .filter(|(_, map)| map.get(pk).map(String::as_str) == Some("accepted"))
+                        .map(|(eid, _)| eid.clone())
+                        .collect(),
+                    None => std::collections::BTreeSet::new(),
+                };
+                (accepted, st.hidden_post_ids.clone())
+            }
+            Err(_) => (
+                std::collections::BTreeSet::new(),
+                std::collections::BTreeSet::new(),
+            ),
+        };
         let mut days: Vec<AgendaDayDto> = (0..7)
             .map(|offset| {
                 let d_idx = today_day_index.saturating_add(offset);
@@ -7870,12 +7985,12 @@ impl AppRuntime {
             })
             .collect();
         for ev in &local_feed {
-            if !matches!(ev.kind, 31922 | 31923) {
+            if !matches!(ev.kind, 31922 | 31923) || hidden_post_ids.contains(&ev.id) {
                 continue;
             }
             let start_unix = ev
                 .first_tag_value("start")
-                .and_then(|s| s.parse::<i64>().ok())
+                .and_then(parse_nip52_start_unix)
                 .unwrap_or(ev.created_at);
             let ev_day = start_unix.div_euclid(86_400);
             if ev_day >= today_day_index && ev_day < today_day_index.saturating_add(7) {
@@ -7887,12 +8002,15 @@ impl AppRuntime {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Community Event")
                     .to_string();
+                let is_going = accepted_rsvp_event_ids.contains(&ev.id);
                 if let Some(day_slot) = days.get_mut(idx) {
                     day_slot.events.push(AgendaEventSummaryDto {
                         event_id: ev.id.clone(),
+                        event_post_id: Some(ev.id.clone()),
                         title,
                         start_unix,
                         is_date_based: ev.kind == 31922,
+                        is_going,
                     });
                     day_slot.event_count = u32::try_from(day_slot.events.len()).unwrap_or(u32::MAX);
                 }

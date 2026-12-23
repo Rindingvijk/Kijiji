@@ -117,13 +117,19 @@ export function parseCspDirectives(cspContent) {
   return { directives, errors };
 }
 
-function allowedTokensForDirective(directiveName, allowYoutubeNoCookieFrame = false) {
+function allowedTokensForDirective(
+  directiveName,
+  allowYoutubeNoCookieFrame = false,
+  allowHttpsImages = allowYoutubeNoCookieFrame,
+) {
   const required = REQUIRED_WEB_CSP_DIRECTIVES.get(directiveName);
   if (required) {
     return new Set(required);
   }
   if (directiveName === "img-src") {
-    return new Set(["'self'", "'none'", "data:"]);
+    return allowHttpsImages
+      ? new Set(["'self'", "'none'", "data:", "https:"])
+      : new Set(["'self'", "'none'", "data:"]);
   }
   if (directiveName === "frame-src" && allowYoutubeNoCookieFrame) {
     return new Set(["'self'", "'none'", ALLOWED_YOUTUBE_NOCOOKIE_ORIGIN]);
@@ -132,7 +138,7 @@ function allowedTokensForDirective(directiveName, allowYoutubeNoCookieFrame = fa
 }
 
 /**
- * Validates a Web Companion Content-Security-Policy string (`SEC-P4S6-CODE-04`, `ADR-0006` §9.2).
+ * Validates a Web Companion Content-Security-Policy string (`SEC-P4S6-CODE-04`, `ADR-0006` §9.2 & §10.6).
  * Enforces required exact directive sets AND rejects `*`, `http:`, `https:`, `ws:`, `blob:`,
  * `data:` (outside `img-src`), unsafe keywords, and ANY external URL/origin across ALL directives
  * including optional directives (`font-src`, `style-src`, `img-src`, `media-src`, `worker-src`,
@@ -140,12 +146,18 @@ function allowedTokensForDirective(directiveName, allowYoutubeNoCookieFrame = fa
  *
  * When `allowYoutubeNoCookieFrame === true` (strictly Web Companion `index.html` and Caddy
  * `handle_path /app/*`), exact `https://www.youtube-nocookie.com` is permitted STRICTLY inside
- * `frame-src` while continuing to reject bare `https:`, wildcards, any other `https://` origin,
- * and `https://www.youtube-nocookie.com` inside every other directive.
+ * `frame-src`, and when `allowHttpsImages === true` (defaulting to `allowYoutubeNoCookieFrame`),
+ * bare `https:` is permitted STRICTLY inside `img-src` (`ADR-0006` §10.6 #5) while continuing
+ * to reject `https:` in every other directive, in root/`/admin/*`/media CSPs, wildcards, and
+ * arbitrary `https://` origins everywhere.
  */
 export function verifyStrictCspValue(
   cspContent,
-  { contextLabel = "CSP", allowYoutubeNoCookieFrame = false } = {},
+  {
+    contextLabel = "CSP",
+    allowYoutubeNoCookieFrame = false,
+    allowHttpsImages = allowYoutubeNoCookieFrame,
+  } = {},
 ) {
   const errors = [];
   if (typeof cspContent !== "string" || cspContent.trim() === "") {
@@ -161,7 +173,7 @@ export function verifyStrictCspValue(
       continue;
     }
 
-    const allowed = allowedTokensForDirective(name, allowYoutubeNoCookieFrame);
+    const allowed = allowedTokensForDirective(name, allowYoutubeNoCookieFrame, allowHttpsImages);
     const lowerVals = vals.map((t) => t.toLowerCase());
     if (lowerVals.includes("'none'") && lowerVals.length > 1) {
       errors.push(
@@ -193,6 +205,9 @@ export function verifyStrictCspValue(
           name === "frame-src" &&
           lower === ALLOWED_YOUTUBE_NOCOOKIE_ORIGIN
         ) {
+          continue;
+        }
+        if (allowHttpsImages && name === "img-src" && lower === "https:") {
           continue;
         }
         errors.push(`${contextLabel}: forbidden https scheme/origin "${tok}" in directive "${name}"`);
@@ -297,6 +312,7 @@ export function verifyStrictCsp(cleanHtml) {
   return verifyStrictCspValue(cspContent, {
     contextLabel: "Web meta CSP",
     allowYoutubeNoCookieFrame: true,
+    allowHttpsImages: true,
   });
 }
 
@@ -942,6 +958,7 @@ export function verifyCaddySecurityHeaders(
     const cspCheck = verifyStrictCspValue(csp, {
       contextLabel: `${pLabel} HTTP CSP`,
       allowYoutubeNoCookieFrame: false,
+      allowHttpsImages: false,
     });
     errors.push(...cspCheck.errors);
 
@@ -956,6 +973,7 @@ export function verifyCaddySecurityHeaders(
         const scopedCheck = verifyStrictCspValue(entry.value, {
           contextLabel: `${pLabel} [${entry.scope}] HTTP CSP`,
           allowYoutubeNoCookieFrame: isAppScope,
+          allowHttpsImages: isAppScope,
         });
         errors.push(...scopedCheck.errors);
       } else if (entry.name === "referrer-policy" && !entry.isGlobal && entry.value.toLowerCase() !== "no-referrer") {
