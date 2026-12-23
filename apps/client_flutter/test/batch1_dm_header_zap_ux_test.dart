@@ -654,9 +654,10 @@ void main() {
         await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
         await tester.pumpAndSettle();
 
-        await tester.drag(
-          find.byType(ListView).first,
-          const Offset(0, -180),
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('zap_post_ts_note_1')),
+          220,
+          scrollable: find.byType(Scrollable).last,
         );
         await tester.pumpAndSettle();
         await tester.longPress(find.byKey(const Key('zap_post_ts_note_1')));

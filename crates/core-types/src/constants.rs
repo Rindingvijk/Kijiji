@@ -140,3 +140,11 @@ pub const MARKET_LISTING_MAX_PHOTOS: usize = 4;
 pub const MARKET_LISTING_MAX_TAGS: usize = 5;
 pub const MARKET_LISTING_MAX_CUSTOM_CATEGORIES: usize = 20;
 pub const MARKET_LISTING_MAX_CATEGORY_LEN: usize = 32;
+
+/// ADR-0006 §10 Townsquare & Hybrid Group Chat canonical bounds.
+pub const NIP17_MAX_GROUP_PARTICIPANTS: usize = 25;
+pub const NIP17_MIN_GROUP_PARTICIPANTS: usize = 3;
+pub const MEMBER_GROUP_CREATE_MAX_PER_24H: usize = 3;
+pub const MEMBER_GROUP_CREATE_WINDOW_SECS: i64 = 86_400;
+pub const MAX_PINNED_TOWNSQUARE_POSTS: usize = 2;
+pub const MAX_TOWNSQUARE_IMAGES: usize = 4;

@@ -1026,6 +1026,21 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       <CommunitySummaryModel>[];
   final List<PrivateDmMessage> _cachedPrivateDms = <PrivateDmMessage>[];
   final Set<String> _followedPubkeys = <String>{};
+  final Set<String> _cachedSavedPostIds = <String>{};
+  final Set<String> _cachedMutedPubkeys = <String>{};
+  final Set<String> _cachedHiddenPostIds = <String>{};
+  final Set<String> _cachedPinnedPostIds = <String>{};
+  final Set<String> _cachedRepostedPostIds = <String>{};
+  final Map<String, int> _cachedRepostCounts = <String, int>{};
+  final Map<String, int> _cachedEventRsvpCounts = <String, int>{};
+  final Set<String> _cachedEventGoingIds = <String>{};
+  final Map<String, List<TownsquareReplyItem>> _cachedRepliesByPost =
+      <String, List<TownsquareReplyItem>>{};
+  final Map<String, int> _cachedChatReadUnixByThread = <String, int>{};
+  final Set<String> _cachedReadDmIds = <String>{};
+  final Map<String, int> _cachedRustUnreadCounts = <String, int>{};
+  int? _cachedRustTotalUnread;
+  bool _cachedTouristCanPostGeneral = false;
   final List<String> _publicRelays = <String>[
     'wss://relay.damus.io',
     'wss://nos.lol',
@@ -1037,6 +1052,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   final Map<String, Uint8List> _localProfileBannerBytes = <String, Uint8List>{};
   final BoundedListingPhotoCache _listingPhotoCache =
       BoundedListingPhotoCache();
+  final Set<String> _inFlightBlossomHydrations = <String>{};
   PosDisplayInvoiceState _posDisplayState = PosDisplayInvoiceState(
     shopName: 'Mama Grace',
     displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
@@ -1296,6 +1312,25 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       _listingPhotoCache.count +
       (_posDisplayState.hasActiveInvoice || _posDisplayState.isPaid ? 1 : 0);
 
+  void _clearCommunityScopedTownsquareAndChatCaches() {
+    _cachedSavedPostIds.clear();
+    _cachedHiddenPostIds.clear();
+    _cachedPinnedPostIds.clear();
+    _cachedRepostedPostIds.clear();
+    _cachedRepostCounts.clear();
+    _cachedEventRsvpCounts.clear();
+    _cachedEventGoingIds.clear();
+    _cachedRepliesByPost.clear();
+    _cachedChatReadUnixByThread.clear();
+    _cachedReadDmIds.clear();
+    _cachedRustUnreadCounts.clear();
+    _cachedRustTotalUnread = null;
+    _cachedTouristCanPostGeneral = false;
+    _cachedPrivateDms.clear();
+    _rustPostZapDeltas.clear();
+    _inFlightBlossomHydrations.clear();
+  }
+
   void _clearSlice5Caches() {
     for (final Uint8List b in _localProfilePictureBytes.values) {
       AppRuntimeFacade.zeroizeByteBuffer(b);
@@ -1335,6 +1370,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedCommunities.clear();
     _cachedPrivateDms.clear();
     _followedPubkeys.clear();
+    _clearCommunityScopedTownsquareAndChatCaches();
+    _cachedMutedPubkeys.clear();
     _publicRelays
       ..clear()
       ..addAll(const <String>['wss://relay.damus.io', 'wss://nos.lol']);
@@ -2604,29 +2641,94 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
     String? discountPct;
     String? channelScope;
+    String? linkedListingId;
+    int? discountExpiresAtUnix;
+    String? eventTitle;
+    int? eventStartUnix;
+    String? eventLocationLabel;
+    bool isAnnouncement = false;
+    bool isShopSlot = false;
+    bool hasDiscountTag = false;
+    final List<String> imageRefs = <String>[];
+
     for (final dynamic rawTag in rawTags) {
       if (rawTag is List<dynamic> && rawTag.length >= 2) {
         final String key = rawTag[0].toString();
-        if (key == 'h' && channelScope == null) {
-          channelScope = rawTag[1].toString();
+        final String val = rawTag[1].toString().trim();
+        if (key == 'h' && channelScope == null && val.isNotEmpty) {
+          channelScope = val;
+          if (val.toLowerCase() == 'announcements') {
+            isAnnouncement = true;
+          }
         }
         if (key == 'discount_pct') {
-          discountPct = rawTag[1].toString();
+          discountPct = val;
         } else if (discountPct == null &&
             (key == 'discount_percent' || key == 'discount')) {
-          discountPct = rawTag[1].toString();
+          discountPct = val;
+        } else if (key == 'listing_id' || key == 'linked_listing_id') {
+          if (val.isNotEmpty) linkedListingId = val;
+        } else if (key == 'expiration') {
+          final int? parsed = int.tryParse(val);
+          if (parsed != null && parsed > 0) discountExpiresAtUnix = parsed;
+        } else if (key == 'title' && val.isNotEmpty) {
+          eventTitle = val;
+        } else if (key == 'start') {
+          final int? parsed = int.tryParse(val);
+          if (parsed != null && parsed > 0) eventStartUnix = parsed;
+        } else if (key == 'location' && val.isNotEmpty) {
+          eventLocationLabel = val;
+        } else if (key == 'image' && val.isNotEmpty && imageRefs.length < 4) {
+          if (!imageRefs.contains(val)) imageRefs.add(val);
+        } else if (key == 't' && val.toLowerCase() == 'announcement') {
+          isAnnouncement = true;
+        } else if (key == 't' && val.toLowerCase() == 'discount') {
+          hasDiscountTag = true;
+        } else if (key == 'author_slot' && val.toLowerCase() == 'shop') {
+          isShopSlot = true;
         }
       }
     }
 
-    final bool isDiscount = kind == 30402 || discountPct != null;
-    final TownsquarePostKind postKind = isDiscount
-        ? TownsquarePostKind.discount
-        : (kind == 30023
-            ? TownsquarePostKind.article
-            : ((kind == 31922 || kind == 31923)
-                ? TownsquarePostKind.event
-                : TownsquarePostKind.note));
+    final bool isDiscount = kind == 30402 ||
+        discountPct != null ||
+        channelScope?.toLowerCase() == 'discounts' ||
+        hasDiscountTag;
+    final TownsquarePostKind postKind = isAnnouncement
+        ? TownsquarePostKind.announcement
+        : (isDiscount
+            ? TownsquarePostKind.discount
+            : (kind == 30023
+                ? TownsquarePostKind.article
+                : ((kind == 31922 || kind == 31923)
+                    ? TownsquarePostKind.event
+                    : TownsquarePostKind.note)));
+
+    final List<Uint8List> cachedPhotos = <Uint8List>[];
+    final List<String> resolvedImageRefs = <String>[];
+    final String? pinnedBlossomOrigin =
+        isInternational ? null : _activeBlossomOriginUrl();
+    if (!isInternational) {
+      for (final String ref in imageRefs) {
+        final String? digest = AppRuntimeFacade.extractBlossomSha256(ref);
+        final Uint8List? cached =
+            digest != null ? _listingPhotoCache.get(digest) : null;
+        if (cached != null) {
+          cachedPhotos.add(cached);
+        } else if (digest != null &&
+            isLiveNetworkEnabled &&
+            _storageRootDir != null) {
+          _hydrateBlossomImageToCacheBackground(digest).ignore();
+        }
+        final String? resolvedUrl =
+            AppRuntimeFacade.resolvePinnedBlossomImageUrl(
+          ref,
+          allowedBlossomOriginUrl: pinnedBlossomOrigin,
+        );
+        resolvedImageRefs.add(resolvedUrl ?? ref);
+      }
+    }
+
     final String shortKey =
         pubkey.length >= 8 ? '${pubkey.substring(0, 8)}…' : 'Member';
     String resolvedAuthorName;
@@ -2637,6 +2739,15 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _cachedShopProfile!.displayName.trim().isNotEmpty) {
       resolvedAuthorName = _cachedShopProfile!.displayName;
       resolvedAuthorPictureUrl = _cachedShopProfile!.pictureUrl;
+      isShopSlot = true;
+    } else if (_provisionedShopPubkey != null &&
+        _provisionedShopPubkey!.isNotEmpty &&
+        _provisionedShopPubkey == pubkey) {
+      resolvedAuthorName = _cachedShopProfile?.displayName.trim().isNotEmpty == true
+          ? _cachedShopProfile!.displayName
+          : 'Verified Shop ($shortKey)';
+      resolvedAuthorPictureUrl = _cachedShopProfile?.pictureUrl;
+      isShopSlot = true;
     } else if (_cachedPersonalProfile != null &&
         _cachedPersonalProfile!.pubkey.isNotEmpty &&
         _cachedPersonalProfile!.pubkey == pubkey &&
@@ -2647,12 +2758,61 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _cachedSyncedProfiles[pubkey]!.displayName.trim().isNotEmpty) {
       resolvedAuthorName = _cachedSyncedProfiles[pubkey]!.displayName;
       resolvedAuthorPictureUrl = _cachedSyncedProfiles[pubkey]!.pictureUrl;
+      if (_cachedSyncedProfiles[pubkey]!.isShopProfile) {
+        isShopSlot = true;
+      }
     } else {
       resolvedAuthorName =
           isDiscount ? 'Verified Shop ($shortKey)' : 'Member $shortKey';
       resolvedAuthorPictureUrl = _cachedSyncedProfiles[pubkey]?.pictureUrl;
     }
     final String initials = _deriveInitials(resolvedAuthorName, pubkey);
+    final bool isOwnPost = pubkey.isNotEmpty &&
+        (pubkey == _provisionedPubkey ||
+            pubkey == _provisionedShopPubkey ||
+            pubkey == _cachedPersonalProfile?.pubkey ||
+            pubkey == _cachedShopProfile?.pubkey);
+    final List<TownsquareReplyItem> postReplies =
+        (_cachedRepliesByPost[id] ?? const <TownsquareReplyItem>[])
+            .where(
+              (TownsquareReplyItem r) => !_cachedMutedPubkeys
+                  .contains(r.authorPubkey.trim().toLowerCase()),
+            )
+            .toList();
+    final bool isEvent = postKind == TownsquarePostKind.event;
+    String? eventDayBadge;
+    String? eventMeta;
+    if (isEvent) {
+      if (eventStartUnix != null && eventStartUnix > 0) {
+        final DateTime dt = DateTime.fromMillisecondsSinceEpoch(
+          eventStartUnix * 1000,
+          isUtc: true,
+        );
+        const List<String> weekdays = <String>[
+          'MON',
+          'TUE',
+          'WED',
+          'THU',
+          'FRI',
+          'SAT',
+          'SUN',
+        ];
+        eventDayBadge = '${weekdays[(dt.weekday - 1).clamp(0, 6)]} ${dt.day}';
+      }
+      final List<String> parts = <String>[
+        if (eventStartUnix != null && eventStartUnix > 0)
+          formatDmClockTime(eventStartUnix),
+        if (eventTitle != null && eventTitle.isNotEmpty) eventTitle,
+        if (eventLocationLabel != null && eventLocationLabel.isNotEmpty)
+          eventLocationLabel,
+      ];
+      if (parts.isNotEmpty) {
+        eventMeta = parts.join(' · ');
+      }
+    }
+    final List<String> externalMediaUrls = isInternational
+        ? ExternalMediaLinkSanitizer.extractSanitizedUrls(content)
+        : const <String>[];
 
     return TownsquarePostItem(
       id: id,
@@ -2666,14 +2826,242 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         nowUnix: _virtualNowUnixForTest,
       ),
       body: content,
-      repliesCount: 0,
-      repostsCount: 0,
+      repliesCount: postReplies.length,
+      repostsCount: _cachedRepostCounts[id] ?? 0,
       zapsSats: _rustPostZapDeltas[id] ?? 0,
-      discountBadge: isDiscount ? '${discountPct ?? '15'}% OFF · SATS' : null,
-      discountCtaLabel: isDiscount ? 'Pay & Claim' : null,
+      hasPhoto: resolvedImageRefs.isNotEmpty || cachedPhotos.isNotEmpty,
+      imageRefs: List<String>.unmodifiable(resolvedImageRefs),
+      photoBytesList: List<Uint8List>.unmodifiable(cachedPhotos),
+      isPinned: _cachedPinnedPostIds.contains(id),
+      isAnnouncement: isAnnouncement,
+      authorSlot: isShopSlot ? ProfileSlot.shop : ProfileSlot.personal,
+      linkedListingId: linkedListingId,
+      discountExpiresAtUnix: discountExpiresAtUnix,
+      eventStartUnix: eventStartUnix,
+      eventLocationLabel: eventLocationLabel,
+      eventDayBadge: eventDayBadge,
+      eventTitle: eventTitle,
+      eventMeta: eventMeta,
+      rsvpGoingCount: _cachedEventRsvpCounts[id] ?? 0,
+      isGoing: _cachedEventGoingIds.contains(id),
+      isRepostedByMe: _cachedRepostedPostIds.contains(id),
+      isSaved: _cachedSavedPostIds.contains(id),
+      isOwnPost: isOwnPost,
+      externalMediaUrls: externalMediaUrls,
+      discountBadge: isDiscount
+          ? (discountPct != null && discountPct.isNotEmpty
+              ? '$discountPct% OFF · SATS'
+              : 'SHOP DEAL')
+          : null,
+      discountCtaLabel: isDiscount
+          ? (linkedListingId != null ? 'View Deal' : 'View Shop')
+          : null,
       isInternational: isInternational,
       createdAtUnix: createdAtUnix,
       channelScope: channelScope,
+    );
+  }
+
+  /// Hydrates a community Blossom image by canonical SHA-256 into `_listingPhotoCache`
+  /// using Rust authenticated `fetch_blossom_image_file`, validating/sanitizing the
+  /// fetched image and zeroizing transient buffers (`CR Blocking #2`).
+  Future<void> _hydrateBlossomImageToCacheBackground(String sha256) async {
+    if (!isLiveNetworkEnabled ||
+        _disposing ||
+        _disposed ||
+        _handle == nullptr ||
+        _listingPhotoCache.get(sha256) != null ||
+        !_inFlightBlossomHydrations.add(sha256)) {
+      return;
+    }
+    Uint8List? rawBytes;
+    Uint8List? sanitizedBytes;
+    try {
+      final BlossomFetchResultDto fetched = await fetchBlossomImageFile(
+        sha256: sha256,
+        storageClass: 'B-1',
+        blossomUrl: _activeBlossomOriginUrl(),
+      );
+      if (fetched.cachedFilePath.trim().isEmpty || _disposing || _disposed) {
+        return;
+      }
+      final File cachedFile = File(fetched.cachedFilePath);
+      if (!await cachedFile.exists()) return;
+      rawBytes = await cachedFile.readAsBytes();
+      if (rawBytes.isEmpty) return;
+      final PickedProfileImage sanitized = sanitizePickedImageBytes(rawBytes);
+      sanitizedBytes = sanitized.bytes;
+      _listingPhotoCache.putOwnedCopy(sha256, sanitizedBytes);
+    } on Object {
+      // Best-effort offline/network-tolerant hydration; pinned Image.network fallback remains.
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(rawBytes);
+      AppRuntimeFacade.zeroizeByteBuffer(sanitizedBytes);
+      _inFlightBlossomHydrations.remove(sha256);
+    }
+  }
+
+  @visibleForTesting
+  TownsquarePostItem envelopeToPostForTest(
+    Map<String, dynamic> env, {
+    bool isInternational = false,
+  }) =>
+      _envelopeToPost(env, isInternational: isInternational);
+
+  @visibleForTesting
+  PrivateDmMessage parseDmMapForTest(Map<String, dynamic> map) =>
+      _parseDmMap(map);
+
+  void _refreshTownsquareStateFromRust() {
+    if (_disposed || _disposing || _handle == nullptr) return;
+    final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
+      const <String, dynamic>{'command': 'load_townsquare_state'},
+      traceId: 'dart-ffi-ts-state-${_cmdCounter++}',
+    );
+    if (resp['status'] != 'ok') return;
+    final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+    if (dto == null) return;
+
+    if (dto['tourist_can_post_general'] is bool) {
+      _cachedTouristCanPostGeneral = dto['tourist_can_post_general'] as bool;
+    }
+
+    _cachedPinnedPostIds
+      ..clear()
+      ..addAll(_parseStringList(dto['pinned_post_ids']));
+    _cachedSavedPostIds
+      ..clear()
+      ..addAll(_parseStringList(dto['saved_post_ids']));
+    _cachedMutedPubkeys
+      ..clear()
+      ..addAll(
+        _parseStringList(dto['muted_pubkeys'])
+            .map((String s) => s.toLowerCase()),
+      );
+    _cachedHiddenPostIds
+      ..clear()
+      ..addAll(_parseStringList(dto['hidden_post_ids']));
+    _cachedRepostedPostIds
+      ..clear()
+      ..addAll(_parseStringList(dto['reposted_post_ids']));
+
+    _cachedRepostCounts.clear();
+    if (dto['repost_counts'] is Map<dynamic, dynamic>) {
+      (dto['repost_counts'] as Map<dynamic, dynamic>).forEach(
+        (dynamic k, dynamic v) {
+          final String key = k.toString().trim();
+          final int? count = (v as num?)?.toInt();
+          if (key.isNotEmpty && count != null) {
+            _cachedRepostCounts[key] = count;
+          }
+        },
+      );
+    }
+
+    _cachedEventRsvpCounts.clear();
+    _cachedEventGoingIds.clear();
+    final dynamic rawRsvps = dto['event_rsvps'];
+    if (rawRsvps is Map<dynamic, dynamic>) {
+      rawRsvps.forEach((dynamic k, dynamic v) {
+        final String eventId = k.toString().trim();
+        if (eventId.isEmpty) return;
+        if (v is Map<dynamic, dynamic>) {
+          final int count = (v['going_count'] as num?)?.toInt() ??
+              (v['count'] as num?)?.toInt() ??
+              0;
+          _cachedEventRsvpCounts[eventId] = count;
+          if ((v['is_going'] as bool?) == true ||
+              (v['going'] as bool?) == true) {
+            _cachedEventGoingIds.add(eventId);
+          }
+        } else if (v is num) {
+          _cachedEventRsvpCounts[eventId] = v.toInt();
+        }
+      });
+    }
+
+    _cachedRepliesByPost.clear();
+    final dynamic rawReplies = dto['replies'];
+    if (rawReplies is Map<dynamic, dynamic>) {
+      rawReplies.forEach((dynamic k, dynamic v) {
+        final String rootId = k.toString().trim();
+        if (rootId.isEmpty || v is! List<dynamic>) return;
+        final List<TownsquareReplyItem> parsed = <TownsquareReplyItem>[];
+        for (final dynamic item in v) {
+          final Map<String, dynamic>? m = _tryDecodeJsonMap(item);
+          if (m != null) {
+            parsed.add(_parseReplyMap(m, fallbackRootId: rootId));
+          }
+        }
+        _cachedRepliesByPost[rootId] = parsed;
+      });
+    } else if (rawReplies is List<dynamic>) {
+      for (final dynamic item in rawReplies) {
+        final Map<String, dynamic>? m = _tryDecodeJsonMap(item);
+        if (m == null) continue;
+        final TownsquareReplyItem reply = _parseReplyMap(m);
+        if (reply.rootPostId.isNotEmpty) {
+          _cachedRepliesByPost
+              .putIfAbsent(reply.rootPostId, () => <TownsquareReplyItem>[])
+              .add(reply);
+        }
+      }
+    }
+  }
+
+  static List<String> _parseStringList(dynamic raw) {
+    if (raw is! List<dynamic>) return const <String>[];
+    final List<String> out = <String>[];
+    for (final dynamic item in raw) {
+      final String s = (item ?? '').toString().trim();
+      if (s.isNotEmpty) out.add(s);
+    }
+    return out;
+  }
+
+  TownsquareReplyItem _parseReplyMap(
+    Map<String, dynamic> map, {
+    String fallbackRootId = '',
+  }) {
+    final String id = _nonEmptyString(map['id']) ?? 'reply_ffi_${_cmdCounter++}';
+    final String rootPostId =
+        _nonEmptyString(map['root_post_id']) ?? fallbackRootId;
+    final String pubkey = _nonEmptyString(map['author_pubkey']) ??
+        _nonEmptyString(map['pubkey']) ??
+        '';
+    final int createdAt = (map['created_at_unix'] as num?)?.toInt() ??
+        (map['created_at'] as num?)?.toInt() ??
+        0;
+    final String body = (map['body'] ?? map['content'] ?? '').toString();
+    final UserProfileModel? known = pubkey.isNotEmpty
+        ? (_cachedSyncedProfiles[pubkey] ??
+            (_cachedPersonalProfile?.pubkey == pubkey
+                ? _cachedPersonalProfile
+                : (_cachedShopProfile?.pubkey == pubkey
+                    ? _cachedShopProfile
+                    : null)))
+        : null;
+    final String authorName = _nonEmptyString(map['author_name']) ??
+        known?.displayName ??
+        (pubkey.length >= 8 ? 'Member ${pubkey.substring(0, 8)}…' : 'Member');
+    final bool isOwn = pubkey.isNotEmpty &&
+        (pubkey == _provisionedPubkey ||
+            pubkey == _provisionedShopPubkey ||
+            pubkey == _cachedPersonalProfile?.pubkey ||
+            pubkey == _cachedShopProfile?.pubkey);
+    return TownsquareReplyItem(
+      id: id,
+      rootPostId: rootPostId,
+      authorPubkey: pubkey,
+      authorName: authorName,
+      authorInitials: _deriveInitials(authorName, pubkey),
+      authorPictureUrl:
+          _nonEmptyString(map['author_picture_url']) ?? known?.pictureUrl,
+      body: body,
+      timestampLabel: _nonEmptyString(map['timestamp_label']) ??
+          formatFeedTimestamp(createdAt, nowUnix: _virtualNowUnixForTest),
+      createdAtUnix: createdAt,
+      isOwnReply: isOwn,
     );
   }
 
@@ -2684,10 +3072,31 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     String channelH = 'general',
     required String content,
     int? discountPercent,
+    TownsquarePostKind? postKind,
+    ProfileSlot? authorSlot,
+    List<Uint8List>? photoBytesList,
+    List<String>? imageRefs,
+    String? linkedListingId,
+    int? discountExpiresAtUnix,
+    String? eventTitle,
+    int? eventStartUnix,
+    String? eventLocationLabel,
+    bool pinAnnouncement = false,
+    String? replyToPostId,
+    String? replyToAuthorPubkey,
   }) {
     _ensureOpen();
     _guardNoNul(channelH, 'channelH');
     _guardNoNul(content, 'content');
+    if (linkedListingId != null) _guardNoNul(linkedListingId, 'linkedListingId');
+    if (eventTitle != null) _guardNoNul(eventTitle, 'eventTitle');
+    if (eventLocationLabel != null) {
+      _guardNoNul(eventLocationLabel, 'eventLocationLabel');
+    }
+    if (replyToPostId != null) _guardNoNul(replyToPostId, 'replyToPostId');
+    if (replyToAuthorPubkey != null) {
+      _guardNoNul(replyToAuthorPubkey, 'replyToAuthorPubkey');
+    }
     final String traceId = 'dart-ffi-pub-post-${_cmdCounter++}';
     if (scope == TownsquareScope.dms) {
       return TownsquarePublishResult(
@@ -2697,48 +3106,144 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
-    final String scopeWire = _scopeToWire(scope);
-    final String originWire = _scopeToWire(originScope ?? scope);
-    final Map<String, dynamic> resp = _lib.dispatch(
-      _handle,
-      <String, dynamic>{
+
+    final List<({String digest, Uint8List bytes, String mimeType})> stagedPhotos =
+        <({String digest, Uint8List bytes, String mimeType})>[];
+    final List<String> finalImageRefs = <String>[];
+
+    try {
+      if (photoBytesList != null && photoBytesList.isNotEmpty) {
+        for (final Uint8List rawPhoto in photoBytesList.take(4)) {
+          try {
+            final PickedProfileImage sanitized =
+                sanitizePickedImageBytes(rawPhoto);
+            final Uint8List sanitizedBytes = sanitized.bytes;
+            final String digest = sha256Hex(sanitizedBytes);
+            stagedPhotos.add((
+              digest: digest,
+              bytes: sanitizedBytes,
+              mimeType: sanitized.mimeType,
+            ));
+            finalImageRefs.add('blossom://$digest');
+          } on ImageValidationException catch (e) {
+            return TownsquarePublishResult(
+              success: false,
+              errorCode: e.errorCode,
+              message: e.message,
+              traceId: traceId,
+            );
+          } on FormatException catch (e) {
+            return TownsquarePublishResult(
+              success: false,
+              errorCode: 'IMAGE_FORMAT_UNSUPPORTED',
+              message: e.message,
+              traceId: traceId,
+            );
+          }
+        }
+      }
+      if (imageRefs != null) {
+        for (final String rawRef in imageRefs) {
+          _guardNoNul(rawRef, 'imageRefs');
+          final String cleanRef = rawRef.trim();
+          if (cleanRef.isNotEmpty &&
+              !finalImageRefs.contains(cleanRef) &&
+              finalImageRefs.length < 4) {
+            finalImageRefs.add(cleanRef);
+          }
+        }
+      }
+
+      final String scopeWire = _scopeToWire(scope);
+      final String originWire = _scopeToWire(originScope ?? scope);
+      final Map<String, dynamic> cmd = <String, dynamic>{
         'command': 'publish_townsquare_post',
         'scope': scopeWire,
         'origin_scope': originWire,
         'channel_h': channelH,
         'content': content,
         'discount_percent': discountPercent,
-      },
-      traceId,
-    );
-    if (resp['status'] == 'ok') {
-      final String rawJson = resp['message'] as String;
-      final Map<String, dynamic> env =
-          jsonDecode(rawJson) as Map<String, dynamic>;
-      final TownsquarePostItem post = _envelopeToPost(
-        env,
-        isInternational: scope == TownsquareScope.international,
-      );
+        if (postKind != null && postKind != TownsquarePostKind.article)
+          'post_kind': postKind.name,
+        if (authorSlot != null) 'author_slot': authorSlot.wireName,
+        if (finalImageRefs.isNotEmpty) 'image_refs': finalImageRefs,
+        if (linkedListingId != null && linkedListingId.trim().isNotEmpty)
+          'linked_listing_id': linkedListingId.trim(),
+        if (discountExpiresAtUnix != null)
+          'discount_expires_at_unix': discountExpiresAtUnix,
+        if (eventTitle != null && eventTitle.trim().isNotEmpty)
+          'event_title': eventTitle.trim(),
+        if (eventStartUnix != null) 'event_start_unix': eventStartUnix,
+        if (eventLocationLabel != null && eventLocationLabel.trim().isNotEmpty)
+          'event_location_label': eventLocationLabel.trim(),
+        if (pinAnnouncement) 'pin_announcement': true,
+        if (replyToPostId != null && replyToPostId.trim().isNotEmpty)
+          'reply_to_post_id': replyToPostId.trim(),
+        if (replyToAuthorPubkey != null &&
+            replyToAuthorPubkey.trim().isNotEmpty)
+          'reply_to_author_pubkey': replyToAuthorPubkey.trim(),
+      };
+
+      final Map<String, dynamic> resp = _lib.dispatch(_handle, cmd, traceId);
+      if (resp['status'] == 'ok') {
+        for (final ({String digest, Uint8List bytes, String mimeType}) photo
+            in stagedPhotos) {
+          _listingPhotoCache.putOwnedCopy(photo.digest, photo.bytes);
+          if (isLiveNetworkEnabled && _storageRootDir != null) {
+            final Uint8List uploadCopy = Uint8List.fromList(photo.bytes);
+            _uploadListingPhotoToBlossomBackground(
+              bytes: uploadCopy,
+              mimeType: photo.mimeType,
+            ).ignore();
+          }
+        }
+        final String rawJson = resp['message'] as String;
+        final Map<String, dynamic>? env = _tryDecodeJsonMap(rawJson);
+        if (replyToPostId == null &&
+            pinAnnouncement &&
+            env != null &&
+            env['id'] is String) {
+          final String pinnedId = env['id'] as String;
+          final List<String> updatedPins = <String>[
+            pinnedId,
+            ..._cachedPinnedPostIds.where((String id) => id != pinnedId),
+          ];
+          _cachedPinnedPostIds
+            ..clear()
+            ..addAll(updatedPins.take(2));
+        }
+        final TownsquarePostItem? post = env != null && env['id'] is String
+            ? _envelopeToPost(
+                env,
+                isInternational: scope == TownsquareScope.international,
+              )
+            : null;
+        return TownsquarePublishResult(
+          success: true,
+          post: post,
+          rawEventJson: rawJson,
+          message: 'Signed & published via Rust BIP-340 Schnorr.',
+          traceId: traceId,
+        );
+      }
+      final ({
+        String code,
+        String message,
+        String? traceId,
+        String? pendingConfirmTargetSha256,
+      }) err = _extractError(resp);
       return TownsquarePublishResult(
-        success: true,
-        post: post,
-        rawEventJson: rawJson,
-        message: 'Signed & published via Rust BIP-340 Schnorr.',
-        traceId: traceId,
+        success: false,
+        errorCode: err.code,
+        message: err.message,
+        traceId: err.traceId ?? traceId,
       );
+    } finally {
+      for (final ({String digest, Uint8List bytes, String mimeType}) photo
+          in stagedPhotos) {
+        AppRuntimeFacade.zeroizeByteBuffer(photo.bytes);
+      }
     }
-    final ({
-      String code,
-      String message,
-      String? traceId,
-      String? pendingConfirmTargetSha256,
-    }) err = _extractError(resp);
-    return TownsquarePublishResult(
-      success: false,
-      errorCode: err.code,
-      message: err.message,
-      traceId: err.traceId ?? traceId,
-    );
   }
 
   static String _deriveInitials(String displayName, String pubkey) {
@@ -2785,6 +3290,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         // Proceed with feed loading if profile state is not yet initialized.
       }
     }
+    _refreshTownsquareStateFromRust();
     final List<Map<String, dynamic>> liveRaw = loadLiveTownsquareEvents(scope);
     final List<TownsquarePostItem> livePosts = liveRaw.reversed
         .where(_isDisplayableTownsquareEvent)
@@ -2794,6 +3300,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             isInternational: scope == TownsquareScope.international,
           ),
         )
+        .where(
+          (TownsquarePostItem p) =>
+              !_cachedHiddenPostIds.contains(p.id) &&
+              (p.authorPubkey == null ||
+                  !_cachedMutedPubkeys
+                      .contains(p.authorPubkey!.trim().toLowerCase())),
+        )
         .toList();
     if (isLiveCommunityMode) {
       return List<TownsquarePostItem>.unmodifiable(livePosts);
@@ -2802,11 +3315,818 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         livePosts.map((TownsquarePostItem p) => p.id).toSet();
     final List<TownsquarePostItem> fallback = _contentDelegate
         .loadTownsquareFeed(scope: scope)
-        .where((TownsquarePostItem p) => !liveIds.contains(p.id))
+        .where(
+          (TownsquarePostItem p) =>
+              !liveIds.contains(p.id) &&
+              !_cachedHiddenPostIds.contains(p.id) &&
+              (p.authorPubkey == null ||
+                  !_cachedMutedPubkeys
+                      .contains(p.authorPubkey!.trim().toLowerCase())),
+        )
         .toList();
     return List<TownsquarePostItem>.unmodifiable(
       <TownsquarePostItem>[...livePosts, ...fallback],
     );
+  }
+
+  @override
+  List<TownsquareReplyItem> loadTownsquareReplies(String postId) {
+    _ensureOpen();
+    _guardNoNul(postId, 'postId');
+    _refreshTownsquareStateFromRust();
+    final List<TownsquareReplyItem> live =
+        _cachedRepliesByPost[postId.trim()] ?? const <TownsquareReplyItem>[];
+    final List<TownsquareReplyItem> filteredLive = live
+        .where(
+          (TownsquareReplyItem r) =>
+              !_cachedMutedPubkeys.contains(r.authorPubkey.trim().toLowerCase()),
+        )
+        .toList();
+    if (filteredLive.isNotEmpty || isLiveCommunityMode) {
+      return List<TownsquareReplyItem>.unmodifiable(filteredLive);
+    }
+    return _contentDelegate.loadTownsquareReplies(postId);
+  }
+
+  @override
+  TownsquarePublishResult replyToTownsquarePost({
+    required String rootPostId,
+    required TownsquareScope scope,
+    required String content,
+    String? rootAuthorPubkey,
+  }) {
+    return publishTownsquarePost(
+      scope: scope,
+      originScope: scope,
+      content: content,
+      replyToPostId: rootPostId,
+      replyToAuthorPubkey: rootAuthorPubkey,
+    );
+  }
+
+  @override
+  TownsquareActionResult repostTownsquarePost({
+    required String postId,
+    required TownsquareScope scope,
+  }) {
+    _ensureOpen();
+    _guardNoNul(postId, 'postId');
+    final String traceId = 'dart-ffi-ts-repost-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'repost_townsquare_post',
+        'post_id': postId,
+        'scope': _scopeToWire(scope),
+        'origin_scope': _scopeToWire(scope),
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final int? count = (dto?['count'] as num?)?.toInt() ??
+          (dto?['reposts_count'] as num?)?.toInt();
+      final bool active = (dto?['reposted'] as bool?) ??
+          (dto?['active'] as bool?) ??
+          true;
+      if (active) {
+        _cachedRepostedPostIds.add(postId);
+      } else {
+        _cachedRepostedPostIds.remove(postId);
+      }
+      if (count != null) {
+        _cachedRepostCounts[postId] = count;
+      }
+      return TownsquareActionResult(
+        success: true,
+        message: active ? 'Reposted.' : 'Repost removed.',
+        count: count,
+        active: active,
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return TownsquareActionResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  TownsquareActionResult toggleEventRsvp({
+    required String eventPostId,
+    required bool going,
+  }) {
+    _ensureOpen();
+    _guardNoNul(eventPostId, 'eventPostId');
+    final String traceId = 'dart-ffi-ts-rsvp-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'rsvp_townsquare_event',
+        'event_post_id': eventPostId,
+        'status': going ? 'accepted' : 'declined',
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final int? count = (dto?['going_count'] as num?)?.toInt() ??
+          (dto?['count'] as num?)?.toInt();
+      if (going) {
+        _cachedEventGoingIds.add(eventPostId);
+      } else {
+        _cachedEventGoingIds.remove(eventPostId);
+      }
+      if (count != null) {
+        _cachedEventRsvpCounts[eventPostId] = count;
+      }
+      return TownsquareActionResult(
+        success: true,
+        message: going ? 'Marked as Going.' : 'RSVP cancelled.',
+        count: count,
+        active: going,
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return TownsquareActionResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  bool toggleSaveTownsquarePost({
+    required String postId,
+    required bool saved,
+  }) {
+    _ensureOpen();
+    _guardNoNul(postId, 'postId');
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'toggle_save_townsquare_post',
+        'post_id': postId,
+        'saved': saved,
+      },
+      'dart-ffi-ts-save-${_cmdCounter++}',
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null && dto['saved_post_ids'] is List<dynamic>) {
+        _cachedSavedPostIds
+          ..clear()
+          ..addAll(_parseStringList(dto['saved_post_ids']));
+      } else if (saved) {
+        _cachedSavedPostIds.add(postId);
+      } else {
+        _cachedSavedPostIds.remove(postId);
+      }
+      if (!isLiveCommunityMode) {
+        _contentDelegate.toggleSaveTownsquarePost(postId: postId, saved: saved);
+      }
+      return saved;
+    }
+    if (!isLiveCommunityMode) {
+      if (saved) {
+        _cachedSavedPostIds.add(postId);
+      } else {
+        _cachedSavedPostIds.remove(postId);
+      }
+      _contentDelegate.toggleSaveTownsquarePost(postId: postId, saved: saved);
+      return saved;
+    }
+    return _cachedSavedPostIds.contains(postId);
+  }
+
+  @override
+  Set<String> loadSavedTownsquarePostIds() {
+    _ensureOpen();
+    _refreshTownsquareStateFromRust();
+    if (isLiveCommunityMode) {
+      return Set<String>.unmodifiable(_cachedSavedPostIds);
+    }
+    return Set<String>.unmodifiable(<String>{
+      ..._cachedSavedPostIds,
+      ..._contentDelegate.loadSavedTownsquarePostIds(),
+    });
+  }
+
+  @override
+  TownsquareActionResult deleteTownsquarePost({
+    required String postId,
+    required TownsquareScope scope,
+  }) {
+    _ensureOpen();
+    _guardNoNul(postId, 'postId');
+    final String traceId = 'dart-ffi-ts-del-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'delete_townsquare_post',
+        'post_id': postId,
+        'scope': _scopeToWire(scope),
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      _cachedSavedPostIds.remove(postId);
+      _cachedPinnedPostIds.remove(postId);
+      return TownsquareActionResult(
+        success: true,
+        message: scope == TownsquareScope.international
+            ? 'Deletion request sent to public relays.'
+            : 'Post deleted from Townsquare.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return TownsquareActionResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  TownsquareActionResult moderateTownsquarePost({
+    required String postId,
+    required String action,
+    String? reason,
+  }) {
+    _ensureOpen();
+    _guardNoNul(postId, 'postId');
+    _guardNoNul(action, 'action');
+    if (reason != null) _guardNoNul(reason, 'reason');
+    final String traceId = 'dart-ffi-ts-mod-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'moderate_townsquare_post',
+        'post_id': postId,
+        'action': action,
+        if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final String act = action.trim().toLowerCase();
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null && dto['pinned_post_ids'] is List<dynamic>) {
+        _cachedPinnedPostIds
+          ..clear()
+          ..addAll(_parseStringList(dto['pinned_post_ids']));
+      } else if (act == 'pin') {
+        _cachedPinnedPostIds.add(postId);
+      } else if (act == 'unpin' || act == 'hide') {
+        _cachedPinnedPostIds.remove(postId);
+      }
+      if (dto != null && dto['hidden_post_ids'] is List<dynamic>) {
+        _cachedHiddenPostIds
+          ..clear()
+          ..addAll(_parseStringList(dto['hidden_post_ids']));
+      } else if (act == 'hide') {
+        _cachedHiddenPostIds.add(postId);
+      }
+      return TownsquareActionResult(
+        success: true,
+        message: 'Moderation action applied.',
+        active: act != 'unpin',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return TownsquareActionResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  bool toggleMutePubkey({
+    required String pubkey,
+    required bool muted,
+  }) {
+    _ensureOpen();
+    _guardNoNul(pubkey, 'pubkey');
+    final String clean = pubkey.trim().toLowerCase();
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'toggle_mute_pubkey',
+        'pubkey': clean,
+        'muted': muted,
+      },
+      'dart-ffi-ts-mute-${_cmdCounter++}',
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null && dto['muted_pubkeys'] is List<dynamic>) {
+        _cachedMutedPubkeys
+          ..clear()
+          ..addAll(
+            _parseStringList(dto['muted_pubkeys'])
+                .map((String s) => s.toLowerCase()),
+          );
+      } else if (muted) {
+        _cachedMutedPubkeys.add(clean);
+      } else {
+        _cachedMutedPubkeys.remove(clean);
+      }
+      if (!isLiveCommunityMode) {
+        _contentDelegate.toggleMutePubkey(pubkey: clean, muted: muted);
+      }
+      return muted;
+    }
+    return _cachedMutedPubkeys.contains(clean);
+  }
+
+  @override
+  Set<String> loadMutedPubkeys() {
+    _ensureOpen();
+    _refreshTownsquareStateFromRust();
+    if (isLiveCommunityMode) {
+      return Set<String>.unmodifiable(_cachedMutedPubkeys);
+    }
+    return Set<String>.unmodifiable(<String>{
+      ..._cachedMutedPubkeys,
+      ..._contentDelegate.loadMutedPubkeys(),
+    });
+  }
+
+  @override
+  bool get touristCanPostGeneral => _cachedTouristCanPostGeneral;
+
+  @override
+  bool get isActiveMemberTourist {
+    final List<String> roles = loadActiveMemberRoles()
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toList();
+    return roles.isNotEmpty && roles.every((String r) => r == 'tourist');
+  }
+
+  @override
+  bool get isActiveMemberSteward => loadActiveMemberRoles().any((String r) {
+        final String norm = r.trim().toLowerCase();
+        return norm == 'owner' || norm == 'board_admin' || norm == 'moderator';
+      });
+
+  @override
+  bool get canPublishAnnouncements => loadActiveMemberRoles().any((String r) {
+        final String norm = r.trim().toLowerCase();
+        return norm == 'owner' ||
+            norm == 'board_admin' ||
+            norm == 'moderator' ||
+            norm == 'educator';
+      });
+
+  @override
+  bool get canPublishMerchantDeals => loadActiveMemberRoles().any((String r) {
+        final String norm = r.trim().toLowerCase();
+        return norm == 'verified_merchant' ||
+            norm == 'shop_manager' ||
+            norm == 'owner' ||
+            norm == 'board_admin';
+      });
+
+  ChatGroupModel _parseChatGroupMap(Map<String, dynamic> m) {
+    final String id = _nonEmptyString(m['id']) ?? 'grp_ffi_${_cmdCounter++}';
+    final List<String> members = _parseStringList(m['member_pubkeys']);
+    return ChatGroupModel(
+      id: id,
+      name: (m['name'] ?? 'Group').toString(),
+      kind: ChatGroupKind.fromWire(m['kind']),
+      visibility: ChatGroupVisibility.fromWire(m['visibility']),
+      description: (m['description'] ?? '').toString(),
+      channelSlug: _nonEmptyString(m['channel_slug']),
+      memberPubkeys: List<String>.unmodifiable(members),
+      memberCount: (m['member_count'] as num?)?.toInt() ?? members.length,
+      creatorPubkey: _nonEmptyString(m['creator_pubkey']),
+      isJoined: (m['is_joined'] as bool?) ?? false,
+      isArchived: (m['is_archived'] as bool?) ?? false,
+      canWrite: (m['can_write'] as bool?) ?? true,
+      canModerate: (m['can_moderate'] as bool?) ?? false,
+      unreadCount: (m['unread_count'] as num?)?.toInt() ?? 0,
+      lastMessagePreview: _nonEmptyString(m['last_message_preview']),
+      lastMessageUnix: (m['last_message_unix'] as num?)?.toInt(),
+    );
+  }
+
+  GroupChatMessageModel _parseGroupMessageMap(
+    Map<String, dynamic> m, {
+    String fallbackGroupId = '',
+  }) {
+    final String id = _nonEmptyString(m['id']) ?? 'gmsg_ffi_${_cmdCounter++}';
+    final String groupId = _nonEmptyString(m['group_id']) ?? fallbackGroupId;
+    final String senderPk = _nonEmptyString(m['sender_pubkey']) ?? '';
+    final String senderName = _nonEmptyString(m['sender_name']) ??
+        _cachedSyncedProfiles[senderPk]?.displayName ??
+        (senderPk.length >= 8 ? 'Member ${senderPk.substring(0, 8)}…' : 'Member');
+    final int createdAt = (m['created_at_unix'] as num?)?.toInt() ??
+        (m['created_at'] as num?)?.toInt() ??
+        0;
+    final bool isOutgoing = (m['is_outgoing'] as bool?) ??
+        (senderPk.isNotEmpty &&
+            (senderPk == _provisionedPubkey ||
+                senderPk == _cachedPersonalProfile?.pubkey));
+    return GroupChatMessageModel(
+      id: id,
+      groupId: groupId,
+      senderPubkey: senderPk,
+      senderName: senderName,
+      senderInitials: _deriveInitials(senderName, senderPk),
+      body: (m['body'] ?? m['content'] ?? '').toString(),
+      timestampLabel: _nonEmptyString(m['timestamp_label']) ??
+          (createdAt > 0 ? formatDmClockTime(createdAt) : 'Now'),
+      createdAtUnix: createdAt,
+      isOutgoing: isOutgoing,
+      protocolLabel: _nonEmptyString(m['protocol_label']) ?? 'Community Group',
+    );
+  }
+
+  @override
+  List<ChatGroupModel> loadChatGroups() {
+    _ensureOpen();
+    final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
+      const <String, dynamic>{'command': 'load_chat_groups'},
+      traceId: 'dart-ffi-chat-groups-${_cmdCounter++}',
+    );
+    final List<ChatGroupModel> live = <ChatGroupModel>[];
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      _syncRustUnreadFromDto(dto);
+      final dynamic rawList = dto?['groups'] ??
+          (resp['groups'] is List<dynamic> ? resp['groups'] : null);
+      if (rawList is List<dynamic>) {
+        for (final dynamic item in rawList) {
+          final Map<String, dynamic>? m = _tryDecodeJsonMap(item);
+          if (m != null) {
+            final ChatGroupModel grp = _parseChatGroupMap(m);
+            if (!grp.isArchived) {
+              live.add(grp);
+            }
+          }
+        }
+      }
+    }
+    if (isActiveMemberTourist) {
+      // Unread counts (1-on-1 DMs) synced above; Tourists strictly see 0 groups!
+      return const <ChatGroupModel>[];
+    }
+    if (live.isNotEmpty || isLiveCommunityMode) {
+      return List<ChatGroupModel>.unmodifiable(live);
+    }
+    return _contentDelegate.loadChatGroups();
+  }
+
+  @override
+  ChatGroupOperationResult createChatGroup({
+    required String name,
+    required ChatGroupKind kind,
+    ChatGroupVisibility visibility = ChatGroupVisibility.openCommunity,
+    String description = '',
+    List<String> memberPubkeys = const <String>[],
+    String? slug,
+  }) {
+    _ensureOpen();
+    _guardNoNul(name, 'name');
+    _guardNoNul(description, 'description');
+    if (slug != null) _guardNoNul(slug, 'slug');
+    for (final String pk in memberPubkeys) {
+      _guardNoNul(pk, 'memberPubkeys');
+    }
+    final String traceId = 'dart-ffi-grp-create-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'create_chat_group',
+        'name': name,
+        'kind': kind.wireName,
+        'visibility': visibility.wireName,
+        'description': description,
+        'member_pubkeys': memberPubkeys,
+        if (slug != null && slug.trim().isNotEmpty) 'slug': slug.trim(),
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final ChatGroupModel? grp =
+          dto != null ? _parseChatGroupMap(dto) : null;
+      return ChatGroupOperationResult(
+        success: true,
+        group: grp,
+        message: 'Group created.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return ChatGroupOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  ChatGroupOperationResult joinOrLeaveChatGroup({
+    required String groupId,
+    required bool join,
+  }) {
+    _ensureOpen();
+    _guardNoNul(groupId, 'groupId');
+    final String traceId = 'dart-ffi-grp-join-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'join_or_leave_chat_group',
+        'group_id': groupId,
+        'join': join,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final ChatGroupModel? grp =
+          dto != null ? _parseChatGroupMap(dto) : null;
+      return ChatGroupOperationResult(
+        success: true,
+        group: grp,
+        message: join ? 'Joined group.' : 'Left group.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return ChatGroupOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  List<GroupChatMessageModel> loadGroupChatMessages(String groupId) {
+    _ensureOpen();
+    _guardNoNul(groupId, 'groupId');
+    if (isActiveMemberTourist) {
+      return const <GroupChatMessageModel>[];
+    }
+    final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
+      <String, dynamic>{
+        'command': 'load_group_chat_messages',
+        'group_id': groupId,
+      },
+      traceId: 'dart-ffi-grp-msgs-${_cmdCounter++}',
+    );
+    final List<GroupChatMessageModel> live = <GroupChatMessageModel>[];
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final dynamic rawList = dto?['messages'] ??
+          (resp['messages'] is List<dynamic> ? resp['messages'] : null);
+      if (rawList is List<dynamic>) {
+        for (final dynamic item in rawList) {
+          final Map<String, dynamic>? m = _tryDecodeJsonMap(item);
+          if (m != null) {
+            final GroupChatMessageModel msg =
+                _parseGroupMessageMap(m, fallbackGroupId: groupId);
+            if (!_cachedMutedPubkeys
+                .contains(msg.senderPubkey.trim().toLowerCase())) {
+              live.add(msg);
+            }
+          }
+        }
+      }
+    }
+    if (live.isNotEmpty || isLiveCommunityMode) {
+      return List<GroupChatMessageModel>.unmodifiable(live);
+    }
+    return _contentDelegate.loadGroupChatMessages(groupId);
+  }
+
+  @override
+  GroupMessageOperationResult sendGroupChatMessage({
+    required String groupId,
+    required String content,
+  }) {
+    _ensureOpen();
+    _guardNoNul(groupId, 'groupId');
+    _guardNoNul(content, 'content');
+    final String traceId = 'dart-ffi-grp-send-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'send_group_chat_message',
+        'group_id': groupId,
+        'content': content,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final GroupChatMessageModel? msg = dto != null
+          ? _parseGroupMessageMap(dto, fallbackGroupId: groupId)
+          : null;
+      return GroupMessageOperationResult(
+        success: true,
+        chatMessage: msg,
+        message: 'Message sent.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return GroupMessageOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  ChatGroupOperationResult archiveChatGroup({
+    required String groupId,
+    required String reason,
+  }) {
+    _ensureOpen();
+    _guardNoNul(groupId, 'groupId');
+    _guardNoNul(reason, 'reason');
+    final String traceId = 'dart-ffi-grp-archive-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'archive_chat_group',
+        'group_id': groupId,
+        'reason': reason,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final ChatGroupModel? grp =
+          dto != null ? _parseChatGroupMap(dto) : null;
+      return ChatGroupOperationResult(
+        success: true,
+        group: grp,
+        message: 'Community group archived.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return ChatGroupOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  void _syncRustUnreadFromDto(Map<String, dynamic>? dto) {
+    if (dto == null) return;
+    if (dto['unread_counts'] is Map<dynamic, dynamic>) {
+      _cachedRustUnreadCounts.clear();
+      (dto['unread_counts'] as Map<dynamic, dynamic>).forEach(
+        (dynamic k, dynamic v) {
+          final String key = k.toString().trim();
+          final int? count = (v as num?)?.toInt();
+          if (key.isNotEmpty && count != null && count >= 0) {
+            _cachedRustUnreadCounts[key] = count;
+          }
+        },
+      );
+    }
+    if (dto['total_unread'] is num) {
+      _cachedRustTotalUnread = (dto['total_unread'] as num).toInt();
+    }
+  }
+
+  @override
+  void markChatThreadRead(String threadId) {
+    _ensureOpen();
+    _guardNoNul(threadId, 'threadId');
+    final String clean = threadId.trim();
+    if (clean.isEmpty) return;
+    final int now = _virtualNowUnixForTest ??
+        (DateTime.now().millisecondsSinceEpoch ~/ 1000);
+    _cachedChatReadUnixByThread[clean] = now;
+    for (final PrivateDmMessage dm in _cachedPrivateDms) {
+      if (dm.peerPubkey == clean && !dm.isOutgoing) {
+        _cachedReadDmIds.add(dm.id);
+      }
+    }
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'mark_chat_read',
+        'thread_id': clean,
+      },
+      'dart-ffi-chat-read-${_cmdCounter++}',
+    );
+    if (resp['status'] == 'ok') {
+      _syncRustUnreadFromDto(_tryDecodeJsonMap(resp['message']));
+    } else {
+      _cachedRustUnreadCounts.remove(clean);
+    }
+    if (!isLiveCommunityMode) {
+      _contentDelegate.markChatThreadRead(clean);
+    }
+  }
+
+  @override
+  int getUnreadCountForThread(String threadId) {
+    final String clean = threadId.trim();
+    if (clean.isEmpty) return 0;
+    if (_cachedRustUnreadCounts.containsKey(clean)) {
+      return _cachedRustUnreadCounts[clean] ?? 0;
+    }
+    if (_cachedRustTotalUnread != null && isLiveCommunityMode) {
+      return 0;
+    }
+    final int readCutoff = _cachedChatReadUnixByThread[clean] ?? -1;
+    final int localDmUnread = _cachedPrivateDms.where((PrivateDmMessage dm) {
+      if (dm.peerPubkey != clean || dm.isOutgoing) return false;
+      if (_cachedReadDmIds.contains(dm.id)) return false;
+      final int ts = dm.createdAtUnix ?? 0;
+      return readCutoff < 0 || ts > readCutoff;
+    }).length;
+    if (localDmUnread > 0 || isLiveCommunityMode) {
+      return localDmUnread;
+    }
+    return _contentDelegate.getUnreadCountForThread(clean);
+  }
+
+  @override
+  int get totalUnreadChatsCount {
+    final List<ChatGroupModel> groups =
+        _disposed || _disposing ? const <ChatGroupModel>[] : loadChatGroups();
+    if (_cachedRustTotalUnread != null &&
+        (isLiveCommunityMode || _cachedRustTotalUnread! > 0)) {
+      return _cachedRustTotalUnread!;
+    }
+    final List<PrivateDmMessage> dms =
+        _disposed || _disposing ? const <PrivateDmMessage>[] : loadPrivateDms();
+    int total = dms.where((PrivateDmMessage dm) {
+      if (dm.isOutgoing || _cachedReadDmIds.contains(dm.id)) return false;
+      final int readCutoff = _cachedChatReadUnixByThread[dm.peerPubkey] ?? -1;
+      final int ts = dm.createdAtUnix ?? 0;
+      return readCutoff < 0 || ts > readCutoff;
+    }).length;
+    for (final ChatGroupModel grp in groups) {
+      if (grp.isJoined && !grp.isArchived) {
+        total += grp.unreadCount;
+      }
+    }
+    return total;
   }
 
   @override
@@ -3769,8 +5089,21 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
   @override
   List<String> loadActiveMemberRoles() {
-    final String role =
-        _normalizeClassroomRoleWire(_cachedActiveCommunityRole ?? 'neighbor');
+    if (_cachedActiveCommunityRole == null &&
+        !_disposing &&
+        !_disposed &&
+        _handle != nullptr) {
+      try {
+        _refreshProfileStateFromRust();
+      } on Object {
+        // Fail closed to least-privilege Tourist below if state cannot be loaded.
+      }
+    }
+    final String? rawRole = _cachedActiveCommunityRole?.trim();
+    if (rawRole == null || rawRole.isEmpty) {
+      return const <String>['tourist'];
+    }
+    final String role = _normalizeClassroomRoleWire(rawRole);
     return <String>[role];
   }
 
@@ -4676,10 +6009,43 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _nonEmptyString(map['dm_id']) ??
         _nonEmptyString(map['event_id']) ??
         'dm_rust_${_cmdCounter++}';
-    final String peerPubkey = _nonEmptyString(map['peer_pubkey']) ??
-        _nonEmptyString(map['recipient_pubkey']) ??
-        _nonEmptyString(map['sender_pubkey']) ??
-        '';
+    final String senderPubkey = _nonEmptyString(map['sender_pubkey']) ?? '';
+    final String recipientPubkey =
+        _nonEmptyString(map['recipient_pubkey']) ?? '';
+    final String direction =
+        (map['direction'] ?? '').toString().trim().toLowerCase();
+    final Set<String> ownPubkeys = <String>{
+      if (_provisionedPubkey != null && _provisionedPubkey!.trim().isNotEmpty)
+        _provisionedPubkey!.trim().toLowerCase(),
+      if (_cachedPersonalProfile?.pubkey.trim().isNotEmpty == true)
+        _cachedPersonalProfile!.pubkey.trim().toLowerCase(),
+      if (_provisionedShopPubkey != null &&
+          _provisionedShopPubkey!.trim().isNotEmpty)
+        _provisionedShopPubkey!.trim().toLowerCase(),
+      if (_cachedShopProfile?.pubkey.trim().isNotEmpty == true)
+        _cachedShopProfile!.pubkey.trim().toLowerCase(),
+    };
+    final bool isOutgoing;
+    if (map['is_outgoing'] is bool) {
+      isOutgoing = map['is_outgoing'] as bool;
+    } else if (direction == 'outgoing' ||
+        direction == 'outbound' ||
+        direction == 'sent') {
+      isOutgoing = true;
+    } else if (direction == 'incoming' ||
+        direction == 'inbound' ||
+        direction == 'received') {
+      isOutgoing = false;
+    } else {
+      isOutgoing = senderPubkey.isNotEmpty &&
+          ownPubkeys.contains(senderPubkey.toLowerCase());
+    }
+    final String? explicitPeer = _nonEmptyString(map['peer_pubkey']);
+    final String peerPubkey = (explicitPeer != null && explicitPeer.isNotEmpty)
+        ? explicitPeer
+        : (isOutgoing
+            ? (recipientPubkey.isNotEmpty ? recipientPubkey : senderPubkey)
+            : (senderPubkey.isNotEmpty ? senderPubkey : recipientPubkey));
     final UserProfileModel? known = _cachedSyncedProfiles[peerPubkey] ??
         (_cachedPersonalProfile?.pubkey == peerPubkey
             ? _cachedPersonalProfile
@@ -4695,13 +6061,6 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             : 'Neighbor');
     final String body =
         (map['content'] ?? map['body'] ?? map['plaintext'] ?? '').toString();
-    final String direction =
-        (map['direction'] ?? '').toString().toLowerCase();
-    final bool isOutgoing = (map['is_outgoing'] as bool?) ??
-        (direction.isEmpty ||
-            direction == 'outgoing' ||
-            direction == 'outbound' ||
-            direction == 'sent');
     final Object? tsUnix = map['timestamp_unix'] ?? map['created_at'];
     final int? createdAtUnix = tsUnix is num ? tsUnix.toInt() : null;
     final String? rawTsLabel = _nonEmptyString(map['timestamp_label']);
@@ -5496,6 +6855,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (resp['status'] == 'ok') {
       final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
       _cachedSyncedProfiles.clear();
+      _clearCommunityScopedTownsquareAndChatCaches();
       final String? joinedBlossom = _nonEmptyString(dto?['blossom_url']);
       if (joinedBlossom != null) {
         _cachedActiveBlossomUrl = joinedBlossom;
@@ -5541,6 +6901,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (resp['status'] == 'ok') {
       final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
       _cachedSyncedProfiles.clear();
+      _clearCommunityScopedTownsquareAndChatCaches();
       final String? switchedBlossom = _nonEmptyString(dto?['blossom_url']);
       if (switchedBlossom != null) {
         _cachedActiveBlossomUrl = switchedBlossom;
@@ -6100,6 +7461,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _parseOkJsonPayload(resp, traceId),
       );
       _cachedSyncedProfiles.clear();
+      _clearCommunityScopedTownsquareAndChatCaches();
       if (dto.role.trim().isNotEmpty) {
         _cachedActiveCommunityRole = dto.role.trim();
       }

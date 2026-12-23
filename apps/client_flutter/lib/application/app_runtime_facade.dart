@@ -11,6 +11,7 @@ import 'dart:typed_data';
 import '../core/security/security_guards.dart';
 import 'community_models.dart';
 import 'dm_payment_request_parser.dart';
+import 'external_media_link_sanitizer.dart';
 import 'image_picker_service.dart';
 import 'pos_display_session_client.dart';
 
@@ -18,6 +19,7 @@ export '../core/security/security_guards.dart'
     show RateFreshnessBand, WalletBackupState, WebAuthMode;
 export 'community_models.dart';
 export 'dm_payment_request_parser.dart';
+export 'external_media_link_sanitizer.dart';
 export 'image_picker_service.dart';
 export 'pos_display_session_client.dart';
 export 'text_polish_service.dart';
@@ -441,6 +443,57 @@ abstract class AppRuntimeFacade {
     return 'https://$allowedHost$rawPath';
   }
 
+  /// Resolves either a pinned `https://<allowedHost>/blossom/<64hex>` URL or a
+  /// canonical `blossom://<64hex>` reference to `https://<allowedHost>/blossom/<64hex>`,
+  /// strictly passing the result through [sanitizePinnedBlossomImageUrl].
+  ///
+  /// Returns `null` when [allowedBlossomOriginUrl] is missing/invalid (e.g.
+  /// International scope where external unpinned images are strictly forbidden)
+  /// or when [rawRef] does not match the active community's pinned Blossom host.
+  static String? resolvePinnedBlossomImageUrl(
+    String? rawRef, {
+    required String? allowedBlossomOriginUrl,
+  }) {
+    if (rawRef == null || allowedBlossomOriginUrl == null) {
+      return null;
+    }
+    final String trimmed = rawRef.trim();
+    if (trimmed.isEmpty) {
+      return null;
+    }
+    if (trimmed.startsWith('blossom://')) {
+      final String? digest = extractBlossomSha256(trimmed);
+      final String? allowedHost =
+          _parsePinnedHttpsOriginHost(allowedBlossomOriginUrl);
+      if (digest == null || allowedHost == null) {
+        return null;
+      }
+      return sanitizePinnedBlossomImageUrl(
+        'https://$allowedHost/blossom/$digest',
+        allowedBlossomOriginUrl: allowedBlossomOriginUrl,
+      );
+    }
+    return sanitizePinnedBlossomImageUrl(
+      trimmed,
+      allowedBlossomOriginUrl: allowedBlossomOriginUrl,
+    );
+  }
+
+  /// Returns `true` when [profile] represents a Verified Merchant / Shop or a
+  /// Community Steward (`Owner` / `BoardAdmin` / `Moderator`), enforcing the
+  /// `Tourist` direct-message recipient allowlist (`ADR-0006` §10.4, `SEC-T4-03`).
+  static bool isVerifiedMerchantOrStewardProfile(UserProfileModel profile) {
+    if (profile.isShopProfile) return true;
+    final String lower = profile.roleBadge.trim().toLowerCase();
+    return lower.contains('merchant') ||
+        lower.contains('shop') ||
+        lower.contains('steward') ||
+        lower.contains('owner') ||
+        lower.contains('board') ||
+        lower.contains('moderator') ||
+        lower.contains('admin');
+  }
+
   /// Returns `true` when [relayUrl] is empty or targets a reserved RFC 2606
   /// placeholder domain (`.example`, `.invalid`, `.test`) rather than a live
   /// community relay.
@@ -570,7 +623,88 @@ abstract class AppRuntimeFacade {
     String channelH = 'general',
     required String content,
     int? discountPercent,
+    TownsquarePostKind? postKind,
+    ProfileSlot? authorSlot,
+    List<Uint8List>? photoBytesList,
+    List<String>? imageRefs,
+    String? linkedListingId,
+    int? discountExpiresAtUnix,
+    String? eventTitle,
+    int? eventStartUnix,
+    String? eventLocationLabel,
+    bool pinAnnouncement = false,
+    String? replyToPostId,
+    String? replyToAuthorPubkey,
   });
+
+  /// Townsquare replies, reposts, event RSVPs, bookmarks, moderation, mutes & role helpers (`ADR-0006` §10).
+  List<TownsquareReplyItem> loadTownsquareReplies(String postId);
+  TownsquarePublishResult replyToTownsquarePost({
+    required String rootPostId,
+    required TownsquareScope scope,
+    required String content,
+    String? rootAuthorPubkey,
+  });
+  TownsquareActionResult repostTownsquarePost({
+    required String postId,
+    required TownsquareScope scope,
+  });
+  TownsquareActionResult toggleEventRsvp({
+    required String eventPostId,
+    required bool going,
+  });
+  bool toggleSaveTownsquarePost({
+    required String postId,
+    required bool saved,
+  });
+  Set<String> loadSavedTownsquarePostIds();
+  TownsquareActionResult deleteTownsquarePost({
+    required String postId,
+    required TownsquareScope scope,
+  });
+  TownsquareActionResult moderateTownsquarePost({
+    required String postId,
+    required String action,
+    String? reason,
+  });
+  bool toggleMutePubkey({
+    required String pubkey,
+    required bool muted,
+  });
+  Set<String> loadMutedPubkeys();
+
+  bool get touristCanPostGeneral;
+  bool get isActiveMemberTourist;
+  bool get isActiveMemberSteward;
+  bool get canPublishAnnouncements;
+  bool get canPublishMerchantDeals;
+
+  /// Hybrid Chats & Group Chats (`ADR-0006` §10.2).
+  List<ChatGroupModel> loadChatGroups();
+  ChatGroupOperationResult createChatGroup({
+    required String name,
+    required ChatGroupKind kind,
+    ChatGroupVisibility visibility = ChatGroupVisibility.openCommunity,
+    String description = '',
+    List<String> memberPubkeys = const <String>[],
+    String? slug,
+  });
+  ChatGroupOperationResult joinOrLeaveChatGroup({
+    required String groupId,
+    required bool join,
+  });
+  List<GroupChatMessageModel> loadGroupChatMessages(String groupId);
+  GroupMessageOperationResult sendGroupChatMessage({
+    required String groupId,
+    required String content,
+  });
+  ChatGroupOperationResult archiveChatGroup({
+    required String groupId,
+    required String reason,
+  });
+  void markChatThreadRead(String threadId);
+  int getUnreadCountForThread(String threadId);
+  int get totalUnreadChatsCount;
   List<MarketProductItem> loadMarketProducts();
   List<MarketProductItem> loadMarketListings();
   int get cachedListingPhotoCount;
@@ -1455,6 +1589,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     List<String>? activeMemberRoles,
     List<ClassroomCourseModel>? initialCourses,
     List<ClassroomCertificateModel>? initialCertificates,
+    bool touristCanPostGeneral = false,
   })  : _isLiveCommunityMode = isLiveCommunityMode,
         _platformLnurlDomain = platformLnurlDomain,
         _hasShopVault = hasShopVault ?? isMerchantOrStaff,
@@ -1462,6 +1597,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         _preferredCurrencyOverride = preferredCurrencyOverride,
         _quickZapDefaultSats = quickZapDefaultSats,
         _mapConfigOverride = mapConfigOverride,
+        _touristCanPostGeneral = touristCanPostGeneral,
         _activeMemberRoles = List<String>.of(
           activeMemberRoles ??
               (isMerchantOrStaff
@@ -1698,6 +1834,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       roleBadge: 'Verified Merchant',
       linkedOwnerPubkey: defaultPersonalPubkey,
     );
+    _seedDemoTownsquareAndHybridChats();
   }
 
   static const String defaultPersonalPubkey =
@@ -1781,6 +1918,22 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final List<TownsquarePostItem> _internationalFeed;
   final List<MarketProductItem> _products;
   final List<String> _activeMemberRoles;
+  bool _touristCanPostGeneral;
+  final Map<String, List<TownsquareReplyItem>> _townsquareReplies =
+      <String, List<TownsquareReplyItem>>{};
+  final Set<String> _savedTownsquarePostIds = <String>{};
+  final Set<String> _rsvpEventPostIds = <String>{};
+  final Set<String> _repostedPostIds = <String>{};
+  final Set<String> _mutedPubkeys = <String>{};
+  final Set<String> _hiddenPostIds = <String>{};
+  final List<ChatGroupModel> _chatGroups = <ChatGroupModel>[];
+  final Map<String, List<GroupChatMessageModel>> _groupChatMessages =
+      <String, List<GroupChatMessageModel>>{};
+  final Set<String> _readChatMessageIds = <String>{};
+  final List<int> _memberGroupCreationTimestamps = <int>[];
+  int _replyCounter = 1;
+  int _groupCounter = 1;
+  int _groupMsgCounter = 1;
   final List<ClassroomCourseModel> _classroomCourses;
   final List<ClassroomCertificateModel> _classroomCertificates;
   final Map<String, List<ClassroomCertificateModel>> _peerCertificates =
@@ -2148,6 +2301,233 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
+  /// Test helper allowing deterministic injection of an incoming group message.
+  void injectIncomingGroupMessageForTest({
+    required String groupId,
+    required String senderPubkey,
+    required String senderName,
+    required String body,
+  }) {
+    final int idx = _chatGroups.indexWhere((ChatGroupModel g) => g.id == groupId);
+    if (idx < 0) return;
+    final ChatGroupModel grp = _chatGroups[idx];
+    final GroupChatMessageModel msg = GroupChatMessageModel(
+      id: 'gmsg_in_${_groupMsgCounter++}',
+      groupId: groupId,
+      senderPubkey: senderPubkey,
+      senderName: senderName,
+      senderInitials: _initialsForDisplayName(senderName),
+      body: body,
+      timestampLabel: formatDmClockTime(nowUnix),
+      createdAtUnix: nowUnix,
+      isOutgoing: false,
+      protocolLabel: grp.kind == ChatGroupKind.privateE2ee
+          ? 'Private Group · E2EE'
+          : (grp.kind == ChatGroupKind.roleChannel
+              ? 'Role Group'
+              : 'Community Group'),
+    );
+    _groupChatMessages
+        .putIfAbsent(groupId, () => <GroupChatMessageModel>[])
+        .add(msg);
+    _chatGroups[idx] = grp.copyWith(
+      lastMessagePreview: body,
+      lastMessageUnix: nowUnix,
+    );
+  }
+
+  /// Test helper toggling Board policy `touristCanPostGeneral`.
+  void setTouristCanPostGeneralForTest(bool allowed) {
+    _touristCanPostGeneral = allowed;
+  }
+
+  void _seedDemoTownsquareAndHybridChats() {
+    _townsquareReplies['ts_discount_1'] = <TownsquareReplyItem>[
+      const TownsquareReplyItem(
+        id: 'ts_reply_demo_1',
+        rootPostId: 'ts_discount_1',
+        authorPubkey: aminaPubkey,
+        authorName: 'Amina Otieno',
+        authorInitials: 'AO',
+        body: 'Picked up mangoes and sukuma wiki this morning — super fresh!',
+        timestampLabel: '8m ago',
+        createdAtUnix: 1699999820,
+      ),
+    ];
+    _townsquareReplies['ts_note_1'] = <TownsquareReplyItem>[
+      const TownsquareReplyItem(
+        id: 'ts_reply_demo_2',
+        rootPostId: 'ts_note_1',
+        authorPubkey: faithPubkey,
+        authorName: 'Educator Faith',
+        authorInitials: 'EF',
+        body: 'So proud of the savings circle mothers completing their paper backups!',
+        timestampLabel: '22m ago',
+        createdAtUnix: 1699998980,
+      ),
+    ];
+    _townsquareReplies['ts_intl_1'] = <TownsquareReplyItem>[
+      const TownsquareReplyItem(
+        id: 'ts_reply_demo_3',
+        rootPostId: 'ts_intl_1',
+        authorPubkey: aminaPubkey,
+        authorName: 'Amina O.',
+        authorInitials: 'AO',
+        body: 'Thank you for sharing the open curriculum guides across hubs!',
+        timestampLabel: '10m ago',
+        createdAtUnix: 1699999700,
+      ),
+    ];
+
+    _chatGroups.addAll(<ChatGroupModel>[
+      const ChatGroupModel(
+        id: 'role_merchants',
+        name: 'Merchants',
+        kind: ChatGroupKind.roleChannel,
+        visibility: ChatGroupVisibility.roleGated,
+        description: 'Official coordination channel for verified local shops and cashiers.',
+        channelSlug: 'merchants',
+        memberPubkeys: <String>[
+          defaultPersonalPubkey,
+          defaultShopPubkey,
+          danielPubkey,
+          tailorsPubkey,
+        ],
+        memberCount: 14,
+        isJoined: true,
+        canWrite: true,
+        lastMessagePreview: 'Saturday market stall setup opens at 08:30.',
+        lastMessageUnix: 1699998600,
+      ),
+      const ChatGroupModel(
+        id: 'role_program_mothers',
+        name: 'Mothers Program',
+        kind: ChatGroupKind.roleChannel,
+        visibility: ChatGroupVisibility.roleGated,
+        description: 'Official peer savings and family wellness coordination group.',
+        channelSlug: 'program-mothers',
+        memberPubkeys: <String>[aminaPubkey, faithPubkey],
+        memberCount: 28,
+        isJoined: true,
+        canWrite: true,
+        lastMessagePreview: 'Next savings circle rehearsal is Thursday afternoon.',
+        lastMessageUnix: 1699996200,
+      ),
+      const ChatGroupModel(
+        id: 'role_board_private',
+        name: 'Board',
+        kind: ChatGroupKind.roleChannel,
+        visibility: ChatGroupVisibility.roleGated,
+        description: 'Official community stewards and board administration channel.',
+        channelSlug: 'board-private',
+        memberPubkeys: <String>[coachJohnPubkey],
+        memberCount: 5,
+        isJoined: true,
+        canWrite: true,
+        lastMessagePreview: 'Relay backup verified cleanly for this week.',
+        lastMessageUnix: 1699992000,
+      ),
+      const ChatGroupModel(
+        id: 'e2ee_school_parents',
+        name: 'School Run Parents',
+        kind: ChatGroupKind.privateE2ee,
+        visibility: ChatGroupVisibility.inviteOnly,
+        description: 'Private encrypted parent carpool and school updates.',
+        memberPubkeys: <String>[
+          defaultPersonalPubkey,
+          aminaPubkey,
+          faithPubkey,
+        ],
+        memberCount: 3,
+        creatorPubkey: aminaPubkey,
+        isJoined: true,
+        canWrite: true,
+        lastMessagePreview: 'Walking group leaves Market Square at 07:45.',
+        lastMessageUnix: 1699997400,
+      ),
+      const ChatGroupModel(
+        id: 'group-community-football',
+        name: 'Weekend Football',
+        kind: ChatGroupKind.communityNip29,
+        visibility: ChatGroupVisibility.openCommunity,
+        description: 'Weekend neighborhood football matches and youth training.',
+        channelSlug: 'group-community-football',
+        memberPubkeys: <String>[coachJohnPubkey, danielPubkey],
+        memberCount: 19,
+        creatorPubkey: coachJohnPubkey,
+        isJoined: false,
+        canWrite: true,
+        lastMessagePreview: 'Sunday 4 PM friendly match at the community pitch!',
+        lastMessageUnix: 1699995000,
+      ),
+    ]);
+
+    _groupChatMessages['role_merchants'] = <GroupChatMessageModel>[
+      const GroupChatMessageModel(
+        id: 'gmsg_seed_merch_1',
+        groupId: 'role_merchants',
+        senderPubkey: danielPubkey,
+        senderName: 'Local Grain Mill',
+        senderInitials: 'LG',
+        body: 'Saturday market stall setup opens at 08:30.',
+        timestampLabel: '09:10',
+        createdAtUnix: 1699998600,
+        isOutgoing: false,
+        protocolLabel: 'Role Group',
+      ),
+    ];
+    _groupChatMessages['e2ee_school_parents'] = <GroupChatMessageModel>[
+      const GroupChatMessageModel(
+        id: 'gmsg_seed_parents_1',
+        groupId: 'e2ee_school_parents',
+        senderPubkey: aminaPubkey,
+        senderName: 'Amina Otieno',
+        senderInitials: 'AO',
+        body: 'Walking group leaves Market Square at 07:45.',
+        timestampLabel: '08:50',
+        createdAtUnix: 1699997400,
+        isOutgoing: false,
+        protocolLabel: 'Private Group · E2EE',
+      ),
+    ];
+    _groupChatMessages['group-community-football'] = <GroupChatMessageModel>[
+      const GroupChatMessageModel(
+        id: 'gmsg_seed_football_1',
+        groupId: 'group-community-football',
+        senderPubkey: coachJohnPubkey,
+        senderName: 'Coach John',
+        senderInitials: 'CJ',
+        body: 'Sunday 4 PM friendly match at the community pitch!',
+        timestampLabel: '08:10',
+        createdAtUnix: 1699995000,
+        isOutgoing: false,
+        protocolLabel: 'Community Group',
+      ),
+    ];
+    // Mark seeded demo group messages read by default so initial unread badge == 0 until new incoming messages arrive.
+    _readChatMessageIds.addAll(const <String>[
+      'gmsg_seed_merch_1',
+      'gmsg_seed_parents_1',
+      'gmsg_seed_football_1',
+    ]);
+  }
+
+  static String _initialsForDisplayName(String displayName) {
+    final List<String> parts = displayName
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((String p) => p.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return 'CM';
+    if (parts.length == 1) {
+      final String word = parts.first;
+      return word.length >= 2
+          ? word.substring(0, 2).toUpperCase()
+          : word.toUpperCase();
+    }
+    return '${parts.first[0]}${parts[1][0]}'.toUpperCase();
+  }
+
   String _nextTrace(String prefix) => 'fake-$prefix-${_traceCounter++}';
 
   static final RegExp _handlePattern = RegExp(r'^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$');
@@ -2348,20 +2728,41 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   static const List<TownsquarePostItem> _defaultCommunityFeed =
       <TownsquarePostItem>[
     TownsquarePostItem(
+      id: 'ts_announce_1',
+      kind: TownsquarePostKind.announcement,
+      authorName: 'Community Stewards',
+      authorInitials: 'CS',
+      authorPubkey: coachJohnPubkey,
+      timestampLabel: '1h ago',
+      body:
+          'Official notice: Saturday Market opens at 09:00 at Town Square. Bring your paper backup checklist for free onboarding support. #community',
+      repliesCount: 2,
+      repostsCount: 9,
+      zapsSats: 640,
+      isPinned: true,
+      isAnnouncement: true,
+      createdAtUnix: 1699996700,
+      channelScope: 'announcements',
+    ),
+    TownsquarePostItem(
       id: 'ts_discount_1',
       kind: TownsquarePostKind.discount,
       authorName: 'Mama Grace',
       authorInitials: 'MG',
       authorPubkey: defaultShopPubkey,
+      authorSlot: ProfileSlot.shop,
       timestampLabel: '12m ago',
       body:
-          'Fresh sukuma wiki, mangoes, and unga bundles ready at Community Center stall #4. Pay with Bitcoin sats before 5 PM.',
+          'Fresh sukuma wiki, mangoes, and unga bundles ready at Community Center stall #4. Pay with Bitcoin sats before 5 PM. #produce',
       repliesCount: 4,
       repostsCount: 7,
       zapsSats: 420,
       discountBadge: '15% OFF · SATS',
-      discountCtaLabel: 'Claim Deal',
+      discountCtaLabel: 'View Deal',
+      linkedListingId: 'lst_seed_produce_1',
+      discountExpiresAtUnix: 1700086700,
       createdAtUnix: 1699999580,
+      channelScope: 'discounts',
     ),
     TownsquarePostItem(
       id: 'ts_note_1',
@@ -2371,7 +2772,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       authorPubkey: aminaPubkey,
       timestampLabel: '45m ago',
       body:
-          'Rain cleared over Market Square just in time for the afternoon savings circle. Three new mothers verified their 12-word backups today.',
+          'Rain cleared over Market Square just in time for the afternoon #savings circle. Three new mothers verified their 12-word backups today.',
       repliesCount: 9,
       repostsCount: 5,
       zapsSats: 1250,
@@ -2394,6 +2795,9 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       eventDayBadge: 'SAT 14',
       eventTitle: 'Saturday Market · Town Square',
       eventMeta: '10:00 · Saturday Market · Town Square',
+      eventStartUnix: 1700128800,
+      eventLocationLabel: 'Town Square · Community Center',
+      rsvpGoingCount: 8,
       createdAtUnix: 1699993100,
     ),
     TownsquarePostItem(
@@ -2425,11 +2829,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       authorPubkey: coachJohnPubkey,
       timestampLabel: '18m ago',
       body:
-          'Greeting circular economy builders from Nairobi, Kampala, Dakar, and Karachi sharing open-source classroom guides worldwide.',
+          'Greeting #bitcoin circular economy builders from Nairobi, Kampala, Dakar, and Karachi sharing open-source classroom guides worldwide: https://circular-economies.org/guides/handbook.jpg',
       repliesCount: 14,
       repostsCount: 22,
       zapsSats: 5400,
       isInternational: true,
+      externalMediaUrls: <String>[
+        'https://circular-economies.org/guides/handbook.jpg',
+      ],
       createdAtUnix: 1699999220,
     ),
     TownsquarePostItem(
@@ -4172,15 +4579,71 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     );
   }
 
+  TownsquarePostItem _hydrateTownsquarePost(TownsquarePostItem p) {
+    final List<Uint8List> hydratedPhotos = <Uint8List>[];
+    if (p.photoBytesList.isNotEmpty) {
+      hydratedPhotos.addAll(p.photoBytesList);
+    } else {
+      for (final String ref in p.imageRefs) {
+        final String? digest = AppRuntimeFacade.extractBlossomSha256(ref);
+        final Uint8List? cached =
+            digest != null ? _listingPhotoCache.get(digest) : null;
+        if (cached != null) {
+          hydratedPhotos.add(cached);
+        }
+      }
+    }
+    final bool ownPost = p.authorPubkey != null &&
+        (p.authorPubkey == _personalProfile.pubkey ||
+            (isMerchantOrStaff && p.authorPubkey == _shopProfile.pubkey));
+    final List<String> extUrls = p.isInternational
+        ? (p.externalMediaUrls.isNotEmpty
+            ? p.externalMediaUrls
+            : ExternalMediaLinkSanitizer.extractSanitizedUrls(p.body))
+        : const <String>[];
+    return p.copyWith(
+      photoBytesList: List<Uint8List>.unmodifiable(hydratedPhotos),
+      hasPhoto: p.hasPhoto ||
+          p.photoAssetPath != null ||
+          p.imageRefs.isNotEmpty ||
+          hydratedPhotos.isNotEmpty,
+      isSaved: _savedTownsquarePostIds.contains(p.id),
+      isGoing: _rsvpEventPostIds.contains(p.id),
+      isRepostedByMe: _repostedPostIds.contains(p.id),
+      isOwnPost: ownPost,
+      externalMediaUrls: extUrls,
+    );
+  }
+
   @override
   List<TownsquarePostItem> loadTownsquareFeed({
     required TownsquareScope scope,
   }) {
     switch (scope) {
       case TownsquareScope.community:
-        return List<TownsquarePostItem>.unmodifiable(_communityFeed);
+        return List<TownsquarePostItem>.unmodifiable(
+          _communityFeed
+              .where(
+                (TownsquarePostItem p) =>
+                    !_hiddenPostIds.contains(p.id) &&
+                    (p.authorPubkey == null ||
+                        !_mutedPubkeys
+                            .contains(p.authorPubkey!.trim().toLowerCase())),
+              )
+              .map(_hydrateTownsquarePost),
+        );
       case TownsquareScope.international:
-        return List<TownsquarePostItem>.unmodifiable(_internationalFeed);
+        return List<TownsquarePostItem>.unmodifiable(
+          _internationalFeed
+              .where(
+                (TownsquarePostItem p) =>
+                    !_hiddenPostIds.contains(p.id) &&
+                    (p.authorPubkey == null ||
+                        !_mutedPubkeys
+                            .contains(p.authorPubkey!.trim().toLowerCase())),
+              )
+              .map(_hydrateTownsquarePost),
+        );
       case TownsquareScope.dms:
         return const <TownsquarePostItem>[];
     }
@@ -4242,6 +4705,21 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     );
   }
 
+  static final RegExp _rawHtmlOrScriptPattern = RegExp(
+    r'<\s*/?\s*(script|iframe|img|svg|object|embed|style|link|meta|form|input|body|html|a|div|span|p|br|table|video|audio)\b|javascript:|vbscript:|on[a-z]+\s*=',
+    caseSensitive: false,
+  );
+
+  static final RegExp _forbiddenControlOrBidiPattern = RegExp(
+    r'[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200E\u200F\u061C\u202A-\u202E\u2066-\u2069]',
+  );
+
+  static bool _hasRawHtmlOrScript(String raw) =>
+      _rawHtmlOrScriptPattern.hasMatch(raw);
+
+  static bool _hasForbiddenControlOrBidi(String raw) =>
+      _forbiddenControlOrBidiPattern.hasMatch(raw);
+
   @override
   TownsquarePublishResult publishTownsquarePost({
     required TownsquareScope scope,
@@ -4249,6 +4727,18 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     String channelH = 'general',
     required String content,
     int? discountPercent,
+    TownsquarePostKind? postKind,
+    ProfileSlot? authorSlot,
+    List<Uint8List>? photoBytesList,
+    List<String>? imageRefs,
+    String? linkedListingId,
+    int? discountExpiresAtUnix,
+    String? eventTitle,
+    int? eventStartUnix,
+    String? eventLocationLabel,
+    bool pinAnnouncement = false,
+    String? replyToPostId,
+    String? replyToAuthorPubkey,
   }) {
     final String traceId = _nextTrace('ts-pub');
     final String cleanContent = content.trim();
@@ -4268,25 +4758,6 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         traceId: traceId,
       );
     }
-    if (discountPercent != null) {
-      if (scope == TownsquareScope.international) {
-        return TownsquarePublishResult(
-          success: false,
-          errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
-          message:
-              'Merchant discounts are restricted to Local Community scope.',
-          traceId: traceId,
-        );
-      }
-      if (discountPercent < 1 || discountPercent > 90) {
-        return TownsquarePublishResult(
-          success: false,
-          errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
-          message: 'Discount percentage must be within 1..=90.',
-          traceId: traceId,
-        );
-      }
-    }
     final TownsquareScope effectiveOrigin = originScope ?? scope;
     if (effectiveOrigin == TownsquareScope.community &&
         scope == TownsquareScope.international) {
@@ -4298,7 +4769,148 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         traceId: traceId,
       );
     }
-    if (_containsZeroGpsViolation(cleanContent)) {
+
+    final TownsquarePostKind resolvedKind = postKind ??
+        (discountPercent != null
+            ? TownsquarePostKind.discount
+            : TownsquarePostKind.note);
+
+    final bool isReplyRequest =
+        replyToPostId != null && replyToPostId.trim().isNotEmpty;
+
+    // Tourist fail-closed ACL (`ADR-0006` §10.1 & §10.4, `SEC-T4-02`):
+    // Tourists NEVER reply regardless of `touristCanPostGeneral`.
+    if (isActiveMemberTourist) {
+      final bool allowGeneralTouristNote = !isReplyRequest &&
+          scope == TownsquareScope.community &&
+          resolvedKind == TownsquarePostKind.note &&
+          _touristCanPostGeneral;
+      if (!allowGeneralTouristNote) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+          message: isReplyRequest
+              ? 'Guest visitors can read Townsquare threads but cannot reply.'
+              : 'Guest visitors can read Townsquare but cannot publish here.',
+          traceId: traceId,
+        );
+      }
+    }
+
+    // International strictly Personal plain note — zero local Blossom/Shop/Event/Deal leakage (`NEG-01`)
+    if (scope == TownsquareScope.international) {
+      if (authorSlot == ProfileSlot.shop) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+          message:
+              'International posts can only be published from your Personal profile.',
+          traceId: traceId,
+        );
+      }
+      if (discountPercent != null ||
+          resolvedKind == TownsquarePostKind.discount) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+          message:
+              'Merchant discounts are restricted to Local Community scope.',
+          traceId: traceId,
+        );
+      }
+      if (resolvedKind == TownsquarePostKind.event ||
+          resolvedKind == TownsquarePostKind.announcement ||
+          (photoBytesList != null && photoBytesList.isNotEmpty) ||
+          (imageRefs != null && imageRefs.isNotEmpty)) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+          message:
+              'Local community media, events, and announcements stay strictly inside your community.',
+          traceId: traceId,
+        );
+      }
+    }
+
+    // Role-gated Merchant Deal validation
+    if (resolvedKind == TownsquarePostKind.discount ||
+        discountPercent != null) {
+      if (!canPublishMerchantDeals) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+          message: 'Only verified merchants or shop managers can publish deals.',
+          traceId: traceId,
+        );
+      }
+      final int pct = discountPercent ?? 15;
+      if (pct < 1 || pct > 90) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+          message: 'Discount percentage must be within 1..=90.',
+          traceId: traceId,
+        );
+      }
+      if (discountExpiresAtUnix != null &&
+          (discountExpiresAtUnix <= nowUnix ||
+              discountExpiresAtUnix > nowUnix + 30 * 86400)) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'MARKETPLACE_LISTING_TYPE_INVALID',
+          message: 'Deal expiry must be within the next 30 days.',
+          traceId: traceId,
+        );
+      }
+    }
+
+    // Role-gated Official Announcement validation
+    if (resolvedKind == TownsquarePostKind.announcement) {
+      if (!canPublishAnnouncements) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+          message:
+              'Only community stewards or educators can publish announcements.',
+          traceId: traceId,
+        );
+      }
+      if (pinAnnouncement && !isActiveMemberSteward) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+          message: 'Only community stewards can pin announcements.',
+          traceId: traceId,
+        );
+      }
+    }
+
+    // Input hygiene & Zero-GPS validation across content, event title, and coarse neighborhood label (`SEC-T4-07`)
+    final String cleanEventTitle = (eventTitle ?? '').trim();
+    final String cleanEventLocation = (eventLocationLabel ?? '').trim();
+    if (_hasForbiddenControlOrBidi(cleanContent) ||
+        _hasForbiddenControlOrBidi(cleanEventTitle) ||
+        _hasForbiddenControlOrBidi(cleanEventLocation)) {
+      return TownsquarePublishResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Remove unsupported control or hidden formatting characters.',
+        traceId: traceId,
+      );
+    }
+    if (_hasRawHtmlOrScript(cleanContent) ||
+        _hasRawHtmlOrScript(cleanEventTitle) ||
+        _hasRawHtmlOrScript(cleanEventLocation)) {
+      return TownsquarePublishResult(
+        success: false,
+        errorCode: 'CLASSROOM_RAW_HTML_REJECTED',
+        message: 'Plain text only — raw HTML or script tags are not allowed.',
+        traceId: traceId,
+      );
+    }
+    if (_containsZeroGpsViolation(cleanContent) ||
+        _containsZeroGpsViolation(cleanEventTitle) ||
+        _containsZeroGpsViolation(cleanEventLocation)) {
       return TownsquarePublishResult(
         success: false,
         errorCode: 'ZERO_GPS_VIOLATION',
@@ -4308,24 +4920,191 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       );
     }
 
+    // Reply thread path (`NIP-10`) with same-scope firewall check
+    final String? cleanReplyTo = replyToPostId?.trim();
+    if (cleanReplyTo != null && cleanReplyTo.isNotEmpty) {
+      final bool existsInCommunity =
+          _communityFeed.any((TownsquarePostItem p) => p.id == cleanReplyTo);
+      final bool existsInInternational = _internationalFeed
+          .any((TownsquarePostItem p) => p.id == cleanReplyTo);
+      if (existsInCommunity && scope != TownsquareScope.community) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+          message:
+              'Community Privacy Protection blocked replying to a local post from International.',
+          traceId: traceId,
+        );
+      }
+      if (existsInInternational && scope != TownsquareScope.international) {
+        return TownsquarePublishResult(
+          success: false,
+          errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+          message:
+              'Replies must stay inside the same feed scope as the original post.',
+          traceId: traceId,
+        );
+      }
+      final bool useShopForReply = scope == TownsquareScope.community &&
+          authorSlot == ProfileSlot.shop &&
+          canPublishMerchantDeals;
+      final String replyAuthorName =
+          useShopForReply ? shopName : _personalProfile.displayName;
+      final String replyAuthorPk =
+          useShopForReply ? activeShopPubkey : _personalProfile.pubkey;
+      final TownsquareReplyItem reply = TownsquareReplyItem(
+        id: 'ts_reply_${_replyCounter++}',
+        rootPostId: cleanReplyTo,
+        authorPubkey: replyAuthorPk,
+        authorName: replyAuthorName,
+        authorInitials: _initialsForDisplayName(replyAuthorName),
+        authorPictureUrl: useShopForReply
+            ? _shopProfile.pictureUrl
+            : _personalProfile.pictureUrl,
+        body: cleanContent,
+        timestampLabel: 'Just now',
+        createdAtUnix: nowUnix,
+        isOwnReply: true,
+      );
+      _townsquareReplies
+          .putIfAbsent(cleanReplyTo, () => <TownsquareReplyItem>[])
+          .add(reply);
+      _incrementPostReplyCount(cleanReplyTo);
+      return TownsquarePublishResult(
+        success: true,
+        message: 'Reply published.',
+        traceId: traceId,
+      );
+    }
+
+    // Optional 1-4 EXIF-stripped photos (Community only)
+    final List<String> resolvedRefs = <String>[
+      if (imageRefs != null)
+        ...imageRefs
+            .map((String r) => r.trim())
+            .where((String r) => r.isNotEmpty)
+            .take(4),
+    ];
+    final List<Uint8List> resolvedPhotos = <Uint8List>[];
+    if (photoBytesList != null && photoBytesList.isNotEmpty) {
+      for (final Uint8List raw in photoBytesList.take(4)) {
+        try {
+          final PickedProfileImage sanitized = sanitizePickedImageBytes(raw);
+          final String digest = sha256Hex(sanitized.bytes);
+          final Uint8List? stored =
+              _listingPhotoCache.putOwnedCopy(digest, sanitized.bytes);
+          if (stored != null) {
+            resolvedPhotos.add(stored);
+            final String ref = 'blossom://$digest';
+            if (!resolvedRefs.contains(ref) && resolvedRefs.length < 4) {
+              resolvedRefs.add(ref);
+            }
+          }
+        } on ImageValidationException catch (e) {
+          return TownsquarePublishResult(
+            success: false,
+            errorCode: e.errorCode,
+            message: e.message,
+            traceId: traceId,
+          );
+        } on FormatException catch (e) {
+          return TownsquarePublishResult(
+            success: false,
+            errorCode: 'IMAGE_FORMAT_UNSUPPORTED',
+            message: e.message,
+            traceId: traceId,
+          );
+        }
+      }
+    }
+
     final int seq = _postCounter++;
-    final bool isDiscount = discountPercent != null;
+    final bool isDiscount = resolvedKind == TownsquarePostKind.discount;
+    final bool isEvent = resolvedKind == TownsquarePostKind.event;
+    final bool isAnnouncement = resolvedKind == TownsquarePostKind.announcement;
+    final bool useShopSlot = scope == TownsquareScope.community &&
+        (authorSlot == ProfileSlot.shop || (authorSlot == null && isDiscount)) &&
+        canPublishMerchantDeals;
+    final ProfileSlot finalSlot =
+        useShopSlot ? ProfileSlot.shop : ProfileSlot.personal;
+    final int? effectiveDiscountPct = isDiscount ? discountPercent : null;
+    final String effectiveAuthorName =
+        useShopSlot ? shopName : _personalProfile.displayName;
+    final String effectiveAuthorInitials = useShopSlot
+        ? _shopProfile.initials
+        : _personalProfile.initials;
+    final String effectiveAuthorPubkey =
+        useShopSlot ? activeShopPubkey : _personalProfile.pubkey;
+    final int? effectiveEventStart = isEvent
+        ? (eventStartUnix ?? (nowUnix + 86400))
+        : null;
+    final String? effectiveEventDayBadge =
+        isEvent ? _formatEventDayBadge(effectiveEventStart!) : null;
+    final String? effectiveEventMeta = isEvent
+        ? <String>[
+            if (effectiveEventStart != null)
+              formatDmClockTime(effectiveEventStart),
+            if (cleanEventTitle.isNotEmpty) cleanEventTitle else 'Community Event',
+            if (cleanEventLocation.isNotEmpty) cleanEventLocation,
+          ].join(' · ')
+        : null;
+    final bool shouldPin =
+        isAnnouncement && pinAnnouncement && isActiveMemberSteward;
+    if (shouldPin) {
+      _enforceMaxPinnedCommunityPosts(maxExisting: 1);
+    }
+
+    final List<String> externalUrls = scope == TownsquareScope.international
+        ? ExternalMediaLinkSanitizer.extractSanitizedUrls(cleanContent)
+        : const <String>[];
+
     final TownsquarePostItem post = TownsquarePostItem(
       id: 'ts_user_$seq',
-      kind: isDiscount ? TownsquarePostKind.discount : TownsquarePostKind.note,
-      authorName: isDiscount ? shopName : _personalProfile.displayName,
-      authorInitials:
-          isDiscount ? _shopProfile.initials : _personalProfile.initials,
-      authorPubkey: isDiscount ? activeShopPubkey : _personalProfile.pubkey,
+      kind: resolvedKind,
+      authorName: effectiveAuthorName,
+      authorInitials: effectiveAuthorInitials,
+      authorPubkey: effectiveAuthorPubkey,
+      authorSlot: finalSlot,
       timestampLabel: 'Just now',
       body: cleanContent,
       repliesCount: 0,
       repostsCount: 0,
       zapsSats: 0,
-      discountBadge: isDiscount ? '$discountPercent% OFF · SATS' : null,
-      discountCtaLabel: isDiscount ? 'Pay & Claim' : null,
+      hasPhoto: resolvedPhotos.isNotEmpty || resolvedRefs.isNotEmpty,
+      imageRefs: List<String>.unmodifiable(resolvedRefs),
+      photoBytesList: List<Uint8List>.unmodifiable(resolvedPhotos),
+      isPinned: shouldPin,
+      isAnnouncement: isAnnouncement,
+      linkedListingId:
+          isDiscount && linkedListingId != null && linkedListingId.trim().isNotEmpty
+              ? linkedListingId.trim()
+              : null,
+      discountExpiresAtUnix: isDiscount ? discountExpiresAtUnix : null,
+      discountBadge: isDiscount
+          ? (effectiveDiscountPct != null
+              ? '$effectiveDiscountPct% OFF · SATS'
+              : 'SHOP DEAL')
+          : null,
+      discountCtaLabel: isDiscount
+          ? (linkedListingId != null && linkedListingId.trim().isNotEmpty
+              ? 'View Deal'
+              : 'View Shop')
+          : null,
+      eventDayBadge: effectiveEventDayBadge,
+      eventTitle:
+          isEvent ? (cleanEventTitle.isNotEmpty ? cleanEventTitle : 'Community Event') : null,
+      eventMeta: effectiveEventMeta,
+      eventStartUnix: effectiveEventStart,
+      eventLocationLabel:
+          isEvent && cleanEventLocation.isNotEmpty ? cleanEventLocation : null,
+      rsvpGoingCount: 0,
+      isOwnPost: true,
       isInternational: scope == TownsquareScope.international,
+      externalMediaUrls: externalUrls,
       createdAtUnix: nowUnix,
+      channelScope: isAnnouncement
+          ? 'announcements'
+          : (isDiscount ? 'discounts' : channelH),
     );
 
     if (scope == TownsquareScope.international) {
@@ -4341,6 +5120,991 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
           : 'Published to $communityShortName · Community Relay',
       traceId: traceId,
     );
+  }
+
+  static String _formatEventDayBadge(int unixSeconds) {
+    final DateTime dt =
+        DateTime.fromMillisecondsSinceEpoch(unixSeconds * 1000, isUtc: true);
+    const List<String> weekdays = <String>[
+      'MON',
+      'TUE',
+      'WED',
+      'THU',
+      'FRI',
+      'SAT',
+      'SUN',
+    ];
+    final String dayName = weekdays[(dt.weekday - 1).clamp(0, 6)];
+    return '$dayName ${dt.day}';
+  }
+
+  void _incrementPostReplyCount(String postId) {
+    final int commIdx =
+        _communityFeed.indexWhere((TownsquarePostItem p) => p.id == postId);
+    if (commIdx >= 0) {
+      final TownsquarePostItem cur = _communityFeed[commIdx];
+      _communityFeed[commIdx] = cur.copyWith(repliesCount: cur.repliesCount + 1);
+      return;
+    }
+    final int intlIdx =
+        _internationalFeed.indexWhere((TownsquarePostItem p) => p.id == postId);
+    if (intlIdx >= 0) {
+      final TownsquarePostItem cur = _internationalFeed[intlIdx];
+      _internationalFeed[intlIdx] =
+          cur.copyWith(repliesCount: cur.repliesCount + 1);
+    }
+  }
+
+  void _enforceMaxPinnedCommunityPosts({int maxExisting = 1}) {
+    final List<int> pinnedIndices = <int>[];
+    for (int i = 0; i < _communityFeed.length; i++) {
+      if (_communityFeed[i].isPinned) {
+        pinnedIndices.add(i);
+      }
+    }
+    while (pinnedIndices.length > maxExisting) {
+      final int oldestIdx = pinnedIndices.removeLast();
+      _communityFeed[oldestIdx] = _communityFeed[oldestIdx].copyWith(
+        isPinned: false,
+      );
+    }
+  }
+
+  @override
+  List<TownsquareReplyItem> loadTownsquareReplies(String postId) {
+    final List<TownsquareReplyItem> raw =
+        _townsquareReplies[postId.trim()] ?? const <TownsquareReplyItem>[];
+    return List<TownsquareReplyItem>.unmodifiable(
+      raw.where(
+        (TownsquareReplyItem r) =>
+            !_mutedPubkeys.contains(r.authorPubkey.trim().toLowerCase()),
+      ),
+    );
+  }
+
+  @override
+  TownsquarePublishResult replyToTownsquarePost({
+    required String rootPostId,
+    required TownsquareScope scope,
+    required String content,
+    String? rootAuthorPubkey,
+  }) {
+    return publishTownsquarePost(
+      scope: scope,
+      originScope: scope,
+      content: content,
+      replyToPostId: rootPostId,
+      replyToAuthorPubkey: rootAuthorPubkey,
+    );
+  }
+
+  @override
+  TownsquareActionResult repostTownsquarePost({
+    required String postId,
+    required TownsquareScope scope,
+  }) {
+    final String traceId = _nextTrace('ts-repost');
+    if (isActiveMemberTourist) {
+      return TownsquareActionResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Guest visitors cannot repost messages.',
+        traceId: traceId,
+      );
+    }
+    final int commIdx =
+        _communityFeed.indexWhere((TownsquarePostItem p) => p.id == postId);
+    final int intlIdx =
+        _internationalFeed.indexWhere((TownsquarePostItem p) => p.id == postId);
+    if (commIdx < 0 && intlIdx < 0) {
+      return TownsquareActionResult(
+        success: false,
+        errorCode: 'RELAY_EVENT_NOT_FOUND',
+        message: 'Post could not be found.',
+        traceId: traceId,
+      );
+    }
+    if ((commIdx >= 0 && scope != TownsquareScope.community) ||
+        (intlIdx >= 0 && scope != TownsquareScope.international)) {
+      return TownsquareActionResult(
+        success: false,
+        errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+        message:
+            'Community Privacy Protection blocked reposting across feed scopes.',
+        traceId: traceId,
+      );
+    }
+    final bool newlyReposted = _repostedPostIds.add(postId);
+    if (!newlyReposted) {
+      _repostedPostIds.remove(postId);
+    }
+    int updatedCount;
+    if (commIdx >= 0) {
+      final TownsquarePostItem cur = _communityFeed[commIdx];
+      updatedCount =
+          (cur.repostsCount + (newlyReposted ? 1 : -1)).clamp(0, 999999);
+      _communityFeed[commIdx] = cur.copyWith(
+        repostsCount: updatedCount,
+        isRepostedByMe: newlyReposted,
+      );
+    } else {
+      final TownsquarePostItem cur = _internationalFeed[intlIdx];
+      updatedCount =
+          (cur.repostsCount + (newlyReposted ? 1 : -1)).clamp(0, 999999);
+      _internationalFeed[intlIdx] = cur.copyWith(
+        repostsCount: updatedCount,
+        isRepostedByMe: newlyReposted,
+      );
+    }
+    return TownsquareActionResult(
+      success: true,
+      message: newlyReposted ? 'Reposted in this feed.' : 'Repost removed.',
+      count: updatedCount,
+      active: newlyReposted,
+      traceId: traceId,
+    );
+  }
+
+  @override
+  TownsquareActionResult toggleEventRsvp({
+    required String eventPostId,
+    required bool going,
+  }) {
+    final String traceId = _nextTrace('ts-rsvp');
+    if (isActiveMemberTourist) {
+      return TownsquareActionResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Guest visitors cannot RSVP to community events.',
+        traceId: traceId,
+      );
+    }
+    final int idx =
+        _communityFeed.indexWhere((TownsquarePostItem p) => p.id == eventPostId);
+    if (idx < 0 || _communityFeed[idx].kind != TownsquarePostKind.event) {
+      return TownsquareActionResult(
+        success: false,
+        errorCode: 'RELAY_EVENT_NOT_FOUND',
+        message: 'Event could not be found.',
+        traceId: traceId,
+      );
+    }
+    final bool wasGoing = _rsvpEventPostIds.contains(eventPostId);
+    if (going) {
+      _rsvpEventPostIds.add(eventPostId);
+    } else {
+      _rsvpEventPostIds.remove(eventPostId);
+    }
+    final TownsquarePostItem cur = _communityFeed[idx];
+    final int delta = (going == wasGoing) ? 0 : (going ? 1 : -1);
+    final int updatedCount = (cur.rsvpGoingCount + delta).clamp(0, 999999);
+    _communityFeed[idx] = cur.copyWith(
+      rsvpGoingCount: updatedCount,
+      isGoing: going,
+    );
+    return TownsquareActionResult(
+      success: true,
+      message: going ? 'Marked as Going.' : 'RSVP cancelled.',
+      count: updatedCount,
+      active: going,
+      traceId: traceId,
+    );
+  }
+
+  @override
+  bool toggleSaveTownsquarePost({
+    required String postId,
+    required bool saved,
+  }) {
+    final String clean = postId.trim();
+    if (clean.isEmpty) return false;
+    if (saved) {
+      _savedTownsquarePostIds.add(clean);
+    } else {
+      _savedTownsquarePostIds.remove(clean);
+    }
+    return saved;
+  }
+
+  @override
+  Set<String> loadSavedTownsquarePostIds() =>
+      Set<String>.unmodifiable(_savedTownsquarePostIds);
+
+  @override
+  TownsquareActionResult deleteTownsquarePost({
+    required String postId,
+    required TownsquareScope scope,
+  }) {
+    final String traceId = _nextTrace('ts-del');
+    final List<TownsquarePostItem> list = scope == TownsquareScope.international
+        ? _internationalFeed
+        : _communityFeed;
+    final int idx = list.indexWhere((TownsquarePostItem p) => p.id == postId);
+    if (idx < 0) {
+      return TownsquareActionResult(
+        success: false,
+        errorCode: 'RELAY_EVENT_NOT_FOUND',
+        message: 'Post could not be found.',
+        traceId: traceId,
+      );
+    }
+    final TownsquarePostItem post = list[idx];
+    final bool isOwn = post.authorPubkey != null &&
+        (post.authorPubkey == _personalProfile.pubkey ||
+            (isMerchantOrStaff && post.authorPubkey == _shopProfile.pubkey));
+    if (!isOwn) {
+      return TownsquareActionResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'You can only delete your own posts.',
+        traceId: traceId,
+      );
+    }
+    list.removeAt(idx);
+    _savedTownsquarePostIds.remove(postId);
+    _repostedPostIds.remove(postId);
+    _rsvpEventPostIds.remove(postId);
+    return TownsquareActionResult(
+      success: true,
+      message: scope == TownsquareScope.international
+          ? 'Deletion request sent to public relays.'
+          : 'Post deleted from Townsquare.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  TownsquareActionResult moderateTownsquarePost({
+    required String postId,
+    required String action,
+    String? reason,
+  }) {
+    final String traceId = _nextTrace('ts-mod');
+    if (!isActiveMemberSteward) {
+      return TownsquareActionResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Only community stewards can moderate Townsquare posts.',
+        traceId: traceId,
+      );
+    }
+    final String cleanAction = action.trim().toLowerCase();
+    final int idx =
+        _communityFeed.indexWhere((TownsquarePostItem p) => p.id == postId);
+    if (idx < 0) {
+      final bool isIntl = _internationalFeed
+          .any((TownsquarePostItem p) => p.id == postId);
+      return TownsquareActionResult(
+        success: false,
+        errorCode: isIntl ? 'RELAY_SCOPE_LEAK_BLOCKED' : 'RELAY_EVENT_NOT_FOUND',
+        message: isIntl
+            ? 'Steward moderation applies only to local community posts.'
+            : 'Post could not be found.',
+        traceId: traceId,
+      );
+    }
+    if (cleanAction == 'pin') {
+      if (!_communityFeed[idx].isPinned) {
+        _enforceMaxPinnedCommunityPosts(maxExisting: 1);
+      }
+      _communityFeed[idx] = _communityFeed[idx].copyWith(isPinned: true);
+      return TownsquareActionResult(
+        success: true,
+        message: 'Pinned to top of Townsquare.',
+        active: true,
+        traceId: traceId,
+      );
+    }
+    if (cleanAction == 'unpin') {
+      _communityFeed[idx] = _communityFeed[idx].copyWith(isPinned: false);
+      return TownsquareActionResult(
+        success: true,
+        message: 'Unpinned from Townsquare.',
+        active: false,
+        traceId: traceId,
+      );
+    }
+    if (cleanAction == 'hide') {
+      final String cleanReason = (reason ?? '').trim();
+      if (cleanReason.isEmpty) {
+        return TownsquareActionResult(
+          success: false,
+          errorCode: 'MODERATION_REPORT_INVALID',
+          message: 'Enter a short reason before hiding a post.',
+          traceId: traceId,
+        );
+      }
+      if (_hasForbiddenControlOrBidi(cleanReason)) {
+        return TownsquareActionResult(
+          success: false,
+          errorCode: 'WALLET_INVOICE_MALFORMED',
+          message: 'Moderation reason contains unsupported control characters.',
+          traceId: traceId,
+        );
+      }
+      if (_hasRawHtmlOrScript(cleanReason)) {
+        return TownsquareActionResult(
+          success: false,
+          errorCode: 'CLASSROOM_RAW_HTML_REJECTED',
+          message: 'Plain text only — raw HTML or script tags are not allowed.',
+          traceId: traceId,
+        );
+      }
+      if (_containsZeroGpsViolation(cleanReason)) {
+        return TownsquareActionResult(
+          success: false,
+          errorCode: 'ZERO_GPS_VIOLATION',
+          message: 'Exact GPS coordinates and map links are not allowed.',
+          traceId: traceId,
+        );
+      }
+      _hiddenPostIds.add(postId);
+      _communityFeed[idx] = _communityFeed[idx].copyWith(isPinned: false);
+      return TownsquareActionResult(
+        success: true,
+        message: 'Post hidden from community Townsquare.',
+        active: true,
+        traceId: traceId,
+      );
+    }
+    return TownsquareActionResult(
+      success: false,
+      errorCode: 'MODERATION_REPORT_INVALID',
+      message: 'Unsupported moderation action.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  bool toggleMutePubkey({
+    required String pubkey,
+    required bool muted,
+  }) {
+    final String clean = pubkey.trim().toLowerCase();
+    if (clean.isEmpty) return false;
+    if (muted) {
+      _mutedPubkeys.add(clean);
+    } else {
+      _mutedPubkeys.remove(clean);
+    }
+    return muted;
+  }
+
+  @override
+  Set<String> loadMutedPubkeys() => Set<String>.unmodifiable(_mutedPubkeys);
+
+  @override
+  bool get touristCanPostGeneral => _touristCanPostGeneral;
+
+  @override
+  bool get isActiveMemberTourist {
+    final List<String> roles = _activeMemberRoles
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toList();
+    return roles.isNotEmpty && roles.every((String r) => r == 'tourist');
+  }
+
+  @override
+  bool get isActiveMemberSteward => _activeMemberRoles.any((String r) {
+        final String norm = r.trim().toLowerCase();
+        return norm == 'owner' || norm == 'board_admin' || norm == 'moderator';
+      });
+
+  @override
+  bool get canPublishAnnouncements => _activeMemberRoles.any((String r) {
+        final String norm = r.trim().toLowerCase();
+        return norm == 'owner' ||
+            norm == 'board_admin' ||
+            norm == 'moderator' ||
+            norm == 'educator';
+      });
+
+  @override
+  bool get canPublishMerchantDeals => _activeMemberRoles.any((String r) {
+        final String norm = r.trim().toLowerCase();
+        return norm == 'verified_merchant' ||
+            norm == 'shop_manager' ||
+            norm == 'owner' ||
+            norm == 'board_admin';
+      });
+
+  bool _canAccessOfficialRoleChannel(String? slug) {
+    final Set<String> roles = _activeMemberRoles
+        .map((String r) => r.trim().toLowerCase())
+        .toSet();
+    if (isActiveMemberTourist) return false;
+    switch ((slug ?? '').trim().toLowerCase()) {
+      case 'merchants':
+        return roles.contains('verified_merchant') ||
+            roles.contains('shop_manager') ||
+            roles.contains('cashier_pos') ||
+            roles.contains('owner') ||
+            roles.contains('board_admin') ||
+            roles.contains('moderator');
+      case 'program-mothers':
+        return roles.contains('program_member') ||
+            roles.contains('educator') ||
+            roles.contains('owner') ||
+            roles.contains('board_admin') ||
+            roles.contains('moderator');
+      case 'board-private':
+        return roles.contains('owner') ||
+            roles.contains('board_admin') ||
+            roles.contains('moderator');
+      default:
+        return roles.contains('owner') || roles.contains('board_admin');
+    }
+  }
+
+  static final RegExp _communityGroupSlugPattern =
+      RegExp(r'^group-[a-z0-9][a-z0-9-]{1,31}$');
+  static const Set<String> _reservedOfficialSlugs = <String>{
+    'general',
+    'announcements',
+    'discounts',
+    'board-private',
+    'program-mothers',
+    'merchants',
+  };
+
+  @override
+  List<ChatGroupModel> loadChatGroups() {
+    if (isActiveMemberTourist) {
+      return const <ChatGroupModel>[];
+    }
+    final List<ChatGroupModel> visible = <ChatGroupModel>[];
+    for (final ChatGroupModel grp in _chatGroups) {
+      if (grp.isArchived) continue;
+      if (grp.kind == ChatGroupKind.roleChannel &&
+          !_canAccessOfficialRoleChannel(grp.channelSlug)) {
+        continue;
+      }
+      final bool canModerate = grp.kind == ChatGroupKind.communityNip29 &&
+          (isActiveMemberSteward || grp.creatorPubkey == _personalProfile.pubkey);
+      visible.add(
+        grp.copyWith(
+          canModerate: canModerate,
+          unreadCount: getUnreadCountForThread(grp.id),
+        ),
+      );
+    }
+    return List<ChatGroupModel>.unmodifiable(visible);
+  }
+
+  @override
+  ChatGroupOperationResult createChatGroup({
+    required String name,
+    required ChatGroupKind kind,
+    ChatGroupVisibility visibility = ChatGroupVisibility.openCommunity,
+    String description = '',
+    List<String> memberPubkeys = const <String>[],
+    String? slug,
+  }) {
+    final String traceId = _nextTrace('grp-create');
+    if (isActiveMemberTourist) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Guest visitors cannot create chat groups.',
+        traceId: traceId,
+      );
+    }
+    final String cleanName = name.trim();
+    final String cleanDesc = description.trim();
+    if (cleanName.isEmpty || cleanName.runes.length > 64) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Enter a group name between 1 and 64 characters.',
+        traceId: traceId,
+      );
+    }
+    if (cleanDesc.runes.length > 280) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Description must be 280 characters or fewer.',
+        traceId: traceId,
+      );
+    }
+    if (_hasForbiddenControlOrBidi(cleanName) ||
+        _hasForbiddenControlOrBidi(cleanDesc)) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Remove unsupported control or hidden formatting characters.',
+        traceId: traceId,
+      );
+    }
+    if (_hasRawHtmlOrScript(cleanName) || _hasRawHtmlOrScript(cleanDesc)) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'CLASSROOM_RAW_HTML_REJECTED',
+        message: 'Plain text only — raw HTML or script tags are not allowed.',
+        traceId: traceId,
+      );
+    }
+    if (_containsZeroGpsViolation(cleanName) ||
+        _containsZeroGpsViolation(cleanDesc)) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'ZERO_GPS_VIOLATION',
+        message:
+            'For your privacy, exact GPS coordinates and map links are not allowed.',
+        traceId: traceId,
+      );
+    }
+    if (kind == ChatGroupKind.roleChannel) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Official role groups are managed by the community board.',
+        traceId: traceId,
+      );
+    }
+    if (kind == ChatGroupKind.privateE2ee) {
+      final Set<String> uniqueParticipants = <String>{
+        _personalProfile.pubkey.trim().toLowerCase(),
+      };
+      for (final String rawPk in memberPubkeys) {
+        final String norm = rawPk.trim().toLowerCase();
+        if (!_hex64Pattern.hasMatch(norm)) {
+          return ChatGroupOperationResult(
+            success: false,
+            errorCode: 'WALLET_INVOICE_MALFORMED',
+            message: 'Every private group participant must have a valid profile ID.',
+            traceId: traceId,
+          );
+        }
+        uniqueParticipants.add(norm);
+      }
+      if (uniqueParticipants.length < 3 || uniqueParticipants.length > 25) {
+        return ChatGroupOperationResult(
+          success: false,
+          errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+          message:
+              'Private encrypted groups require 3 to 25 total members (choose at least 2 neighbors).',
+          traceId: traceId,
+        );
+      }
+      final ChatGroupModel grp = ChatGroupModel(
+        id: 'e2ee_grp_${_groupCounter++}',
+        name: cleanName,
+        kind: ChatGroupKind.privateE2ee,
+        visibility: ChatGroupVisibility.inviteOnly,
+        description: cleanDesc,
+        memberPubkeys: List<String>.unmodifiable(uniqueParticipants),
+        memberCount: uniqueParticipants.length,
+        creatorPubkey: _personalProfile.pubkey,
+        isJoined: true,
+        canWrite: true,
+        canModerate: false,
+        lastMessagePreview: 'Private encrypted group created',
+        lastMessageUnix: nowUnix,
+      );
+      _chatGroups.insert(0, grp);
+      return ChatGroupOperationResult(
+        success: true,
+        group: grp,
+        message: 'Private encrypted group "$cleanName" created.',
+        traceId: traceId,
+      );
+    }
+
+    // Community Group (`community_nip29`): rate limit 3/24h + `group-<slug>` validation
+    _memberGroupCreationTimestamps.removeWhere(
+      (int ts) => (nowUnix - ts) >= 86400,
+    );
+    if (_memberGroupCreationTimestamps.length >= 3) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'RELAY_RATE_LIMITED',
+        message: 'You can create up to 3 community groups per 24 hours.',
+        traceId: traceId,
+      );
+    }
+    final String rawSlugSource = (slug != null && slug.trim().isNotEmpty)
+        ? slug.trim().toLowerCase()
+        : 'group-${cleanName.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '-').replaceAll(RegExp(r'^-+|-+$'), '')}';
+    final String candidateSlug = rawSlugSource.startsWith('group-')
+        ? rawSlugSource
+        : 'group-$rawSlugSource';
+    final String bareSlug = candidateSlug.substring('group-'.length);
+    if (!_communityGroupSlugPattern.hasMatch(candidateSlug) ||
+        candidateSlug.contains('--') ||
+        candidateSlug.endsWith('-') ||
+        _reservedOfficialSlugs.contains(bareSlug) ||
+        bareSlug.startsWith('classroom-')) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Choose a valid community group name (letters and numbers).',
+        traceId: traceId,
+      );
+    }
+    String uniqueSlug = candidateSlug;
+    int suffix = 2;
+    while (_chatGroups.any((ChatGroupModel g) => g.channelSlug == uniqueSlug)) {
+      uniqueSlug = '${candidateSlug.substring(0, candidateSlug.length.clamp(0, 34))}-$suffix';
+      suffix++;
+    }
+    _memberGroupCreationTimestamps.add(nowUnix);
+    final ChatGroupVisibility effectiveVis =
+        visibility == ChatGroupVisibility.inviteOnly
+            ? ChatGroupVisibility.inviteOnly
+            : ChatGroupVisibility.openCommunity;
+    final ChatGroupModel grp = ChatGroupModel(
+      id: uniqueSlug,
+      name: cleanName,
+      kind: ChatGroupKind.communityNip29,
+      visibility: effectiveVis,
+      description: cleanDesc,
+      channelSlug: uniqueSlug,
+      memberPubkeys: <String>[_personalProfile.pubkey],
+      memberCount: 1,
+      creatorPubkey: _personalProfile.pubkey,
+      isJoined: true,
+      canWrite: true,
+      canModerate: true,
+      lastMessagePreview: 'Community group created',
+      lastMessageUnix: nowUnix,
+    );
+    _chatGroups.insert(0, grp);
+    return ChatGroupOperationResult(
+      success: true,
+      group: grp,
+      message: 'Community group "$cleanName" created.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  ChatGroupOperationResult joinOrLeaveChatGroup({
+    required String groupId,
+    required bool join,
+  }) {
+    final String traceId = _nextTrace('grp-join');
+    if (isActiveMemberTourist) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Guest visitors cannot join community groups.',
+        traceId: traceId,
+      );
+    }
+    final int idx =
+        _chatGroups.indexWhere((ChatGroupModel g) => g.id == groupId);
+    if (idx < 0 || _chatGroups[idx].isArchived) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'RELAY_EVENT_NOT_FOUND',
+        message: 'Group could not be found.',
+        traceId: traceId,
+      );
+    }
+    final ChatGroupModel cur = _chatGroups[idx];
+    if (cur.kind == ChatGroupKind.roleChannel) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Official role groups follow your community role automatically.',
+        traceId: traceId,
+      );
+    }
+    if (join &&
+        cur.visibility == ChatGroupVisibility.inviteOnly &&
+        !cur.memberPubkeys.contains(_personalProfile.pubkey)) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'This group is invite-only.',
+        traceId: traceId,
+      );
+    }
+    final List<String> updatedMembers = List<String>.of(cur.memberPubkeys);
+    int updatedCount = cur.memberCount;
+    if (join && !cur.isJoined) {
+      if (!updatedMembers.contains(_personalProfile.pubkey)) {
+        updatedMembers.add(_personalProfile.pubkey);
+      }
+      updatedCount = cur.memberCount + 1;
+    } else if (!join && cur.isJoined) {
+      updatedMembers.remove(_personalProfile.pubkey);
+      updatedCount = (cur.memberCount - 1).clamp(0, 999999);
+    }
+    final ChatGroupModel next = cur.copyWith(
+      isJoined: join,
+      memberPubkeys: List<String>.unmodifiable(updatedMembers),
+      memberCount: updatedCount,
+    );
+    _chatGroups[idx] = next;
+    return ChatGroupOperationResult(
+      success: true,
+      group: next,
+      message: join ? 'Joined ${next.name}.' : 'Left ${next.name}.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  List<GroupChatMessageModel> loadGroupChatMessages(String groupId) {
+    if (isActiveMemberTourist) {
+      return const <GroupChatMessageModel>[];
+    }
+    final List<GroupChatMessageModel> list =
+        _groupChatMessages[groupId.trim()] ?? const <GroupChatMessageModel>[];
+    return List<GroupChatMessageModel>.unmodifiable(
+      list.where(
+        (GroupChatMessageModel m) =>
+            !_mutedPubkeys.contains(m.senderPubkey.trim().toLowerCase()),
+      ),
+    );
+  }
+
+  @override
+  GroupMessageOperationResult sendGroupChatMessage({
+    required String groupId,
+    required String content,
+  }) {
+    final String traceId = _nextTrace('grp-send');
+    if (isActiveMemberTourist) {
+      return GroupMessageOperationResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Guest visitors cannot post in community groups.',
+        traceId: traceId,
+      );
+    }
+    final int idx =
+        _chatGroups.indexWhere((ChatGroupModel g) => g.id == groupId);
+    if (idx < 0 || _chatGroups[idx].isArchived) {
+      return GroupMessageOperationResult(
+        success: false,
+        errorCode: 'RELAY_EVENT_NOT_FOUND',
+        message: 'Group could not be found.',
+        traceId: traceId,
+      );
+    }
+    final ChatGroupModel grp = _chatGroups[idx];
+    if (!grp.isJoined || !grp.canWrite) {
+      return GroupMessageOperationResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Join this group first to send messages.',
+        traceId: traceId,
+      );
+    }
+    final String clean = content.trim();
+    if (clean.isEmpty || utf8.encode(clean).length > 4096) {
+      return GroupMessageOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Enter a message between 1 and 4,096 bytes.',
+        traceId: traceId,
+      );
+    }
+    if (_hasForbiddenControlOrBidi(clean)) {
+      return GroupMessageOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Remove unsupported control or hidden formatting characters.',
+        traceId: traceId,
+      );
+    }
+    if (_hasRawHtmlOrScript(clean)) {
+      return GroupMessageOperationResult(
+        success: false,
+        errorCode: 'CLASSROOM_RAW_HTML_REJECTED',
+        message: 'Plain text only — raw HTML or script tags are not allowed.',
+        traceId: traceId,
+      );
+    }
+    if (_containsZeroGpsViolation(clean)) {
+      return GroupMessageOperationResult(
+        success: false,
+        errorCode: 'ZERO_GPS_VIOLATION',
+        message:
+            'For your privacy, exact GPS coordinates and map links are not allowed.',
+        traceId: traceId,
+      );
+    }
+    final GroupChatMessageModel msg = GroupChatMessageModel(
+      id: 'gmsg_${_groupMsgCounter++}',
+      groupId: groupId,
+      senderPubkey: _personalProfile.pubkey,
+      senderName: _personalProfile.displayName,
+      senderInitials: _personalProfile.initials,
+      body: clean,
+      timestampLabel: formatDmClockTime(nowUnix),
+      createdAtUnix: nowUnix,
+      isOutgoing: true,
+      protocolLabel: grp.kind == ChatGroupKind.privateE2ee
+          ? 'Private Group · E2EE'
+          : (grp.kind == ChatGroupKind.roleChannel
+              ? 'Role Group'
+              : 'Community Group'),
+    );
+    _groupChatMessages
+        .putIfAbsent(groupId, () => <GroupChatMessageModel>[])
+        .add(msg);
+    _chatGroups[idx] = grp.copyWith(
+      lastMessagePreview: clean,
+      lastMessageUnix: nowUnix,
+    );
+    markChatThreadRead(groupId);
+    return GroupMessageOperationResult(
+      success: true,
+      chatMessage: msg,
+      message: 'Message sent.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  ChatGroupOperationResult archiveChatGroup({
+    required String groupId,
+    required String reason,
+  }) {
+    final String traceId = _nextTrace('grp-archive');
+    if (isActiveMemberTourist) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Guest visitors cannot archive community groups.',
+        traceId: traceId,
+      );
+    }
+    final int idx =
+        _chatGroups.indexWhere((ChatGroupModel g) => g.id == groupId);
+    if (idx < 0) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'RELAY_EVENT_NOT_FOUND',
+        message: 'Group could not be found.',
+        traceId: traceId,
+      );
+    }
+    final ChatGroupModel grp = _chatGroups[idx];
+    if (grp.kind != ChatGroupKind.communityNip29) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Only member community groups can be archived here.',
+        traceId: traceId,
+      );
+    }
+    final bool authorized = isActiveMemberSteward ||
+        grp.creatorPubkey == _personalProfile.pubkey;
+    if (!authorized) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Only community stewards or the group creator can archive this group.',
+        traceId: traceId,
+      );
+    }
+    final String cleanReason = reason.trim();
+    if (cleanReason.isEmpty) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'MODERATION_REPORT_INVALID',
+        message: 'Enter a short reason before archiving this group.',
+        traceId: traceId,
+      );
+    }
+    if (_hasForbiddenControlOrBidi(cleanReason)) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Remove unsupported control or hidden formatting characters.',
+        traceId: traceId,
+      );
+    }
+    if (_hasRawHtmlOrScript(cleanReason)) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'CLASSROOM_RAW_HTML_REJECTED',
+        message: 'Plain text only — raw HTML or script tags are not allowed.',
+        traceId: traceId,
+      );
+    }
+    if (_containsZeroGpsViolation(cleanReason)) {
+      return ChatGroupOperationResult(
+        success: false,
+        errorCode: 'ZERO_GPS_VIOLATION',
+        message:
+            'For your privacy, exact GPS coordinates and map links are not allowed.',
+        traceId: traceId,
+      );
+    }
+    final ChatGroupModel archived = grp.copyWith(isArchived: true);
+    _chatGroups[idx] = archived;
+    return ChatGroupOperationResult(
+      success: true,
+      group: archived,
+      message: 'Community group archived.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  void markChatThreadRead(String threadId) {
+    final String clean = threadId.trim();
+    if (clean.isEmpty) return;
+    final List<GroupChatMessageModel>? grpMsgs = _groupChatMessages[clean];
+    if (grpMsgs != null) {
+      for (final GroupChatMessageModel m in grpMsgs) {
+        if (!m.isOutgoing) {
+          _readChatMessageIds.add(m.id);
+        }
+      }
+      return;
+    }
+    for (final PrivateDmMessage dm in _privateDms) {
+      if (dm.peerPubkey == clean && !dm.isOutgoing) {
+        _readChatMessageIds.add(dm.id);
+      }
+    }
+  }
+
+  @override
+  int getUnreadCountForThread(String threadId) {
+    final String clean = threadId.trim();
+    if (clean.isEmpty) return 0;
+    final List<GroupChatMessageModel>? grpMsgs = _groupChatMessages[clean];
+    if (grpMsgs != null) {
+      return grpMsgs
+          .where(
+            (GroupChatMessageModel m) =>
+                !m.isOutgoing && !_readChatMessageIds.contains(m.id),
+          )
+          .length;
+    }
+    return _privateDms
+        .where(
+          (PrivateDmMessage dm) =>
+              dm.peerPubkey == clean &&
+              !dm.isOutgoing &&
+              !_readChatMessageIds.contains(dm.id),
+        )
+        .length;
+  }
+
+  @override
+  int get totalUnreadChatsCount {
+    int total = _privateDms
+        .where(
+          (PrivateDmMessage dm) =>
+              !dm.isOutgoing && !_readChatMessageIds.contains(dm.id),
+        )
+        .length;
+    for (final ChatGroupModel grp in loadChatGroups()) {
+      if (grp.isJoined && !grp.isArchived) {
+        total += getUnreadCountForThread(grp.id);
+      }
+    }
+    return total;
   }
 
   MarketProductItem _hydrateListingPhoto(MarketProductItem p) {
@@ -5748,6 +7512,14 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     _staffMembers.clear();
     _privateDms.clear();
     _followedPubkeys.clear();
+    _savedTownsquarePostIds.clear();
+    _rsvpEventPostIds.clear();
+    _repostedPostIds.clear();
+    _mutedPubkeys.clear();
+    _hiddenPostIds.clear();
+    _readChatMessageIds.clear();
+    _townsquareReplies.clear();
+    _groupChatMessages.clear();
     _webGuard.lockAndWipeWebSession();
   }
 
@@ -6537,6 +8309,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       );
     }
     final CommunitySummaryModel target = _communities[idx];
+    final bool communityChanged = target.id != _activeCommunityId;
     _activeCommunityId = target.id;
     communityName = target.name;
     communityShortName = target.shortName;
@@ -6547,6 +8320,24 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       activeRelayUrl: target.relayUrl,
       activeBlossomUrl: nextBlossom ?? '',
     );
+    if (communityChanged) {
+      // Reset community-scoped feeds, groups, DMs, bookmarks, RSVPs, pins, and hides (`SEC-T4-09`).
+      final Set<String> communityPostIds =
+          _communityFeed.map((TownsquarePostItem p) => p.id).toSet();
+      _communityFeed.clear();
+      for (final String pid in communityPostIds) {
+        _townsquareReplies.remove(pid);
+      }
+      _savedTownsquarePostIds.clear();
+      _rsvpEventPostIds.clear();
+      _repostedPostIds.clear();
+      _hiddenPostIds.clear();
+      _chatGroups.clear();
+      _groupChatMessages.clear();
+      _memberGroupCreationTimestamps.clear();
+      _privateDms.clear();
+      _readChatMessageIds.clear();
+    }
     // Update community-managed handles to active community domain (preserving BYO override!)
     if (_personalProfile.lud16State != Lud16States.activeByoOverride &&
         _personalProfile.handle != null) {
@@ -6695,6 +8486,17 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       );
     }
     final UserProfileModel? peer = loadPublicProfile(cleanPeer);
+    if (isActiveMemberTourist &&
+        (peer == null ||
+            !AppRuntimeFacade.isVerifiedMerchantOrStewardProfile(peer))) {
+      return DmOperationResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message:
+            'As a guest, you can message verified merchants and community stewards.',
+        traceId: traceId,
+      );
+    }
     final String peerName = peer?.displayName ??
         (cleanPeer.length >= 8 ? 'Member ${cleanPeer.substring(0, 8)}…' : cleanPeer);
     final PrivateDmMessage dm = PrivateDmMessage(
@@ -6709,6 +8511,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       peerPictureUrl: peer?.pictureUrl,
     );
     _privateDms.add(dm);
+    markChatThreadRead(cleanPeer);
     return DmOperationResult(
       success: true,
       dm: dm,
@@ -7726,8 +9529,12 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     }
 
     // Slot 2: Unread DMs (ONLY when > 0; STRICTLY ZERO DM plaintext body!)
-    final List<PrivateDmMessage> incomingDms =
-        _privateDms.where((PrivateDmMessage m) => !m.isOutgoing).toList();
+    final List<PrivateDmMessage> incomingDms = _privateDms
+        .where(
+          (PrivateDmMessage m) =>
+              !m.isOutgoing && !_readChatMessageIds.contains(m.id),
+        )
+        .toList();
     if (incomingDms.isNotEmpty) {
       final Map<String, UnreadDmSenderSummary> byPeer =
           <String, UnreadDmSenderSummary>{};

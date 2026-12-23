@@ -5,6 +5,11 @@ use core_types::{DomainError, ErrorCode, NostrEventEnvelope, RelayScope};
 /// Nostr event kinds strictly forbidden across all scopes (`NIP-04` ban).
 pub const KIND_LEGACY_NIP04_DM: u16 = 4;
 
+/// Nostr social & `NIP-29` group chat kinds governed by `ADR-0006` §10 scope firewall.
+pub const KIND_DELETION: u16 = 5;
+pub const KIND_REPOST: u16 = 6;
+pub const KIND_NIP29_CHAT_MESSAGE: u16 = 9;
+
 /// Public-leakage-sensitive kinds checked for private community relay URLs.
 pub const KIND_RELAY_LIST_METADATA: u16 = 10002;
 pub const KIND_FOLLOW_LIST: u16 = 3;
@@ -12,9 +17,12 @@ pub const KIND_PROFILE_METADATA: u16 = 0;
 pub const KIND_ZAP_REQUEST: u16 = 9734;
 pub const KIND_ZAP_RECEIPT: u16 = 9735;
 
-/// Community-only governance/auth kinds that MUST NEVER leave onto `PublicInternational`.
+/// Community-only governance/auth/chat kinds that MUST NEVER leave onto `PublicInternational`.
 fn is_community_only_kind(kind: u16) -> bool {
-    matches!(kind, 22242 | 27235 | 13534 | 28934 | 39000..=39003)
+    matches!(
+        kind,
+        KIND_NIP29_CHAT_MESSAGE | 22242 | 27235 | 13534 | 28934 | 39000..=39003
+    )
 }
 
 fn contains_any_private_relay(haystack: &str, known_private_community_relays: &[&str]) -> bool {
@@ -62,11 +70,14 @@ pub fn validate_outbound_scope(
                 .with_detail("LOCAL_COMMUNITY, NIP-70 ['-'], or community-only kind blocked from PublicRelayPool"));
             }
 
-            // Block leaking private community relay/Blossom URLs across kind:0, 3, 10002, 9734, 9735 (`SEC-P4S5-02`)
+            // Block leaking private community relay/Blossom URLs across kind:0, 1, 3, 5, 6, 10002, 9734, 9735 (`SEC-P4S5-02`, `ADR-0006` §10.3)
             if matches!(
                 event.kind,
                 KIND_PROFILE_METADATA
+                    | 1
                     | KIND_FOLLOW_LIST
+                    | KIND_DELETION
+                    | KIND_REPOST
                     | KIND_RELAY_LIST_METADATA
                     | KIND_ZAP_REQUEST
                     | KIND_ZAP_RECEIPT
@@ -174,4 +185,220 @@ pub fn validate_encrypted_transport_version(
         trace_id,
     )
     .with_detail("only NIP-44 encryption is permitted; NIP-04 rejected fail-closed"))
+}
+
+/// Validates a `NIP-18` `kind:6` 1-tap repost against strict same-scope isolation (`ADR-0006` §10.1 #2).
+/// Fails closed with `ErrorCode::RelayScopeLeakBlocked` if `original_scope != target_scope`
+/// (especially `LocalCommunity -> PublicInternational`) or if `repost_event.kind != KIND_REPOST`,
+/// and delegates to [`validate_outbound_scope`].
+pub fn validate_repost_scope(
+    original_scope: RelayScope,
+    target_scope: RelayScope,
+    repost_event: &NostrEventEnvelope,
+    known_private_community_relays: &[&str],
+    trace_id: &str,
+) -> Result<(), DomainError> {
+    if repost_event.kind != KIND_REPOST {
+        return Err(DomainError::new(
+            ErrorCode::RelayScopeLeakBlocked,
+            "core-protocol-engine::scope_firewall",
+            trace_id,
+        )
+        .with_detail("repost event must be NIP-18 kind:6"));
+    }
+    if original_scope != target_scope {
+        return Err(DomainError::new(
+            ErrorCode::RelayScopeLeakBlocked,
+            "core-protocol-engine::scope_firewall",
+            trace_id,
+        )
+        .with_detail("cross-scope repost is strictly blocked fail-closed"));
+    }
+    validate_outbound_scope(
+        repost_event,
+        original_scope,
+        target_scope,
+        known_private_community_relays,
+        trace_id,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn mk_event(kind: u16, tags: Vec<Vec<&str>>, content: &str) -> NostrEventEnvelope {
+        NostrEventEnvelope {
+            id: "1".repeat(64),
+            pubkey: "2".repeat(64),
+            created_at: 1_700_000_000,
+            kind,
+            tags: tags
+                .into_iter()
+                .map(|row| row.into_iter().map(ToString::to_string).collect())
+                .collect(),
+            content: content.to_string(),
+            sig: "3".repeat(128),
+        }
+    }
+
+    #[test]
+    fn nip29_kind9_chat_message_never_leaks_to_public_international() {
+        let priv_relays = ["wss://relay.community.example", "https://media.community.example"];
+
+        // Even without ["-"] or ["h", ...], kind:9 MUST fail closed on PublicInternational!
+        let bare_kind9 = mk_event(KIND_NIP29_CHAT_MESSAGE, vec![], "Private group chat");
+        assert_eq!(
+            validate_outbound_scope(
+                &bare_kind9,
+                RelayScope::PublicInternational,
+                RelayScope::PublicInternational,
+                &priv_relays,
+                "t-k9-pub"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+
+        // On LocalCommunity, kind:9 requires NIP-70 ["-"]
+        let local_kind9_missing_dash = mk_event(
+            KIND_NIP29_CHAT_MESSAGE,
+            vec![vec!["h", "group-bakers"]],
+            "Missing dash",
+        );
+        assert_eq!(
+            validate_outbound_scope(
+                &local_kind9_missing_dash,
+                RelayScope::LocalCommunity,
+                RelayScope::LocalCommunity,
+                &priv_relays,
+                "t-k9-nodash"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+
+        let valid_local_kind9 = mk_event(
+            KIND_NIP29_CHAT_MESSAGE,
+            vec![vec!["-"], vec!["h", "group-bakers"]],
+            "Hello bakers!",
+        );
+        assert!(validate_outbound_scope(
+            &valid_local_kind9,
+            RelayScope::LocalCommunity,
+            RelayScope::LocalCommunity,
+            &priv_relays,
+            "t-k9-ok"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn validate_repost_scope_blocks_cross_scope_and_allows_matching_scopes() {
+        let priv_relays = ["wss://relay.community.example", "https://media.community.example"];
+        let post_id = "a".repeat(64);
+        let author_pk = "b".repeat(64);
+
+        let local_repost = mk_event(
+            KIND_REPOST,
+            vec![
+                vec!["-"],
+                vec!["h", "general"],
+                vec!["e", &post_id],
+                vec!["p", &author_pk],
+            ],
+            "",
+        );
+        assert!(validate_repost_scope(
+            RelayScope::LocalCommunity,
+            RelayScope::LocalCommunity,
+            &local_repost,
+            &priv_relays,
+            "t-rep-local-ok"
+        )
+        .is_ok());
+
+        // LocalCommunity -> PublicInternational MUST fail closed even if caller strips ["-"]
+        let public_shaped_repost = mk_event(
+            KIND_REPOST,
+            vec![vec!["e", &post_id], vec!["p", &author_pk]],
+            "",
+        );
+        assert_eq!(
+            validate_repost_scope(
+                RelayScope::LocalCommunity,
+                RelayScope::PublicInternational,
+                &public_shaped_repost,
+                &priv_relays,
+                "t-rep-leak"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+
+        // PublicInternational -> LocalCommunity also blocked fail-closed
+        assert_eq!(
+            validate_repost_scope(
+                RelayScope::PublicInternational,
+                RelayScope::LocalCommunity,
+                &local_repost,
+                &priv_relays,
+                "t-rep-rev-leak"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+
+        // PublicInternational -> PublicInternational without ["-"] or private relay URL allowed
+        assert!(validate_repost_scope(
+            RelayScope::PublicInternational,
+            RelayScope::PublicInternational,
+            &public_shaped_repost,
+            &priv_relays,
+            "t-rep-pub-ok"
+        )
+        .is_ok());
+
+        // PublicInternational -> PublicInternational carrying private relay hint blocked
+        let leaky_pub_repost = mk_event(
+            KIND_REPOST,
+            vec![
+                vec!["e", &post_id, "wss://relay.community.example"],
+                vec!["p", &author_pk],
+            ],
+            "",
+        );
+        assert_eq!(
+            validate_repost_scope(
+                RelayScope::PublicInternational,
+                RelayScope::PublicInternational,
+                &leaky_pub_repost,
+                &priv_relays,
+                "t-rep-priv-url"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+
+        // Non-kind:6 rejected fail-closed
+        let wrong_kind = mk_event(1, vec![vec!["-"], vec!["e", &post_id]], "Not a repost");
+        assert_eq!(
+            validate_repost_scope(
+                RelayScope::LocalCommunity,
+                RelayScope::LocalCommunity,
+                &wrong_kind,
+                &priv_relays,
+                "t-rep-wrong-kind"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+    }
 }

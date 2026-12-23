@@ -594,16 +594,29 @@ void main() {
       expect(nip49.success, isTrue);
       expect(nip49.invoiceOrReceipt, startsWith('ncryptsec1'));
 
-      // 3. Publish real BIP-340 Schnorr signed Townsquare Community post + verify NIP-70 `["-"]` tag + query feed
+      // 3. ADR-0006 §10 RBAC: Neighbor MUST fail closed on Merchant discount posts (`QA-TAB4-01`)
+      final TownsquarePublishResult neighborDiscountBlocked =
+          facade.publishTownsquarePost(
+        scope: TownsquareScope.community,
+        originScope: TownsquareScope.community,
+        channelH: 'discounts',
+        content: 'Unauthorized neighbor discount attempt',
+        discountPercent: 15,
+      );
+      expect(neighborDiscountBlocked.success, isFalse);
+      expect(
+        neighborDiscountBlocked.errorCode,
+        equals('RELAY_CHANNEL_ACL_DENIED'),
+      );
+
+      // Publish real BIP-340 Schnorr signed Townsquare Community note + verify NIP-70 `["-"]` tag + query feed
       final TownsquarePublishResult pubComm = facade.publishTownsquarePost(
         scope: TownsquareScope.community,
         originScope: TownsquareScope.community,
         channelH: 'general',
         content: 'Fresh mangoes at Mama Grace stall #4!',
-        discountPercent: 15,
       );
       expect(pubComm.success, isTrue);
-      expect(pubComm.post?.discountBadge, equals('15% OFF · SATS'));
       expect(pubComm.rawEventJson, isNotNull);
       final Map<String, dynamic> signedEnv =
           jsonDecode(pubComm.rawEventJson!) as Map<String, dynamic>;
@@ -3152,6 +3165,339 @@ void main() {
       );
       expect(liveFailClosed.completed, isFalse);
       expect(liveFailClosed.errorCode, uncachedCourseErrCode);
+    } finally {
+      facade.dispose();
+    }
+  });
+
+  test(
+      'ADR-0006 §10 live Rust cdylib FFI parity: Townsquare notes/events/replies/reposts/RSVP/saves/deletes/mutes, Hybrid Group Chats, DM direction & community switch wipe',
+      () {
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+    );
+    try {
+      final Map<String, dynamic> prov = facade.provisionNativeAccount('246810');
+      expect(prov['status'], equals('ok'));
+      final String ownPk = (prov['message'] as String).trim();
+      expect(ownPk.length, equals(64));
+
+      // SEC-T4-06: loadActiveMemberRoles() lazily hydrates authoritative role from Rust (`neighbor`)
+      expect(facade.loadActiveMemberRoles(), equals(<String>['neighbor']));
+      expect(facade.isActiveMemberTourist, isFalse);
+      expect(facade.isActiveMemberSteward, isFalse);
+
+      // 1. Publish Community Note, Event (Zero-GPS enforced), Reply & International Note
+      final TownsquarePublishResult commNote = facade.publishTownsquarePost(
+        scope: TownsquareScope.community,
+        content: 'Community tree planting meets at Market Square at 09:00!',
+      );
+      expect(commNote.success, isTrue, reason: commNote.message);
+      final String noteId = commNote.post!.id;
+
+      final TownsquarePublishResult zeroGpsBlocked =
+          facade.publishTownsquarePost(
+        scope: TownsquareScope.community,
+        content: 'Meet at -1.148912, 36.960123 behind the stall',
+      );
+      expect(zeroGpsBlocked.success, isFalse);
+      expect(zeroGpsBlocked.errorCode, equals('ZERO_GPS_VIOLATION'));
+
+      final TownsquarePublishResult eventPost = facade.publishTownsquarePost(
+        scope: TownsquareScope.community,
+        postKind: TownsquarePostKind.event,
+        eventTitle: 'Solar Repair Clinic',
+        eventStartUnix: 1700100000,
+        eventLocationLabel: 'Community Hall',
+        content: 'Bring faulty panels and controllers for free neighborhood help.',
+      );
+      expect(eventPost.success, isTrue, reason: eventPost.message);
+      expect(eventPost.post!.kind, equals(TownsquarePostKind.event));
+      final String eventId = eventPost.post!.id;
+
+      // Neighbor denied Announcement & Steward moderation (`RELAY_CHANNEL_ACL_DENIED`)
+      expect(
+        facade
+            .publishTownsquarePost(
+              scope: TownsquareScope.community,
+              postKind: TownsquarePostKind.announcement,
+              content: 'Unauthorized announcement',
+            )
+            .errorCode,
+        equals('RELAY_CHANNEL_ACL_DENIED'),
+      );
+      expect(
+        facade
+            .moderateTownsquarePost(postId: noteId, action: 'pin')
+            .errorCode,
+        equals('RELAY_CHANNEL_ACL_DENIED'),
+      );
+
+      // Reply to Community note + cross-scope reply blocked fail-closed!
+      final TownsquarePublishResult okReply = facade.replyToTownsquarePost(
+        rootPostId: noteId,
+        scope: TownsquareScope.community,
+        content: 'Count me in with two spades!',
+        rootAuthorPubkey: ownPk,
+      );
+      expect(okReply.success, isTrue, reason: okReply.message);
+      final List<TownsquareReplyItem> loadedReplies =
+          facade.loadTownsquareReplies(noteId);
+      expect(loadedReplies.length, equals(1));
+      expect(loadedReplies.first.isOwnReply, isTrue);
+
+      final TownsquarePublishResult crossReply = facade.replyToTownsquarePost(
+        rootPostId: noteId,
+        scope: TownsquareScope.international,
+        content: 'Attempt cross-scope leak',
+      );
+      expect(crossReply.success, isFalse);
+      expect(crossReply.errorCode, equals('RELAY_SCOPE_LEAK_BLOCKED'));
+
+      // 2. Repost (same-scope OK; cross-scope RELAY_SCOPE_LEAK_BLOCKED)
+      final TownsquareActionResult okRepost = facade.repostTownsquarePost(
+        postId: noteId,
+        scope: TownsquareScope.community,
+      );
+      expect(okRepost.success, isTrue, reason: okRepost.message);
+      expect(okRepost.count, equals(1));
+      final TownsquareActionResult crossRepost = facade.repostTownsquarePost(
+        postId: noteId,
+        scope: TownsquareScope.international,
+      );
+      expect(crossRepost.success, isFalse);
+      expect(crossRepost.errorCode, equals('RELAY_SCOPE_LEAK_BLOCKED'));
+
+      // 3. Event RSVP Going / Cancel + Save / Unsave + Mute
+      final TownsquareActionResult rsvpOn = facade.toggleEventRsvp(
+        eventPostId: eventId,
+        going: true,
+      );
+      expect(rsvpOn.success, isTrue, reason: rsvpOn.message);
+      expect(rsvpOn.count, equals(1));
+      final TownsquareActionResult rsvpOff = facade.toggleEventRsvp(
+        eventPostId: eventId,
+        going: false,
+      );
+      expect(rsvpOff.success, isTrue);
+      expect(rsvpOff.count, equals(0));
+
+      expect(
+        facade.toggleSaveTownsquarePost(postId: noteId, saved: true),
+        isTrue,
+      );
+      expect(facade.loadSavedTownsquarePostIds(), contains(noteId));
+      expect(
+        facade.toggleSaveTownsquarePost(postId: noteId, saved: false),
+        isFalse,
+      );
+
+      final String peerA = '1'.padLeft(64, 'a');
+      final String peerB = '2'.padLeft(64, 'b');
+      expect(facade.toggleMutePubkey(pubkey: peerA, muted: true), isTrue);
+      expect(facade.loadMutedPubkeys(), contains(peerA));
+      // Cannot mute own pubkey (Rust fails closed!)
+      expect(facade.toggleMutePubkey(pubkey: ownPk, muted: true), isFalse);
+      expect(facade.loadMutedPubkeys(), isNot(contains(ownPk)));
+      expect(facade.toggleMutePubkey(pubkey: peerA, muted: false), isFalse);
+
+      // 4. Own-post Delete (`NIP-09 kind:5`) removes post from live feed
+      final TownsquareActionResult delRes = facade.deleteTownsquarePost(
+        postId: noteId,
+        scope: TownsquareScope.community,
+      );
+      expect(delRes.success, isTrue, reason: delRes.message);
+      expect(
+        facade
+            .loadLiveTownsquareEvents(TownsquareScope.community)
+            .any((Map<String, dynamic> e) => e['id'] == noteId),
+        isFalse,
+      );
+
+      // 5. CR Blocking #2 & CR Important #7: Discount without `%` renders `SHOP DEAL` + `blossom://<64hex>` resolves to pinned HTTPS origin
+      final String digest64 = 'f' * 64;
+      final TownsquarePostItem parsedDiscount = facade.envelopeToPostForTest(
+        <String, dynamic>{
+          'id': 'evt_discount_no_pct',
+          'pubkey': peerA,
+          'created_at': 1700000100,
+          'kind': 1,
+          'content': 'Fresh baked bread at sunset!',
+          'tags': <List<String>>[
+            <String>['-'],
+            <String>['h', 'discounts'],
+            <String>['t', 'discount'],
+            <String>['image', 'blossom://$digest64'],
+          ],
+        },
+      );
+      expect(parsedDiscount.kind, equals(TownsquarePostKind.discount));
+      expect(parsedDiscount.discountBadge, equals('SHOP DEAL'));
+      expect(parsedDiscount.discountCtaLabel, equals('View Shop'));
+      expect(
+        parsedDiscount.imageRefs.first,
+        startsWith('https://'),
+      );
+      expect(
+        parsedDiscount.imageRefs.first,
+        endsWith('/blossom/$digest64'),
+      );
+
+      // 6. CR Blocking #1: Incoming vs Outgoing DM direction & peer derivation
+      final PrivateDmMessage incomingDm = facade.parseDmMapForTest(
+        <String, dynamic>{
+          'id': 'dm_in_1',
+          'sender_pubkey': peerA,
+          'recipient_pubkey': ownPk,
+          'content': 'Hello neighbor!',
+          'timestamp_unix': 1700000200,
+          'protocol': 'nip17',
+        },
+      );
+      expect(incomingDm.isOutgoing, isFalse);
+      expect(incomingDm.peerPubkey, equals(peerA));
+
+      final PrivateDmMessage outgoingDm = facade.parseDmMapForTest(
+        <String, dynamic>{
+          'id': 'dm_out_1',
+          'sender_pubkey': ownPk,
+          'recipient_pubkey': peerB,
+          'content': 'Hi right back!',
+          'timestamp_unix': 1700000210,
+          'protocol': 'nip17',
+        },
+      );
+      expect(outgoingDm.isOutgoing, isTrue);
+      expect(outgoingDm.peerPubkey, equals(peerB));
+
+      // 7. Hybrid Group Chats: Private E2EE (3..=25) & Community NIP-29 (slug + 3/24h rate limit + messages + archive)
+      expect(
+        facade
+            .createChatGroup(
+              name: 'Too Small E2EE',
+              kind: ChatGroupKind.privateE2ee,
+              memberPubkeys: <String>[peerA],
+            )
+            .errorCode,
+        equals('RELAY_CHANNEL_ACL_DENIED'),
+      );
+      String hex64Peer(int i) => i.toRadixString(16).padLeft(64, 'c');
+      expect(
+        facade
+            .createChatGroup(
+              name: 'Too Big E2EE',
+              kind: ChatGroupKind.privateE2ee,
+              memberPubkeys: List<String>.generate(25, (int i) => hex64Peer(i + 1)),
+            )
+            .errorCode,
+        equals('RELAY_CHANNEL_ACL_DENIED'),
+      );
+      final ChatGroupOperationResult okE2ee = facade.createChatGroup(
+        name: 'Carpool Circle',
+        kind: ChatGroupKind.privateE2ee,
+        memberPubkeys: <String>[peerA, peerB],
+      );
+      expect(okE2ee.success, isTrue, reason: okE2ee.message);
+      expect(okE2ee.group!.memberCount, equals(3));
+
+      final GroupMessageOperationResult e2eeMsg = facade.sendGroupChatMessage(
+        groupId: okE2ee.group!.id,
+        content: 'Leaving Market Square at 07:30.',
+      );
+      expect(e2eeMsg.success, isTrue, reason: e2eeMsg.message);
+      expect(
+        facade.loadGroupChatMessages(okE2ee.group!.id).length,
+        equals(1),
+      );
+
+      // Reserved & double-dash community group slugs blocked; 3/24h rate limit enforced!
+      expect(
+        facade
+            .createChatGroup(
+              name: 'Reserved Merchants',
+              kind: ChatGroupKind.communityNip29,
+              slug: 'merchants',
+            )
+            .errorCode,
+        equals('RELAY_CHANNEL_ACL_DENIED'),
+      );
+      expect(
+        facade
+            .createChatGroup(
+              name: 'Double Dash',
+              kind: ChatGroupKind.communityNip29,
+              slug: 'group-bad--slug',
+            )
+            .errorCode,
+        equals('RELAY_CHANNEL_ACL_DENIED'),
+      );
+      final ChatGroupOperationResult c1 = facade.createChatGroup(
+        name: 'Garden Club',
+        kind: ChatGroupKind.communityNip29,
+        slug: 'group-garden',
+      );
+      final ChatGroupOperationResult c2 = facade.createChatGroup(
+        name: 'Solar Team',
+        kind: ChatGroupKind.communityNip29,
+        slug: 'group-solar',
+      );
+      final ChatGroupOperationResult c3 = facade.createChatGroup(
+        name: 'Choir Circle',
+        kind: ChatGroupKind.communityNip29,
+        slug: 'group-choir',
+      );
+      final ChatGroupOperationResult c4 = facade.createChatGroup(
+        name: 'Fourth Blocked',
+        kind: ChatGroupKind.communityNip29,
+        slug: 'group-fourth',
+      );
+      expect(c1.success, isTrue);
+      expect(c2.success, isTrue);
+      expect(c3.success, isTrue);
+      expect(c4.success, isFalse);
+      expect(c4.errorCode, equals('RELAY_RATE_LIMITED'));
+
+      // Leave & rejoin open community group, then archive & verify sends blocked!
+      expect(
+        facade.joinOrLeaveChatGroup(groupId: c1.group!.id, join: false).success,
+        isTrue,
+      );
+      expect(
+        facade.joinOrLeaveChatGroup(groupId: c1.group!.id, join: true).success,
+        isTrue,
+      );
+      final ChatGroupOperationResult archived = facade.archiveChatGroup(
+        groupId: c1.group!.id,
+        reason: 'Merged into another club',
+      );
+      expect(archived.success, isTrue, reason: archived.message);
+      expect(
+        facade
+            .sendGroupChatMessage(
+              groupId: c1.group!.id,
+              content: 'Blocked after archive',
+            )
+            .errorCode,
+        equals('RELAY_CHANNEL_ACL_DENIED'),
+      );
+
+      // Mark read + unread count check
+      facade.markChatThreadRead(okE2ee.group!.id);
+      expect(facade.getUnreadCountForThread(okE2ee.group!.id), equals(0));
+
+      // 8. SEC-T4-01: Community switch wipes previous community's groups, saved posts & cached DMs
+      final CommunityOperationResult joinKilifi =
+          facade.joinCommunityWithInvite(
+        relayUrl: 'wss://kilifi.circular.example',
+        inviteCode: 'inv_20260000000000000000000000000002',
+      );
+      expect(joinKilifi.success, isTrue, reason: joinKilifi.message);
+      expect(
+        facade
+            .loadChatGroups()
+            .any((ChatGroupModel g) => g.id == 'group-solar'),
+        isFalse,
+      );
     } finally {
       facade.dispose();
     }

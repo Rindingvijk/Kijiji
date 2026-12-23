@@ -715,9 +715,11 @@ void main() {
       // 4. Send Private DM -> pick contact in 2-stage picker -> triggers post-publish sync
       await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('townsquare_dms_btn')));
+      await tester.tap(find.byKey(const Key('townsquare_chats_pill')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('primary_add_fab')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('chats_action_new_dm')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(Key('dm_contact_item_${livePeer.pubkey}')));
       await tester.pumpAndSettle();

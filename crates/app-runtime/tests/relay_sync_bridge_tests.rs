@@ -167,6 +167,27 @@ async fn app_runtime_relay_sync_bridge_transmits_posts_profiles_dms_and_zaps_wit
     };
     assert_eq!(profile_ev.kind, 0);
 
+    // Promote mother_rt's authoritative local role to ProgramMember matching relay-server (`ADR-0006` §10 ACL).
+    let mom_role_invite = mother_rt
+        .issue_community_invite(
+            canonical_wss,
+            &mother_pk,
+            CommunityRole::ProgramMember,
+            1,
+            "t-mom-role-inv",
+        )
+        .unwrap();
+    assert!(matches!(
+        mother_rt.execute_command(
+            RuntimeCommand::JoinCommunityWithInvite {
+                relay_url: canonical_wss.to_string(),
+                invite_code: mom_role_invite,
+            },
+            "t-mom-role-join",
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
     let general_post: NostrEventEnvelope = match mother_rt.execute_command(
         RuntimeCommand::PublishTownsquarePost {
             scope: RelayScope::LocalCommunity,
@@ -174,6 +195,17 @@ async fn app_runtime_relay_sync_bridge_transmits_posts_profiles_dms_and_zaps_wit
             content: "Fresh sukuma wiki available today at Kimbo market!".to_string(),
             discount_percent: None,
             origin_scope: None,
+            post_kind: None,
+            author_slot: None,
+            image_refs: Vec::new(),
+            linked_listing_id: None,
+            discount_expires_at_unix: None,
+            event_title: None,
+            event_start_unix: None,
+            event_location_label: None,
+            pin_announcement: false,
+            reply_to_post_id: None,
+            reply_to_author_pubkey: None,
         },
         "t-mom-gen",
     ) {
@@ -188,6 +220,17 @@ async fn app_runtime_relay_sync_bridge_transmits_posts_profiles_dms_and_zaps_wit
             content: "Private maternal nutrition check-in this Thursday.".to_string(),
             discount_percent: None,
             origin_scope: None,
+            post_kind: None,
+            author_slot: None,
+            image_refs: Vec::new(),
+            linked_listing_id: None,
+            discount_expires_at_unix: None,
+            event_title: None,
+            event_start_unix: None,
+            event_location_label: None,
+            pin_announcement: false,
+            reply_to_post_id: None,
+            reply_to_author_pubkey: None,
         },
         "t-mom-priv",
     ) {

@@ -23,6 +23,8 @@ import 'screens/classroom_course_detail_sheet.dart';
 import 'screens/classroom_lesson_sheet.dart';
 import 'screens/communities_relays_sheet.dart';
 import 'screens/compose_sheets.dart';
+import 'screens/create_group_chat_sheet.dart';
+import 'screens/group_chat_sheet.dart';
 import 'screens/local_merchant_map_sheet.dart';
 import 'screens/market_product_detail_sheet.dart';
 import 'screens/merchant_pos_sheet.dart';
@@ -32,12 +34,14 @@ import 'screens/profiles_settings_sheet.dart';
 import 'screens/public_profile_sheet.dart';
 import 'screens/report_content_sheet.dart';
 import 'screens/sovereign_backup_sheet.dart';
+import 'screens/townsquare_thread_sheet.dart';
 import 'screens/wallet_contacts_sheet.dart';
 import 'screens/wallet_receipt_sheet.dart';
 import 'screens/zap_sheet.dart';
 import 'theme.dart';
 import 'widgets/empty_state_sticker.dart';
 import 'widgets/master_chrome.dart';
+import 'widgets/rounded_sheet.dart';
 import 'widgets/stift_icon.dart';
 import 'widgets/tab_views.dart';
 
@@ -78,8 +82,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   SyncStatusDto? _syncStatus;
   bool _isSyncing = false;
   bool _syncPendingAgain = false;
-  final Set<String> _savedPostIds = <String>{};
-  final Set<String> _rsvpEventIds = <String>{};
+  bool _townsquareSearchOpen = false;
+  String _townsquareQuery = '';
+  final TextEditingController _townsquareSearchController =
+      TextEditingController();
   final TextEditingController _marketSearchController = TextEditingController();
   bool _sensitiveTabLockHeld = false;
   ScreenSecurityController? _tabSecurityController;
@@ -245,17 +251,19 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     final Future<void> Function()? lockCallback = widget.onLockRequested;
     if (lockCallback == null) return;
     _lastWalletOperation = null;
-    _savedPostIds.clear();
-    _rsvpEventIds.clear();
     _workshopPlainTextAnswer = null;
     _marketQuery = '';
     _marketSearchController.clear();
+    _townsquareSearchOpen = false;
+    _townsquareQuery = '';
+    _townsquareSearchController.clear();
     await lockCallback();
   }
 
   @override
   void dispose() {
     _releaseSensitiveTabSecurityLock();
+    _townsquareSearchController.dispose();
     _marketSearchController.dispose();
     super.dispose();
   }
@@ -299,8 +307,16 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
         final bool isDesktop = constraints.maxWidth >= 900;
+        final bool hideTownsquareFabForTourist =
+            _activeTab == AppTab.townsquare &&
+                widget.facade.isActiveMemberTourist &&
+                ((_townsquareScope == TownsquareScope.community &&
+                        !widget.facade.touristCanPostGeneral) ||
+                    _townsquareScope == TownsquareScope.international);
         final bool showFab = widget.initialViewState == ViewState.normal &&
-            (_activeTab == AppTab.market || _activeTab == AppTab.townsquare);
+            (_activeTab == AppTab.market ||
+                (_activeTab == AppTab.townsquare &&
+                    !hideTownsquareFabForTourist));
 
         final bool isShopWalletHeader = _activeTab == AppTab.wallet &&
             snapshot.hasShopVault &&
@@ -373,7 +389,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                       _openMarketAddProductSheet(context, snapshot);
                     } else if (_activeTab == AppTab.townsquare) {
                       if (_townsquareScope == TownsquareScope.dms) {
-                        _openPrivateDmsSheet(context, initialPeerPubkey: null);
+                        _openChatsNewActionSheet(context);
                       } else {
                         _openTownsquareComposeSheet(context, snapshot);
                       }
@@ -710,10 +726,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     final double screenWidth = MediaQuery.sizeOf(context).width;
     final bool compact = screenWidth < 356;
     final bool isDmsActive = _townsquareScope == TownsquareScope.dms;
-    final int unreadCount = widget.facade
-        .loadPrivateDms()
-        .where((PrivateDmMessage m) => !m.isOutgoing)
-        .length;
+    final int unreadCount = widget.facade.totalUnreadChatsCount;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -757,18 +770,17 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             Semantics(
               button: true,
               selected: isDmsActive,
-              label: unreadCount > 0
-                  ? 'Direct messages, $unreadCount unread'
-                  : 'Direct messages',
+              label: unreadCount > 0 ? 'Chats, $unreadCount unread' : 'Chats',
               child: Tooltip(
-                message: 'Direct messages',
+                message: 'Chats',
                 child: Material(
+                  key: const Key('townsquare_dms_btn'),
                   color: isDmsActive
                       ? KijijiTokens.accentBitcoin
                       : KijijiTokens.surfaceEspressoElevated,
                   borderRadius: BorderRadius.circular(999),
                   child: InkWell(
-                    key: const Key('townsquare_dms_btn'),
+                    key: const Key('townsquare_chats_pill'),
                     onTap: () => _selectTownsquareScope(TownsquareScope.dms),
                     borderRadius: BorderRadius.circular(999),
                     child: ConstrainedBox(
@@ -794,7 +806,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                             if (!compact) ...<Widget>[
                               const SizedBox(width: 5),
                               Text(
-                                'DMs',
+                                'Chats',
                                 maxLines: 1,
                                 softWrap: false,
                                 style: TextStyle(
@@ -828,8 +840,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                                     color: isDmsActive
                                         ? const Color(0xFFFFFFFF)
                                         : KijijiTokens.surfaceEspresso,
-                                    fontFeatures:
-                                        KijijiTokens.tabularFigures,
+                                    fontFeatures: KijijiTokens.tabularFigures,
                                   ),
                                 ),
                               ),
@@ -846,72 +857,202 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         ),
         if (_townsquareScope != TownsquareScope.dms) const SizedBox(height: 10),
         if (_townsquareScope == TownsquareScope.community)
-          SingleChildScrollView(
-            key: const Key('townsquare_community_filters'),
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: TownsquareFilter.values.map((TownsquareFilter f) {
-                final bool selected = _townsquareFilter == f;
-                final String label = switch (f) {
-                  TownsquareFilter.all => 'All',
-                  TownsquareFilter.discounts => 'Discounts',
-                  TownsquareFilter.photos => 'Photos',
-                  TownsquareFilter.events => 'Events',
-                };
-                return _buildTownsquareFilterChip(
-                  key: Key('townsquare_filter_${f.name}'),
-                  label: label,
-                  selected: selected,
-                  onTap: () => setState(() => _townsquareFilter = f),
-                );
-              }).toList(),
-            ),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: SingleChildScrollView(
+                  key: const Key('townsquare_community_filters'),
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: TownsquareFilter.values.map((TownsquareFilter f) {
+                      final bool selected = _townsquareFilter == f;
+                      final String label = switch (f) {
+                        TownsquareFilter.all => 'All',
+                        TownsquareFilter.discounts => 'Discounts',
+                        TownsquareFilter.photos => 'Photos',
+                        TownsquareFilter.events => 'Events',
+                        TownsquareFilter.saved => 'Saved',
+                      };
+                      return _buildTownsquareFilterChip(
+                        key: Key('townsquare_filter_${f.name}'),
+                        label: label,
+                        selected: selected,
+                        onTap: () => setState(() => _townsquareFilter = f),
+                      );
+                    }).toList(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              _buildTownsquareSearchToggleButton(),
+            ],
           )
         else if (_townsquareScope == TownsquareScope.international)
-          SingleChildScrollView(
-            key: const Key('townsquare_international_filters'),
-            scrollDirection: Axis.horizontal,
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: SingleChildScrollView(
+                  key: const Key('townsquare_international_filters'),
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: <Widget>[
+                      _buildTownsquareFilterChip(
+                        key: const Key('townsquare_intl_filter_all'),
+                        label: 'All',
+                        selected:
+                            _internationalFilter == InternationalFilter.all,
+                        onTap: () => setState(
+                          () => _internationalFilter = InternationalFilter.all,
+                        ),
+                      ),
+                      _buildTownsquareFilterChip(
+                        key: const Key('townsquare_intl_filter_following'),
+                        label: 'Following',
+                        selected: _internationalFilter ==
+                            InternationalFilter.following,
+                        onTap: () => setState(
+                          () => _internationalFilter =
+                              InternationalFilter.following,
+                        ),
+                      ),
+                      _buildTownsquareFilterChip(
+                        key: const Key('townsquare_intl_filter_trending'),
+                        label: 'Trending',
+                        selected: _internationalFilter ==
+                            InternationalFilter.trending,
+                        onTap: () => setState(
+                          () => _internationalFilter =
+                              InternationalFilter.trending,
+                        ),
+                      ),
+                      _buildTownsquareFilterChip(
+                        key: const Key('townsquare_intl_filter_24h'),
+                        label: '24h',
+                        selected:
+                            _internationalFilter == InternationalFilter.last24h,
+                        onTap: () => setState(
+                          () =>
+                              _internationalFilter = InternationalFilter.last24h,
+                        ),
+                      ),
+                      _buildTownsquareFilterChip(
+                        key: const Key('townsquare_intl_filter_saved'),
+                        label: 'Saved',
+                        selected:
+                            _internationalFilter == InternationalFilter.saved,
+                        onTap: () => setState(
+                          () => _internationalFilter = InternationalFilter.saved,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              _buildTownsquareSearchToggleButton(),
+            ],
+          ),
+        if (_townsquareScope != TownsquareScope.dms &&
+            (_townsquareSearchOpen || _townsquareQuery.isNotEmpty)) ...<Widget>[
+          const SizedBox(height: 8),
+          Container(
+            height: 38,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: KijijiTokens.surfaceEspressoElevated,
+              borderRadius: BorderRadius.circular(999),
+            ),
             child: Row(
               children: <Widget>[
-                _buildTownsquareFilterChip(
-                  key: const Key('townsquare_intl_filter_all'),
-                  label: 'All',
-                  selected: _internationalFilter == InternationalFilter.all,
-                  onTap: () => setState(
-                    () => _internationalFilter = InternationalFilter.all,
+                const KijijiStiftIcon(
+                  StiftIconId.search,
+                  size: 16,
+                  color: KijijiTokens.inkOnEspressoMuted,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    key: const Key('townsquare_search_input'),
+                    controller: _townsquareSearchController,
+                    onChanged: (String v) =>
+                        setState(() => _townsquareQuery = v),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      color: Color(0xFFFFFFFF),
+                    ),
+                    decoration: const InputDecoration(
+                      hintText: 'Search posts or #hashtag…',
+                      hintStyle: TextStyle(
+                        fontSize: 12.5,
+                        color: KijijiTokens.inkOnEspressoMuted,
+                      ),
+                      border: InputBorder.none,
+                      isDense: true,
+                      contentPadding: EdgeInsets.zero,
+                    ),
                   ),
                 ),
-                _buildTownsquareFilterChip(
-                  key: const Key('townsquare_intl_filter_following'),
-                  label: 'Following',
-                  selected:
-                      _internationalFilter == InternationalFilter.following,
-                  onTap: () => setState(
-                    () => _internationalFilter = InternationalFilter.following,
+                if (_townsquareQuery.isNotEmpty)
+                  InkWell(
+                    key: const Key('townsquare_search_clear_btn'),
+                    onTap: () {
+                      _townsquareSearchController.clear();
+                      setState(() {
+                        _townsquareQuery = '';
+                        _townsquareSearchOpen = false;
+                      });
+                    },
+                    child: const Padding(
+                      padding: EdgeInsets.all(4),
+                      child: KijijiStiftIcon(
+                        StiftIconId.close,
+                        size: 15,
+                        color: KijijiTokens.inkOnEspressoMuted,
+                      ),
+                    ),
                   ),
-                ),
-                _buildTownsquareFilterChip(
-                  key: const Key('townsquare_intl_filter_trending'),
-                  label: 'Trending',
-                  selected:
-                      _internationalFilter == InternationalFilter.trending,
-                  onTap: () => setState(
-                    () => _internationalFilter = InternationalFilter.trending,
-                  ),
-                ),
-                _buildTownsquareFilterChip(
-                  key: const Key('townsquare_intl_filter_24h'),
-                  label: '24h',
-                  selected:
-                      _internationalFilter == InternationalFilter.last24h,
-                  onTap: () => setState(
-                    () => _internationalFilter = InternationalFilter.last24h,
-                  ),
-                ),
               ],
             ),
           ),
+        ],
       ],
+    );
+  }
+
+  Widget _buildTownsquareSearchToggleButton() {
+    final bool active = _townsquareSearchOpen || _townsquareQuery.isNotEmpty;
+    return Material(
+      color: active
+          ? KijijiTokens.accentBitcoin
+          : KijijiTokens.surfaceEspressoElevated,
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        key: const Key('townsquare_search_toggle'),
+        onTap: () {
+          setState(() {
+            if (_townsquareSearchOpen && _townsquareQuery.isEmpty) {
+              _townsquareSearchOpen = false;
+            } else if (_townsquareSearchOpen && _townsquareQuery.isNotEmpty) {
+              _townsquareSearchController.clear();
+              _townsquareQuery = '';
+              _townsquareSearchOpen = false;
+            } else {
+              _townsquareSearchOpen = true;
+            }
+          });
+        },
+        borderRadius: BorderRadius.circular(999),
+        child: Padding(
+          padding: const EdgeInsets.all(7),
+          child: KijijiStiftIcon(
+            StiftIconId.search,
+            size: 16,
+            color: active
+                ? KijijiTokens.surfaceEspresso
+                : KijijiTokens.inkOnEspresso,
+          ),
+        ),
+      ),
     );
   }
 
@@ -1742,6 +1883,14 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           ),
         );
       case AppTab.townsquare:
+        final List<TownsquarePostItem> feedPosts =
+            widget.facade.loadTownsquareFeed(scope: _townsquareScope);
+        final Set<String> persistedSaved =
+            widget.facade.loadSavedTownsquarePostIds();
+        final Set<String> activeRsvpIds = feedPosts
+            .where((TownsquarePostItem p) => p.isGoing)
+            .map((TownsquarePostItem p) => p.id)
+            .toSet();
         return RefreshIndicator(
           key: const Key('kijiji_pull_to_refresh'),
           color: KijijiTokens.accentBitcoin,
@@ -1751,9 +1900,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             filter: _townsquareFilter,
             internationalFilter: _internationalFilter,
             language: _language,
-            posts: widget.facade.loadTownsquareFeed(scope: _townsquareScope),
-            savedPostIds: _savedPostIds,
-            rsvpEventIds: _rsvpEventIds,
+            posts: feedPosts,
+            savedPostIds: persistedSaved,
+            rsvpEventIds: activeRsvpIds,
             nowUnix: snapshot.nowUnix,
             isFollowingPubkey: widget.facade.isFollowingPubkey,
             onShowAllInternational: () => setState(
@@ -1762,6 +1911,44 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             privateDms: _townsquareScope == TownsquareScope.dms
                 ? widget.facade.loadPrivateDms()
                 : const <PrivateDmMessage>[],
+            chatGroups: _townsquareScope == TownsquareScope.dms
+                ? widget.facade.loadChatGroups()
+                : const <ChatGroupModel>[],
+            unreadCountForThread: widget.facade.getUnreadCountForThread,
+            searchQuery: _townsquareQuery,
+            onTapHashtag: (String tag) {
+              setState(() {
+                _townsquareSearchOpen = true;
+                _townsquareQuery = tag;
+                _townsquareSearchController.text = tag;
+              });
+            },
+            onClearSearch: () {
+              _townsquareSearchController.clear();
+              setState(() {
+                _townsquareQuery = '';
+                _townsquareSearchOpen = false;
+              });
+            },
+            mutedPubkeys: widget.facade.loadMutedPubkeys(),
+            isTouristReadOnly: widget.facade.isActiveMemberTourist &&
+                !widget.facade.touristCanPostGeneral,
+            isActiveMemberTourist: widget.facade.isActiveMemberTourist,
+            isActiveMemberSteward: widget.facade.isActiveMemberSteward,
+            onOpenThread: (TownsquarePostItem post) =>
+                _openTownsquareThreadSheet(context, snapshot, post),
+            onRepostPost: (TownsquarePostItem post) =>
+                _handleTownsquareRepost(context, post),
+            onDeletePost: (TownsquarePostItem post) =>
+                _confirmAndDeleteTownsquarePost(context, post).ignore(),
+            onModeratePost: (TownsquarePostItem post, String action) =>
+                _handleTownsquareModeration(context, post, action).ignore(),
+            onMuteAuthor: (TownsquarePostItem post) =>
+                _handleMutePostAuthor(context, post),
+            onOpenGroupChat: (ChatGroupModel grp) =>
+                _openGroupChatSheet(context, grp),
+            onJoinGroup: (ChatGroupModel grp) =>
+                _handleJoinCommunityGroup(context, grp),
             onZapPost: (String postId) {
               _handleTownsquarePostZap(context, postId).ignore();
             },
@@ -1769,43 +1956,42 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               _openTownsquarePostZapSheet(context, snapshot, post).ignore();
             },
             onToggleSave: (String postId) {
-              setState(() {
-                if (!_savedPostIds.add(postId)) {
-                  _savedPostIds.remove(postId);
-                }
-              });
+              final bool currentlySaved = persistedSaved.contains(postId);
+              widget.facade.toggleSaveTownsquarePost(
+                postId: postId,
+                saved: !currentlySaved,
+              );
+              setState(() {});
             },
             onToggleRsvp: (String postId) {
-              setState(() {
-                if (!_rsvpEventIds.add(postId)) {
-                  _rsvpEventIds.remove(postId);
-                }
-              });
-            },
-            onClaimDeal: (TownsquarePostItem post) {
-              final UserProfileModel? authorProfile = post.authorPubkey != null
-                  ? widget.facade.loadPublicProfile(post.authorPubkey!)
-                  : null;
-              // Stay cleanly on Townsquare tab — inline green Paid! view!
-              _openAmountSheet(
-                context,
-                snapshot: snapshot,
-                mode: BitcoinAmountSheetMode.marketPay,
-                recipientTarget: authorProfile?.lud16 ?? post.authorName,
-                recipientDisplayName: post.authorName,
-                recipientPubkey: post.authorPubkey,
-                itemTitle: post.discountBadge ?? 'Community Deal',
-                initialAmountSats: 2100,
-                payoutTargetChangedRecently:
-                    authorProfile?.payoutTargetChangedRecently ?? false,
-                relayPayoutTargetUpdatedAtUnix:
-                    authorProfile?.payoutTargetUpdatedAtUnix,
+              final List<TownsquarePostItem> feed = widget.facade
+                  .loadTownsquareFeed(scope: TownsquareScope.community);
+              final TownsquarePostItem? match =
+                  feed.cast<TownsquarePostItem?>().firstWhere(
+                        (TownsquarePostItem? p) => p != null && p.id == postId,
+                        orElse: () => null,
+                      );
+              final bool currentlyGoing = match?.isGoing ?? false;
+              final TownsquareActionResult res = widget.facade.toggleEventRsvp(
+                eventPostId: postId,
+                going: !currentlyGoing,
               );
+              if (res.success) {
+                setState(() {});
+                _triggerPostPublishSync();
+              } else {
+                _showTownsquareNoticeSnackBar(context, res.message);
+              }
             },
+            onClaimDeal: (TownsquarePostItem post) =>
+                _handleMerchantDealCta(context, post, snapshot),
             onBackToCommunity: () {
               setState(() {
                 _townsquareScope = TownsquareScope.community;
                 _townsquareFilter = TownsquareFilter.all;
+                _townsquareQuery = '';
+                _townsquareSearchOpen = false;
+                _townsquareSearchController.clear();
               });
               _syncSensitiveTabSecurityLock();
             },
@@ -1911,11 +2097,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   setState(() {
                     widget.facade.lockAndWipeWebSession();
                     _lastWalletOperation = null;
-                    _savedPostIds.clear();
-                    _rsvpEventIds.clear();
                     _workshopPlainTextAnswer = null;
                     _marketQuery = '';
                     _marketSearchController.clear();
+                    _townsquareQuery = '';
+                    _townsquareSearchOpen = false;
+                    _townsquareSearchController.clear();
                     _activeTab = AppTab.home;
                     _townsquareScope = TownsquareScope.community;
                     _townsquareFilter = TownsquareFilter.all;
@@ -2274,6 +2461,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     String pubkey, {
     String zapScope = 'LOCAL_COMMUNITY',
     String? zapOriginScope,
+    int? initialTabIndex,
   }) {
     final String effectiveOrigin = zapOriginScope ?? zapScope;
     showPublicProfileSheet(
@@ -2282,6 +2470,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       initialPubkey: pubkey,
       zapScope: zapScope,
       zapOriginScope: effectiveOrigin,
+      initialTabIndex: initialTabIndex,
       onMessageProfile: (UserProfileModel profile) {
         _openPrivateDmsSheet(context, initialPeerPubkey: profile.pubkey);
       },
@@ -2323,7 +2512,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       facade: widget.facade,
       onCommunityChanged: () {
         if (!mounted) return;
-        setState(() {});
+        _townsquareSearchController.clear();
+        setState(() {
+          _townsquareQuery = '';
+          _townsquareSearchOpen = false;
+        });
         _loadInitialSyncStatus().ignore();
       },
       initialInviteCode: initialInviteCode,
@@ -2344,6 +2537,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       initialProductContext: initialProductContext,
       onOpenPeerProfile: (String peerPubkey) =>
           _openPublicProfileSheet(context, peerPubkey),
+      onThreadRead: () {
+        if (!mounted) return;
+        setState(() {});
+      },
       onMessageSent: () {
         if (!mounted) return;
         setState(() {});
@@ -2513,6 +2710,370 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     }).ignore();
   }
 
+  void _showTownsquareNoticeSnackBar(
+    BuildContext context,
+    String message, {
+    SnackBarAction? action,
+    Key? key,
+  }) {
+    final ScaffoldMessengerState? messenger =
+        ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          key: key,
+          behavior: SnackBarBehavior.floating,
+          content: Text(message),
+          action: action,
+        ),
+      );
+  }
+
+  /// Merchant Deal CTA (`ADR-0006` §10.1): NEVER opens a hardcoded payment sheet!
+  /// Routes strictly to the linked Market product detail sheet, or the Merchant's
+  /// Shop & Deals profile tab / Market Merchants section.
+  void _handleMerchantDealCta(
+    BuildContext context,
+    TownsquarePostItem post,
+    HomeSnapshot snapshot,
+  ) {
+    final String? linkedId = post.linkedListingId?.trim();
+    if (linkedId != null && linkedId.isNotEmpty) {
+      final List<MarketProductItem> listings =
+          widget.facade.loadMarketListings();
+      for (final MarketProductItem item in listings) {
+        if (item.listingId == linkedId || item.id == linkedId) {
+          _openMarketProductDetailSheet(context, item, snapshot);
+          return;
+        }
+      }
+    }
+    final String? merchantPk = post.authorPubkey?.trim();
+    if (merchantPk != null && merchantPk.isNotEmpty) {
+      _openPublicProfileSheet(
+        context,
+        merchantPk,
+        zapScope: 'LOCAL_COMMUNITY',
+        zapOriginScope: 'LOCAL_COMMUNITY',
+        initialTabIndex: 2,
+      );
+      return;
+    }
+    setState(() {
+      _activeTab = AppTab.market;
+      _marketSection = MarketSection.merchants;
+    });
+    _syncSensitiveTabSecurityLock();
+  }
+
+  void _openTownsquareThreadSheet(
+    BuildContext context,
+    HomeSnapshot snapshot,
+    TownsquarePostItem post,
+  ) {
+    final TownsquareScope activeScope =
+        post.isInternational ? TownsquareScope.international : _townsquareScope;
+    showTownsquareThreadSheet(
+      context: context,
+      facade: widget.facade,
+      initialPost: post,
+      scope: activeScope == TownsquareScope.dms
+          ? TownsquareScope.community
+          : activeScope,
+      onStateChanged: () {
+        if (!mounted) return;
+        setState(() {});
+        _triggerPostPublishSync();
+      },
+      onLocalStateChanged: () {
+        if (!mounted) return;
+        setState(() {});
+      },
+      onOpenProfile: (String pubkey) {
+        final String scopeWire = post.isInternational
+            ? 'PUBLIC_INTERNATIONAL'
+            : 'LOCAL_COMMUNITY';
+        _openPublicProfileSheet(
+          context,
+          pubkey,
+          zapScope: scopeWire,
+          zapOriginScope: scopeWire,
+        );
+      },
+      onClaimDeal: (TownsquarePostItem dealPost) =>
+          _handleMerchantDealCta(context, dealPost, snapshot),
+      onZapPost: (String postId) =>
+          _handleTownsquarePostZap(context, postId).ignore(),
+      onTapHashtag: (String tag) {
+        setState(() {
+          _townsquareSearchOpen = true;
+          _townsquareQuery = tag;
+          _townsquareSearchController.text = tag;
+        });
+      },
+    ).ignore();
+  }
+
+  void _handleTownsquareRepost(BuildContext context, TownsquarePostItem post) {
+    final TownsquareScope postScope = post.isInternational
+        ? TownsquareScope.international
+        : TownsquareScope.community;
+    final TownsquareActionResult res = widget.facade.repostTownsquarePost(
+      postId: post.id,
+      scope: postScope,
+    );
+    if (res.success) {
+      setState(() {});
+      _triggerPostPublishSync();
+    }
+    _showTownsquareNoticeSnackBar(context, res.message);
+  }
+
+  Future<void> _confirmAndDeleteTownsquarePost(
+    BuildContext context,
+    TownsquarePostItem post,
+  ) async {
+    final bool isIntl = post.isInternational;
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogCtx) {
+        return AlertDialog(
+          key: const Key('delete_post_confirm_dialog'),
+          backgroundColor: KijijiTokens.surfaceCardWhite,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          title: const Text(
+            'Delete Post?',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.inkPrimary,
+            ),
+          ),
+          content: Text(
+            isIntl
+                ? 'This sends a deletion request to public relays. Third-party public relays cannot guarantee permanent erasure.'
+                : 'This removes your post from your community Townsquare.',
+            style: const TextStyle(
+              fontSize: 13.5,
+              height: 1.4,
+              color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              key: const Key('delete_post_confirm_btn'),
+              style: FilledButton.styleFrom(
+                backgroundColor: KijijiTokens.statusDanger,
+                foregroundColor: const Color(0xFFFFFFFF),
+              ),
+              onPressed: () => Navigator.of(dialogCtx).pop(true),
+              child: const Text('Delete'),
+            ),
+          ],
+        );
+      },
+    );
+    if (!mounted || confirmed != true) return;
+    final TownsquareActionResult res = widget.facade.deleteTownsquarePost(
+      postId: post.id,
+      scope: isIntl ? TownsquareScope.international : TownsquareScope.community,
+    );
+    if (res.success) {
+      setState(() {});
+      _triggerPostPublishSync();
+    }
+    _showTownsquareNoticeSnackBar(context, res.message);
+  }
+
+  Future<void> _handleTownsquareModeration(
+    BuildContext context,
+    TownsquarePostItem post,
+    String action,
+  ) async {
+    String? reason;
+    if (action == 'hide') {
+      reason = await showDialog<String>(
+        context: context,
+        builder: (BuildContext _) => const _ModerationReasonDialog(),
+      );
+      if (!mounted || reason == null || reason.isEmpty) return;
+    }
+
+    final TownsquareActionResult res = widget.facade.moderateTownsquarePost(
+      postId: post.id,
+      action: action,
+      reason: reason,
+    );
+    if (res.success) {
+      setState(() {});
+      _triggerPostPublishSync();
+    }
+    _showTownsquareNoticeSnackBar(context, res.message);
+  }
+
+  void _handleMutePostAuthor(BuildContext context, TownsquarePostItem post) {
+    final String? pk = post.authorPubkey?.trim();
+    if (pk == null || pk.isEmpty) return;
+    widget.facade.toggleMutePubkey(pubkey: pk, muted: true);
+    setState(() {});
+    _showTownsquareNoticeSnackBar(
+      context,
+      'Muted ${post.authorName}',
+      key: const Key('mute_user_undo_snackbar'),
+      action: SnackBarAction(
+        label: 'Undo',
+        onPressed: () {
+          widget.facade.toggleMutePubkey(pubkey: pk, muted: false);
+          if (mounted) setState(() {});
+        },
+      ),
+    );
+  }
+
+  void _openChatsNewActionSheet(BuildContext context) {
+    final bool isTourist = widget.facade.isActiveMemberTourist;
+    showRoundedCommunitySheet<void>(
+      context: context,
+      builder: (BuildContext sheetCtx) {
+        return RoundedSheetFrame(
+          key: const Key('chats_new_action_sheet'),
+          title: 'Start a Chat',
+          maxHeightFraction: 0.48,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              ListTile(
+                key: const Key('chats_action_new_dm'),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                leading: Container(
+                  width: 40,
+                  height: 40,
+                  decoration: const BoxDecoration(
+                    color: KijijiTokens.surfacePaper,
+                    shape: BoxShape.circle,
+                  ),
+                  child: const KijijiStiftIcon(
+                    StiftIconId.chatBubble,
+                    size: 19,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                ),
+                title: const Text(
+                  'New 1-on-1 Chat',
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                ),
+                subtitle: const Text(
+                  'Private end-to-end encrypted direct message',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: KijijiTokens.inkSecondary,
+                  ),
+                ),
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  _openPrivateDmsSheet(context, initialPeerPubkey: null);
+                },
+              ),
+              if (!isTourist) ...<Widget>[
+                const Divider(height: 1, color: KijijiTokens.surfacePaper),
+                ListTile(
+                  key: const Key('chats_action_new_group'),
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                  leading: Container(
+                    width: 40,
+                    height: 40,
+                    decoration: const BoxDecoration(
+                      color: KijijiTokens.surfaceSunGold,
+                      shape: BoxShape.circle,
+                    ),
+                    child: const KijijiStiftIcon(
+                      StiftIconId.people,
+                      size: 19,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                  ),
+                  title: const Text(
+                    'New Group Chat',
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ),
+                  subtitle: const Text(
+                    'Private encrypted group (3–25) or local community group',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    _openCreateGroupChatSheet(context).ignore();
+                  },
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    ).ignore();
+  }
+
+  Future<void> _openCreateGroupChatSheet(BuildContext context) async {
+    final ChatGroupModel? created = await showCreateGroupChatSheet(
+      context: context,
+      facade: widget.facade,
+    );
+    if (!mounted || created == null) return;
+    setState(() {});
+    _triggerPostPublishSync();
+    _openGroupChatSheet(context, created);
+  }
+
+  void _openGroupChatSheet(BuildContext context, ChatGroupModel group) {
+    showGroupChatSheet(
+      context: context,
+      facade: widget.facade,
+      initialGroup: group,
+      onThreadRead: () {
+        if (!mounted) return;
+        setState(() {});
+      },
+      onStateChanged: () {
+        if (!mounted) return;
+        setState(() {});
+        _triggerPostPublishSync();
+      },
+    ).ignore();
+  }
+
+  void _handleJoinCommunityGroup(BuildContext context, ChatGroupModel group) {
+    final ChatGroupOperationResult res = widget.facade.joinOrLeaveChatGroup(
+      groupId: group.id,
+      join: true,
+    );
+    if (res.success) {
+      setState(() {});
+      _triggerPostPublishSync();
+      _openGroupChatSheet(context, res.group ?? group);
+    } else {
+      _showTownsquareNoticeSnackBar(context, res.message);
+    }
+  }
+
   void _openTownsquareComposeSheet(
     BuildContext context,
     HomeSnapshot snapshot,
@@ -2520,16 +3081,50 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     final TownsquareScope targetScope = _townsquareScope == TownsquareScope.dms
         ? TownsquareScope.community
         : _townsquareScope;
+    final UserProfileModel ownPersonal =
+        widget.facade.loadOwnProfile(isShop: false);
+    final UserProfileModel ownShop = widget.facade.loadOwnProfile(isShop: true);
     showTownsquareComposeSheet(
       context: context,
       scope: targetScope,
       communityShortName: snapshot.communityShortName,
-      onPublish: ({required String content, int? discountPercent}) {
+      canPublishMerchantDeals: widget.facade.canPublishMerchantDeals,
+      canPublishAnnouncements: widget.facade.canPublishAnnouncements,
+      isSteward: widget.facade.isActiveMemberSteward,
+      personalLabel: ownPersonal.displayName,
+      shopLabel: ownShop.displayName.trim().isNotEmpty
+          ? ownShop.displayName
+          : snapshot.shopName,
+      marketListings: widget.facade.loadMarketListings(),
+      nowUnix: snapshot.nowUnix,
+      textPolishService: widget.textPolishService,
+      onPublishRich: ({
+        required String content,
+        required TownsquarePostKind postKind,
+        required ProfileSlot authorSlot,
+        int? discountPercent,
+        List<Uint8List>? photoBytesList,
+        String? linkedListingId,
+        int? discountExpiresAtUnix,
+        String? eventTitle,
+        int? eventStartUnix,
+        String? eventLocationLabel,
+        bool pinAnnouncement = false,
+      }) {
         final TownsquarePublishResult res = widget.facade.publishTownsquarePost(
           scope: targetScope,
           originScope: targetScope,
           content: content,
+          postKind: postKind,
+          authorSlot: authorSlot,
           discountPercent: discountPercent,
+          photoBytesList: photoBytesList,
+          linkedListingId: linkedListingId,
+          discountExpiresAtUnix: discountExpiresAtUnix,
+          eventTitle: eventTitle,
+          eventStartUnix: eventStartUnix,
+          eventLocationLabel: eventLocationLabel,
+          pinAnnouncement: pinAnnouncement,
         );
         if (res.success) {
           setState(() {
@@ -3126,6 +3721,86 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _ModerationReasonDialog extends StatefulWidget {
+  const _ModerationReasonDialog();
+
+  @override
+  State<_ModerationReasonDialog> createState() =>
+      _ModerationReasonDialogState();
+}
+
+class _ModerationReasonDialogState extends State<_ModerationReasonDialog> {
+  final TextEditingController _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      key: const Key('hide_post_reason_dialog'),
+      backgroundColor: KijijiTokens.surfaceCardWhite,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+      ),
+      title: const Text(
+        'Hide / Remove Post',
+        style: TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.w800,
+          color: KijijiTokens.inkPrimary,
+        ),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const Text(
+            'Enter a short moderation reason (recorded for community stewards).',
+            style: TextStyle(
+              fontSize: 13,
+              color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const Key('hide_post_reason_input'),
+            controller: _controller,
+            decoration: InputDecoration(
+              hintText: 'e.g. Spam or off-topic promotion',
+              filled: true,
+              fillColor: KijijiTokens.surfacePaper,
+              isDense: true,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
+        ],
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          key: const Key('hide_post_confirm_btn'),
+          style: FilledButton.styleFrom(
+            backgroundColor: KijijiTokens.statusDanger,
+            foregroundColor: const Color(0xFFFFFFFF),
+          ),
+          onPressed: () => Navigator.of(context).pop(_controller.text.trim()),
+          child: const Text('Hide Post'),
+        ),
+      ],
     );
   }
 }

@@ -441,6 +441,10 @@ pub struct PrivateDmRecordDto {
     pub id: String,
     pub sender_pubkey: String,
     pub recipient_pubkey: String,
+    #[serde(default)]
+    pub peer_pubkey: String,
+    #[serde(default)]
+    pub is_outgoing: bool,
     pub content: String,
     pub created_at_unix: i64,
     pub timestamp_unix: i64,

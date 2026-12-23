@@ -1,9 +1,16 @@
-/// Townsquare Multi-Kind Feed Body (`docs/design/DESIGN.md` v2 §3).
+/// Townsquare Multi-Kind Feed & Unified Chats Body (`ADR-0006` §10, `docs/design/DESIGN.md` v2 §3).
 ///
-/// Rounded `22px` borderless `#FFFFFF` cards across Discount, Post/Photo, Event, and Article
-/// with strictly outlined vector action bar (ZERO emojis!) and non-dismissible International banner.
-/// Strictly Tier 3 (`DAG-03`): ZERO imports of `lib/core/security/` or `dart:ffi`.
+/// Rounded `22px` borderless `#FFFFFF` cards across Pinned Official Announcements,
+/// Merchant Deals, Community Notes/Photos (1–4 photos + lightbox), Events (live RSVPs),
+/// Articles, and X-style International posts (privacy-safe external media cards, `#hashtags`),
+/// plus Unified `Chats` (Official Role Groups, Private E2EE Groups, Community Groups & 1-on-1 DMs).
+///
+/// Strictly Tier 3 (`DAG-03`): ZERO imports of `lib/core/security/`, `dart:ffi`, `dart:io`,
+/// or `rust_ffi_runtime_facade.dart`. Strictly Kijiji Stift vector icons only (ZERO `Icons.*`).
 
+import 'dart:typed_data';
+
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
@@ -11,6 +18,14 @@ import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/stift_icon.dart';
+
+enum _PostOverflowAction {
+  deleteOwn,
+  pinToggle,
+  stewardHide,
+  reportPost,
+  muteAuthor,
+}
 
 class TownsquareTabBody extends StatelessWidget {
   const TownsquareTabBody({
@@ -36,6 +51,22 @@ class TownsquareTabBody extends StatelessWidget {
     this.onReportPost,
     this.onOpenPrivateDm,
     this.activeBlossomOriginUrl,
+    this.searchQuery = '',
+    this.onTapHashtag,
+    this.onClearSearch,
+    this.mutedPubkeys = const <String>{},
+    this.isTouristReadOnly = false,
+    this.isActiveMemberTourist = false,
+    this.isActiveMemberSteward = false,
+    this.onOpenThread,
+    this.onRepostPost,
+    this.onDeletePost,
+    this.onModeratePost,
+    this.onMuteAuthor,
+    this.chatGroups = const <ChatGroupModel>[],
+    this.unreadCountForThread,
+    this.onOpenGroupChat,
+    this.onJoinGroup,
   });
 
   final TownsquareScope scope;
@@ -59,6 +90,22 @@ class TownsquareTabBody extends StatelessWidget {
   final ValueChanged<TownsquarePostItem>? onReportPost;
   final ValueChanged<String?>? onOpenPrivateDm;
   final String? activeBlossomOriginUrl;
+  final String searchQuery;
+  final ValueChanged<String>? onTapHashtag;
+  final VoidCallback? onClearSearch;
+  final Set<String> mutedPubkeys;
+  final bool isTouristReadOnly;
+  final bool isActiveMemberTourist;
+  final bool isActiveMemberSteward;
+  final ValueChanged<TownsquarePostItem>? onOpenThread;
+  final ValueChanged<TownsquarePostItem>? onRepostPost;
+  final ValueChanged<TownsquarePostItem>? onDeletePost;
+  final void Function(TownsquarePostItem post, String action)? onModeratePost;
+  final ValueChanged<TownsquarePostItem>? onMuteAuthor;
+  final List<ChatGroupModel> chatGroups;
+  final int Function(String threadId)? unreadCountForThread;
+  final ValueChanged<ChatGroupModel>? onOpenGroupChat;
+  final ValueChanged<ChatGroupModel>? onJoinGroup;
 
   String? get _allowedBlossomOrigin =>
       scope == TownsquareScope.international ? null : activeBlossomOriginUrl;
@@ -93,13 +140,50 @@ class TownsquareTabBody extends StatelessWidget {
     return fallback;
   }
 
+  String? _formatDiscountExpiryChip(int? expiresAtUnix) {
+    if (expiresAtUnix == null || expiresAtUnix <= nowUnix) return null;
+    final int remainingSecs = expiresAtUnix - nowUnix;
+    if (remainingSecs <= 86400) {
+      final int hrs = (remainingSecs / 3600).ceil().clamp(1, 24);
+      return 'Ends in ${hrs}h';
+    }
+    final int days = (remainingSecs / 86400).ceil();
+    return 'Ends in ${days}d';
+  }
+
+  bool _isSavedPost(TownsquarePostItem p) =>
+      p.isSaved || savedPostIds.contains(p.id);
+
+  bool _matchesQuery(TownsquarePostItem p, String queryLower) {
+    if (queryLower.isEmpty) return true;
+    final String needle =
+        queryLower.startsWith('#') ? queryLower : queryLower;
+    final String bodyLower = p.body.toLowerCase();
+    final String authorLower = p.authorName.toLowerCase();
+    final String titleLower = (p.eventTitle ?? p.articleHeadline ?? '').toLowerCase();
+    final String locationLower = (p.eventLocationLabel ?? '').toLowerCase();
+    final String badgeLower = (p.discountBadge ?? '').toLowerCase();
+    return bodyLower.contains(needle) ||
+        authorLower.contains(needle) ||
+        titleLower.contains(needle) ||
+        locationLower.contains(needle) ||
+        badgeLower.contains(needle);
+  }
+
   List<TownsquarePostItem> _applyFilter() {
+    final String cleanQuery = searchQuery.trim().toLowerCase();
+    final List<TownsquarePostItem> unmuted = posts.where((TownsquarePostItem p) {
+      final String pk = (p.authorPubkey ?? '').trim().toLowerCase();
+      if (pk.isNotEmpty && mutedPubkeys.contains(pk)) return false;
+      return _matchesQuery(p, cleanQuery);
+    }).toList();
+
     if (scope == TownsquareScope.international) {
       switch (internationalFilter) {
         case InternationalFilter.all:
-          return posts;
+          return unmuted;
         case InternationalFilter.following:
-          return posts
+          return unmuted
               .where(
                 (TownsquarePostItem p) =>
                     p.authorPubkey != null &&
@@ -108,14 +192,14 @@ class TownsquareTabBody extends StatelessWidget {
               .toList();
         case InternationalFilter.trending:
           final List<TownsquarePostItem> sorted =
-              List<TownsquarePostItem>.of(posts);
+              List<TownsquarePostItem>.of(unmuted);
           sorted.sort(
             (TownsquarePostItem a, TownsquarePostItem b) =>
                 _engagementScore(b).compareTo(_engagementScore(a)),
           );
           return sorted;
         case InternationalFilter.last24h:
-          return posts
+          return unmuted
               .where(
                 (TownsquarePostItem p) =>
                     p.createdAtUnix > 0 &&
@@ -123,27 +207,86 @@ class TownsquareTabBody extends StatelessWidget {
                     (nowUnix - p.createdAtUnix) <= 86400,
               )
               .toList();
+        case InternationalFilter.saved:
+          return unmuted.where(_isSavedPost).toList();
       }
     }
+
     switch (filter) {
       case TownsquareFilter.all:
-        return posts;
+        if (cleanQuery.isNotEmpty) return unmuted;
+        final List<TownsquarePostItem> pinned = unmuted
+            .where((TownsquarePostItem p) => p.isPinned)
+            .take(2)
+            .toList();
+        final Set<String> pinnedIds =
+            pinned.map((TownsquarePostItem p) => p.id).toSet();
+        final List<TownsquarePostItem> regular = unmuted
+            .where((TownsquarePostItem p) => !pinnedIds.contains(p.id))
+            .toList();
+        return <TownsquarePostItem>[...pinned, ...regular];
       case TownsquareFilter.discounts:
-        return posts
-            .where((TownsquarePostItem p) =>
-                p.kind == TownsquarePostKind.discount)
+        return unmuted
+            .where(
+              (TownsquarePostItem p) => p.kind == TownsquarePostKind.discount,
+            )
             .toList();
       case TownsquareFilter.photos:
-        return posts
-            .where((TownsquarePostItem p) =>
-                p.hasPhoto || p.photoAssetPath != null)
+        return unmuted
+            .where((TownsquarePostItem p) => p.hasAnyPhoto)
             .toList();
       case TownsquareFilter.events:
-        return posts
-            .where(
-                (TownsquarePostItem p) => p.kind == TownsquarePostKind.event)
+        return unmuted
+            .where((TownsquarePostItem p) => p.kind == TownsquarePostKind.event)
             .toList();
+      case TownsquareFilter.saved:
+        return unmuted.where(_isSavedPost).toList();
     }
+  }
+
+  void _openLightbox(BuildContext context, Widget imageWidget) {
+    showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogCtx) {
+        return Dialog(
+          key: const Key('townsquare_photo_lightbox'),
+          backgroundColor: KijijiTokens.surfaceEspresso,
+          insetPadding: const EdgeInsets.all(16),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Stack(
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: InteractiveViewer(
+                  minScale: 1.0,
+                  maxScale: 4.0,
+                  child: Center(child: imageWidget),
+                ),
+              ),
+              Positioned(
+                top: 8,
+                right: 8,
+                child: IconButton(
+                  key: const Key('townsquare_lightbox_close_btn'),
+                  tooltip: 'Close',
+                  style: IconButton.styleFrom(
+                    backgroundColor: KijijiTokens.surfaceCardWhite,
+                  ),
+                  onPressed: () => Navigator.of(dialogCtx).pop(),
+                  icon: const KijijiStiftIcon(
+                    StiftIconId.close,
+                    size: 18,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    ).ignore();
   }
 
   @override
@@ -178,45 +321,321 @@ class TownsquareTabBody extends StatelessWidget {
               ],
             ),
           ),
-        Expanded(child: _buildFeedBody()),
+        if (scope == TownsquareScope.community && isTouristReadOnly)
+          Container(
+            key: const Key('townsquare_tourist_readonly_banner'),
+            width: double.infinity,
+            color: KijijiTokens.surfaceEditorialTint,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: const Row(
+              children: <Widget>[
+                KijijiStiftIcon(
+                  StiftIconId.tourist,
+                  size: 18,
+                  color: KijijiTokens.inkPrimary,
+                ),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Guest view — browse Townsquare updates, events, and local shops. Join as a community member to post.',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        Expanded(child: _buildFeedBody(context)),
       ],
     );
   }
 
-  Widget _buildFeedBody() {
-    if (scope == TownsquareScope.dms) {
-      if (privateDms.isEmpty) {
-        return const Center(
-          child: SingleChildScrollView(
-            padding: EdgeInsets.only(bottom: 100),
-            child: EmptyStateStickerView(
-              key: Key('townsquare_dms_empty'),
-              assetPath: 'assets/stickers/direct_messages_empty.png',
-              title: 'No direct messages yet',
-              subtitle:
-                  'Tap + to start a private conversation with neighbors or merchants.',
+  Widget _buildChatsSectionTitle(String title, Key key) {
+    return Padding(
+      key: key,
+      padding: const EdgeInsets.fromLTRB(4, 8, 4, 8),
+      child: Text(
+        title,
+        style: const TextStyle(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w800,
+          letterSpacing: 0.3,
+          color: KijijiTokens.inkSecondary,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGroupCard(ChatGroupModel grp, {bool isDiscover = false}) {
+    final bool isPrivateE2ee = grp.kind == ChatGroupKind.privateE2ee;
+    final bool isRole = grp.kind == ChatGroupKind.roleChannel;
+    final int unread =
+        unreadCountForThread?.call(grp.id) ?? grp.unreadCount;
+    final String timeLabel =
+        grp.lastMessageUnix != null && grp.lastMessageUnix! > 0
+            ? formatDmClockTime(grp.lastMessageUnix!)
+            : '';
+    final String kindChipLabel = isPrivateE2ee
+        ? 'E2EE'
+        : (isRole ? 'Official' : 'Group');
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: BorderlessCard(
+        key: Key('chat_group_card_${grp.id}'),
+        padding: EdgeInsets.zero,
+        child: InkWell(
+          onTap: isDiscover
+              ? (onJoinGroup != null ? () => onJoinGroup!(grp) : null)
+              : (onOpenGroupChat != null ? () => onOpenGroupChat!(grp) : null),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(
+              children: <Widget>[
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: isPrivateE2ee
+                        ? KijijiTokens.surfaceEspresso
+                        : (isRole
+                            ? KijijiTokens.surfaceSunGold
+                            : KijijiTokens.surfacePaper),
+                    shape: BoxShape.circle,
+                  ),
+                  child: KijijiStiftIcon(
+                    isPrivateE2ee
+                        ? StiftIconId.padlock
+                        : (isRole ? StiftIconId.userShield : StiftIconId.people),
+                    size: 19,
+                    color: isPrivateE2ee
+                        ? KijijiTokens.accentBitcoin
+                        : KijijiTokens.surfaceEspresso,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: Text(
+                              grp.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w800,
+                                color: KijijiTokens.inkPrimary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: isPrivateE2ee
+                                  ? KijijiTokens.surfaceEspresso
+                                  : KijijiTokens.surfacePaper,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              kindChipLabel,
+                              maxLines: 1,
+                              softWrap: false,
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                color: isPrivateE2ee
+                                    ? KijijiTokens.accentBitcoin
+                                    : KijijiTokens.inkSecondary,
+                              ),
+                            ),
+                          ),
+                          if (!isDiscover && timeLabel.isNotEmpty) ...<Widget>[
+                            const SizedBox(width: 6),
+                            Text(
+                              timeLabel,
+                              maxLines: 1,
+                              softWrap: false,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: KijijiTokens.inkMuted,
+                                fontFeatures: KijijiTokens.tabularFigures,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        isDiscover
+                            ? (grp.description.isNotEmpty
+                                ? '${grp.description} · ${grp.memberCount} members'
+                                : '${grp.memberCount} members')
+                            : (grp.lastMessagePreview ?? grp.description),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (isDiscover)
+                  FilledButton(
+                    key: Key('discover_join_group_${grp.id}'),
+                    onPressed:
+                        onJoinGroup != null ? () => onJoinGroup!(grp) : null,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: KijijiTokens.surfaceEspresso,
+                      foregroundColor: const Color(0xFFFFFFFF),
+                      minimumSize: const Size(44, 34),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                    ),
+                    child: const Text(
+                      'Join',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  )
+                else ...<Widget>[
+                  if (unread > 0)
+                    Container(
+                      key: Key('chat_group_unread_${grp.id}'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.accentBitcoin,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '$unread',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.surfaceEspresso,
+                          fontFeatures: KijijiTokens.tabularFigures,
+                        ),
+                      ),
+                    ),
+                  const SizedBox(width: 4),
+                  const KijijiStiftIcon(
+                    StiftIconId.chevronRight,
+                    size: 18,
+                    color: KijijiTokens.inkMuted,
+                  ),
+                ],
+              ],
             ),
           ),
-        );
-      }
+        ),
+      ),
+    );
+  }
 
-      // Group active encrypted DM threads by peerPubkey (latest message per peer)
-      final Map<String, PrivateDmMessage> latestByPeer =
-          <String, PrivateDmMessage>{};
-      for (final PrivateDmMessage dm in privateDms) {
+  Widget _buildChatsBody() {
+    final List<ChatGroupModel> visibleGroups = isActiveMemberTourist
+        ? const <ChatGroupModel>[]
+        : chatGroups.where((ChatGroupModel g) => !g.isArchived).toList();
+    final List<ChatGroupModel> officialGroups = visibleGroups
+        .where((ChatGroupModel g) => g.kind == ChatGroupKind.roleChannel)
+        .toList();
+    final List<ChatGroupModel> myGroups = visibleGroups
+        .where(
+          (ChatGroupModel g) =>
+              g.kind != ChatGroupKind.roleChannel && g.isJoined,
+        )
+        .toList();
+    final List<ChatGroupModel> discoverGroups = visibleGroups
+        .where(
+          (ChatGroupModel g) =>
+              g.kind == ChatGroupKind.communityNip29 &&
+              g.visibility == ChatGroupVisibility.openCommunity &&
+              !g.isJoined,
+        )
+        .toList();
+
+    if (privateDms.isEmpty && visibleGroups.isEmpty) {
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.only(bottom: 100),
+          child: EmptyStateStickerView(
+            key: const Key('townsquare_dms_empty'),
+            assetPath: 'assets/stickers/direct_messages_empty.png',
+            title: 'No chats yet',
+            subtitle: isActiveMemberTourist
+                ? 'Tap + to start a private conversation with verified merchants and community stewards.'
+                : 'Tap + to start a private conversation or group chat with neighbors and merchants.',
+          ),
+        ),
+      );
+    }
+
+    // Group active encrypted DM threads by peerPubkey (keep highest timestamp per peer, sorted newest-first)
+    final Map<String, PrivateDmMessage> latestByPeer =
+        <String, PrivateDmMessage>{};
+    for (final PrivateDmMessage dm in privateDms) {
+      final PrivateDmMessage? existing = latestByPeer[dm.peerPubkey];
+      if (existing == null ||
+          (dm.createdAtUnix ?? 0) >= (existing.createdAtUnix ?? 0)) {
         latestByPeer[dm.peerPubkey] = dm;
       }
-      final List<PrivateDmMessage> threads =
-          latestByPeer.values.toList().reversed.toList();
+    }
+    final List<PrivateDmMessage> threads = latestByPeer.values.toList()
+      ..sort(
+        (PrivateDmMessage a, PrivateDmMessage b) =>
+            (b.createdAtUnix ?? 0).compareTo(a.createdAtUnix ?? 0),
+      );
 
-      return ListView(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 116),
-        children: <Widget>[
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 116),
+      children: <Widget>[
+        if (officialGroups.isNotEmpty) ...<Widget>[
+          _buildChatsSectionTitle(
+            'Official Community Groups',
+            const Key('chats_section_official_groups'),
+          ),
+          ...officialGroups.map(_buildGroupCard),
+        ],
+        if (myGroups.isNotEmpty) ...<Widget>[
+          _buildChatsSectionTitle(
+            'My Groups',
+            const Key('chats_section_my_groups'),
+          ),
+          ...myGroups.map(_buildGroupCard),
+        ],
+        if (threads.isNotEmpty) ...<Widget>[
+          _buildChatsSectionTitle(
+            'Direct Messages',
+            const Key('chats_section_dms'),
+          ),
           ...threads.map((PrivateDmMessage latest) {
             final ParsedDmPaymentRequest? parsedPayment =
                 parseDmPaymentRequest(latest.body);
             final String cleanTime = _cleanDmInboxTime(latest);
             final String initials = _initialsForName(latest.peerName);
+            final int unread =
+                unreadCountForThread?.call(latest.peerPubkey) ?? 0;
             final String? pinnedPeerPictureUrl =
                 AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
               latest.peerPictureUrl,
@@ -248,12 +667,7 @@ class TownsquareTabBody extends StatelessWidget {
                                     width: 40,
                                     height: 40,
                                     fit: BoxFit.cover,
-                                    errorBuilder: (
-                                      BuildContext context,
-                                      Object error,
-                                      StackTrace? stackTrace,
-                                    ) =>
-                                        Text(
+                                    errorBuilder: (_, __, ___) => Text(
                                       initials,
                                       style: const TextStyle(
                                         fontSize: 12.5,
@@ -353,6 +767,28 @@ class TownsquareTabBody extends StatelessWidget {
                             ],
                           ),
                         ),
+                        const SizedBox(width: 6),
+                        if (unread > 0)
+                          Container(
+                            key: Key('dm_thread_unread_${latest.peerPubkey}'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: KijijiTokens.accentBitcoin,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              '$unread',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
+                                color: KijijiTokens.surfaceEspresso,
+                                fontFeatures: KijijiTokens.tabularFigures,
+                              ),
+                            ),
+                          ),
                         const SizedBox(width: 4),
                         const KijijiStiftIcon(
                           StiftIconId.chevronRight,
@@ -367,11 +803,31 @@ class TownsquareTabBody extends StatelessWidget {
             );
           }),
         ],
-      );
+        if (discoverGroups.isNotEmpty) ...<Widget>[
+          _buildChatsSectionTitle(
+            'Discover Community Groups',
+            const Key('chats_section_discover_groups'),
+          ),
+          ...discoverGroups.map(
+            (ChatGroupModel g) => _buildGroupCard(g, isDiscover: true),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildFeedBody(BuildContext context) {
+    if (scope == TownsquareScope.dms) {
+      return _buildChatsBody();
     }
 
     final List<TownsquarePostItem> visible = _applyFilter();
     if (visible.isEmpty) {
+      final bool hasQuery = searchQuery.trim().isNotEmpty;
+      final bool isSavedFilter = (scope == TownsquareScope.community &&
+              filter == TownsquareFilter.saved) ||
+          (scope == TownsquareScope.international &&
+              internationalFilter == InternationalFilter.saved);
       final bool isIntlFollowingEmpty =
           scope == TownsquareScope.international &&
               internationalFilter == InternationalFilter.following;
@@ -380,16 +836,26 @@ class TownsquareTabBody extends StatelessWidget {
           padding: const EdgeInsets.only(bottom: 100),
           child: EmptyStateStickerView(
             assetPath: 'assets/stickers/townsquare_empty.png',
-            title: isIntlFollowingEmpty
-                ? 'No posts from people you follow yet'
-                : 'Nothing in this filter yet',
-            subtitle: isIntlFollowingEmpty
-                ? 'Follow neighbors or educators to see their public international updates here.'
-                : 'Switch back to All posts or share an update with neighbors.',
-            ctaLabel: 'Show All Posts',
-            onCtaPressed: scope == TownsquareScope.international
-                ? (onShowAllInternational ?? onBackToCommunity)
-                : onBackToCommunity,
+            title: hasQuery
+                ? 'No matching posts found'
+                : (isSavedFilter
+                    ? 'No saved posts yet'
+                    : (isIntlFollowingEmpty
+                        ? 'No posts from people you follow yet'
+                        : 'Nothing in this filter yet')),
+            subtitle: hasQuery
+                ? 'Try a different keyword or #hashtag.'
+                : (isSavedFilter
+                    ? 'Tap the bookmark icon on any post to keep it handy here.'
+                    : (isIntlFollowingEmpty
+                        ? 'Follow neighbors or educators to see their public international updates here.'
+                        : 'Switch back to All posts or share an update with neighbors.')),
+            ctaLabel: hasQuery ? 'Clear Search' : 'Show All Posts',
+            onCtaPressed: hasQuery
+                ? (onClearSearch ?? onBackToCommunity)
+                : (scope == TownsquareScope.international
+                    ? (onShowAllInternational ?? onBackToCommunity)
+                    : onBackToCommunity),
           ),
         ),
       );
@@ -402,20 +868,455 @@ class TownsquareTabBody extends StatelessWidget {
           const SizedBox(height: 12),
       itemBuilder: (BuildContext context, int index) {
         final TownsquarePostItem post = visible[index];
-        return _buildPostCard(post);
+        return _buildPostCard(context, post);
       },
     );
   }
 
-  Widget _buildPostCard(TownsquarePostItem post) {
-    final bool isSaved = savedPostIds.contains(post.id);
-    final bool isGoing = rsvpEventIds.contains(post.id);
+  Widget _buildPhotoGallery(BuildContext context, TownsquarePostItem post) {
+    // Strictly ZERO automatic third-party image loads on International (`NEG-01` & CSP)!
+    if (post.isInternational) return const SizedBox.shrink();
+
+    final List<Widget> tiles = <Widget>[];
+    for (int i = 0; i < post.photoBytesList.length; i++) {
+      final Uint8List bytes = post.photoBytesList[i];
+      tiles.add(
+        GestureDetector(
+          key: Key('post_photo_${post.id}_$i'),
+          onTap: () => _openLightbox(
+            context,
+            Image.memory(bytes, fit: BoxFit.contain, gaplessPlayback: true),
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(14),
+            child: Image.memory(
+              bytes,
+              width: 172,
+              height: 126,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+            ),
+          ),
+        ),
+      );
+    }
+    if (tiles.isEmpty && !post.isInternational && post.imageRefs.isNotEmpty) {
+      for (int i = 0; i < post.imageRefs.length; i++) {
+        final String? pinnedUrl = AppRuntimeFacade.resolvePinnedBlossomImageUrl(
+          post.imageRefs[i],
+          allowedBlossomOriginUrl: _allowedBlossomOrigin,
+        );
+        if (pinnedUrl == null) continue;
+        tiles.add(
+          GestureDetector(
+            key: Key('post_photo_net_${post.id}_$i'),
+            onTap: () => _openLightbox(
+              context,
+              Image.network(pinnedUrl, fit: BoxFit.contain),
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: Image.network(
+                pinnedUrl,
+                width: 172,
+                height: 126,
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+              ),
+            ),
+          ),
+        );
+      }
+    }
+    if (tiles.isEmpty &&
+        post.kind != TownsquarePostKind.article &&
+        post.photoAssetPath != null &&
+        post.photoAssetPath!.startsWith('assets/')) {
+      final String assetPath = post.photoAssetPath!;
+      return Padding(
+        padding: const EdgeInsets.only(top: 10),
+        child: GestureDetector(
+          key: Key('post_photo_asset_${post.id}'),
+          onTap: () => _openLightbox(
+            context,
+            Image.asset(assetPath, fit: BoxFit.contain),
+          ),
+          child: Container(
+            width: double.infinity,
+            height: 120,
+            decoration: BoxDecoration(
+              color: KijijiTokens.surfaceEditorialTint,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            padding: const EdgeInsets.all(10),
+            child: Image.asset(
+              assetPath,
+              fit: BoxFit.contain,
+            ),
+          ),
+        ),
+      );
+    }
+    if (tiles.isEmpty) return const SizedBox.shrink();
+    if (tiles.length == 1) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 10),
+        child: tiles.first,
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: SizedBox(
+        height: 130,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          itemCount: tiles.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 8),
+          itemBuilder: (_, int i) => tiles[i],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOverflowMenu(TownsquarePostItem post) {
+    final bool showStewardActions =
+        !post.isInternational && isActiveMemberSteward;
+    final bool showOwnDelete = post.isOwnPost && onDeletePost != null;
+    final bool showNonOwnActions = !post.isOwnPost;
+
+    return PopupMenuButton<_PostOverflowAction>(
+      key: Key('post_more_menu_${post.id}'),
+      tooltip: 'Post options',
+      padding: EdgeInsets.zero,
+      onSelected: (_PostOverflowAction action) {
+        switch (action) {
+          case _PostOverflowAction.deleteOwn:
+            onDeletePost?.call(post);
+          case _PostOverflowAction.pinToggle:
+            onModeratePost?.call(post, post.isPinned ? 'unpin' : 'pin');
+          case _PostOverflowAction.stewardHide:
+            onModeratePost?.call(post, 'hide');
+          case _PostOverflowAction.reportPost:
+            onReportPost?.call(post);
+          case _PostOverflowAction.muteAuthor:
+            onMuteAuthor?.call(post);
+        }
+      },
+      itemBuilder: (_) => <PopupMenuEntry<_PostOverflowAction>>[
+        if (showOwnDelete)
+          PopupMenuItem<_PostOverflowAction>(
+            key: Key('post_menu_delete_${post.id}'),
+            value: _PostOverflowAction.deleteOwn,
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                KijijiStiftIcon(
+                  StiftIconId.trash,
+                  size: 16,
+                  color: KijijiTokens.statusDanger,
+                ),
+                SizedBox(width: 8),
+                Text(
+                  'Delete Post',
+                  style: TextStyle(
+                    color: KijijiTokens.statusDanger,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        if (showStewardActions && onModeratePost != null) ...<PopupMenuEntry<
+            _PostOverflowAction>>[
+          PopupMenuItem<_PostOverflowAction>(
+            key: Key('post_menu_pin_${post.id}'),
+            value: _PostOverflowAction.pinToggle,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                const KijijiStiftIcon(
+                  StiftIconId.pin,
+                  size: 16,
+                  color: KijijiTokens.inkPrimary,
+                ),
+                const SizedBox(width: 8),
+                Text(post.isPinned ? 'Unpin Post' : 'Pin to Top'),
+              ],
+            ),
+          ),
+          PopupMenuItem<_PostOverflowAction>(
+            key: Key('post_menu_hide_${post.id}'),
+            value: _PostOverflowAction.stewardHide,
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                KijijiStiftIcon(
+                  StiftIconId.eyeOff,
+                  size: 16,
+                  color: KijijiTokens.statusDanger,
+                ),
+                SizedBox(width: 8),
+                Text(
+                  'Hide / Remove Post',
+                  style: TextStyle(
+                    color: KijijiTokens.statusDanger,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (showNonOwnActions && onReportPost != null)
+          PopupMenuItem<_PostOverflowAction>(
+            key: Key('post_menu_report_${post.id}'),
+            value: _PostOverflowAction.reportPost,
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                KijijiStiftIcon(
+                  StiftIconId.flag,
+                  size: 16,
+                  color: KijijiTokens.inkPrimary,
+                ),
+                SizedBox(width: 8),
+                Text('Report Post'),
+              ],
+            ),
+          ),
+        if (showNonOwnActions &&
+            post.authorPubkey != null &&
+            onMuteAuthor != null)
+          PopupMenuItem<_PostOverflowAction>(
+            key: Key('post_menu_mute_${post.id}'),
+            value: _PostOverflowAction.muteAuthor,
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                KijijiStiftIcon(
+                  StiftIconId.volumeOff,
+                  size: 16,
+                  color: KijijiTokens.inkPrimary,
+                ),
+                SizedBox(width: 8),
+                Text('Mute User'),
+              ],
+            ),
+          ),
+      ],
+      child: const Padding(
+        padding: EdgeInsets.all(6),
+        child: KijijiStiftIcon(
+          StiftIconId.more,
+          size: 18,
+          color: KijijiTokens.inkMuted,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPostCard(BuildContext context, TownsquarePostItem post) {
+    final bool isSaved = _isSavedPost(post);
+    final bool isGoing = post.isGoing || rsvpEventIds.contains(post.id);
+    final String? expiryChip =
+        _formatDiscountExpiryChip(post.discountExpiresAtUnix);
+    final List<String> hashtags =
+        ExternalMediaLinkSanitizer.extractHashtags(post.body);
+    final List<SanitizedExternalUrl> externalLinks = post.isInternational
+        ? ExternalMediaLinkSanitizer.extractFromText(post.body)
+        : const <SanitizedExternalUrl>[];
+
+    // Compact Pinned Official Announcement banner-card so pinned notices stay calm
+    // above the fold without pushing regular feed posts off-screen!
+    if (post.isPinned &&
+        !post.isInternational &&
+        filter == TownsquareFilter.all &&
+        searchQuery.trim().isEmpty) {
+      return BorderlessCard(
+        key: Key('townsquare_card_${post.kind.name}_${post.id}'),
+        padding: EdgeInsets.zero,
+        child: IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              const SizedBox(
+                width: 4,
+                child: ColoredBox(color: KijijiTokens.surfaceEspresso),
+              ),
+              Expanded(
+                child: InkWell(
+                  key: Key('post_card_tap_${post.id}'),
+                  onTap:
+                      onOpenThread != null ? () => onOpenThread!(post) : null,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            Flexible(
+                              child: Container(
+                                key: Key('pinned_post_badge_${post.id}'),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: KijijiTokens.surfaceEspresso,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    const KijijiStiftIcon(
+                                      StiftIconId.pin,
+                                      size: 11,
+                                      color: KijijiTokens.surfaceSunGold,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Flexible(
+                                      child: Text(
+                                        post.kind ==
+                                                TownsquarePostKind.announcement
+                                            ? 'Pinned Announcement'
+                                            : 'Pinned Post',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w800,
+                                          color: KijijiTokens.surfaceSunGold,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                post.authorName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: KijijiTokens.inkSecondary,
+                                ),
+                              ),
+                            ),
+                            _buildOverflowMenu(post),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          post.body,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            height: 1.35,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
 
     final Widget cardInner = Padding(
       padding: const EdgeInsets.all(15),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
+          if (post.isPinned || post.isAnnouncement) ...<Widget>[
+            Row(
+              children: <Widget>[
+                Flexible(
+                  child: post.isPinned
+                      ? Container(
+                          key: Key('pinned_post_badge_${post.id}'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: KijijiTokens.surfaceEspresso,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              const KijijiStiftIcon(
+                                StiftIconId.pin,
+                                size: 12,
+                                color: KijijiTokens.surfaceSunGold,
+                              ),
+                              const SizedBox(width: 4),
+                              Flexible(
+                                child: Text(
+                                  post.kind == TownsquarePostKind.announcement
+                                      ? 'Pinned Announcement'
+                                      : 'Pinned Post',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.surfaceSunGold,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      : Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: KijijiTokens.surfaceSunGold,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              KijijiStiftIcon(
+                                StiftIconId.megaphone,
+                                size: 12,
+                                color: KijijiTokens.surfaceEspresso,
+                              ),
+                              SizedBox(width: 4),
+                              Flexible(
+                                child: Text(
+                                  'Official Announcement',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.surfaceEspresso,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+          ],
+
           Row(
             children: <Widget>[
               Expanded(
@@ -428,7 +1329,7 @@ class TownsquareTabBody extends StatelessWidget {
                   child: Row(
                     children: <Widget>[
                       Builder(
-                        builder: (BuildContext context) {
+                        builder: (BuildContext ctx) {
                           final String? pinnedAuthorPictureUrl =
                               AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
                             post.authorPictureUrl,
@@ -438,7 +1339,10 @@ class TownsquareTabBody extends StatelessWidget {
                           );
                           return CircleAvatar(
                             radius: 19,
-                            backgroundColor: KijijiTokens.surfacePaper,
+                            backgroundColor:
+                                post.authorSlot == ProfileSlot.shop
+                                    ? KijijiTokens.surfaceSunGold
+                                    : KijijiTokens.surfacePaper,
                             child: pinnedAuthorPictureUrl != null
                                 ? ClipOval(
                                     child: Image.network(
@@ -447,12 +1351,7 @@ class TownsquareTabBody extends StatelessWidget {
                                       width: 38,
                                       height: 38,
                                       fit: BoxFit.cover,
-                                      errorBuilder: (
-                                        BuildContext context,
-                                        Object error,
-                                        StackTrace? stackTrace,
-                                      ) =>
-                                          Text(
+                                      errorBuilder: (_, __, ___) => Text(
                                         post.authorInitials,
                                         style: const TextStyle(
                                           fontSize: 12,
@@ -489,12 +1388,16 @@ class TownsquareTabBody extends StatelessWidget {
                               ),
                             ),
                             Text(
-                              post.timestampLabel,
+                              post.authorSlot == ProfileSlot.shop &&
+                                      !post.isInternational
+                                  ? 'Shop · ${post.timestampLabel}'
+                                  : post.timestampLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
                                 fontSize: 11.5,
                                 color: KijijiTokens.inkMuted,
-                                fontFeatures:
-                                    KijijiTokens.tabularFigures,
+                                fontFeatures: KijijiTokens.tabularFigures,
                               ),
                             ),
                           ],
@@ -504,8 +1407,16 @@ class TownsquareTabBody extends StatelessWidget {
                   ),
                 ),
               ),
-              if (post.discountBadge != null) ...<Widget>[
-                const SizedBox(width: 6),
+              _buildOverflowMenu(post),
+            ],
+          ),
+          if (post.discountBadge != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 8,
@@ -526,9 +1437,39 @@ class TownsquareTabBody extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (expiryChip != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: KijijiTokens.surfacePaper,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        const KijijiStiftIcon(
+                          StiftIconId.clock,
+                          size: 12,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          expiryChip,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: KijijiTokens.inkSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
               ],
-            ],
-          ),
+            ),
+          ],
           const SizedBox(height: 10),
 
           if (post.kind == TownsquarePostKind.event) ...<Widget>[
@@ -560,42 +1501,85 @@ class TownsquareTabBody extends StatelessWidget {
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    child: Text(
-                      post.eventMeta ?? post.eventTitle ?? '',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w800,
-                        color: KijijiTokens.inkPrimary,
-                      ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          post.eventMeta ?? post.eventTitle ?? '',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w800,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                        if (post.eventLocationLabel != null &&
+                            post.eventLocationLabel!.isNotEmpty) ...<Widget>[
+                          const SizedBox(height: 2),
+                          Row(
+                            children: <Widget>[
+                              const KijijiStiftIcon(
+                                StiftIconId.location,
+                                size: 12,
+                                color: KijijiTokens.inkSecondary,
+                              ),
+                              const SizedBox(width: 4),
+                              Expanded(
+                                child: Text(
+                                  post.eventLocationLabel!,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11.5,
+                                    color: KijijiTokens.inkSecondary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                        const SizedBox(height: 2),
+                        Text(
+                          '${post.rsvpGoingCount} going',
+                          key: Key('event_rsvp_count_${post.id}'),
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: KijijiTokens.inkMuted,
+                            fontFeatures: KijijiTokens.tabularFigures,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  FilledButton(
-                    key: Key('event_rsvp_${post.id}'),
-                    onPressed: () => onToggleRsvp(post.id),
-                    style: FilledButton.styleFrom(
-                      backgroundColor: isGoing
-                          ? KijijiTokens.statusPositive
-                          : KijijiTokens.surfaceEspresso,
-                      foregroundColor: const Color(0xFFFFFFFF),
-                      minimumSize: const Size(44, 34),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
+                  if (!isActiveMemberTourist) ...<Widget>[
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      key: Key('event_rsvp_${post.id}'),
+                      onPressed: () => onToggleRsvp(post.id),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: isGoing
+                            ? KijijiTokens.statusPositive
+                            : KijijiTokens.surfaceEspresso,
+                        foregroundColor: const Color(0xFFFFFFFF),
+                        minimumSize: const Size(44, 34),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                      ),
+                      child: Text(
+                        isGoing ? 'Going ✓' : 'Going',
+                        maxLines: 1,
+                        softWrap: false,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                        ),
                       ),
                     ),
-                    child: Text(
-                      isGoing ? 'Going ✓' : 'Going',
-                      maxLines: 1,
-                      softWrap: false,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ),
+                  ],
                 ],
               ),
             ),
@@ -610,7 +1594,8 @@ class TownsquareTabBody extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  if (post.photoAssetPath != null)
+                  if (post.photoAssetPath != null &&
+                      post.photoAssetPath!.startsWith('assets/'))
                     SizedBox(
                       width: double.infinity,
                       height: 116,
@@ -652,33 +1637,145 @@ class TownsquareTabBody extends StatelessWidget {
             const SizedBox(height: 8),
           ],
 
-          Text(
-            post.body,
-            style: const TextStyle(
-              fontSize: 13.5,
-              height: 1.42,
-              color: KijijiTokens.inkPrimary,
+          // Tappable post body -> opens Thread sheet
+          InkWell(
+            key: Key('post_card_tap_${post.id}'),
+            onTap: onOpenThread != null ? () => onOpenThread!(post) : null,
+            borderRadius: BorderRadius.circular(10),
+            child: SizedBox(
+              width: double.infinity,
+              child: Text(
+                post.body,
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  height: 1.42,
+                  color: KijijiTokens.inkPrimary,
+                ),
+              ),
             ),
           ),
 
-          if (post.kind == TownsquarePostKind.note &&
-              post.photoAssetPath != null) ...<Widget>[
-            const SizedBox(height: 10),
-            Container(
-              width: double.infinity,
-              height: 120,
-              decoration: BoxDecoration(
-                color: KijijiTokens.surfaceEditorialTint,
-                borderRadius: BorderRadius.circular(16),
-              ),
-              padding: const EdgeInsets.all(10),
-              child: Image.asset(
-                post.photoAssetPath!,
-                fit: BoxFit.contain,
-              ),
+          // Tappable #hashtag chips
+          if (hashtags.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: hashtags.map((String tag) {
+                return InkWell(
+                  key: Key('post_hashtag_${post.id}_$tag'),
+                  onTap: onTapHashtag != null
+                      ? () => onTapHashtag!('#$tag')
+                      : null,
+                  borderRadius: BorderRadius.circular(999),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 3.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: KijijiTokens.surfacePaper,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      '#$tag',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: KijijiTokens.accentBitcoin,
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(),
             ),
           ],
 
+          // Community multi-photo gallery (1-4 photos + lightbox; 0 on International!)
+          _buildPhotoGallery(context, post),
+
+          // International Privacy-Safe External Media / Link Cards (ZERO auto-fetches!)
+          if (externalLinks.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 10),
+            Column(
+              key: const Key('external_media_privacy_card'),
+              children: externalLinks.map((SanitizedExternalUrl ext) {
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: InkWell(
+                    onTap: () {
+                      Clipboard.setData(ClipboardData(text: ext.url)).ignore();
+                      ScaffoldMessenger.maybeOf(context)
+                        ?..hideCurrentSnackBar()
+                        ..showSnackBar(
+                          const SnackBar(
+                            key: Key('external_media_copied_snackbar'),
+                            content: Text('External link copied'),
+                            behavior: SnackBarBehavior.floating,
+                          ),
+                        );
+                    },
+                    borderRadius: BorderRadius.circular(14),
+                    child: Container(
+                      padding: const EdgeInsets.all(11),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.surfacePaper,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          KijijiStiftIcon(
+                            ext.kind == ExternalUrlKind.image
+                                ? StiftIconId.image
+                                : (ext.kind == ExternalUrlKind.video
+                                    ? StiftIconId.video
+                                    : StiftIconId.externalLink),
+                            size: 18,
+                            color: KijijiTokens.inkSecondary,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Text(
+                                  '${ext.mediaTypeLabel} · Preview paused for privacy',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.inkPrimary,
+                                  ),
+                                ),
+                                Text(
+                                  ext.displayLabel,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11.5,
+                                    color: KijijiTokens.inkSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          const KijijiStiftIcon(
+                            StiftIconId.copy,
+                            size: 16,
+                            color: KijijiTokens.inkMuted,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ],
+
+          // Merchant Deal footer: View Deal / View Shop CTA (ZERO direct payment!)
           if (post.kind == TownsquarePostKind.discount) ...<Widget>[
             const SizedBox(height: 10),
             Align(
@@ -696,7 +1793,7 @@ class TownsquareTabBody extends StatelessWidget {
                   ),
                 ),
                 child: Text(
-                  post.discountCtaLabel ?? 'Claim Deal',
+                  post.linkedListingId != null ? 'View Deal' : 'View Shop',
                   maxLines: 1,
                   softWrap: false,
                   style: const TextStyle(
@@ -719,15 +1816,28 @@ class TownsquareTabBody extends StatelessWidget {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: <Widget>[
                     _PostActionChip(
+                      key: Key('reply_post_${post.id}'),
                       icon: StiftIconId.chatBubble,
                       label: '${post.repliesCount}',
-                      onTap: () {},
+                      onTap: onOpenThread != null
+                          ? () => onOpenThread!(post)
+                          : () {},
                     ),
-                    _PostActionChip(
-                      icon: StiftIconId.repost,
-                      label: '${post.repostsCount}',
-                      onTap: () {},
-                    ),
+                    if (!isActiveMemberTourist)
+                      _PostActionChip(
+                        key: Key('repost_post_${post.id}'),
+                        icon: StiftIconId.repost,
+                        iconColor: post.isRepostedByMe
+                            ? KijijiTokens.statusPositive
+                            : KijijiTokens.inkSecondary,
+                        labelColor: post.isRepostedByMe
+                            ? KijijiTokens.statusPositive
+                            : KijijiTokens.inkSecondary,
+                        label: '${post.repostsCount}',
+                        onTap: onRepostPost != null
+                            ? () => onRepostPost!(post)
+                            : () {},
+                      ),
                     _PostActionChip(
                       key: Key('zap_post_${post.id}'),
                       icon: StiftIconId.bolt,
@@ -742,7 +1852,7 @@ class TownsquareTabBody extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 4),
-              if (onReportPost != null)
+              if (onReportPost != null && !post.isOwnPost)
                 InkWell(
                   key: Key('report_post_${post.id}'),
                   onTap: () => onReportPost!(post),
@@ -777,8 +1887,8 @@ class TownsquareTabBody extends StatelessWidget {
       ),
     );
 
-    // Merchant discount cards feature a subtle 4px Sun-Gold left accent strip (DESIGN.md v2 §3)
-    if (post.kind == TownsquarePostKind.discount) {
+    // Merchant discount & pinned announcement cards get warm left accent strip
+    if (post.kind == TownsquarePostKind.discount || post.isPinned) {
       return BorderlessCard(
         key: Key('townsquare_card_${post.kind.name}_${post.id}'),
         padding: EdgeInsets.zero,
@@ -786,9 +1896,13 @@ class TownsquareTabBody extends StatelessWidget {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              const SizedBox(
+              SizedBox(
                 width: 4,
-                child: ColoredBox(color: KijijiTokens.surfaceSunGold),
+                child: ColoredBox(
+                  color: post.isPinned
+                      ? KijijiTokens.surfaceEspresso
+                      : KijijiTokens.surfaceSunGold,
+                ),
               ),
               Expanded(child: cardInner),
             ],
@@ -813,6 +1927,7 @@ class _PostActionChip extends StatelessWidget {
     required this.onTap,
     this.onLongPress,
     this.iconColor = KijijiTokens.inkSecondary,
+    this.labelColor = KijijiTokens.inkSecondary,
   });
 
   final StiftIconId icon;
@@ -820,6 +1935,7 @@ class _PostActionChip extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final Color iconColor;
+  final Color labelColor;
 
   @override
   Widget build(BuildContext context) {
@@ -832,14 +1948,14 @@ class _PostActionChip extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            KijijiStiftIcon(icon, size: 18, color: iconColor),
+            KijijiStiftIcon(icon, size: 17, color: iconColor),
             const SizedBox(width: 4),
             Text(
               label,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w700,
-                color: KijijiTokens.inkSecondary,
+                color: labelColor,
                 fontFeatures: KijijiTokens.tabularFigures,
               ),
             ),

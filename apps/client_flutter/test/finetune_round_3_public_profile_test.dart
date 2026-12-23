@@ -55,6 +55,12 @@ void main() {
       // Open Amina O. from Townsquare
       await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
       await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('post_author_tap_ts_note_1')),
+        220,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('post_author_tap_ts_note_1')));
       await tester.pumpAndSettle();
 
@@ -342,6 +348,12 @@ void main() {
 
       // Open Amina O. (Personal Member)
       await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('post_author_tap_ts_note_1')),
+        220,
+        scrollable: find.byType(Scrollable).last,
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('post_author_tap_ts_note_1')));
       await tester.pumpAndSettle();

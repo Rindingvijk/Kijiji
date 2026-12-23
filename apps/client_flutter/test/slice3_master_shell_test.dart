@@ -221,13 +221,19 @@ void main() {
     await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
     await tester.pumpAndSettle();
 
-    // Discount & Note visible initially; scroll down to inspect Event & Article
+    // Discount & Pinned Announcement visible initially; scroll down to inspect Note, Event & Article
     expect(
       find.byKey(const Key('townsquare_card_discount_ts_discount_1')),
       findsOneWidget,
     );
     expect(find.text('15% OFF · SATS'), findsOneWidget);
-    expect(find.text('Claim Deal'), findsOneWidget);
+    expect(find.text('View Deal'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('townsquare_card_note_ts_note_1')),
+      220,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.pumpAndSettle();
     expect(
       find.byKey(const Key('townsquare_card_note_ts_note_1')),
       findsOneWidget,
@@ -259,19 +265,14 @@ void main() {
     );
     expect(find.text('ARTICLE · 4 MIN READ'), findsOneWidget);
 
-    // DMs scope shows direct_messages_empty.png sticker
-    await tester.tap(find.text('DMs'));
+    // Chats scope shows seeded hybrid groups (empty live sticker covered by live_community_mode_test)
+    await tester.tap(find.byKey(const Key('townsquare_chats_pill')));
     await tester.pumpAndSettle();
-    final Image dmSticker = tester.widget<Image>(
-      find.descendant(
-        of: find.byKey(const Key('townsquare_dms_empty')),
-        matching: find.byType(Image),
-      ),
-    );
     expect(
-      (dmSticker.image as AssetImage).assetName,
-      'assets/stickers/direct_messages_empty.png',
+      find.byKey(const Key('chats_section_official_groups')),
+      findsOneWidget,
     );
+    expect(find.byKey(const Key('chats_section_my_groups')), findsOneWidget);
 
     // International scope displays non-dismissible banner
     await tester.tap(find.text('International'));

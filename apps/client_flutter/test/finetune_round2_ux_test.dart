@@ -1403,8 +1403,11 @@ void main() {
         findsNothing,
       );
 
-      // Tapping `+` FAB while in DMs opens PrivateDmsSheet (New Chat contact picker), NEVER TownsquareComposeSheet!
+      // Tapping `+` FAB while in Chats opens 2-option action sheet -> New 1-on-1 Chat opens PrivateDmsSheet, NEVER TownsquareComposeSheet!
       await tester.tap(find.byKey(const Key('primary_add_fab')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('chats_new_action_sheet')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('chats_action_new_dm')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('private_dms_sheet')), findsOneWidget);
       expect(find.byKey(const Key('dm_contact_picker_view')), findsOneWidget);

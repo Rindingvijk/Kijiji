@@ -6,11 +6,11 @@
 import 'dart:convert' show utf8;
 import 'dart:typed_data';
 
-enum TownsquarePostKind { note, discount, event, article }
+enum TownsquarePostKind { note, discount, event, article, announcement }
 
-enum TownsquareFilter { all, discounts, photos, events }
+enum TownsquareFilter { all, discounts, photos, events, saved }
 
-enum InternationalFilter { all, following, trending, last24h }
+enum InternationalFilter { all, following, trending, last24h, saved }
 
 enum MarketSection { products, merchants }
 
@@ -435,6 +435,21 @@ class TownsquarePostItem {
     this.authorPictureUrl,
     this.hasPhoto = false,
     this.photoAssetPath,
+    this.imageRefs = const <String>[],
+    this.photoBytesList = const <Uint8List>[],
+    this.isPinned = false,
+    this.isAnnouncement = false,
+    this.authorSlot = ProfileSlot.personal,
+    this.linkedListingId,
+    this.discountExpiresAtUnix,
+    this.eventStartUnix,
+    this.eventLocationLabel,
+    this.rsvpGoingCount = 0,
+    this.isGoing = false,
+    this.isRepostedByMe = false,
+    this.isSaved = false,
+    this.isOwnPost = false,
+    this.externalMediaUrls = const <String>[],
     this.discountBadge,
     this.discountCtaLabel,
     this.eventDayBadge,
@@ -460,6 +475,21 @@ class TownsquarePostItem {
   final int zapsSats;
   final bool hasPhoto;
   final String? photoAssetPath;
+  final List<String> imageRefs;
+  final List<Uint8List> photoBytesList;
+  final bool isPinned;
+  final bool isAnnouncement;
+  final ProfileSlot authorSlot;
+  final String? linkedListingId;
+  final int? discountExpiresAtUnix;
+  final int? eventStartUnix;
+  final String? eventLocationLabel;
+  final int rsvpGoingCount;
+  final bool isGoing;
+  final bool isRepostedByMe;
+  final bool isSaved;
+  final bool isOwnPost;
+  final List<String> externalMediaUrls;
   final String? discountBadge;
   final String? discountCtaLabel;
   final String? eventDayBadge;
@@ -471,32 +501,81 @@ class TownsquarePostItem {
   final int createdAtUnix;
   final String? channelScope;
 
+  bool get hasAnyPhoto =>
+      hasPhoto ||
+      photoAssetPath != null ||
+      imageRefs.isNotEmpty ||
+      photoBytesList.isNotEmpty;
+
   TownsquarePostItem copyWith({
+    TownsquarePostKind? kind,
+    String? authorName,
+    String? authorInitials,
+    int? repliesCount,
+    int? repostsCount,
     int? zapsSats,
     String? authorPubkey,
     String? authorPictureUrl,
+    bool? hasPhoto,
+    String? photoAssetPath,
+    List<String>? imageRefs,
+    List<Uint8List>? photoBytesList,
+    bool? isPinned,
+    bool? isAnnouncement,
+    ProfileSlot? authorSlot,
+    String? linkedListingId,
+    int? discountExpiresAtUnix,
+    int? eventStartUnix,
+    String? eventLocationLabel,
+    int? rsvpGoingCount,
+    bool? isGoing,
+    bool? isRepostedByMe,
+    bool? isSaved,
+    bool? isOwnPost,
+    List<String>? externalMediaUrls,
+    String? discountBadge,
+    String? discountCtaLabel,
+    String? eventDayBadge,
+    String? eventTitle,
+    String? eventMeta,
     int? createdAtUnix,
     String? channelScope,
   }) {
     return TownsquarePostItem(
       id: id,
-      kind: kind,
-      authorName: authorName,
-      authorInitials: authorInitials,
+      kind: kind ?? this.kind,
+      authorName: authorName ?? this.authorName,
+      authorInitials: authorInitials ?? this.authorInitials,
       authorPubkey: authorPubkey ?? this.authorPubkey,
       authorPictureUrl: authorPictureUrl ?? this.authorPictureUrl,
       timestampLabel: timestampLabel,
       body: body,
-      repliesCount: repliesCount,
-      repostsCount: repostsCount,
+      repliesCount: repliesCount ?? this.repliesCount,
+      repostsCount: repostsCount ?? this.repostsCount,
       zapsSats: zapsSats ?? this.zapsSats,
-      hasPhoto: hasPhoto,
-      photoAssetPath: photoAssetPath,
-      discountBadge: discountBadge,
-      discountCtaLabel: discountCtaLabel,
-      eventDayBadge: eventDayBadge,
-      eventTitle: eventTitle,
-      eventMeta: eventMeta,
+      hasPhoto: hasPhoto ?? this.hasPhoto,
+      photoAssetPath: photoAssetPath ?? this.photoAssetPath,
+      imageRefs: imageRefs ?? this.imageRefs,
+      photoBytesList: photoBytesList ?? this.photoBytesList,
+      isPinned: isPinned ?? this.isPinned,
+      isAnnouncement: isAnnouncement ?? this.isAnnouncement,
+      authorSlot: authorSlot ?? this.authorSlot,
+      linkedListingId: linkedListingId ?? this.linkedListingId,
+      discountExpiresAtUnix:
+          discountExpiresAtUnix ?? this.discountExpiresAtUnix,
+      eventStartUnix: eventStartUnix ?? this.eventStartUnix,
+      eventLocationLabel: eventLocationLabel ?? this.eventLocationLabel,
+      rsvpGoingCount: rsvpGoingCount ?? this.rsvpGoingCount,
+      isGoing: isGoing ?? this.isGoing,
+      isRepostedByMe: isRepostedByMe ?? this.isRepostedByMe,
+      isSaved: isSaved ?? this.isSaved,
+      isOwnPost: isOwnPost ?? this.isOwnPost,
+      externalMediaUrls: externalMediaUrls ?? this.externalMediaUrls,
+      discountBadge: discountBadge ?? this.discountBadge,
+      discountCtaLabel: discountCtaLabel ?? this.discountCtaLabel,
+      eventDayBadge: eventDayBadge ?? this.eventDayBadge,
+      eventTitle: eventTitle ?? this.eventTitle,
+      eventMeta: eventMeta ?? this.eventMeta,
       articleMeta: articleMeta,
       articleHeadline: articleHeadline,
       isInternational: isInternational,
@@ -3131,6 +3210,242 @@ class FormattedEscposReceiptResult {
   final Uint8List? escposBytes;
   final int byteLen;
   final String message;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Townsquare reply DTO (`ADR-0006` §10.1, `NIP-10` root/reply thread).
+class TownsquareReplyItem {
+  const TownsquareReplyItem({
+    required this.id,
+    required this.rootPostId,
+    required this.authorPubkey,
+    required this.authorName,
+    required this.authorInitials,
+    this.authorPictureUrl,
+    required this.body,
+    required this.timestampLabel,
+    required this.createdAtUnix,
+    this.isOwnReply = false,
+  });
+
+  final String id;
+  final String rootPostId;
+  final String authorPubkey;
+  final String authorName;
+  final String authorInitials;
+  final String? authorPictureUrl;
+  final String body;
+  final String timestampLabel;
+  final int createdAtUnix;
+  final bool isOwnReply;
+}
+
+/// Hybrid chat group kind (`ADR-0006` §10.2).
+enum ChatGroupKind {
+  roleChannel('role_channel', 'Role Group'),
+  privateE2ee('private_e2ee', 'Private Group · E2EE'),
+  communityNip29('community_nip29', 'Community Group');
+
+  const ChatGroupKind(this.wireName, this.label);
+  final String wireName;
+  final String label;
+
+  static ChatGroupKind fromWire(Object? raw) {
+    switch ((raw ?? '').toString().trim().toLowerCase()) {
+      case 'role_channel':
+      case 'rolechannel':
+        return ChatGroupKind.roleChannel;
+      case 'private_e2ee':
+      case 'privatee2ee':
+        return ChatGroupKind.privateE2ee;
+      case 'community_nip29':
+      case 'communitynip29':
+      default:
+        return ChatGroupKind.communityNip29;
+    }
+  }
+}
+
+/// Hybrid chat group visibility (`ADR-0006` §10.2).
+enum ChatGroupVisibility {
+  roleGated('role_gated', 'Role-gated'),
+  openCommunity('open_community', 'Open in Community'),
+  inviteOnly('invite_only', 'Invite-only');
+
+  const ChatGroupVisibility(this.wireName, this.label);
+  final String wireName;
+  final String label;
+
+  static ChatGroupVisibility fromWire(Object? raw) {
+    switch ((raw ?? '').toString().trim().toLowerCase()) {
+      case 'role_gated':
+      case 'rolegated':
+        return ChatGroupVisibility.roleGated;
+      case 'invite_only':
+      case 'inviteonly':
+        return ChatGroupVisibility.inviteOnly;
+      case 'open_community':
+      case 'opencommunity':
+      default:
+        return ChatGroupVisibility.openCommunity;
+    }
+  }
+}
+
+/// Unified chat group model for Official Role Groups, Private E2EE Groups,
+/// and Member Community Groups (`ADR-0006` §10.2).
+class ChatGroupModel {
+  const ChatGroupModel({
+    required this.id,
+    required this.name,
+    required this.kind,
+    required this.visibility,
+    this.description = '',
+    this.channelSlug,
+    this.memberPubkeys = const <String>[],
+    this.memberCount = 0,
+    this.creatorPubkey,
+    this.isJoined = false,
+    this.isArchived = false,
+    this.canWrite = true,
+    this.canModerate = false,
+    this.unreadCount = 0,
+    this.lastMessagePreview,
+    this.lastMessageUnix,
+  });
+
+  final String id;
+  final String name;
+  final ChatGroupKind kind;
+  final ChatGroupVisibility visibility;
+  final String description;
+  final String? channelSlug;
+  final List<String> memberPubkeys;
+  final int memberCount;
+  final String? creatorPubkey;
+  final bool isJoined;
+  final bool isArchived;
+  final bool canWrite;
+  final bool canModerate;
+  final int unreadCount;
+  final String? lastMessagePreview;
+  final int? lastMessageUnix;
+
+  ChatGroupModel copyWith({
+    String? name,
+    ChatGroupKind? kind,
+    ChatGroupVisibility? visibility,
+    String? description,
+    String? channelSlug,
+    List<String>? memberPubkeys,
+    int? memberCount,
+    String? creatorPubkey,
+    bool? isJoined,
+    bool? isArchived,
+    bool? canWrite,
+    bool? canModerate,
+    int? unreadCount,
+    String? lastMessagePreview,
+    int? lastMessageUnix,
+  }) {
+    return ChatGroupModel(
+      id: id,
+      name: name ?? this.name,
+      kind: kind ?? this.kind,
+      visibility: visibility ?? this.visibility,
+      description: description ?? this.description,
+      channelSlug: channelSlug ?? this.channelSlug,
+      memberPubkeys: memberPubkeys ?? this.memberPubkeys,
+      memberCount: memberCount ?? this.memberCount,
+      creatorPubkey: creatorPubkey ?? this.creatorPubkey,
+      isJoined: isJoined ?? this.isJoined,
+      isArchived: isArchived ?? this.isArchived,
+      canWrite: canWrite ?? this.canWrite,
+      canModerate: canModerate ?? this.canModerate,
+      unreadCount: unreadCount ?? this.unreadCount,
+      lastMessagePreview: lastMessagePreview ?? this.lastMessagePreview,
+      lastMessageUnix: lastMessageUnix ?? this.lastMessageUnix,
+    );
+  }
+}
+
+/// Message inside a hybrid chat group (`ADR-0006` §10.2).
+class GroupChatMessageModel {
+  const GroupChatMessageModel({
+    required this.id,
+    required this.groupId,
+    required this.senderPubkey,
+    required this.senderName,
+    required this.senderInitials,
+    required this.body,
+    required this.timestampLabel,
+    required this.createdAtUnix,
+    required this.isOutgoing,
+    this.protocolLabel = 'Community Group',
+  });
+
+  final String id;
+  final String groupId;
+  final String senderPubkey;
+  final String senderName;
+  final String senderInitials;
+  final String body;
+  final String timestampLabel;
+  final int createdAtUnix;
+  final bool isOutgoing;
+  final String protocolLabel;
+}
+
+/// Generic result for Townsquare post actions (repost, RSVP, delete, moderate).
+class TownsquareActionResult {
+  const TownsquareActionResult({
+    required this.success,
+    required this.message,
+    this.errorCode,
+    this.traceId,
+    this.count,
+    this.active,
+  });
+
+  final bool success;
+  final String message;
+  final String? errorCode;
+  final String? traceId;
+  final int? count;
+  final bool? active;
+}
+
+/// Result for creating, joining, leaving, or archiving a chat group.
+class ChatGroupOperationResult {
+  const ChatGroupOperationResult({
+    required this.success,
+    required this.message,
+    this.group,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final ChatGroupModel? group;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Result for sending a message inside a hybrid chat group.
+class GroupMessageOperationResult {
+  const GroupMessageOperationResult({
+    required this.success,
+    required this.message,
+    this.chatMessage,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final GroupChatMessageModel? chatMessage;
   final String? errorCode;
   final String? traceId;
 }

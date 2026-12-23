@@ -498,6 +498,12 @@ void main() {
       // Townsquare Post Zap on ts_discount_1 (author: Mama Grace whose address swapped!)
       await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
       await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('zap_post_ts_discount_1')),
+        180,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('zap_post_ts_discount_1')));
       await tester.pumpAndSettle();
 
@@ -875,6 +881,12 @@ void main() {
       await tester.pumpAndSettle();
 
       // 1. Known error code -> plain-language copy + trace_id, ZERO jargon
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('zap_post_ts_discount_1')),
+        180,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('zap_post_ts_discount_1')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('post_zap_error_snackbar')), findsOneWidget);

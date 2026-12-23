@@ -37,6 +37,7 @@ Future<void> showPrivateDmsSheet({
   String? initialPeerPubkey,
   MarketProductItem? initialProductContext,
   required VoidCallback onMessageSent,
+  VoidCallback? onThreadRead,
   VoidCallback? onOpenBackupKit,
   DmPaymentRequestHandler? onPayPaymentRequest,
   ValueChanged<String>? onOpenPeerProfile,
@@ -50,6 +51,7 @@ Future<void> showPrivateDmsSheet({
         initialPeerPubkey: initialPeerPubkey,
         initialProductContext: initialProductContext,
         onMessageSent: onMessageSent,
+        onThreadRead: onThreadRead,
         onOpenBackupKit: onOpenBackupKit,
         onPayPaymentRequest: onPayPaymentRequest,
         onOpenPeerProfile: onOpenPeerProfile,
@@ -66,6 +68,7 @@ class PrivateDmsSheet extends StatefulWidget {
     this.initialPeerPubkey,
     this.initialProductContext,
     required this.onMessageSent,
+    this.onThreadRead,
     this.onOpenBackupKit,
     this.onPayPaymentRequest,
     this.onOpenPeerProfile,
@@ -76,6 +79,7 @@ class PrivateDmsSheet extends StatefulWidget {
   final String? initialPeerPubkey;
   final MarketProductItem? initialProductContext;
   final VoidCallback onMessageSent;
+  final VoidCallback? onThreadRead;
   final VoidCallback? onOpenBackupKit;
   final DmPaymentRequestHandler? onPayPaymentRequest;
   final ValueChanged<String>? onOpenPeerProfile;
@@ -113,6 +117,12 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
     _selectedPeerPubkey =
         (initial != null && initial.isNotEmpty) ? initial : null;
     _openedViaPicker = _selectedPeerPubkey == null;
+    if (_selectedPeerPubkey != null) {
+      widget.facade.markChatThreadRead(_selectedPeerPubkey!);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onThreadRead?.call();
+      });
+    }
     if (widget.initialProductContext != null &&
         _messageController.text.isEmpty) {
       final String safeTitle = widget.initialProductContext!.name
@@ -250,7 +260,13 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
         pictureUrl: dm.peerPictureUrl,
       );
     }
-    return byPubkey.values.toList();
+    final List<UserProfileModel> allPeers = byPubkey.values.toList();
+    if (widget.facade.isActiveMemberTourist) {
+      return allPeers
+          .where(AppRuntimeFacade.isVerifiedMerchantOrStewardProfile)
+          .toList();
+    }
+    return allPeers;
   }
 
   UserProfileModel? _resolveSelectedPeer(List<UserProfileModel> peers) {
@@ -322,6 +338,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
       }
     });
     if (res.success) {
+      widget.facade.markChatThreadRead(peer);
       widget.onMessageSent();
     }
   }
@@ -580,6 +597,19 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
             ],
           ),
         ),
+        if (widget.facade.isActiveMemberTourist)
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 0, 16, 10),
+            child: Text(
+              'As a guest, you can message verified merchants and community stewards',
+              key: Key('dm_tourist_picker_notice'),
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.35,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
           child: TextField(
@@ -647,11 +677,13 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                         key: Key('dm_contact_item_${peer.pubkey}'),
                         borderRadius: BorderRadius.circular(16),
                         onTap: () {
+                          widget.facade.markChatThreadRead(peer.pubkey);
                           setState(() {
                             _selectedPeerPubkey = peer.pubkey;
                             _errorMessage = null;
                             _errorTraceId = null;
                           });
+                          widget.onThreadRead?.call();
                         },
                         child: Padding(
                           padding: const EdgeInsets.symmetric(

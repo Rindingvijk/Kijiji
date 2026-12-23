@@ -8,8 +8,13 @@ pub mod network;
 pub mod outbox;
 pub mod queries;
 pub mod security;
+pub mod townsquare_chat;
 
 pub use adapter_merchant_delegation::ActiveDelegationSnapshot;
+pub use townsquare_chat::{
+    ChatGroupDto, EventRsvpSummaryDto, GroupChatMessageDto, LoadChatGroupsResponseDto,
+    ModerationAuditEntryDto, TownsquareStateDto,
+};
 pub use network::{
     FetchBlossomImageResponseDto, FlushOutboxResponseDto, JoinCommunityLiveResponseDto,
     LiveNetworkTransport, Nip11PreviewResponseDto, RedactedInviteCode,
@@ -118,6 +123,9 @@ use security::{
     RuntimeSecurityBoundary, RuntimeWebAuthMode, SqlitePersistenceStore, NS_APP_STATE,
     NS_VAULT_PERSONAL, NS_VAULT_SHOP,
 };
+use townsquare_chat::{
+    PersistedTownsquareChatState, PublishTownsquarePostParams, TownsquareAndChatState,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -169,6 +177,7 @@ const APP_STATE_KEY_PROFILES: &str = "profiles_v1";
 const APP_STATE_KEY_WALLET_PREFS: &str = "wallet_prefs_v1";
 const APP_STATE_KEY_RATE_HISTORY: &str = "rate_history_v1";
 const APP_STATE_KEY_FIAT_RATES_CACHE: &str = "fiat_rates_cache_v1";
+pub(crate) const APP_STATE_KEY_TOWNSQUARE_CHAT: &str = "townsquare_chat_v1";
 const RATE_HISTORY_MAX_POINTS: usize = 24;
 const RATE_HISTORY_MIN_CADENCE_SECS: i64 = 300;
 
@@ -530,6 +539,28 @@ pub enum RuntimeCommand {
         discount_percent: Option<u8>,
         #[serde(default, deserialize_with = "deserialize_opt_relay_scope_compat")]
         origin_scope: Option<RelayScope>,
+        #[serde(default)]
+        post_kind: Option<String>,
+        #[serde(default)]
+        author_slot: Option<ProfileSlot>,
+        #[serde(default)]
+        image_refs: Vec<String>,
+        #[serde(default)]
+        linked_listing_id: Option<String>,
+        #[serde(default)]
+        discount_expires_at_unix: Option<i64>,
+        #[serde(default)]
+        event_title: Option<String>,
+        #[serde(default)]
+        event_start_unix: Option<i64>,
+        #[serde(default)]
+        event_location_label: Option<String>,
+        #[serde(default)]
+        pin_announcement: bool,
+        #[serde(default)]
+        reply_to_post_id: Option<String>,
+        #[serde(default)]
+        reply_to_author_pubkey: Option<String>,
     },
     IssueStaffPairing {
         shop_pubkey: String,
@@ -749,6 +780,71 @@ pub enum RuntimeCommand {
         certificate_id: String,
         show_on_profile: bool,
     },
+    // ADR-0006 §10 Townsquare Interactions, Moderation & Hybrid Group Chats (0 new C-ABI exports!)
+    RepostTownsquarePost {
+        #[serde(deserialize_with = "deserialize_relay_scope_compat")]
+        scope: RelayScope,
+        post_id: String,
+        #[serde(default, deserialize_with = "deserialize_opt_relay_scope_compat")]
+        origin_scope: Option<RelayScope>,
+    },
+    RsvpTownsquareEvent {
+        event_post_id: String,
+        status: String,
+    },
+    ToggleSaveTownsquarePost {
+        post_id: String,
+        saved: bool,
+    },
+    DeleteTownsquarePost {
+        post_id: String,
+        #[serde(deserialize_with = "deserialize_relay_scope_compat")]
+        scope: RelayScope,
+    },
+    ModerateTownsquarePost {
+        post_id: String,
+        action: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    ToggleMutePubkey {
+        pubkey: String,
+        muted: bool,
+    },
+    LoadTownsquareState,
+    LoadChatGroups,
+    CreateChatGroup {
+        name: String,
+        kind: String,
+        #[serde(default)]
+        visibility: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        member_pubkeys: Vec<String>,
+        #[serde(default)]
+        slug: Option<String>,
+    },
+    JoinOrLeaveChatGroup {
+        group_id: String,
+        join: bool,
+    },
+    SendGroupChatMessage {
+        group_id: String,
+        content: String,
+    },
+    LoadGroupChatMessages {
+        group_id: String,
+    },
+    ArchiveChatGroup {
+        group_id: String,
+        reason: String,
+    },
+    MarkChatRead {
+        thread_id: String,
+        #[serde(default)]
+        read_at_unix: Option<i64>,
+    },
     LockAndWipeSession,
 }
 
@@ -861,6 +957,11 @@ impl fmt::Debug for RuntimeCommand {
                 channel_h,
                 discount_percent,
                 origin_scope,
+                post_kind,
+                author_slot,
+                image_refs,
+                pin_announcement,
+                reply_to_post_id,
                 ..
             } => f
                 .debug_struct("PublishTownsquarePost")
@@ -869,6 +970,11 @@ impl fmt::Debug for RuntimeCommand {
                 .field("content", &"<REDACTED_CONTENT>")
                 .field("discount_percent", discount_percent)
                 .field("origin_scope", origin_scope)
+                .field("post_kind", post_kind)
+                .field("author_slot", author_slot)
+                .field("image_refs_len", &image_refs.len())
+                .field("pin_announcement", pin_announcement)
+                .field("has_reply_to_post_id", &reply_to_post_id.is_some())
                 .finish(),
             Self::IssueStaffPairing { role, .. } => f
                 .debug_struct("IssueStaffPairing")
@@ -1122,6 +1228,83 @@ impl fmt::Debug for RuntimeCommand {
                 .debug_struct("ToggleCertificateOnProfile")
                 .field("certificate_id", certificate_id)
                 .field("show_on_profile", show_on_profile)
+                .finish(),
+            Self::RepostTownsquarePost {
+                scope,
+                origin_scope,
+                ..
+            } => f
+                .debug_struct("RepostTownsquarePost")
+                .field("scope", scope)
+                .field("post_id", &"<REDACTED_POST_ID>")
+                .field("origin_scope", origin_scope)
+                .finish(),
+            Self::RsvpTownsquareEvent { status, .. } => f
+                .debug_struct("RsvpTownsquareEvent")
+                .field("event_post_id", &"<REDACTED_POST_ID>")
+                .field("status", status)
+                .finish(),
+            Self::ToggleSaveTownsquarePost { saved, .. } => f
+                .debug_struct("ToggleSaveTownsquarePost")
+                .field("post_id", &"<REDACTED_POST_ID>")
+                .field("saved", saved)
+                .finish(),
+            Self::DeleteTownsquarePost { scope, .. } => f
+                .debug_struct("DeleteTownsquarePost")
+                .field("post_id", &"<REDACTED_POST_ID>")
+                .field("scope", scope)
+                .finish(),
+            Self::ModerateTownsquarePost { action, .. } => f
+                .debug_struct("ModerateTownsquarePost")
+                .field("post_id", &"<REDACTED_POST_ID>")
+                .field("action", action)
+                .field("reason", &"<REDACTED_REASON>")
+                .finish(),
+            Self::ToggleMutePubkey { muted, .. } => f
+                .debug_struct("ToggleMutePubkey")
+                .field("pubkey", &"<REDACTED_PUBKEY>")
+                .field("muted", muted)
+                .finish(),
+            Self::LoadTownsquareState => f.write_str("LoadTownsquareState"),
+            Self::LoadChatGroups => f.write_str("LoadChatGroups"),
+            Self::CreateChatGroup {
+                kind,
+                visibility,
+                member_pubkeys,
+                slug,
+                ..
+            } => f
+                .debug_struct("CreateChatGroup")
+                .field("name", &"<REDACTED_GROUP_NAME>")
+                .field("kind", kind)
+                .field("visibility", visibility)
+                .field("description", &"<REDACTED_DESCRIPTION>")
+                .field("member_pubkeys_len", &member_pubkeys.len())
+                .field("has_slug", &slug.is_some())
+                .finish(),
+            Self::JoinOrLeaveChatGroup { join, .. } => f
+                .debug_struct("JoinOrLeaveChatGroup")
+                .field("group_id", &"<REDACTED_GROUP_ID>")
+                .field("join", join)
+                .finish(),
+            Self::SendGroupChatMessage { .. } => f
+                .debug_struct("SendGroupChatMessage")
+                .field("group_id", &"<REDACTED_GROUP_ID>")
+                .field("content", &"<REDACTED_CONTENT>")
+                .finish(),
+            Self::LoadGroupChatMessages { .. } => f
+                .debug_struct("LoadGroupChatMessages")
+                .field("group_id", &"<REDACTED_GROUP_ID>")
+                .finish(),
+            Self::ArchiveChatGroup { .. } => f
+                .debug_struct("ArchiveChatGroup")
+                .field("group_id", &"<REDACTED_GROUP_ID>")
+                .field("reason", &"<REDACTED_REASON>")
+                .finish(),
+            Self::MarkChatRead { read_at_unix, .. } => f
+                .debug_struct("MarkChatRead")
+                .field("thread_id", &"<REDACTED_THREAD_ID>")
+                .field("read_at_unix", read_at_unix)
                 .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
@@ -1591,6 +1774,7 @@ pub struct AppRuntime {
     fiat_rates_cache: Mutex<BTreeMap<String, ExchangeRateSnapshot>>,
     rate_history: Mutex<BTreeMap<String, Vec<RateHistoryPointDto>>>,
     classroom: Mutex<ClassroomRuntimeState>,
+    townsquare_chat: Mutex<TownsquareAndChatState>,
     entropy: Arc<dyn EntropyPort>,
     rate_fetched_at_unix: i64,
 }
@@ -1723,6 +1907,7 @@ impl AppRuntime {
             fiat_rates_cache: Mutex::new(BTreeMap::new()),
             rate_history: Mutex::new(BTreeMap::new()),
             classroom: Mutex::new(ClassroomRuntimeState::default()),
+            townsquare_chat: Mutex::new(TownsquareAndChatState::default()),
             entropy,
             rate_fetched_at_unix,
         }
@@ -1855,12 +2040,55 @@ impl AppRuntime {
         guard.synced_by_pubkey.clear();
     }
 
+    /// Zeroizes and removes ONLY `RelayScope::LocalCommunity` entries from `self.townsquare_feed`,
+    /// preserving `RelayScope::PublicInternational` posts across community switches (`SEC-T4-01`).
+    fn wipe_local_townsquare_feed(&self) {
+        let mut guard = self
+            .townsquare_feed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut idx = 0;
+        while idx < guard.len() {
+            if guard[idx].0 == RelayScope::LocalCommunity {
+                let (_, mut ev) = guard.remove(idx);
+                zeroize_envelope(&mut ev);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    /// Zeroizes and clears volatile in-memory private DMs (poisoned-lock safe, `SEC-T4-01`).
+    fn wipe_private_dms_only(&self) {
+        let mut dm_guard = self
+            .private_dms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for dm in dm_guard.iter_mut() {
+            dm.id.zeroize();
+            dm.sender_pubkey.zeroize();
+            dm.recipient_pubkey.zeroize();
+            dm.peer_pubkey.zeroize();
+            dm.is_outgoing = false;
+            dm.content.zeroize();
+            dm.protocol.zeroize();
+            zeroize_envelope(&mut dm.gift_wrap_event);
+        }
+        dm_guard.clear();
+    }
+
     fn purge_private_media_if_configured(&self) {
         if let Some(root) = self.storage_root_dir_opt() {
             purge_private_media_b1_and_staging(&root);
         }
-        // COND-01: Never retain prior community's synced neighbor profiles across switch/join/revocation/wipe!
+        // SEC-T4-01 / COND-01: Never retain prior community's synced neighbor profiles, local
+        // Townsquare feed, private DMs, market listings, or community-scoped pins/hides/groups
+        // across switch/join/revocation/wipe! (PublicInternational Townsquare feed is preserved.)
         self.clear_synced_profiles_in_ram();
+        self.wipe_local_townsquare_feed();
+        self.wipe_private_dms_only();
+        self.wipe_market_listings();
+        self.reset_community_scoped_townsquare_and_chat_state();
     }
 
     fn persist_outbox_state_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
@@ -2307,9 +2535,33 @@ impl AppRuntime {
                 res
             }
             5 => {
-                let removed = self.ingest_synced_market_deletion_kind5(scope, &ev);
+                let removed_market = self.ingest_synced_market_deletion_kind5(scope, &ev);
+                let removed_ts = self.ingest_synced_townsquare_deletion_kind5(scope, &ev, trace_id);
                 zeroize_envelope(&mut ev);
-                Ok(removed)
+                Ok(removed_market || removed_ts)
+            }
+            6 => {
+                let ingested = self.ingest_synced_repost_kind6(scope, &ev, trace_id);
+                zeroize_envelope(&mut ev);
+                Ok(ingested)
+            }
+            9 => {
+                let ingested = if scope == RelayScope::LocalCommunity {
+                    self.ingest_synced_group_chat_kind9(&ev, trace_id)
+                } else {
+                    false
+                };
+                zeroize_envelope(&mut ev);
+                Ok(ingested)
+            }
+            31925 => {
+                let ingested = if scope == RelayScope::LocalCommunity {
+                    self.ingest_synced_rsvp_kind31925(&ev, trace_id)
+                } else {
+                    false
+                };
+                zeroize_envelope(&mut ev);
+                Ok(ingested)
             }
             30402 => {
                 let ingested_market = self.ingest_synced_market_listing_30402(scope, &ev, trace_id);
@@ -2333,6 +2585,11 @@ impl AppRuntime {
             KIND_GIFT_WRAP => {
                 zeroize_envelope(&mut ev);
                 Ok(false)
+            }
+            1 if ev.first_tag_value("e").is_some() => {
+                let ingested = self.ingest_synced_reply_kind1(scope, &ev, trace_id);
+                zeroize_envelope(&mut ev);
+                Ok(ingested)
             }
             _ if is_townsquare_feed_event(&ev) => {
                 if scope == RelayScope::LocalCommunity && ev.kind == KIND_CLASSROOM_LESSON {
@@ -2689,6 +2946,21 @@ impl AppRuntime {
             None => None,
         };
 
+        let hydrated_townsquare_chat = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_TOWNSQUARE_CHAT)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedTownsquareChatState =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted townsquare_chat_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
         let canon_root = std::fs::canonicalize(storage_root_dir).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                 .with_detail("failed to canonicalize storage root directory")
@@ -2824,6 +3096,15 @@ impl AppRuntime {
             *rates_guard = rates;
         }
 
+        if let Some(ts_state) = hydrated_townsquare_chat {
+            let active_comm_id = self
+                .communities
+                .lock()
+                .map(|g| g.active().community_id)
+                .unwrap_or_default();
+            self.hydrate_townsquare_chat_state(ts_state, &active_comm_id, trace_id)?;
+        }
+
         // SEC-M22-SPEC-03: Unconditionally purge Class B-1 private cache & staging leftovers on cold start!
         purge_private_media_b1_and_staging(&canon_root);
         {
@@ -2884,6 +3165,7 @@ impl AppRuntime {
         self.wipe_market_listings();
         self.wipe_profiles_and_dms();
         self.wipe_classroom_state();
+        self.wipe_townsquare_and_chat_state();
 
         {
             let mut prefs = self
@@ -2998,19 +3280,7 @@ impl AppRuntime {
             pk.zeroize();
             rec.zeroize_fields();
         }
-        let mut dm_guard = self
-            .private_dms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for dm in dm_guard.iter_mut() {
-            dm.id.zeroize();
-            dm.sender_pubkey.zeroize();
-            dm.recipient_pubkey.zeroize();
-            dm.content.zeroize();
-            dm.protocol.zeroize();
-            zeroize_envelope(&mut dm.gift_wrap_event);
-        }
-        dm_guard.clear();
+        self.wipe_private_dms_only();
         let mut comm_guard = self
             .communities
             .lock()
@@ -3556,12 +3826,30 @@ impl AppRuntime {
         }
     }
 
-    /// Returns volatile NIP-17 private DMs in chronological order (`pca_runtime_query_private_dms_json`).
+    /// Returns volatile NIP-17 private DMs in chronological order (`pca_runtime_query_private_dms_json`),
+    /// explicitly populating `peer_pubkey` and `is_outgoing` against loaded Personal/Shop pubkeys (`CR Blocking #1`).
     #[must_use]
     pub fn query_private_dms(&self) -> Vec<PrivateDmRecordDto> {
+        let own_personal = self.security.loaded_vault_pubkey("query-dms").ok();
+        let own_shop = self.security.loaded_shop_vault_pubkey();
         self.private_dms
             .lock()
-            .map(|g| g.clone())
+            .map(|g| {
+                g.iter()
+                    .map(|raw| {
+                        let mut dm = raw.clone();
+                        let is_out = own_personal.as_deref() == Some(dm.sender_pubkey.as_str())
+                            || own_shop.as_deref() == Some(dm.sender_pubkey.as_str());
+                        dm.is_outgoing = is_out;
+                        dm.peer_pubkey = if is_out {
+                            dm.recipient_pubkey.clone()
+                        } else {
+                            dm.sender_pubkey.clone()
+                        };
+                        dm
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -3958,16 +4246,59 @@ impl AppRuntime {
                 mut content,
                 discount_percent,
                 origin_scope,
+                post_kind,
+                author_slot,
+                mut image_refs,
+                mut linked_listing_id,
+                discount_expires_at_unix,
+                mut event_title,
+                event_start_unix,
+                mut event_location_label,
+                pin_announcement,
+                mut reply_to_post_id,
+                mut reply_to_author_pubkey,
             } => {
                 let outcome = self.publish_townsquare_post_inner(
-                    scope,
-                    &channel_h,
-                    &content,
-                    discount_percent,
-                    origin_scope,
+                    PublishTownsquarePostParams {
+                        scope,
+                        channel_h: &channel_h,
+                        content: &content,
+                        discount_percent,
+                        origin_scope,
+                        post_kind: post_kind.as_deref(),
+                        author_slot,
+                        image_refs: &image_refs,
+                        linked_listing_id: linked_listing_id.as_deref(),
+                        discount_expires_at_unix,
+                        event_title: event_title.as_deref(),
+                        event_start_unix,
+                        event_location_label: event_location_label.as_deref(),
+                        pin_announcement,
+                        reply_to_post_id: reply_to_post_id.as_deref(),
+                        reply_to_author_pubkey: reply_to_author_pubkey.as_deref(),
+                    },
                     trace_id,
                 );
                 content.zeroize();
+                for img in &mut image_refs {
+                    img.zeroize();
+                }
+                image_refs.clear();
+                if let Some(ref mut v) = linked_listing_id {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = event_title {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = event_location_label {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = reply_to_post_id {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = reply_to_author_pubkey {
+                    v.zeroize();
+                }
                 outcome
             }
             RuntimeCommand::IssueStaffPairing { shop_pubkey, role } => self
@@ -4379,6 +4710,124 @@ impl AppRuntime {
                 show_on_profile,
                 trace_id,
             ),
+            RuntimeCommand::RepostTownsquarePost {
+                scope,
+                mut post_id,
+                origin_scope,
+            } => {
+                let outcome =
+                    self.repost_townsquare_post_inner(scope, &post_id, origin_scope, trace_id);
+                post_id.zeroize();
+                outcome
+            }
+            RuntimeCommand::RsvpTownsquareEvent {
+                mut event_post_id,
+                status,
+            } => {
+                let outcome = self.rsvp_townsquare_event_inner(&event_post_id, &status, trace_id);
+                event_post_id.zeroize();
+                outcome
+            }
+            RuntimeCommand::ToggleSaveTownsquarePost { mut post_id, saved } => {
+                let outcome = self.toggle_save_townsquare_post_inner(&post_id, saved, trace_id);
+                post_id.zeroize();
+                outcome
+            }
+            RuntimeCommand::DeleteTownsquarePost { mut post_id, scope } => {
+                let outcome = self.delete_townsquare_post_inner(&post_id, scope, trace_id);
+                post_id.zeroize();
+                outcome
+            }
+            RuntimeCommand::ModerateTownsquarePost {
+                mut post_id,
+                action,
+                mut reason,
+            } => {
+                let outcome = self.moderate_townsquare_post_inner(
+                    &post_id,
+                    &action,
+                    reason.as_deref(),
+                    trace_id,
+                );
+                post_id.zeroize();
+                if let Some(ref mut r) = reason {
+                    r.zeroize();
+                }
+                outcome
+            }
+            RuntimeCommand::ToggleMutePubkey { mut pubkey, muted } => {
+                let outcome = self.toggle_mute_pubkey_inner(&pubkey, muted, trace_id);
+                pubkey.zeroize();
+                outcome
+            }
+            RuntimeCommand::LoadTownsquareState => self.load_townsquare_state_inner(trace_id),
+            RuntimeCommand::LoadChatGroups => self.load_chat_groups_inner(trace_id),
+            RuntimeCommand::CreateChatGroup {
+                mut name,
+                kind,
+                visibility,
+                mut description,
+                mut member_pubkeys,
+                mut slug,
+            } => {
+                let outcome = self.create_chat_group_inner(
+                    &name,
+                    &kind,
+                    visibility.as_deref(),
+                    description.as_deref(),
+                    &member_pubkeys,
+                    slug.as_deref(),
+                    trace_id,
+                );
+                name.zeroize();
+                if let Some(ref mut d) = description {
+                    d.zeroize();
+                }
+                for pk in &mut member_pubkeys {
+                    pk.zeroize();
+                }
+                member_pubkeys.clear();
+                if let Some(ref mut s) = slug {
+                    s.zeroize();
+                }
+                outcome
+            }
+            RuntimeCommand::JoinOrLeaveChatGroup { mut group_id, join } => {
+                let outcome = self.join_or_leave_chat_group_inner(&group_id, join, trace_id);
+                group_id.zeroize();
+                outcome
+            }
+            RuntimeCommand::SendGroupChatMessage {
+                mut group_id,
+                mut content,
+            } => {
+                let outcome = self.send_group_chat_message_inner(&group_id, &content, trace_id);
+                group_id.zeroize();
+                content.zeroize();
+                outcome
+            }
+            RuntimeCommand::LoadGroupChatMessages { mut group_id } => {
+                let outcome = self.load_group_chat_messages_inner(&group_id, trace_id);
+                group_id.zeroize();
+                outcome
+            }
+            RuntimeCommand::ArchiveChatGroup {
+                mut group_id,
+                mut reason,
+            } => {
+                let outcome = self.archive_chat_group_inner(&group_id, &reason, trace_id);
+                group_id.zeroize();
+                reason.zeroize();
+                outcome
+            }
+            RuntimeCommand::MarkChatRead {
+                mut thread_id,
+                read_at_unix,
+            } => {
+                let outcome = self.mark_chat_read_inner(&thread_id, read_at_unix, trace_id);
+                thread_id.zeroize();
+                outcome
+            }
             RuntimeCommand::LockAndWipeSession => {
                 self.wipe_all_volatile_state();
                 Ok("session-wiped".to_string())
@@ -4420,130 +4869,6 @@ impl AppRuntime {
             latest_news_title,
             trace_id,
         )
-    }
-
-    fn publish_townsquare_post_inner(
-        &self,
-        scope: RelayScope,
-        channel_h: &str,
-        content: &str,
-        discount_percent: Option<u8>,
-        origin_scope: Option<RelayScope>,
-        trace_id: &str,
-    ) -> Result<String, DomainError> {
-        let trimmed_content = content.trim();
-        if trimmed_content.is_empty() || trimmed_content.len() > MAX_TOWNSQUARE_POST_BYTES {
-            return Err(
-                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
-                    .with_detail("Townsquare post content must be 1..=4096 bytes"),
-            );
-        }
-
-        if let Some(pct) = discount_percent {
-            if scope == RelayScope::PublicInternational {
-                return Err(DomainError::new(
-                    ErrorCode::MarketplaceListingTypeInvalid,
-                    "app-runtime",
-                    trace_id,
-                )
-                .with_detail("merchant discounts are strictly restricted to LocalCommunity scope"));
-            }
-            if !(1..=90).contains(&pct) {
-                return Err(DomainError::new(
-                    ErrorCode::MarketplaceListingTypeInvalid,
-                    "app-runtime",
-                    trace_id,
-                )
-                .with_detail("discount_percent must be strictly within 1..=90"));
-            }
-        }
-
-        let mut tags: Vec<Vec<String>> = match scope {
-            RelayScope::LocalCommunity => {
-                let clean_channel = channel_h.trim().trim_start_matches('#');
-                if clean_channel.is_empty()
-                    || clean_channel.len() > MAX_CHANNEL_H_LEN
-                    || !clean_channel.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
-                    })
-                {
-                    return Err(DomainError::new(
-                        ErrorCode::RelayChannelAclDenied,
-                        "app-runtime",
-                        trace_id,
-                    )
-                    .with_detail("invalid LocalCommunity channel_h identifier"));
-                }
-                vec![
-                    vec!["-".to_string()],
-                    vec!["h".to_string(), clean_channel.to_string()],
-                ]
-            }
-            RelayScope::PublicInternational => Vec::new(),
-        };
-
-        if let Some(pct) = discount_percent {
-            tags.push(vec!["t".to_string(), "discount".to_string()]);
-            tags.push(vec!["discount_pct".to_string(), pct.to_string()]);
-        }
-
-        let effective_origin = origin_scope.unwrap_or(scope);
-        let envelope = self.security.sign_and_validate_egress_event(
-            effective_origin,
-            scope,
-            &[],
-            1,
-            tags,
-            trimmed_content.to_string(),
-            self.entropy.as_ref(),
-            trace_id,
-        )?;
-
-        // Enqueue signed event into partitioned encrypted offline outbox (`SEC-M22-05`)
-        match scope {
-            RelayScope::LocalCommunity => {
-                let active_relay_url = self
-                    .communities
-                    .lock()
-                    .map_err(|_| {
-                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-                    })?
-                    .active()
-                    .relay_url;
-                if active_relay_url.is_empty() {
-                    return Err(DomainError::new(
-                        ErrorCode::RelayMembershipDenied,
-                        "app-runtime",
-                        trace_id,
-                    )
-                    .with_detail("join a community before posting to local Townsquare"));
-                }
-                let _ = self.enqueue_signed_event_to_outbox(
-                    RelayScope::LocalCommunity,
-                    &active_relay_url,
-                    envelope.clone(),
-                    trace_id,
-                )?;
-            }
-            RelayScope::PublicInternational => {
-                let pub_relays = self.query_public_relays();
-                if let Some(first_pub) = pub_relays.first() {
-                    let _ = self.enqueue_signed_event_to_outbox(
-                        RelayScope::PublicInternational,
-                        first_pub,
-                        envelope.clone(),
-                        trace_id,
-                    )?;
-                }
-            }
-        }
-
-        let _ = self.push_feed_event_bounded(scope, envelope.clone(), trace_id)?;
-
-        serde_json::to_string(&envelope).map_err(|_| {
-            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-                .with_detail("failed to encode NostrEventEnvelope JSON")
-        })
     }
 
     fn reserve_lightning_handle_inner(
@@ -5487,6 +5812,7 @@ impl AppRuntime {
         }
         self.apply_automatic_safe_fallback_for_active_community(trace_id);
         self.persist_communities_state_if_configured(trace_id)?;
+        self.persist_townsquare_chat_state_if_configured(trace_id)?;
 
         serde_json::to_string(&dto).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -5526,6 +5852,7 @@ impl AppRuntime {
         }
         self.apply_automatic_safe_fallback_for_active_community(trace_id);
         self.persist_communities_state_if_configured(trace_id)?;
+        self.persist_townsquare_chat_state_if_configured(trace_id)?;
         serde_json::to_string(&found).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
         })
@@ -5565,6 +5892,35 @@ impl AppRuntime {
             .with_detail("private DM content must be 1..=4096 bytes"));
         }
 
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        if active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before sending private community DMs"));
+        }
+        // SEC-T4-03 / ADR-0006 §4.2 & §10.4 #4: Tourist may initiate 1-on-1 DMs strictly with
+        // authoritatively verified Merchants or Stewards (fail closed on general members / unknown pubkeys).
+        if active_comm.role == CommunityRole::Tourist
+            && !self.is_verified_merchant_or_steward_recipient(
+                recipient_pubkey,
+                &active_comm.community_id,
+            )
+        {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("tourist role may only DM verified merchants or community stewards"));
+        }
+
         let now = self.security.now_unix();
         // Enforce Zero-GPS on plaintext rumor before wrapping
         let rumor = NostrEventEnvelope {
@@ -5594,23 +5950,9 @@ impl AppRuntime {
             trace_id,
         )?;
 
-        let active_relay_url = self
-            .communities
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .active()
-            .relay_url;
-        if active_relay_url.is_empty() {
-            return Err(DomainError::new(
-                ErrorCode::RelayMembershipDenied,
-                "app-runtime",
-                trace_id,
-            )
-            .with_detail("join a community before sending private community DMs"));
-        }
         let _ = self.enqueue_signed_event_to_outbox(
             RelayScope::LocalCommunity,
-            &active_relay_url,
+            &active_comm.relay_url,
             gift_wrap.clone(),
             trace_id,
         )?;
@@ -5619,6 +5961,8 @@ impl AppRuntime {
             id: gift_wrap.id.clone(),
             sender_pubkey: sender_pk,
             recipient_pubkey: recipient_pubkey.to_string(),
+            peer_pubkey: recipient_pubkey.to_string(),
+            is_outgoing: true,
             content: trimmed.to_string(),
             created_at_unix: now,
             timestamp_unix: now,
@@ -5953,6 +6297,7 @@ impl AppRuntime {
             };
             self.purge_private_media_if_configured();
             self.persist_communities_state_if_configured(trace_id)?;
+            self.persist_townsquare_chat_state_if_configured(trace_id)?;
             let resp = JoinCommunityLiveResponseDto {
                 community_id: dto.community_id,
                 community_name: dto.name,
@@ -6174,6 +6519,7 @@ impl AppRuntime {
 
         self.persist_communities_state_if_configured(trace_id)?;
         self.persist_sync_cursors_if_configured(trace_id)?;
+        self.persist_townsquare_chat_state_if_configured(trace_id)?;
 
         let resp = JoinCommunityLiveResponseDto {
             community_id: comm_dto.community_id,
@@ -7385,11 +7731,23 @@ impl AppRuntime {
                 .lock()
                 .map(|g| g.synced_by_pubkey.clone())
                 .unwrap_or_default();
+            let last_read_by_thread = self
+                .townsquare_chat
+                .lock()
+                .map(|g| g.chat_last_read_unix.clone())
+                .unwrap_or_default();
 
             let mut count: u32 = 0;
             let mut by_sender: BTreeMap<String, UnreadDmSenderSummaryDto> = BTreeMap::new();
             for dm in dms {
                 if own_personal_pk.as_deref() == Some(dm.sender_pubkey.as_str()) {
+                    continue;
+                }
+                let last_read = last_read_by_thread
+                    .get(&dm.sender_pubkey)
+                    .copied()
+                    .unwrap_or(0);
+                if dm.timestamp_unix <= last_read {
                     continue;
                 }
                 count = count.saturating_add(1);
@@ -11840,6 +12198,8 @@ mod tests {
                 id: "1".repeat(64),
                 sender_pubkey: peer_pk.clone(),
                 recipient_pubkey: own_pk,
+                peer_pubkey: peer_pk.clone(),
+                is_outgoing: false,
                 content: secret_dm_body.to_string(),
                 created_at_unix: clock.now_unix(),
                 timestamp_unix: clock.now_unix(),

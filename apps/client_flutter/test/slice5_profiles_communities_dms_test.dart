@@ -493,7 +493,13 @@ void main() {
     // 2. Townsquare Confidential Report sheet (NIP-56/NIP-59)
     await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('report_post_ts_discount_1')));
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('report_post_ts_note_1')),
+      220,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('report_post_ts_note_1')));
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('report_content_sheet')), findsOneWidget);
@@ -580,17 +586,25 @@ void main() {
     await tester.tap(find.byKey(const Key('public_profile_close_btn')));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(const Key('report_post_ts_discount_1')));
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('report_post_ts_note_1')),
+      220,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('report_post_ts_note_1')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('report_content_sheet')), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.tap(find.byKey(const Key('report_close_btn')));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(const Key('townsquare_dms_btn')));
+    await tester.tap(find.byKey(const Key('townsquare_chats_pill')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('townsquare_new_dm_btn')), findsNothing);
     await tester.tap(find.byKey(const Key('primary_add_fab')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('chats_action_new_dm')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('private_dms_sheet')), findsOneWidget);
     expect(find.byKey(const Key('dm_contact_picker_view')), findsOneWidget);

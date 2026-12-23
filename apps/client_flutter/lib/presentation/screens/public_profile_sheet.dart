@@ -27,6 +27,7 @@ import 'zap_sheet.dart';
 
 enum _ProfileOverflowAction {
   copyProfileId,
+  muteToggle,
   reportProfile,
 }
 
@@ -40,6 +41,7 @@ Future<void> showPublicProfileSheet({
   required VoidCallback onFollowChanged,
   String zapScope = 'LOCAL_COMMUNITY',
   String? zapOriginScope,
+  int? initialTabIndex,
 }) {
   return showExpandableCommunitySheet<void>(
     context: context,
@@ -53,6 +55,7 @@ Future<void> showPublicProfileSheet({
         onFollowChanged: onFollowChanged,
         zapScope: zapScope,
         zapOriginScope: zapOriginScope,
+        initialTabIndex: initialTabIndex,
       );
     },
   );
@@ -69,6 +72,7 @@ class PublicProfileSheet extends StatefulWidget {
     required this.onFollowChanged,
     this.zapScope = 'LOCAL_COMMUNITY',
     this.zapOriginScope,
+    this.initialTabIndex,
   });
 
   final AppRuntimeFacade facade;
@@ -79,6 +83,7 @@ class PublicProfileSheet extends StatefulWidget {
   final VoidCallback onFollowChanged;
   final String zapScope;
   final String? zapOriginScope;
+  final int? initialTabIndex;
 
   @override
   State<PublicProfileSheet> createState() => _PublicProfileSheetState();
@@ -112,7 +117,10 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     super.initState();
     _sheetController.addListener(_onSheetControllerChanged);
     final UserProfileModel initial = _resolveProfile();
-    if (initial.isShopProfile) {
+    if (widget.initialTabIndex != null) {
+      final int requested = widget.initialTabIndex!.clamp(0, 2);
+      _activeTab = (!initial.isShopProfile && requested == 2) ? 0 : requested;
+    } else if (initial.isShopProfile) {
       _activeTab = 2;
     }
   }
@@ -345,6 +353,35 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
               content: Text('Profile ID copied'),
               behavior: SnackBarBehavior.floating,
               duration: Duration(seconds: 2),
+            ),
+          );
+        }
+        return;
+      case _ProfileOverflowAction.muteToggle:
+        final bool currentlyMuted = widget.facade
+            .loadMutedPubkeys()
+            .contains(profile.pubkey.trim().toLowerCase());
+        final bool nextMuted = !currentlyMuted;
+        widget.facade.toggleMutePubkey(
+          pubkey: profile.pubkey,
+          muted: nextMuted,
+        );
+        setState(() {});
+        widget.onFollowChanged();
+        final ScaffoldMessengerState? messenger =
+            ScaffoldMessenger.maybeOf(context);
+        if (messenger != null) {
+          messenger.hideCurrentSnackBar();
+          messenger.showSnackBar(
+            SnackBar(
+              key: const Key('public_profile_muted_snackbar'),
+              content: Text(
+                nextMuted
+                    ? 'Muted ${profile.displayName}'
+                    : 'Unmuted ${profile.displayName}',
+              ),
+              behavior: SnackBarBehavior.floating,
+              duration: const Duration(seconds: 2),
             ),
           );
         }
@@ -677,11 +714,12 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                                         compact: compact,
                                         allowFlex: false,
                                       ),
-                                      _buildMessageButton(
-                                        context: layoutContext,
-                                        profile: profile,
-                                        compact: compact,
-                                      ),
+                                      if (_canMessageProfile(profile))
+                                        _buildMessageButton(
+                                          context: layoutContext,
+                                          profile: profile,
+                                          compact: compact,
+                                        ),
                                       _buildPayOrZapButton(
                                         context: layoutContext,
                                         profile: profile,
@@ -750,7 +788,9 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                                   const SizedBox(height: 12),
                                   _buildContextTabs(profile),
                                   const SizedBox(height: 12),
-                                  if (_activeTab == 0)
+                                  if (!profile.isShopProfile && _activeTab == 2)
+                                    _buildPostsSection(authorPosts)
+                                  else if (_activeTab == 0)
                                     _buildPostsSection(authorPosts)
                                   else if (_activeTab == 1)
                                     _buildListingsSection(listings, profile)
@@ -1165,12 +1205,14 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                     compact: compact,
                     allowFlex: true,
                   ),
-                  SizedBox(width: compact ? 4.0 : 6.0),
-                  _buildMessageButton(
-                    context: context,
-                    profile: profile,
-                    compact: compact,
-                  ),
+                  if (_canMessageProfile(profile)) ...<Widget>[
+                    SizedBox(width: compact ? 4.0 : 6.0),
+                    _buildMessageButton(
+                      context: context,
+                      profile: profile,
+                      compact: compact,
+                    ),
+                  ],
                   SizedBox(width: compact ? 4.0 : 6.0),
                   _buildPayOrZapButton(
                     context: context,
@@ -1268,11 +1310,18 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     return allowFlex ? Flexible(child: button) : button;
   }
 
+  bool _canMessageProfile(UserProfileModel profile) =>
+      !(widget.facade.isActiveMemberTourist &&
+          !AppRuntimeFacade.isVerifiedMerchantOrStewardProfile(profile));
+
   Widget _buildMessageButton({
     required BuildContext context,
     required UserProfileModel profile,
     required bool compact,
   }) {
+    if (!_canMessageProfile(profile)) {
+      return const SizedBox.shrink();
+    }
     final double slotWidth = compact ? 40.0 : 44.0;
     final double circleSize = compact ? 36.0 : 40.0;
     return Tooltip(
@@ -1419,65 +1468,97 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         ),
         onSelected: (_ProfileOverflowAction action) =>
             _handleOverflowAction(context, profile, action),
-        itemBuilder: (BuildContext menuContext) =>
-            <PopupMenuEntry<_ProfileOverflowAction>>[
-          const PopupMenuItem<_ProfileOverflowAction>(
-            key: Key('public_profile_copy_npub_btn'),
-            value: _ProfileOverflowAction.copyProfileId,
-            height: 48.0,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                KijijiStiftIcon(
-                  StiftIconId.copy,
-                  size: 18,
-                  color: KijijiTokens.inkPrimary,
-                ),
-                SizedBox(width: 10),
-                Flexible(
-                  child: Text(
-                    'Copy Profile ID (npub)',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                      color: KijijiTokens.inkPrimary,
+        itemBuilder: (BuildContext menuContext) {
+          final bool isMuted = widget.facade
+              .loadMutedPubkeys()
+              .contains(profile.pubkey.trim().toLowerCase());
+          return <PopupMenuEntry<_ProfileOverflowAction>>[
+            const PopupMenuItem<_ProfileOverflowAction>(
+              key: Key('public_profile_copy_npub_btn'),
+              value: _ProfileOverflowAction.copyProfileId,
+              height: 48.0,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  KijijiStiftIcon(
+                    StiftIconId.copy,
+                    size: 18,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                  SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      'Copy Profile ID (npub)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: KijijiTokens.inkPrimary,
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-          const PopupMenuItem<_ProfileOverflowAction>(
-            key: Key('public_profile_report_btn'),
-            value: _ProfileOverflowAction.reportProfile,
-            height: 48.0,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                KijijiStiftIcon(
-                  StiftIconId.flag,
-                  size: 18,
-                  color: KijijiTokens.statusDanger,
-                ),
-                SizedBox(width: 10),
-                Flexible(
-                  child: Text(
-                    'Report Profile',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w700,
-                      color: KijijiTokens.statusDanger,
+            PopupMenuItem<_ProfileOverflowAction>(
+              key: const Key('public_profile_mute_btn'),
+              value: _ProfileOverflowAction.muteToggle,
+              height: 48.0,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  const KijijiStiftIcon(
+                    StiftIconId.volumeOff,
+                    size: 18,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      isMuted ? 'Unmute User' : 'Mute User',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: KijijiTokens.inkPrimary,
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-        ],
+            const PopupMenuItem<_ProfileOverflowAction>(
+              key: Key('public_profile_report_btn'),
+              value: _ProfileOverflowAction.reportProfile,
+              height: 48.0,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  KijijiStiftIcon(
+                    StiftIconId.flag,
+                    size: 18,
+                    color: KijijiTokens.statusDanger,
+                  ),
+                  SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      'Report Profile',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: KijijiTokens.statusDanger,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ];
+        },
         child: SizedBox(
           width: slotWidth,
           height: 44.0,

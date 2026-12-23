@@ -186,6 +186,12 @@ void main() {
     );
 
     // Interactive Zap increments sats by +21 (ts_discount_1 starts at 420 -> 441)
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('zap_post_ts_discount_1')),
+      200,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.pumpAndSettle();
     expect(find.text('420'), findsOneWidget);
     await tester.tap(find.byKey(const Key('zap_post_ts_discount_1')));
     await tester.pumpAndSettle();

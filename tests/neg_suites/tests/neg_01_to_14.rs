@@ -1150,7 +1150,7 @@ fn neg_13_role_gated_nip29_h_and_d_acls_multi_tag_spoof_live_closed_and_drip_iso
     assert_eq!(wildcard.len(), 1);
     assert_eq!(wildcard[0].id, "e_gen");
 
-    let denied_policy = ChannelAclPolicy { allow_shop_manager_in_merchants: false, enrolled_cohort_channels: vec![] };
+    let denied_policy = ChannelAclPolicy { allow_shop_manager_in_merchants: false, enrolled_cohort_channels: vec![], ..ChannelAclPolicy::default() };
     assert_eq!(check_channel_write("merchants", &[CommunityRole::ShopManager], &denied_policy, "t-sm-deny").unwrap_err().code, ErrorCode::RelayChannelAclDenied);
     assert!(check_channel_write("merchants", &[CommunityRole::ShopManager], &ChannelAclPolicy::default(), "t-sm-ok").is_ok());
 

@@ -55,9 +55,9 @@ pub const fn is_allowed_sync_or_outbox_kind(scope: RelayScope, kind: u16) -> boo
     match scope {
         RelayScope::LocalCommunity => matches!(
             kind,
-            0 | 1 | 5 | 7 | 1059 | 9735 | 30004 | 30023 | 30402 | 31922 | 31923
+            0 | 1 | 5 | 6 | 7 | 9 | 1059 | 9735 | 30004 | 30023 | 30402 | 31922 | 31923 | 31925
         ),
-        RelayScope::PublicInternational => matches!(kind, 0 | 1 | 7 | 9735),
+        RelayScope::PublicInternational => matches!(kind, 0 | 1 | 5 | 6 | 7 | 9735),
     }
 }
 
@@ -424,6 +424,27 @@ mod tests {
         assert!(!is_allowed_sync_or_outbox_kind(
             RelayScope::PublicInternational,
             30004
+        ));
+        assert!(is_allowed_sync_or_outbox_kind(RelayScope::LocalCommunity, 9));
+        assert!(!is_allowed_sync_or_outbox_kind(
+            RelayScope::PublicInternational,
+            9
+        ));
+        assert!(is_allowed_sync_or_outbox_kind(
+            RelayScope::LocalCommunity,
+            31925
+        ));
+        assert!(!is_allowed_sync_or_outbox_kind(
+            RelayScope::PublicInternational,
+            31925
+        ));
+        assert!(is_allowed_sync_or_outbox_kind(
+            RelayScope::PublicInternational,
+            5
+        ));
+        assert!(is_allowed_sync_or_outbox_kind(
+            RelayScope::PublicInternational,
+            6
         ));
     }
 }

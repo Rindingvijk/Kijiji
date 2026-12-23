@@ -7,7 +7,13 @@ use crate::classroom::{
     can_learner_access_course, parse_course_allowed_roles, reject_raw_html_or_script,
     KIND_CLASSROOM_DRAFT, KIND_CLASSROOM_SYLLABUS,
 };
-use core_types::{CommunityRole, DomainError, ErrorCode, NostrEventEnvelope};
+use crate::handles_and_profiles::is_canonical_hex64;
+use crate::scope_firewall::{KIND_NIP29_CHAT_MESSAGE, KIND_REPOST};
+use core_types::{
+    CommunityRole, DomainError, ErrorCode, NostrEventEnvelope, MEMBER_GROUP_CREATE_MAX_PER_24H,
+    MEMBER_GROUP_CREATE_WINDOW_SECS, NIP17_MAX_GROUP_PARTICIPANTS, NIP17_MIN_GROUP_PARTICIPANTS,
+};
+use std::collections::BTreeSet;
 
 pub const KIND_NIP23_LONGFORM: u16 = 30023;
 pub const KIND_NIP52_DATE_EVENT: u16 = 31922;
@@ -26,6 +32,13 @@ pub struct ChannelAclPolicy {
     pub allow_shop_manager_in_merchants: bool,
     /// Active cohort channel slugs that a specific caller is enrolled in (e.g. `classroom-btc-101`).
     pub enrolled_cohort_channels: Vec<String>,
+    /// Optional Board policy permitting `Tourist` guests to post plain `kind:1` notes in `#general`
+    /// (`ADR-0006` §10.1 #3, default `false` fail-closed).
+    pub tourist_can_post_general: bool,
+    /// Active member-created `open_community` `NIP-29` `group-<slug>` channels in the community.
+    pub open_community_groups: Vec<String>,
+    /// Active member-created `invite_only` `NIP-29` `group-<slug>` channels the caller has joined.
+    pub joined_invite_groups: Vec<String>,
 }
 
 impl Default for ChannelAclPolicy {
@@ -33,8 +46,125 @@ impl Default for ChannelAclPolicy {
         Self {
             allow_shop_manager_in_merchants: true,
             enrolled_cohort_channels: Vec::new(),
+            tourist_can_post_general: false,
+            open_community_groups: Vec::new(),
+            joined_invite_groups: Vec::new(),
         }
     }
+}
+
+/// Validates a member-created `NIP-29` community group slug (`ADR-0006` §10.2 #3):
+/// - Strips optional single leading `#`
+/// - MUST start with `"group-"` and have total length `8..=38` (suffix `2..=32` chars)
+/// - First suffix char: ASCII lowercase alphanumeric (`a-z0-9`)
+/// - Remaining suffix chars: ASCII lowercase alphanumeric or `-`, with no `--` and no trailing `-`
+/// - Strictly disjoint from reserved official channels (`general`, `announcements`, `discounts`,
+///   `board-private`, `program-mothers`, `merchants`, `classroom-*`).
+#[must_use]
+pub fn is_valid_member_group_slug(slug: &str) -> bool {
+    let ch = slug.strip_prefix('#').unwrap_or(slug);
+    if !(8..=38).contains(&ch.len()) {
+        return false;
+    }
+    if matches!(
+        ch,
+        "general" | "announcements" | "discounts" | "board-private" | "program-mothers" | "merchants"
+    ) || ch.starts_with("classroom-")
+    {
+        return false;
+    }
+    let Some(suffix) = ch.strip_prefix("group-") else {
+        return false;
+    };
+    if !(2..=32).contains(&suffix.len()) || suffix.contains("--") || suffix.ends_with('-') {
+        return false;
+    }
+    let bytes = suffix.as_bytes();
+    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    if !first_ok {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Validates and deterministically deduplicates participants for a `NIP-17` Private E2EE Group
+/// (`ADR-0006` §10.2 #3): canonical 64-char lowercase hex on `creator_pubkey` and every participant,
+/// creator included, strictly `3..=25` unique participants (`NIP17_MIN_GROUP_PARTICIPANTS..=NIP17_MAX_GROUP_PARTICIPANTS`).
+pub fn validate_nip17_group_participants(
+    participants: &[String],
+    creator_pubkey: &str,
+    trace_id: &str,
+) -> Result<Vec<String>, DomainError> {
+    if !is_canonical_hex64(creator_pubkey) {
+        return Err(DomainError::new(
+            ErrorCode::RelayChannelAclDenied,
+            "core-protocol-engine::channel_acl",
+            trace_id,
+        )
+        .with_detail("NIP-17 group creator pubkey must be canonical 64-char lowercase hex"));
+    }
+    let mut unique = BTreeSet::new();
+    unique.insert(creator_pubkey.to_string());
+    for pk in participants {
+        if !is_canonical_hex64(pk) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "core-protocol-engine::channel_acl",
+                trace_id,
+            )
+            .with_detail("every NIP-17 group participant must be canonical 64-char lowercase hex"));
+        }
+        unique.insert(pk.clone());
+    }
+    if unique.len() < NIP17_MIN_GROUP_PARTICIPANTS || unique.len() > NIP17_MAX_GROUP_PARTICIPANTS {
+        return Err(DomainError::new(
+            ErrorCode::RelayChannelAclDenied,
+            "core-protocol-engine::channel_acl",
+            trace_id,
+        )
+        .with_detail("NIP-17 private E2EE group requires 3..=25 unique participants inclusive of creator"));
+    }
+    Ok(unique.into_iter().collect())
+}
+
+/// Enforces the deterministic `ClockPort` creation rate limit for member-created `NIP-29`
+/// community groups (`ADR-0006` §10.2 #3: max `3` creations per `86_400 s` rolling window).
+/// Counts timestamps `>= now_unix - 86_400` conservatively and fails closed with `ErrorCode::RelayRateLimited`.
+pub fn check_member_group_create_rate_limit(
+    recent_timestamps_unix: &[i64],
+    now_unix: i64,
+    trace_id: &str,
+) -> Result<(), DomainError> {
+    let window_start = now_unix.saturating_sub(MEMBER_GROUP_CREATE_WINDOW_SECS);
+    let recent_count = recent_timestamps_unix
+        .iter()
+        .filter(|&&ts| ts >= window_start)
+        .count();
+    if recent_count >= MEMBER_GROUP_CREATE_MAX_PER_24H {
+        return Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            "core-protocol-engine::channel_acl",
+            trace_id,
+        )
+        .with_detail("member community group creation rate limit (3 per 24h) exceeded"));
+    }
+    Ok(())
+}
+
+/// Validates a `NIP-52` event location label against Zero-GPS coordinate/map-URL leakage (`ADR-0006` §10.1 #2).
+/// Normalizes via `.to_ascii_lowercase()` before invoking `core_redaction::contains_gps_pattern`.
+pub fn validate_event_location_zero_gps(label: &str, trace_id: &str) -> Result<(), DomainError> {
+    if core_redaction::contains_gps_pattern(&label.to_ascii_lowercase()) {
+        return Err(DomainError::new(
+            ErrorCode::ZeroGpsViolation,
+            "core-protocol-engine::channel_acl",
+            trace_id,
+        )
+        .with_detail("event location label violates Zero-GPS policy (coordinates or map URLs forbidden)"));
+    }
+    Ok(())
 }
 
 /// Extracts **ALL** effective channel scope identifiers across `h`-tags, addressable `NIP-29`
@@ -120,6 +250,19 @@ pub fn can_read_channel(
                 .enrolled_cohort_channels
                 .iter()
                 .any(|c| c.trim_start_matches('#') == other)
+        }
+        other if is_valid_member_group_slug(other) => {
+            if !roles.iter().any(|r| *r != CommunityRole::Tourist) {
+                return false;
+            }
+            if roles.iter().any(|r| r.is_steward()) {
+                return true;
+            }
+            policy
+                .open_community_groups
+                .iter()
+                .chain(policy.joined_invite_groups.iter())
+                .any(|g| g.trim_start_matches('#') == other)
         }
         // Default-deny unknown restricted channels unless Steward
         _ => roles.iter().any(|r| r.is_steward()),
@@ -234,7 +377,9 @@ pub fn can_write_channel(
     }
     let ch = channel_id.trim_start_matches('#');
     match ch {
-        "general" => roles.iter().any(|r| *r != CommunityRole::Tourist),
+        "general" => {
+            roles.iter().any(|r| *r != CommunityRole::Tourist) || policy.tourist_can_post_general
+        }
         "announcements" => roles.iter().any(|r| r.can_publish_announcements()),
         "discounts" => roles.iter().any(|r| {
             matches!(
@@ -263,6 +408,10 @@ pub fn can_write_channel(
             _ => false,
         }),
         other if other.starts_with("classroom-") => {
+            roles.iter().any(|r| *r != CommunityRole::Tourist)
+                && can_read_channel(other, roles, policy)
+        }
+        other if is_valid_member_group_slug(other) => {
             roles.iter().any(|r| *r != CommunityRole::Tourist)
                 && can_read_channel(other, roles, policy)
         }
@@ -416,23 +565,16 @@ pub fn check_news_and_calendar_write(
     }
 
     if matches!(event.kind, KIND_NIP52_DATE_EVENT | KIND_NIP52_TIME_EVENT) {
-        let allowed = author_roles.iter().any(|r| {
-            matches!(
-                r,
-                CommunityRole::Owner
-                    | CommunityRole::BoardAdmin
-                    | CommunityRole::Moderator
-                    | CommunityRole::Educator
-                    | CommunityRole::VerifiedMerchant
-            )
-        });
-        if !allowed {
+        if !author_roles.iter().any(|r| *r != CommunityRole::Tourist) {
             return Err(DomainError::new(
                 ErrorCode::RelayChannelAclDenied,
                 "core-protocol-engine::channel_acl",
                 trace_id,
             )
-            .with_detail("NIP-52 calendar event write denied for caller role"));
+            .with_detail("NIP-52 calendar event write requires Member+ standing (Tourist denied)"));
+        }
+        for loc in event.tag_values("location") {
+            validate_event_location_zero_gps(loc, trace_id)?;
         }
     }
 
@@ -487,26 +629,40 @@ pub fn check_community_event_write(
         }
     }
 
-    if !author_roles.iter().any(|r| *r != CommunityRole::Tourist)
-        && matches!(
-            event.kind,
-            1 | 30402
-                | 30403
-                | KIND_NIP52_DATE_EVENT
-                | KIND_NIP52_TIME_EVENT
-                | KIND_NIP52_CALENDAR
-                | KIND_NIP52_RSVP
-                | KIND_NIP23_LONGFORM
-                | KIND_CLASSROOM_SYLLABUS
-                | KIND_CLASSROOM_DRAFT
-        )
-    {
-        return Err(DomainError::new(
-            ErrorCode::RelayChannelAclDenied,
-            "core-protocol-engine::channel_acl",
-            trace_id,
-        )
-        .with_detail("tourist role is denied write access for this event kind"));
+    if !author_roles.iter().any(|r| *r != CommunityRole::Tourist) {
+        let scopes = extract_event_channel_scopes(event);
+        let has_e_tag = event
+            .tags
+            .iter()
+            .any(|t| t.first().map(String::as_str) == Some("e"));
+        let is_allowed_tourist_general_note = event.kind == 1
+            && policy.tourist_can_post_general
+            && scopes.len() == 1
+            && scopes[0] == "general"
+            && !has_e_tag;
+        if !is_allowed_tourist_general_note
+            && matches!(
+                event.kind,
+                1 | KIND_REPOST
+                    | KIND_NIP29_CHAT_MESSAGE
+                    | 30402
+                    | 30403
+                    | KIND_NIP52_DATE_EVENT
+                    | KIND_NIP52_TIME_EVENT
+                    | KIND_NIP52_CALENDAR
+                    | KIND_NIP52_RSVP
+                    | KIND_NIP23_LONGFORM
+                    | KIND_CLASSROOM_SYLLABUS
+                    | KIND_CLASSROOM_DRAFT
+            )
+        {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "core-protocol-engine::channel_acl",
+                trace_id,
+            )
+            .with_detail("tourist role is denied write access for this event kind"));
+        }
     }
 
     if matches!(
@@ -557,6 +713,7 @@ mod tests {
         let policy_with_cohort = ChannelAclPolicy {
             allow_shop_manager_in_merchants: true,
             enrolled_cohort_channels: vec!["classroom-btc-101".to_string()],
+            ..ChannelAclPolicy::default()
         };
 
         for allowed in ["general", "#general", "announcements", "discounts"] {
@@ -588,6 +745,7 @@ mod tests {
         let policy_with_cohort = ChannelAclPolicy {
             allow_shop_manager_in_merchants: true,
             enrolled_cohort_channels: vec!["classroom-btc-101".to_string()],
+            ..ChannelAclPolicy::default()
         };
 
         assert!(can_write_channel("general", &neighbor, &policy_with_cohort));
@@ -738,5 +896,285 @@ mod tests {
             &[CommunityRole::Educator],
             &policy
         ));
+    }
+
+    #[test]
+    fn adr0006_s10_member_plus_nip52_events_and_zero_gps_location_guard() {
+        let policy = ChannelAclPolicy::default();
+        let valid_time_event = mk_event(
+            KIND_NIP52_TIME_EVENT,
+            vec![
+                vec!["-"],
+                vec!["h", "general"],
+                vec!["title", "Weekend Farmers Swap"],
+                vec!["location", "North Market Square"],
+            ],
+            "Bring fresh produce!",
+        );
+        let valid_date_event = mk_event(
+            KIND_NIP52_DATE_EVENT,
+            vec![
+                vec!["-"],
+                vec!["h", "general"],
+                vec!["location", "Community Center Hall"],
+            ],
+            "Annual Community Day",
+        );
+
+        // Member+ (ProbationMember, Neighbor, VerifiedMerchant, Owner) allowed on kind:31922/31923
+        for role in [
+            CommunityRole::ProbationMember,
+            CommunityRole::Neighbor,
+            CommunityRole::VerifiedMerchant,
+            CommunityRole::Owner,
+        ] {
+            assert!(
+                check_community_event_write(&valid_time_event, &[role], &policy, "t-ev-ok").is_ok(),
+                "{role:?} should be allowed to publish kind:31923"
+            );
+            assert!(
+                check_community_event_write(&valid_date_event, &[role], &policy, "t-de-ok").is_ok(),
+                "{role:?} should be allowed to publish kind:31922"
+            );
+        }
+
+        // Tourist strictly denied on kind:31922/31923/31924/31925 even when tourist_can_post_general=true
+        let tourist_post_policy = ChannelAclPolicy {
+            tourist_can_post_general: true,
+            ..ChannelAclPolicy::default()
+        };
+        let tourist = [CommunityRole::Tourist];
+        for ev in [
+            &valid_time_event,
+            &valid_date_event,
+            &mk_event(KIND_NIP52_CALENDAR, vec![vec!["-"]], "Cal"),
+            &mk_event(KIND_NIP52_RSVP, vec![vec!["-"]], "Going"),
+        ] {
+            assert_eq!(
+                check_community_event_write(ev, &tourist, &tourist_post_policy, "t-t-deny")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayChannelAclDenied
+            );
+        }
+
+        // kind:31924 official calendar remains strictly Owner/BoardAdmin/Educator only
+        let cal_ev = mk_event(KIND_NIP52_CALENDAR, vec![vec!["-"]], "Official Cal");
+        assert_eq!(
+            check_community_event_write(&cal_ev, &[CommunityRole::Neighbor], &policy, "t-cal-nb")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+        assert!(
+            check_community_event_write(&cal_ev, &[CommunityRole::Educator], &policy, "t-cal-ed")
+                .is_ok()
+        );
+
+        // Zero-GPS event location rejection (case-insensitive URL & raw decimal coords)
+        for bad_loc in [
+            "-1.2921, 36.8219",
+            "Meet at HTTPS://MAPS.GOOGLE.COM/?q=-1.31,36.78",
+            "GEO:37.7749,-122.4194",
+            "https://www.OpenStreetMap.org/#map=16/52.37/4.89",
+        ] {
+            assert_eq!(
+                validate_event_location_zero_gps(bad_loc, "t-loc").unwrap_err().code,
+                ErrorCode::ZeroGpsViolation,
+                "must block GPS pattern: {bad_loc}"
+            );
+            let bad_event = mk_event(
+                KIND_NIP52_TIME_EVENT,
+                vec![vec!["-"], vec!["h", "general"], vec!["location", bad_loc]],
+                "Event",
+            );
+            assert_eq!(
+                check_community_event_write(&bad_event, &[CommunityRole::Neighbor], &policy, "t-ev-gps")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ZeroGpsViolation
+            );
+        }
+    }
+
+    #[test]
+    fn adr0006_s10_tourist_policy_toggle_and_group_slug_acl_isolation() {
+        let tourist = [CommunityRole::Tourist];
+        let neighbor = [CommunityRole::Neighbor];
+        let steward = [CommunityRole::Moderator];
+
+        // Slug validation
+        for ok_slug in [
+            "group-ab",
+            "#group-bakers",
+            "group-solar-coop-2026",
+            &format!("group-{}", "a".repeat(32)),
+        ] {
+            assert!(is_valid_member_group_slug(ok_slug), "expected valid: {ok_slug}");
+        }
+        for bad_slug in [
+            "general",
+            "announcements",
+            "discounts",
+            "board-private",
+            "program-mothers",
+            "merchants",
+            "classroom-btc-101",
+            "group-a",
+            "group--ab",
+            "group-ab-",
+            "group-a--b",
+            "group-Upper",
+            "group_under",
+            " group-abc",
+            &format!("group-{}", "a".repeat(33)),
+        ] {
+            assert!(!is_valid_member_group_slug(bad_slug), "expected invalid: {bad_slug}");
+        }
+
+        let policy = ChannelAclPolicy {
+            tourist_can_post_general: true,
+            open_community_groups: vec!["group-bakers".to_string()],
+            joined_invite_groups: vec!["group-secret-coop".to_string()],
+            ..ChannelAclPolicy::default()
+        };
+
+        // Tourist can post plain kind:1 in #general ONLY when tourist_can_post_general=true (zero e-tags)
+        let general_note = mk_event(1, vec![vec!["-"], vec!["h", "general"]], "Hello!");
+        assert!(check_community_event_write(&general_note, &tourist, &policy, "t-t-gen-ok").is_ok());
+
+        // SEC-T4-02: Tourist STILL unconditionally denied NIP-10 replies (any `e`-tag) even when tourist_can_post_general=true!
+        let general_reply = mk_event(
+            1,
+            vec![
+                vec!["-"],
+                vec!["h", "general"],
+                vec!["e", &"a".repeat(64), "", "reply"],
+            ],
+            "Reply from tourist must be blocked",
+        );
+        assert_eq!(
+            check_community_event_write(&general_reply, &tourist, &policy, "t-t-reply-deny")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+        let bare_e_reply = mk_event(
+            1,
+            vec![vec!["-"], vec!["h", "general"], vec!["e"]],
+            "Malformed e-tag from tourist must also be blocked",
+        );
+        assert_eq!(
+            check_community_event_write(&bare_e_reply, &tourist, &policy, "t-t-bare-e")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+
+        // Tourist STILL denied unscoped kind:1, kind:6, kind:9, and ALL group-* channels!
+        let unscoped = mk_event(1, vec![vec!["-"]], "No channel");
+        let kind9_open = mk_event(
+            KIND_NIP29_CHAT_MESSAGE,
+            vec![vec!["-"], vec!["h", "group-bakers"]],
+            "Hi bakers",
+        );
+        let kind6_repost = mk_event(KIND_REPOST, vec![vec!["-"], vec!["h", "general"]], "");
+        assert_eq!(
+            check_community_event_write(&unscoped, &tourist, &policy, "t-t-unscoped")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+        assert_eq!(
+            check_community_event_write(&kind9_open, &tourist, &policy, "t-t-k9")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+        assert_eq!(
+            check_community_event_write(&kind6_repost, &tourist, &policy, "t-t-k6")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+        assert!(!can_read_channel("group-bakers", &tourist, &policy));
+        assert!(!can_read_channel("group-secret-coop", &tourist, &policy));
+        assert!(!can_write_channel("group-bakers", &tourist, &policy));
+
+        // Neighbor reads/writes open_community + joined_invite, denied unjoined invite_only
+        assert!(can_read_channel("group-bakers", &neighbor, &policy));
+        assert!(can_write_channel("group-bakers", &neighbor, &policy));
+        assert!(can_read_channel("group-secret-coop", &neighbor, &policy));
+        assert!(can_write_channel("group-secret-coop", &neighbor, &policy));
+        assert!(!can_read_channel("group-other-private", &neighbor, &policy));
+        assert!(!can_write_channel("group-other-private", &neighbor, &policy));
+
+        // Steward has emergency visibility into any valid group-*
+        assert!(can_read_channel("group-other-private", &steward, &policy));
+    }
+
+    #[test]
+    fn adr0006_s10_nip17_participant_bounds_and_24h_group_create_rate_limit() {
+        let creator = "0".repeat(64);
+        let mk_pk = |n: u8| format!("{:064x}", n);
+
+        // 2 participants (creator + 1 peer) -> denied (< 3)
+        assert_eq!(
+            validate_nip17_group_participants(&[mk_pk(1)], &creator, "t-2")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+
+        // Duplicate peers yielding only 2 unique -> denied
+        assert_eq!(
+            validate_nip17_group_participants(&[creator.clone(), mk_pk(1), mk_pk(1)], &creator, "t-dup")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+
+        // 3 unique participants -> ok, sorted deterministically
+        let three = validate_nip17_group_participants(&[mk_pk(2), mk_pk(1)], &creator, "t-3").unwrap();
+        assert_eq!(three.len(), 3);
+        assert_eq!(three[0], creator);
+
+        // 25 unique participants (creator + 24 peers) -> ok
+        let peers_24: Vec<String> = (1u8..=24).map(mk_pk).collect();
+        let twenty_five = validate_nip17_group_participants(&peers_24, &creator, "t-25").unwrap();
+        assert_eq!(twenty_five.len(), 25);
+
+        // 26 unique participants (creator + 25 peers) -> denied (> 25)
+        let peers_25: Vec<String> = (1u8..=25).map(mk_pk).collect();
+        assert_eq!(
+            validate_nip17_group_participants(&peers_25, &creator, "t-26")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+
+        // Invalid / uppercase hex denied
+        assert_eq!(
+            validate_nip17_group_participants(&[mk_pk(1), "A".repeat(64)], &creator, "t-upper")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+
+        // Deterministic 3 / 86_400s rate limit via ClockPort
+        let now = 1_700_100_000i64;
+        assert!(check_member_group_create_rate_limit(&[], now, "t-rl-0").is_ok());
+        assert!(check_member_group_create_rate_limit(&[now - 10, now - 5], now, "t-rl-2").is_ok());
+        assert_eq!(
+            check_member_group_create_rate_limit(&[now - 86_400, now - 100, now - 1], now, "t-rl-3")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayRateLimited
+        );
+        // Once oldest timestamp falls outside [now - 86_400, ..], 3rd creation is allowed again!
+        assert!(
+            check_member_group_create_rate_limit(&[now - 86_401, now - 100, now - 1], now, "t-rl-exp")
+                .is_ok()
+        );
     }
 }

@@ -494,13 +494,25 @@ void main() {
     // PublicProfileSheet & ReportContentSheet
     await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
     await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('post_author_tap_ts_note_1')),
+      220,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('post_author_tap_ts_note_1')));
     await tester.pumpAndSettle();
     assertRoundedSheetClip(const Key('public_profile_sheet'));
     await tester.tap(find.byKey(const Key('public_profile_close_btn')));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(const Key('report_post_ts_discount_1')));
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('report_post_ts_note_1')),
+      220,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('report_post_ts_note_1')));
     await tester.pumpAndSettle();
     assertRoundedSheetClip(const Key('report_content_sheet'));
     await tester.tap(find.byKey(const Key('report_close_btn')));
@@ -1408,6 +1420,12 @@ void main() {
     await tester.pumpAndSettle();
 
     await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('bookmark_post_ts_discount_1')),
+      180,
+      scrollable: find.byType(Scrollable).last,
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('bookmark_post_ts_discount_1')));
     await tester.pumpAndSettle();

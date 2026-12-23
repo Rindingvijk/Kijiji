@@ -1332,6 +1332,7 @@ impl RelayAppState {
                 ChannelAclPolicy {
                     allow_shop_manager_in_merchants: self.config.allow_shop_manager_in_merchants,
                     enrolled_cohort_channels: enrolled_cohorts.to_vec(),
+                    ..ChannelAclPolicy::default()
                 },
             ))
         };
@@ -1420,6 +1421,7 @@ impl RelayAppState {
                 ChannelAclPolicy {
                     allow_shop_manager_in_merchants: self.config.allow_shop_manager_in_merchants,
                     enrolled_cohort_channels: new_cohorts.to_vec(),
+                    ..ChannelAclPolicy::default()
                 },
             ))
         };
@@ -1532,6 +1534,7 @@ impl RelayAppState {
                             .config
                             .allow_shop_manager_in_merchants,
                         enrolled_cohort_channels: cohorts,
+                        ..ChannelAclPolicy::default()
                     },
                 ))
             };
@@ -7307,6 +7310,7 @@ async fn admission_redeem_handler(
             ChannelAclPolicy {
                 allow_shop_manager_in_merchants: state.config.allow_shop_manager_in_merchants,
                 enrolled_cohort_channels: update.enrolled_cohorts,
+                ..ChannelAclPolicy::default()
             },
         )),
         None,
