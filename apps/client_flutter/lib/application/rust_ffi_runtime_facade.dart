@@ -1046,10 +1046,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   final Map<String, int> _cachedRustUnreadCounts = <String, int>{};
   int? _cachedRustTotalUnread;
   bool _cachedTouristCanPostGeneral = false;
-  final List<String> _publicRelays = <String>[
+  static const List<String> _defaultPublicRelays = <String>[
     'wss://relay.damus.io',
     'wss://nos.lol',
   ];
+  final List<String> _publicRelays = <String>[];
+  bool _publicRelaysSyncedToRust = false;
   final List<WalletContactItem> _walletContacts = <WalletContactItem>[];
   final Map<String, String> _localProfilePictureAssets = <String, String>{};
   final Map<String, String> _localProfileBannerAssets = <String, String>{};
@@ -1384,9 +1386,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedPublicBlossomServerUrl =
         AppRuntimeFacade.defaultPublicBlossomServerUrl;
     _cachedShowInternationalImages = true;
-    _publicRelays
-      ..clear()
-      ..addAll(const <String>['wss://relay.damus.io', 'wss://nos.lol']);
+    _publicRelays.clear();
+    _publicRelaysSyncedToRust = false;
     _walletContacts.clear();
     _localProfilePictureAssets.clear();
     _localProfileBannerAssets.clear();
@@ -1604,7 +1605,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       );
       if (result.success) {
         _storageRootDir = storageRootDir;
-        _hydrateFromRustAfterStorageInit();
+        _hydrateFromRustAfterStorageInit(
+          hasPersonalVault: result.hasPersonalVault,
+        );
       }
       return result;
     } finally {
@@ -1616,9 +1619,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
   }
 
-  void _hydrateFromRustAfterStorageInit() {
+  void _hydrateFromRustAfterStorageInit({required bool hasPersonalVault}) {
     _probeLiveNetworkEnabledSync();
     _refreshProfileStateFromRust();
+    if (hasPersonalVault) {
+      _hydrateOrSeedPublicRelaysFromRust();
+    }
     _queryRawWalletSnapshot();
   }
 
@@ -1633,6 +1639,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _lib.provisionNative(_handle, initialSpendPin, traceId);
     if (resp['status'] == 'ok' && resp['message'] is String) {
       _provisionedPubkey = resp['message'] as String;
+      _hydrateOrSeedPublicRelaysFromRust();
     }
     return resp;
   }
@@ -1725,6 +1732,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       effectiveTraceId,
     );
     if (resp['status'] == 'ok') {
+      if (!_publicRelaysSyncedToRust) {
+        try {
+          _hydrateOrSeedPublicRelaysFromRust();
+        } on Object {
+          // Non-fatal; syncActiveCommunity/loadPublicRelays will retry.
+        }
+      }
       return WalletOperationResult(
         success: true,
         message: (resp['message'] as String?) ?? 'Spend PIN unlocked.',
@@ -7268,8 +7282,108 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
+  static List<String> _parsePublicRelayList(Object? raw) {
+    if (raw is! List) return const <String>[];
+    return raw
+        .map((Object? e) => (e ?? '').toString().trim())
+        .where((String s) => s.isNotEmpty)
+        .toList(growable: false);
+  }
+
+  /// Hydrates persisted public International relays from Rust SQLite (`query_public_relays`),
+  /// or seeds the canonical default relay list into Rust (`configure_public_relays`) on first run.
+  void _hydrateOrSeedPublicRelaysFromRust() {
+    if (_disposing || _disposed || _handle == nullptr) {
+      return;
+    }
+    final String queryTraceId = 'dart-ffi-pub-relays-q-${_cmdCounter++}';
+    final Map<String, dynamic> queryResp = _lib.dispatch(
+      _handle,
+      const <String, dynamic>{'command': 'query_public_relays'},
+      queryTraceId,
+    );
+    if (queryResp['status'] != 'ok') {
+      return;
+    }
+    final Map<String, dynamic>? queryDto =
+        _tryDecodeJsonMap(queryResp['message']);
+    if (queryDto == null) {
+      return;
+    }
+    final bool configured = queryDto['configured'] == true;
+    final List<String> rustRelays =
+        _parsePublicRelayList(queryDto['public_relays']);
+    if (configured) {
+      _publicRelays
+        ..clear()
+        ..addAll(rustRelays);
+      _publicRelaysSyncedToRust = true;
+      return;
+    }
+    final String seedTraceId = 'dart-ffi-pub-relays-seed-${_cmdCounter++}';
+    final Map<String, dynamic> seedResp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'configure_public_relays',
+        'public_relays': List<String>.from(_defaultPublicRelays),
+      },
+      seedTraceId,
+    );
+    if (seedResp['status'] == 'ok') {
+      final Map<String, dynamic>? seedDto =
+          _tryDecodeJsonMap(seedResp['message']);
+      if (seedDto != null) {
+        final List<String> seeded =
+            _parsePublicRelayList(seedDto['public_relays']);
+        _publicRelays
+          ..clear()
+          ..addAll(seeded);
+      }
+      _publicRelaysSyncedToRust = true;
+    }
+  }
+
+  /// Test-only direct bridge to `query_public_relays` for FFI parity assertions.
+  Map<String, dynamic> queryPublicRelaysRawForTest() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-pub-relays-raw-q-${_cmdCounter++}';
+    return _lib.dispatch(
+      _handle,
+      const <String, dynamic>{'command': 'query_public_relays'},
+      traceId,
+    );
+  }
+
+  /// Test-only direct bridge to `configure_public_relays` for FFI parity assertions.
+  Map<String, dynamic> configurePublicRelaysRawForTest(
+    List<String> publicRelays,
+  ) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-pub-relays-raw-cfg-${_cmdCounter++}';
+    return _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'configure_public_relays',
+        'public_relays': publicRelays,
+      },
+      traceId,
+    );
+  }
+
   @override
-  List<String> loadPublicRelays() => List<String>.unmodifiable(_publicRelays);
+  List<String> loadPublicRelays() {
+    if (!_publicRelaysSyncedToRust &&
+        !_disposing &&
+        !_disposed &&
+        _handle != nullptr) {
+      try {
+        _hydrateOrSeedPublicRelaysFromRust();
+      } on Object {
+        // Retain current in-memory fallback list if runtime handle is locked.
+      }
+    }
+    return List<String>.unmodifiable(_publicRelays);
+  }
 
   static String? _canonicalWssHost(String raw) {
     final String clean = raw.trim();
@@ -7301,6 +7415,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _ensureOpen();
     _guardNoNul(wssUrl, 'wssUrl');
     final String traceId = 'dart-ffi-relay-add-${_cmdCounter++}';
+    if (!_publicRelaysSyncedToRust) {
+      _hydrateOrSeedPublicRelaysFromRust();
+    }
     if (_cachedCommunities.isEmpty) {
       _refreshProfileStateFromRust();
     }
@@ -7340,10 +7457,46 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     }
+    final List<String> nextRelays = List<String>.of(_publicRelays);
     final String lower = clean.toLowerCase();
-    if (!_publicRelays.any((String r) => r.toLowerCase() == lower)) {
-      _publicRelays.add(clean);
+    if (!nextRelays.any((String r) => r.toLowerCase() == lower)) {
+      nextRelays.add(clean);
     }
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'configure_public_relays',
+        'public_relays': nextRelays,
+      },
+      traceId,
+    );
+    if (resp['status'] != 'ok') {
+      final ({
+        String code,
+        String message,
+        String? traceId,
+        String? pendingConfirmTargetSha256,
+      }) err = _extractError(resp);
+      return CommunityOperationResult(
+        success: false,
+        errorCode: err.code,
+        message: err.message,
+        traceId: err.traceId ?? traceId,
+      );
+    }
+    final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+    if (dto != null) {
+      final List<String> persisted =
+          _parsePublicRelayList(dto['public_relays']);
+      _publicRelays
+        ..clear()
+        ..addAll(persisted);
+    } else {
+      _publicRelays
+        ..clear()
+        ..addAll(nextRelays);
+    }
+    _publicRelaysSyncedToRust = true;
     return CommunityOperationResult(
       success: true,
       relayUrl: clean,
@@ -7354,9 +7507,39 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
   @override
   void removePublicRelay(String wssUrl) {
-    _publicRelays.removeWhere(
-      (String r) => r.toLowerCase() == wssUrl.trim().toLowerCase(),
+    _ensureOpen();
+    _guardNoNul(wssUrl, 'wssUrl');
+    if (!_publicRelaysSyncedToRust) {
+      _hydrateOrSeedPublicRelaysFromRust();
+    }
+    final String targetLower = wssUrl.trim().toLowerCase();
+    final List<String> nextRelays = _publicRelays
+        .where((String r) => r.trim().toLowerCase() != targetLower)
+        .toList(growable: false);
+    final String traceId = 'dart-ffi-relay-rm-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'configure_public_relays',
+        'public_relays': nextRelays,
+      },
+      traceId,
     );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null) {
+        final List<String> persisted =
+            _parsePublicRelayList(dto['public_relays']);
+        _publicRelays
+          ..clear()
+          ..addAll(persisted);
+      } else {
+        _publicRelays
+          ..clear()
+          ..addAll(nextRelays);
+      }
+      _publicRelaysSyncedToRust = true;
+    }
   }
 
   @override
@@ -7825,6 +8008,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     bool flushOutboxFirst = true,
   }) async {
     _ensureOpen();
+    if (includePublicInternational && !_publicRelaysSyncedToRust) {
+      try {
+        _hydrateOrSeedPublicRelaysFromRust();
+      } on Object {
+        // Proceed with sync even if pre-sync public relay hydration fails.
+      }
+    }
     final String traceId = 'dart-ffi-sync-${_cmdCounter++}';
     final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
       <String, dynamic>{

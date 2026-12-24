@@ -563,197 +563,209 @@ class _HomeTabBodyState extends State<HomeTabBody> {
     final int? deltaBps =
         hasRealSparkline ? tile.rateDeltaBps : null;
 
-    return BorderlessCard(
-      key: const Key('home_rate_bento_card'),
-      padding: EdgeInsets.all(isNarrow && isHalfWidth ? 11 : 13),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(minHeight: isHalfWidth ? 148 : 116),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+    final Widget rateColumn = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: isHalfWidth ? MainAxisSize.max : MainAxisSize.min,
+      mainAxisAlignment: isHalfWidth
+          ? MainAxisAlignment.spaceBetween
+          : MainAxisAlignment.start,
+      children: <Widget>[
+        Row(
           children: <Widget>[
-            Row(
-              children: <Widget>[
-                const Expanded(
-                  child: Text(
-                    'Rate',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w800,
-                      color: KijijiTokens.inkPrimary,
-                    ),
-                  ),
+            const Expanded(
+              child: Text(
+                'Rate',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w800,
+                  color: KijijiTokens.inkPrimary,
                 ),
-                if (deltaBps != null)
-                  Container(
-                    key: const Key('home_rate_delta_pill'),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: deltaBps >= 0
-                          ? KijijiTokens.statusPositiveTint
-                          : KijijiTokens.statusDangerTint,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Text(
-                      _formatDeltaBps(deltaBps),
-                      maxLines: 1,
-                      softWrap: false,
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w800,
-                        color: deltaBps >= 0
-                            ? KijijiTokens.statusPositive
-                            : KijijiTokens.statusDanger,
-                        fontFeatures: KijijiTokens.tabularFigures,
-                      ),
-                    ),
-                  ),
-              ],
+              ),
             ),
-            const SizedBox(height: 8),
-            if (userSatsOnly)
+            if (deltaBps != null)
               Container(
-                key: const Key('home_rate_sats_only_user_pref'),
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-                decoration: BoxDecoration(
-                  color: KijijiTokens.surfacePaper,
-                  borderRadius: BorderRadius.circular(12),
+                key: const Key('home_rate_delta_pill'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 7,
+                  vertical: 3,
                 ),
-                child: const Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      'Sats only',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w800,
-                        color: KijijiTokens.inkPrimary,
-                      ),
-                    ),
-                    SizedBox(height: 2),
-                    Text(
-                      'Fiat prices hidden in Settings.',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: KijijiTokens.inkSecondary,
-                      ),
-                    ),
-                  ],
-                ),
-              )
-            else if (isSuppressed24h)
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
-                  color: KijijiTokens.statusCautionTint,
-                  borderRadius: BorderRadius.circular(12),
+                  color: deltaBps >= 0
+                      ? KijijiTokens.statusPositiveTint
+                      : KijijiTokens.statusDangerTint,
+                  borderRadius: BorderRadius.circular(999),
                 ),
                 child: Text(
-                  AppStrings.tabLabel(widget.language, 'sats_only_24h'),
-                  key: const Key('price_sats_only_24h_banner'),
-                  maxLines: 4,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w700,
-                    color: KijijiTokens.statusCaution,
-                    height: 1.25,
-                  ),
-                ),
-              )
-            else ...<Widget>[
-              if (isStaleAmber)
-                Container(
-                  width: double.infinity,
-                  margin: const EdgeInsets.only(bottom: 6),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 7,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: KijijiTokens.statusCautionTint,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: const Text(
-                    'Rate > 60m old',
-                    key: Key('price_stale_amber_banner'),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w700,
-                      color: KijijiTokens.statusCaution,
-                    ),
-                  ),
-                ),
-              if (hasRealSparkline)
-                SizedBox(
-                  width: double.infinity,
-                  height: isStaleAmber ? 28 : 42,
-                  child: CustomPaint(
-                    key: const Key('home_rate_sparkline'),
-                    painter: _RateSparklinePainter(points: tile.rateHistory),
-                  ),
-                )
-              else
-                const Padding(
-                  key: Key('home_rate_price_only_view'),
-                  padding: EdgeInsets.symmetric(vertical: 6),
-                  child: Row(
-                    children: <Widget>[
-                      KijijiStiftIcon(
-                        StiftIconId.bitcoin,
-                        size: 16,
-                        color: KijijiTokens.accentBitcoin,
-                      ),
-                      SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          'Live Bitcoin Rate',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: KijijiTokens.inkSecondary,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              const SizedBox(height: 8),
-              Directionality(
-                textDirection: TextDirection.ltr,
-                child: Text(
-                  fiatFor1000 != null
-                      ? '1k sats ≈ ${formatGroupedInt(fiatFor1000)} ${tile.fiatCurrency}'
-                      : 'Rate unavailable',
-                  key: const Key('price_fiat_ltr'),
+                  _formatDeltaBps(deltaBps),
                   maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                  softWrap: false,
                   style: TextStyle(
-                    fontSize: isNarrow && isHalfWidth ? 12 : 13.5,
+                    fontSize: 10.5,
                     fontWeight: FontWeight.w800,
-                    color: KijijiTokens.inkPrimary,
+                    color: deltaBps >= 0
+                        ? KijijiTokens.statusPositive
+                        : KijijiTokens.statusDanger,
                     fontFeatures: KijijiTokens.tabularFigures,
                   ),
                 ),
               ),
-            ],
           ],
         ),
-      ),
+        SizedBox(height: isHalfWidth ? 8 : 6),
+        if (userSatsOnly)
+          Container(
+            key: const Key('home_rate_sats_only_user_pref'),
+            width: double.infinity,
+            padding: EdgeInsets.symmetric(
+              horizontal: 10,
+              vertical: isHalfWidth ? 10 : 8,
+            ),
+            decoration: BoxDecoration(
+              color: KijijiTokens.surfacePaper,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: const Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  'Sats only',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                ),
+                SizedBox(height: 2),
+                Text(
+                  'Fiat prices hidden in Settings.',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: KijijiTokens.inkSecondary,
+                  ),
+                ),
+              ],
+            ),
+          )
+        else if (isSuppressed24h)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: KijijiTokens.statusCautionTint,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text(
+              AppStrings.tabLabel(widget.language, 'sats_only_24h'),
+              key: const Key('price_sats_only_24h_banner'),
+              maxLines: 4,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.statusCaution,
+                height: 1.25,
+              ),
+            ),
+          )
+        else ...<Widget>[
+          if (isStaleAmber)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 7,
+                vertical: 4,
+              ),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusCautionTint,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: const Text(
+                'Rate > 60m old',
+                key: Key('price_stale_amber_banner'),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w700,
+                  color: KijijiTokens.statusCaution,
+                ),
+              ),
+            ),
+          if (hasRealSparkline)
+            SizedBox(
+              width: double.infinity,
+              height: isStaleAmber ? 28 : (isHalfWidth ? 42 : 36),
+              child: CustomPaint(
+                key: const Key('home_rate_sparkline'),
+                painter: _RateSparklinePainter(points: tile.rateHistory),
+              ),
+            )
+          else
+            Padding(
+              key: const Key('home_rate_price_only_view'),
+              padding: EdgeInsets.symmetric(vertical: isHalfWidth ? 6 : 2),
+              child: const Row(
+                children: <Widget>[
+                  KijijiStiftIcon(
+                    StiftIconId.bitcoin,
+                    size: 16,
+                    color: KijijiTokens.accentBitcoin,
+                  ),
+                  SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Live Bitcoin Rate',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: KijijiTokens.inkSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          SizedBox(height: isHalfWidth ? 8 : 6),
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: Text(
+              fiatFor1000 != null
+                  ? '1k sats ≈ ${formatGroupedInt(fiatFor1000)} ${tile.fiatCurrency}'
+                  : 'Rate unavailable',
+              key: const Key('price_fiat_ltr'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: isNarrow && isHalfWidth ? 12 : 13.5,
+                fontWeight: FontWeight.w800,
+                color: KijijiTokens.inkPrimary,
+                fontFeatures: KijijiTokens.tabularFigures,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+
+    return BorderlessCard(
+      key: const Key('home_rate_bento_card'),
+      padding: isHalfWidth
+          ? EdgeInsets.all(isNarrow ? 11 : 13)
+          : const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      child: isHalfWidth
+          ? ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 148),
+              child: rateColumn,
+            )
+          : rateColumn,
     );
   }
 

@@ -1631,6 +1631,14 @@ void main() {
       expect(plaintextWs.success, isFalse);
       expect(plaintextWs.errorCode, equals('RELAY_TLS_REQUIRED'));
 
+      // SEC-S24-DELTA-01: Unprovisioned vault rejects configure_public_relays fail-closed!
+      final CommunityOperationResult unprovisionedPublic =
+          facade.addPublicRelay('wss://relay.snort.social');
+      expect(unprovisionedPublic.success, isFalse);
+      expect(unprovisionedPublic.errorCode, equals('KEYSTORE_UNAVAILABLE'));
+
+      // Provision active vault -> valid public relay persists cleanly!
+      expect(facade.provisionNativeAccount('246810')['status'], equals('ok'));
       final CommunityOperationResult validPublic =
           facade.addPublicRelay('wss://relay.snort.social');
       expect(validPublic.success, isTrue);
@@ -3923,6 +3931,169 @@ void main() {
       expect(facade.unlockSpendPin('123456789012').success, isFalse);
     } finally {
       facade.dispose();
+    }
+  });
+
+  test(
+      'CR-S24-01 & SEC-S24-DELTA-01 Live Rust cdylib FFI parity: auth-gated query/configure_public_relays, lockAndWipeWebSession fail-closed wipe, encrypted SQLite reopen persistence, intentional empty list & NEG-01 private-origin firewall',
+      () {
+    final String sandboxDir = _allocateM21TestSandboxDir('cr_s24_01_relays');
+    final String dbPath = '$sandboxDir${Platform.pathSeparator}kijiji.db';
+
+    // 1. Fresh encrypted SQLite handle: pre-onboarding unprovisioned vault fails closed (`KEYSTORE_UNAVAILABLE`)!
+    final RustFfiRuntimeFacade h1 = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000000,
+    );
+    try {
+      final Map<String, dynamic> preInitQuery =
+          h1.queryPublicRelaysRawForTest();
+      expect(preInitQuery['status'], equals('err'));
+      expect(
+        (preInitQuery['error'] as Map<String, dynamic>)['code'],
+        equals('KEYSTORE_UNAVAILABLE'),
+      );
+      final Map<String, dynamic> preInitCfg =
+          h1.configurePublicRelaysRawForTest(
+        <String>['wss://relay.damus.io'],
+      );
+      expect(preInitCfg['status'], equals('err'));
+      expect(
+        (preInitCfg['error'] as Map<String, dynamic>)['code'],
+        equals('KEYSTORE_UNAVAILABLE'),
+      );
+      expect(h1.loadPublicRelays(), isEmpty);
+
+      // Fresh storage init (hasPersonalVault == false) does NOT seed or bypass auth gate!
+      final NativeStorageInitResult init1 = h1.configureNativeStorage(
+        storageRootDir: sandboxDir,
+        dbPath: dbPath,
+        masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x3C),
+      );
+      expect(init1.success, isTrue, reason: init1.message);
+      expect(init1.hasPersonalVault, isFalse);
+      expect(h1.loadPublicRelays(), isEmpty);
+
+      // Provisioning personal vault automatically seeds defaults into Rust + encrypted SQLite!
+      expect(h1.provisionNativeAccount('246810')['status'], equals('ok'));
+
+      final Map<String, dynamic> seededRaw = h1.queryPublicRelaysRawForTest();
+      expect(seededRaw['status'], equals('ok'));
+      final Map<String, dynamic> seededDto =
+          jsonDecode(seededRaw['message'] as String) as Map<String, dynamic>;
+      expect(seededDto['configured'], isTrue);
+      expect(
+        seededDto['public_relays'],
+        equals(<String>['wss://relay.damus.io', 'wss://nos.lol']),
+      );
+      expect(
+        h1.loadPublicRelays(),
+        equals(<String>['wss://relay.damus.io', 'wss://nos.lol']),
+      );
+
+      // Add a valid public relay -> persisted through Rust FFI!
+      final CommunityOperationResult added =
+          h1.addPublicRelay('wss://relay.snort.social');
+      expect(added.success, isTrue, reason: added.message);
+      expect(h1.loadPublicRelays(), contains('wss://relay.snort.social'));
+
+      // Join a private community relay and verify Rust itself blocks NEG-01 scope leak!
+      final CommunityOperationResult joined = h1.joinCommunityWithInvite(
+        relayUrl: 'wss://kilifi.circular.example',
+        inviteCode: 'KIJIJI-KILIFI-2026',
+      );
+      expect(joined.success, isTrue, reason: joined.message);
+
+      final Map<String, dynamic> rustNeg01Resp =
+          h1.configurePublicRelaysRawForTest(<String>[
+        'wss://relay.damus.io',
+        'wss://kilifi.circular.example',
+      ]);
+      expect(rustNeg01Resp['status'], equals('err'));
+      expect(
+        (rustNeg01Resp['error'] as Map<String, dynamic>)['code'],
+        equals('RELAY_SCOPE_LEAK_BLOCKED'),
+      );
+
+      // Direct Rust validation rejects insecure ws:// URLs too
+      final Map<String, dynamic> rustInsecureResp =
+          h1.configurePublicRelaysRawForTest(<String>['ws://relay.damus.io']);
+      expect(rustInsecureResp['status'], equals('err'));
+
+      // SEC-S24-DELTA-01: lockAndWipeWebSession() wipes RAM relays & locks Rust bridge fail-closed,
+      // while leaving encrypted SQLite `public_relays_v1` intact on disk!
+      h1.lockAndWipeWebSession();
+      expect(h1.loadPublicRelays(), isEmpty);
+      final Map<String, dynamic> lockedQuery = h1.queryPublicRelaysRawForTest();
+      expect(lockedQuery['status'], equals('err'));
+      expect(
+        (lockedQuery['error'] as Map<String, dynamic>)['code'],
+        equals('KEYSTORE_UNAVAILABLE'),
+      );
+      final Map<String, dynamic> lockedCfg = h1.configurePublicRelaysRawForTest(
+        <String>['wss://relay.damus.io'],
+      );
+      expect(lockedCfg['status'], equals('err'));
+      expect(
+        (lockedCfg['error'] as Map<String, dynamic>)['code'],
+        equals('KEYSTORE_UNAVAILABLE'),
+      );
+      expect(h1.loadPublicRelays(), isEmpty);
+    } finally {
+      h1.dispose();
+    }
+
+    // 2. Reopen encrypted SQLite handle -> re-hydrates exact persisted custom relay list & persists intentional empty removal!
+    final RustFfiRuntimeFacade h2 = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000060,
+    );
+    try {
+      final NativeStorageInitResult init2 = h2.configureNativeStorage(
+        storageRootDir: sandboxDir,
+        dbPath: dbPath,
+        masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x3C),
+      );
+      expect(init2.success, isTrue, reason: init2.message);
+      expect(init2.hasPersonalVault, isTrue);
+      expect(
+        h2.loadPublicRelays(),
+        equals(<String>[
+          'wss://relay.damus.io',
+          'wss://nos.lol',
+          'wss://relay.snort.social',
+        ]),
+      );
+
+      // Remove ALL public relays -> persists empty list with configured=true
+      h2.removePublicRelay('wss://relay.damus.io');
+      h2.removePublicRelay('wss://nos.lol');
+      h2.removePublicRelay('wss://relay.snort.social');
+      expect(h2.loadPublicRelays(), isEmpty);
+
+      final Map<String, dynamic> emptyRaw = h2.queryPublicRelaysRawForTest();
+      expect(emptyRaw['status'], equals('ok'));
+      final Map<String, dynamic> emptyDto =
+          jsonDecode(emptyRaw['message'] as String) as Map<String, dynamic>;
+      expect(emptyDto['configured'], isTrue);
+      expect(emptyDto['public_relays'], isEmpty);
+    } finally {
+      h2.dispose();
+    }
+
+    // 3. Reopen encrypted SQLite handle again -> intentionally empty list stays empty (NEVER re-seeded)!
+    final RustFfiRuntimeFacade h3 = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700000120,
+    );
+    try {
+      final NativeStorageInitResult init3 = h3.configureNativeStorage(
+        storageRootDir: sandboxDir,
+        dbPath: dbPath,
+        masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x3C),
+      );
+      expect(init3.success, isTrue, reason: init3.message);
+      expect(init3.hasPersonalVault, isTrue);
+      expect(h3.loadPublicRelays(), isEmpty);
+    } finally {
+      h3.dispose();
     }
   });
 }

@@ -64,7 +64,8 @@ class _ExpandableSettingsSheetFrameState
     final double padTop = MediaQuery.paddingOf(context).top;
     final double viewPadTop = MediaQuery.viewPaddingOf(context).top;
     final double topSafe = viewPadTop > padTop ? viewPadTop : padTop;
-    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+    final double bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final double bottomSafe = effectiveBottomSafeInset(context);
 
     return DraggableScrollableSheet(
       initialChildSize: widget.initialExtent,
@@ -185,11 +186,16 @@ class _ExpandableSettingsSheetFrameState
                         16,
                         14,
                         16,
-                        24 + bottomSafe,
+                        24 + bottomInset,
                       ),
                       children: widget.children,
                     ),
                   ),
+                  if (bottomSafe > 0)
+                    SizedBox(
+                      key: const Key('settings_sheet_bottom_safe_inset'),
+                      height: bottomSafe,
+                    ),
                 ],
               ),
             ),

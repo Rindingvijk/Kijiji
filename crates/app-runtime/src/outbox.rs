@@ -195,6 +195,8 @@ pub struct PersistedSyncCursors {
 #[serde(deny_unknown_fields)]
 pub struct PersistedPublicRelays {
     pub relay_urls: Vec<String>,
+    #[serde(default)]
+    pub configured: bool,
 }
 
 /// In-memory synchronized view of the encrypted offline outbox queue (`SEC-M22-05`).
@@ -410,15 +412,15 @@ pub fn validate_public_relay_list(
     let private_hosts: Vec<String> = known_private_origins
         .iter()
         .filter_map(|u| {
-            let trimmed = u.trim();
-            if trimmed.starts_with("wss://") {
-                extract_canonical_wss_host_port(trimmed, trace_id)
+            let lower = u.trim().to_ascii_lowercase();
+            if lower.starts_with("wss://") {
+                extract_canonical_wss_host_port(&lower, trace_id)
                     .ok()
                     .map(|(h, _)| h)
-            } else if let Some(rest) = trimmed.strip_prefix("https://") {
+            } else if let Some(rest) = lower.strip_prefix("https://") {
                 rest.split('/')
                     .next()
-                    .map(|h| h.split(':').next().unwrap_or(h).to_ascii_lowercase())
+                    .map(|h| h.split(':').next().unwrap_or(h).to_string())
             } else {
                 None
             }
@@ -486,5 +488,42 @@ mod tests {
             RelayScope::PublicInternational,
             30078
         ));
+    }
+
+    #[test]
+    fn sec_s24_delta_02_validate_public_relay_list_handles_mixed_case_private_origins() {
+        let priv_origins = [
+            "WSS://Relay.Private.Example",
+            "HTTPS://Media.Private.Example/path",
+        ];
+        assert_eq!(
+            validate_public_relay_list(
+                &["wss://relay.private.example".to_string()],
+                &priv_origins,
+                "t-case-wss",
+            )
+            .err()
+            .map(|e| e.code),
+            Some(ErrorCode::RelayScopeLeakBlocked)
+        );
+        assert_eq!(
+            validate_public_relay_list(
+                &["wss://media.private.example".to_string()],
+                &priv_origins,
+                "t-case-https",
+            )
+            .err()
+            .map(|e| e.code),
+            Some(ErrorCode::RelayScopeLeakBlocked)
+        );
+        assert_eq!(
+            validate_public_relay_list(
+                &["wss://global.public.example".to_string()],
+                &priv_origins,
+                "t-case-ok",
+            )
+            .ok(),
+            Some(vec!["wss://global.public.example".to_string()])
+        );
     }
 }

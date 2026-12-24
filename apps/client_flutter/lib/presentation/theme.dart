@@ -4,6 +4,7 @@
 /// ZERO hard black borders on cards, tiles, or floating dock.
 /// Preserves backward-compatible `SovereignTokens` aliases for Slice 0 references.
 
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 
 class KijijiTokens {
@@ -72,6 +73,27 @@ class KijijiTokens {
   static const List<FontFeature> tabularFigures = <FontFeature>[
     FontFeature.tabularFigures(),
   ];
+
+  // Android 15 Edge-to-Edge System Bars (`statusBarIconBrightness` + Warm Paper nav bar)
+  static const SystemUiOverlayStyle darkHeaderOverlayStyle =
+      SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+    statusBarBrightness: Brightness.dark,
+    systemNavigationBarColor: surfacePaper,
+    systemNavigationBarIconBrightness: Brightness.dark,
+    systemNavigationBarContrastEnforced: false,
+  );
+
+  static const SystemUiOverlayStyle lightSurfaceOverlayStyle =
+      SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.dark,
+    statusBarBrightness: Brightness.light,
+    systemNavigationBarColor: surfacePaper,
+    systemNavigationBarIconBrightness: Brightness.dark,
+    systemNavigationBarContrastEnforced: false,
+  );
 }
 
 /// Backward-compatible alias table retained from Slice 0 Walking Skeleton.
@@ -103,6 +125,9 @@ ThemeData buildKijijiTheme() {
     useMaterial3: true,
     brightness: Brightness.light,
     scaffoldBackgroundColor: KijijiTokens.surfacePaper,
+    appBarTheme: const AppBarTheme(
+      systemOverlayStyle: KijijiTokens.darkHeaderOverlayStyle,
+    ),
     colorScheme: const ColorScheme.light(
       primary: KijijiTokens.accentBitcoin,
       onPrimary: KijijiTokens.surfaceEspresso,

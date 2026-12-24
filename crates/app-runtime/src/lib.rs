@@ -454,6 +454,14 @@ pub struct ConfigureNativeStorageStatusDto {
     pub personal_nostr_backup_confirmed: bool,
 }
 
+/// Non-secret response payload serialized inside `RuntimeCommandResponse::Ok { message }`
+/// for `RuntimeCommand::QueryPublicRelays` and `RuntimeCommand::ConfigurePublicRelays`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicRelaysResponseDto {
+    pub public_relays: Vec<String>,
+    pub configured: bool,
+}
+
 /// Canonical JSON command envelope for FFI / host-parity dispatch across Flutter and Rust.
 /// Zero caller-supplied clock parameters (`SEC-P4S1-03`); strictly non-`Clone` (`SEC-M21-03`).
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -702,6 +710,10 @@ pub enum RuntimeCommand {
     },
     FlushOutbox,
     QuerySyncStatus,
+    QueryPublicRelays,
+    ConfigurePublicRelays {
+        public_relays: Vec<String>,
+    },
     UploadBlossomImageFile {
         staged_file_path: String,
         mime: String,
@@ -1187,6 +1199,11 @@ impl fmt::Debug for RuntimeCommand {
                 .finish(),
             Self::FlushOutbox => f.write_str("FlushOutbox"),
             Self::QuerySyncStatus => f.write_str("QuerySyncStatus"),
+            Self::QueryPublicRelays => f.write_str("QueryPublicRelays"),
+            Self::ConfigurePublicRelays { public_relays } => f
+                .debug_struct("ConfigurePublicRelays")
+                .field("public_relays_len", &public_relays.len())
+                .finish(),
             Self::UploadBlossomImageFile {
                 mime,
                 storage_class,
@@ -2127,12 +2144,84 @@ impl AppRuntime {
             .unwrap_or_default()
     }
 
+    /// Validates that the runtime currently holds an authenticated active session (`SEC-S24-DELTA-01`):
+    /// - Native: requires an unlocked/loaded personal vault (`loaded_vault_pubkey`).
+    /// - Web Companion: rejects `RuntimeWebAuthMode::UnauthenticatedGate`.
+    fn ensure_authenticated_session(&self, trace_id: &str) -> Result<(), DomainError> {
+        if self.security.is_web_surface() {
+            if self.security.web_auth_mode() == RuntimeWebAuthMode::UnauthenticatedGate {
+                return Err(DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("public relay access requires an authenticated session"));
+            }
+            Ok(())
+        } else {
+            let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+            Ok(())
+        }
+    }
+
+    /// Auto-prunes any configured International `public_relays` entry whose host collides with a
+    /// newly joined community's `relay_url` or `blossom_url` (persisting if modified) so joining a
+    /// community never triggers cold-boot `public_relays_v1` self-DoS while strictly enforcing
+    /// `NEG-01` (`SEC-S24-DELTA-03`).
+    fn prune_colliding_public_relays_for_origins(
+        &self,
+        private_origins: &[&str],
+        trace_id: &str,
+    ) -> Result<bool, DomainError> {
+        let colliding_hosts: Vec<String> = private_origins
+            .iter()
+            .filter_map(|u| {
+                let lower = u.trim().to_ascii_lowercase();
+                if lower.starts_with("wss://") {
+                    adapter_relay_sync::extract_canonical_wss_host_port(&lower, trace_id)
+                        .ok()
+                        .map(|(h, _)| h)
+                } else if let Some(rest) = lower.strip_prefix("https://") {
+                    rest.split('/')
+                        .next()
+                        .map(|h| h.split(':').next().unwrap_or(h).to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if colliding_hosts.is_empty() {
+            return Ok(false);
+        }
+
+        let modified = {
+            let mut g = self.public_relays.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let before = g.relay_urls.len();
+            g.relay_urls.retain(|raw| {
+                let Ok((_, host, _)) = adapter_relay_sync::validate_public_wss_url(raw, trace_id)
+                else {
+                    return false;
+                };
+                !colliding_hosts.iter().any(|ch| ch == &host)
+            });
+            g.relay_urls.len() != before
+        };
+
+        if modified {
+            self.persist_public_relays_if_configured(trace_id)?;
+        }
+        Ok(modified)
+    }
+
     /// Validates and configures International `NIP-65` public relay URLs (persisted encrypted in `"public_relays_v1"`).
     pub fn configure_public_relays(
         &self,
         relays: Vec<String>,
         trace_id: &str,
     ) -> Result<Vec<String>, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
         let known_private = self.known_private_origins_snapshot();
         let priv_refs: Vec<&str> = known_private.iter().map(String::as_str).collect();
         let validated = validate_public_relay_list(&relays, &priv_refs, trace_id)?;
@@ -2141,6 +2230,7 @@ impl AppRuntime {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
             g.relay_urls = validated.clone();
+            g.configured = true;
         }
         self.persist_public_relays_if_configured(trace_id)?;
         Ok(validated)
@@ -3263,6 +3353,7 @@ impl AppRuntime {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
             pub_guard.relay_urls = clean_relays;
+            pub_guard.configured = pub_state.configured || !pub_guard.relay_urls.is_empty();
         }
 
         if let Some(prefs) = hydrated_wallet_prefs {
@@ -3405,6 +3496,7 @@ impl AppRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             pub_r.relay_urls.clear();
+            pub_r.configured = false;
         }
         {
             let mut tr = self
@@ -4789,6 +4881,10 @@ impl AppRuntime {
             ),
             RuntimeCommand::FlushOutbox => self.flush_outbox_inner(trace_id),
             RuntimeCommand::QuerySyncStatus => self.query_sync_status_inner(trace_id),
+            RuntimeCommand::QueryPublicRelays => self.query_public_relays_inner(trace_id),
+            RuntimeCommand::ConfigurePublicRelays { public_relays } => {
+                self.configure_public_relays_inner(public_relays, trace_id)
+            }
             RuntimeCommand::UploadBlossomImageFile {
                 staged_file_path,
                 mime,
@@ -6105,6 +6201,10 @@ impl AppRuntime {
             tr.last_error_code = None;
         }
         self.apply_automatic_safe_fallback_for_active_community(trace_id);
+        self.prune_colliding_public_relays_for_origins(
+            &[dto.relay_url.as_str(), dto.blossom_url.as_str()],
+            trace_id,
+        )?;
         self.persist_communities_state_if_configured(trace_id)?;
         self.persist_townsquare_chat_state_if_configured(trace_id)?;
 
@@ -6469,6 +6569,41 @@ impl AppRuntime {
         })
     }
 
+    fn query_public_relays_inner(&self, trace_id: &str) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let (public_relays, configured) = {
+            let g = self.public_relays.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.relay_urls.clone(), g.configured)
+        };
+        let dto = PublicRelaysResponseDto {
+            public_relays,
+            configured,
+        };
+        serde_json::to_string(&dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode PublicRelaysResponseDto JSON")
+        })
+    }
+
+    fn configure_public_relays_inner(
+        &self,
+        public_relays: Vec<String>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let validated = self.configure_public_relays(public_relays, trace_id)?;
+        let dto = PublicRelaysResponseDto {
+            public_relays: validated,
+            configured: true,
+        };
+        serde_json::to_string(&dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode PublicRelaysResponseDto JSON")
+        })
+    }
+
     fn fetch_community_nip11_preview_inner(
         &self,
         relay_url: &str,
@@ -6590,6 +6725,10 @@ impl AppRuntime {
                 (comm, card)
             };
             self.purge_private_media_if_configured();
+            self.prune_colliding_public_relays_for_origins(
+                &[dto.relay_url.as_str(), dto.blossom_url.as_str()],
+                trace_id,
+            )?;
             self.persist_communities_state_if_configured(trace_id)?;
             self.persist_townsquare_chat_state_if_configured(trace_id)?;
             let resp = JoinCommunityLiveResponseDto {
@@ -6811,6 +6950,10 @@ impl AppRuntime {
             tr.last_error_code = None;
         }
 
+        self.prune_colliding_public_relays_for_origins(
+            &[comm_dto.relay_url.as_str(), comm_dto.blossom_url.as_str()],
+            trace_id,
+        )?;
         self.persist_communities_state_if_configured(trace_id)?;
         self.persist_sync_cursors_if_configured(trace_id)?;
         self.persist_townsquare_chat_state_if_configured(trace_id)?;
@@ -6977,7 +7120,9 @@ impl AppRuntime {
                                     tr.last_error_code = Some(err.code.as_str().to_string());
                                 }
                             } else if let Ok(mut tr) = self.sync_tracker.lock() {
-                                tr.connectivity = SyncConnectivity::Offline;
+                                if !tr.revoked_or_closed {
+                                    tr.connectivity = SyncConnectivity::Offline;
+                                }
                                 tr.last_error_code = Some(err.code.as_str().to_string());
                             }
                             self.persist_outbox_state_if_configured(trace_id)?;
@@ -7070,14 +7215,70 @@ impl AppRuntime {
         let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
         let epoch = self.session_epoch.load(Ordering::SeqCst);
 
-        if let Ok(mut tr) = self.sync_tracker.lock() {
-            tr.connectivity = SyncConnectivity::Syncing;
+        if self.session_epoch.load(Ordering::SeqCst) == epoch {
+            if let Ok(mut tr) = self.sync_tracker.lock() {
+                if !tr.revoked_or_closed {
+                    tr.connectivity = SyncConnectivity::Syncing;
+                }
+            }
         }
 
+        match self.sync_active_community_with_epoch(
+            epoch,
+            include_public_international,
+            flush_outbox_first,
+            trace_id,
+        ) {
+            Ok(json) => Ok(json),
+            Err(err) => {
+                // CR-S24-03 / SEC-S24-01: Guarantee `connectivity` never stays stuck in `Syncing`
+                // on any early `Err` exit while preserving `Disconnected` on revocation and
+                // avoiding tracker mutation if `session_epoch` advanced during lock/wipe.
+                if self.session_epoch.load(Ordering::SeqCst) == epoch {
+                    if let Ok(mut tr) = self.sync_tracker.lock() {
+                        tr.connectivity = if tr.revoked_or_closed {
+                            SyncConnectivity::Disconnected
+                        } else {
+                            SyncConnectivity::Offline
+                        };
+                        tr.last_error_code = Some(err.code.as_str().to_string());
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn sync_active_community_with_epoch(
+        &self,
+        epoch: u64,
+        include_public_international: bool,
+        flush_outbox_first: bool,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
         let mut flushed_outbox_count: u32 = 0;
         if flush_outbox_first {
-            let flush_res = self.flush_outbox_with_epoch(epoch, trace_id)?;
-            flushed_outbox_count = flush_res.flushed_count;
+            match self.flush_outbox_with_epoch(epoch, trace_id) {
+                Ok(flush_res) => {
+                    flushed_outbox_count = flush_res.flushed_count;
+                }
+                Err(err) => {
+                    self.ensure_epoch_unchanged(epoch, trace_id)?;
+                    if !include_public_international
+                        || matches!(
+                            err.code,
+                            ErrorCode::RelayMembershipDenied
+                                | ErrorCode::RelayChannelAclDenied
+                                | ErrorCode::KeystoreUnavailable
+                        )
+                    {
+                        return Err(err);
+                    }
+                    // Transient flush failure while `include_public_international` is true:
+                    // outbox entries remain safely queued & persisted; continue so International
+                    // relays can still sync while the private community relay is offline.
+                }
+            }
         }
 
         let active_comm = self
@@ -7085,89 +7286,124 @@ impl AppRuntime {
             .lock()
             .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
             .active();
+
+        let mut comm_err: Option<DomainError> = None;
+        let mut valid_comm_events = Vec::new();
+        let mut valid_comm_timestamps = Vec::new();
         if active_comm.relay_url.is_empty() {
-            if let Ok(mut tr) = self.sync_tracker.lock() {
-                tr.connectivity = SyncConnectivity::Offline;
-                tr.last_error_code = Some(ErrorCode::RelayMembershipDenied.as_str().to_string());
-            }
-            return Err(DomainError::new(
+            let err = DomainError::new(
                 ErrorCode::RelayMembershipDenied,
                 "app-runtime",
                 trace_id,
             )
-            .with_detail("no active joined community relay configured"));
-        }
-        let since_comm = self
-            .sync_cursors
-            .lock()
-            .ok()
-            .and_then(|g| g.cursors_by_relay.get(&active_comm.relay_url).copied());
+            .with_detail("no active joined community relay configured");
+            if self.session_epoch.load(Ordering::SeqCst) == epoch {
+                if let Ok(mut tr) = self.sync_tracker.lock() {
+                    if !tr.revoked_or_closed {
+                        tr.connectivity = SyncConnectivity::Offline;
+                    }
+                    tr.last_error_code = Some(err.code.as_str().to_string());
+                }
+            }
+            if !include_public_international {
+                return Err(err);
+            }
+            comm_err = Some(err);
+        } else {
+            let since_comm = self
+                .sync_cursors
+                .lock()
+                .ok()
+                .and_then(|g| g.cursors_by_relay.get(&active_comm.relay_url).copied());
 
-        let cancel_rx = self.cancel_tx.subscribe();
-        let net = Arc::clone(&self.network);
-        let relay_url = active_comm.relay_url.clone();
-        let signer = self.make_nip42_signer(trace_id);
-        let tid = trace_id.to_string();
-        let comm_batch = match self.run_async(trace_id, async move {
-            net.sync_community_relay(&relay_url, since_comm, signer, cancel_rx, &tid)
-                .await
-        }) {
-            Ok(b) => b,
-            Err(err) => {
-                if self.session_epoch.load(Ordering::SeqCst) == epoch {
+            let cancel_rx = self.cancel_tx.subscribe();
+            let net = Arc::clone(&self.network);
+            let relay_url = active_comm.relay_url.clone();
+            let signer = self.make_nip42_signer(trace_id);
+            let tid = trace_id.to_string();
+            match self.run_async(trace_id, async move {
+                net.sync_community_relay(&relay_url, since_comm, signer, cancel_rx, &tid)
+                    .await
+            }) {
+                Ok(comm_batch) => {
+                    self.ensure_epoch_unchanged(epoch, trace_id)?;
+                    if comm_batch.revoked_or_closed {
+                        // SEC-M22-SPEC-03 / NEG-13: Immediate teardown + B-1 cache purge + pause local outbox!
+                        self.purge_private_media_if_configured();
+                        if let Ok(mut tr) = self.sync_tracker.lock() {
+                            tr.revoked_or_closed = true;
+                            tr.connectivity = SyncConnectivity::Disconnected;
+                            tr.last_error_code =
+                                Some(ErrorCode::RelayChannelAclDenied.as_str().to_string());
+                        }
+                        return Err(DomainError::new(
+                            ErrorCode::RelayChannelAclDenied,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail(
+                            "community relay issued CLOSED; session disconnected and B-1 cache purged",
+                        ));
+                    }
+                    let comm_now_unix = self.security.now_unix();
+                    for ev in comm_batch.events {
+                        if validate_inbound_synced_event(
+                            RelayScope::LocalCommunity,
+                            &ev,
+                            comm_now_unix,
+                            trace_id,
+                        )
+                        .is_ok()
+                        {
+                            valid_comm_timestamps.push(ev.created_at);
+                            valid_comm_events.push(ev);
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.ensure_epoch_unchanged(epoch, trace_id)?;
                     if matches!(
                         err.code,
                         ErrorCode::RelayMembershipDenied | ErrorCode::RelayChannelAclDenied
                     ) {
+                        // SEC-M22-SPEC-03 / NEG-13: Strict fail-closed on joined-relay revocation!
                         self.purge_private_media_if_configured();
                         if let Ok(mut tr) = self.sync_tracker.lock() {
                             tr.revoked_or_closed = true;
                             tr.connectivity = SyncConnectivity::Disconnected;
                             tr.last_error_code = Some(err.code.as_str().to_string());
                         }
-                    } else if let Ok(mut tr) = self.sync_tracker.lock() {
-                        tr.connectivity = SyncConnectivity::Offline;
+                        return Err(err);
+                    }
+                    if err.code == ErrorCode::KeystoreUnavailable {
+                        return Err(err);
+                    }
+                    if let Ok(mut tr) = self.sync_tracker.lock() {
+                        if !tr.revoked_or_closed {
+                            tr.connectivity = SyncConnectivity::Offline;
+                        }
                         tr.last_error_code = Some(err.code.as_str().to_string());
                     }
+                    if !include_public_international {
+                        return Err(err);
+                    }
+                    comm_err = Some(err);
                 }
-                return Err(err);
             }
-        };
-
-        self.ensure_epoch_unchanged(epoch, trace_id)?;
-        if comm_batch.revoked_or_closed {
-            // SEC-M22-SPEC-03 / NEG-13: Immediate teardown + B-1 cache purge + pause local outbox!
-            self.purge_private_media_if_configured();
-            if let Ok(mut tr) = self.sync_tracker.lock() {
-                tr.revoked_or_closed = true;
-                tr.connectivity = SyncConnectivity::Disconnected;
-                tr.last_error_code = Some(ErrorCode::RelayChannelAclDenied.as_str().to_string());
-            }
-            return Err(
-                DomainError::new(ErrorCode::RelayChannelAclDenied, "app-runtime", trace_id)
-                    .with_detail("community relay issued CLOSED; session disconnected and B-1 cache purged"),
-            );
         }
 
         let now_unix = self.security.now_unix();
-        let mut valid_comm_events = Vec::new();
-        let mut valid_comm_timestamps = Vec::new();
-        for ev in comm_batch.events {
-            if validate_inbound_synced_event(RelayScope::LocalCommunity, &ev, now_unix, trace_id)
-                .is_ok()
-            {
-                valid_comm_timestamps.push(ev.created_at);
-                valid_comm_events.push(ev);
-            }
-        }
 
         // Optional International NIP-65 pull (strictly isolated from LocalCommunity!)
         let mut valid_pub_batches: Vec<(String, Vec<NostrEventEnvelope>, Vec<i64>)> = Vec::new();
+        let mut attempted_public_relays = false;
+        let mut public_relay_succeeded = false;
         if include_public_international {
             let known_priv = self.known_private_origins_snapshot();
             let priv_refs: Vec<&str> = known_priv.iter().map(String::as_str).collect();
             let pub_relays =
                 validate_public_relay_list(&self.query_public_relays(), &priv_refs, trace_id)?;
+            attempted_public_relays = !pub_relays.is_empty();
             for pub_url in pub_relays {
                 self.ensure_epoch_unchanged(epoch, trace_id)?;
                 let pub_since = self
@@ -7182,6 +7418,7 @@ impl AppRuntime {
                 if let Ok(raw_pub_events) = self.run_async(trace_id, async move {
                     n.sync_public_relay(&p_url, pub_since, c_rx, &p_tid).await
                 }) {
+                    public_relay_succeeded = true;
                     let mut p_valid = Vec::new();
                     let mut p_ts = Vec::new();
                     for ev in raw_pub_events {
@@ -7230,26 +7467,56 @@ impl AppRuntime {
             }
         }
 
-        if let Ok(mut cur_guard) = self.sync_cursors.lock() {
-            let current = cur_guard
-                .cursors_by_relay
-                .get(&active_comm.relay_url)
-                .copied();
-            if let Some(next_since) =
-                compute_clamped_next_cursor(current, &valid_comm_timestamps, now_unix)
-            {
-                cur_guard
-                    .cursors_by_relay
-                    .insert(active_comm.relay_url.clone(), next_since);
+        match comm_err {
+            None => {
+                if !active_comm.relay_url.is_empty() {
+                    if let Ok(mut cur_guard) = self.sync_cursors.lock() {
+                        let current = cur_guard
+                            .cursors_by_relay
+                            .get(&active_comm.relay_url)
+                            .copied();
+                        if let Some(next_since) =
+                            compute_clamped_next_cursor(current, &valid_comm_timestamps, now_unix)
+                        {
+                            cur_guard
+                                .cursors_by_relay
+                                .insert(active_comm.relay_url.clone(), next_since);
+                        }
+                    }
+                }
+                if let Ok(mut tr) = self.sync_tracker.lock() {
+                    tr.connectivity = SyncConnectivity::Online;
+                    tr.last_sync_unix = Some(now_unix);
+                    tr.revoked_or_closed = false;
+                    tr.last_error_code = None;
+                }
+                self.persist_sync_cursors_if_configured(trace_id)?;
+            }
+            Some(err) => {
+                let effective_err = if active_comm.relay_url.is_empty()
+                    && include_public_international
+                    && !public_relay_succeeded
+                    && attempted_public_relays
+                {
+                    DomainError::new(ErrorCode::RelayUnreachable, "app-runtime", trace_id)
+                        .with_detail("all configured public relays were unreachable")
+                } else {
+                    err
+                };
+                if let Ok(mut tr) = self.sync_tracker.lock() {
+                    tr.connectivity = if tr.revoked_or_closed {
+                        SyncConnectivity::Disconnected
+                    } else {
+                        SyncConnectivity::Offline
+                    };
+                    tr.last_error_code = Some(effective_err.code.as_str().to_string());
+                }
+                if !(include_public_international && public_relay_succeeded) {
+                    return Err(effective_err);
+                }
+                self.persist_sync_cursors_if_configured(trace_id)?;
             }
         }
-        if let Ok(mut tr) = self.sync_tracker.lock() {
-            tr.connectivity = SyncConnectivity::Online;
-            tr.last_sync_unix = Some(now_unix);
-            tr.revoked_or_closed = false;
-            tr.last_error_code = None;
-        }
-        self.persist_sync_cursors_if_configured(trace_id)?;
 
         let resp = SyncActiveCommunityResponseDto {
             status: self.build_sync_status_dto(),

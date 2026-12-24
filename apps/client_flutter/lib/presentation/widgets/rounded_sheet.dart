@@ -6,10 +6,41 @@
 ///
 /// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi` or `lib/core/security/` imports.
 
+import 'dart:ui' show FlutterView;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../theme.dart';
 import 'stift_icon.dart';
+
+/// Computes the visible bottom system navigation bar inset (excluding any
+/// portion already covered by the on-screen keyboard) so modal drawers,
+/// sheets, and full-screen pages never scroll content underneath Android 15
+/// edge-to-edge 3-button navigation bars.
+double effectiveBottomSafeInset(BuildContext context) {
+  final MediaQueryData media = MediaQuery.of(context);
+  final FlutterView? view = View.maybeOf(context);
+  final double viewDpr = (view != null && view.devicePixelRatio > 0)
+      ? view.devicePixelRatio
+      : (media.devicePixelRatio > 0 ? media.devicePixelRatio : 1.0);
+  final double viewBottomLogical = (view?.viewPadding.bottom ?? 0.0) / viewDpr;
+  final double viewInsetBottomLogical =
+      (view?.viewInsets.bottom ?? 0.0) / viewDpr;
+  double rawBottom = media.viewPadding.bottom;
+  if (media.padding.bottom > rawBottom) {
+    rawBottom = media.padding.bottom;
+  }
+  if (viewBottomLogical > rawBottom) {
+    rawBottom = viewBottomLogical;
+  }
+  if (rawBottom <= 0.0) {
+    return 0.0;
+  }
+  final double covered = media.viewInsets.bottom > viewInsetBottomLogical
+      ? media.viewInsets.bottom
+      : viewInsetBottomLogical;
+  return (rawBottom - covered).clamp(0.0, rawBottom);
+}
 
 /// Canonical modal bottom-sheet launcher enforcing `MODAL-CLIP-01` anti-aliased
 /// `28px` top corner clipping and `isScrollControlled: true`.
@@ -54,10 +85,11 @@ Future<T?> showExpandableCommunitySheet<T>({
   bool isDismissible = true,
   bool enableDrag = true,
 }) {
-  // Capture ambient top padding as fallback; inside `builder(sheetContext)`,
-  // compute `liveTop` dynamically so portrait<->landscape rotations update
-  // the status-bar inset cleanly even after `useSafeArea: false` strips top padding.
+  // Capture ambient top/bottom padding as fallback; inside `builder(sheetContext)`,
+  // compute `liveTop`/`liveBottom` dynamically so rotations and edge-to-edge
+  // 3-button nav bars preserve accurate safe-area insets even with `useSafeArea: false`.
   final double outerPaddingTop = MediaQuery.paddingOf(context).top;
+  final double outerViewPaddingBottom = MediaQuery.viewPaddingOf(context).bottom;
 
   return showModalBottomSheet<T>(
     context: context,
@@ -69,22 +101,41 @@ Future<T?> showExpandableCommunitySheet<T>({
     elevation: 0,
     builder: (BuildContext sheetContext) {
       final MediaQueryData sheetMedia = MediaQuery.of(sheetContext);
-      final double viewTopLogical =
-          (View.maybeOf(sheetContext)?.viewPadding.top ?? 0.0) /
-              sheetMedia.devicePixelRatio;
+      final FlutterView? view = View.maybeOf(sheetContext);
+      final double viewDpr = (view != null && view.devicePixelRatio > 0)
+          ? view.devicePixelRatio
+          : (sheetMedia.devicePixelRatio > 0
+              ? sheetMedia.devicePixelRatio
+              : 1.0);
+      final double viewTopLogical = (view?.viewPadding.top ?? 0.0) / viewDpr;
+      final double viewBottomLogical =
+          (view?.viewPadding.bottom ?? 0.0) / viewDpr;
       final double liveTop = sheetMedia.viewPadding.top > 0.0
           ? sheetMedia.viewPadding.top
           : (viewTopLogical > 0.0 ? viewTopLogical : outerPaddingTop);
-      if (liveTop <= 0.0 || sheetMedia.padding.top >= liveTop) {
+      final double liveBottom = sheetMedia.viewPadding.bottom > 0.0
+          ? sheetMedia.viewPadding.bottom
+          : (viewBottomLogical > 0.0
+              ? viewBottomLogical
+              : outerViewPaddingBottom);
+      final bool needsTop = liveTop > 0.0 && sheetMedia.padding.top < liveTop;
+      final bool needsBottom =
+          liveBottom > 0.0 && sheetMedia.viewPadding.bottom < liveBottom;
+      if (!needsTop && !needsBottom) {
         return builder(sheetContext);
       }
       return MediaQuery(
         data: sheetMedia.copyWith(
-          padding: sheetMedia.padding.copyWith(top: liveTop),
+          padding: needsTop
+              ? sheetMedia.padding.copyWith(top: liveTop)
+              : sheetMedia.padding,
           viewPadding: sheetMedia.viewPadding.copyWith(
             top: liveTop > sheetMedia.viewPadding.top
                 ? liveTop
                 : sheetMedia.viewPadding.top,
+            bottom: liveBottom > sheetMedia.viewPadding.bottom
+                ? liveBottom
+                : sheetMedia.viewPadding.bottom,
           ),
         ),
         child: builder(sheetContext),
@@ -147,7 +198,7 @@ class RoundedSheetFrame extends StatelessWidget {
   Widget build(BuildContext context) {
     final double screenH = MediaQuery.sizeOf(context).height;
     final double bottomInset = MediaQuery.viewInsetsOf(context).bottom;
-    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+    final double bottomSafe = effectiveBottomSafeInset(context);
     final bool hasHeaderRow =
         headerContent != null || title != null || showCloseButton;
 
@@ -156,7 +207,7 @@ class RoundedSheetFrame extends StatelessWidget {
           16,
           12,
           16,
-          (footer == null ? bottomInset + bottomSafe : 0) + 20,
+          (footer == null ? bottomInset : 0) + 20,
         );
 
     return ClipRRect(
@@ -291,6 +342,11 @@ class RoundedSheetFrame extends StatelessWidget {
                     bottomInset + bottomSafe + 12,
                   ),
                   child: footer,
+                )
+              else if (bottomSafe > 0)
+                SizedBox(
+                  key: const Key('rounded_sheet_bottom_safe_inset'),
+                  height: bottomSafe,
                 ),
             ],
           ),

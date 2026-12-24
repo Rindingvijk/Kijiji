@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart' show FlutterErrorDetails, kIsWeb;
+import 'package:flutter/services.dart' show SystemChrome, SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 
 import 'application/app_runtime_facade.dart';
@@ -25,26 +26,29 @@ class KijijiLaunchSplashApp extends StatelessWidget {
       title: 'Kijiji',
       debugShowCheckedModeBanner: false,
       theme: buildKijijiTheme(),
-      home: Scaffold(
-        key: const Key('kijiji_launch_splash_screen'),
-        backgroundColor: splashYellow,
-        body: Center(
-          child: Image.asset(
-            'assets/branding/kijiji_logo.png',
-            width: 220,
-            fit: BoxFit.contain,
-            semanticLabel: 'Kijiji',
-            errorBuilder: (
-              BuildContext context,
-              Object error,
-              StackTrace? stackTrace,
-            ) =>
-                const Text(
-              'Kijiji',
-              style: TextStyle(
-                fontSize: 32,
-                fontWeight: FontWeight.w800,
-                color: KijijiTokens.inkPrimary,
+      home: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: KijijiTokens.lightSurfaceOverlayStyle,
+        child: Scaffold(
+          key: const Key('kijiji_launch_splash_screen'),
+          backgroundColor: splashYellow,
+          body: Center(
+            child: Image.asset(
+              'assets/branding/kijiji_logo.png',
+              width: 220,
+              fit: BoxFit.contain,
+              semanticLabel: 'Kijiji',
+              errorBuilder: (
+                BuildContext context,
+                Object error,
+                StackTrace? stackTrace,
+              ) =>
+                  const Text(
+                'Kijiji',
+                style: TextStyle(
+                  fontSize: 32,
+                  fontWeight: FontWeight.w800,
+                  color: KijijiTokens.inkPrimary,
+                ),
               ),
             ),
           ),
@@ -78,8 +82,10 @@ class KijijiRuntimeErrorApp extends StatelessWidget {
       title: 'Kijiji',
       debugShowCheckedModeBanner: false,
       theme: buildKijijiTheme(),
-      home: Scaffold(
-        key: const Key('runtime_bootstrap_error_screen'),
+      home: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: KijijiTokens.lightSurfaceOverlayStyle,
+        child: Scaffold(
+          key: const Key('runtime_bootstrap_error_screen'),
         backgroundColor: KijijiTokens.surfacePaper,
         body: SafeArea(
           child: Center(
@@ -174,6 +180,7 @@ class KijijiRuntimeErrorApp extends StatelessWidget {
           ),
         ),
       ),
+      ),
     );
   }
 }
@@ -230,9 +237,12 @@ Widget buildRootAppForUri(
       title: 'Kijiji',
       debugShowCheckedModeBanner: false,
       theme: buildKijijiTheme(),
-      home: KijijiLockedSessionScreen(
-        onUnlockWithPin: onUnlockWithPin,
-        screenSecurity: screenSecurityController,
+      home: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: KijijiTokens.darkHeaderOverlayStyle,
+        child: KijijiLockedSessionScreen(
+          onUnlockWithPin: onUnlockWithPin,
+          screenSecurity: screenSecurityController,
+        ),
       ),
     );
   } else if (bootstrapResult != null) {
@@ -250,10 +260,13 @@ Widget buildRootAppForUri(
         title: 'Kijiji',
         debugShowCheckedModeBanner: false,
         theme: buildKijijiTheme(),
-        home: KijijiOnboardingFlow(
-          facade: bootstrapResult.facade!,
-          onOnboardingComplete: onOnboardingComplete ?? () {},
-          screenSecurity: screenSecurityController,
+        home: AnnotatedRegion<SystemUiOverlayStyle>(
+          value: KijijiTokens.darkHeaderOverlayStyle,
+          child: KijijiOnboardingFlow(
+            facade: bootstrapResult.facade!,
+            onOnboardingComplete: onOnboardingComplete ?? () {},
+            screenSecurity: screenSecurityController,
+          ),
         ),
       );
     } else {
@@ -606,6 +619,7 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setSystemUIOverlayStyle(KijijiTokens.darkHeaderOverlayStyle);
   ErrorWidget.builder = (FlutterErrorDetails details) {
     return const ColoredBox(
       color: Color(0xFFFBF9F5),

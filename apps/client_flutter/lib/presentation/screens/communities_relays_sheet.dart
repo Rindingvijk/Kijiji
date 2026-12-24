@@ -11,11 +11,13 @@
 import 'dart:convert' show utf8;
 import 'dart:typed_data' show Uint8List;
 
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/rounded_sheet.dart' show effectiveBottomSafeInset;
 import '../widgets/stift_icon.dart';
 
 /// Opens the full-screen [CommunityRelaysPage] via `Navigator.push`.
@@ -347,7 +349,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
       setState(() {
         _syncingNow = false;
         _relayBanner =
-            'Synced (${res.pulledCommunityEvents} community, ${res.flushedOutboxCount} queued sent).';
+            'Synced (${res.pulledCommunityEvents} community, ${res.pulledPublicEvents} international, ${res.flushedOutboxCount} queued sent).';
         _relayTraceId = null;
         _relayIsError = false;
       });
@@ -469,89 +471,92 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
   Widget build(BuildContext context) {
     final CommunitySummaryModel active = widget.facade.loadActiveCommunity();
     final List<String> publicRelays = widget.facade.loadPublicRelays();
+    final double bottomSafe = effectiveBottomSafeInset(context);
 
-    return Scaffold(
-      key: const Key('community_relays_page'),
-      backgroundColor: KijijiTokens.surfaceEspresso,
-      resizeToAvoidBottomInset: true,
-      body: Column(
-        children: <Widget>[
-          // Deep Espresso Top Bar
-          SafeArea(
-            bottom: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(8, 8, 16, 12),
-              child: Row(
-                children: <Widget>[
-                  SizedBox(
-                    width: 44,
-                    height: 44,
-                    child: IconButton(
-                      key: const Key('communities_sheet_close_btn'),
-                      tooltip: 'Back',
-                      icon: const KijijiStiftIcon(
-                        StiftIconId.arrowLeft,
-                        color: Color(0xFFFFFFFF),
-                      ),
-                      onPressed: () => Navigator.of(context).pop(),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  const Expanded(
-                    child: Text(
-                      'Community & Relays',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
-                        color: Color(0xFFFFFFFF),
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: KijijiTokens.darkHeaderOverlayStyle,
+      child: Scaffold(
+        key: const Key('community_relays_page'),
+        backgroundColor: KijijiTokens.surfaceEspresso,
+        resizeToAvoidBottomInset: true,
+        body: Column(
+          children: <Widget>[
+            // Deep Espresso Top Bar
+            SafeArea(
+              bottom: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(8, 8, 16, 12),
+                child: Row(
+                  children: <Widget>[
+                    SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: IconButton(
+                        key: const Key('communities_sheet_close_btn'),
+                        tooltip: 'Back',
+                        icon: const KijijiStiftIcon(
+                          StiftIconId.arrowLeft,
+                          color: Color(0xFFFFFFFF),
+                        ),
+                        onPressed: () => Navigator.of(context).pop(),
                       ),
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 4),
+                    const Expanded(
+                      child: Text(
+                        'Community & Relays',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFFFFFFFF),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
 
-          // Rounded 28px Warm Paper Body Sheet
-          Expanded(
-            child: ClipRRect(
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(KijijiTokens.sheetTopRadius),
-              ),
-              child: ColoredBox(
-                color: KijijiTokens.surfacePaper,
-                child: SingleChildScrollView(
-                  key: const Key('communities_relays_sheet'),
-                  keyboardDismissBehavior:
-                      ScrollViewKeyboardDismissBehavior.onDrag,
-                  padding: EdgeInsets.fromLTRB(
-                    16,
-                    16,
-                    16,
-                    MediaQuery.viewPaddingOf(context).bottom + 36,
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      // Card 1: My Community (1 Active Community!)
-                      _buildMyCommunityCard(active),
-                      const SizedBox(height: 12),
+            // Rounded 28px Warm Paper Body Sheet
+            Expanded(
+              child: ClipRRect(
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(KijijiTokens.sheetTopRadius),
+                ),
+                child: ColoredBox(
+                  color: KijijiTokens.surfacePaper,
+                  child: Padding(
+                    key: const Key('community_relays_bottom_safe_inset'),
+                    padding: EdgeInsets.only(bottom: bottomSafe),
+                    child: SingleChildScrollView(
+                      key: const Key('communities_relays_sheet'),
+                      keyboardDismissBehavior:
+                          ScrollViewKeyboardDismissBehavior.onDrag,
+                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 36),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          // Card 1: My Community (1 Active Community!)
+                          _buildMyCommunityCard(active),
+                          const SizedBox(height: 12),
 
-                      // Card 2: Switch Community
-                      _buildSwitchCommunityCard(),
-                      const SizedBox(height: 12),
+                          // Card 2: Switch Community
+                          _buildSwitchCommunityCard(),
+                          const SizedBox(height: 12),
 
-                      // Card 3: Relays & Sync
-                      _buildRelaysSyncCard(active, publicRelays),
-                    ],
+                          // Card 3: Relays & Sync
+                          _buildRelaysSyncCard(active, publicRelays),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -1213,7 +1218,9 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             child: OutlinedButton.icon(
               key: const Key('communities_sync_now_btn'),
               onPressed: (_syncingNow ||
-                      (_useLiveMode && active.relayUrl.trim().isEmpty))
+                      (_useLiveMode &&
+                          active.relayUrl.trim().isEmpty &&
+                          publicRelays.isEmpty))
                   ? null
                   : () => _syncNow().ignore(),
               style: OutlinedButton.styleFrom(

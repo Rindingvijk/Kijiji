@@ -47,6 +47,7 @@ class TownsquareTabBody extends StatelessWidget {
     this.nowUnix = 1700000300,
     this.isFollowingPubkey,
     this.onShowAllInternational,
+    this.onRefreshFeed,
     this.privateDms = const <PrivateDmMessage>[],
     this.onOpenProfile,
     this.onReportPost,
@@ -90,6 +91,7 @@ class TownsquareTabBody extends StatelessWidget {
   final int nowUnix;
   final bool Function(String pubkey)? isFollowingPubkey;
   final VoidCallback? onShowAllInternational;
+  final VoidCallback? onRefreshFeed;
   final List<PrivateDmMessage> privateDms;
   final ValueChanged<String>? onOpenProfile;
   final ValueChanged<TownsquarePostItem>? onReportPost;
@@ -843,31 +845,62 @@ class TownsquareTabBody extends StatelessWidget {
       final bool isIntlFollowingEmpty =
           scope == TownsquareScope.international &&
               internationalFilter == InternationalFilter.following;
+      final bool isAllFilter = (scope == TownsquareScope.community &&
+              filter == TownsquareFilter.all) ||
+          (scope == TownsquareScope.international &&
+              internationalFilter == InternationalFilter.all);
+      final VoidCallback fallbackShowAll =
+          scope == TownsquareScope.international
+              ? (onShowAllInternational ?? onBackToCommunity)
+              : onBackToCommunity;
+      final String emptyTitle;
+      final String emptySubtitle;
+      final String emptyCtaLabel;
+      final VoidCallback emptyOnPressed;
+      if (hasQuery) {
+        emptyTitle = 'No matching posts found';
+        emptySubtitle = 'Try a different keyword or #hashtag.';
+        emptyCtaLabel = 'Clear Search';
+        emptyOnPressed = onClearSearch ?? onBackToCommunity;
+      } else if (isSavedFilter) {
+        emptyTitle = 'No saved posts yet';
+        emptySubtitle =
+            'Tap the bookmark icon on any post to keep it handy here.';
+        emptyCtaLabel = 'Show All Posts';
+        emptyOnPressed = fallbackShowAll;
+      } else if (isIntlFollowingEmpty) {
+        emptyTitle = 'No posts from people you follow yet';
+        emptySubtitle =
+            'Follow neighbors or educators to see their public international updates here.';
+        emptyCtaLabel = 'Show All Posts';
+        emptyOnPressed = fallbackShowAll;
+      } else if (isAllFilter) {
+        emptyTitle = scope == TownsquareScope.international
+            ? 'No international posts yet'
+            : 'No community posts yet';
+        emptySubtitle = scope == TownsquareScope.international
+            ? 'Tap Refresh to load public Nostr updates from your relays.'
+            : (isActiveMemberTourist
+                ? 'Tap Refresh to check for community announcements and updates.'
+                : 'Tap Refresh or + to share the first update with neighbors.');
+        emptyCtaLabel = 'Refresh';
+        emptyOnPressed = onRefreshFeed ?? fallbackShowAll;
+      } else {
+        emptyTitle = 'Nothing in this filter yet';
+        emptySubtitle =
+            'Switch back to All posts or share an update with neighbors.';
+        emptyCtaLabel = 'Show All Posts';
+        emptyOnPressed = fallbackShowAll;
+      }
       return Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.only(bottom: 100),
           child: EmptyStateStickerView(
             assetPath: 'assets/stickers/townsquare_empty.png',
-            title: hasQuery
-                ? 'No matching posts found'
-                : (isSavedFilter
-                    ? 'No saved posts yet'
-                    : (isIntlFollowingEmpty
-                        ? 'No posts from people you follow yet'
-                        : 'Nothing in this filter yet')),
-            subtitle: hasQuery
-                ? 'Try a different keyword or #hashtag.'
-                : (isSavedFilter
-                    ? 'Tap the bookmark icon on any post to keep it handy here.'
-                    : (isIntlFollowingEmpty
-                        ? 'Follow neighbors or educators to see their public international updates here.'
-                        : 'Switch back to All posts or share an update with neighbors.')),
-            ctaLabel: hasQuery ? 'Clear Search' : 'Show All Posts',
-            onCtaPressed: hasQuery
-                ? (onClearSearch ?? onBackToCommunity)
-                : (scope == TownsquareScope.international
-                    ? (onShowAllInternational ?? onBackToCommunity)
-                    : onBackToCommunity),
+            title: emptyTitle,
+            subtitle: emptySubtitle,
+            ctaLabel: emptyCtaLabel,
+            onCtaPressed: emptyOnPressed,
           ),
         ),
       );

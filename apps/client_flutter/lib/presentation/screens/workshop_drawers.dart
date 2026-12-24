@@ -12,6 +12,7 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../application/screen_security_controller.dart';
 import '../theme.dart';
 import '../widgets/qr_code_view.dart';
 import '../widgets/rounded_sheet.dart';
@@ -20,13 +21,16 @@ import '../widgets/stift_icon.dart';
 Future<void> showWorkshopNeighborInviteSheet({
   required BuildContext context,
   required AppRuntimeFacade facade,
+  ScreenSecurityController? screenSecurity,
 }) {
-  return showModalBottomSheet<void>(
+  final ScreenSecurityController? resolvedSecurity =
+      screenSecurity ?? ScreenSecurityScope.readOf(context);
+  return showExpandableCommunitySheet<void>(
     context: context,
-    isScrollControlled: true,
-    useSafeArea: false,
-    backgroundColor: Colors.transparent,
-    builder: (BuildContext _) => WorkshopNeighborInviteSheet(facade: facade),
+    builder: (BuildContext _) => WorkshopNeighborInviteSheet(
+      facade: facade,
+      screenSecurity: resolvedSecurity,
+    ),
   );
 }
 
@@ -34,9 +38,11 @@ class WorkshopNeighborInviteSheet extends StatefulWidget {
   const WorkshopNeighborInviteSheet({
     super.key,
     required this.facade,
+    this.screenSecurity,
   });
 
   final AppRuntimeFacade facade;
+  final ScreenSecurityController? screenSecurity;
 
   @override
   State<WorkshopNeighborInviteSheet> createState() =>
@@ -52,15 +58,57 @@ class _WorkshopNeighborInviteSheetState
   int _secondsRemaining = 0;
   Timer? _countdownTimer;
   double _sheetExtent = _kInitialExtent;
+  ScreenSecurityController? _activeScreenSecurity;
+  bool _securityLockHeld = false;
+
+  ScreenSecurityController _resolveScreenSecurity() =>
+      widget.screenSecurity ??
+      ScreenSecurityScope.readOf(context) ??
+      ScreenSecurityController.shared;
+
+  void _acquireSecurityLock() {
+    if (_securityLockHeld) return;
+    _activeScreenSecurity = _resolveScreenSecurity();
+    _securityLockHeld = true;
+    _activeScreenSecurity!.acquireSensitiveLock().ignore();
+  }
+
+  void _releaseSecurityLock() {
+    if (!_securityLockHeld) return;
+    _securityLockHeld = false;
+    final ScreenSecurityController? controller = _activeScreenSecurity;
+    _activeScreenSecurity = null;
+    controller?.releaseSensitiveLock().ignore();
+  }
 
   @override
   void initState() {
     super.initState();
+    _acquireSecurityLock();
     _generateInvite();
   }
 
   @override
+  void didUpdateWidget(covariant WorkshopNeighborInviteSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.screenSecurity, widget.screenSecurity)) {
+      final ScreenSecurityController nextController = _resolveScreenSecurity();
+      if (identical(nextController, _activeScreenSecurity) &&
+          _securityLockHeld) {
+        return;
+      }
+      final ScreenSecurityController? previousController =
+          _securityLockHeld ? _activeScreenSecurity : null;
+      _activeScreenSecurity = nextController;
+      _securityLockHeld = true;
+      nextController.acquireSensitiveLock().ignore();
+      previousController?.releaseSensitiveLock().ignore();
+    }
+  }
+
+  @override
   void dispose() {
+    _releaseSecurityLock();
     _countdownTimer?.cancel();
     super.dispose();
   }
@@ -100,12 +148,13 @@ class _WorkshopNeighborInviteSheetState
     final double padTop = MediaQuery.paddingOf(context).top;
     final double viewPadTop = MediaQuery.viewPaddingOf(context).top;
     final double topSafe = viewPadTop > padTop ? viewPadTop : padTop;
-    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+    final double bottomSafe = effectiveBottomSafeInset(context);
 
     return DraggableScrollableSheet(
       initialChildSize: _kInitialExtent,
       minChildSize: 0.55,
       maxChildSize: _kMaxExtent,
+      expand: false,
       snap: true,
       snapSizes: const <double>[_kInitialExtent, _kMaxExtent],
       builder: (BuildContext context, ScrollController scrollController) {
@@ -124,8 +173,12 @@ class _WorkshopNeighborInviteSheetState
                 top: Radius.circular(topRadius),
               ),
             ),
-            child: Column(
-              children: <Widget>[
+            child: ClipRRect(
+              borderRadius: BorderRadius.vertical(
+                top: Radius.circular(topRadius),
+              ),
+              child: Column(
+                children: <Widget>[
                 SizedBox(height: topSafe * expandProgress + 8),
                 Container(
                   width: 38,
@@ -199,7 +252,7 @@ class _WorkshopNeighborInviteSheetState
                 Expanded(
                   child: ListView(
                     controller: scrollController,
-                    padding: EdgeInsets.fromLTRB(16, 6, 16, bottomSafe + 20),
+                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 20),
                     children: <Widget>[
                       if (inv != null && !inv.success) ...<Widget>[
                         Container(
@@ -377,7 +430,13 @@ class _WorkshopNeighborInviteSheetState
                     ],
                   ),
                 ),
+                if (bottomSafe > 0)
+                  SizedBox(
+                    key: const Key('workshop_invite_bottom_safe_inset'),
+                    height: bottomSafe,
+                  ),
               ],
+            ),
             ),
           ),
         );
@@ -391,11 +450,8 @@ Future<void> showWorkshopCommunityInfoSheet({
   required WorkshopCommunityInfo communityInfo,
   required ValueChanged<String> onMessageSteward,
 }) {
-  return showModalBottomSheet<void>(
+  return showExpandableCommunitySheet<void>(
     context: context,
-    isScrollControlled: true,
-    useSafeArea: false,
-    backgroundColor: Colors.transparent,
     builder: (BuildContext _) {
       return WorkshopCommunityInfoSheet(
         communityInfo: communityInfo,
@@ -465,12 +521,13 @@ class _WorkshopCommunityInfoSheetState
     final double padTop = MediaQuery.paddingOf(context).top;
     final double viewPadTop = MediaQuery.viewPaddingOf(context).top;
     final double topSafe = viewPadTop > padTop ? viewPadTop : padTop;
-    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+    final double bottomSafe = effectiveBottomSafeInset(context);
 
     return DraggableScrollableSheet(
       initialChildSize: _kInitialExtent,
       minChildSize: 0.55,
       maxChildSize: _kMaxExtent,
+      expand: false,
       snap: true,
       snapSizes: const <double>[_kInitialExtent, _kMaxExtent],
       builder: (BuildContext context, ScrollController scrollController) {
@@ -489,8 +546,12 @@ class _WorkshopCommunityInfoSheetState
                 top: Radius.circular(topRadius),
               ),
             ),
-            child: Column(
-              children: <Widget>[
+            child: ClipRRect(
+              borderRadius: BorderRadius.vertical(
+                top: Radius.circular(topRadius),
+              ),
+              child: Column(
+                children: <Widget>[
                 SizedBox(height: topSafe * expandProgress + 8),
                 Container(
                   width: 38,
@@ -563,7 +624,7 @@ class _WorkshopCommunityInfoSheetState
                 Expanded(
                   child: ListView(
                     controller: scrollController,
-                    padding: EdgeInsets.fromLTRB(16, 4, 16, bottomSafe + 20),
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
                     children: <Widget>[
                       if (info.marketDays.isNotEmpty) ...<Widget>[
                         Container(
@@ -810,7 +871,13 @@ class _WorkshopCommunityInfoSheetState
                     ],
                   ),
                 ),
+                if (bottomSafe > 0)
+                  SizedBox(
+                    key: const Key('workshop_info_bottom_safe_inset'),
+                    height: bottomSafe,
+                  ),
               ],
+            ),
             ),
           ),
         );

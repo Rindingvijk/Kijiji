@@ -10,7 +10,8 @@ import 'dart:typed_data' show Uint8List;
 
 import 'package:cupertino_ui/cupertino_ui.dart'
     show GlobalCupertinoLocalizations;
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, SystemUiOverlayStyle;
 import 'package:flutter_localizations/flutter_localizations.dart'
     show GlobalWidgetsLocalizations;
 import 'package:material_ui/material_ui.dart';
@@ -131,6 +132,15 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   void _selectTownsquareScope(TownsquareScope scope) {
     setState(() => _townsquareScope = scope);
     _syncSensitiveTabSecurityLock();
+    if (scope == TownsquareScope.international &&
+        widget.facade.isLiveNetworkEnabled &&
+        widget.initialConnectivity != ConnectivityState.offline &&
+        !_isSyncing &&
+        widget.facade
+            .loadTownsquareFeed(scope: TownsquareScope.international)
+            .isEmpty) {
+      _handleSyncRefresh().ignore();
+    }
   }
 
   @override
@@ -149,16 +159,31 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     _syncSensitiveTabSecurityLock();
   }
 
+  bool _hasSyncableLiveRelay(String activeRelayUrl) {
+    final String trimmedRelay = activeRelayUrl.trim();
+    final bool hasLiveRelay = trimmedRelay.isNotEmpty &&
+        !AppRuntimeFacade.isPlaceholderRelayUrl(trimmedRelay);
+    final bool isExplicitPlaceholderRelay =
+        trimmedRelay.isNotEmpty &&
+        AppRuntimeFacade.isPlaceholderRelayUrl(trimmedRelay);
+    final bool hasLivePublicRelays =
+        !isExplicitPlaceholderRelay &&
+        widget.facade.loadPublicRelays().any(
+          (String r) =>
+              r.trim().isNotEmpty &&
+              !AppRuntimeFacade.isPlaceholderRelayUrl(r),
+        );
+    return hasLiveRelay || hasLivePublicRelays;
+  }
+
   Future<void> _loadInitialSyncStatus() async {
     try {
       final SyncStatusDto status = await widget.facade.querySyncStatus();
       if (!mounted) return;
       setState(() => _syncStatus = status);
-      final bool hasLiveRelay = status.activeRelayUrl.trim().isNotEmpty &&
-          !AppRuntimeFacade.isPlaceholderRelayUrl(status.activeRelayUrl);
       if (widget.facade.isLiveNetworkEnabled &&
           widget.initialConnectivity != ConnectivityState.offline &&
-          hasLiveRelay) {
+          _hasSyncableLiveRelay(status.activeRelayUrl)) {
         _handleSyncRefresh().ignore();
       }
     } on Object {
@@ -176,8 +201,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         (_syncStatus?.activeRelayUrl ?? '').trim().isNotEmpty
             ? _syncStatus!.activeRelayUrl
             : widget.facade.loadActiveCommunity().relayUrl;
-    if (activeRelay.trim().isEmpty ||
-        AppRuntimeFacade.isPlaceholderRelayUrl(activeRelay)) {
+    if (!_hasSyncableLiveRelay(activeRelay)) {
       return;
     }
     if (_isSyncing) {
@@ -230,14 +254,18 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             revokedOrClosed: false,
             isLiveNetworkEnabled: false,
           );
-      final bool revoked = err.errorCode == 'RELAY_MEMBERSHIP_DENIED' ||
-          err.errorCode == 'RELAY_CHANNEL_ACL_DENIED';
+      final bool hasJoinedRelay = base.activeRelayUrl.trim().isNotEmpty;
+      final bool revoked = hasJoinedRelay &&
+          (err.errorCode == 'RELAY_MEMBERSHIP_DENIED' ||
+              err.errorCode == 'RELAY_CHANNEL_ACL_DENIED');
       setState(() {
         _syncStatus = base.copyWith(
           connectivity: revoked
               ? SyncConnectivityState.disconnected
               : SyncConnectivityState.offline,
-          revokedOrClosed: revoked ? true : base.revokedOrClosed,
+          revokedOrClosed: revoked
+              ? true
+              : (hasJoinedRelay ? base.revokedOrClosed : false),
           lastErrorCode: err.errorCode,
         );
         _isSyncing = false;
@@ -326,6 +354,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         final bool isShopWalletHeader = _activeTab == AppTab.wallet &&
             snapshot.hasShopVault &&
             snapshot.activeWalletSlot == ProfileSlot.shop;
+        final double systemNavBarBottom =
+            isDesktop ? 0.0 : effectiveBottomSafeInset(context);
         final Widget mainColumn = ColoredBox(
           color: isShopWalletHeader
               ? KijijiTokens.surfaceSunGold
@@ -353,7 +383,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   ),
                   child: ColoredBox(
                     color: KijijiTokens.surfacePaper,
-                    child: _buildBodyContent(context, snapshot),
+                    child: Padding(
+                      key: const Key('app_shell_body_nav_safe_inset'),
+                      padding: EdgeInsets.only(bottom: systemNavBarBottom),
+                      child: _buildBodyContent(context, snapshot),
+                    ),
                   ),
                 ),
               ),
@@ -361,56 +395,61 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           ),
         );
 
-        return Scaffold(
-          backgroundColor: KijijiTokens.surfacePaper,
-          extendBody: !isDesktop,
-          body: isDesktop
-              ? Row(
-                  children: <Widget>[
-                    DesktopMasterSidebar(
-                      activeTab: _activeTab,
-                      language: _language,
-                      communityShortName: snapshot.communityShortName,
-                      onSelectTab: _selectTab,
-                    ),
-                    Expanded(child: mainColumn),
-                  ],
-                )
-              : mainColumn,
-          floatingActionButton: showFab
-              ? FloatingActionButton(
-                  key: const Key('primary_add_fab'),
-                  backgroundColor: KijijiTokens.accentBitcoin,
-                  foregroundColor: KijijiTokens.surfaceEspresso,
-                  elevation: 4,
-                  shape: const CircleBorder(),
-                  tooltip: _activeTab == AppTab.market
-                      ? 'Add Listing'
-                      : (_townsquareScope == TownsquareScope.dms
-                            ? 'New Chat'
-                            : 'New Post'),
-                  onPressed: () {
-                    if (_activeTab == AppTab.market) {
-                      _openMarketAddProductSheet(context, snapshot);
-                    } else if (_activeTab == AppTab.townsquare) {
-                      if (_townsquareScope == TownsquareScope.dms) {
-                        _openChatsNewActionSheet(context);
-                      } else {
-                        _openTownsquareComposeSheet(context, snapshot);
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: isShopWalletHeader
+              ? KijijiTokens.lightSurfaceOverlayStyle
+              : KijijiTokens.darkHeaderOverlayStyle,
+          child: Scaffold(
+            backgroundColor: KijijiTokens.surfacePaper,
+            extendBody: !isDesktop,
+            body: isDesktop
+                ? Row(
+                    children: <Widget>[
+                      DesktopMasterSidebar(
+                        activeTab: _activeTab,
+                        language: _language,
+                        communityShortName: snapshot.communityShortName,
+                        onSelectTab: _selectTab,
+                      ),
+                      Expanded(child: mainColumn),
+                    ],
+                  )
+                : mainColumn,
+            floatingActionButton: showFab
+                ? FloatingActionButton(
+                    key: const Key('primary_add_fab'),
+                    backgroundColor: KijijiTokens.accentBitcoin,
+                    foregroundColor: KijijiTokens.surfaceEspresso,
+                    elevation: 4,
+                    shape: const CircleBorder(),
+                    tooltip: _activeTab == AppTab.market
+                        ? 'Add Listing'
+                        : (_townsquareScope == TownsquareScope.dms
+                              ? 'New Chat'
+                              : 'New Post'),
+                    onPressed: () {
+                      if (_activeTab == AppTab.market) {
+                        _openMarketAddProductSheet(context, snapshot);
+                      } else if (_activeTab == AppTab.townsquare) {
+                        if (_townsquareScope == TownsquareScope.dms) {
+                          _openChatsNewActionSheet(context);
+                        } else {
+                          _openTownsquareComposeSheet(context, snapshot);
+                        }
                       }
-                    }
-                  },
-                  child: const KijijiStiftIcon(StiftIconId.plus, size: 26),
-                )
-              : null,
-          bottomNavigationBar: isDesktop
-              ? null
-              : FloatingCappuccinoDock(
-                  activeTab: _activeTab,
-                  language: _language,
-                  showLabels: _showDockLabels,
-                  onSelectTab: _selectTab,
-                ),
+                    },
+                    child: const KijijiStiftIcon(StiftIconId.plus, size: 26),
+                  )
+                : null,
+            bottomNavigationBar: isDesktop
+                ? null
+                : FloatingCappuccinoDock(
+                    activeTab: _activeTab,
+                    language: _language,
+                    showLabels: _showDockLabels,
+                    onSelectTab: _selectTab,
+                  ),
+          ),
         );
       },
     );
@@ -1866,6 +1905,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             onShowAllInternational: () => setState(
               () => _internationalFilter = InternationalFilter.all,
             ),
+            onRefreshFeed: () => _handleSyncRefresh().ignore(),
             privateDms: _townsquareScope == TownsquareScope.dms
                 ? widget.facade.loadPrivateDms()
                 : const <PrivateDmMessage>[],
@@ -3627,8 +3667,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   Widget _buildWebOnboardingGate() {
     final List<DirectoryCard7Fields> cards =
         widget.facade.loadPublicDirectory();
-    return Scaffold(
-      key: const Key('web_oq_exp_04_gate'),
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: KijijiTokens.darkHeaderOverlayStyle,
+      child: Scaffold(
+        key: const Key('web_oq_exp_04_gate'),
       backgroundColor: KijijiTokens.surfaceEspresso,
       body: Column(
         children: <Widget>[
@@ -3816,6 +3858,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             ),
           ),
         ],
+      ),
       ),
     );
   }

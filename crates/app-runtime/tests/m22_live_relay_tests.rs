@@ -26,13 +26,13 @@ use app_runtime::{
         MEDIA_STAGING_DIR_NAME,
     },
     outbox::{
-        compute_clamped_next_cursor, OutboxEntry, OutboxStore, MAX_OUTBOX_EVENTS,
-        MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS,
+        compute_clamped_next_cursor, OutboxEntry, OutboxStore, PersistedPublicRelays,
+        MAX_OUTBOX_EVENTS, MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS,
     },
     AppRuntime, FetchBlossomImageResponseDto, FlushOutboxResponseDto, JoinCommunityLiveResponseDto,
-    LiveNetworkTransport, Nip11PreviewResponseDto, RedactedInviteCode, RedactedMskHex,
-    RuntimeCommand, RuntimeCommandResponse, SyncActiveCommunityResponseDto, SyncConnectivity,
-    SyncStatusDto, UploadBlossomImageResponseDto,
+    LiveNetworkTransport, Nip11PreviewResponseDto, PublicRelaysResponseDto, RedactedInviteCode,
+    RedactedMskHex, RuntimeCommand, RuntimeCommandResponse, SyncActiveCommunityResponseDto,
+    SyncConnectivity, SyncStatusDto, UploadBlossomImageResponseDto,
 };
 use axum::{http::StatusCode, routing::get, Router};
 use core_custody::SeparatedKeyVault;
@@ -225,6 +225,14 @@ impl LoopbackLiveTransport {
             .unwrap()
             .ws_host_to_addr
             .insert(host.to_ascii_lowercase(), addr);
+    }
+
+    fn unbind_ws_host(&self, host: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .ws_host_to_addr
+            .remove(&host.to_ascii_lowercase());
     }
 
     fn bind_public_ws_host(&self, host: &str, addr: SocketAddr) {
@@ -2494,6 +2502,1233 @@ fn neg_m22_08_dual_stage_redaction_scrubs_auth_json_invite_json_kind24242_and_ch
         otel_yaml.contains("|blossom_auth|kind_22242|kind_27235|kind_24242|"),
         "Stage-2 delete_matching_keys must drop blossom_auth & kind_24242 keys!"
     );
+}
+
+// =========================================================================
+// Decoupled Best-Effort Public International Sync & Fail-Closed Revocation Regression Suite
+// =========================================================================
+
+async fn spawn_mock_public_international_relay(
+    events: Vec<NostrEventEnvelope>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let events_arc = Arc::new(events);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let evs = Arc::clone(&events_arc);
+            tokio::spawn(async move {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                    if let Some(Ok(WsMessage::Text(req_txt))) = ws.next().await {
+                        if let Ok(v) = serde_json::from_str::<Vec<Value>>(&req_txt) {
+                            if let Some(sub_id) = v.get(1).and_then(Value::as_str) {
+                                for ev in evs.iter() {
+                                    let _ = ws
+                                        .send(WsMessage::Text(
+                                            serde_json::json!(["EVENT", sub_id, ev])
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                }
+                                let _ = ws
+                                    .send(WsMessage::Text(
+                                        serde_json::json!(["EOSE", sub_id]).to_string().into(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (addr, handle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decoupled_public_international_sync_succeeds_when_private_community_relay_offline() {
+    let clock = Arc::new(VirtualClock::new(1_700_950_000));
+    let rng = Arc::new(SeededDeterministicRng::new(2211));
+    let sandbox = M22TestSandbox::new("decoupled-offline-pub");
+
+    let pub_author = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-pub-auth").unwrap();
+    let pub_valid_note = pub_author
+        .sign_nostr_event(
+            clock.now_unix(),
+            1,
+            vec![],
+            "International note while private relay is offline".to_string(),
+            "t-pub-note",
+        )
+        .unwrap();
+    let pub_leaked_nip70 = pub_author
+        .sign_nostr_event(
+            clock.now_unix(),
+            1,
+            vec![vec!["-".to_string()]],
+            "Leaked protected note must still be dropped".to_string(),
+            "t-pub-nip70",
+        )
+        .unwrap();
+
+    let (pub_addr, pub_srv) =
+        spawn_mock_public_international_relay(vec![pub_valid_note.clone(), pub_leaked_nip70]).await;
+
+    let transport = Arc::new(LoopbackLiveTransport::new());
+    // Intentionally leave private `kilifi.circular.example` UNBOUND so it fails with `RelayUnreachable`!
+    transport.bind_public_ws_host("global.offline-test.example", pub_addr);
+
+    run_outside_tokio(|| {
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.root_str(),
+                    db_path: sandbox.db_path_str(),
+                    master_storage_key_hex: RedactedMskHex::from("61".repeat(32)),
+                },
+                "t-cfg"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let _ = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-prov")
+            .unwrap();
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::JoinCommunityWithInvite {
+                    relay_url: "wss://kilifi.circular.example".to_string(),
+                    invite_code: app_runtime::DEFAULT_KILIFI_INVITE_CODE.to_string(),
+                },
+                "t-join"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        rt.configure_public_relays(
+            vec!["wss://global.offline-test.example".to_string()],
+            "t-pub-cfg",
+        )
+        .unwrap();
+
+        // Queue a private LocalCommunity post in outbox to prove `flush_outbox_first: true` neither
+        // aborts public International pull nor leaks private frames to public relays!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::PublishTownsquarePost {
+                    scope: RelayScope::LocalCommunity,
+                    channel_h: "general".to_string(),
+                    content: "Private note queued while community relay is unreachable".to_string(),
+                    discount_percent: None,
+                    origin_scope: None,
+                    post_kind: None,
+                    author_slot: None,
+                    image_refs: Vec::new(),
+                    linked_listing_id: None,
+                    discount_expires_at_unix: None,
+                    event_title: None,
+                    event_start_unix: None,
+                    event_location_label: None,
+                    pin_announcement: false,
+                    reply_to_post_id: None,
+                    reply_to_author_pubkey: None,
+                },
+                "t-local-outbox"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert_eq!(rt.query_outbox_snapshot().entries.len(), 1);
+
+        let synced: SyncActiveCommunityResponseDto = match rt.execute_command(
+            RuntimeCommand::SyncActiveCommunity {
+                include_public_international: true,
+                flush_outbox_first: true,
+            },
+            "t-sync-decoupled",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected decoupled Ok sync when public relay online, got {other:?}"),
+        };
+
+        assert_eq!(synced.pulled_community_events, 0);
+        assert_eq!(synced.pulled_public_events, 1);
+        assert_eq!(synced.flushed_outbox_count, 0);
+        assert_eq!(synced.status.connectivity, SyncConnectivity::Offline);
+        assert_eq!(
+            synced.status.last_error_code.as_deref(),
+            Some(ErrorCode::RelayUnreachable.as_str())
+        );
+        assert!(!synced.status.revoked_or_closed);
+        assert_eq!(synced.status.pending_outbox_count, 1);
+
+        let pub_feed = rt.query_townsquare_feed(RelayScope::PublicInternational);
+        assert_eq!(pub_feed.len(), 1);
+        assert_eq!(pub_feed[0].id, pub_valid_note.id);
+        assert_eq!(
+            rt.query_sync_cursors()
+                .get("wss://global.offline-test.example")
+                .copied(),
+            Some(clock.now_unix())
+        );
+        assert!(
+            !rt.query_sync_cursors()
+                .contains_key("wss://kilifi.circular.example"),
+            "offline community relay cursor must not advance"
+        );
+        assert_eq!(
+            transport.public_publishes(),
+            0,
+            "ZERO private outbox frames may leak to public International relays"
+        );
+
+        let status: SyncStatusDto = match rt.execute_command(RuntimeCommand::QuerySyncStatus, "t-st")
+        {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected QuerySyncStatus Ok, got {other:?}"),
+        };
+        assert_eq!(status.connectivity, SyncConnectivity::Offline);
+        assert_eq!(
+            status.last_error_code.as_deref(),
+            Some(ErrorCode::RelayUnreachable.as_str())
+        );
+    });
+
+    pub_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_community_relay_offline_still_errors_when_public_international_disabled() {
+    let clock = Arc::new(VirtualClock::new(1_700_951_000));
+    let rng = Arc::new(SeededDeterministicRng::new(2212));
+
+    let pub_author = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-pub-auth").unwrap();
+    let pub_note = pub_author
+        .sign_nostr_event(
+            clock.now_unix(),
+            1,
+            vec![],
+            "Should not be pulled when include_public_international=false".to_string(),
+            "t-pub-note",
+        )
+        .unwrap();
+    let (pub_addr, pub_srv) = spawn_mock_public_international_relay(vec![pub_note]).await;
+
+    let transport = Arc::new(LoopbackLiveTransport::new());
+    // Private community relay intentionally unbound (`RelayUnreachable`); public relay IS online.
+    transport.bind_public_ws_host("global.disabled-test.example", pub_addr);
+
+    run_outside_tokio(|| {
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        let _ = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-prov")
+            .unwrap();
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::JoinCommunityWithInvite {
+                    relay_url: "wss://kilifi.circular.example".to_string(),
+                    invite_code: app_runtime::DEFAULT_KILIFI_INVITE_CODE.to_string(),
+                },
+                "t-join"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        rt.configure_public_relays(
+            vec!["wss://global.disabled-test.example".to_string()],
+            "t-pub-cfg",
+        )
+        .unwrap();
+
+        match rt.execute_command(
+            RuntimeCommand::SyncActiveCommunity {
+                include_public_international: false,
+                flush_outbox_first: false,
+            },
+            "t-sync-off-no-pub",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::RelayUnreachable);
+            }
+            other => panic!("expected RelayUnreachable Err when public disabled, got {other:?}"),
+        }
+
+        assert!(rt
+            .query_townsquare_feed(RelayScope::PublicInternational)
+            .is_empty());
+        let status: SyncStatusDto = match rt.execute_command(RuntimeCommand::QuerySyncStatus, "t-st")
+        {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected QuerySyncStatus Ok, got {other:?}"),
+        };
+        assert_eq!(status.connectivity, SyncConnectivity::Offline);
+        assert_eq!(
+            status.last_error_code.as_deref(),
+            Some(ErrorCode::RelayUnreachable.as_str())
+        );
+    });
+
+    pub_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoked_community_membership_still_fails_closed_even_with_public_international_enabled() {
+    let clock = Arc::new(VirtualClock::new(1_700_952_000));
+    let rng = Arc::new(SeededDeterministicRng::new(2213));
+    let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-own").unwrap();
+    let canonical_wss = "wss://relay.rev-pub.example";
+    let blossom_url = "https://media.rev-pub.example";
+
+    let cfg = build_test_relay_cfg(
+        "rev-pub",
+        canonical_wss,
+        blossom_url,
+        owner.nostr_pubkey_hex64(),
+        "Revocation Priority Hub",
+    );
+    let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+    let relay_state = RelayAppState::try_new(pool, cfg, clock.clone(), rng.clone(), "t-boot")
+        .await
+        .unwrap();
+    let app = build_router(relay_state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let pub_author = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-pub-auth").unwrap();
+    let pub_note = pub_author
+        .sign_nostr_event(
+            clock.now_unix(),
+            1,
+            vec![],
+            "Must never mask community revocation".to_string(),
+            "t-pub-note",
+        )
+        .unwrap();
+    let (pub_addr, pub_srv) = spawn_mock_public_international_relay(vec![pub_note]).await;
+
+    let transport = Arc::new(LoopbackLiveTransport::new());
+    transport.bind_http_host("relay.rev-pub.example", addr);
+    transport.bind_ws_host("relay.rev-pub.example", addr);
+    transport.bind_public_ws_host("global.rev-pub.example", pub_addr);
+
+    let sandbox = M22TestSandbox::new("rev-pub-fail-closed");
+    let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+        .with_network_transport(transport.clone());
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ConfigureNativeStorage {
+                storage_root_dir: sandbox.root_str(),
+                db_path: sandbox.db_path_str(),
+                master_storage_key_hex: RedactedMskHex::from("63".repeat(32)),
+            },
+            "t-cfg"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    let member_pk = rt
+        .provision_native_account(rng.as_ref(), "123456", "t-prov")
+        .unwrap();
+    relay_state
+        .upsert_member(&member_pk, &[CommunityRole::Neighbor], &[], false, "t-adm")
+        .await
+        .unwrap();
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::JoinCommunityLive {
+                relay_url: canonical_wss.to_string(),
+                invite_code: None,
+                expected_blossom_url: Some(blossom_url.to_string()),
+            },
+            "t-join"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    rt.configure_public_relays(
+        vec!["wss://global.rev-pub.example".to_string()],
+        "t-pub-cfg",
+    )
+    .unwrap();
+
+    // Seed private Class B-1 cache file & queue a local outbox post BEFORE banning member.
+    let b1_dir = sandbox
+        .root
+        .join(MEDIA_CACHE_DIR_NAME)
+        .join(MEDIA_CACHE_B1_SUBDIR);
+    std::fs::create_dir_all(&b1_dir).unwrap();
+    let b1_file = b1_dir.join("e".repeat(64));
+    std::fs::write(&b1_file, b"private-b1-must-purge-on-ban").unwrap();
+    assert!(b1_file.exists());
+
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::PublishTownsquarePost {
+                scope: RelayScope::LocalCommunity,
+                channel_h: "general".to_string(),
+                content: "Private note queued before revocation".to_string(),
+                discount_percent: None,
+                origin_scope: None,
+                post_kind: None,
+                author_slot: None,
+                image_refs: Vec::new(),
+                linked_listing_id: None,
+                discount_expires_at_unix: None,
+                event_title: None,
+                event_start_unix: None,
+                event_location_label: None,
+                pin_announcement: false,
+                reply_to_post_id: None,
+                reply_to_author_pubkey: None,
+            },
+            "t-pre-ban-post"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    // Ban member on live relay-server!
+    relay_state
+        .upsert_member(&member_pk, &[CommunityRole::Neighbor], &[], true, "t-ban")
+        .await
+        .unwrap();
+
+    // 1. Even with `include_public_international: true`, revocation on `sync_community_relay`
+    //    MUST fail closed immediately, purge `b1/`, set `revoked_or_closed = true`, and NOT swallow!
+    match rt.execute_command(
+        RuntimeCommand::SyncActiveCommunity {
+            include_public_international: true,
+            flush_outbox_first: false,
+        },
+        "t-sync-revoked-pub",
+    ) {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::RelayMembershipDenied);
+        }
+        other => panic!("expected immediate RelayMembershipDenied on ban, got {other:?}"),
+    }
+    assert!(
+        !b1_file.exists(),
+        "SEC-M22-SPEC-03: b1/ MUST be purged immediately on revocation even with include_public_international=true!"
+    );
+
+    let status: SyncStatusDto = match rt.execute_command(RuntimeCommand::QuerySyncStatus, "t-st") {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected QuerySyncStatus Ok, got {other:?}"),
+    };
+    assert!(status.revoked_or_closed);
+    assert_eq!(status.connectivity, SyncConnectivity::Disconnected);
+    assert_eq!(
+        status.last_error_code.as_deref(),
+        Some(ErrorCode::RelayMembershipDenied.as_str())
+    );
+    assert!(rt
+        .query_townsquare_feed(RelayScope::PublicInternational)
+        .is_empty());
+
+    // 2. With `flush_outbox_first: true` AND `include_public_international: true`, revocation MUST
+    //    also fail closed immediately with 0 frames leaked to public relays!
+    match rt.execute_command(
+        RuntimeCommand::SyncActiveCommunity {
+            include_public_international: true,
+            flush_outbox_first: true,
+        },
+        "t-sync-revoked-flush-pub",
+    ) {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::RelayMembershipDenied);
+        }
+        other => panic!("expected immediate RelayMembershipDenied on flush+pub, got {other:?}"),
+    }
+    assert_eq!(transport.public_publishes(), 0);
+    assert!(rt
+        .query_townsquare_feed(RelayScope::PublicInternational)
+        .is_empty());
+
+    srv.abort();
+    pub_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unjoined_device_empty_relay_url_syncs_public_international_cleanly() {
+    let clock = Arc::new(VirtualClock::new(1_700_953_000));
+    let rng = Arc::new(SeededDeterministicRng::new(2214));
+    let sandbox = M22TestSandbox::new("unjoined-pub-sync");
+
+    let pub_author = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-pub-auth").unwrap();
+    let pub_note = pub_author
+        .sign_nostr_event(
+            clock.now_unix(),
+            1,
+            vec![],
+            "International post visible before joining any private community".to_string(),
+            "t-pub-note",
+        )
+        .unwrap();
+    let (pub_addr, pub_srv) = spawn_mock_public_international_relay(vec![pub_note.clone()]).await;
+
+    let transport = Arc::new(LoopbackLiveTransport::new());
+    transport.bind_public_ws_host("global.unjoined-test.example", pub_addr);
+
+    run_outside_tokio(|| {
+        // Live-enabled transport initializes `CommunityRegistryState::empty()` -> empty `relay_url`.
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.root_str(),
+                    db_path: sandbox.db_path_str(),
+                    master_storage_key_hex: RedactedMskHex::from("64".repeat(32)),
+                },
+                "t-cfg"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let _ = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-prov")
+            .unwrap();
+
+        let pre_status: SyncStatusDto =
+            match rt.execute_command(RuntimeCommand::QuerySyncStatus, "t-pre-st") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QuerySyncStatus Ok, got {other:?}"),
+            };
+        assert!(
+            pre_status.active_relay_url.is_empty(),
+            "unjoined device must start with empty active_relay_url"
+        );
+
+        // 0. With `include_public_international: true` but 0 configured/reachable public relays,
+        //    `public_relay_succeeded` is false -> still returns `Err(RelayMembershipDenied)`.
+        match rt.execute_command(
+            RuntimeCommand::SyncActiveCommunity {
+                include_public_international: true,
+                flush_outbox_first: false,
+            },
+            "t-unjoined-no-pub-relays",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::RelayMembershipDenied);
+            }
+            other => panic!(
+                "expected RelayMembershipDenied when unjoined and 0 public relays succeeded, got {other:?}"
+            ),
+        }
+
+        // 0b. CR-S24-02: Unjoined device with configured but UNREACHABLE public relay +
+        //     `include_public_international: true` MUST return `Err(RelayUnreachable)` (NOT
+        //     `RelayMembershipDenied`!), with `connectivity == Offline` and `revoked_or_closed == false`.
+        let cfg_unreachable: PublicRelaysResponseDto = match rt.execute_command(
+            RuntimeCommand::ConfigurePublicRelays {
+                public_relays: vec!["wss://offline.public-test.example".to_string()],
+            },
+            "t-pub-cfg-unreachable",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected ConfigurePublicRelays Ok, got {other:?}"),
+        };
+        assert!(cfg_unreachable.configured);
+        assert_eq!(
+            cfg_unreachable.public_relays,
+            vec!["wss://offline.public-test.example".to_string()]
+        );
+        match rt.execute_command(
+            RuntimeCommand::SyncActiveCommunity {
+                include_public_international: true,
+                flush_outbox_first: false,
+            },
+            "t-unjoined-unreachable-pub",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::RelayUnreachable);
+            }
+            other => panic!(
+                "CR-S24-02: expected RelayUnreachable when unjoined and configured public relays fail, got {other:?}"
+            ),
+        }
+        let offline_pub_status: SyncStatusDto =
+            match rt.execute_command(RuntimeCommand::QuerySyncStatus, "t-st-unjoined-off") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QuerySyncStatus Ok, got {other:?}"),
+            };
+        assert_eq!(offline_pub_status.connectivity, SyncConnectivity::Offline);
+        assert_eq!(
+            offline_pub_status.last_error_code.as_deref(),
+            Some(ErrorCode::RelayUnreachable.as_str())
+        );
+        assert!(!offline_pub_status.revoked_or_closed);
+
+        // Configure reachable mock public relay strictly via `RuntimeCommand::ConfigurePublicRelays`.
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigurePublicRelays {
+                    public_relays: vec!["wss://global.unjoined-test.example".to_string()],
+                },
+                "t-pub-cfg-online"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // 1. With `include_public_international: false`, preserve exact existing Err(RelayMembershipDenied) + Offline!
+        match rt.execute_command(
+            RuntimeCommand::SyncActiveCommunity {
+                include_public_international: false,
+                flush_outbox_first: false,
+            },
+            "t-unjoined-no-pub",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::RelayMembershipDenied);
+            }
+            other => panic!("expected RelayMembershipDenied when unjoined & public=false, got {other:?}"),
+        }
+
+        // 2. With `include_public_international: true`, public International relays STILL sync cleanly!
+        let synced: SyncActiveCommunityResponseDto = match rt.execute_command(
+            RuntimeCommand::SyncActiveCommunity {
+                include_public_international: true,
+                flush_outbox_first: true,
+            },
+            "t-unjoined-with-pub",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok public sync on unjoined device, got {other:?}"),
+        };
+
+        assert_eq!(synced.pulled_community_events, 0);
+        assert_eq!(synced.pulled_public_events, 1);
+        assert_eq!(synced.status.connectivity, SyncConnectivity::Offline);
+        assert_eq!(
+            synced.status.last_error_code.as_deref(),
+            Some(ErrorCode::RelayMembershipDenied.as_str())
+        );
+        assert!(!synced.status.revoked_or_closed);
+        assert!(synced.status.active_relay_url.is_empty());
+
+        let pub_feed = rt.query_townsquare_feed(RelayScope::PublicInternational);
+        assert_eq!(pub_feed.len(), 1);
+        assert_eq!(pub_feed[0].id, pub_note.id);
+        assert_eq!(
+            rt.query_sync_cursors()
+                .get("wss://global.unjoined-test.example")
+                .copied(),
+            Some(clock.now_unix())
+        );
+        assert!(
+            !rt.query_sync_cursors().contains_key(""),
+            "empty relay_url must never be inserted into sync_cursors"
+        );
+    });
+
+    pub_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_command_public_relays_json_dispatch_neg01_persistence_and_cold_restart() {
+    // Verify backwards-compatible deserialization of legacy `public_relays_v1` JSON lacking `configured`.
+    let legacy: PersistedPublicRelays =
+        serde_json::from_str(r#"{"relay_urls":["wss://legacy.public.example"]}"#).unwrap();
+    assert_eq!(
+        legacy.relay_urls,
+        vec!["wss://legacy.public.example".to_string()]
+    );
+    assert!(!legacy.configured);
+
+    let clock = Arc::new(VirtualClock::new(1_700_954_000));
+    let rng = Arc::new(SeededDeterministicRng::new(2215));
+    let sandbox = M22TestSandbox::new("cmd-public-relays");
+    let msk = "65".repeat(32);
+
+    let pub_author = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-pub-auth").unwrap();
+    let pub_note = pub_author
+        .sign_nostr_event(
+            clock.now_unix(),
+            1,
+            vec![],
+            "International post pulled via RuntimeCommand JSON configured public relay".to_string(),
+            "t-pub-note",
+        )
+        .unwrap();
+    let (pub_addr, pub_srv) = spawn_mock_public_international_relay(vec![pub_note.clone()]).await;
+
+    let transport = Arc::new(LoopbackLiveTransport::new());
+    transport.bind_public_ws_host("global.cmd-test.example", pub_addr);
+
+    // Session 1: Query/Configure strictly via JSON-deserialized `RuntimeCommand` (matching `pca_runtime_dispatch_json`)!
+    run_outside_tokio(|| {
+        let rt1 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt1.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.root_str(),
+                    db_path: sandbox.db_path_str(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-cfg-1"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // 0. SEC-S24-DELTA-01: Before provisioning (no loaded vault), BOTH QueryPublicRelays and
+        //    ConfigurePublicRelays (and Rust `configure_public_relays`) MUST fail closed!
+        match rt1.execute_command(RuntimeCommand::QueryPublicRelays, "t-q-unauth") {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!("expected KeystoreUnavailable before provisioning, got {other:?}"),
+        }
+        match rt1.execute_command(
+            RuntimeCommand::ConfigurePublicRelays {
+                public_relays: vec!["wss://global.cmd-test.example".to_string()],
+            },
+            "t-cfg-unauth",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!("expected KeystoreUnavailable before provisioning, got {other:?}"),
+        }
+        assert_eq!(
+            rt1.configure_public_relays(
+                vec!["wss://global.cmd-test.example".to_string()],
+                "t-cfg-rust-unauth",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::KeystoreUnavailable
+        );
+
+        // Web Companion unauthenticated gate MUST also fail closed (`SEC-S24-DELTA-01`)!
+        let web_rt = AppRuntime::new_with_entropy(true, clock.clone(), rng.clone());
+        match web_rt.execute_command(RuntimeCommand::QueryPublicRelays, "t-web-q-unauth") {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!("expected KeystoreUnavailable on unauth Web query, got {other:?}"),
+        }
+        match web_rt.execute_command(
+            RuntimeCommand::ConfigurePublicRelays {
+                public_relays: vec!["wss://global.cmd-test.example".to_string()],
+            },
+            "t-web-cfg-unauth",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!("expected KeystoreUnavailable on unauth Web configure, got {other:?}"),
+        }
+
+        let _ = rt1
+            .provision_native_account(rng.as_ref(), "123456", "t-prov-1")
+            .unwrap();
+
+        // 1. Fresh runtime starts `{ public_relays: [], configured: false }`.
+        let q_cmd: RuntimeCommand =
+            serde_json::from_str(r#"{"command":"query_public_relays"}"#).unwrap();
+        let initial: PublicRelaysResponseDto = match rt1.execute_command(q_cmd, "t-q-init") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected QueryPublicRelays Ok, got {other:?}"),
+        };
+        assert!(initial.public_relays.is_empty());
+        assert!(!initial.configured);
+
+        // Join an offline private community so `known_private_origins` contains `kilifi.circular.example`.
+        assert!(matches!(
+            rt1.execute_command(
+                RuntimeCommand::JoinCommunityWithInvite {
+                    relay_url: "wss://kilifi.circular.example".to_string(),
+                    invite_code: app_runtime::DEFAULT_KILIFI_INVITE_CODE.to_string(),
+                },
+                "t-join-1"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // 2. NEG-01 firewall: configuring private community relay inside `public_relays` MUST fail closed!
+        let bad_cfg_cmd: RuntimeCommand = serde_json::from_str(
+            r#"{"command":"configure_public_relays","public_relays":["wss://kilifi.circular.example"]}"#,
+        )
+        .unwrap();
+        match rt1.execute_command(bad_cfg_cmd, "t-cfg-neg01") {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::RelayScopeLeakBlocked);
+            }
+            other => panic!("expected RelayScopeLeakBlocked on private relay, got {other:?}"),
+        }
+        let after_bad: PublicRelaysResponseDto =
+            match rt1.execute_command(RuntimeCommand::QueryPublicRelays, "t-q-after-bad") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryPublicRelays Ok, got {other:?}"),
+            };
+        assert!(after_bad.public_relays.is_empty());
+        assert!(!after_bad.configured);
+
+        // 3. Configure valid public relay via JSON command -> returns `configured: true`, persists encrypted,
+        //    and drives `SyncActiveCommunity` WITHOUT ever calling Rust-only `rt.configure_public_relays(...)`!
+        let ok_cfg_cmd: RuntimeCommand = serde_json::from_str(
+            r#"{"command":"configure_public_relays","public_relays":["wss://global.cmd-test.example"]}"#,
+        )
+        .unwrap();
+        let configured_dto: PublicRelaysResponseDto =
+            match rt1.execute_command(ok_cfg_cmd, "t-cfg-ok") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected ConfigurePublicRelays Ok, got {other:?}"),
+            };
+        assert!(configured_dto.configured);
+        assert_eq!(
+            configured_dto.public_relays,
+            vec!["wss://global.cmd-test.example".to_string()]
+        );
+
+        let synced: SyncActiveCommunityResponseDto = match rt1.execute_command(
+            RuntimeCommand::SyncActiveCommunity {
+                include_public_international: true,
+                flush_outbox_first: false,
+            },
+            "t-sync-via-cmd",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok public sync after JSON configure, got {other:?}"),
+        };
+        assert_eq!(synced.pulled_community_events, 0);
+        assert_eq!(synced.pulled_public_events, 1);
+        assert_eq!(synced.status.connectivity, SyncConnectivity::Offline);
+        let pub_feed = rt1.query_townsquare_feed(RelayScope::PublicInternational);
+        assert_eq!(pub_feed.len(), 1);
+        assert_eq!(pub_feed[0].id, pub_note.id);
+
+        // LockAndWipeSession wipes RAM `public_relays` + `configured` & locks vault while keeping
+        // encrypted SQLite row intact! Post-wipe Query/Configure MUST fail closed (`SEC-S24-DELTA-01`)
+        // and CANNOT bypass `NEG-01` or poison `"public_relays_v1"` on disk!
+        assert!(matches!(
+            rt1.execute_command(RuntimeCommand::LockAndWipeSession, "t-lock-1"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        match rt1.execute_command(RuntimeCommand::QueryPublicRelays, "t-q-wiped") {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!("SEC-S24-DELTA-01: expected KeystoreUnavailable after lock, got {other:?}"),
+        }
+        match rt1.execute_command(
+            RuntimeCommand::ConfigurePublicRelays {
+                public_relays: vec!["wss://kilifi.circular.example".to_string()],
+            },
+            "t-cfg-post-wipe-neg01-bypass",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!(
+                "SEC-S24-DELTA-01: post-wipe private relay injection MUST fail closed, got {other:?}"
+            ),
+        }
+        match rt1.execute_command(
+            RuntimeCommand::ConfigurePublicRelays {
+                public_relays: vec!["wss://poison.attacker.example".to_string()],
+            },
+            "t-cfg-post-wipe-poison",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!(
+                "SEC-S24-DELTA-01: post-wipe ConfigurePublicRelays MUST fail closed, got {other:?}"
+            ),
+        }
+        assert!(rt1.query_public_relays().is_empty());
+        rt1.wal_checkpoint_full_if_configured("t-ckpt").unwrap();
+    });
+
+    // Raw SQLite byte scan -> ZERO plaintext leak of configured public relay URL!
+    for suffix in ["", "-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{}", sandbox.db_path_str(), suffix));
+        if let Ok(bytes) = std::fs::read(&p) {
+            assert!(
+                !bytes
+                    .windows(b"global.cmd-test.example".len())
+                    .any(|w| w == b"global.cmd-test.example"),
+                "plaintext public relay URL leaked in {p:?}!"
+            );
+        }
+    }
+
+    // Session 2: Cold restart hydrates `{ public_relays: ["wss://global.cmd-test.example"], configured: true }`!
+    run_outside_tokio(|| {
+        let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.root_str(),
+                    db_path: sandbox.db_path_str(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-cfg-2"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let hydrated: PublicRelaysResponseDto =
+            match rt2.execute_command(RuntimeCommand::QueryPublicRelays, "t-q-2") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryPublicRelays Ok after cold restart, got {other:?}"),
+            };
+        assert!(hydrated.configured);
+        assert_eq!(
+            hydrated.public_relays,
+            vec!["wss://global.cmd-test.example".to_string()]
+        );
+
+        // Explicitly clearing public relays (`[]`) persists `configured: true` so user choice sticks across restarts!
+        let cleared: PublicRelaysResponseDto = match rt2.execute_command(
+            RuntimeCommand::ConfigurePublicRelays {
+                public_relays: Vec::new(),
+            },
+            "t-clear-2",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected ConfigurePublicRelays [] Ok, got {other:?}"),
+        };
+        assert!(cleared.configured);
+        assert!(cleared.public_relays.is_empty());
+        // Lock & attempt post-wipe overwrite after intentional empty `[]` -> MUST fail closed and
+        // preserve intentional `[]` + `configured: true` on disk!
+        assert!(matches!(
+            rt2.execute_command(RuntimeCommand::LockAndWipeSession, "t-lock-2"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        match rt2.execute_command(
+            RuntimeCommand::ConfigurePublicRelays {
+                public_relays: vec!["wss://post-wipe-empty.attacker.example".to_string()],
+            },
+            "t-cfg-post-wipe-2",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!("expected KeystoreUnavailable after lock 2, got {other:?}"),
+        }
+        rt2.wal_checkpoint_full_if_configured("t-ckpt-2").unwrap();
+    });
+
+    // Session 3: Cold restart confirms explicit empty list retains `configured: true`!
+    run_outside_tokio(|| {
+        let rt3 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt3.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.root_str(),
+                    db_path: sandbox.db_path_str(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-cfg-3"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let hydrated_empty: PublicRelaysResponseDto =
+            match rt3.execute_command(RuntimeCommand::QueryPublicRelays, "t-q-3") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryPublicRelays Ok on session 3, got {other:?}"),
+            };
+        assert!(hydrated_empty.configured);
+        assert!(hydrated_empty.public_relays.is_empty());
+    });
+
+    pub_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_connectivity_never_stuck_in_syncing_on_early_errors_and_preserves_disconnected_on_revocation()
+{
+    let clock = Arc::new(VirtualClock::new(1_700_955_000));
+    let rng = Arc::new(SeededDeterministicRng::new(2216));
+    let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-own").unwrap();
+    let canonical_wss = "wss://relay.tracker-hygiene.example";
+    let blossom_url = "https://media.tracker-hygiene.example";
+
+    let cfg = build_test_relay_cfg(
+        "tracker-hygiene",
+        canonical_wss,
+        blossom_url,
+        owner.nostr_pubkey_hex64(),
+        "Tracker Hygiene Hub",
+    );
+    let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+    let relay_state = RelayAppState::try_new(pool, cfg, clock.clone(), rng.clone(), "t-boot")
+        .await
+        .unwrap();
+    let app = build_router(relay_state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let transport = Arc::new(LoopbackLiveTransport::new());
+    transport.bind_http_host("relay.tracker-hygiene.example", addr);
+    transport.bind_ws_host("relay.tracker-hygiene.example", addr);
+
+    let sandbox = M22TestSandbox::new("tracker-hygiene-prune");
+    let msk = "66".repeat(32);
+
+    let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+        .with_network_transport(transport.clone());
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ConfigureNativeStorage {
+                storage_root_dir: sandbox.root_str(),
+                db_path: sandbox.db_path_str(),
+                master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+            },
+            "t-cfg-hyg"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    let member_pk = rt
+        .provision_native_account(rng.as_ref(), "123456", "t-prov")
+        .unwrap();
+    relay_state
+        .upsert_member(&member_pk, &[CommunityRole::Neighbor], &[], false, "t-adm")
+        .await
+        .unwrap();
+
+    // Case A0 (`SEC-S24-DELTA-03`): Configure `relay.tracker-hygiene.example`,
+    // `media.tracker-hygiene.example`, and `global.keep-me.example` as public relays BEFORE joining
+    // `relay.tracker-hygiene.example`. Joining MUST auto-prune both colliding hosts (relay + blossom)
+    // and persist the pruned list so cold-boot hydration never triggers `NEG-01` self-DoS!
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ConfigurePublicRelays {
+                public_relays: vec![
+                    canonical_wss.to_string(),
+                    "wss://media.tracker-hygiene.example".to_string(),
+                    "wss://global.keep-me.example".to_string(),
+                ],
+            },
+            "t-pub-pre-join"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::JoinCommunityLive {
+                relay_url: canonical_wss.to_string(),
+                invite_code: None,
+                expected_blossom_url: Some(blossom_url.to_string()),
+            },
+            "t-join-hygiene"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    let pruned: PublicRelaysResponseDto =
+        match rt.execute_command(RuntimeCommand::QueryPublicRelays, "t-q-pruned") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected QueryPublicRelays Ok after join auto-prune, got {other:?}"),
+        };
+    assert!(pruned.configured);
+    assert_eq!(
+        pruned.public_relays,
+        vec!["wss://global.keep-me.example".to_string()],
+        "SEC-S24-DELTA-03: join MUST auto-prune colliding relay_url and blossom_url hosts"
+    );
+
+    // Verify cold-boot reopen hydrates pruned `public_relays_v1` cleanly with zero self-DoS!
+    rt.wal_checkpoint_full_if_configured("t-ckpt-hyg").unwrap();
+    let rt_reopen = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+        .with_network_transport(transport.clone());
+    assert!(matches!(
+        rt_reopen.execute_command(
+            RuntimeCommand::ConfigureNativeStorage {
+                storage_root_dir: sandbox.root_str(),
+                db_path: sandbox.db_path_str(),
+                master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+            },
+            "t-reopen-hyg"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    let reopened_pub: PublicRelaysResponseDto =
+        match rt_reopen.execute_command(RuntimeCommand::QueryPublicRelays, "t-q-reopen") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected QueryPublicRelays Ok on reopen, got {other:?}"),
+        };
+    assert_eq!(
+        reopened_pub.public_relays,
+        vec!["wss://global.keep-me.example".to_string()]
+    );
+    drop(rt_reopen);
+
+    // Case A (`CR-S24-03`): Queue a `PublicInternational` outbox post targeting unbound
+    // `wss://global.keep-me.example` (`RelayUnreachable`). `flush_outbox_with_epoch` returns early
+    // `Err(RelayUnreachable)` on public publish without resetting `connectivity` itself -> outer
+    // guard MUST reset `Syncing -> Offline` (NEVER stuck in `Syncing`!).
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::PublishTownsquarePost {
+                scope: RelayScope::PublicInternational,
+                channel_h: String::new(),
+                content: "Queued public note triggering early flush error".to_string(),
+                discount_percent: None,
+                origin_scope: None,
+                post_kind: None,
+                author_slot: None,
+                image_refs: Vec::new(),
+                linked_listing_id: None,
+                discount_expires_at_unix: None,
+                event_title: None,
+                event_start_unix: None,
+                event_location_label: None,
+                pin_announcement: false,
+                reply_to_post_id: None,
+                reply_to_author_pubkey: None,
+            },
+            "t-pub-outbox-early-err"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    match rt.execute_command(
+        RuntimeCommand::SyncActiveCommunity {
+            include_public_international: false,
+            flush_outbox_first: true,
+        },
+        "t-sync-early-pub-flush-err",
+    ) {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::RelayUnreachable);
+        }
+        other => panic!("expected RelayUnreachable from early public flush error, got {other:?}"),
+    }
+    let st_after_early: SyncStatusDto =
+        match rt.execute_command(RuntimeCommand::QuerySyncStatus, "t-st-early") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected QuerySyncStatus Ok, got {other:?}"),
+        };
+    assert_ne!(
+        st_after_early.connectivity,
+        SyncConnectivity::Syncing,
+        "CR-S24-03: connectivity MUST NEVER stay stuck in Syncing after early Err!"
+    );
+    assert_eq!(st_after_early.connectivity, SyncConnectivity::Offline);
+    assert_eq!(
+        st_after_early.last_error_code.as_deref(),
+        Some(ErrorCode::RelayUnreachable.as_str())
+    );
+
+    // Clear colliding public relay and queue a local outbox post prior to revocation.
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::ConfigurePublicRelays {
+                public_relays: Vec::new(),
+            },
+            "t-pub-clear"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        rt.execute_command(
+            RuntimeCommand::PublishTownsquarePost {
+                scope: RelayScope::LocalCommunity,
+                channel_h: "general".to_string(),
+                content: "Post queued before ban for tracker check".to_string(),
+                discount_percent: None,
+                origin_scope: None,
+                post_kind: None,
+                author_slot: None,
+                image_refs: Vec::new(),
+                linked_listing_id: None,
+                discount_expires_at_unix: None,
+                event_title: None,
+                event_start_unix: None,
+                event_location_label: None,
+                pin_announcement: false,
+                reply_to_post_id: None,
+                reply_to_author_pubkey: None,
+            },
+            "t-post-before-ban"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    // Case B (`SEC-S24-01`): Once revoked (`revoked_or_closed == true`, `Disconnected`), neither an
+    // already-revoked early flush exit NOR a subsequent transient offline error may overwrite
+    // `Disconnected` with `Syncing` or `Offline`!
+    relay_state
+        .upsert_member(&member_pk, &[CommunityRole::Neighbor], &[], true, "t-ban")
+        .await
+        .unwrap();
+    match rt.execute_command(
+        RuntimeCommand::SyncActiveCommunity {
+            include_public_international: false,
+            flush_outbox_first: false,
+        },
+        "t-sync-ban-trigger",
+    ) {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::RelayMembershipDenied);
+        }
+        other => panic!("expected RelayMembershipDenied on ban, got {other:?}"),
+    }
+
+    // B1. Already-revoked flush early exit -> stays `Disconnected` (NOT `Syncing` or `Offline`)!
+    match rt.execute_command(
+        RuntimeCommand::SyncActiveCommunity {
+            include_public_international: true,
+            flush_outbox_first: true,
+        },
+        "t-sync-already-revoked-flush",
+    ) {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::RelayMembershipDenied);
+        }
+        other => panic!("expected RelayMembershipDenied on revoked flush, got {other:?}"),
+    }
+    let st_after_rev_flush: SyncStatusDto =
+        match rt.execute_command(RuntimeCommand::QuerySyncStatus, "t-st-rev-flush") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected QuerySyncStatus Ok, got {other:?}"),
+        };
+    assert!(st_after_rev_flush.revoked_or_closed);
+    assert_eq!(st_after_rev_flush.connectivity, SyncConnectivity::Disconnected);
+
+    // B2. Unbind private WS host so sync hits transient `RelayUnreachable` while already revoked ->
+    //     MUST preserve `Disconnected` (NEVER downgrade to `Offline` or `Syncing`!)
+    transport.unbind_ws_host("relay.tracker-hygiene.example");
+    match rt.execute_command(
+        RuntimeCommand::SyncActiveCommunity {
+            include_public_international: false,
+            flush_outbox_first: false,
+        },
+        "t-sync-revoked-then-offline",
+    ) {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::RelayUnreachable);
+        }
+        other => panic!("expected RelayUnreachable after unbind, got {other:?}"),
+    }
+    let st_after_rev_off: SyncStatusDto =
+        match rt.execute_command(RuntimeCommand::QuerySyncStatus, "t-st-rev-off") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected QuerySyncStatus Ok, got {other:?}"),
+        };
+    assert!(st_after_rev_off.revoked_or_closed);
+    assert_eq!(
+        st_after_rev_off.connectivity,
+        SyncConnectivity::Disconnected,
+        "SEC-S24-01: transient offline error MUST NOT overwrite Disconnected while revoked_or_closed=true"
+    );
+
+    srv.abort();
 }
 
 // =========================================================================

@@ -3,6 +3,7 @@
 /// Shares the exact Deep Espresso (`#1E1512`) header curving into `#F7F1E8` Warm Paper,
 /// featuring the transparent die-cut `assets/stickers/notifications_empty.png` sticker.
 
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 
 import '../../l10n/app_strings.dart';
@@ -26,8 +27,10 @@ class NotificationsScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return Directionality(
       textDirection: language.textDirection,
-      child: Scaffold(
-        key: const Key('notifications_screen'),
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: KijijiTokens.darkHeaderOverlayStyle,
+        child: Scaffold(
+          key: const Key('notifications_screen'),
         backgroundColor: KijijiTokens.surfaceEspresso,
         body: Column(
           children: <Widget>[
@@ -108,6 +111,7 @@ class NotificationsScreen extends StatelessWidget {
               ),
             ),
           ],
+        ),
         ),
       ),
     );
