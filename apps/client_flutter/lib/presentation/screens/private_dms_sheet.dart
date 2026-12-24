@@ -19,6 +19,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
@@ -149,12 +150,16 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
   void didUpdateWidget(covariant PrivateDmsSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.screenSecurity, widget.screenSecurity)) {
-      _activeScreenSecurity?.releaseSensitiveLock().ignore();
-      _activeScreenSecurity =
+      final ScreenSecurityController? previous = _activeScreenSecurity;
+      final ScreenSecurityController next =
           widget.screenSecurity ??
           ScreenSecurityScope.readOf(context) ??
           ScreenSecurityController.shared;
-      _activeScreenSecurity!.acquireSensitiveLock().ignore();
+      _activeScreenSecurity = next;
+      if (!identical(previous, next)) {
+        next.acquireSensitiveLock().ignore();
+        previous?.releaseSensitiveLock().ignore();
+      }
     }
   }
 
@@ -263,7 +268,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
     final List<UserProfileModel> allPeers = byPubkey.values.toList();
     if (widget.facade.isActiveMemberTourist) {
       return allPeers
-          .where(AppRuntimeFacade.isVerifiedMerchantOrStewardProfile)
+          .where(widget.facade.isAuthoritativeMerchantOrSteward)
           .toList();
     }
     return allPeers;
@@ -461,12 +466,14 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
         errorBuilder: (_, __, ___) => fallback,
       );
     } else if (pinnedPictureUrl != null) {
-      content = Image.network(
-        pinnedPictureUrl,
+      content = KijijiBlossomImage(
+        facade: widget.facade,
+        imageUrl: pinnedPictureUrl,
+        allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
         width: size,
         height: size,
         fit: BoxFit.cover,
-        errorBuilder: (_, __, ___) => fallback,
+        fallbackBuilder: (_) => fallback,
       );
     }
 
@@ -556,7 +563,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
             return matchesName || matchesHandle;
           }).toList();
     final double bottomInset = MediaQuery.viewInsetsOf(context).bottom;
-    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+    final double bottomSafe = effectiveBottomSafeInset(context);
 
     return Column(
       key: const Key('dm_contact_picker_view'),
@@ -755,7 +762,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
   }) {
     final String? roleSubtitle = _cleanRoleSubtitle(selectedPeer);
     final double bottomInset = MediaQuery.viewInsetsOf(context).bottom;
-    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+    final double bottomSafe = effectiveBottomSafeInset(context);
     final double maxBubbleWidth =
         math.min(260.0, MediaQuery.sizeOf(context).width * 0.76);
 
@@ -1100,12 +1107,14 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
         errorBuilder: (_, __, ___) => fallbackThumb,
       );
     } else if (pinnedUrl != null) {
-      thumb = Image.network(
-        pinnedUrl,
+      thumb = KijijiBlossomImage(
+        facade: widget.facade,
+        imageUrl: pinnedUrl,
+        allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
         width: 44,
         height: 44,
         fit: BoxFit.cover,
-        errorBuilder: (_, __, ___) => fallbackThumb,
+        fallbackBuilder: (_) => fallbackThumb,
       );
     }
 
@@ -1526,7 +1535,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                       style: const TextStyle(
                         fontSize: 11.5,
                         fontWeight: FontWeight.w700,
-                        color: KijijiTokens.statusPositive,
+                        color: KijijiTokens.statusPositiveInk,
                         fontFeatures: KijijiTokens.tabularFigures,
                       ),
                     ),
@@ -1577,7 +1586,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                     KijijiStiftIcon(
                       StiftIconId.checkCircle,
                       size: 16,
-                      color: KijijiTokens.statusPositive,
+                      color: KijijiTokens.statusPositiveInk,
                     ),
                     SizedBox(width: 6),
                     Text(
@@ -1585,7 +1594,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                       style: TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w800,
-                        color: KijijiTokens.statusPositive,
+                        color: KijijiTokens.statusPositiveInk,
                       ),
                     ),
                   ],

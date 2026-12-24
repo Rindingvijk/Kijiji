@@ -365,6 +365,14 @@ void main() {
     await tester.ensureVisible(find.byKey(Key('pos_revoke_staff_$staffKey')));
     await tester.tap(find.byKey(Key('pos_revoke_staff_$staffKey')));
     await tester.pumpAndSettle();
+    // P0-8: Destructive cashier revoke requires explicit confirmation dialog!
+    expect(
+      find.byKey(const Key('pos_revoke_staff_confirm_dialog')),
+      findsOneWidget,
+    );
+    expect(facade.loadMerchantStaff().first.isRevoked, isFalse);
+    await tester.tap(find.byKey(const Key('pos_revoke_staff_confirm_btn')));
+    await tester.pumpAndSettle();
     expect(facade.loadMerchantStaff().first.isRevoked, isTrue);
     expect(find.byKey(Key('pos_staff_revoked_$staffKey')), findsOneWidget);
     expect(tester.takeException(), isNull);

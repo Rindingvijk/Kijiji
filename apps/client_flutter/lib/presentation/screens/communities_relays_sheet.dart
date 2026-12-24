@@ -594,7 +594,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                         fontSize: 10.5,
                         fontWeight: FontWeight.w800,
                         letterSpacing: 0.7,
-                        color: KijijiTokens.accentBitcoin,
+                        color: KijijiTokens.accentBitcoinInk,
                       ),
                     ),
                     const SizedBox(height: 2),
@@ -677,12 +677,21 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
         children: <Widget>[
           Row(
             children: <Widget>[
-              Image.asset(
-                'assets/stickers/welcome_village.png',
+              Container(
+                key: const Key('switch_community_medallion'),
                 width: 42,
                 height: 42,
-                fit: BoxFit.contain,
-                semanticLabel: liveMode ? 'Join Community' : 'Switch Community',
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfaceSunGold,
+                  borderRadius: BorderRadius.circular(13),
+                ),
+                child: Center(
+                  child: KijijiStiftIcon(
+                    liveMode ? StiftIconId.qrScan : StiftIconId.people,
+                    size: 21,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                ),
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -919,7 +928,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       fontWeight: FontWeight.w700,
                       color: _communityIsError
                           ? KijijiTokens.statusDanger
-                          : KijijiTokens.statusPositive,
+                          : KijijiTokens.statusPositiveInk,
                     ),
                   ),
                   if (_communityIsError &&
@@ -965,7 +974,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       fontSize: 10,
                       fontWeight: FontWeight.w800,
                       letterSpacing: 0.7,
-                      color: KijijiTokens.accentBitcoin,
+                      color: KijijiTokens.accentBitcoinInk,
                     ),
                   ),
                   const SizedBox(height: 4),
@@ -1037,7 +1046,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
               fontSize: 10,
               fontWeight: FontWeight.w800,
               letterSpacing: 0.7,
-              color: KijijiTokens.accentBitcoin,
+              color: KijijiTokens.accentBitcoinInk,
             ),
           ),
           const SizedBox(height: 4),
@@ -1185,7 +1194,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                               style: TextStyle(
                                 fontSize: 10.5,
                                 fontWeight: FontWeight.w800,
-                                color: KijijiTokens.statusPositive,
+                                color: KijijiTokens.statusPositiveInk,
                               ),
                             ),
                           ),
@@ -1375,7 +1384,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       fontWeight: FontWeight.w700,
                       color: _relayIsError
                           ? KijijiTokens.statusDanger
-                          : KijijiTokens.statusPositive,
+                          : KijijiTokens.statusPositiveInk,
                     ),
                   ),
                   if (_relayIsError &&

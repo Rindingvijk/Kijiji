@@ -21,6 +21,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../theme.dart';
+import '../widgets/rounded_sheet.dart' show effectiveBottomSafeInset;
 import '../widgets/stift_icon.dart';
 
 /// Optional QR scanner hook returning a raw `nostr+community://` or `wss://` URI string.
@@ -69,6 +70,8 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
   ];
 
   ScreenSecurityController? _activeScreenSecurity;
+  bool _obscureSpendPin = true;
+  bool _obscureSpendPinConfirm = true;
   bool _obscureNostrKey = true;
   bool _obscureNostrPassphrase = true;
   bool _obscureWalletMnemonic = true;
@@ -96,6 +99,23 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
         ScreenSecurityScope.readOf(context) ??
         ScreenSecurityController.shared;
     _activeScreenSecurity!.acquireSensitiveLock().ignore();
+  }
+
+  @override
+  void didUpdateWidget(covariant KijijiOnboardingFlow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.screenSecurity, widget.screenSecurity)) {
+      final ScreenSecurityController? previous = _activeScreenSecurity;
+      final ScreenSecurityController next =
+          widget.screenSecurity ??
+          ScreenSecurityScope.readOf(context) ??
+          ScreenSecurityController.shared;
+      if (!identical(previous, next)) {
+        _activeScreenSecurity = next;
+        next.acquireSensitiveLock().ignore();
+        previous?.releaseSensitiveLock().ignore();
+      }
+    }
   }
 
   @override
@@ -196,15 +216,30 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
     });
   }
 
+  static const Set<String> _retryableImportErrorCodes = <String>{
+    'INVALID_PASSPHRASE',
+    'NIP49_WRONG_PASSPHRASE',
+    'NIP49_DECRYPT_FAILED',
+    'PIN_INVALID_FORMAT',
+    'PIN_LOCKED_COOLDOWN',
+  };
+
   Future<void> _submitSpendPin() async {
     if (_isBusy) return;
     final String pin = _pinController.text.trim();
     final String confirm = _pinConfirmController.text.trim();
 
-    if (!isValidSpendPinFormat(pin) || pin != confirm) {
+    if (!isValidSpendPinFormat(pin)) {
       _pinConfirmController.clear();
       setState(() {
-        _pinError = "PINs don't match — enter 4 to 12 digits";
+        _pinError = 'PIN must be 4 to 12 digits';
+      });
+      return;
+    }
+    if (pin != confirm) {
+      _pinConfirmController.clear();
+      setState(() {
+        _pinError = "PINs don't match";
       });
       return;
     }
@@ -223,6 +258,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
     );
     bool succeeded = false;
     bool alreadyUnlocked = false;
+    bool threwUnexpected = false;
     try {
       if (_isImportFlow) {
         final String nostrKey = _nostrKeyController.text.trim();
@@ -250,13 +286,18 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
       }
     } on Object {
       succeeded = false;
+      threwUnexpected = true;
     } finally {
-      // CR-R2-03 & SEC-S24R2-07: Always clear PIN inputs, wipe passphrase on failed import,
-      // and reset _isBusy even if an unexpected exception occurs.
+      // MED-02 / CR-R2-03 / SEC-S24R2-07: Always clear PIN inputs, wipe passphrase on
+      // all failed submits, wipe nsec & mnemonic on success OR terminal errors, and
+      // reset _isBusy even if an unexpected exception occurs.
       _pinController.clear();
       _pinConfirmController.clear();
       if (_isImportFlow) {
-        if (succeeded) {
+        final bool isRetryable = !threwUnexpected &&
+            res.errorCode != null &&
+            _retryableImportErrorCodes.contains(res.errorCode);
+        if (succeeded || !isRetryable) {
           _clearImportSecretControllers();
         } else {
           _nostrPassphraseController.clear();
@@ -654,7 +695,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                       20,
                       20,
                       20,
-                      MediaQuery.viewPaddingOf(context).bottom + 32,
+                      effectiveBottomSafeInset(context) + 32,
                     ),
                     child: stepBody,
                   ),
@@ -957,7 +998,6 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                       color: KijijiTokens.inkSecondary,
                     ),
                   ),
-                  activeThumbColor: KijijiTokens.accentBitcoin,
                   value: _restoreWalletMnemonic,
                   onChanged: (bool next) => setState(() {
                     _restoreWalletMnemonic = next;
@@ -1127,7 +1167,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                 child: TextField(
                   key: const Key('kijiji_onboard_spend_pin_input'),
                   controller: _pinController,
-                  obscureText: true,
+                  obscureText: _obscureSpendPin,
                   keyboardType: TextInputType.number,
                   autocorrect: false,
                   enableSuggestions: false,
@@ -1135,6 +1175,18 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                     labelText: 'Spend PIN (4–12 digits)',
                     filled: true,
                     fillColor: KijijiTokens.surfaceEditorialTint,
+                    suffixIcon: IconButton(
+                      key: const Key('kijiji_onboard_spend_pin_visibility_btn'),
+                      tooltip: _obscureSpendPin ? 'Show PIN' : 'Hide PIN',
+                      onPressed: () => setState(
+                        () => _obscureSpendPin = !_obscureSpendPin,
+                      ),
+                      icon: KijijiStiftIcon(
+                        _obscureSpendPin ? StiftIconId.eye : StiftIconId.eyeOff,
+                        size: 19,
+                        color: KijijiTokens.inkSecondary,
+                      ),
+                    ),
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(14),
                       borderSide: BorderSide.none,
@@ -1148,7 +1200,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                 child: TextField(
                   key: const Key('kijiji_onboard_spend_pin_confirm_input'),
                   controller: _pinConfirmController,
-                  obscureText: true,
+                  obscureText: _obscureSpendPinConfirm,
                   keyboardType: TextInputType.number,
                   autocorrect: false,
                   enableSuggestions: false,
@@ -1157,6 +1209,23 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                     labelText: 'Confirm Spend PIN',
                     filled: true,
                     fillColor: KijijiTokens.surfaceEditorialTint,
+                    suffixIcon: IconButton(
+                      key: const Key(
+                        'kijiji_onboard_spend_pin_confirm_visibility_btn',
+                      ),
+                      tooltip:
+                          _obscureSpendPinConfirm ? 'Show PIN' : 'Hide PIN',
+                      onPressed: () => setState(
+                        () => _obscureSpendPinConfirm = !_obscureSpendPinConfirm,
+                      ),
+                      icon: KijijiStiftIcon(
+                        _obscureSpendPinConfirm
+                            ? StiftIconId.eye
+                            : StiftIconId.eyeOff,
+                        size: 19,
+                        color: KijijiTokens.inkSecondary,
+                      ),
+                    ),
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(14),
                       borderSide: BorderSide.none,
@@ -1250,55 +1319,84 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
           ),
         ),
         const SizedBox(height: 8),
-        const Text(
-          'Scan an in-person community QR code or enter your community address and invite code.',
-          style: TextStyle(
+        Text(
+          widget.onScanQrUri != null
+              ? 'Scan an in-person community QR code or enter your community address and invite code.'
+              : 'Enter your community address and invite code to preview and join.',
+          style: const TextStyle(
             fontSize: 13.5,
             height: 1.45,
             color: KijijiTokens.inkSecondary,
           ),
         ),
         const SizedBox(height: 16),
-        FilledButton.icon(
-          key: const Key('kijiji_onboard_scan_qr_btn'),
-          style: FilledButton.styleFrom(
-            backgroundColor: KijijiTokens.accentBitcoin,
-            foregroundColor: KijijiTokens.inkPrimary,
-            minimumSize: const Size(double.infinity, 50),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(999),
+        if (widget.onScanQrUri != null) ...<Widget>[
+          FilledButton.icon(
+            key: const Key('kijiji_onboard_scan_qr_btn'),
+            style: FilledButton.styleFrom(
+              backgroundColor: KijijiTokens.accentBitcoin,
+              foregroundColor: KijijiTokens.inkPrimary,
+              minimumSize: const Size(double.infinity, 50),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(999),
+              ),
+            ),
+            onPressed: _isBusy ? null : () => _handleScanQrTap().ignore(),
+            icon: const KijijiStiftIcon(StiftIconId.qrScan, size: 20),
+            label: const Text(
+              'Scan In-Person QR',
+              style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
             ),
           ),
-          onPressed: _isBusy ? null : () => _handleScanQrTap().ignore(),
-          icon: const KijijiStiftIcon(StiftIconId.qrScan, size: 20),
-          label: const Text(
-            'Scan In-Person QR',
-            style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
-          ),
-        ),
-        const SizedBox(height: 10),
-        FilledButton.tonalIcon(
-          key: const Key('kijiji_onboard_enter_code_btn'),
-          style: FilledButton.styleFrom(
-            backgroundColor: KijijiTokens.surfaceCappuccino,
-            foregroundColor: KijijiTokens.inkPrimary,
-            minimumSize: const Size(double.infinity, 50),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(999),
+          const SizedBox(height: 10),
+          FilledButton.tonalIcon(
+            key: const Key('kijiji_onboard_enter_code_btn'),
+            style: FilledButton.styleFrom(
+              backgroundColor: KijijiTokens.surfaceCappuccino,
+              foregroundColor: KijijiTokens.inkPrimary,
+              minimumSize: const Size(double.infinity, 50),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(999),
+              ),
+            ),
+            onPressed: _isBusy
+                ? null
+                : () => setState(() {
+                      _showManualJoinFields = true;
+                      _joinError = null;
+                    }),
+            icon: const KijijiStiftIcon(StiftIconId.key, size: 19),
+            label: const Text(
+              'Enter Invite Code',
+              style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
             ),
           ),
-          onPressed: _isBusy
-              ? null
-              : () => setState(() {
-                    _showManualJoinFields = true;
-                    _joinError = null;
-                  }),
-          icon: const KijijiStiftIcon(StiftIconId.key, size: 19),
-          label: const Text(
-            'Enter Invite Code',
-            style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
+        ] else ...<Widget>[
+          FilledButton.icon(
+            key: const Key('kijiji_onboard_enter_code_btn'),
+            style: FilledButton.styleFrom(
+              backgroundColor: KijijiTokens.accentBitcoin,
+              foregroundColor: KijijiTokens.inkPrimary,
+              minimumSize: const Size(double.infinity, 50),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(999),
+              ),
+            ),
+            onPressed: _isBusy
+                ? null
+                : () => setState(() {
+                      _showManualJoinFields = true;
+                      _joinError = null;
+                    }),
+            icon: const KijijiStiftIcon(StiftIconId.key, size: 19),
+            label: const Text(
+              'Enter Community Address & Invite Code',
+              maxLines: 2,
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
+            ),
           ),
-        ),
+        ],
         if (_showManualJoinFields) ...<Widget>[
           const SizedBox(height: 16),
           Container(
@@ -1321,7 +1419,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                     keyboardType: TextInputType.url,
                     decoration: InputDecoration(
                       labelText: 'Community Address',
-                      hintText: 'wss://community.example',
+                      hintText: 'community.example or wss://community.example',
                       filled: true,
                       fillColor: KijijiTokens.surfaceEditorialTint,
                       border: OutlineInputBorder(
@@ -1389,11 +1487,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
             minimumSize: const Size(double.infinity, 48),
           ),
           onPressed: _isBusy ? null : _enterBackupStep,
-          child: Text(
-            _importedWalletAlreadyBackedUp
-                ? 'Continue into Kijiji'
-                : 'Continue to Backup Setup',
-          ),
+          child: const Text('Skip for now — join later'),
         ),
       ],
     );
@@ -1775,6 +1869,24 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                     'Verify & Activate Wallet',
                     style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
                   ),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  key: const Key('kijiji_onboard_quiz_back_btn'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(double.infinity, 46),
+                  ),
+                  onPressed: () {
+                    for (final TextEditingController ctrl in _quizControllers) {
+                      ctrl.clear();
+                    }
+                    setState(() {
+                      _inQuizSubstep = false;
+                      _backupError = null;
+                    });
+                  },
+                  icon: const KijijiStiftIcon(StiftIconId.arrowLeft, size: 17),
+                  label: const Text('Back to 12 Words'),
                 ),
               ],
             ),

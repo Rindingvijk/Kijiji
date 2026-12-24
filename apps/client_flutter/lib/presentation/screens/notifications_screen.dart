@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 
 class NotificationsScreen extends StatelessWidget {
@@ -25,6 +26,7 @@ class NotificationsScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final double bottomSafe = effectiveBottomSafeInset(context);
     return Directionality(
       textDirection: language.textDirection,
       child: AnnotatedRegion<SystemUiOverlayStyle>(
@@ -91,7 +93,7 @@ class NotificationsScreen extends StatelessWidget {
                   color: KijijiTokens.surfacePaper,
                   child: Center(
                     child: SingleChildScrollView(
-                      padding: const EdgeInsets.symmetric(vertical: 24),
+                      padding: EdgeInsets.fromLTRB(0, 24, 0, 24 + bottomSafe),
                       child: EmptyStateStickerView(
                         key: const Key('notifications_empty_sticker_view'),
                         assetPath: 'assets/stickers/notifications_empty.png',

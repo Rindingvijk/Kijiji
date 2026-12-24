@@ -1355,16 +1355,21 @@ void main() {
         );
         expect(submitBtn.onPressed, isNotNull);
 
-        // Navigate back to Import step and confirm _nostrPassphraseController was wiped (SEC-S24R2-07)!
+        // Navigate back to Import step and confirm MED-02 wiped BOTH _nostrKeyController
+        // AND _nostrPassphraseController on terminal error (SEC-S24R2-07)!
         final Finder backBtn = find.widgetWithText(TextButton, 'Back');
         await tester.ensureVisible(backBtn);
         await tester.pumpAndSettle();
         await tester.tap(backBtn);
         await tester.pumpAndSettle();
-        final TextField passField = tester.widget<TextField>(
-          find.byKey(const Key('kijiji_onboard_nostr_passphrase_input')),
+        final TextField keyField = tester.widget<TextField>(
+          find.byKey(const Key('kijiji_onboard_nostr_key_input')),
         );
-        expect(passField.controller?.text, isEmpty);
+        expect(keyField.controller?.text, isEmpty);
+        expect(
+          find.byKey(const Key('kijiji_onboard_nostr_passphrase_input')),
+          findsNothing,
+        );
       },
     );
   });

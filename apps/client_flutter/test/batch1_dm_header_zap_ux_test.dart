@@ -59,12 +59,20 @@ class _TrackingBatch1Facade extends FakeAppRuntimeFacade {
     required bool isShop,
     required PickedProfileImage image,
     required bool isBanner,
+    String? displayName,
+    String? about,
+    String? website,
+    String? neighborhoodLabel,
   }) async {
     uploadPhotoCallCount++;
     return super.uploadAndSaveOwnProfilePhoto(
       isShop: isShop,
       image: image,
       isBanner: isBanner,
+      displayName: displayName,
+      about: about,
+      website: website,
+      neighborhoodLabel: neighborhoodLabel,
     );
   }
 
@@ -935,13 +943,16 @@ void main() {
           findsOneWidget,
         );
 
-        // Inline Shop PIN input (`SEC-B1-01`, `SEC-B1-05`, `QA-B1-02`):
+        // Shop Profile & Inline Shop PIN input (`SEC-B1-01`, `SEC-B1-05`, `SEC-SA-06`, `QA-B1-02`):
+        // - switching to Shop tab IMMEDIATELY acquires FLAG_SECURE (ref=1, true)
         // - autocorrect == false && enableSuggestions == false
-        // - focusing acquires FLAG_SECURE (ref=1, true)
-        // - blurring while PIN text is still present KEEPS FLAG_SECURE active (ref=1, true)
-        // - clearing PIN text while unfocused releases FLAG_SECURE (ref=0, false)
+        // - stays protected while inline Shop PIN is focused, blurred, or cleared on Shop tab (ref=1, true)
+        // - Shop PIN dialog nests FLAG_SECURE (ref=2, true) and returns cleanly to ref=1 on Cancel/Unlock
+        // - switching back to Personal tab releases FLAG_SECURE cleanly (ref=0, false)
         await tester.tap(find.byKey(const Key('profile_tab_shop')));
         await tester.pumpAndSettle();
+        expect(security.activeSensitiveLocks, equals(1));
+        expect(transport.calls.last, isTrue);
         await tester.ensureVisible(
           find.byKey(const Key('profile_shop_pin_input')),
         );
@@ -961,7 +972,7 @@ void main() {
           '6543',
         );
         await tester.pumpAndSettle();
-        // Blur to another field while inline Shop PIN text is still non-empty -> MUST STAY LOCKED!
+        // Blur to another field while on Shop tab -> MUST STAY LOCKED!
         await tester.ensureVisible(
           find.byKey(const Key('profile_display_name_input')),
         );
@@ -970,7 +981,7 @@ void main() {
         expect(security.activeSensitiveLocks, equals(1));
         expect(transport.calls.last, isTrue);
 
-        // Clear inline Shop PIN text & blur -> lock releases cleanly (ref=0, false)!
+        // Clear inline Shop PIN text & blur -> Shop tab remains protected (SEC-SA-06, ref=1, true)!
         await tester.ensureVisible(
           find.byKey(const Key('profile_shop_pin_input')),
         );
@@ -984,10 +995,10 @@ void main() {
         );
         await tester.tap(find.byKey(const Key('profile_display_name_input')));
         await tester.pumpAndSettle();
-        expect(security.activeSensitiveLocks, equals(0));
-        expect(transport.calls.last, isFalse);
+        expect(security.activeSensitiveLocks, equals(1));
+        expect(transport.calls.last, isTrue);
 
-        // Shop PIN dialog acquires FLAG_SECURE on PIN_LOCKED_COOLDOWN & releases on Cancel AND on Unlock!
+        // Shop PIN dialog nests FLAG_SECURE on PIN_LOCKED_COOLDOWN (ref=2) & returns to Shop tab lock (ref=1)!
         await tester.ensureVisible(
           find.byKey(const Key('profile_handle_input')),
         );
@@ -1007,23 +1018,23 @@ void main() {
         );
         expect(dialogShopPinField.autocorrect, isFalse);
         expect(dialogShopPinField.enableSuggestions, isFalse);
-        expect(security.activeSensitiveLocks, equals(1));
+        expect(security.activeSensitiveLocks, equals(2));
         expect(transport.calls.last, isTrue);
 
-        // Cancel path releases lock cleanly!
+        // Cancel path releases dialog lock cleanly back to Shop tab lock (ref=1)!
         await tester.tap(
           find.byKey(const Key('profile_shop_pin_dialog_cancel_btn')),
         );
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('profile_shop_pin_dialog')), findsNothing);
-        expect(security.activeSensitiveLocks, equals(0));
-        expect(transport.calls.last, isFalse);
+        expect(security.activeSensitiveLocks, equals(1));
+        expect(transport.calls.last, isTrue);
 
-        // Unlock path acquires lock (ref=1, true) & releases after unlock (ref=0, false)!
+        // Unlock path nests lock (ref=2, true) & releases dialog lock cleanly back to Shop tab lock (ref=1)!
         await tester.tap(find.byKey(const Key('profile_reserve_handle_btn')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('profile_shop_pin_dialog')), findsOneWidget);
-        expect(security.activeSensitiveLocks, equals(1));
+        expect(security.activeSensitiveLocks, equals(2));
         expect(transport.calls.last, isTrue);
 
         await tester.enterText(
@@ -1035,9 +1046,18 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('profile_shop_pin_dialog')), findsNothing);
+        expect(security.activeSensitiveLocks, equals(1));
+        expect(transport.calls.last, isTrue);
+        expect(facade.requireShopPinOnHandle, isFalse);
+
+        // Switching back to Personal tab releases Shop FLAG_SECURE lock cleanly (ref=0, false)!
+        await tester.ensureVisible(
+          find.byKey(const Key('profile_tab_personal')),
+        );
+        await tester.tap(find.byKey(const Key('profile_tab_personal')));
+        await tester.pumpAndSettle();
         expect(security.activeSensitiveLocks, equals(0));
         expect(transport.calls.last, isFalse);
-        expect(facade.requireShopPinOnHandle, isFalse);
 
         // Part B: BitcoinAmountSheet Spend PIN card acquires FLAG_SECURE on PIN_LOCKED_COOLDOWN & releases after unlock!
         await tester.pumpWidget(
@@ -1085,7 +1105,10 @@ void main() {
         );
         expect(spendPinField.autocorrect, isFalse);
         expect(spendPinField.enableSuggestions, isFalse);
-        expect(security.activeSensitiveLocks, equals(1));
+        // HIGH-01: BitcoinAmountSheet holds a sheet-level FLAG_SECURE lock (1)
+        // plus the nested Spend PIN sub-flow lock (2), releasing cleanly to 1 on
+        // Paid receipt and 0 on sheet dismissal.
+        expect(security.activeSensitiveLocks, equals(2));
         expect(transport.calls.last, isTrue);
 
         await tester.enterText(
@@ -1101,8 +1124,9 @@ void main() {
           findsNothing,
         );
         expect(find.byKey(const Key('amount_sheet_paid_view')), findsOneWidget);
-        // SEC-M23-02: inline Paid Receipt retains FLAG_SECURE until sheet is dismissed!
-        expect(security.activeSensitiveLocks, equals(1));
+        // SEC-M23-02 + HIGH-01: inline Paid Receipt retains sheet + receipt FLAG_SECURE locks
+        // until sheet is dismissed (both release cleanly to 0 on close)!
+        expect(security.activeSensitiveLocks, equals(2));
         expect(transport.calls.last, isTrue);
 
         await tester.tap(find.byKey(const Key('amount_sheet_close_btn')));

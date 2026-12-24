@@ -12,6 +12,7 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../application/screen_security_controller.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
@@ -24,6 +25,7 @@ Future<void> showMerchantPosSheet({
   required HomeSnapshot snapshot,
   required VoidCallback onStateChanged,
   VoidCallback? onEditShopProfile,
+  ScreenSecurityController? screenSecurity,
 }) {
   return showRoundedCommunitySheet<void>(
     context: context,
@@ -33,6 +35,7 @@ Future<void> showMerchantPosSheet({
         snapshot: snapshot,
         onStateChanged: onStateChanged,
         onEditShopProfile: onEditShopProfile,
+        screenSecurity: screenSecurity,
       );
     },
   );
@@ -48,12 +51,14 @@ class MerchantPosSheet extends StatefulWidget {
     required this.snapshot,
     required this.onStateChanged,
     this.onEditShopProfile,
+    this.screenSecurity,
   });
 
   final AppRuntimeFacade facade;
   final HomeSnapshot snapshot;
   final VoidCallback onStateChanged;
   final VoidCallback? onEditShopProfile;
+  final ScreenSecurityController? screenSecurity;
 
   @override
   State<MerchantPosSheet> createState() => _MerchantPosSheetState();
@@ -63,6 +68,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
   static final RegExp _hex64Pattern = RegExp(r'^[0-9a-f]{64}$');
 
   final TextEditingController _staffPubkeyController = TextEditingController();
+  ScreenSecurityController? _activeScreenSecurity;
 
   bool _copiedDisplayLink = false;
   String? _pendingPairingCode;
@@ -71,7 +77,36 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
   bool _staffStatusIsError = false;
 
   @override
+  void initState() {
+    super.initState();
+    _activeScreenSecurity =
+        widget.screenSecurity ??
+        ScreenSecurityScope.readOf(context) ??
+        ScreenSecurityController.shared;
+    _activeScreenSecurity!.acquireSensitiveLock().ignore();
+  }
+
+  @override
+  void didUpdateWidget(covariant MerchantPosSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.screenSecurity, widget.screenSecurity)) {
+      final ScreenSecurityController? previous = _activeScreenSecurity;
+      final ScreenSecurityController next =
+          widget.screenSecurity ??
+          ScreenSecurityScope.readOf(context) ??
+          ScreenSecurityController.shared;
+      if (!identical(previous, next)) {
+        _activeScreenSecurity = next;
+        next.acquireSensitiveLock().ignore();
+        previous?.releaseSensitiveLock().ignore();
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    _activeScreenSecurity?.releaseSensitiveLock().ignore();
+    _activeScreenSecurity = null;
     _staffPubkeyController.clear();
     _staffPubkeyController.dispose();
     super.dispose();
@@ -190,6 +225,59 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
       }
     });
     widget.onStateChanged();
+  }
+
+  Future<void> _confirmAndRevokeStaff(MerchantStaffMember member) async {
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(
+          key: const Key('pos_revoke_staff_confirm_dialog'),
+          backgroundColor: KijijiTokens.surfaceCardWhite,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(22),
+          ),
+          title: const Text(
+            'Revoke Cashier Access?',
+            style: TextStyle(
+              fontSize: 16.5,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.inkPrimary,
+            ),
+          ),
+          content: Text(
+            '${member.displayName} will immediately lose receive-only POS access for ${widget.snapshot.shopName}.',
+            style: const TextStyle(
+              fontSize: 13.5,
+              height: 1.4,
+              color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              key: const Key('pos_revoke_staff_cancel_btn'),
+              style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              key: const Key('pos_revoke_staff_confirm_btn'),
+              style: FilledButton.styleFrom(
+                backgroundColor: KijijiTokens.statusDanger,
+                foregroundColor: const Color(0xFFFFFFFF),
+                minimumSize: const Size(44, 44),
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Revoke'),
+            ),
+          ],
+        );
+      },
+    );
+    if (!mounted || confirmed != true) {
+      return;
+    }
+    _revokeStaff(member);
   }
 
   void _revokeStaff(MerchantStaffMember member) {
@@ -540,7 +628,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                             fontWeight: FontWeight.w700,
                             color: _staffStatusIsError
                                 ? KijijiTokens.statusDanger
-                                : KijijiTokens.statusPositive,
+                                : KijijiTokens.statusPositiveInk,
                           ),
                         ),
                         if (_staffStatusIsError)
@@ -641,12 +729,13 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                           else
                             FilledButton(
                               key: Key('pos_revoke_staff_${member.staffPubkey}'),
-                              onPressed: () => _revokeStaff(member),
+                              onPressed: () =>
+                                  _confirmAndRevokeStaff(member).ignore(),
                               style: FilledButton.styleFrom(
                                 backgroundColor:
                                     KijijiTokens.statusDanger,
                                 foregroundColor: const Color(0xFFFFFFFF),
-                                minimumSize: const Size(44, 34),
+                                minimumSize: const Size(44, 44),
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 12,
                                   vertical: 6,

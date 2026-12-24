@@ -20,7 +20,9 @@ class KijijiTokens {
   static const Color surfaceEditorialTint = Color(0xFFFDFBF7);
   static const Color surfaceCappuccino = Color(0xFFE2D2BE);
   static const Color accentBitcoin = Color(0xFFF7931A);
+  static const Color accentBitcoinInk = Color(0xFFB45309);
   static const Color statusPositive = Color(0xFF0F9F8F);
+  static const Color statusPositiveInk = Color(0xFF0A6E63);
   static const Color statusPositiveTint = Color(0xFFEEFBF9);
   static const Color statusDanger = Color(0xFFC62828);
   static const Color statusDangerTint = Color(0xFFFDECEC);
@@ -174,6 +176,37 @@ ThemeData buildKijijiTheme() {
           fontWeight: FontWeight.w700,
           fontSize: 13,
         ),
+      ),
+    ),
+    chipTheme: const ChipThemeData(
+      selectedColor: KijijiTokens.surfaceSunGold,
+      backgroundColor: KijijiTokens.surfacePaper,
+      disabledColor: KijijiTokens.surfaceCappuccino,
+      checkmarkColor: KijijiTokens.surfaceEspresso,
+      deleteIconColor: KijijiTokens.inkPrimary,
+      side: BorderSide.none,
+      shape: StadiumBorder(),
+      labelStyle: TextStyle(
+        color: KijijiTokens.inkPrimary,
+        fontWeight: FontWeight.w600,
+        fontSize: 12.5,
+      ),
+      secondaryLabelStyle: TextStyle(
+        color: KijijiTokens.inkPrimary,
+        fontWeight: FontWeight.w700,
+        fontSize: 12.5,
+      ),
+    ),
+    switchTheme: SwitchThemeData(
+      trackOutlineColor: const WidgetStatePropertyAll<Color>(Colors.transparent),
+      trackOutlineWidth: const WidgetStatePropertyAll<double>(0),
+      trackColor: WidgetStateProperty.resolveWith<Color>(
+        (Set<WidgetState> states) => states.contains(WidgetState.selected)
+            ? KijijiTokens.accentBitcoin
+            : KijijiTokens.surfaceCappuccino,
+      ),
+      thumbColor: const WidgetStatePropertyAll<Color>(
+        KijijiTokens.surfaceCardWhite,
       ),
     ),
   );

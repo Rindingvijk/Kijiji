@@ -54,11 +54,16 @@ class ScreenSecurityController extends ChangeNotifier {
   final bool defaultSecure;
 
   int _sensitiveLocks = 0;
+  int _syncGeneration = 0;
+  Future<void> _pendingChannelOp = Future<void>.value();
   bool _isDisposed = false;
   bool _notifyScheduled = false;
 
   /// Current active nested lock count (always `>= 0`).
   int get activeSensitiveLocks => _sensitiveLocks;
+
+  /// Monotonic transition counter used to drop stale `setFlagSecure(false)` ops (`HIGH-01`).
+  int get syncGeneration => _syncGeneration;
 
   /// Whether `FLAG_SECURE` is expected to be active on the Android window.
   bool get isFlagSecureExpected => defaultSecure || _sensitiveLocks > 0;
@@ -76,18 +81,54 @@ class ScreenSecurityController extends ChangeNotifier {
     });
   }
 
+  Future<void> _enqueueSync(bool requestedEnabled) {
+    final int generation = ++_syncGeneration;
+    final Future<void> previous = _pendingChannelOp;
+    final Future<void> nextOp = _runSerialized(
+      previous: previous,
+      generation: generation,
+      requestedEnabled: requestedEnabled,
+    );
+    _pendingChannelOp = nextOp;
+    return nextOp;
+  }
+
+  Future<void> _runSerialized({
+    required Future<void> previous,
+    required int generation,
+    required bool requestedEnabled,
+  }) async {
+    try {
+      await previous;
+    } on Object {
+      // Never allow an earlier transport failure to stall subsequent security ops.
+    }
+    if (_isDisposed) {
+      return;
+    }
+    // Never emit a stale `setFlagSecure(false)` once superseded by a newer transition
+    // or while `defaultSecure` / any sensitive lock is currently active (`HIGH-01`).
+    if (!requestedEnabled &&
+        (generation != _syncGeneration || isFlagSecureExpected)) {
+      return;
+    }
+    await _transport.setFlagSecure(
+      requestedEnabled ? true : isFlagSecureExpected,
+    );
+  }
+
   /// Reconciles window `FLAG_SECURE` with [defaultSecure] and active sensitive locks
   /// during startup (keeping `FLAG_SECURE` active whenever `defaultSecure` is `true`
   /// or any sensitive surface currently holds a lock).
-  Future<void> ensureDefaultProtection() async {
-    await _transport.setFlagSecure(defaultSecure || _sensitiveLocks > 0);
+  Future<void> ensureDefaultProtection() {
+    return _enqueueSync(isFlagSecureExpected);
   }
 
   /// Acquires a ref-counted sensitive-screen lock and enforces `setFlagSecure(true)`.
-  Future<void> acquireSensitiveLock() async {
+  Future<void> acquireSensitiveLock() {
     _sensitiveLocks++;
     _scheduleNotify();
-    await _transport.setFlagSecure(true);
+    return _enqueueSync(true);
   }
 
   /// Releases one sensitive-screen lock (clamped at `0`).
@@ -95,19 +136,20 @@ class ScreenSecurityController extends ChangeNotifier {
   /// When [defaultSecure] is `true`, NEVER emits `setFlagSecure(false)` (`SEC-M21-06`).
   /// When [defaultSecure] is `false`, clears `FLAG_SECURE` only once all ref-counted
   /// sensitive locks have been released (`_sensitiveLocks == 0`).
-  Future<void> releaseSensitiveLock() async {
+  Future<void> releaseSensitiveLock() {
     if (_sensitiveLocks <= 0) {
       _sensitiveLocks = 0;
-      return;
+      return Future<void>.value();
     }
     _sensitiveLocks--;
     _scheduleNotify();
     if (defaultSecure) {
-      return;
+      return Future<void>.value();
     }
     if (_sensitiveLocks == 0) {
-      await _transport.setFlagSecure(false);
+      return _enqueueSync(false);
     }
+    return Future<void>.value();
   }
 
   @override

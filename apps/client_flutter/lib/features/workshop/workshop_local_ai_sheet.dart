@@ -2,7 +2,7 @@
 ///
 /// Architectural Isolation (`DAG-02`):
 /// - Imports ONLY `package:material_ui/material_ui.dart`, `../../presentation/theme.dart`,
-///   and `../../presentation/widgets/stift_icon.dart`.
+///   `../../presentation/widgets/rounded_sheet.dart`, and `../../presentation/widgets/stift_icon.dart`.
 /// - ZERO imports of `app_runtime_facade.dart`, `core/security/`, wallet, custody, DM,
 ///   or Classroom homework layers!
 /// - Renders AI responses strictly via non-clickable plain `Text` (`SEC-EXP-03`,
@@ -11,6 +11,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../presentation/theme.dart';
+import '../../presentation/widgets/rounded_sheet.dart';
 import '../../presentation/widgets/stift_icon.dart';
 
 /// Plain-text response tuple passed from the host into the strictly isolated AI drawer.
@@ -124,7 +125,7 @@ class _WorkshopLocalAiSheetState extends State<WorkshopLocalAiSheet> {
     final double viewPadTop = MediaQuery.viewPaddingOf(context).top;
     final double topSafe = viewPadTop > padTop ? viewPadTop : padTop;
     final double bottomInset = MediaQuery.viewInsetsOf(context).bottom;
-    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+    final double bottomSafe = effectiveBottomSafeInset(context);
 
     // Identify the latest assistant message index so Key('workshop_ai_plain_text') stays unique.
     int latestAssistantIndex = -1;

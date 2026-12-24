@@ -7,7 +7,12 @@
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart'
-    show MethodChannel, MissingPluginException, PlatformException;
+    show
+        Clipboard,
+        ClipboardData,
+        MethodChannel,
+        MissingPluginException,
+        PlatformException;
 
 /// Overwrites [bytes] with zeroes in-place when mutable, safely ignoring
 /// `UnsupportedError` on read-only typed-data views returned by Android's
@@ -61,6 +66,7 @@ class KeystoreVaultChannel {
 
   static const String channelName = 'org.kijiji.community/key_custody';
   static const String bootstrapMethodName = 'getOrCreateStorageBootstrap';
+  static const String wipeMasterStorageKeyMethodName = 'wipeMasterStorageKey';
   static const int expectedMasterKeyLength = 32;
 
   final MethodChannel _channel;
@@ -79,6 +85,26 @@ class KeystoreVaultChannel {
       rethrow;
     } on Object {
       throw StateError('KEYSTORE_UNAVAILABLE');
+    }
+  }
+
+  /// Requests Android `KeystoreVaultBridge` to wipe the wrapped Master Storage Key
+  /// and delete its AndroidKeyStore wrapping alias during full device reset (`HIGH-04`).
+  ///
+  /// Gracefully returns `false` on non-Android/unsupported platforms or errors without
+  /// echoing paths, keys, or raw platform exceptions.
+  Future<bool> wipeMasterStorageKey() async {
+    try {
+      final Object? raw = await _channel.invokeMethod<Object?>(
+        wipeMasterStorageKeyMethodName,
+      );
+      return raw == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    } on Object {
+      return false;
     }
   }
 
@@ -161,6 +187,8 @@ class ScreenSecurityChannel {
   static const String channelName = 'org.kijiji.community/screen_security';
   static const String setFlagSecureMethodName = 'setFlagSecure';
   static const String isFlagSecureEnabledMethodName = 'isFlagSecureEnabled';
+  static const String copySensitiveToClipboardMethodName =
+      'copySensitiveToClipboard';
 
   final MethodChannel _channel;
 
@@ -185,6 +213,46 @@ class ScreenSecurityChannel {
     } on MissingPluginException {
       return false;
     } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Copies sensitive secret text to the Android clipboard marked as sensitive
+  /// (`EXTRA_IS_SENSITIVE`) with timed auto-clear after [autoClearSeconds].
+  ///
+  /// Falls back cleanly to Flutter [Clipboard.setData] on non-Android/test hosts
+  /// where `ScreenSecurityGuard` is absent.
+  Future<bool> copySensitiveToClipboard(
+    String text, {
+    int autoClearSeconds = 60,
+  }) async {
+    if (text.isEmpty) {
+      return false;
+    }
+    final int effectiveSeconds =
+        autoClearSeconds <= 0 ? 60 : autoClearSeconds.clamp(1, 300);
+    try {
+      final Object? raw = await _channel.invokeMethod<Object?>(
+        copySensitiveToClipboardMethodName,
+        <String, Object>{
+          'text': text,
+          'autoClearSeconds': effectiveSeconds,
+        },
+      );
+      if (raw is bool) {
+        return raw;
+      }
+      return true;
+    } on MissingPluginException {
+      try {
+        await Clipboard.setData(ClipboardData(text: text));
+        return true;
+      } on Object {
+        return false;
+      }
+    } on PlatformException {
+      return false;
+    } on Object {
       return false;
     }
   }

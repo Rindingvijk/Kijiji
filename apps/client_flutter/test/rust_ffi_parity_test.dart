@@ -796,25 +796,31 @@ void main() {
     await tester.pumpWidget(SovereignCommunityApp(facade: lockedFacade));
     await tester.pumpAndSettle();
 
-    // Tapping Settings -> quick Unlock under live FFI MUST NOT throw StateError; prompts 3-word quiz
+    // P0-4: Under live FFI (!supportsDemoBackupUnlock), demo quick Unlock button is cleanly HIDDEN!
     await tester.tap(find.byKey(const mui.Key('dock_tab_settings')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const mui.Key('settings_complete_backup_btn')));
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
     expect(
-      find.byKey(const mui.Key('settings_backup_quiz_required_snackbar')),
-      findsOneWidget,
+      find.byKey(const mui.Key('settings_complete_backup_btn')),
+      findsNothing,
     );
     expect(
       lockedFacade.loadHomeSnapshot().walletBackupState,
       equals(WalletBackupState.lockedUnbacked),
     );
 
-    // Tapping Wallet -> QR while locked MUST fail closed (no L1 deposit QR shown — backup gate rendered!)
+    // P0-4 & P0-7: Wallet header while locked shows 'Wallet Locked' + Start Backup Check
+    // and hides misleading live '0 sats' / Send / Receive / QR pills!
     await tester.tap(find.byKey(const mui.Key('dock_tab_wallet')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const mui.Key('wallet_action_qr_btn')));
+    expect(
+      find.byKey(const mui.Key('wallet_header_locked_banner')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const mui.Key('wallet_action_qr_btn')), findsNothing);
+    // Home Receive while locked still fails closed with Backup Gate inside BitcoinAmountSheet
+    await tester.tap(find.byKey(const mui.Key('dock_tab_home')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const mui.Key('home_header_receive_btn')));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(
@@ -1176,6 +1182,15 @@ void main() {
     );
     await tester.tap(
       find.byKey(const mui.Key('pos_revoke_staff_$liveCashierKey')),
+    );
+    await tester.pumpAndSettle();
+    // P0-8: Confirm destructive cashier revoke dialog
+    expect(
+      find.byKey(const mui.Key('pos_revoke_staff_confirm_dialog')),
+      findsOneWidget,
+    );
+    await tester.tap(
+      find.byKey(const mui.Key('pos_revoke_staff_confirm_btn')),
     );
     await tester.pumpAndSettle();
     expect(facade.loadMerchantStaff().first.isRevoked, isTrue);
@@ -3907,10 +3922,12 @@ void main() {
       );
       expect(facade.issuePhysicalQrInvite().success, isFalse);
 
-      // 8. ResetDeviceToOnboarding: fails closed without BOTH backup ack + 'RESET'; succeeds with both & wipes vault!
+      // 8. ResetDeviceToOnboarding (`HIGH-04`, `QA-SPRINTA-01`): fails closed without backup ack,
+      //    'RESET' phrase, OR valid Spend PIN while Personal vault is loaded; succeeds with all 3 & wipes vault!
       final SimpleActionResult resetNoAck = facade.resetDeviceToOnboarding(
         confirmBackupAcknowledged: false,
         confirmWipePhrase: 'RESET',
+        spendPin: '123456789012',
       );
       expect(resetNoAck.success, isFalse);
       expect(resetNoAck.errorCode, equals('WALLET_BACKUP_REQUIRED'));
@@ -3918,13 +3935,31 @@ void main() {
       final SimpleActionResult resetBadPhrase = facade.resetDeviceToOnboarding(
         confirmBackupAcknowledged: true,
         confirmWipePhrase: 'NOPE',
+        spendPin: '123456789012',
       );
       expect(resetBadPhrase.success, isFalse);
       expect(resetBadPhrase.errorCode, equals('WALLET_BACKUP_REQUIRED'));
 
+      final SimpleActionResult resetMissingPin = facade.resetDeviceToOnboarding(
+        confirmBackupAcknowledged: true,
+        confirmWipePhrase: 'RESET',
+      );
+      expect(resetMissingPin.success, isFalse);
+
+      final SimpleActionResult resetWrongPin = facade.resetDeviceToOnboarding(
+        confirmBackupAcknowledged: true,
+        confirmWipePhrase: 'RESET',
+        spendPin: '000000',
+      );
+      expect(resetWrongPin.success, isFalse);
+      expect(resetWrongPin.errorCode, equals('PIN_LOCKED_COOLDOWN'));
+      // Advance virtual clock past Rust's legitimate 30s Spend PIN backoff cooldown before valid PIN reset (`QA-SPRINTA-01b`).
+      facade.advanceVirtualClockForTest(35);
+
       final SimpleActionResult resetOk = facade.resetDeviceToOnboarding(
         confirmBackupAcknowledged: true,
         confirmWipePhrase: 'RESET',
+        spendPin: '123456789012',
       );
       expect(resetOk.success, isTrue, reason: resetOk.message);
       // Vault wiped: Spend PIN unlock now fails closed cleanly

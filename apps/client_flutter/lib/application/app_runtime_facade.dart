@@ -8,6 +8,8 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import '../core/security/native_security_channels.dart'
+    show ScreenSecurityChannel;
 import '../core/security/security_guards.dart';
 import 'community_models.dart';
 import 'dm_payment_request_parser.dart';
@@ -513,19 +515,159 @@ abstract class AppRuntimeFacade {
     );
   }
 
-  /// Returns `true` when [profile] represents a Verified Merchant / Shop or a
-  /// Community Steward (`Owner` / `BoardAdmin` / `Moderator`), enforcing the
-  /// `Tourist` direct-message recipient allowlist (`ADR-0006` §10.4, `SEC-T4-03`).
+  static final RegExp _canonicalHex64Pattern = RegExp(r'^[0-9a-f]{64}$');
+  static final RegExp _canonicalRootSha256Path = RegExp(r'^/[0-9a-f]{64}$');
+
+  /// Extracts a canonical 64-char lowercase SHA-256 digest from a bare 64-hex string,
+  /// `blossom://<64hex>`, `/blossom/<64hex>`, `/<64hex>`, `https://<allowedHost>/blossom/<64hex>`,
+  /// or `https://<allowedHost>/<64hex>` (`C2`, `SEC-B1-02`, `SEC-M22-SPEC-02`).
+  ///
+  /// Fails closed (`null`) for off-origin `https://` URLs, plaintext `http://`,
+  /// non-443 ports, userinfo, query/fragment, or malformed hashes.
+  static String? extractPinnedBlossomSha256(
+    String? urlOrSha256, {
+    required String? allowedBlossomOriginUrl,
+  }) {
+    if (urlOrSha256 == null) return null;
+    final String trimmed = urlOrSha256.trim();
+    if (trimmed.isEmpty ||
+        trimmed.length > 2048 ||
+        _forbiddenBlossomUrlChars.hasMatch(trimmed)) {
+      return null;
+    }
+    final String lower = trimmed.toLowerCase();
+    if (_canonicalHex64Pattern.hasMatch(lower)) {
+      return lower;
+    }
+    if (lower.startsWith('blossom://')) {
+      final String digest = lower.substring('blossom://'.length);
+      return _canonicalHex64Pattern.hasMatch(digest) ? digest : null;
+    }
+    if (trimmed.startsWith('/')) {
+      if (trimmed.contains('?') ||
+          trimmed.contains('#') ||
+          trimmed.contains('%') ||
+          trimmed.contains(r'\') ||
+          trimmed.contains('..')) {
+        return null;
+      }
+      if (_canonicalBlossomSha256Path.hasMatch(lower)) {
+        return lower.substring('/blossom/'.length);
+      }
+      if (_canonicalRootSha256Path.hasMatch(lower)) {
+        return lower.substring(1);
+      }
+      return null;
+    }
+    final String? pinnedBlossomUrl = sanitizePinnedBlossomImageUrl(
+      trimmed,
+      allowedBlossomOriginUrl: allowedBlossomOriginUrl,
+    );
+    if (pinnedBlossomUrl != null) {
+      return extractBlossomSha256(pinnedBlossomUrl);
+    }
+    // Also permit canonical `https://<allowedHost>/<64hex>` strictly pinned to active origin.
+    final String? allowedHost =
+        _parsePinnedHttpsOriginHost(allowedBlossomOriginUrl);
+    if (allowedHost == null ||
+        !lower.startsWith('https://') ||
+        trimmed.contains(r'\') ||
+        trimmed.contains('@') ||
+        trimmed.contains('?') ||
+        trimmed.contains('#') ||
+        trimmed.contains('%')) {
+      return null;
+    }
+    final Uri? uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        uri.scheme.toLowerCase() != 'https' ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.hasPort && uri.port != 443)) {
+      return null;
+    }
+    final String host = uri.host.toLowerCase();
+    if (!isValidPublicFqdn(host) || host != allowedHost) {
+      return null;
+    }
+    final String withoutScheme = trimmed.substring('https://'.length);
+    final int slashIdx = withoutScheme.indexOf('/');
+    if (slashIdx <= 0) return null;
+    final String rawAuthority =
+        withoutScheme.substring(0, slashIdx).toLowerCase();
+    final String rawPath = withoutScheme.substring(slashIdx).toLowerCase();
+    if (rawAuthority != allowedHost && rawAuthority != '$allowedHost:443') {
+      return null;
+    }
+    if (!_canonicalRootSha256Path.hasMatch(rawPath)) {
+      return null;
+    }
+    return rawPath.substring(1);
+  }
+
+  /// Canonical authoritative merchant role wire tags (`MED-05`).
+  static const Set<String> authoritativeMerchantRoleTags = <String>{
+    'verified_merchant',
+    'verifiedmerchant',
+    'merchant_owner',
+    'merchant_staff',
+    'shop_manager',
+    'cashier_pos',
+  };
+
+  /// Canonical authoritative community steward role wire tags (`MED-05`).
+  static const Set<String> authoritativeStewardRoleTags = <String>{
+    'owner',
+    'community_owner',
+    'board_admin',
+    'boardadmin',
+    'moderator',
+    'steward',
+    'community_steward',
+  };
+
+  /// Exact display badge fallback ONLY when structured [UserProfileModel.authoritativeRole]
+  /// is absent (strictly exact equality — ZERO substring `.contains(...)` matching, `MED-05`).
+  static const Set<String> _exactLegacyTrustedRoleBadges = <String>{
+    'verified merchant',
+    'shop profile',
+    'community steward',
+    'owner',
+    'board admin',
+    'moderator',
+  };
+
+  static bool isAuthoritativeMerchantRoleTag(String? role) {
+    final String norm = (role ?? '').trim().toLowerCase();
+    return norm.isNotEmpty && authoritativeMerchantRoleTags.contains(norm);
+  }
+
+  static bool isAuthoritativeStewardRoleTag(String? role) {
+    final String norm = (role ?? '').trim().toLowerCase();
+    return norm.isNotEmpty && authoritativeStewardRoleTags.contains(norm);
+  }
+
+  /// Returns `true` when [profile] represents an authoritative Verified Merchant / Shop
+  /// or Community Steward (`Owner` / `BoardAdmin` / `Moderator`), enforcing the
+  /// `Tourist` direct-message recipient allowlist (`ADR-0006` §10.4, `SEC-T4-03`, `MED-05`).
+  ///
+  /// Uses structured slot/flag/role fields rather than fragile free-text `.contains()`
+  /// substring matching.
   static bool isVerifiedMerchantOrStewardProfile(UserProfileModel profile) {
-    if (profile.isShopProfile) return true;
-    final String lower = profile.roleBadge.trim().toLowerCase();
-    return lower.contains('merchant') ||
-        lower.contains('shop') ||
-        lower.contains('steward') ||
-        lower.contains('owner') ||
-        lower.contains('board') ||
-        lower.contains('moderator') ||
-        lower.contains('admin');
+    if (profile.isShopProfile ||
+        profile.isVerifiedMerchant ||
+        profile.isCommunitySteward) {
+      return true;
+    }
+    final String? authRole = profile.authoritativeRole?.trim().toLowerCase();
+    if (authRole != null && authRole.isNotEmpty) {
+      return authoritativeMerchantRoleTags.contains(authRole) ||
+          authoritativeStewardRoleTags.contains(authRole);
+    }
+    final String exactBadge = profile.roleBadge.trim().toLowerCase();
+    return _exactLegacyTrustedRoleBadges.contains(exactBadge);
   }
 
   /// Returns `true` when [relayUrl] is empty or targets a reserved RFC 2606
@@ -671,6 +813,30 @@ abstract class AppRuntimeFacade {
     String? replyToAuthorPubkey,
   });
 
+  /// Upload-first async Townsquare publisher (`C4`): stages & uploads any attached
+  /// photos BEFORE signing the Nostr `kind: 1` event so the event embeds Rust's
+  /// authoritative post-EXIF-strip `blossom://<sha256>` (or verified public URL for
+  /// International) and surfaces real upload errors instead of swallowing them.
+  Future<TownsquarePublishResult> publishTownsquarePostWithPhotos({
+    required TownsquareScope scope,
+    TownsquareScope? originScope,
+    String channelH = 'general',
+    required String content,
+    int? discountPercent,
+    TownsquarePostKind? postKind,
+    ProfileSlot? authorSlot,
+    List<Uint8List>? photoBytesList,
+    List<String>? imageRefs,
+    String? linkedListingId,
+    int? discountExpiresAtUnix,
+    String? eventTitle,
+    int? eventStartUnix,
+    String? eventLocationLabel,
+    bool pinAnnouncement = false,
+    String? replyToPostId,
+    String? replyToAuthorPubkey,
+  });
+
   /// Townsquare replies, reposts, event RSVPs, bookmarks, moderation, mutes & role helpers (`ADR-0006` §10).
   List<TownsquareReplyItem> loadTownsquareReplies(String postId);
   TownsquarePublishResult replyToTownsquarePost({
@@ -713,6 +879,13 @@ abstract class AppRuntimeFacade {
   /// Stages & uploads 1–4 EXIF-stripped compressed photos to the configured public Blossom
   /// server (`BUD-02`), caching bytes in volatile RAM and returning verified `https://` URLs.
   Future<TownsquarePhotoUploadBatchResult> uploadInternationalPostPhotos(
+    List<Uint8List> photos,
+  );
+
+  /// Stages & uploads 1–4 EXIF-stripped photos to the active community's Class `B-1`
+  /// Blossom server (`C4`), caching bytes under Rust's authoritative post-EXIF-strip
+  /// `sha256` and returning canonical `blossom://<rust_sha256>` references.
+  Future<TownsquarePhotoUploadBatchResult> uploadCommunityPhotos(
     List<Uint8List> photos,
   );
   TownsquareActionResult toggleEventRsvp({
@@ -775,6 +948,32 @@ abstract class AppRuntimeFacade {
   List<MarketProductItem> loadMarketListings();
   int get cachedListingPhotoCount;
   MarketListingPublishResult publishMarketListing({
+    required String title,
+    String description = '',
+    required int priceSats,
+    String? priceAmountStr,
+    String? currency,
+    String? category,
+    String? discountLabel,
+    Uint8List? photoBytes,
+    List<Uint8List>? photoBytesList,
+    List<String>? retainedImageRefs,
+    List<String>? tags,
+    MarketStockMode stockMode = MarketStockMode.singleItem,
+    MarketFulfillmentMode fulfillmentMode = MarketFulfillmentMode.pickup,
+    MarketPaymentPreference paymentPreference =
+        MarketPaymentPreference.payAtPickup,
+    String? pickupArea,
+    String? listingId,
+    ProfileSlot? authorSlot,
+    bool? isShopSlot,
+  });
+
+  /// Upload-first async Market listing publisher (`C4`): stages & uploads any attached
+  /// photos via Rust Class `B-1` Blossom BEFORE signing `kind: 30402` so the signed
+  /// event embeds Rust's authoritative post-EXIF-strip `blossom://<sha256>` and
+  /// surfaces real upload errors instead of swallowing them.
+  Future<MarketListingPublishResult> publishMarketListingWithPhotos({
     required String title,
     String description = '',
     required int priceSats,
@@ -1402,12 +1601,47 @@ abstract class AppRuntimeFacade {
     String storageClass = 'B-1',
     String? blossomUrl,
   });
+
+  /// Instant synchronous RAM cache lookup for a Class `B-1` Blossom image (`C2`)
+  /// preventing image flicker across widget rebuilds. Returns `null` on cache miss.
+  Uint8List? peekCachedBlossomImageBytes(String urlOrSha256);
+
+  /// Authenticated Class `B-1` Blossom image fetcher (`C2`): resolves `blossom://<hex>`,
+  /// `https://<activeBlossomHost>/blossom/<hex>`, `/<hex>`, or bare 64-hex `sha256`,
+  /// checks the bounded LRU RAM cache (`<= 48` images), deduplicates in-flight fetches,
+  /// invokes Rust `fetch_blossom_image_file` with `X-Nostr-Auth` `kind:27235` +
+  /// `storage_class: "B-1"`, validates & caches bytes in RAM, and returns `Uint8List?`.
+  Future<Uint8List?> fetchAuthenticatedBlossomImage(String urlOrSha256);
+
+  /// Copies sensitive secret text via Android's `ScreenSecurityGuard` channel
+  /// (`EXTRA_IS_SENSITIVE` + timed auto-clear) without exposing Tier-1 channels to
+  /// Tier-3 Presentation (`DAG-03`).
+  Future<bool> copySensitiveToClipboard(
+    String text, {
+    int autoClearSeconds = 60,
+  });
+
+  /// Authoritatively checks whether [profile] belongs to a Verified Merchant/Shop or
+  /// Community Steward (`Owner`/`BoardAdmin`/`Moderator`) using structured slot/role
+  /// fields rather than fragile free-text substring matching (`MED-05`).
+  bool isAuthoritativeMerchantOrSteward(UserProfileModel profile);
+
   Future<void> disposeAndDrain();
+
+  /// Completes native device-reset storage & Keystore MSK wipe (`SEC-SA-02`, `CR-A-01`).
+  ///
+  /// Callers MUST invoke this strictly AFTER `await disposeAndDrain()` so the SQLite
+  /// DB/WAL is cleanly closed before wiping `KeystoreVaultBridge` MSK & vault artifacts.
+  /// Returns `true` when the native wipe succeeded (or on Web/offline fake).
+  Future<bool> completeNativeDeviceResetStorageWipe();
 
   /// Slice 5 Profiles, Wallet-Linked Lightning Addresses (`lud16`), Multi-Community,
   /// Relays, Private NIP-17 DMs, Wallet Contacts & Confidential Reports.
   UserProfileModel loadOwnProfile({required bool isShop});
-  UserProfileModel? loadPublicProfile(String pubkey);
+  UserProfileModel? loadPublicProfile(
+    String pubkey, {
+    TownsquareScope? scope,
+  });
 
   /// Returns `true` when [pubkey] is known strictly from Public International
   /// Nostr relays rather than the private LocalCommunity profile set.
@@ -1464,6 +1698,8 @@ abstract class AppRuntimeFacade {
     required String about,
     String? pictureAssetPath,
     String? bannerAssetPath,
+    bool clearPicture = false,
+    bool clearBanner = false,
     String? website,
     String? neighborhoodLabel,
     String? linkedShopPubkey,
@@ -1484,10 +1720,17 @@ abstract class AppRuntimeFacade {
   /// with native storage configured, stages the EXIF-stripped photo inside the app's
   /// private `media_staging/` directory, uploads it to Blossom (`B-1`), and publishes
   /// the updated `kind: 0` profile with the resulting HTTPS Blossom URL.
+  ///
+  /// Optional [displayName], [about], [website], and [neighborhoodLabel] overrides
+  /// preserve the user's unsaved form inputs when uploading a photo (`C3 #4`).
   Future<ProfileOperationResult> uploadAndSaveOwnProfilePhoto({
     required bool isShop,
     required PickedProfileImage image,
     required bool isBanner,
+    String? displayName,
+    String? about,
+    String? website,
+    String? neighborhoodLabel,
   });
   List<CommunitySummaryModel> loadJoinedCommunities();
   CommunitySummaryModel loadActiveCommunity();
@@ -1545,6 +1788,7 @@ abstract class AppRuntimeFacade {
   SimpleActionResult resetDeviceToOnboarding({
     required bool confirmBackupAcknowledged,
     required String confirmWipePhrase,
+    String? spendPin,
   });
   SafeDiagnosticsResult buildSafeDiagnostics({
     String appVersion = '0.5.0-beta',
@@ -1615,6 +1859,80 @@ class BoundedListingPhotoCache {
   }
 
   /// Unconditionally zeroizes all cached buffers and clears the cache.
+  void clearAndZeroize() {
+    for (final Uint8List buf in _entries.values) {
+      AppRuntimeFacade.zeroizeByteBuffer(buf);
+    }
+    _entries.clear();
+    _totalBytes = 0;
+  }
+}
+
+/// Volatile RAM-only bounded LRU cache for authenticated Class `B-1` Blossom images (`C2`).
+///
+/// Strictly enforces `<= 48` entries AND `<= 24 MiB` total bytes with true LRU promotion
+/// on read/write, owned `Uint8List.fromList` copies, and unconditional zeroization on
+/// eviction, overwrite, session lock/wipe, community leave/switch, and device reset.
+class BoundedBlossomImageCache {
+  static const int maxEntries = 48;
+  static const int maxTotalBytes = 24 * 1024 * 1024;
+
+  final Map<String, Uint8List> _entries = <String, Uint8List>{};
+  int _totalBytes = 0;
+
+  int get count => _entries.length;
+  int get totalBytes => _totalBytes;
+
+  /// Synchronous LRU lookup promoting hits to MRU and returning an isolated defensive
+  /// copy so callers/`Image.memory` NEVER alias internal buffers zeroized on eviction (`CR-A-04`).
+  Uint8List? get(String sha256HexKey) {
+    final Uint8List? existing = _entries.remove(sha256HexKey);
+    if (existing == null) {
+      return null;
+    }
+    _entries[sha256HexKey] = existing;
+    return Uint8List.fromList(existing);
+  }
+
+  static bool _bytesEqual(Uint8List a, Uint8List b) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  Uint8List? putOwnedCopy(String sha256HexKey, Uint8List sourceBytes) {
+    if (sourceBytes.isEmpty || sourceBytes.length > maxTotalBytes) {
+      return null;
+    }
+    final Uint8List? current = _entries[sha256HexKey];
+    if (current != null && _bytesEqual(current, sourceBytes)) {
+      final Uint8List existing = _entries.remove(sha256HexKey)!;
+      _entries[sha256HexKey] = existing;
+      return Uint8List.fromList(existing);
+    }
+    final Uint8List copy = Uint8List.fromList(sourceBytes);
+    final Uint8List? existing = _entries.remove(sha256HexKey);
+    if (existing != null) {
+      _totalBytes -= existing.length;
+      AppRuntimeFacade.zeroizeByteBuffer(existing);
+    }
+    while (_entries.isNotEmpty &&
+        (_entries.length >= maxEntries ||
+            (_totalBytes + copy.length) > maxTotalBytes)) {
+      final String oldestKey = _entries.keys.first;
+      final Uint8List? evicted = _entries.remove(oldestKey);
+      if (evicted != null) {
+        _totalBytes -= evicted.length;
+        AppRuntimeFacade.zeroizeByteBuffer(evicted);
+      }
+    }
+    _entries[sha256HexKey] = copy;
+    _totalBytes += copy.length;
+    return Uint8List.fromList(copy);
+  }
+
   void clearAndZeroize() {
     for (final Uint8List buf in _entries.values) {
       AppRuntimeFacade.zeroizeByteBuffer(buf);
@@ -1853,6 +2171,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         pictureAssetPath: 'assets/illustrations/market_stall.png',
         bannerColorHex: 0xFFF9C53D,
         roleBadge: 'Shop Profile',
+        authoritativeRole: 'verified_merchant',
+        isVerifiedMerchant: true,
       );
       return;
     }
@@ -1944,6 +2264,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       website: 'https://hub.kijiji.example/mama-grace',
       neighborhoodLabel: 'Community Center · Stall #4',
       roleBadge: 'Verified Merchant',
+      authoritativeRole: 'verified_merchant',
+      isVerifiedMerchant: true,
       linkedOwnerPubkey: defaultPersonalPubkey,
     );
     _seedDemoTownsquareAndHybridChats();
@@ -2102,6 +2424,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final List<UserProfileModel> _extraPeerProfiles;
   final BoundedListingPhotoCache _listingPhotoCache =
       BoundedListingPhotoCache();
+  final BoundedBlossomImageCache _blossomImageCache =
+      BoundedBlossomImageCache();
   // Durable customer-side merchant payout target pins (SHA-256 only, zero plaintext PII).
   // Preserved across lockAndWipeWebSession() (`SEC-P4S6-SPEC-04`).
   final Map<String, _MerchantPayoutPinRecord> _merchantPayoutPins =
@@ -2714,6 +3038,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       bannerColorHex: 0xFF33251F,
       neighborhoodLabel: 'Community Youth Field',
       roleBadge: 'Community Steward',
+      authoritativeRole: 'community_steward',
+      isCommunitySteward: true,
     ),
     UserProfileModel(
       pubkey: danielPubkey,
@@ -2731,6 +3057,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       bannerAssetPath: 'assets/illustrations/market_stall.png',
       neighborhoodLabel: 'Market Square Road',
       roleBadge: 'Verified Merchant',
+      authoritativeRole: 'verified_merchant',
+      isVerifiedMerchant: true,
     ),
     UserProfileModel(
       pubkey: tailorsPubkey,
@@ -2748,6 +3076,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       bannerAssetPath: 'assets/illustrations/classroom_savings.jpg',
       neighborhoodLabel: 'Craft Annex',
       roleBadge: 'Verified Merchant',
+      authoritativeRole: 'verified_merchant',
+      isVerifiedMerchant: true,
     ),
     UserProfileModel(
       pubkey: faithPubkey,
@@ -5319,6 +5649,88 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     );
   }
 
+  @override
+  Future<TownsquarePublishResult> publishTownsquarePostWithPhotos({
+    required TownsquareScope scope,
+    TownsquareScope? originScope,
+    String channelH = 'general',
+    required String content,
+    int? discountPercent,
+    TownsquarePostKind? postKind,
+    ProfileSlot? authorSlot,
+    List<Uint8List>? photoBytesList,
+    List<String>? imageRefs,
+    String? linkedListingId,
+    int? discountExpiresAtUnix,
+    String? eventTitle,
+    int? eventStartUnix,
+    String? eventLocationLabel,
+    bool pinAnnouncement = false,
+    String? replyToPostId,
+    String? replyToAuthorPubkey,
+  }) async {
+    final List<String> resolvedRefs = <String>[
+      if (imageRefs != null)
+        ...imageRefs.map((String r) => r.trim()).where((String r) => r.isNotEmpty),
+    ];
+    if (photoBytesList != null && photoBytesList.isNotEmpty) {
+      if (scope == TownsquareScope.international) {
+        if (resolvedRefs.isEmpty) {
+          final TownsquarePhotoUploadBatchResult uploaded =
+              await uploadInternationalPostPhotos(photoBytesList);
+          if (!uploaded.success) {
+            return TownsquarePublishResult(
+              success: false,
+              errorCode: uploaded.errorCode,
+              message: uploaded.message,
+              traceId: uploaded.traceId,
+            );
+          }
+          for (final String url in uploaded.urls) {
+            if (!resolvedRefs.contains(url) && resolvedRefs.length < 4) {
+              resolvedRefs.add(url);
+            }
+          }
+        }
+      } else if (scope == TownsquareScope.community) {
+        final TownsquarePhotoUploadBatchResult uploaded =
+            await uploadCommunityPhotos(photoBytesList);
+        if (!uploaded.success) {
+          return TownsquarePublishResult(
+            success: false,
+            errorCode: uploaded.errorCode,
+            message: uploaded.message,
+            traceId: uploaded.traceId,
+          );
+        }
+        for (final String ref in uploaded.urls) {
+          if (!resolvedRefs.contains(ref) && resolvedRefs.length < 4) {
+            resolvedRefs.add(ref);
+          }
+        }
+      }
+    }
+    return publishTownsquarePost(
+      scope: scope,
+      originScope: originScope,
+      channelH: channelH,
+      content: content,
+      discountPercent: discountPercent,
+      postKind: postKind,
+      authorSlot: authorSlot,
+      photoBytesList: null,
+      imageRefs: resolvedRefs.isNotEmpty ? resolvedRefs : null,
+      linkedListingId: linkedListingId,
+      discountExpiresAtUnix: discountExpiresAtUnix,
+      eventTitle: eventTitle,
+      eventStartUnix: eventStartUnix,
+      eventLocationLabel: eventLocationLabel,
+      pinAnnouncement: pinAnnouncement,
+      replyToPostId: replyToPostId,
+      replyToAuthorPubkey: replyToAuthorPubkey,
+    );
+  }
+
   static String _formatEventDayBadge(int unixSeconds) {
     final DateTime dt =
         DateTime.fromMillisecondsSinceEpoch(unixSeconds * 1000, isUtc: true);
@@ -6818,6 +7230,82 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   }
 
   @override
+  Future<MarketListingPublishResult> publishMarketListingWithPhotos({
+    required String title,
+    String description = '',
+    required int priceSats,
+    String? priceAmountStr,
+    String? currency,
+    String? category,
+    String? discountLabel,
+    Uint8List? photoBytes,
+    List<Uint8List>? photoBytesList,
+    List<String>? retainedImageRefs,
+    List<String>? tags,
+    MarketStockMode stockMode = MarketStockMode.singleItem,
+    MarketFulfillmentMode fulfillmentMode = MarketFulfillmentMode.pickup,
+    MarketPaymentPreference paymentPreference =
+        MarketPaymentPreference.payAtPickup,
+    String? pickupArea,
+    String? listingId,
+    ProfileSlot? authorSlot,
+    bool? isShopSlot,
+  }) async {
+    final List<Uint8List> inputPhotos = <Uint8List>[
+      if (photoBytesList != null && photoBytesList.isNotEmpty)
+        ...photoBytesList.take(4)
+      else if (photoBytes != null)
+        photoBytes,
+    ];
+    final List<String> finalRetained = <String>[];
+    if (inputPhotos.isNotEmpty) {
+      final TownsquarePhotoUploadBatchResult uploaded =
+          await uploadCommunityPhotos(inputPhotos);
+      if (!uploaded.success) {
+        return MarketListingPublishResult(
+          success: false,
+          errorCode: uploaded.errorCode,
+          message: uploaded.message,
+          traceId: uploaded.traceId,
+        );
+      }
+      finalRetained.addAll(uploaded.urls);
+    }
+    if (retainedImageRefs != null) {
+      for (final String rawRef in retainedImageRefs) {
+        final String clean = rawRef.trim();
+        if (clean.isNotEmpty &&
+            !finalRetained.contains(clean) &&
+            finalRetained.length < 4) {
+          finalRetained.add(clean);
+        }
+      }
+    }
+    return publishMarketListing(
+      title: title,
+      description: description,
+      priceSats: priceSats,
+      priceAmountStr: priceAmountStr,
+      currency: currency,
+      category: category,
+      discountLabel: discountLabel,
+      photoBytes: null,
+      photoBytesList: null,
+      retainedImageRefs: finalRetained.isNotEmpty || retainedImageRefs != null
+          ? finalRetained
+          : null,
+      tags: tags,
+      stockMode: stockMode,
+      fulfillmentMode: fulfillmentMode,
+      paymentPreference: paymentPreference,
+      pickupArea: pickupArea,
+      listingId: listingId,
+      authorSlot: authorSlot,
+      isShopSlot: isShopSlot,
+    );
+  }
+
+  @override
   MarketListingPublishResult updateMarketListingStatus(
     String listingId,
     MarketListingStatus status,
@@ -7836,6 +8324,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     AppRuntimeFacade.zeroizeByteBuffer(_shopProfile.pictureBytes);
     AppRuntimeFacade.zeroizeByteBuffer(_shopProfile.bannerBytes);
     _listingPhotoCache.clearAndZeroize();
+    _blossomImageCache.clearAndZeroize();
     _personalProfile = _personalProfile.copyWith(
       clearPictureBytes: true,
       clearBannerBytes: true,
@@ -7884,10 +8373,28 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   }
 
   @override
-  UserProfileModel? loadPublicProfile(String pubkey) {
+  UserProfileModel? loadPublicProfile(
+    String pubkey, {
+    TownsquareScope? scope,
+  }) {
     final String clean = pubkey.trim();
     if (clean.isEmpty) return null;
-    final UserProfileModel? intlProfile = _internationalProfilesByPubkey[clean];
+    final UserProfileModel? intlProfile = _internationalProfilesByPubkey[clean] ??
+        _internationalProfilesByPubkey[clean.toLowerCase()];
+    // SEC-SA-07: Strict International scope isolation — NEVER leak LocalCommunity
+    // neighborhoodLabel, roleBadge, or isShopProfile into International views.
+    if (scope == TownsquareScope.international) {
+      if (intlProfile == null) return null;
+      return intlProfile.copyWith(
+        isShopProfile: false,
+        clearNeighborhoodLabel: true,
+        roleBadge: 'Nostr Member',
+        clearAuthoritativeRole: true,
+        isVerifiedMerchant: false,
+        isCommunitySteward: false,
+        isFollowing: _followedPubkeys.contains(intlProfile.pubkey),
+      );
+    }
     for (final UserProfileModel p in loadKnownProfiles()) {
       if (p.pubkey == clean) {
         return p;
@@ -8240,6 +8747,8 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     required String about,
     String? pictureAssetPath,
     String? bannerAssetPath,
+    bool clearPicture = false,
+    bool clearBanner = false,
     String? website,
     String? neighborhoodLabel,
     String? linkedShopPubkey,
@@ -8307,36 +8816,54 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     }
 
     final UserProfileModel current = isShop ? _shopProfile : _personalProfile;
+    if (clearPicture) {
+      AppRuntimeFacade.zeroizeByteBuffer(current.pictureBytes);
+    }
+    if (clearBanner) {
+      AppRuntimeFacade.zeroizeByteBuffer(current.bannerBytes);
+    }
     final String? pinnedOrigin = activeBlossomOriginUrl;
-    final String? sanitizedPicUrl = pictureAssetPath != null
+    final String? sanitizedPicUrl = (!clearPicture && pictureAssetPath != null)
         ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
             pictureAssetPath,
             allowedBlossomOriginUrl: pinnedOrigin,
           )
         : null;
-    final String? sanitizedBannerUrl = bannerAssetPath != null
+    final String? sanitizedBannerUrl = (!clearBanner && bannerAssetPath != null)
         ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
             bannerAssetPath,
             allowedBlossomOriginUrl: pinnedOrigin,
           )
         : null;
-    final String? nextPicAsset = (pictureAssetPath != null &&
-            pictureAssetPath.trim().startsWith('assets/'))
-        ? pictureAssetPath.trim()
-        : (sanitizedPicUrl ?? current.pictureAssetPath);
-    final String? nextBannerAsset = (bannerAssetPath != null &&
-            bannerAssetPath.trim().startsWith('assets/'))
-        ? bannerAssetPath.trim()
-        : (sanitizedBannerUrl ?? current.bannerAssetPath);
-    final String? nextPicUrl = sanitizedPicUrl ?? current.pictureUrl;
-    final String? nextBannerUrl = sanitizedBannerUrl ?? current.bannerUrl;
+    final String? nextPicAsset = clearPicture
+        ? null
+        : ((pictureAssetPath != null &&
+                pictureAssetPath.trim().startsWith('assets/'))
+            ? pictureAssetPath.trim()
+            : (sanitizedPicUrl ?? current.pictureAssetPath));
+    final String? nextBannerAsset = clearBanner
+        ? null
+        : ((bannerAssetPath != null &&
+                bannerAssetPath.trim().startsWith('assets/'))
+            ? bannerAssetPath.trim()
+            : (sanitizedBannerUrl ?? current.bannerAssetPath));
+    final String? nextPicUrl =
+        clearPicture ? null : (sanitizedPicUrl ?? current.pictureUrl);
+    final String? nextBannerUrl =
+        clearBanner ? null : (sanitizedBannerUrl ?? current.bannerUrl);
     final UserProfileModel updated = current.copyWith(
       displayName: cleanName,
       about: cleanAbout,
       pictureAssetPath: nextPicAsset,
+      clearPictureAssetPath: clearPicture,
       pictureUrl: nextPicUrl,
+      clearPictureUrl: clearPicture,
+      clearPictureBytes: clearPicture,
       bannerAssetPath: nextBannerAsset,
+      clearBannerAssetPath: clearBanner,
       bannerUrl: nextBannerUrl,
+      clearBannerUrl: clearBanner,
+      clearBannerBytes: clearBanner,
       website: cleanWebsite,
       clearWebsite: cleanWebsite == null,
       neighborhoodLabel: cleanNeighborhood,
@@ -8443,6 +8970,10 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     required bool isShop,
     required PickedProfileImage image,
     required bool isBanner,
+    String? displayName,
+    String? about,
+    String? website,
+    String? neighborhoodLabel,
   }) async {
     final ProfileOperationResult localRes = updateOwnProfileImageBytes(
       isShop: isShop,
@@ -8456,6 +8987,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     final Uint8List cleanBytes =
         (isBanner ? current.bannerBytes : current.pictureBytes) ?? image.bytes;
     final String digest = sha256Hex(cleanBytes);
+    _blossomImageCache.putOwnedCopy(digest, cleanBytes);
     final String? pinnedOrigin = activeBlossomOriginUrl;
     final String? previewUrl = pinnedOrigin == null
         ? null
@@ -8463,6 +8995,51 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
             '$pinnedOrigin/blossom/$digest',
             allowedBlossomOriginUrl: pinnedOrigin,
           );
+    final bool hasDraftOverrides = displayName != null ||
+        about != null ||
+        website != null ||
+        neighborhoodLabel != null;
+    if (hasDraftOverrides) {
+      final String effectiveName =
+          (displayName != null && displayName.trim().isNotEmpty)
+              ? displayName.trim()
+              : current.displayName;
+      final ProfileOperationResult saveRes = updateOwnProfile(
+        isShop: isShop,
+        displayName: effectiveName,
+        about: about ?? current.about,
+        pictureAssetPath: isBanner
+            ? (current.pictureUrl ?? current.pictureAssetPath)
+            : (previewUrl ?? current.pictureAssetPath),
+        bannerAssetPath: isBanner
+            ? (previewUrl ?? current.bannerAssetPath)
+            : (current.bannerUrl ?? current.bannerAssetPath),
+        website: website ?? current.website,
+        neighborhoodLabel: neighborhoodLabel ?? current.neighborhoodLabel,
+        linkedShopPubkey: current.linkedShopPubkey,
+        linkedOwnerPubkey: current.linkedOwnerPubkey,
+      );
+      if (!saveRes.success) {
+        return ProfileOperationResult(
+          success: false,
+          profile: current,
+          errorCode: saveRes.errorCode,
+          message: saveRes.message,
+          traceId: saveRes.traceId ?? localRes.traceId,
+        );
+      }
+      return ProfileOperationResult(
+        success: true,
+        profile: saveRes.profile,
+        rawEventJson: saveRes.rawEventJson,
+        lud16: saveRes.lud16,
+        lud16State: saveRes.lud16State,
+        message: isBanner
+            ? 'Cover photo updated with location metadata removed.'
+            : 'Profile photo updated with location metadata removed.',
+        traceId: saveRes.traceId ?? localRes.traceId,
+      );
+    }
     final UserProfileModel updated = current.copyWith(
       pictureAssetPath: isBanner
           ? current.pictureAssetPath
@@ -8872,8 +9449,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     }
     final UserProfileModel? peer = loadPublicProfile(cleanPeer);
     if (isActiveMemberTourist &&
-        (peer == null ||
-            !AppRuntimeFacade.isVerifiedMerchantOrStewardProfile(peer))) {
+        (peer == null || !isAuthoritativeMerchantOrSteward(peer))) {
       return DmOperationResult(
         success: false,
         errorCode: 'RELAY_CHANNEL_ACL_DENIED',
@@ -9521,6 +10097,125 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   }
 
   @override
+  Future<TownsquarePhotoUploadBatchResult> uploadCommunityPhotos(
+    List<Uint8List> photos,
+  ) async {
+    final String traceId = _nextTrace('comm-photo-batch');
+    if (isWebSurface && isLiveNetworkEnabled) {
+      return TownsquarePhotoUploadBatchResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Uploading community photos requires your phone app.',
+        traceId: traceId,
+      );
+    }
+    if (photos.isEmpty) {
+      return TownsquarePhotoUploadBatchResult(
+        success: true,
+        urls: const <String>[],
+        traceId: traceId,
+      );
+    }
+    final List<String> uploadedRefs = <String>[];
+    for (final Uint8List raw in photos.take(4)) {
+      Uint8List? cleanBytes;
+      try {
+        final PickedProfileImage sanitized = sanitizePickedImageBytes(raw);
+        cleanBytes = sanitized.bytes;
+        final String digest = sha256Hex(cleanBytes);
+        _listingPhotoCache.putOwnedCopy(digest, cleanBytes);
+        _blossomImageCache.putOwnedCopy(digest, cleanBytes);
+        final String ref = 'blossom://$digest';
+        if (!uploadedRefs.contains(ref)) {
+          uploadedRefs.add(ref);
+        }
+      } on ImageValidationException catch (e) {
+        return TownsquarePhotoUploadBatchResult(
+          success: false,
+          errorCode: e.errorCode,
+          message: e.message,
+          traceId: traceId,
+        );
+      } on FormatException catch (e) {
+        return TownsquarePhotoUploadBatchResult(
+          success: false,
+          errorCode: 'IMAGE_FORMAT_UNSUPPORTED',
+          message: e.message,
+          traceId: traceId,
+        );
+      } finally {
+        AppRuntimeFacade.zeroizeByteBuffer(cleanBytes);
+      }
+    }
+    return TownsquarePhotoUploadBatchResult(
+      success: true,
+      urls: List<String>.unmodifiable(uploadedRefs),
+      message: 'Photos uploaded to community server.',
+      traceId: traceId,
+    );
+  }
+
+  /// Seeds a Blossom image in volatile RAM for offline widget tests (`C2`).
+  void seedBlossomImageBytesForTest(String urlOrSha256, Uint8List bytes) {
+    final String? digest = AppRuntimeFacade.extractPinnedBlossomSha256(
+      urlOrSha256,
+      allowedBlossomOriginUrl: activeBlossomOriginUrl,
+    );
+    if (digest != null && bytes.isNotEmpty) {
+      _blossomImageCache.putOwnedCopy(digest, bytes);
+    }
+  }
+
+  @override
+  Uint8List? peekCachedBlossomImageBytes(String urlOrSha256) {
+    final String? digest = AppRuntimeFacade.extractPinnedBlossomSha256(
+      urlOrSha256,
+      allowedBlossomOriginUrl: activeBlossomOriginUrl,
+    );
+    if (digest == null) return null;
+    final Uint8List? hit = _blossomImageCache.get(digest);
+    if (hit != null) return hit;
+    final Uint8List? listingHit = _listingPhotoCache.get(digest);
+    return listingHit != null ? Uint8List.fromList(listingHit) : null;
+  }
+
+  @override
+  Future<Uint8List?> fetchAuthenticatedBlossomImage(String urlOrSha256) async {
+    return peekCachedBlossomImageBytes(urlOrSha256);
+  }
+
+  @override
+  Future<bool> copySensitiveToClipboard(
+    String text, {
+    int autoClearSeconds = 60,
+  }) {
+    return const ScreenSecurityChannel().copySensitiveToClipboard(
+      text,
+      autoClearSeconds: autoClearSeconds,
+    );
+  }
+
+  @override
+  bool isAuthoritativeMerchantOrSteward(UserProfileModel profile) {
+    if (profile.isShopProfile ||
+        profile.isVerifiedMerchant ||
+        profile.isCommunitySteward) {
+      return true;
+    }
+    final String pkLower = profile.pubkey.trim().toLowerCase();
+    if (pkLower.isNotEmpty) {
+      if (_hasShopVault && pkLower == _shopProfile.pubkey.toLowerCase()) {
+        return true;
+      }
+      if (pkLower == _personalProfile.pubkey.toLowerCase() &&
+          (isActiveMemberSteward || canPublishMerchantDeals)) {
+        return true;
+      }
+    }
+    return AppRuntimeFacade.isVerifiedMerchantOrStewardProfile(profile);
+  }
+
+  @override
   Future<BlossomFetchResultDto> fetchBlossomImageFile({
     required String sha256,
     String storageClass = 'B-1',
@@ -9550,6 +10245,16 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       sizeBytes: 128,
       storageClass: storageClass,
     );
+  }
+
+  /// Test hook controlling the return value of [completeNativeDeviceResetStorageWipe].
+  bool completeNativeDeviceResetStorageWipeResultForTest = true;
+
+  @override
+  Future<bool> completeNativeDeviceResetStorageWipe() async {
+    _blossomImageCache.clearAndZeroize();
+    _listingPhotoCache.clearAndZeroize();
+    return completeNativeDeviceResetStorageWipeResultForTest;
   }
 
   @override
@@ -10794,6 +11499,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     _products.clear();
     _classroomCourses.clear();
     _classroomCertificates.clear();
+    _blossomImageCache.clearAndZeroize();
     _syncStatus = SyncStatusDto(
       connectivity: _communities.isNotEmpty
           ? SyncConnectivityState.online
@@ -10818,6 +11524,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   SimpleActionResult resetDeviceToOnboarding({
     required bool confirmBackupAcknowledged,
     required String confirmWipePhrase,
+    String? spendPin,
   }) {
     final String traceId = _nextTrace('reset-device');
     if (!confirmBackupAcknowledged ||
@@ -10829,6 +11536,35 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
             'Confirm your 12-word recovery backup and type RESET to wipe this device.',
         traceId: traceId,
       );
+    }
+    if (spendPin != null) {
+      final String cleanPin = spendPin.trim();
+      if (!isValidSpendPinFormat(cleanPin)) {
+        return SimpleActionResult(
+          success: false,
+          errorCode: 'PIN_INVALID_FORMAT',
+          message: 'Spend PIN must be 4 to 12 numeric digits.',
+          traceId: traceId,
+        );
+      }
+      if (_failedPersonalPinAttempts >= 5) {
+        return SimpleActionResult(
+          success: false,
+          errorCode: 'PIN_LOCKED_COOLDOWN',
+          message: 'Too many incorrect PIN attempts. Wait before trying again.',
+          traceId: traceId,
+        );
+      }
+      final String expected = _configuredSpendPin ?? '123456';
+      if (cleanPin != expected) {
+        _failedPersonalPinAttempts += 1;
+        return SimpleActionResult(
+          success: false,
+          errorCode: 'PIN_LOCKED_COOLDOWN',
+          message: 'Current Spend PIN is incorrect.',
+          traceId: traceId,
+        );
+      }
     }
     lockAndWipeWebSession();
     balanceSats = 0;
@@ -10862,6 +11598,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     _products.clear();
     _classroomCourses.clear();
     _classroomCertificates.clear();
+    _blossomImageCache.clearAndZeroize();
     _settingsPreferences = SettingsPreferencesModel.defaults;
     return SimpleActionResult(
       success: true,

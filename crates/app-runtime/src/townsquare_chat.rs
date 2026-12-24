@@ -1227,10 +1227,12 @@ impl AppRuntime {
     ) -> (BTreeMap<String, u64>, u64) {
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
 
-        // 1. 1-on-1 NIP-17 DMs
+        // 1. 1-on-1 NIP-17 DMs (LOW-02: muted senders never bump unread counts!)
         if let Ok(dms) = self.private_dms.lock() {
             for dm in dms.iter() {
-                if own_pk == Some(dm.sender_pubkey.as_str()) {
+                if own_pk == Some(dm.sender_pubkey.as_str())
+                    || state.muted_pubkeys.contains(&dm.sender_pubkey)
+                {
                     continue;
                 }
                 let last_read = state
@@ -1245,14 +1247,16 @@ impl AppRuntime {
             }
         }
 
-        // 2. Joined, non-archived group chats ONLY
+        // 2. Joined, non-archived group chats ONLY (LOW-02: muted senders excluded!)
         for gid in joined_active_group_ids {
             let last_read = state.chat_last_read_unix.get(gid).copied().unwrap_or(0);
             if let Some(msgs) = state.group_messages.get(gid) {
                 let unread = msgs
                     .iter()
                     .filter(|m| {
-                        own_pk != Some(m.sender_pubkey.as_str()) && m.created_at_unix > last_read
+                        own_pk != Some(m.sender_pubkey.as_str())
+                            && !state.muted_pubkeys.contains(&m.sender_pubkey)
+                            && m.created_at_unix > last_read
                     })
                     .count() as u64;
                 if unread > 0 {
@@ -1299,12 +1303,17 @@ impl AppRuntime {
                     list.iter()
                         .filter(|m| {
                             own_pk != Some(m.sender_pubkey.as_str())
+                                && !state.muted_pubkeys.contains(&m.sender_pubkey)
                                 && m.created_at_unix > last_read
                         })
                         .count() as u64
                 })
                 .unwrap_or(0);
-            let last_msg = msgs.and_then(|list| list.last());
+            let last_msg = msgs.and_then(|list| {
+                list.iter()
+                    .rev()
+                    .find(|m| !state.muted_pubkeys.contains(&m.sender_pubkey))
+            });
             let last_message_at_unix = last_msg.map(|m| m.created_at_unix);
             let last_message_preview = last_msg.and_then(|m| format_message_preview(&m.content));
             let member_pubkeys = own_pk.map(|pk| vec![pk.to_string()]).unwrap_or_default();
@@ -1360,6 +1369,7 @@ impl AppRuntime {
                             list.iter()
                                 .filter(|m| {
                                     own_pk != Some(m.sender_pubkey.as_str())
+                                        && !state.muted_pubkeys.contains(&m.sender_pubkey)
                                         && m.created_at_unix > last_read
                                 })
                                 .count() as u64
@@ -1368,7 +1378,11 @@ impl AppRuntime {
                     } else {
                         0
                     };
-                    let last_msg = msgs.and_then(|list| list.last());
+                    let last_msg = msgs.and_then(|list| {
+                        list.iter()
+                            .rev()
+                            .find(|m| !state.muted_pubkeys.contains(&m.sender_pubkey))
+                    });
                     let last_message_at_unix = last_msg.map(|m| m.created_at_unix);
                     let last_message_preview =
                         last_msg.and_then(|m| format_message_preview(&m.content));
@@ -1413,6 +1427,7 @@ impl AppRuntime {
                             list.iter()
                                 .filter(|m| {
                                     own_pk != Some(m.sender_pubkey.as_str())
+                                        && !state.muted_pubkeys.contains(&m.sender_pubkey)
                                         && m.created_at_unix > last_read
                                 })
                                 .count() as u64
@@ -1421,7 +1436,11 @@ impl AppRuntime {
                     } else {
                         0
                     };
-                    let last_msg = msgs.and_then(|list| list.last());
+                    let last_msg = msgs.and_then(|list| {
+                        list.iter()
+                            .rev()
+                            .find(|m| !state.muted_pubkeys.contains(&m.sender_pubkey))
+                    });
                     let last_message_at_unix = last_msg.map(|m| m.created_at_unix);
                     let last_message_preview =
                         last_msg.and_then(|m| format_message_preview(&m.content));
@@ -1492,7 +1511,9 @@ impl AppRuntime {
             msgs.map(|list| {
                 list.iter()
                     .filter(|m| {
-                        own_pk != Some(m.sender_pubkey.as_str()) && m.created_at_unix > last_read
+                        own_pk != Some(m.sender_pubkey.as_str())
+                            && !state.muted_pubkeys.contains(&m.sender_pubkey)
+                            && m.created_at_unix > last_read
                     })
                     .count() as u64
             })
@@ -1500,7 +1521,11 @@ impl AppRuntime {
         } else {
             0
         };
-        let last_msg = msgs.and_then(|list| list.last());
+        let last_msg = msgs.and_then(|list| {
+            list.iter()
+                .rev()
+                .find(|m| !state.muted_pubkeys.contains(&m.sender_pubkey))
+        });
         let last_message_at_unix = last_msg.map(|m| m.created_at_unix);
         let last_message_preview = last_msg.and_then(|m| format_message_preview(&m.content));
         ChatGroupDto {
@@ -3841,7 +3866,10 @@ impl AppRuntime {
                 .map(|(pid, list)| {
                     (
                         pid.clone(),
-                        list.iter().map(|(_, ev)| ev.clone()).collect(),
+                        list.iter()
+                            .filter(|(_, ev)| !st.muted_pubkeys.contains(&ev.pubkey))
+                            .map(|(_, ev)| ev.clone())
+                            .collect(),
                     )
                 })
                 .collect();
@@ -4536,7 +4564,7 @@ impl AppRuntime {
         }
         let own_pk = self.security.loaded_vault_pubkey(trace_id).ok();
 
-        let messages = {
+        let messages: Vec<GroupChatMessageDto> = {
             let st = self.townsquare_chat.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
@@ -4576,7 +4604,12 @@ impl AppRuntime {
             }
             st.group_messages
                 .get(&group_id)
-                .cloned()
+                .map(|list| {
+                    list.iter()
+                        .filter(|m| !st.muted_pubkeys.contains(&m.sender_pubkey))
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default()
         };
 

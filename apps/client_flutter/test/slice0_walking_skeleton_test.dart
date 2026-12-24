@@ -138,10 +138,10 @@ void main() {
       expect(innerDir.textDirection, TextDirection.ltr);
     }
 
-    // Wallet tab -> QR opens Static Lightning Address QR by default; 1 tap on On-Chain reveals chunked L1 address in LTR
+    // Wallet tab -> Receive opens Static Lightning Address QR by default; 1 tap on On-Chain reveals chunked L1 address in LTR
     await tester.tap(find.byKey(const Key('dock_tab_wallet')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('wallet_action_qr_btn')));
+    await tester.tap(find.byKey(const Key('wallet_action_receive_btn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('receive_static_ln_view')), findsOneWidget);
     await tester.tap(find.byKey(const Key('receive_mode_onchain_btn')));
@@ -221,7 +221,9 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('desktop_sidebar')), findsOneWidget);
-    expect(find.byKey(const Key('desktop_workshop_reserved_slot')), findsOneWidget);
+    // P1-10: Duplicate bottom 'Workshop · Preview' slot removed; Workshop lives cleanly in main sidebar nav!
+    expect(find.byKey(const Key('desktop_workshop_reserved_slot')), findsNothing);
+    expect(find.byKey(const Key('desktop_tab_workshop')), findsOneWidget);
     expect(find.byKey(const Key('connectivity_banner')), findsOneWidget);
 
     for (final ({ViewState state, Key key}) entry

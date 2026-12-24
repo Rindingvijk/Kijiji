@@ -389,11 +389,11 @@ void main() {
       expect(facade.isAccountProvisioned, isTrue);
       expect(tester.takeException(), isNull);
 
-      // Step 3: Join Community (empty address field, 2 equal >=48px buttons, URI rejection, 7-field preview, invite zeroization)
+      // Step 3: Join Community (P0-3: no dead QR button when onScanQrUri == null; >=48px primary Enter Code CTA, empty address, URI rejection, 7-field preview, invite zeroization)
       _assertNoBannedJargonOrPilotStrings(tester, 'Step 3 Join');
-      _assertTouchTargetAtLeast48(
-        tester,
-        const Key('kijiji_onboard_scan_qr_btn'),
+      expect(
+        find.byKey(const Key('kijiji_onboard_scan_qr_btn')),
+        findsNothing,
       );
       _assertTouchTargetAtLeast48(
         tester,

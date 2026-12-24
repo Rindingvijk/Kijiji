@@ -20,12 +20,14 @@ import '../../application/classroom/lesson_markdown_parser.dart'
         parseLessonMarkdownBlocks,
         sanitizePinnedBlossomAttachmentUrl;
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 import 'classroom_certificate_sheet.dart' show classroomRewardStatusCopy;
 
 Future<void> showClassroomCourseDetailSheet({
   required BuildContext context,
+  AppRuntimeFacade? facade,
   required ClassroomCourseModel initialCourse,
   required ClassroomCourseModel? Function(String courseId) loadLatestCourse,
   required String? allowedBlossomOriginUrl,
@@ -40,6 +42,7 @@ Future<void> showClassroomCourseDetailSheet({
     context: context,
     builder: (BuildContext sheetContext) {
       return ClassroomCourseDetailSheet(
+        facade: facade,
         initialCourse: initialCourse,
         loadLatestCourse: loadLatestCourse,
         allowedBlossomOriginUrl: allowedBlossomOriginUrl,
@@ -54,6 +57,7 @@ Future<void> showClassroomCourseDetailSheet({
 class ClassroomCourseDetailSheet extends StatefulWidget {
   const ClassroomCourseDetailSheet({
     super.key,
+    this.facade,
     required this.initialCourse,
     required this.loadLatestCourse,
     required this.allowedBlossomOriginUrl,
@@ -62,6 +66,7 @@ class ClassroomCourseDetailSheet extends StatefulWidget {
     this.onViewCertificate,
   });
 
+  final AppRuntimeFacade? facade;
   final ClassroomCourseModel initialCourse;
   final ClassroomCourseModel? Function(String courseId) loadLatestCourse;
   final String? allowedBlossomOriginUrl;
@@ -262,7 +267,7 @@ class _ClassroomCourseDetailSheetState
                 16,
                 14,
                 16,
-                MediaQuery.viewPaddingOf(ctx).bottom + 24,
+                effectiveBottomSafeInset(ctx) + 24,
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -330,7 +335,7 @@ class _ClassroomCourseDetailSheetState
                             KijijiStiftIcon(
                               StiftIconId.tourist,
                               size: 13,
-                              color: KijijiTokens.statusPositive,
+                              color: KijijiTokens.statusPositiveInk,
                             ),
                             SizedBox(width: 5),
                             Text(
@@ -338,7 +343,7 @@ class _ClassroomCourseDetailSheetState
                               style: TextStyle(
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w800,
-                                color: KijijiTokens.statusPositive,
+                                color: KijijiTokens.statusPositiveInk,
                               ),
                             ),
                           ],
@@ -370,7 +375,7 @@ class _ClassroomCourseDetailSheetState
                               ? KijijiTokens.statusPositiveTint
                               : KijijiTokens.surfaceCardWhite,
                           foregroundColor: course.savedOffline
-                              ? KijijiTokens.statusPositive
+                              ? KijijiTokens.statusPositiveInk
                               : KijijiTokens.surfaceEspresso,
                           side: BorderSide(
                             color: course.savedOffline
@@ -391,7 +396,7 @@ class _ClassroomCourseDetailSheetState
                               : StiftIconId.download,
                           size: 16,
                           color: course.savedOffline
-                              ? KijijiTokens.statusPositive
+                              ? KijijiTokens.statusPositiveInk
                               : KijijiTokens.surfaceEspresso,
                         ),
                         label: Text(
@@ -480,11 +485,14 @@ class _ClassroomCourseDetailSheetState
     String? pinnedCoverUrl,
   ) {
     if (pinnedCoverUrl != null) {
-      return Image.network(
-        pinnedCoverUrl,
+      return KijijiBlossomImage(
+        facade: widget.facade,
+        imageUrl: pinnedCoverUrl,
+        allowedBlossomOriginUrl:
+            widget.allowedBlossomOriginUrl ??
+            widget.facade?.activeBlossomOriginUrl,
         fit: BoxFit.cover,
-        alignment: Alignment.topCenter,
-        errorBuilder: (_, __, ___) => _buildFallbackCover(course),
+        fallbackBuilder: (_) => _buildFallbackCover(course),
       );
     }
     if (course.coverAssetPath != null &&

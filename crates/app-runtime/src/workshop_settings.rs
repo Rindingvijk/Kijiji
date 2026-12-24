@@ -1222,14 +1222,20 @@ impl AppRuntime {
         .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
     }
 
-    /// Double-confirmed full device factory reset returning to fresh onboarding (`ADR-0006` §11.2 #2):
-    /// wipes ALL RAM vaults/keys/wallets/DMs/feeds/profiles/communities/settings/caches AND clears
-    /// all encrypted local persistence namespaces (`NS_APP_STATE`, `NS_VAULT_PERSONAL`, `NS_VAULT_SHOP`,
-    /// `NS_MERCHANT_PAYOUT_PINS`).
+    /// Double-confirmed, Spend-PIN-verified full device factory reset returning to fresh onboarding
+    /// (`ADR-0006` §11.2 #2, `HIGH-04`):
+    /// - Whenever a Personal vault is loaded, requires & verifies Spend PIN via `verify_spend_pin_with_trace`
+    ///   (respecting exponential lockout backoff and persisting failed attempts).
+    /// - Wipes ALL RAM vaults/keys/wallets/DMs/feeds/profiles/communities/settings/caches.
+    /// - Clears all 4 encrypted SQLite namespaces (`NS_APP_STATE`, `NS_VAULT_PERSONAL`, `NS_VAULT_SHOP`,
+    ///   `NS_MERCHANT_PAYOUT_PINS`).
+    /// - Recursively deletes `<root>/spark/`, `<root>/media_cache/` (including `a/` and `b1/`),
+    ///   `<root>/map_tiles/`, and `<root>/media_staging/` strictly inside `storage_root` (zero symlink traversal).
     pub(crate) fn reset_device_to_onboarding_inner(
         &self,
         confirm_backup_acknowledged: bool,
         confirm_wipe_phrase: &str,
+        spend_pin: Option<&str>,
         trace_id: &str,
     ) -> Result<String, DomainError> {
         if !confirm_backup_acknowledged
@@ -1245,6 +1251,24 @@ impl AppRuntime {
             ));
         }
 
+        // HIGH-04: Require & verify Spend PIN whenever a Personal vault is currently loaded!
+        if self.security.has_loaded_vault() {
+            let Some(pin) = spend_pin.filter(|p| !p.is_empty()) else {
+                return Err(DomainError::new(
+                    ErrorCode::PinLockedCooldown,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail(
+                    "device reset requires Spend PIN verification while a Personal vault is loaded",
+                ));
+            };
+            if let Err(err) = self.security.unlock_spend_pin(pin, trace_id) {
+                let _ = self.persist_vault_slot_if_configured(ProfileSlot::Personal, trace_id);
+                return Err(err);
+            }
+        }
+
         // 1. Wipe all volatile RAM state (vaults, wallets, feeds, DMs, profiles, outbox, workshop, settings, B-1/staging)
         self.wipe_all_volatile_state();
         {
@@ -1255,11 +1279,15 @@ impl AppRuntime {
             *c_guard = CommunityRegistryState::empty();
         }
 
-        // 2. Wipe all encrypted local persistence namespaces when configured
-        if let Some(store) = self.vault_store_opt() {
-            store.wipe_all_namespaces_for_device_reset(trace_id)?;
-        } else {
-            let _ = self.persistence_port().wipe_namespace(NS_APP_STATE);
+        // 2. SEC-SA-01: Wipe all 4 encrypted SQLite namespaces, swap `persistence` back to
+        //    volatile, synchronously drop `SqlitePersistenceStore` (joining SQLite worker &
+        //    closing every DB file descriptor), and clear `storage_configured` + `storage_root_dir`!
+        let detached_root = self.wipe_and_release_storage_for_device_reset(trace_id)?;
+
+        // 3. HIGH-04: Recursively purge `<root>/spark/`, `<root>/media_cache/` (`a/` & `b1/`),
+        // `<root>/map_tiles/`, and `<root>/media_staging/` strictly confined to `storage_root_dir`.
+        if let Some(root) = detached_root {
+            crate::network::purge_device_reset_disk_subdirs(&root);
         }
 
         serde_json::to_string(&serde_json::json!({
@@ -1358,7 +1386,23 @@ mod tests {
         }
     }
 
+    fn seed_default_community_if_empty(rt: &AppRuntime) {
+        let seeded_now = {
+            let mut g = rt.communities.lock().unwrap();
+            if g.joined.is_empty() {
+                *g = CommunityRegistryState::seeded();
+                true
+            } else {
+                false
+            }
+        };
+        if seeded_now {
+            let _ = rt.persist_communities_state_if_configured("t-seed-comm");
+        }
+    }
+
     fn set_active_role(rt: &AppRuntime, role: CommunityRole) {
+        seed_default_community_if_empty(rt);
         let mut g = rt.communities.lock().unwrap();
         let aid = g.active_community_id.clone();
         for c in &mut g.joined {
@@ -1673,7 +1717,8 @@ mod tests {
 
         let own_pk: String;
         {
-            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(crate::network::DisabledLiveNetworkTransport));
             assert!(matches!(
                 rt.execute_command(
                     RuntimeCommand::ConfigureNativeStorage {
@@ -1688,6 +1733,7 @@ mod tests {
             own_pk = rt
                 .provision_native_account(rng.as_ref(), "123456", "t-s11-prov")
                 .unwrap();
+            seed_default_community_if_empty(&rt);
 
             // 1. Default SettingsPreferences & validation
             let def_prefs = expect_ok_json(dispatch_json(
@@ -1799,7 +1845,8 @@ mod tests {
 
         // 4. Cold restart hydrates settings_prefs_v1 AND new Spend PIN ("654321")!
         {
-            let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+            let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(crate::network::DisabledLiveNetworkTransport));
             assert!(matches!(
                 rt2.execute_command(
                     RuntimeCommand::ConfigureNativeStorage {
@@ -1868,14 +1915,52 @@ mod tests {
                 own_pk
             );
 
-            // 6. ResetDeviceToOnboarding: fails closed without double confirmation, then wipes ALL RAM + encrypted SQLite!
+            // 6. ResetDeviceToOnboarding (`HIGH-04`): fails closed without double confirmation,
+            //    fails closed without valid Spend PIN (respecting exponential backoff!), then wipes
+            //    ALL RAM + 4 encrypted SQLite namespaces + spark/media_cache/map_tiles/media_staging!
+            #[allow(clippy::disallowed_methods)]
+            {
+                std::fs::create_dir_all(root_dir.join("spark").join("personal")).unwrap();
+                std::fs::write(
+                    root_dir.join("spark").join("personal").join("state.db"),
+                    b"spark-wallet-artifact",
+                )
+                .unwrap();
+                std::fs::create_dir_all(root_dir.join("media_cache").join("a")).unwrap();
+                std::fs::write(
+                    root_dir.join("media_cache").join("a").join("class_a.jpg"),
+                    b"class-a-cached",
+                )
+                .unwrap();
+                std::fs::create_dir_all(root_dir.join("media_cache").join("b1")).unwrap();
+                std::fs::write(
+                    root_dir.join("media_cache").join("b1").join("class_b1.jpg"),
+                    b"class-b1-cached",
+                )
+                .unwrap();
+                std::fs::create_dir_all(root_dir.join("map_tiles").join("12").join("2400"))
+                    .unwrap();
+                std::fs::write(
+                    root_dir
+                        .join("map_tiles")
+                        .join("12")
+                        .join("2400")
+                        .join("2048.pbf"),
+                    b"tile-bytes",
+                )
+                .unwrap();
+                std::fs::create_dir_all(root_dir.join("media_staging")).unwrap();
+                std::fs::write(root_dir.join("media_staging").join("tmp.jpg"), b"staged").unwrap();
+            }
+
             expect_err_code(
                 dispatch_json(
                     &rt2,
                     serde_json::json!({
                         "command": "reset_device_to_onboarding",
                         "confirm_backup_acknowledged": false,
-                        "confirm_wipe_phrase": "RESET"
+                        "confirm_wipe_phrase": "RESET",
+                        "spend_pin": "654321"
                     }),
                 ),
                 ErrorCode::WalletBackupRequired,
@@ -1886,30 +1971,100 @@ mod tests {
                     serde_json::json!({
                         "command": "reset_device_to_onboarding",
                         "confirm_backup_acknowledged": true,
-                        "confirm_wipe_phrase": "WRONG"
+                        "confirm_wipe_phrase": "WRONG",
+                        "spend_pin": "654321"
                     }),
                 ),
                 ErrorCode::WalletBackupRequired,
             );
+            // Missing Spend PIN while vault is loaded -> PinLockedCooldown, zero wipe!
+            expect_err_code(
+                dispatch_json(
+                    &rt2,
+                    serde_json::json!({
+                        "command": "reset_device_to_onboarding",
+                        "confirm_backup_acknowledged": true,
+                        "confirm_wipe_phrase": "RESET"
+                    }),
+                ),
+                ErrorCode::PinLockedCooldown,
+            );
+            assert_eq!(
+                rt2.security.loaded_vault_pubkey("t-still-loaded").unwrap(),
+                own_pk
+            );
+            // Wrong Spend PIN -> PinLockedCooldown + backoff blocks immediate retry even with right PIN!
+            expect_err_code(
+                dispatch_json(
+                    &rt2,
+                    serde_json::json!({
+                        "command": "reset_device_to_onboarding",
+                        "confirm_backup_acknowledged": true,
+                        "confirm_wipe_phrase": "RESET",
+                        "spend_pin": "000000"
+                    }),
+                ),
+                ErrorCode::PinLockedCooldown,
+            );
+            expect_err_code(
+                dispatch_json(
+                    &rt2,
+                    serde_json::json!({
+                        "command": "reset_device_to_onboarding",
+                        "confirm_backup_acknowledged": true,
+                        "confirm_wipe_phrase": "RESET",
+                        "spend_pin": "654321"
+                    }),
+                ),
+                ErrorCode::PinLockedCooldown,
+            );
+            assert_eq!(
+                rt2.security.loaded_vault_pubkey("t-still-loaded-2").unwrap(),
+                own_pk
+            );
+            assert!(root_dir.join("spark").join("personal").join("state.db").exists());
+            assert!(root_dir.join("media_cache").join("a").join("class_a.jpg").exists());
+            assert!(root_dir.join("map_tiles").exists());
 
+            // Advance past Spend PIN backoff cooldown -> valid Spend PIN resets & wipes everything!
+            clock.advance_seconds(35);
             let reset = expect_ok_json(dispatch_json(
                 &rt2,
                 serde_json::json!({
                     "command": "reset_device_to_onboarding",
                     "confirm_backup_acknowledged": true,
-                    "confirm_wipe_phrase": "RESET"
+                    "confirm_wipe_phrase": "RESET",
+                    "spend_pin": "654321"
                 }),
             ));
             assert_eq!(reset["reset"], true);
+            assert!(
+                !rt2.is_native_storage_configured(),
+                "SEC-SA-01: storage_configured MUST be cleared on reset"
+            );
             assert!(rt2.security.loaded_vault_pubkey("t-after-reset").is_err());
             assert!(rt2
                 .query_townsquare_feed(RelayScope::PublicInternational)
                 .is_empty());
+            assert!(!root_dir.join("spark").exists(), "spark/ MUST be wiped on reset");
+            assert!(
+                !root_dir.join("media_cache").exists(),
+                "media_cache/ (both a/ and b1/) MUST be wiped on reset"
+            );
+            assert!(
+                !root_dir.join("map_tiles").exists(),
+                "map_tiles/ MUST be wiped on reset"
+            );
+            assert!(
+                !root_dir.join("media_staging").exists(),
+                "media_staging/ MUST be wiped on reset"
+            );
         }
 
         // 7. Cold restart after ResetDeviceToOnboarding confirms ZERO persisted vaults & default settings!
         {
-            let rt3 = AppRuntime::new_with_entropy(false, clock, rng);
+            let rt3 = AppRuntime::new_with_entropy(false, clock, rng)
+                .with_network_transport(Arc::new(crate::network::DisabledLiveNetworkTransport));
             let cfg_resp = expect_ok_json(rt3.execute_command(
                 RuntimeCommand::ConfigureNativeStorage {
                     storage_root_dir: root_dir.to_string_lossy().to_string(),
@@ -1940,6 +2095,7 @@ mod tests {
         let _own_pk = rt
             .provision_native_account(rng.as_ref(), "123456", "t-s11-01-prov")
             .unwrap();
+        seed_default_community_if_empty(&rt);
         let active_comm_id = rt.communities.lock().unwrap().active().community_id;
 
         let make_payload = |rules: &str, icon: &str| {
@@ -2172,7 +2328,8 @@ mod tests {
         let personal_pk: String;
         let shop_pk: String;
         {
-            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(crate::network::DisabledLiveNetworkTransport));
             assert!(matches!(
                 rt.execute_command(
                     RuntimeCommand::ConfigureNativeStorage {
@@ -2193,6 +2350,7 @@ mod tests {
                 .provision_shop_account(rng.as_ref(), "246810", "t-2c-shop")
                 .unwrap();
             assert_ne!(personal_pk, shop_pk);
+            seed_default_community_if_empty(&rt);
 
             // Join 2nd community (`kilifi-coast`) so 2 communities are joined (`kijiji-local` + `kilifi-coast`),
             // with `kilifi-coast` now active!
@@ -2339,7 +2497,8 @@ mod tests {
         // hydrate BOTH Personal & Shop vaults cleanly, activate `kijiji-local`, and keep left
         // community's outbox & sync cursor permanently absent!
         {
-            let rt2 = AppRuntime::new_with_entropy(false, clock, rng);
+            let rt2 = AppRuntime::new_with_entropy(false, clock, rng)
+                .with_network_transport(Arc::new(crate::network::DisabledLiveNetworkTransport));
             let cfg_ok = expect_ok_json(rt2.execute_command(
                 RuntimeCommand::ConfigureNativeStorage {
                     storage_root_dir: root_dir.to_string_lossy().to_string(),
@@ -2452,5 +2611,61 @@ mod tests {
                 "expected `<REDACTED_R3_3>` marker for canary `{forbidden_substr}` in: {text}"
             );
         }
+    }
+
+    #[test]
+    fn sec_sa_01_reset_device_releases_sqlite_fd_for_atomic_unlink_while_runtime_alive() {
+        let now = 1_798_600_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(11_404));
+        let msk_hex = "e5".repeat(32);
+
+        let uniq = format!("pca_sec_sa_01_reset_fd_{}", std::process::id());
+        let root_dir = std::env::temp_dir().join(uniq);
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let db_path = root_dir.join("kijiji_vault.db");
+
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(crate::network::DisabledLiveNetworkTransport));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: root_dir.to_string_lossy().to_string(),
+                    db_path: db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::from(msk_hex.as_str()),
+                },
+                "t-sa01-cfg",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let _pk = rt
+            .provision_native_account(rng.as_ref(), "246810", "t-sa01-prov")
+            .unwrap();
+        assert!(rt.is_native_storage_configured());
+        assert!(db_path.exists());
+
+        let reset = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "reset_device_to_onboarding",
+                "confirm_backup_acknowledged": true,
+                "confirm_wipe_phrase": "RESET",
+                "spend_pin": "246810"
+            }),
+        ));
+        assert_eq!(reset["reset"], true);
+        assert!(!rt.is_native_storage_configured());
+
+        // SEC-SA-01 proof: while `rt` is STILL alive in scope, the SQLite worker thread has exited
+        // and closed every file descriptor so unlinking `kijiji_vault.db` succeeds atomically (even on Windows!).
+        #[allow(clippy::disallowed_methods)]
+        std::fs::remove_file(&db_path)
+            .expect("SQLite DB file descriptor must be released before reset returns");
+        assert!(!db_path.exists());
+
+        // Keep `rt` alive past unlink to prove drop order didn't hide a leaked handle
+        assert!(!rt.security.has_loaded_vault());
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

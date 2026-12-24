@@ -17,6 +17,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 
@@ -245,16 +246,34 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
             key: Key('thread_photo_net_tile_$i'),
             onTap: () => _openLightbox(
               context,
-              Image.network(pinned, fit: BoxFit.contain),
+              KijijiBlossomImage(
+                facade: widget.facade,
+                imageUrl: pinned,
+                allowedBlossomOriginUrl: _allowedBlossomOrigin,
+                fit: BoxFit.contain,
+                fallbackBuilder: (_) => const SizedBox.shrink(),
+              ),
             ),
             child: ClipRRect(
               borderRadius: BorderRadius.circular(14),
-              child: Image.network(
-                pinned,
+              child: KijijiBlossomImage(
+                facade: widget.facade,
+                imageUrl: pinned,
+                allowedBlossomOriginUrl: _allowedBlossomOrigin,
                 width: 180,
                 height: 140,
                 fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                fallbackBuilder: (_) => Container(
+                  width: 180,
+                  height: 140,
+                  color: KijijiTokens.surfaceEditorialTint,
+                  alignment: Alignment.center,
+                  child: const KijijiStiftIcon(
+                    StiftIconId.image,
+                    size: 24,
+                    color: KijijiTokens.inkMuted,
+                  ),
+                ),
               ),
             ),
           ),
@@ -436,20 +455,28 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                                 : KijijiTokens.surfacePaper,
                             child: resolvedAuthorPictureUrl != null
                                 ? ClipOval(
-                                    child: Image.network(
-                                      resolvedAuthorPictureUrl,
+                                    child: KijijiBlossomImage(
                                       key: Key(
                                         'thread_post_author_avatar_${post.id}',
                                       ),
+                                      facade: widget.facade,
+                                      imageUrl: resolvedAuthorPictureUrl,
+                                      isInternational: post.isInternational,
+                                      showInternationalImages: showIntlImages,
+                                      privateCommunityHosts: blockedHosts,
+                                      allowedBlossomOriginUrl:
+                                          _allowedBlossomOrigin,
                                       width: 40,
                                       height: 40,
                                       fit: BoxFit.cover,
-                                      errorBuilder: (_, __, ___) => Text(
-                                        post.authorInitials,
-                                        style: const TextStyle(
-                                          fontSize: 12.5,
-                                          fontWeight: FontWeight.w800,
-                                          color: KijijiTokens.inkPrimary,
+                                      fallbackBuilder: (_) => Center(
+                                        child: Text(
+                                          post.authorInitials,
+                                          style: const TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w800,
+                                            color: KijijiTokens.inkPrimary,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -610,7 +637,7 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                           },
                           style: FilledButton.styleFrom(
                             backgroundColor: post.isGoing
-                                ? KijijiTokens.statusPositive
+                                ? KijijiTokens.statusPositiveInk
                                 : KijijiTokens.surfaceEspresso,
                             foregroundColor: const Color(0xFFFFFFFF),
                             minimumSize: const Size(44, 34),
@@ -684,7 +711,7 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                           style: const TextStyle(
                             fontSize: 11.5,
                             fontWeight: FontWeight.w700,
-                            color: KijijiTokens.accentBitcoin,
+                            color: KijijiTokens.accentBitcoinInk,
                           ),
                         ),
                       ),
@@ -833,173 +860,220 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
               const SizedBox(height: 12),
               Row(
                 children: <Widget>[
-                  Wrap(
-                    spacing: 14,
-                    children: <Widget>[
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          const KijijiStiftIcon(
-                            StiftIconId.chatBubble,
-                            size: 16,
-                            color: KijijiTokens.inkSecondary,
+                  Expanded(
+                    child: Wrap(
+                      spacing: 4,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 44,
+                            minHeight: 44,
                           ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '${replies.length}',
-                            style: const TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                              color: KijijiTokens.inkSecondary,
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (!widget.facade.isActiveMemberTourist)
-                        InkWell(
-                          key: Key('thread_repost_btn_${post.id}'),
-                          onTap: () {
-                            final TownsquareActionResult res =
-                                widget.facade.repostTownsquarePost(
-                              postId: post.id,
-                              scope: widget.scope,
-                            );
-                            if (res.success) {
-                              setState(() {
-                                _errorMessage = null;
-                                _errorTraceId = null;
-                              });
-                              widget.onStateChanged();
-                            } else {
-                              setState(() {
-                                _errorMessage = res.errorCode != null
-                                    ? '${res.message} (${res.errorCode})'
-                                    : res.message;
-                                _errorTraceId = res.traceId;
-                              });
-                              ScaffoldMessenger.maybeOf(context)
-                                ?..hideCurrentSnackBar()
-                                ..showSnackBar(
-                                  SnackBar(
-                                    content: Text(res.message),
-                                    behavior: SnackBarBehavior.floating,
-                                  ),
-                                );
-                            }
-                          },
-                          borderRadius: BorderRadius.circular(999),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              KijijiStiftIcon(
-                                StiftIconId.repost,
-                                size: 16,
-                                color: post.isRepostedByMe
-                                    ? KijijiTokens.statusPositive
-                                    : KijijiTokens.inkSecondary,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '${post.repostsCount}',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                  color: post.isRepostedByMe
-                                      ? KijijiTokens.statusPositive
-                                      : KijijiTokens.inkSecondary,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      if (!widget.facade.isActiveMemberTourist)
-                        InkWell(
-                          key: Key('thread_like_btn_${post.id}'),
-                          onTap: () {
-                            final TownsquareActionResult res =
-                                widget.facade.toggleLikeTownsquarePost(
-                              postId: post.id,
-                              scope: widget.scope,
-                            );
-                            if (res.success) {
-                              setState(() {
-                                _errorMessage = null;
-                                _errorTraceId = null;
-                              });
-                              widget.onStateChanged();
-                            } else {
-                              setState(() {
-                                _errorMessage = res.errorCode != null
-                                    ? '${res.message} (${res.errorCode})'
-                                    : res.message;
-                                _errorTraceId = res.traceId;
-                              });
-                              ScaffoldMessenger.maybeOf(context)
-                                ?..hideCurrentSnackBar()
-                                ..showSnackBar(
-                                  SnackBar(
-                                    content: Text(res.message),
-                                    behavior: SnackBarBehavior.floating,
-                                  ),
-                                );
-                            }
-                          },
-                          borderRadius: BorderRadius.circular(999),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              KijijiStiftIcon(
-                                StiftIconId.heart,
-                                size: 16,
-                                color: post.isLikedByMe
-                                    ? KijijiTokens.accentBitcoin
-                                    : KijijiTokens.inkSecondary,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '${post.likesCount}',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                  color: post.isLikedByMe
-                                      ? KijijiTokens.accentBitcoin
-                                      : KijijiTokens.inkSecondary,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      if (widget.onZapPost != null)
-                        InkWell(
-                          onTap: () {
-                            widget.onZapPost!(post.id);
-                            setState(() {});
-                          },
-                          borderRadius: BorderRadius.circular(999),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              const KijijiStiftIcon(
-                                StiftIconId.bolt,
-                                size: 16,
-                                color: KijijiTokens.accentBitcoin,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                formatGroupedInt(post.zapsSats),
-                                style: const TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                const KijijiStiftIcon(
+                                  StiftIconId.chatBubble,
+                                  size: 16,
                                   color: KijijiTokens.inkSecondary,
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 4),
+                                Text(
+                                  '${replies.length}',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    color: KijijiTokens.inkSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
-                    ],
+                        if (!widget.facade.isActiveMemberTourist)
+                          InkWell(
+                            key: Key('thread_repost_btn_${post.id}'),
+                            onTap: () {
+                              final TownsquareActionResult res =
+                                  widget.facade.repostTownsquarePost(
+                                postId: post.id,
+                                scope: widget.scope,
+                              );
+                              if (res.success) {
+                                setState(() {
+                                  _errorMessage = null;
+                                  _errorTraceId = null;
+                                });
+                                widget.onStateChanged();
+                              } else {
+                                setState(() {
+                                  _errorMessage = res.errorCode != null
+                                      ? '${res.message} (${res.errorCode})'
+                                      : res.message;
+                                  _errorTraceId = res.traceId;
+                                });
+                                ScaffoldMessenger.maybeOf(context)
+                                  ?..hideCurrentSnackBar()
+                                  ..showSnackBar(
+                                    SnackBar(
+                                      content: Text(res.message),
+                                      behavior: SnackBarBehavior.floating,
+                                    ),
+                                  );
+                              }
+                            },
+                            borderRadius: BorderRadius.circular(999),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: 44,
+                                minHeight: 44,
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    KijijiStiftIcon(
+                                      StiftIconId.repost,
+                                      size: 16,
+                                      color: post.isRepostedByMe
+                                          ? KijijiTokens.statusPositiveInk
+                                          : KijijiTokens.inkSecondary,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      '${post.repostsCount}',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: post.isRepostedByMe
+                                            ? KijijiTokens.statusPositiveInk
+                                            : KijijiTokens.inkSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        if (!widget.facade.isActiveMemberTourist)
+                          InkWell(
+                            key: Key('thread_like_btn_${post.id}'),
+                            onTap: () {
+                              final TownsquareActionResult res =
+                                  widget.facade.toggleLikeTownsquarePost(
+                                postId: post.id,
+                                scope: widget.scope,
+                              );
+                              if (res.success) {
+                                setState(() {
+                                  _errorMessage = null;
+                                  _errorTraceId = null;
+                                });
+                                widget.onStateChanged();
+                              } else {
+                                setState(() {
+                                  _errorMessage = res.errorCode != null
+                                      ? '${res.message} (${res.errorCode})'
+                                      : res.message;
+                                  _errorTraceId = res.traceId;
+                                });
+                                ScaffoldMessenger.maybeOf(context)
+                                  ?..hideCurrentSnackBar()
+                                  ..showSnackBar(
+                                    SnackBar(
+                                      content: Text(res.message),
+                                      behavior: SnackBarBehavior.floating,
+                                    ),
+                                  );
+                              }
+                            },
+                            borderRadius: BorderRadius.circular(999),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: 44,
+                                minHeight: 44,
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    KijijiStiftIcon(
+                                      StiftIconId.heart,
+                                      size: 16,
+                                      color: post.isLikedByMe
+                                          ? KijijiTokens.accentBitcoinInk
+                                          : KijijiTokens.inkSecondary,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      '${post.likesCount}',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: post.isLikedByMe
+                                            ? KijijiTokens.accentBitcoinInk
+                                            : KijijiTokens.inkSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        if (widget.onZapPost != null)
+                          InkWell(
+                            key: Key('thread_zap_btn_${post.id}'),
+                            onTap: () {
+                              widget.onZapPost!(post.id);
+                              setState(() {});
+                            },
+                            borderRadius: BorderRadius.circular(999),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: 44,
+                                minHeight: 44,
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    const KijijiStiftIcon(
+                                      StiftIconId.bolt,
+                                      size: 16,
+                                      color: KijijiTokens.accentBitcoin,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      formatGroupedInt(post.zapsSats),
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: KijijiTokens.inkSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
-                  const Spacer(),
                   InkWell(
+                    key: Key('thread_bookmark_btn_${post.id}'),
                     onTap: () {
                       widget.facade.toggleSaveTownsquarePost(
                         postId: post.id,
@@ -1010,16 +1084,19 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                           .call();
                     },
                     borderRadius: BorderRadius.circular(999),
-                    child: Padding(
-                      padding: const EdgeInsets.all(6),
-                      child: KijijiStiftIcon(
-                        isSaved
-                            ? StiftIconId.bookmarkCheck
-                            : StiftIconId.bookmark,
-                        size: 18,
-                        color: isSaved
-                            ? KijijiTokens.accentBitcoin
-                            : KijijiTokens.inkSecondary,
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Center(
+                        child: KijijiStiftIcon(
+                          isSaved
+                              ? StiftIconId.bookmarkCheck
+                              : StiftIconId.bookmark,
+                          size: 18,
+                          color: isSaved
+                              ? KijijiTokens.accentBitcoinInk
+                              : KijijiTokens.inkSecondary,
+                        ),
                       ),
                     ),
                   ),
@@ -1082,20 +1159,28 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                             backgroundColor: KijijiTokens.surfaceCardWhite,
                             child: resolvedReplyPictureUrl != null
                                 ? ClipOval(
-                                    child: Image.network(
-                                      resolvedReplyPictureUrl,
+                                    child: KijijiBlossomImage(
                                       key: Key(
                                         'thread_reply_author_avatar_${reply.id}',
                                       ),
+                                      facade: widget.facade,
+                                      imageUrl: resolvedReplyPictureUrl,
+                                      isInternational: post.isInternational,
+                                      showInternationalImages: showIntlImages,
+                                      privateCommunityHosts: blockedHosts,
+                                      allowedBlossomOriginUrl:
+                                          _allowedBlossomOrigin,
                                       width: 30,
                                       height: 30,
                                       fit: BoxFit.cover,
-                                      errorBuilder: (_, __, ___) => Text(
-                                        reply.authorInitials,
-                                        style: const TextStyle(
-                                          fontSize: 10.5,
-                                          fontWeight: FontWeight.w800,
-                                          color: KijijiTokens.inkPrimary,
+                                      fallbackBuilder: (_) => Center(
+                                        child: Text(
+                                          reply.authorInitials,
+                                          style: const TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w800,
+                                            color: KijijiTokens.inkPrimary,
+                                          ),
                                         ),
                                       ),
                                     ),

@@ -324,20 +324,21 @@ void main() {
       'assets/stickers/wallet_empty.png',
     );
 
-    // Attempting Receive while locked fails closed with Backup Gate inside BitcoinAmountSheet
-    await tester.tap(find.byKey(const Key('wallet_action_receive_btn')));
-    await tester.pumpAndSettle();
-    expect(
-      find.byKey(const Key('amount_sheet_backup_locked_card')),
-      findsOneWidget,
-    );
-    expect(find.byIcon(Icons.qr_code_2), findsNothing);
+    // P0-4 & P0-7: While locked, Wallet header shows 'Wallet Locked' + Start Backup Check
+    // and hides misleading live '0 sats' balance / Send / Receive / QR pills!
+    expect(find.byKey(const Key('wallet_header_locked_banner')), findsOneWidget);
+    expect(find.text('Wallet Locked'), findsOneWidget);
+    expect(find.byKey(const Key('wallet_header_unlock_backup_btn')), findsOneWidget);
+    expect(find.byKey(const Key('wallet_tab_balance_ltr')), findsNothing);
+    expect(find.byKey(const Key('wallet_action_receive_btn')), findsNothing);
+    expect(find.byKey(const Key('wallet_action_qr_btn')), findsNothing);
     expect(lockedMember.loadWalletActivities(), isEmpty);
-    await tester.tap(find.byKey(const Key('amount_sheet_close_btn')));
-    await tester.pumpAndSettle();
 
-    // Attempting Wallet QR sheet while locked MUST fail closed (Decision A2 — CR-P4S3-03)
-    await tester.tap(find.byKey(const Key('wallet_action_qr_btn')));
+    // Home tab Receive still fails closed with Backup Gate inside BitcoinAmountSheet (Decision A2)
+    await tester.tap(find.byKey(const Key('dock_tab_home')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('hide_balance_toggle')), findsNothing);
+    await tester.tap(find.byKey(const Key('home_header_receive_btn')));
     await tester.pumpAndSettle();
     expect(
       find.byKey(const Key('amount_sheet_backup_locked_card')),

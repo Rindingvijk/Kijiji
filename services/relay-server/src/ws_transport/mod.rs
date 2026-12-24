@@ -4381,9 +4381,155 @@ async fn blossom_upload_handler(
             .into_response();
     };
 
-    // SEC-P4S1-07 & CR-P4S1-08: Never silently downgrade storage_class or drop a new delete_token_hash on SHA collision!
+    // SEC-P4S1-07, CR-P4S1-08 & C3 #1:
+    // On SHA-256 collision (`rows_affected == 0`), inspect the existing row fail-closed:
+    // - Re-verify denylist / tombstone (`410 Gone` / `403 Forbidden`).
+    // - Refuse `QUARANTINED` blobs (`403 Forbidden` -> `MODERATION_SCAN_QUARANTINED`).
+    // - Refuse unauthorized higher-class access (e.g., non-educator touching Class A -> `403`).
+    // - Never silently downgrade/re-tag `storage_class` or drop a Class B-2 `delete_token_hash` (`409 Conflict`).
+    // - Otherwise, for an authenticated authorized member re-uploading an identical CLEAN Class A / Class B-1 blob,
+    //   return idempotent `200 OK` with matching metadata (never leaking another member's `uploader_pubkey`)!
     if rows_affected == 0 {
-        return auth_err(StatusCode::CONFLICT, ErrorCode::BlossomHashMismatch).into_response();
+        let recheck_denied = match is_blob_denylisted_fail_closed(&state.pool, &sha256).await {
+            Ok(d) => d,
+            Err(status) => {
+                return recorded_auth_err(
+                    &state,
+                    "relay-server::blossom",
+                    status,
+                    ErrorCode::RelayUnreachable,
+                )
+                .into_response();
+            }
+        };
+        let recheck_tombstoned = match is_tombstoned(
+            &state.pool,
+            TombstoneArtifactType::Blob,
+            &sha256,
+            "blossom-tomb-dup",
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(_) => {
+                return recorded_auth_err(
+                    &state,
+                    "relay-server::blossom",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorCode::RelayUnreachable,
+                )
+                .into_response();
+            }
+        };
+        if recheck_denied || recheck_tombstoned {
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::GONE,
+                ErrorCode::BlossomHashDenylisted,
+            )
+            .into_response();
+        }
+
+        let existing_opt = match state
+            .pool
+            .fetch_optional(
+                "SELECT storage_class, mime, size_bytes, uploader_pubkey, scan_status \
+                 FROM blossom_blobs WHERE sha256 = ?1 LIMIT 1",
+                &[BindParam::Text(&sha256)],
+            )
+            .await
+        {
+            Ok(opt) => opt,
+            Err(_) => {
+                return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
+                    .into_response();
+            }
+        };
+        let Some(existing) = existing_opt else {
+            return auth_err(StatusCode::CONFLICT, ErrorCode::BlossomHashMismatch).into_response();
+        };
+        let (
+            Ok(existing_class_str),
+            Ok(existing_mime),
+            Ok(existing_size_i64),
+            Ok(existing_uploader),
+            Ok(existing_scan_status),
+        ) = (
+            existing.try_get_string("storage_class"),
+            existing.try_get_string("mime"),
+            existing.try_get_i64("size_bytes"),
+            existing.try_get_opt_string("uploader_pubkey"),
+            existing.try_get_string("scan_status"),
+        )
+        else {
+            return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
+                .into_response();
+        };
+        let Ok(existing_size_u64) = u64::try_from(existing_size_i64) else {
+            return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
+                .into_response();
+        };
+        let existing_media_class = match existing_class_str.as_str() {
+            "A" => MediaClass::ClassA,
+            "B-1" => MediaClass::ClassB1,
+            "B-2" => MediaClass::ClassB2,
+            _ => {
+                return auth_err(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::RelayUnreachable)
+                    .into_response();
+            }
+        };
+
+        if existing_scan_status != "CLEAN" {
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::FORBIDDEN,
+                ErrorCode::ModerationScanQuarantined,
+            )
+            .into_response();
+        }
+        // Fail closed (`403`) if existing blob belongs to an unauthorized higher class (`ClassA` for non-educator,
+        // or `ClassB2` accessed from a non-B-2 upload).
+        if (existing_media_class == MediaClass::ClassA && !is_educator_or_steward)
+            || (existing_media_class == MediaClass::ClassB2 && media_class != MediaClass::ClassB2)
+        {
+            return recorded_auth_err(
+                &state,
+                "relay-server::blossom",
+                StatusCode::FORBIDDEN,
+                ErrorCode::RelayChannelAclDenied,
+            )
+            .into_response();
+        }
+        // Never silently re-tag storage_class, drop a fresh Class B-2 delete_token_hash, or mask MIME/size drift!
+        if existing_media_class == MediaClass::ClassB2
+            || media_class == MediaClass::ClassB2
+            || existing_media_class != media_class
+            || existing_mime != mime
+            || existing_size_u64 != size_u64
+        {
+            return auth_err(StatusCode::CONFLICT, ErrorCode::BlossomHashMismatch).into_response();
+        }
+
+        // Preserve privacy: only echo `uploader_pubkey` when the caller matches the original uploader.
+        let safe_uploader = if existing_uploader.as_deref() == uploader_pubkey.as_deref() {
+            uploader_pubkey
+        } else {
+            None
+        };
+        return (
+            StatusCode::OK,
+            Json(BlossomUploadResponse {
+                sha256,
+                storage_class: existing_media_class,
+                mime: existing_mime,
+                size_bytes: existing_size_u64,
+                uploader_pubkey: safe_uploader,
+                scan_status: existing_scan_status,
+            }),
+        )
+            .into_response();
     }
 
     (
@@ -8026,5 +8172,267 @@ mod tests {
                 "expected relay pipeline to admit {allowed:?} on kind:30078 workshop manifest"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn c3_idempotent_blossom_upload_returns_200_and_fails_closed_on_quarantine_denylist_or_unauthorized_class() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use core_custody::SeparatedKeyVault;
+        use core_protocol_engine::nip42::RelayBootConfig;
+        use core_types::DirectoryCard7Fields;
+        use test_doubles::{SeededDeterministicRng, VirtualClock};
+        use tower::ServiceExt;
+
+        let clock = Arc::new(VirtualClock::new(1_799_500_000));
+        let rng = Arc::new(SeededDeterministicRng::new(33_901));
+        let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-c3-own").unwrap();
+        let alice = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-c3-alice").unwrap();
+        let bob = SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-c3-bob").unwrap();
+
+        let cfg = RelayServerConfig {
+            community_slug: "c3-blossom-test".to_string(),
+            boot: RelayBootConfig {
+                require_relay_membership: true,
+                nip42_enforce_read: true,
+                nip42_enforce_write: true,
+                reject_legacy_nip04: true,
+                canonical_wss_url: "wss://relay.c3test.example".to_string(),
+                rate_limiter_enabled: true,
+                owner_pubkey_hex64: owner.nostr_pubkey_hex64().to_string(),
+            },
+            blossom_url: "https://media.c3test.example".to_string(),
+            max_connections_per_pubkey: 5,
+            events_per_minute_per_pubkey: 500,
+            pre_auth_timeout_secs: 15,
+            enforce_blossom_host_header: false,
+            allow_shop_manager_in_merchants: true,
+            directory_card: DirectoryCard7Fields {
+                name: "C3 Test".to_string(),
+                welcome_summary: "Blossom idempotency test".to_string(),
+                approx_member_count: 10,
+                verified_merchant_count: 1,
+                supported_languages: vec!["en".to_string()],
+                local_currency: "KES".to_string(),
+                public_classroom_preview_refs: vec![],
+            },
+            lnurl_profile: None,
+            lnurl_min_sendable_msats: 1_000,
+            lnurl_max_sendable_msats: 10_000_000_000,
+            platform_lnurl_nostr_pubkey: None,
+        };
+        let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+        let state = RelayAppState::try_new(pool, cfg, clock.clone(), rng.clone(), "t-c3-boot")
+            .await
+            .unwrap();
+        state
+            .upsert_member(
+                alice.nostr_pubkey_hex64(),
+                &[CommunityRole::Neighbor],
+                &[],
+                false,
+                "t-c3-a",
+            )
+            .await
+            .unwrap();
+        state
+            .upsert_member(
+                bob.nostr_pubkey_hex64(),
+                &[CommunityRole::Neighbor],
+                &[],
+                false,
+                "t-c3-b",
+            )
+            .await
+            .unwrap();
+        let app = build_router(state.clone());
+
+        let sign_put = |v: &SeparatedKeyVault, sha: &str, nonce: &str| -> String {
+            let ev = v
+                .sign_nostr_event(
+                    clock.now_unix(),
+                    27235,
+                    vec![
+                        vec!["method".to_string(), "PUT".to_string()],
+                        vec![
+                            "u".to_string(),
+                            "https://media.c3test.example/blossom/upload".to_string(),
+                        ],
+                        vec!["payload".to_string(), sha.to_string()],
+                        vec!["nonce".to_string(), nonce.to_string()],
+                    ],
+                    String::new(),
+                    "t-c3-nip98",
+                )
+                .unwrap();
+            serde_json::to_string(&ev).unwrap()
+        };
+
+        let make_jpg = |seed: u8| -> Vec<u8> {
+            vec![
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01,
+                0x11, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, seed,
+                0xFF, 0xD9,
+            ]
+        };
+
+        // 1. Same-class B-1: 1st upload -> 201, 2nd by same uploader -> 200 (keeps uploader_pubkey),
+        //    3rd by different member -> 200 (redacts uploader_pubkey to None)!
+        let jpg_b1 = make_jpg(0x31);
+        let sha_b1 = sha256_hex(&jpg_b1);
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/blossom/upload")
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header("x-blossom-class", "B-1")
+                    .header("x-nostr-auth", sign_put(&alice, &sha_b1, "n1"))
+                    .body(Body::from(jpg_b1.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::CREATED);
+
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/blossom/upload")
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header("x-blossom-class", "B-1")
+                    .header("x-nostr-auth", sign_put(&alice, &sha_b1, "n2"))
+                    .body(Body::from(jpg_b1.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let r2_body: BlossomUploadResponse =
+            serde_json::from_slice(&axum::body::to_bytes(r2.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(r2_body.sha256, sha_b1);
+        assert_eq!(
+            r2_body.uploader_pubkey.as_deref(),
+            Some(alice.nostr_pubkey_hex64())
+        );
+
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/blossom/upload")
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header("x-blossom-class", "B-1")
+                    .header("x-nostr-auth", sign_put(&bob, &sha_b1, "n3"))
+                    .body(Body::from(jpg_b1.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let r3_body: BlossomUploadResponse =
+            serde_json::from_slice(&axum::body::to_bytes(r3.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(r3_body.sha256, sha_b1);
+        assert_eq!(r3_body.uploader_pubkey, None);
+
+        // 2. Unauthorized Neighbor re-uploading an existing Class A blob as B-1 -> 403 FORBIDDEN!
+        let jpg_a = make_jpg(0x32);
+        let sha_a = sha256_hex(&jpg_a);
+        let r_a1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/blossom/upload")
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header("x-blossom-class", "A")
+                    .header("x-nostr-auth", sign_put(&owner, &sha_a, "na1"))
+                    .body(Body::from(jpg_a.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_a1.status(), StatusCode::CREATED);
+        let r_a_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/blossom/upload")
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header("x-blossom-class", "B-1")
+                    .header("x-nostr-auth", sign_put(&alice, &sha_a, "na2"))
+                    .body(Body::from(jpg_a))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_a_unauth.status(), StatusCode::FORBIDDEN);
+
+        // 3. Duplicate upload of a QUARANTINED blob (raw PDF) -> 403 FORBIDDEN (MODERATION_SCAN_QUARANTINED)!
+        let pdf_bytes = b"%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF".to_vec();
+        let pdf_sha = sha256_hex(&pdf_bytes);
+        let r_pdf1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/blossom/upload")
+                    .header(header::CONTENT_TYPE, "application/pdf")
+                    .header("x-blossom-class", "A")
+                    .header("x-blossom-surface", "classroom")
+                    .header("x-nostr-auth", sign_put(&owner, &pdf_sha, "npdf1"))
+                    .body(Body::from(pdf_bytes.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pdf1.status(), StatusCode::CREATED);
+        let r_pdf_dup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/blossom/upload")
+                    .header(header::CONTENT_TYPE, "application/pdf")
+                    .header("x-blossom-class", "A")
+                    .header("x-blossom-surface", "classroom")
+                    .header("x-nostr-auth", sign_put(&owner, &pdf_sha, "npdf2"))
+                    .body(Body::from(pdf_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pdf_dup.status(), StatusCode::FORBIDDEN);
+
+        // 4. Denylisted blob -> 403 FORBIDDEN (BLOSSOM_HASH_DENYLISTED)!
+        state
+            .denylist_and_purge_blob(&sha_b1, "moderation-test", "t-c3-deny")
+            .await
+            .unwrap();
+        let r_denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/blossom/upload")
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header("x-blossom-class", "B-1")
+                    .header("x-nostr-auth", sign_put(&alice, &sha_b1, "n4"))
+                    .body(Body::from(jpg_b1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            r_denied.status(),
+            StatusCode::FORBIDDEN | StatusCode::GONE
+        ));
     }
 }

@@ -18,11 +18,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 
 Future<void> showMarketProductDetailSheet({
   required BuildContext context,
+  AppRuntimeFacade? facade,
   required MarketProductItem item,
   required HomeSnapshot snapshot,
   String? allowedBlossomOriginUrl,
@@ -41,6 +43,7 @@ Future<void> showMarketProductDetailSheet({
     context: context,
     builder: (BuildContext sheetContext) {
       return MarketProductDetailSheet(
+        facade: facade,
         item: item,
         snapshot: snapshot,
         allowedBlossomOriginUrl: allowedBlossomOriginUrl,
@@ -59,6 +62,7 @@ Future<void> showMarketProductDetailSheet({
 class MarketProductDetailSheet extends StatefulWidget {
   const MarketProductDetailSheet({
     super.key,
+    this.facade,
     required this.item,
     required this.snapshot,
     this.allowedBlossomOriginUrl,
@@ -71,6 +75,7 @@ class MarketProductDetailSheet extends StatefulWidget {
     this.onDeleteListing,
   });
 
+  final AppRuntimeFacade? facade;
   final MarketProductItem item;
   final HomeSnapshot snapshot;
   final String? allowedBlossomOriginUrl;
@@ -138,6 +143,9 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
     }
   }
 
+  String? get _effectiveBlossomOrigin =>
+      widget.allowedBlossomOriginUrl ?? widget.facade?.activeBlossomOriginUrl;
+
   List<_GallerySlide> _buildGallerySlides() {
     final List<_GallerySlide> slides = <_GallerySlide>[];
     final List<Uint8List> memPhotos = _currentItem.effectivePhotoBytesList;
@@ -145,15 +153,20 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
       slides.add(_GallerySlide.memory(bytes));
     }
     if (slides.length < 4) {
+      final String? origin = _effectiveBlossomOrigin;
       for (final String rawRef in _currentItem.effectiveImageRefs) {
         if (slides.length >= 4) break;
         final String? pinnedUrl =
-            AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            AppRuntimeFacade.resolvePinnedBlossomImageUrl(
           rawRef,
-          allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+          allowedBlossomOriginUrl: origin,
         );
-        if (pinnedUrl != null) {
-          slides.add(_GallerySlide.network(pinnedUrl));
+        final String? digest = AppRuntimeFacade.extractPinnedBlossomSha256(
+          pinnedUrl ?? rawRef,
+          allowedBlossomOriginUrl: origin,
+        );
+        if (pinnedUrl != null || digest != null) {
+          slides.add(_GallerySlide.network(pinnedUrl ?? rawRef));
         }
       }
     }
@@ -190,6 +203,58 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
         _ownerFeedbackIsError = true;
       }
     });
+  }
+
+  Future<void> _confirmAndDelete() async {
+    if (widget.onDeleteListing == null) return;
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(
+          key: const Key('product_detail_delete_confirm_dialog'),
+          backgroundColor: KijijiTokens.surfaceCardWhite,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(22),
+          ),
+          title: const Text(
+            'Delete Listing?',
+            style: TextStyle(
+              fontSize: 16.5,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.inkPrimary,
+            ),
+          ),
+          content: Text(
+            'Remove "${_currentItem.name}" from the local market? This action cannot be undone.',
+            style: const TextStyle(
+              fontSize: 13.5,
+              height: 1.4,
+              color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              key: const Key('product_detail_delete_cancel_btn'),
+              style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              key: const Key('product_detail_delete_confirm_btn'),
+              style: FilledButton.styleFrom(
+                backgroundColor: KijijiTokens.statusDanger,
+                foregroundColor: const Color(0xFFFFFFFF),
+                minimumSize: const Size(44, 44),
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Delete'),
+            ),
+          ],
+        );
+      },
+    );
+    if (!mounted || confirmed != true) return;
+    _handleDelete();
   }
 
   void _handleDelete() {
@@ -264,7 +329,7 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
     switch (status) {
       case MarketListingStatus.available:
         bg = KijijiTokens.statusPositiveTint;
-        fg = KijijiTokens.statusPositive;
+        fg = KijijiTokens.statusPositiveInk;
         icon = StiftIconId.checkCircle;
       case MarketListingStatus.reserved:
         bg = KijijiTokens.statusCautionTint;
@@ -387,10 +452,12 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
                       errorBuilder: (_, __, ___) => placeholder,
                     );
                   }
-                  return Image.network(
-                    slide.networkUrl!,
+                  return KijijiBlossomImage(
+                    facade: widget.facade,
+                    imageUrl: slide.networkUrl,
+                    allowedBlossomOriginUrl: _effectiveBlossomOrigin,
                     fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => placeholder,
+                    fallbackBuilder: (_) => placeholder,
                   );
                 },
               ),
@@ -547,12 +614,14 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
             key: const Key('product_detail_message_btn'),
             onPressed: triggerMessage,
             style: FilledButton.styleFrom(
+              backgroundColor: KijijiTokens.surfaceEspresso,
+              foregroundColor: const Color(0xFFFFFFFF),
               minimumSize: const Size(double.infinity, 48),
             ),
             icon: const KijijiStiftIcon(
               StiftIconId.chatBubble,
               size: 18,
-              color: KijijiTokens.surfaceEspresso,
+              color: Color(0xFFFFFFFF),
             ),
             label: Text(messageLabel),
           ),
@@ -563,7 +632,11 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
             style: OutlinedButton.styleFrom(
               minimumSize: const Size(double.infinity, 46),
             ),
-            icon: const KijijiStiftIcon(StiftIconId.bolt, size: 17),
+            icon: const KijijiStiftIcon(
+              StiftIconId.bolt,
+              size: 17,
+              color: KijijiTokens.surfaceEspresso,
+            ),
             label: Text('Pay Now · ${formatGroupedInt(displaySats)} sats'),
           ),
           const SizedBox(height: 6),
@@ -581,6 +654,8 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
             key: const Key('product_detail_pay_btn'),
             onPressed: isLocked ? null : triggerPay,
             style: FilledButton.styleFrom(
+              backgroundColor: KijijiTokens.accentBitcoin,
+              foregroundColor: KijijiTokens.surfaceEspresso,
               minimumSize: const Size(double.infinity, 48),
             ),
             icon: const KijijiStiftIcon(
@@ -603,7 +678,11 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
             style: OutlinedButton.styleFrom(
               minimumSize: const Size(double.infinity, 46),
             ),
-            icon: const KijijiStiftIcon(StiftIconId.chatBubble, size: 17),
+            icon: const KijijiStiftIcon(
+              StiftIconId.chatBubble,
+              size: 17,
+              color: KijijiTokens.surfaceEspresso,
+            ),
             label: Text(messageLabel),
           ),
         ],
@@ -683,7 +762,7 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
                 fontWeight: FontWeight.w700,
                 color: _ownerFeedbackIsError
                     ? KijijiTokens.statusDanger
-                    : KijijiTokens.statusPositive,
+                    : KijijiTokens.statusPositiveInk,
               ),
             ),
           ],
@@ -723,7 +802,7 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
               if (widget.onDeleteListing != null)
                 OutlinedButton.icon(
                   key: const Key('product_detail_delete_btn'),
-                  onPressed: _handleDelete,
+                  onPressed: () => _confirmAndDelete().ignore(),
                   style: OutlinedButton.styleFrom(
                     minimumSize: const Size(44, 44),
                     foregroundColor: KijijiTokens.statusDanger,
@@ -752,7 +831,7 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
     final double cornerT = ((_sheetExtent - 0.92) / 0.08).clamp(0.0, 1.0);
     final double topRadius = KijijiTokens.sheetTopRadius * (1.0 - cornerT);
     final double topSafe = MediaQuery.paddingOf(context).top * cornerT;
-    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+    final double bottomSafe = effectiveBottomSafeInset(context);
 
     return DraggableScrollableSheet(
       controller: _sheetController,

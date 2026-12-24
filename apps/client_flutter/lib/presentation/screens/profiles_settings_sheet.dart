@@ -11,13 +11,16 @@
 ///
 /// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi`, `lib/core/security/`, or `rust_ffi_runtime_facade.dart`.
 
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/rounded_sheet.dart' show effectiveBottomSafeInset;
 import '../widgets/stift_icon.dart';
 
 /// Opens the full-screen [EditProfilePage] via `Navigator.push`.
@@ -121,6 +124,10 @@ class _EditProfilePageState extends State<EditProfilePage> {
     }
     _shopPinFocus.addListener(_syncShopPinSensitiveLock);
     _shopPinController.addListener(_syncShopPinSensitiveLock);
+    // SEC-SA-06: Protect Shop profile immediately in initState() whenever Shop tab opens.
+    if (_isShop) {
+      _acquireShopPinSensitiveLock();
+    }
   }
 
   @override
@@ -128,9 +135,13 @@ class _EditProfilePageState extends State<EditProfilePage> {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.screenSecurity, widget.screenSecurity) &&
         _hasShopPinSensitiveLock) {
-      _pinSecurityController?.releaseSensitiveLock().ignore();
-      _pinSecurityController = _resolveScreenSecurity();
-      _pinSecurityController!.acquireSensitiveLock().ignore();
+      final ScreenSecurityController? previous = _pinSecurityController;
+      final ScreenSecurityController next = _resolveScreenSecurity();
+      if (!identical(previous, next)) {
+        _pinSecurityController = next;
+        next.acquireSensitiveLock().ignore();
+        previous?.releaseSensitiveLock().ignore();
+      }
     }
   }
 
@@ -156,8 +167,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
 
   void _syncShopPinSensitiveLock() {
     if (!mounted) return;
-    if (_isShop &&
-        (_shopPinFocus.hasFocus || _shopPinController.text.isNotEmpty)) {
+    if (_isShop) {
       _acquireShopPinSensitiveLock();
     } else {
       _releaseShopPinSensitiveLock();
@@ -210,9 +220,13 @@ class _EditProfilePageState extends State<EditProfilePage> {
     super.dispose();
   }
 
-  void _loadCurrentSlot() {
+  void _refreshProfileModelOnly() {
     _activeCommunity = widget.facade.loadActiveCommunity();
     _activeProfile = widget.facade.loadOwnProfile(isShop: _isShop);
+  }
+
+  void _loadCurrentSlot() {
+    _refreshProfileModelOnly();
     _nameController.text = _activeProfile.displayName;
     _aboutController.text = _activeProfile.about;
     _neighborhoodController.text = _activeProfile.neighborhoodLabel ?? '';
@@ -228,8 +242,12 @@ class _EditProfilePageState extends State<EditProfilePage> {
 
   void _switchSlot(bool isShop) {
     if (_isShop == isShop) return;
-    _releaseShopPinSensitiveLock();
     _shopPinController.clear();
+    if (isShop) {
+      _acquireShopPinSensitiveLock();
+    } else {
+      _releaseShopPinSensitiveLock();
+    }
     setState(() {
       _isShop = isShop;
       _copiedLud16 = false;
@@ -254,11 +272,18 @@ class _EditProfilePageState extends State<EditProfilePage> {
         setState(() => _isUploadingPhoto = false);
         return;
       }
+      final String effectiveDisplayName = _nameController.text.trim().isNotEmpty
+          ? _nameController.text
+          : _activeProfile.displayName;
       final ProfileOperationResult res =
           await widget.facade.uploadAndSaveOwnProfilePhoto(
         isShop: _isShop,
         image: picked,
         isBanner: isBanner,
+        displayName: effectiveDisplayName,
+        about: _aboutController.text,
+        website: _websiteController.text,
+        neighborhoodLabel: _neighborhoodController.text,
       );
       if (!mounted) return;
       setState(() {
@@ -269,7 +294,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
           } else {
             _clearedAvatarSlots.remove(_isShop);
           }
-          _loadCurrentSlot();
+          _refreshProfileModelOnly();
           _statusMessage = res.message;
           _statusTraceId = null;
           _statusIsError = false;
@@ -284,6 +309,14 @@ class _EditProfilePageState extends State<EditProfilePage> {
       if (res.success) {
         widget.onStateChanged();
       }
+    } on ImagePickerException catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _isUploadingPhoto = false;
+        _statusMessage = err.message;
+        _statusTraceId = 'img-picker-${err.errorCode.toLowerCase()}';
+        _statusIsError = true;
+      });
     } on ImageValidationException catch (err) {
       if (!mounted) return;
       setState(() {
@@ -317,8 +350,15 @@ class _EditProfilePageState extends State<EditProfilePage> {
   }
 
   void _clearImage({required bool isBanner}) {
-    final ProfileOperationResult res = widget.facade.updateOwnProfileImageBytes(
+    final String effectiveDisplayName = _nameController.text.trim().isNotEmpty
+        ? _nameController.text
+        : _activeProfile.displayName;
+    final ProfileOperationResult res = widget.facade.updateOwnProfile(
       isShop: _isShop,
+      displayName: effectiveDisplayName,
+      about: _aboutController.text,
+      website: _websiteController.text,
+      neighborhoodLabel: _neighborhoodController.text,
       clearPicture: !isBanner,
       clearBanner: isBanner,
     );
@@ -329,12 +369,14 @@ class _EditProfilePageState extends State<EditProfilePage> {
         } else {
           _clearedAvatarSlots.add(_isShop);
         }
-        _loadCurrentSlot();
+        _refreshProfileModelOnly();
         _statusMessage = isBanner ? 'Cover photo removed.' : 'Photo removed.';
         _statusTraceId = null;
         _statusIsError = false;
       } else {
-        _statusMessage = res.message;
+        _statusMessage = res.errorCode != null
+            ? '${res.message} (${res.errorCode})'
+            : res.message;
         _statusTraceId = res.traceId;
         _statusIsError = true;
       }
@@ -351,6 +393,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
       about: _aboutController.text,
       website: _websiteController.text,
       neighborhoodLabel: _neighborhoodController.text,
+      clearPicture: false,
+      clearBanner: false,
     );
     setState(() {
       if (res.success) {
@@ -567,7 +611,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
         return (
           label: 'Ready to receive',
           bg: KijijiTokens.statusPositiveTint,
-          fg: KijijiTokens.statusPositive,
+          fg: KijijiTokens.statusPositiveInk,
           icon: StiftIconId.checkCircle,
         );
       case Lud16States.reservedPendingBackup:
@@ -595,8 +639,10 @@ class _EditProfilePageState extends State<EditProfilePage> {
     final ({String label, Color bg, Color fg, StiftIconId icon}) statusMeta =
         _addressStatusMeta();
 
-    return Scaffold(
-      key: const Key('edit_profile_page'),
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: KijijiTokens.darkHeaderOverlayStyle,
+      child: Scaffold(
+        key: const Key('edit_profile_page'),
       backgroundColor: KijijiTokens.surfaceEspresso,
       resizeToAvoidBottomInset: true,
       body: Column(
@@ -677,7 +723,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                     16,
                     16,
                     16,
-                    MediaQuery.viewPaddingOf(context).bottom + 40,
+                    effectiveBottomSafeInset(context) + 40,
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -807,7 +853,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                                   fontWeight: FontWeight.w700,
                                   color: _statusIsError
                                       ? KijijiTokens.statusDanger
-                                      : KijijiTokens.statusPositive,
+                                      : KijijiTokens.statusPositiveInk,
                                 ),
                               ),
                               if (_statusIsError &&
@@ -868,6 +914,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
           ),
         ],
       ),
+      ),
     );
   }
 
@@ -924,16 +971,12 @@ class _EditProfilePageState extends State<EditProfilePage> {
                         gaplessPlayback: true,
                       )
                     : (hasCoverUrl
-                        ? Image.network(
-                            pinnedCoverUrl,
+                        ? KijijiBlossomImage(
                             key: const Key('profile_cover_network_image'),
+                            facade: widget.facade,
+                            imageUrl: pinnedCoverUrl,
                             fit: BoxFit.cover,
-                            errorBuilder: (
-                              BuildContext context,
-                              Object error,
-                              StackTrace? stackTrace,
-                            ) =>
-                                const SizedBox.shrink(),
+                            fallbackBuilder: (_) => const SizedBox.shrink(),
                           )
                         : null),
               ),
@@ -967,20 +1010,16 @@ class _EditProfilePageState extends State<EditProfilePage> {
                               gaplessPlayback: true,
                             )
                           : (hasAvatarUrl
-                              ? Image.network(
-                                  pinnedAvatarUrl,
+                              ? KijijiBlossomImage(
                                   key: const Key(
                                     'profile_avatar_network_image',
                                   ),
+                                  facade: widget.facade,
+                                  imageUrl: pinnedAvatarUrl,
                                   width: 70,
                                   height: 70,
                                   fit: BoxFit.cover,
-                                  errorBuilder: (
-                                    BuildContext context,
-                                    Object error,
-                                    StackTrace? stackTrace,
-                                  ) =>
-                                      Text(
+                                  fallbackBuilder: (_) => Text(
                                     _activeProfile.initials,
                                     style: const TextStyle(
                                       fontSize: 22,

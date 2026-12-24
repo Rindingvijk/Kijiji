@@ -3,7 +3,6 @@
 /// Works seamlessly across BOTH `FakeAppRuntimeFacade` and live Rust `RustFfiRuntimeFacade`
 /// strictly via Tier-2 `AppRuntimeFacade` (`DAG-03`: ZERO `dart:ffi` or `lib/core/security/`).
 
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
@@ -89,12 +88,16 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
   void didUpdateWidget(covariant SovereignBackupSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.screenSecurity, widget.screenSecurity)) {
-      _activeScreenSecurity?.releaseSensitiveLock().ignore();
-      _activeScreenSecurity =
+      final ScreenSecurityController? previous = _activeScreenSecurity;
+      final ScreenSecurityController next =
           widget.screenSecurity ??
           ScreenSecurityScope.readOf(context) ??
           ScreenSecurityController.shared;
-      _activeScreenSecurity!.acquireSensitiveLock().ignore();
+      if (!identical(previous, next)) {
+        _activeScreenSecurity = next;
+        next.acquireSensitiveLock().ignore();
+        previous?.releaseSensitiveLock().ignore();
+      }
     }
   }
 
@@ -153,7 +156,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
       final RegExpMatch? traceMatch =
           RegExp(r'trace_id=([^\s\]]+)').firstMatch(raw);
       setState(() {
-        _quizError = 'Unable to start backup quiz: $raw';
+        _quizError = 'Unable to start backup quiz right now. Please try again.';
         _quizErrorTraceId = traceMatch?.group(1);
       });
     }
@@ -535,7 +538,7 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w800,
-                    color: KijijiTokens.statusPositive,
+                    color: KijijiTokens.statusPositiveInk,
                   ),
                 ),
               ),
@@ -663,7 +666,11 @@ class _SovereignBackupSheetState extends State<SovereignBackupSheet> {
                   alignment: AlignmentDirectional.centerEnd,
                   child: TextButton.icon(
                     onPressed: () {
-                      Clipboard.setData(ClipboardData(text: _nip49Card!))
+                      widget.facade
+                          .copySensitiveToClipboard(
+                            _nip49Card!,
+                            autoClearSeconds: 60,
+                          )
                           .ignore();
                       setState(() => _copiedNip49 = true);
                     },

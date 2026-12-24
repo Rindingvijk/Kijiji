@@ -19,6 +19,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/stift_icon.dart';
 
@@ -33,6 +34,7 @@ class HomeTabBody extends StatefulWidget {
     required this.onOpenTownsquare,
     this.onOpenTownsquareEvents,
     this.homeTiles,
+    this.facade,
     this.activeBlossomOriginUrl,
     this.onOpenBackupKit,
     this.onOpenDms,
@@ -47,6 +49,7 @@ class HomeTabBody extends StatefulWidget {
   final VoidCallback onOpenTownsquare;
   final VoidCallback? onOpenTownsquareEvents;
   final HomeTilesSnapshot? homeTiles;
+  final AppRuntimeFacade? facade;
   final String? activeBlossomOriginUrl;
   final VoidCallback? onOpenBackupKit;
   final VoidCallback? onOpenDms;
@@ -370,34 +373,30 @@ class _HomeTabBodyState extends State<HomeTabBody> {
       sender.avatarUrl,
       allowedBlossomOriginUrl: widget.activeBlossomOriginUrl,
     );
+    final Widget fallbackInitials = Text(
+      sender.initials,
+      style: const TextStyle(
+        fontSize: 9.5,
+        fontWeight: FontWeight.w800,
+        color: KijijiTokens.surfaceEspresso,
+      ),
+    );
     return CircleAvatar(
       radius: 13,
       backgroundColor: KijijiTokens.surfaceSunGold,
       child: avatarUrl != null && avatarUrl.isNotEmpty
           ? ClipOval(
-              child: Image.network(
-                avatarUrl,
+              child: KijijiBlossomImage(
+                facade: widget.facade,
+                imageUrl: avatarUrl,
+                allowedBlossomOriginUrl: widget.activeBlossomOriginUrl,
                 width: 26,
                 height: 26,
                 fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => Text(
-                  sender.initials,
-                  style: const TextStyle(
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.w800,
-                    color: KijijiTokens.surfaceEspresso,
-                  ),
-                ),
+                fallbackBuilder: (_) => fallbackInitials,
               ),
             )
-          : Text(
-              sender.initials,
-              style: const TextStyle(
-                fontSize: 9.5,
-                fontWeight: FontWeight.w800,
-                color: KijijiTokens.surfaceEspresso,
-              ),
-            ),
+          : fallbackInitials,
     );
   }
 
@@ -605,7 +604,7 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                     fontSize: 10.5,
                     fontWeight: FontWeight.w800,
                     color: deltaBps >= 0
-                        ? KijijiTokens.statusPositive
+                        ? KijijiTokens.statusPositiveInk
                         : KijijiTokens.statusDanger,
                     fontFeatures: KijijiTokens.tabularFigures,
                   ),
@@ -814,7 +813,7 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                     const KijijiStiftIcon(
                       StiftIconId.check,
                       size: 13,
-                      color: KijijiTokens.statusPositive,
+                      color: KijijiTokens.statusPositiveInk,
                     ),
                     const SizedBox(width: 6),
                     Expanded(
@@ -825,7 +824,7 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                         style: const TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w800,
-                          color: KijijiTokens.statusPositive,
+                          color: KijijiTokens.statusPositiveInk,
                         ),
                       ),
                     ),
@@ -836,7 +835,7 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                         style: const TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w800,
-                          color: KijijiTokens.statusPositive,
+                          color: KijijiTokens.statusPositiveInk,
                           fontFeatures: KijijiTokens.tabularFigures,
                         ),
                       ),
@@ -1032,7 +1031,7 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                                 KijijiStiftIcon(
                                   StiftIconId.check,
                                   size: 11,
-                                  color: KijijiTokens.statusPositive,
+                                  color: KijijiTokens.statusPositiveInk,
                                 ),
                                 SizedBox(width: 3),
                                 Text(
@@ -1040,7 +1039,7 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                                   style: TextStyle(
                                     fontSize: 10.5,
                                     fontWeight: FontWeight.w800,
-                                    color: KijijiTokens.statusPositive,
+                                    color: KijijiTokens.statusPositiveInk,
                                   ),
                                 ),
                               ],
@@ -1139,7 +1138,7 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                       fontSize: 10.5,
                       fontWeight: FontWeight.w800,
                       letterSpacing: 0.7,
-                      color: KijijiTokens.accentBitcoin,
+                      color: KijijiTokens.accentBitcoinInk,
                     ),
                   ),
                   const SizedBox(height: 4),

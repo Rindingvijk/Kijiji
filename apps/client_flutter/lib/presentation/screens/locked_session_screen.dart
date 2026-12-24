@@ -10,11 +10,13 @@
 /// - Enforces Android `FLAG_SECURE` continuously via Tier-2 `ScreenSecurityController`.
 /// - Clears Spend PIN `TextEditingController` immediately on submit and on `dispose()`.
 
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../theme.dart';
+import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 
 /// Callback invoked when the user submits their Spend PIN to unlock the wiped session.
@@ -51,6 +53,23 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
         ScreenSecurityScope.readOf(context) ??
         ScreenSecurityController.shared;
     _activeScreenSecurity!.acquireSensitiveLock().ignore();
+  }
+
+  @override
+  void didUpdateWidget(covariant KijijiLockedSessionScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.screenSecurity, widget.screenSecurity)) {
+      final ScreenSecurityController? previous = _activeScreenSecurity;
+      final ScreenSecurityController next =
+          widget.screenSecurity ??
+          ScreenSecurityScope.readOf(context) ??
+          ScreenSecurityController.shared;
+      _activeScreenSecurity = next;
+      if (!identical(previous, next)) {
+        next.acquireSensitiveLock().ignore();
+        previous?.releaseSensitiveLock().ignore();
+      }
+    }
   }
 
   @override
@@ -103,7 +122,10 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    final double bottomSafe = effectiveBottomSafeInset(context);
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: KijijiTokens.darkHeaderOverlayStyle,
+      child: Scaffold(
       key: const Key('kijiji_locked_session_screen'),
       backgroundColor: KijijiTokens.surfaceEspresso,
       resizeToAvoidBottomInset: true,
@@ -134,7 +156,7 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
               child: ColoredBox(
                 color: KijijiTokens.surfacePaper,
                 child: SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(20, 24, 20, 32),
+                  padding: EdgeInsets.fromLTRB(20, 24, 20, 32 + bottomSafe),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
@@ -302,6 +324,7 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
           ),
         ],
       ),
+    ),
     );
   }
 }

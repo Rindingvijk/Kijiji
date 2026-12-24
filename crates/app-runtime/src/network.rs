@@ -36,6 +36,14 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const MODULE_BOUNDARY: &str = "app-runtime::network";
 
+/// Canonical Nostr event kinds subscribed on private Community Relay sync (`C5`).
+/// Includes profiles (`0`), Townsquare notes/replies (`1`), deletions (`5`), reposts (`6`),
+/// reactions (`7`), NIP-29 group chat (`9`), NIP-17 DMs (`1059`), zaps (`9735`),
+/// Classroom/Workshop/Marketplace/Events (`30004`, `30023`, `30078`, `30402`, `31922`, `31923`, `31925`).
+pub const COMMUNITY_SYNC_KINDS: &[u16] = &[
+    0, 1, 5, 6, 7, 9, 1059, 9735, 30004, 30023, 30078, 30402, 31922, 31923, 31925,
+];
+
 /// Staging subdirectory directly beneath canonicalized `storage_root_dir`.
 pub const MEDIA_STAGING_DIR_NAME: &str = "media_staging";
 /// Partitioned media cache root directly beneath canonicalized `storage_root_dir`.
@@ -664,7 +672,7 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                 let mut filter = serde_json::Map::new();
                 filter.insert(
                     "kinds".to_string(),
-                    serde_json::json!([0, 1, 7, 1059, 9735, 30004, 30023, 30402, 31922, 31923]),
+                    serde_json::json!(COMMUNITY_SYNC_KINDS),
                 );
                 filter.insert(
                     "limit".to_string(),
@@ -1187,6 +1195,81 @@ pub fn purge_private_media_b1_and_staging(storage_root_dir: &Path) {
         if !cache_meta.file_type().is_symlink() && cache_meta.file_type().is_dir() {
             purge_regular_files_in_dir(&cache_root.join(MEDIA_CACHE_B1_SUBDIR));
         }
+    }
+}
+
+/// Subdirectories directly beneath canonicalized `storage_root_dir` wiped recursively on
+/// double-confirmed, Spend-PIN-verified `ResetDeviceToOnboarding` (`HIGH-04`).
+pub const DEVICE_RESET_WIPE_SUBDIRS: &[&str] = &[
+    "spark",
+    MEDIA_CACHE_DIR_NAME,
+    "map_tiles",
+    MEDIA_STAGING_DIR_NAME,
+];
+
+const MAX_RESET_WIPE_DEPTH: usize = 16;
+
+/// Recursively wipes `<root>/spark/`, `<root>/media_cache/` (including both `a/` & `b1/`),
+/// `<root>/map_tiles/`, and `<root>/media_staging/` strictly verified inside `storage_root_dir`
+/// with ZERO symlink traversal (`HIGH-04`).
+#[allow(clippy::disallowed_methods)]
+pub fn purge_device_reset_disk_subdirs(storage_root_dir: &Path) {
+    let Ok(root_meta) = std::fs::symlink_metadata(storage_root_dir) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return;
+    }
+    let Ok(canon_root) = std::fs::canonicalize(storage_root_dir) else {
+        return;
+    };
+    let canon_root_norm = normalize_canonical_dir_for_eq(&canon_root);
+
+    for subdir in DEVICE_RESET_WIPE_SUBDIRS {
+        let target = canon_root.join(subdir);
+        remove_dir_tree_no_symlink_follow(&canon_root_norm, &target, 0);
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn remove_dir_tree_no_symlink_follow(canon_root_norm: &str, path: &Path, depth: usize) {
+    if depth > MAX_RESET_WIPE_DEPTH {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    // Strictly refuse to follow or traverse any symlink!
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    // Confinement check: parent MUST resolve strictly within `canon_root`.
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Ok(canon_parent) = std::fs::canonicalize(parent) else {
+        return;
+    };
+    let parent_norm = normalize_canonical_dir_for_eq(&canon_parent);
+    let inside_root = parent_norm == canon_root_norm
+        || parent_norm
+            .strip_prefix(canon_root_norm)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'));
+    if !inside_root {
+        return;
+    }
+
+    if meta.file_type().is_file() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if meta.file_type().is_dir() {
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                remove_dir_tree_no_symlink_follow(canon_root_norm, &entry.path(), depth + 1);
+            }
+        }
+        let _ = std::fs::remove_dir(path);
     }
 }
 

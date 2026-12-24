@@ -155,6 +155,8 @@ async fn app_runtime_relay_sync_bridge_transmits_posts_profiles_dms_and_zaps_wit
             about: "Kimbo Savings Circle Coordinator".to_string(),
             picture_url: Some(format!("{blossom_url}/blossom/{}", "a".repeat(64))),
             banner_url: None,
+            clear_picture: false,
+            clear_banner: false,
             website: Some("https://relay.kijiji.example/grace".to_string()),
             neighborhood_label: Some("Kimbo Center, Ruiru".to_string()),
             linked_shop_pubkey: None,

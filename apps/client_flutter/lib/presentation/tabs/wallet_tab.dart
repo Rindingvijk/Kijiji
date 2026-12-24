@@ -243,7 +243,7 @@ class WalletTabBody extends StatelessWidget {
                                                 ?.isLud16ReservedPendingBackup ==
                                             true
                                         ? KijijiTokens.statusCaution
-                                        : KijijiTokens.statusPositive,
+                                        : KijijiTokens.statusPositiveInk,
                                   ),
                                 ),
                               ],
@@ -446,12 +446,12 @@ class WalletTabBody extends StatelessWidget {
             final Color leadingFg = !badge.isSettled
                 ? badge.fg
                 : (tx.isIncoming
-                    ? KijijiTokens.statusPositive
+                    ? KijijiTokens.statusPositiveInk
                     : KijijiTokens.inkPrimary);
             final Color amountColor = !badge.isSettled
                 ? badge.fg
                 : (tx.isIncoming
-                    ? KijijiTokens.statusPositive
+                    ? KijijiTokens.statusPositiveInk
                     : KijijiTokens.inkPrimary);
 
             return Padding(
@@ -593,7 +593,7 @@ class WalletTabBody extends StatelessWidget {
         return (
           label: 'Settled',
           icon: StiftIconId.checkCircle,
-          fg: KijijiTokens.statusPositive,
+          fg: KijijiTokens.statusPositiveInk,
           bg: KijijiTokens.statusPositiveTint,
           isSettled: true,
           isFailed: false,

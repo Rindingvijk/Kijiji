@@ -22,8 +22,8 @@ use adapter_relay_sync::{
 use app_runtime::{
     network::{
         fetch_public_relay_two_stage, Nip42SignerFn, RelayPublishResult, RelaySyncBatchResult,
-        TransportFuture, MEDIA_CACHE_A_SUBDIR, MEDIA_CACHE_B1_SUBDIR, MEDIA_CACHE_DIR_NAME,
-        MEDIA_CACHE_MAX_FILES, MEDIA_STAGING_DIR_NAME,
+        TransportFuture, COMMUNITY_SYNC_KINDS, MEDIA_CACHE_A_SUBDIR, MEDIA_CACHE_B1_SUBDIR,
+        MEDIA_CACHE_DIR_NAME, MEDIA_CACHE_MAX_FILES, MEDIA_STAGING_DIR_NAME,
     },
     outbox::{
         compute_clamped_next_cursor, OutboxEntry, OutboxStore, PersistedPublicRelays,
@@ -127,13 +127,18 @@ fn minimal_jpeg_with_gps_exif() -> Vec<u8> {
     jpeg.extend_from_slice(&[0xFF, 0xE1]);
     jpeg.extend_from_slice(&app1_len.to_be_bytes());
     jpeg.extend_from_slice(exif_payload);
+    // Valid 1x1 SOF0 frame header (required by MED-04 100 MP pixel cap)
+    jpeg.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+    ]);
     jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0x01, 0x02, 0xFF, 0xD9]);
     jpeg
 }
 
 fn minimal_clean_jpeg(salt_byte: u8) -> Vec<u8> {
     vec![
-        0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, salt_byte, 0x02, 0xFF, 0xD9,
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, salt_byte, 0x02, 0xFF, 0xD9,
     ]
 }
 
@@ -197,6 +202,8 @@ struct LoopbackTransportState {
     use_two_stage_public_sync: bool,
     blossom_request_count: AtomicUsize,
     public_publish_count: AtomicUsize,
+    observed_comm_since: Vec<(String, Option<i64>)>,
+    observed_pub_since: Vec<(String, Option<i64>)>,
     sync_barrier_gate: Option<(
         tokio::sync::watch::Sender<bool>,
         tokio::sync::watch::Receiver<bool>,
@@ -264,6 +271,14 @@ impl LoopbackLiveTransport {
             .unwrap()
             .public_publish_count
             .load(Ordering::SeqCst)
+    }
+
+    fn take_observed_comm_since(&self) -> Vec<(String, Option<i64>)> {
+        std::mem::take(&mut self.state.lock().unwrap().observed_comm_since)
+    }
+
+    fn take_observed_pub_since(&self) -> Vec<(String, Option<i64>)> {
+        std::mem::take(&mut self.state.lock().unwrap().observed_pub_since)
     }
 
     fn install_sync_gate(&self) -> tokio::sync::watch::Sender<bool> {
@@ -469,6 +484,11 @@ impl LiveNetworkTransport for LoopbackLiveTransport {
     ) -> TransportFuture<'a, RelaySyncBatchResult> {
         Box::pin(async move {
             let (wss, host) = validate_relay_origin_for_https(canonical_relay_url, trace_id)?;
+            self.state
+                .lock()
+                .unwrap()
+                .observed_comm_since
+                .push((wss.clone(), since_unix));
             // Optional barrier gate to test mid-flight LockAndWipeSession epoch cancellation!
             let gate_rx = self
                 .state
@@ -518,7 +538,7 @@ impl LiveNetworkTransport for LoopbackLiveTransport {
             let mut filter = serde_json::Map::new();
             filter.insert(
                 "kinds".to_string(),
-                serde_json::json!([0, 1, 7, 1059, 9735, 30023, 30402, 31922, 31923]),
+                serde_json::json!(COMMUNITY_SYNC_KINDS),
             );
             filter.insert("limit".to_string(), serde_json::json!(200));
             if let Some(since) = since_unix {
@@ -594,6 +614,11 @@ impl LiveNetworkTransport for LoopbackLiveTransport {
         Box::pin(async move {
             let (canonical, host, _) =
                 adapter_relay_sync::validate_public_wss_url(public_relay_url, trace_id)?;
+            self.state
+                .lock()
+                .unwrap()
+                .observed_pub_since
+                .push((canonical.clone(), since_unix));
             let addr = self.lookup_public_ws(&host, trace_id)?;
             let ws_url = format!("ws://{addr}/ws");
             let mut client = PublicInternationalRelayClient::connect_loopback(
@@ -1734,23 +1759,49 @@ async fn neg_m22_04_blossom_exif_staging_pinning_tamper_and_partitioned_cache_li
     let expected_stripped = strip_image_metadata_strict(&gps_jpeg, "image/jpeg", "t-exp").unwrap();
     assert_eq!(uploaded_b1.sha256, sha256_hex(&expected_stripped.bytes));
 
-    // 4. Duplicate SHA-256 upload -> 409 Conflict -> BlossomHashMismatch
+    // 4. Same-class duplicate SHA-256 upload -> idempotent `200 OK` (C3 #1), staging file unlinked;
+    //    cross-class re-tag (`B-1` -> `A` by owner) -> still fails closed with `409 Conflict` (`BlossomHashMismatch`)!
     clock.advance_seconds(1);
     let staged_dup = sandbox.write_staging_file("dup.jpg", &gps_jpeg);
-    match rt.execute_command(
+    let dup_b1: UploadBlossomImageResponseDto = match rt.execute_command(
         RuntimeCommand::UploadBlossomImageFile {
             staged_file_path: staged_dup.to_string_lossy().to_string(),
             mime: "image/jpeg".to_string(),
             storage_class: Some(MediaClass::ClassB1),
         },
+        "t-up-200-idem",
+    ) {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected idempotent 200 OK on same-class B-1 duplicate, got {other:?}"),
+    };
+    assert_eq!(dup_b1.sha256, uploaded_b1.sha256);
+    assert_eq!(dup_b1.storage_class, MediaClass::ClassB1);
+    assert_eq!(dup_b1.scan_status, "CLEAN");
+    assert!(!staged_dup.exists());
+
+    clock.advance_seconds(1);
+    let staged_retag = sandbox.write_staging_file("retag.jpg", &gps_jpeg);
+    match rt.execute_command(
+        RuntimeCommand::UploadBlossomImageFile {
+            staged_file_path: staged_retag.to_string_lossy().to_string(),
+            mime: "image/jpeg".to_string(),
+            storage_class: Some(MediaClass::ClassA),
+        },
         "t-up-409",
     ) {
         RuntimeCommandResponse::Err { error } => {
-            assert_eq!(error.code, ErrorCode::BlossomHashMismatch);
+            assert!(
+                matches!(
+                    error.code,
+                    ErrorCode::BlossomHashMismatch | ErrorCode::RelayChannelAclDenied
+                ),
+                "expected fail-closed on cross-class collision, got {:?}",
+                error.code
+            );
         }
-        other => panic!("expected 409 BlossomHashMismatch, got {other:?}"),
+        other => panic!("expected fail-closed on cross-class collision, got {other:?}"),
     }
-    assert!(!staged_dup.exists());
+    assert!(!staged_retag.exists());
 
     // 5. Arbitrary Class B-1 `blossom_url` override MUST fail closed with 0 network requests!
     let reqs_before = transport.blossom_requests();
@@ -4261,6 +4312,8 @@ async fn public_international_kind0_isolated_cache_neg01_sec_b1_02_and_two_stage
                     about: "Kilifi local bio".to_string(),
                     picture_url: None,
                     banner_url: None,
+                    clear_picture: false,
+                    clear_banner: false,
                     website: None,
                     neighborhood_label: Some("Kilifi Creek".to_string()),
                     linked_shop_pubkey: None,
@@ -4713,4 +4766,254 @@ async fn opt_in_live_smoke_drill_env_driven() {
             other => panic!("expected 403 MODERATION_SCAN_QUARANTINED, got {other:?}"),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c1_and_c5_cold_restart_hydrates_historical_events_with_since_none_and_includes_all_community_kinds() {
+    // C5: Verify canonical community sync kinds list contains all 15 required kinds!
+    assert_eq!(
+        COMMUNITY_SYNC_KINDS,
+        &[0, 1, 5, 6, 7, 9, 1059, 9735, 30004, 30023, 30078, 30402, 31922, 31923, 31925]
+    );
+
+    let clock = Arc::new(VirtualClock::new(1_701_200_000));
+    let rng = Arc::new(SeededDeterministicRng::new(22_901));
+    let sandbox = M22TestSandbox::new("c1-cold-restart-cursor");
+    let msk = "e5".repeat(32);
+
+    let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-c1-own").unwrap();
+    let comm_wss = "wss://relay.c1hub.org";
+    let cfg = build_test_relay_cfg(
+        "kijiji-c1",
+        comm_wss,
+        "https://media.c1hub.org",
+        owner.nostr_pubkey_hex64(),
+        "C1 Cold Restart Hub",
+    );
+    let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+    let relay_state = RelayAppState::try_new(pool, cfg, clock.clone(), rng.clone(), "t-c1-boot")
+        .await
+        .unwrap();
+
+    // Provision member vault first so we know member_pk to admit on relay-server
+    let member_pk = run_outside_tokio(|| {
+        let rt0 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+        assert!(matches!(
+            rt0.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.root_str(),
+                    db_path: sandbox.db_path_str(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-c1-cfg0",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let pk = rt0
+            .provision_native_account(rng.as_ref(), "246810", "t-c1-prov")
+            .unwrap();
+        rt0.wal_checkpoint_full_if_configured("t-c1-ckpt0").unwrap();
+        pk
+    });
+    relay_state
+        .upsert_member(&member_pk, &[CommunityRole::Neighbor], &[], false, "t-c1-adm")
+        .await
+        .unwrap();
+
+    let app = build_router(relay_state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = listener.local_addr().unwrap();
+    let relay_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let pub_author = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-c1-pubauth").unwrap();
+    let pub_note = pub_author
+        .sign_nostr_event(
+            clock.now_unix() - 30,
+            1,
+            vec![],
+            "Historical international Bitcoin note".to_string(),
+            "t-c1-pubnote",
+        )
+        .unwrap();
+    let (pub_addr, pub_srv) = spawn_mock_public_international_relay(vec![pub_note.clone()]).await;
+    let public_relay_url = "wss://global.c1.example";
+
+    let transport = Arc::new(LoopbackLiveTransport::new());
+    transport.bind_http_host("relay.c1hub.org", relay_addr);
+    transport.bind_ws_host("relay.c1hub.org", relay_addr);
+    transport.bind_public_ws_host("global.c1.example", pub_addr);
+
+    // Session 1: Join community, publish local post, Sync #1 (`since: None`), Sync #2 (`since: Some(cursor)`)
+    let comm_post_id: String = run_outside_tokio(|| {
+        let rt1 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt1.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.root_str(),
+                    db_path: sandbox.db_path_str(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-c1-cfg1",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        rt1.configure_public_relays(vec![public_relay_url.to_string()], "t-c1-pubrel")
+            .unwrap();
+        assert!(matches!(
+            rt1.execute_command(
+                RuntimeCommand::JoinCommunityLive {
+                    relay_url: comm_wss.to_string(),
+                    invite_code: None,
+                    expected_blossom_url: None,
+                },
+                "t-c1-join1",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let post_ev: NostrEventEnvelope = match rt1.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "publish_townsquare_post",
+                "scope": "local_community",
+                "channel_h": "general",
+                "content": "Historical private community post"
+            }))
+            .unwrap(),
+            "t-c1-post",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected post Ok, got {other:?}"),
+        };
+        let _ = transport.take_observed_comm_since();
+        let _ = transport.take_observed_pub_since();
+
+        // Sync #1 in Session 1 (flush outbox + pull) -> passes `since == None` for both relays!
+        assert!(matches!(
+            rt1.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: true,
+                    flush_outbox_first: true,
+                },
+                "t-c1-sync1",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let comm_s1 = transport.take_observed_comm_since();
+        let pub_s1 = transport.take_observed_pub_since();
+        assert_eq!(comm_s1, vec![(comm_wss.to_string(), None)]);
+        assert_eq!(pub_s1, vec![(public_relay_url.to_string(), None)]);
+        assert!(rt1.query_sync_cursors().contains_key(comm_wss));
+        assert!(rt1.query_sync_cursors().contains_key(public_relay_url));
+
+        // Sync #2 in SAME session -> MUST pass incremental `since == Some(cursor)` for both relays!
+        assert!(matches!(
+            rt1.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: true,
+                    flush_outbox_first: false,
+                },
+                "t-c1-sync2",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let comm_s2 = transport.take_observed_comm_since();
+        let pub_s2 = transport.take_observed_pub_since();
+        assert_eq!(
+            comm_s2,
+            vec![(
+                comm_wss.to_string(),
+                rt1.query_sync_cursors().get(comm_wss).copied()
+            )]
+        );
+        assert!(comm_s2[0].1.is_some());
+        assert_eq!(
+            pub_s2,
+            vec![(
+                public_relay_url.to_string(),
+                rt1.query_sync_cursors().get(public_relay_url).copied()
+            )]
+        );
+        assert!(pub_s2[0].1.is_some());
+
+        rt1.wal_checkpoint_full_if_configured("t-c1-ckpt1").unwrap();
+        post_ev.id
+    });
+
+    // Session 2 (Cold Restart!): advance clock past persisted cursor so a naive `since = cursor`
+    // would miss historical events! First sync after reboot MUST pass `since == None` and repopulate
+    // volatile RAM feeds, then Sync #2 MUST resume incremental `since == Some(cursor)`!
+    clock.advance_seconds(120);
+    run_outside_tokio(|| {
+        let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.root_str(),
+                    db_path: sandbox.db_path_str(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-c1-cfg2",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        // Persisted cursors & joined community survived cold restart, while volatile RAM feeds start empty
+        assert_eq!(rt2.query_profile_state().active_community.relay_url, comm_wss);
+        assert!(rt2.query_sync_cursors().contains_key(comm_wss));
+        assert!(rt2.query_sync_cursors().contains_key(public_relay_url));
+        assert!(rt2.query_townsquare_feed(RelayScope::LocalCommunity).is_empty());
+        assert!(rt2.query_townsquare_feed(RelayScope::PublicInternational).is_empty());
+
+        let _ = transport.take_observed_comm_since();
+        let _ = transport.take_observed_pub_since();
+
+        // First sync after reboot -> `since == None`, repopulates BOTH LocalCommunity & PublicInternational feeds!
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: true,
+                    flush_outbox_first: false,
+                },
+                "t-c1-restart-sync1",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let comm_r1 = transport.take_observed_comm_since();
+        let pub_r1 = transport.take_observed_pub_since();
+        assert_eq!(comm_r1, vec![(comm_wss.to_string(), None)]);
+        assert_eq!(pub_r1, vec![(public_relay_url.to_string(), None)]);
+        assert!(
+            rt2.query_townsquare_feed(RelayScope::LocalCommunity)
+                .iter()
+                .any(|e| e.id == comm_post_id),
+            "C1 regression: historical community post MUST hydrate on first sync after cold restart!"
+        );
+        assert!(
+            rt2.query_townsquare_feed(RelayScope::PublicInternational)
+                .iter()
+                .any(|e| e.id == pub_note.id),
+            "C1 regression: historical public note MUST hydrate on first sync after cold restart!"
+        );
+
+        // Second sync in same post-restart session -> uses incremental `since == Some(cursor)`!
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: true,
+                    flush_outbox_first: false,
+                },
+                "t-c1-restart-sync2",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let comm_r2 = transport.take_observed_comm_since();
+        let pub_r2 = transport.take_observed_pub_since();
+        assert!(comm_r2[0].1.is_some());
+        assert!(pub_r2[0].1.is_some());
+    });
+
+    relay_srv.abort();
+    pub_srv.abort();
 }

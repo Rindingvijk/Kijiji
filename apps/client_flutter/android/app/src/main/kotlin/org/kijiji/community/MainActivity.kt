@@ -12,15 +12,17 @@ class MainActivity : FlutterActivity() {
     private var mediaPickerBridge: MediaPickerBridge? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Apply FLAG_SECURE + API 33+ setRecentsScreenshotEnabled(false) BEFORE super.onCreate(),
+        // because FlutterActivityDelegate.onCreate invokes configureFlutterEngine() synchronously.
+        ScreenSecurityGuard.applyDefaultProtection(this)
         super.onCreate(savedInstanceState)
-        ScreenSecurityGuard.applyDefaultProtection(window)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         ScreenSecurityGuard.bindMethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
-            window,
+            this,
         )
         KeystoreVaultBridge.register(
             flutterEngine.dartExecutor.binaryMessenger,

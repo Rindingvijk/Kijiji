@@ -399,7 +399,6 @@ class _SettingsNotificationsSheetState
                 color: KijijiTokens.inkSecondary,
               ),
             ),
-            activeThumbColor: KijijiTokens.accentBitcoin,
             value: masterOn,
             onChanged: (bool v) => _update(notificationsEnabled: v),
           ),
@@ -512,7 +511,6 @@ class _SettingsNotificationsSheetState
                     color: KijijiTokens.inkSecondary,
                   ),
                 ),
-                activeThumbColor: KijijiTokens.accentBitcoin,
                 value: _prefs.hideLockscreenPreview,
                 onChanged: (bool v) => _update(hideLockscreenPreview: v),
               ),
@@ -541,7 +539,6 @@ class _SettingsNotificationsSheetState
                     color: KijijiTokens.inkSecondary,
                   ),
                 ),
-                activeThumbColor: KijijiTokens.accentBitcoin,
                 value: _prefs.quietHoursEnabled,
                 onChanged: masterOn
                     ? (bool v) => _update(quietHoursEnabled: v)
@@ -622,7 +619,6 @@ class _SettingsNotificationsSheetState
           color: KijijiTokens.inkSecondary,
         ),
       ),
-      activeThumbColor: KijijiTokens.accentBitcoin,
       value: value,
       onChanged: enabled ? onChanged : null,
     );
@@ -648,7 +644,7 @@ class _HourStepperTile extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       key: tileKey,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
       decoration: BoxDecoration(
         color: KijijiTokens.surfacePaper,
         borderRadius: BorderRadius.circular(14),
@@ -656,48 +652,67 @@ class _HourStepperTile extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Text(
-            label,
-            style: const TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w700,
-              color: KijijiTokens.inkMuted,
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Text(
+              label,
+              style: const TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.inkMuted,
+              ),
             ),
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 2),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: <Widget>[
-              InkWell(
-                onTap: onStepBackward,
-                borderRadius: BorderRadius.circular(999),
-                child: const Padding(
-                  padding: EdgeInsets.all(4),
-                  child: KijijiStiftIcon(
-                    StiftIconId.chevronLeft,
-                    size: 16,
-                    color: KijijiTokens.surfaceEspresso,
+              SizedBox(
+                width: 44,
+                height: 44,
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    onTap: onStepBackward,
+                    customBorder: const CircleBorder(),
+                    child: const Center(
+                      child: KijijiStiftIcon(
+                        StiftIconId.chevronLeft,
+                        size: 16,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                    ),
                   ),
                 ),
               ),
-              Text(
-                valueLabel,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w800,
-                  color: KijijiTokens.inkPrimary,
-                  fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+              Flexible(
+                child: Text(
+                  valueLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.inkPrimary,
+                    fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+                  ),
                 ),
               ),
-              InkWell(
-                onTap: onStepForward,
-                borderRadius: BorderRadius.circular(999),
-                child: const Padding(
-                  padding: EdgeInsets.all(4),
-                  child: KijijiStiftIcon(
-                    StiftIconId.chevronRight,
-                    size: 16,
-                    color: KijijiTokens.surfaceEspresso,
+              SizedBox(
+                width: 44,
+                height: 44,
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    onTap: onStepForward,
+                    customBorder: const CircleBorder(),
+                    child: const Center(
+                      child: KijijiStiftIcon(
+                        StiftIconId.chevronRight,
+                        size: 16,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -946,7 +961,7 @@ class _SettingsPrivacySafetySheetState
                 fontWeight: FontWeight.w700,
                 color: _statusIsError
                     ? KijijiTokens.statusDanger
-                    : KijijiTokens.statusPositive,
+                    : KijijiTokens.statusPositiveInk,
               ),
             ),
           ),
@@ -1493,7 +1508,7 @@ class _SettingsAppAboutSheetState extends State<SettingsAppAboutSheet> {
                       fontWeight: FontWeight.w700,
                       color: _diagnosticsIsError
                           ? KijijiTokens.statusDanger
-                          : KijijiTokens.statusPositive,
+                          : KijijiTokens.statusPositiveInk,
                     ),
                   ),
                 ),
@@ -1536,13 +1551,10 @@ class _ChangeSpendPinDialogState extends State<_ChangeSpendPinDialog> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _securityController =
-          ScreenSecurityScope.readOf(context) ?? ScreenSecurityController.shared;
-      _securityLockHeld = true;
-      _securityController!.acquireSensitiveLock().ignore();
-    });
+    _securityController =
+        ScreenSecurityScope.readOf(context) ?? ScreenSecurityController.shared;
+    _securityLockHeld = true;
+    _securityController!.acquireSensitiveLock().ignore();
   }
 
   @override
@@ -1755,20 +1767,70 @@ class _ResetDeviceDialog extends StatefulWidget {
 
 class _ResetDeviceDialogState extends State<_ResetDeviceDialog> {
   final TextEditingController _phraseCtrl = TextEditingController();
+  final TextEditingController _spendPinCtrl = TextEditingController();
   bool _backupChecked = false;
+  bool _securityLockHeld = false;
+  ScreenSecurityController? _securityController;
+  late final bool _requiresSpendPin;
   String? _errorText;
+
+  bool _hasLoadedPersonalVault() {
+    if (widget.facade.isWebSurface) return false;
+    try {
+      return widget.facade
+          .loadOwnProfile(isShop: false)
+          .pubkey
+          .trim()
+          .isNotEmpty;
+    } on Object {
+      return false;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _requiresSpendPin = _hasLoadedPersonalVault();
+    _securityController =
+        ScreenSecurityScope.readOf(context) ?? ScreenSecurityController.shared;
+    _securityLockHeld = true;
+    _securityController!.acquireSensitiveLock().ignore();
+  }
 
   @override
   void dispose() {
+    if (_securityLockHeld) {
+      _securityLockHeld = false;
+      final ScreenSecurityController? controller = _securityController;
+      _securityController = null;
+      controller?.releaseSensitiveLock().ignore();
+    }
+    _spendPinCtrl.clear();
+    _spendPinCtrl.dispose();
     _phraseCtrl.dispose();
     super.dispose();
   }
 
   void _confirm() {
-    final SimpleActionResult res = widget.facade.resetDeviceToOnboarding(
-      confirmBackupAcknowledged: _backupChecked,
-      confirmWipePhrase: _phraseCtrl.text.trim(),
-    );
+    final String? enteredPin =
+        _requiresSpendPin ? _spendPinCtrl.text.trim() : null;
+    if (_requiresSpendPin &&
+        (enteredPin == null || !RegExp(r'^\d{4,12}$').hasMatch(enteredPin))) {
+      setState(() {
+        _errorText = 'Enter your 4 to 12 digit Spend PIN to wipe this device.';
+      });
+      return;
+    }
+    late final SimpleActionResult res;
+    try {
+      res = widget.facade.resetDeviceToOnboarding(
+        confirmBackupAcknowledged: _backupChecked,
+        confirmWipePhrase: _phraseCtrl.text.trim(),
+        spendPin: enteredPin,
+      );
+    } finally {
+      _spendPinCtrl.clear();
+    }
     if (res.success) {
       Navigator.of(context).pop(res);
       return;
@@ -1782,8 +1844,10 @@ class _ResetDeviceDialogState extends State<_ResetDeviceDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final bool pinReady = !_requiresSpendPin ||
+        RegExp(r'^\d{4,12}$').hasMatch(_spendPinCtrl.text.trim());
     final bool canConfirm =
-        _backupChecked && _phraseCtrl.text.trim() == 'RESET';
+        _backupChecked && _phraseCtrl.text.trim() == 'RESET' && pinReady;
 
     return AlertDialog(
       key: const Key('settings_reset_device_dialog'),
@@ -1861,6 +1925,32 @@ class _ResetDeviceDialogState extends State<_ResetDeviceDialog> {
                 ),
               ),
             ),
+            if (_requiresSpendPin) ...<Widget>[
+              const SizedBox(height: 8),
+              TextField(
+                key: const Key('reset_device_spend_pin_input'),
+                controller: _spendPinCtrl,
+                obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                keyboardType: TextInputType.number,
+                onChanged: (_) => setState(() => _errorText = null),
+                onSubmitted: (_) {
+                  if (canConfirm) _confirm();
+                },
+                decoration: InputDecoration(
+                  labelText: 'Spend PIN (4–12 digits)',
+                  hintText: 'Enter your Spend PIN',
+                  isDense: true,
+                  filled: true,
+                  fillColor: KijijiTokens.surfacePaper,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ],
             if (_errorText != null) ...<Widget>[
               const SizedBox(height: 8),
               Text(
@@ -2373,7 +2463,6 @@ class _AdvancedWalletSettingsCardState
                         color: KijijiTokens.inkSecondary,
                       ),
                     ),
-                    activeThumbColor: KijijiTokens.accentBitcoin,
                     value: _externalSwitchOn || isCurrentlyExternal,
                     onChanged:
                         widget.isWebSurface ? null : _onExternalSwitchChanged,
@@ -2487,7 +2576,7 @@ class _AdvancedWalletSettingsCardState
                               fontWeight: FontWeight.w700,
                               color: _statusIsError
                                   ? KijijiTokens.statusDanger
-                                  : KijijiTokens.statusPositive,
+                                  : KijijiTokens.statusPositiveInk,
                             ),
                           ),
                           if (_statusIsError &&
@@ -2880,7 +2969,7 @@ class _WalletPreferencesCardState extends State<_WalletPreferencesCard> {
                         fontWeight: FontWeight.w700,
                         color: _statusIsError
                             ? KijijiTokens.statusDanger
-                            : KijijiTokens.statusPositive,
+                            : KijijiTokens.statusPositiveInk,
                       ),
                     ),
                   ],
@@ -3021,7 +3110,6 @@ class _InternationalMediaSettingsCardState
                 ),
               ),
               value: showImages,
-              activeThumbColor: KijijiTokens.accentBitcoin,
               onChanged: (bool next) {
                 widget.facade.configureInternationalMedia(
                   showInternationalImages: next,

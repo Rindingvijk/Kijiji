@@ -1433,7 +1433,7 @@ async fn run_full_parity_suite(
         .unwrap();
     assert_eq!(up_a.status(), StatusCode::CREATED);
 
-    // Duplicate SHA -> 409 Conflict (`ON CONFLICT (sha256) DO NOTHING` -> rows_affected == 0!)
+    // Same-class duplicate SHA -> idempotent `200 OK` (C3 #1) while cross-class re-tag remains `409 Conflict`!
     let up_a_dup = app
         .clone()
         .oneshot(
@@ -1454,12 +1454,45 @@ async fn run_full_parity_suite(
                         clock.now_unix(),
                     ),
                 )
+                .body(Body::from(jpeg_a.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_a_dup.status(), StatusCode::OK);
+    let up_a_dup_meta: BlossomUploadResponse =
+        serde_json::from_slice(&up_a_dup.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(up_a_dup_meta.sha256, sha_a);
+    assert_eq!(up_a_dup_meta.storage_class, MediaClass::ClassA);
+    assert_eq!(up_a_dup_meta.scan_status, "CLEAN");
+
+    // Cross-class collision (`A` -> `B-1` by steward) MUST still fail closed with `409 Conflict`!
+    let up_a_retag = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/blossom/upload")
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header("x-blossom-class", "B-1")
+                .header(
+                    "x-nostr-auth",
+                    sign_origin_nip98(
+                        &steward,
+                        "https://media.kimbo.parity.example",
+                        "PUT",
+                        "/blossom/upload",
+                        Some(&sha_a),
+                        "bl-a3-retag",
+                        clock.now_unix(),
+                    ),
+                )
                 .body(Body::from(jpeg_a))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(up_a_dup.status(), StatusCode::CONFLICT);
+    assert_eq!(up_a_retag.status(), StatusCode::CONFLICT);
 
     // Class B-1 upload + denylist_and_purge_blob
     let jpeg_b1 = build_valid_test_jpeg(0x22);

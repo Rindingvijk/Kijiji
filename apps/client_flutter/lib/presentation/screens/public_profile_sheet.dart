@@ -19,6 +19,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 import 'bitcoin_amount_sheet.dart';
@@ -39,6 +40,7 @@ Future<void> showPublicProfileSheet({
   ValueChanged<UserProfileModel>? onPayProfile,
   required ValueChanged<UserProfileModel> onReportProfile,
   required VoidCallback onFollowChanged,
+  TownsquareScope scope = TownsquareScope.community,
   String zapScope = 'LOCAL_COMMUNITY',
   String? zapOriginScope,
   int? initialTabIndex,
@@ -53,6 +55,7 @@ Future<void> showPublicProfileSheet({
         onPayProfile: onPayProfile,
         onReportProfile: onReportProfile,
         onFollowChanged: onFollowChanged,
+        scope: scope,
         zapScope: zapScope,
         zapOriginScope: zapOriginScope,
         initialTabIndex: initialTabIndex,
@@ -70,6 +73,7 @@ class PublicProfileSheet extends StatefulWidget {
     this.onPayProfile,
     required this.onReportProfile,
     required this.onFollowChanged,
+    this.scope = TownsquareScope.community,
     this.zapScope = 'LOCAL_COMMUNITY',
     this.zapOriginScope,
     this.initialTabIndex,
@@ -81,6 +85,7 @@ class PublicProfileSheet extends StatefulWidget {
   final ValueChanged<UserProfileModel>? onPayProfile;
   final ValueChanged<UserProfileModel> onReportProfile;
   final VoidCallback onFollowChanged;
+  final TownsquareScope scope;
   final String zapScope;
   final String? zapOriginScope;
   final int? initialTabIndex;
@@ -97,6 +102,27 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
   static const int _maxHistoryDepth = 16;
   static const int _followBurstLimit = 8;
   static const Duration _followBurstWindow = Duration(seconds: 2);
+  static final RegExp _canonicalPubkey64Hex = RegExp(r'^[0-9a-f]{64}$');
+
+  static bool _matchesCanonicalPubkey(String? candidate, String targetPubkey) {
+    if (candidate == null) return false;
+    final String left = candidate.trim().toLowerCase();
+    final String right = targetPubkey.trim().toLowerCase();
+    if (!_canonicalPubkey64Hex.hasMatch(left) ||
+        !_canonicalPubkey64Hex.hasMatch(right)) {
+      return false;
+    }
+    return left == right;
+  }
+
+  bool get _isInternationalViewScope =>
+      widget.scope == TownsquareScope.international ||
+      widget.zapScope == 'PUBLIC_INTERNATIONAL';
+
+  String get _effectiveZapScope =>
+      widget.scope == TownsquareScope.international
+          ? 'PUBLIC_INTERNATIONAL'
+          : widget.zapScope;
 
   final DraggableScrollableController _sheetController =
       DraggableScrollableController();
@@ -118,7 +144,9 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     super.initState();
     _sheetController.addListener(_onSheetControllerChanged);
     final UserProfileModel initial = _resolveProfile();
-    if (widget.initialTabIndex != null) {
+    if (_isInternationalViewScope) {
+      _activeTab = 0;
+    } else if (widget.initialTabIndex != null) {
       final int requested = widget.initialTabIndex!.clamp(0, 2);
       _activeTab = (!initial.isShopProfile && requested == 2) ? 0 : requested;
     } else if (initial.isShopProfile) {
@@ -129,12 +157,15 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
   @override
   void didUpdateWidget(covariant PublicProfileSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.initialPubkey != widget.initialPubkey) {
+    if (oldWidget.initialPubkey != widget.initialPubkey ||
+        oldWidget.scope != widget.scope ||
+        oldWidget.zapScope != widget.zapScope) {
       _cancelCopiedTimer();
       _profileHistory.clear();
       _currentPubkey = widget.initialPubkey;
       final UserProfileModel next = _resolveProfile();
-      _activeTab = next.isShopProfile ? 2 : 0;
+      _activeTab =
+          _isInternationalViewScope ? 0 : (next.isShopProfile ? 2 : 0);
       _copiedLud16 = false;
       _rateLimitedNotice = false;
       _errorMessage = null;
@@ -240,9 +271,14 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     }
   }
 
+  TownsquareScope get _effectiveViewScope =>
+      _isInternationalViewScope ? TownsquareScope.international : widget.scope;
+
   UserProfileModel _resolveProfile() {
-    final UserProfileModel? found =
-        widget.facade.loadPublicProfile(_currentPubkey);
+    final UserProfileModel? found = widget.facade.loadPublicProfile(
+      _currentPubkey,
+      scope: _effectiveViewScope,
+    );
     if (found != null) return found;
     final String shortKey = _currentPubkey.length >= 8
         ? '${_currentPubkey.substring(0, 8)}…'
@@ -267,7 +303,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
       }
       _currentPubkey = targetPubkey;
       final UserProfileModel next = _resolveProfile();
-      _activeTab = next.isShopProfile ? 2 : 0;
+      _activeTab =
+          _isInternationalViewScope ? 0 : (next.isShopProfile ? 2 : 0);
       _copiedLud16 = false;
       _rateLimitedNotice = false;
       _errorMessage = null;
@@ -281,7 +318,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     setState(() {
       _currentPubkey = _profileHistory.removeLast();
       final UserProfileModel previous = _resolveProfile();
-      _activeTab = previous.isShopProfile ? 2 : 0;
+      _activeTab =
+          _isInternationalViewScope ? 0 : (previous.isShopProfile ? 2 : 0);
       _copiedLud16 = false;
       _rateLimitedNotice = false;
       _errorMessage = null;
@@ -420,8 +458,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
       recipientTarget: profile.lud16 ?? profile.displayName,
       recipientDisplayName: profile.displayName,
       recipientPubkey: profile.pubkey,
-      zapScope: widget.zapScope,
-      zapOriginScope: widget.zapOriginScope ?? widget.zapScope,
+      zapScope: _effectiveZapScope,
+      zapOriginScope: widget.zapOriginScope ?? _effectiveZapScope,
       initialAmountSats: 1500,
       payoutTargetChangedRecently: profile.payoutTargetChangedRecently,
       relayPayoutTargetUpdatedAtUnix: profile.payoutTargetUpdatedAtUnix,
@@ -447,25 +485,30 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
   ) async {
     final ({int amountSats, String comment})? picked = await showNip57ZapSheet(
       context: rootContext,
+      facade: widget.facade,
       snapshot: widget.facade.loadHomeSnapshot(),
       recipientName: profile.displayName,
       recipientInitials: profile.initials,
       recipientPictureBytes: profile.pictureBytes,
       recipientPictureUrl: profile.pictureUrl,
       allowedBlossomOriginUrl: _allowedBlossomOrigin,
+      isInternational: _isInternationalViewScope ||
+          widget.facade.isInternationalProfile(profile.pubkey),
+      showInternationalImages: widget.facade.showInternationalImages,
+      privateCommunityHosts: widget.facade.privateCommunityHosts,
       targetPreview: profile.lud16 ?? profile.handle,
       isRestrictedPrivateChannel: false,
     );
     if (picked == null) {
       return;
     }
-    final String effectiveOrigin = widget.zapOriginScope ?? widget.zapScope;
+    final String effectiveOrigin = widget.zapOriginScope ?? _effectiveZapScope;
     WalletOperationResult res = widget.facade.sendNip57Zap(
       recipientPubkey: profile.pubkey,
       recipientLud16: profile.lud16 ?? profile.displayName,
       amountSats: picked.amountSats,
       comment: picked.comment,
-      scope: widget.zapScope,
+      scope: _effectiveZapScope,
       originScope: effectiveOrigin,
       relayPayoutTargetUpdatedAtUnix: profile.payoutTargetUpdatedAtUnix,
     );
@@ -528,7 +571,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         recipientLud16: profile.lud16 ?? profile.displayName,
         amountSats: picked.amountSats,
         comment: picked.comment,
-        scope: widget.zapScope,
+        scope: _effectiveZapScope,
         originScope: effectiveOrigin,
         relayPayoutTargetUpdatedAtUnix: profile.payoutTargetUpdatedAtUnix,
         confirmedTargetSha256: pendingHash,
@@ -563,9 +606,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
   }
 
   String? get _allowedBlossomOrigin =>
-      widget.zapScope == 'PUBLIC_INTERNATIONAL'
-          ? null
-          : widget.facade.activeBlossomOriginUrl;
+      _isInternationalViewScope ? null : widget.facade.activeBlossomOriginUrl;
 
   String? _resolveProfileImageUrl(
     String? rawUrl, {
@@ -582,19 +623,27 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
   @override
   Widget build(BuildContext context) {
     final UserProfileModel profile = _resolveProfile();
-    final bool isInternationalScope =
-        widget.zapScope == 'PUBLIC_INTERNATIONAL' ||
-            widget.facade.isInternationalProfile(profile.pubkey);
+    final bool isInternationalScope = _isInternationalViewScope ||
+        widget.facade.isInternationalProfile(profile.pubkey);
     final bool isFollowing = widget.facade.isFollowingPubkey(profile.pubkey);
-    final UserProfileModel? linkedProfile =
-        widget.facade.loadVerifiedLinkedProfile(profile);
+    final UserProfileModel? linkedProfile = _isInternationalViewScope
+        ? null
+        : widget.facade.loadVerifiedLinkedProfile(profile);
     final List<ClassroomCertificateModel> visibleCertificates =
-        widget.facade.loadProfileVisibleCertificates(profile.pubkey);
+        _isInternationalViewScope
+            ? const <ClassroomCertificateModel>[]
+            : widget.facade.loadProfileVisibleCertificates(profile.pubkey);
 
-    final List<TownsquarePostItem> allPosts = <TownsquarePostItem>[
-      ...widget.facade.loadTownsquareFeed(scope: TownsquareScope.community),
-      ...widget.facade.loadTownsquareFeed(scope: TownsquareScope.international),
-    ];
+    final List<TownsquarePostItem> allPosts = _isInternationalViewScope
+        ? widget.facade.loadTownsquareFeed(scope: TownsquareScope.international)
+        : <TownsquarePostItem>[
+            ...widget.facade.loadTownsquareFeed(
+              scope: TownsquareScope.community,
+            ),
+            ...widget.facade.loadTownsquareFeed(
+              scope: TownsquareScope.international,
+            ),
+          ];
     final List<TownsquarePostItem> authorPosts = allPosts
         .where(
           (TownsquarePostItem p) =>
@@ -602,24 +651,19 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                   ExternalMediaLinkSanitizer.isUnreadableMachinePayload(
                     p.body,
                   )) &&
-              (p.authorPubkey != null && p.authorPubkey!.trim().isNotEmpty
-                  ? p.authorPubkey == profile.pubkey
-                  : p.authorName.toLowerCase() ==
-                      profile.displayName.toLowerCase()),
+              _matchesCanonicalPubkey(p.authorPubkey, profile.pubkey),
         )
         .toList();
 
-    final List<MarketProductItem> listings = widget.facade
-        .loadMarketProducts()
-        .where(
-          (MarketProductItem item) =>
-              item.merchantPubkey != null &&
-                      item.merchantPubkey!.trim().isNotEmpty
-                  ? item.merchantPubkey == profile.pubkey
-                  : item.merchantName.toLowerCase() ==
-                      profile.displayName.toLowerCase(),
-        )
-        .toList();
+    final List<MarketProductItem> listings = _isInternationalViewScope
+        ? const <MarketProductItem>[]
+        : widget.facade
+            .loadMarketProducts()
+            .where(
+              (MarketProductItem item) =>
+                  _matchesCanonicalPubkey(item.merchantPubkey, profile.pubkey),
+            )
+            .toList();
 
     final Color bannerBg = profile.isShopProfile
         ? KijijiTokens.surfaceSunGold
@@ -726,7 +770,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                         10,
                         16,
                         MediaQuery.viewInsetsOf(layoutContext).bottom +
-                            MediaQuery.viewPaddingOf(layoutContext).bottom +
+                            effectiveBottomSafeInset(layoutContext) +
                             32,
                       ),
                       child: Column(
@@ -772,7 +816,9 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                           const SizedBox(height: 12),
                           _buildContextTabs(profile),
                           const SizedBox(height: 12),
-                          if (!profile.isShopProfile && _activeTab == 2)
+                          if (_isInternationalViewScope)
+                            _buildPostsSection(authorPosts)
+                          else if (!profile.isShopProfile && _activeTab == 2)
                             _buildPostsSection(authorPosts)
                           else if (_activeTab == 0)
                             _buildPostsSection(authorPosts)
@@ -835,6 +881,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                                   bannerBg: bannerBg,
                                   resolvedBannerUrl: resolvedBannerUrl,
                                   resolvedAvatarUrl: resolvedAvatarUrl,
+                                  isInternationalScope: isInternationalScope,
                                   isLightCover: isLightCover,
                                   coverHeight: coverHeight,
                                   effectiveTopSafe: effectiveTopSafe,
@@ -1069,6 +1116,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     required Color bannerBg,
     required String? resolvedBannerUrl,
     required String? resolvedAvatarUrl,
+    required bool isInternationalScope,
     required bool isLightCover,
     required double coverHeight,
     required double effectiveTopSafe,
@@ -1107,17 +1155,21 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                               gaplessPlayback: true,
                             )
                           : (pinnedBannerUrl != null
-                              ? Image.network(
-                                  pinnedBannerUrl,
+                              ? KijijiBlossomImage(
                                   key: const Key(
                                     'public_profile_banner_network_image',
                                   ),
+                                  facade: widget.facade,
+                                  imageUrl: pinnedBannerUrl,
+                                  isInternational: isInternationalScope,
+                                  showInternationalImages:
+                                      widget.facade.showInternationalImages,
+                                  privateCommunityHosts:
+                                      widget.facade.privateCommunityHosts,
+                                  allowedBlossomOriginUrl:
+                                      _allowedBlossomOrigin,
                                   fit: BoxFit.cover,
-                                  errorBuilder: (
-                                    BuildContext context,
-                                    Object error,
-                                    StackTrace? stackTrace,
-                                  ) =>
+                                  fallbackBuilder: (_) =>
                                       const SizedBox.shrink(),
                                 )
                               : (profile.bannerAssetPath != null &&
@@ -1188,18 +1240,20 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                           gaplessPlayback: true,
                         )
                       : (pinnedAvatarUrl != null
-                          ? Image.network(
-                              pinnedAvatarUrl,
+                          ? KijijiBlossomImage(
                               key: const Key(
                                 'public_profile_avatar_network_image',
                               ),
+                              facade: widget.facade,
+                              imageUrl: pinnedAvatarUrl,
+                              isInternational: isInternationalScope,
+                              showInternationalImages:
+                                  widget.facade.showInternationalImages,
+                              privateCommunityHosts:
+                                  widget.facade.privateCommunityHosts,
+                              allowedBlossomOriginUrl: _allowedBlossomOrigin,
                               fit: BoxFit.cover,
-                              errorBuilder: (
-                                BuildContext context,
-                                Object error,
-                                StackTrace? stackTrace,
-                              ) =>
-                                  Center(
+                              fallbackBuilder: (_) => Center(
                                 child: Text(
                                   profile.initials,
                                   style: const TextStyle(
@@ -1322,7 +1376,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                       const KijijiStiftIcon(
                         StiftIconId.check,
                         size: 13,
-                        color: KijijiTokens.statusPositive,
+                        color: KijijiTokens.statusPositiveInk,
                       ),
                       const SizedBox(width: 4),
                     ],
@@ -1336,7 +1390,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                           fontSize: compact ? 11.5 : 12.5,
                           fontWeight: FontWeight.w700,
                           color: isFollowing
-                              ? KijijiTokens.statusPositive
+                              ? KijijiTokens.statusPositiveInk
                               : KijijiTokens.inkPrimary,
                         ),
                       ),
@@ -1354,7 +1408,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
 
   bool _canMessageProfile(UserProfileModel profile) =>
       !(widget.facade.isActiveMemberTourist &&
-          !AppRuntimeFacade.isVerifiedMerchantOrStewardProfile(profile));
+          !widget.facade.isAuthoritativeMerchantOrSteward(profile));
 
   Widget _buildMessageButton({
     required BuildContext context,
@@ -2038,13 +2092,14 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             selected: _activeTab == 0,
             onTap: () => setState(() => _activeTab = 0),
           ),
-          _buildTabPill(
-            key: const Key('public_profile_tab_listings'),
-            label: 'Listings',
-            selected: _activeTab == 1,
-            onTap: () => setState(() => _activeTab = 1),
-          ),
-          if (profile.isShopProfile)
+          if (!_isInternationalViewScope)
+            _buildTabPill(
+              key: const Key('public_profile_tab_listings'),
+              label: 'Listings',
+              selected: _activeTab == 1,
+              onTap: () => setState(() => _activeTab = 1),
+            ),
+          if (!_isInternationalViewScope && profile.isShopProfile)
             _buildTabPill(
               key: const Key('public_profile_tab_shop_deals'),
               label: 'Shop & Deals',
@@ -2335,7 +2390,10 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                           final String? pubkey = merchant.merchantPubkey;
                           if (pubkey == null) return;
                           final UserProfileModel? target =
-                              widget.facade.loadPublicProfile(pubkey);
+                              widget.facade.loadPublicProfile(
+                            pubkey,
+                            scope: _effectiveViewScope,
+                          );
                           if (target != null) {
                             widget.onPayProfile!(target);
                           }

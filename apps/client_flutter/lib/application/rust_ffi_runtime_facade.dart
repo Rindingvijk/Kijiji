@@ -18,6 +18,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import '../core/security/native_security_channels.dart'
+    show KeystoreVaultChannel, ScreenSecurityChannel;
 import '../core/security/security_guards.dart';
 import 'app_runtime_facade.dart';
 import 'runtime_bootstrap.dart' show NativeStorageInitResult;
@@ -1063,7 +1065,18 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   final Map<String, Uint8List> _localProfileBannerBytes = <String, Uint8List>{};
   final BoundedListingPhotoCache _listingPhotoCache =
       BoundedListingPhotoCache();
+  final BoundedBlossomImageCache _blossomImageCache =
+      BoundedBlossomImageCache();
+  final Map<String, Future<Uint8List?>> _inFlightBlossomImageFetches =
+      <String, Future<Uint8List?>>{};
+  int _blossomCacheEpoch = 0;
   final Set<String> _inFlightBlossomHydrations = <String>{};
+
+  @visibleForTesting
+  KeystoreVaultChannel? keystoreVaultChannelOverrideForTest;
+
+  @visibleForTesting
+  ScreenSecurityChannel? screenSecurityChannelOverrideForTest;
   PosDisplayInvoiceState _posDisplayState = PosDisplayInvoiceState(
     shopName: 'Mama Grace',
     displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
@@ -1351,9 +1364,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       _localProfilePictureBytes.length +
       _localProfileBannerBytes.length +
       _listingPhotoCache.count +
+      _blossomImageCache.count +
       (_posDisplayState.hasActiveInvoice || _posDisplayState.isPaid ? 1 : 0);
 
   void _clearCommunityScopedTownsquareAndChatCaches() {
+    _blossomCacheEpoch++;
+    _blossomImageCache.clearAndZeroize();
+    _inFlightBlossomImageFetches.clear();
     _cachedSavedPostIds.clear();
     _cachedHiddenPostIds.clear();
     _cachedPinnedPostIds.clear();
@@ -1384,6 +1401,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _localProfilePictureBytes.clear();
     _localProfileBannerBytes.clear();
     _listingPhotoCache.clearAndZeroize();
+    _blossomCacheEpoch++;
+    _blossomImageCache.clearAndZeroize();
+    _inFlightBlossomImageFetches.clear();
     _posDisplayState = PosDisplayInvoiceState(
       shopName: 'Mama Grace',
       displayToken: AppRuntimeFacade.generateReadOnlyPosDisplayToken(),
@@ -1749,7 +1769,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     return resp;
   }
 
-  /// Unlocks the 300s Spend PIN session inside Rust `core-custody`.
+  /// Unlocks the 300s Spend PIN session inside Rust `core-custody` using wipeable
+  /// `BytesBuilder` UTF-8 serialization (`MED-02`, zero immutable JSON `String`).
   @override
   WalletOperationResult unlockSpendPin(
     String pin, {
@@ -1759,11 +1780,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _guardNoNul(pin, 'Spend PIN');
     final String effectiveTraceId = traceId ?? 'dart-ffi-pin-${_cmdCounter++}';
     _guardNoNul(effectiveTraceId, 'traceId');
-    final Map<String, dynamic> resp = _lib.dispatch(
-      _handle,
-      <String, dynamic>{'command': 'unlock_spend_pin', 'pin': pin},
-      effectiveTraceId,
-    );
+    Uint8List? cmdUtf8;
+    final Map<String, dynamic> resp;
+    try {
+      cmdUtf8 = _buildSensitiveCommandUtf8Bytes(<String, Object?>{
+        'command': 'unlock_spend_pin',
+        'pin': pin,
+      });
+      resp = _lib.dispatchUtf8Bytes(_handle, cmdUtf8, effectiveTraceId);
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
+    }
     if (resp['status'] == 'ok') {
       if (!_publicRelaysSyncedToRust) {
         try {
@@ -1792,7 +1819,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
-  /// Unlocks the independent 300s Shop Spend PIN session inside Rust `core-custody` (`SEC-P4S5-CODE-03`).
+  /// Unlocks the independent 300s Shop Spend PIN session inside Rust `core-custody`
+  /// (`SEC-P4S5-CODE-03`, `MED-02` wipeable `BytesBuilder` UTF-8 serialization).
   @override
   WalletOperationResult unlockShopSpendPin(
     String pin, {
@@ -1803,11 +1831,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String effectiveTraceId =
         traceId ?? 'dart-ffi-shop-pin-${_cmdCounter++}';
     _guardNoNul(effectiveTraceId, 'traceId');
-    final Map<String, dynamic> resp = _lib.dispatch(
-      _handle,
-      <String, dynamic>{'command': 'unlock_shop_spend_pin', 'pin': pin},
-      effectiveTraceId,
-    );
+    Uint8List? cmdUtf8;
+    final Map<String, dynamic> resp;
+    try {
+      cmdUtf8 = _buildSensitiveCommandUtf8Bytes(<String, Object?>{
+        'command': 'unlock_shop_spend_pin',
+        'pin': pin,
+      });
+      resp = _lib.dispatchUtf8Bytes(_handle, cmdUtf8, effectiveTraceId);
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
+    }
     if (resp['status'] == 'ok') {
       return WalletOperationResult(
         success: true,
@@ -2602,14 +2636,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _ensureOpen();
     _guardNoNul(passphrase, 'passphrase');
     final String traceId = 'dart-ffi-nip49-${_cmdCounter++}';
-    final Map<String, dynamic> resp = _lib.dispatch(
-      _handle,
-      <String, dynamic>{
+    Uint8List? cmdUtf8;
+    final Map<String, dynamic> resp;
+    try {
+      cmdUtf8 = _buildSensitiveCommandUtf8Bytes(<String, Object?>{
         'command': 'export_nostr_backup_card',
         'passphrase': passphrase,
-      },
-      traceId,
-    );
+      });
+      resp = _lib.dispatchUtf8Bytes(_handle, cmdUtf8, traceId);
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
+    }
     if (resp['status'] == 'ok') {
       return WalletOperationResult(
         success: true,
@@ -2877,7 +2914,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       for (final String ref in imageRefs) {
         final String? digest = AppRuntimeFacade.extractBlossomSha256(ref);
         final Uint8List? cached =
-            digest != null ? _listingPhotoCache.get(digest) : null;
+            digest != null
+                ? (_listingPhotoCache.get(digest) ??
+                    _blossomImageCache.get(digest))
+                : null;
         if (cached != null) {
           cachedPhotos.add(cached);
         } else if (digest != null &&
@@ -3117,7 +3157,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             RegExp(r'([0-9a-f]{64})(?:\.[a-z0-9]+)?$').firstMatch(url);
         final String? digest = m?.group(1);
         final Uint8List? cached =
-            digest != null ? _listingPhotoCache.get(digest) : null;
+            digest != null
+                ? (_listingPhotoCache.get(digest) ??
+                    _blossomImageCache.get(digest))
+                : null;
         if (cached != null) {
           cachedPhotos.add(cached);
         }
@@ -3178,41 +3221,27 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
-  /// Hydrates a community Blossom image by canonical SHA-256 into `_listingPhotoCache`
-  /// using Rust authenticated `fetch_blossom_image_file`, validating/sanitizing the
-  /// fetched image and zeroizing transient buffers (`CR Blocking #2`).
+  /// Hydrates a community Blossom image by canonical SHA-256 into `_blossomImageCache`
+  /// and `_listingPhotoCache` via deduplicated authenticated `fetchAuthenticatedBlossomImage`
+  /// (`C2`, `CR Blocking #2`).
   Future<void> _hydrateBlossomImageToCacheBackground(String sha256) async {
     if (!isLiveNetworkEnabled ||
         _disposing ||
         _disposed ||
         _handle == nullptr ||
+        _blossomImageCache.get(sha256) != null ||
         _listingPhotoCache.get(sha256) != null ||
         !_inFlightBlossomHydrations.add(sha256)) {
       return;
     }
-    Uint8List? rawBytes;
-    Uint8List? sanitizedBytes;
     try {
-      final BlossomFetchResultDto fetched = await fetchBlossomImageFile(
-        sha256: sha256,
-        storageClass: 'B-1',
-        blossomUrl: _activeBlossomOriginUrl(),
-      );
-      if (fetched.cachedFilePath.trim().isEmpty || _disposing || _disposed) {
-        return;
+      final Uint8List? bytes = await fetchAuthenticatedBlossomImage(sha256);
+      if (bytes != null && !_disposing && !_disposed) {
+        _listingPhotoCache.putOwnedCopy(sha256, bytes);
       }
-      final File cachedFile = File(fetched.cachedFilePath);
-      if (!await cachedFile.exists()) return;
-      rawBytes = await cachedFile.readAsBytes();
-      if (rawBytes.isEmpty) return;
-      final PickedProfileImage sanitized = sanitizePickedImageBytes(rawBytes);
-      sanitizedBytes = sanitized.bytes;
-      _listingPhotoCache.putOwnedCopy(sha256, sanitizedBytes);
     } on Object {
-      // Best-effort offline/network-tolerant hydration; pinned Image.network fallback remains.
+      // Best-effort offline/network-tolerant hydration.
     } finally {
-      AppRuntimeFacade.zeroizeByteBuffer(rawBytes);
-      AppRuntimeFacade.zeroizeByteBuffer(sanitizedBytes);
       _inFlightBlossomHydrations.remove(sha256);
     }
   }
@@ -3614,6 +3643,91 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         AppRuntimeFacade.zeroizeByteBuffer(photo.bytes);
       }
     }
+  }
+
+  @override
+  Future<TownsquarePublishResult> publishTownsquarePostWithPhotos({
+    required TownsquareScope scope,
+    TownsquareScope? originScope,
+    String channelH = 'general',
+    required String content,
+    int? discountPercent,
+    TownsquarePostKind? postKind,
+    ProfileSlot? authorSlot,
+    List<Uint8List>? photoBytesList,
+    List<String>? imageRefs,
+    String? linkedListingId,
+    int? discountExpiresAtUnix,
+    String? eventTitle,
+    int? eventStartUnix,
+    String? eventLocationLabel,
+    bool pinAnnouncement = false,
+    String? replyToPostId,
+    String? replyToAuthorPubkey,
+  }) async {
+    _ensureOpen();
+    final List<String> resolvedRefs = <String>[
+      if (imageRefs != null)
+        ...imageRefs.map((String r) => r.trim()).where((String r) => r.isNotEmpty),
+    ];
+    if (photoBytesList != null && photoBytesList.isNotEmpty) {
+      if (scope == TownsquareScope.international) {
+        if (resolvedRefs.isEmpty) {
+          final TownsquarePhotoUploadBatchResult uploaded =
+              await uploadInternationalPostPhotos(photoBytesList);
+          if (!uploaded.success) {
+            return TownsquarePublishResult(
+              success: false,
+              errorCode: uploaded.errorCode,
+              message: uploaded.message,
+              traceId: uploaded.traceId,
+            );
+          }
+          for (final String url in uploaded.urls) {
+            if (!resolvedRefs.contains(url) && resolvedRefs.length < 4) {
+              resolvedRefs.add(url);
+            }
+          }
+        }
+      } else if (scope == TownsquareScope.community) {
+        // C4: Upload to Class B-1 Blossom FIRST so Rust signs the kind:1 event
+        // with Rust's authoritative post-EXIF-strip `blossom://<rust_sha256>`.
+        final TownsquarePhotoUploadBatchResult uploaded =
+            await uploadCommunityPhotos(photoBytesList);
+        if (!uploaded.success) {
+          return TownsquarePublishResult(
+            success: false,
+            errorCode: uploaded.errorCode,
+            message: uploaded.message,
+            traceId: uploaded.traceId,
+          );
+        }
+        for (final String ref in uploaded.urls) {
+          if (!resolvedRefs.contains(ref) && resolvedRefs.length < 4) {
+            resolvedRefs.add(ref);
+          }
+        }
+      }
+    }
+    return publishTownsquarePost(
+      scope: scope,
+      originScope: originScope,
+      channelH: channelH,
+      content: content,
+      discountPercent: discountPercent,
+      postKind: postKind,
+      authorSlot: authorSlot,
+      photoBytesList: null,
+      imageRefs: resolvedRefs.isNotEmpty ? resolvedRefs : null,
+      linkedListingId: linkedListingId,
+      discountExpiresAtUnix: discountExpiresAtUnix,
+      eventTitle: eventTitle,
+      eventStartUnix: eventStartUnix,
+      eventLocationLabel: eventLocationLabel,
+      pinAnnouncement: pinAnnouncement,
+      replyToPostId: replyToPostId,
+      replyToAuthorPubkey: replyToAuthorPubkey,
+    );
   }
 
   static String _deriveInitials(String displayName, String pubkey) {
@@ -4783,8 +4897,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final List<Uint8List> cachedPhotos = <Uint8List>[];
     for (final String ref in imageRefs) {
       final String? digest = AppRuntimeFacade.extractBlossomSha256(ref);
-      final Uint8List? cached =
-          digest != null ? _listingPhotoCache.get(digest) : null;
+      final Uint8List? cached = digest != null
+          ? (_listingPhotoCache.get(digest) ?? _blossomImageCache.get(digest))
+          : null;
       if (cached != null) {
         cachedPhotos.add(cached);
       }
@@ -5123,6 +5238,85 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
   }
 
+  @override
+  Future<MarketListingPublishResult> publishMarketListingWithPhotos({
+    required String title,
+    String description = '',
+    required int priceSats,
+    String? priceAmountStr,
+    String? currency,
+    String? category,
+    String? discountLabel,
+    Uint8List? photoBytes,
+    List<Uint8List>? photoBytesList,
+    List<String>? retainedImageRefs,
+    List<String>? tags,
+    MarketStockMode stockMode = MarketStockMode.singleItem,
+    MarketFulfillmentMode fulfillmentMode = MarketFulfillmentMode.pickup,
+    MarketPaymentPreference paymentPreference =
+        MarketPaymentPreference.payAtPickup,
+    String? pickupArea,
+    String? listingId,
+    ProfileSlot? authorSlot,
+    bool? isShopSlot,
+  }) async {
+    _ensureOpen();
+    final List<Uint8List> inputPhotos = <Uint8List>[
+      if (photoBytesList != null && photoBytesList.isNotEmpty)
+        ...photoBytesList.take(4)
+      else if (photoBytes != null)
+        photoBytes,
+    ];
+    final List<String> finalRetained = <String>[];
+    if (inputPhotos.isNotEmpty) {
+      // C4: Upload to Class B-1 Blossom FIRST so Rust signs the kind:30402 event
+      // with Rust's authoritative post-EXIF-strip `blossom://<rust_sha256>`.
+      final TownsquarePhotoUploadBatchResult uploaded =
+          await uploadCommunityPhotos(inputPhotos);
+      if (!uploaded.success) {
+        return MarketListingPublishResult(
+          success: false,
+          errorCode: uploaded.errorCode,
+          message: uploaded.message,
+          traceId: uploaded.traceId,
+        );
+      }
+      finalRetained.addAll(uploaded.urls);
+    }
+    if (retainedImageRefs != null) {
+      for (final String rawRef in retainedImageRefs) {
+        final String clean = rawRef.trim();
+        if (clean.isNotEmpty &&
+            !finalRetained.contains(clean) &&
+            finalRetained.length < 4) {
+          finalRetained.add(clean);
+        }
+      }
+    }
+    return publishMarketListing(
+      title: title,
+      description: description,
+      priceSats: priceSats,
+      priceAmountStr: priceAmountStr,
+      currency: currency,
+      category: category,
+      discountLabel: discountLabel,
+      photoBytes: null,
+      photoBytesList: null,
+      retainedImageRefs: finalRetained.isNotEmpty || retainedImageRefs != null
+          ? finalRetained
+          : null,
+      tags: tags,
+      stockMode: stockMode,
+      fulfillmentMode: fulfillmentMode,
+      paymentPreference: paymentPreference,
+      pickupArea: pickupArea,
+      listingId: listingId,
+      authorSlot: authorSlot,
+      isShopSlot: isShopSlot,
+    );
+  }
+
   Future<void> _uploadListingPhotoToBlossomBackground({
     required Uint8List bytes,
     required String mimeType,
@@ -5378,8 +5572,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       );
     }
     for (final UserProfileModel p in _cachedSyncedProfiles.values) {
-      final bool isMerchant = p.isShopProfile ||
-          p.roleBadge.toLowerCase().contains('merchant');
+      final bool isMerchant = _isAuthoritativeMerchantProfile(p);
       if (!isMerchant || p.pubkey.isEmpty || !seenPubkeys.add(p.pubkey)) {
         continue;
       }
@@ -6424,6 +6617,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String? banAssetOrUrl = remoteBannerUrl ??
         safeAssetBanner ??
         (isOwnProfile ? _localProfileBannerAssets[slotKey] : null);
+    final String? parsedAuthRole = _nonEmptyString(map['authoritative_role']) ??
+        _nonEmptyString(map['community_role']) ??
+        _nonEmptyString(map['role']) ??
+        (isOwnProfile && !isShop ? _cachedActiveCommunityRole : null);
+    final bool parsedIsVerifiedMerchant =
+        (map['is_verified_merchant'] as bool?) == true ||
+            isShop ||
+            AppRuntimeFacade.isAuthoritativeMerchantRoleTag(parsedAuthRole);
+    final bool parsedIsCommunitySteward =
+        (map['is_community_steward'] as bool?) == true ||
+            AppRuntimeFacade.isAuthoritativeStewardRoleTag(parsedAuthRole);
     return UserProfileModel(
       pubkey: pubkey,
       isShopProfile: isShop,
@@ -6459,6 +6663,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           (isShop
               ? 'Verified Merchant'
               : (effectiveInternational ? 'Nostr Member' : 'Community Member')),
+      authoritativeRole: parsedAuthRole,
+      isVerifiedMerchant: parsedIsVerifiedMerchant,
+      isCommunitySteward: parsedIsCommunitySteward,
       linkedShopPubkey: _nonEmptyString(map['linked_shop_pubkey']),
       linkedOwnerPubkey: _nonEmptyString(map['linked_owner_pubkey']),
       payoutTargetChangedRecently: payoutChanged,
@@ -6896,7 +7103,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (pm == null) {
       return null;
     }
-    final bool isIntl = (pm['is_international'] as bool?) == true;
+    final bool? rawIsIntl = pm['is_international'] as bool?;
+    if (scope == TownsquareScope.international && rawIsIntl == false) {
+      return null;
+    }
+    final bool isIntl =
+        scope == TownsquareScope.international || rawIsIntl == true;
     final UserProfileModel parsed = _parseProfileMap(
       pm,
       isShopFallback: false,
@@ -6907,20 +7119,63 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       return null;
     }
     if (isIntl) {
-      _putInternationalProfileBounded(parsed);
-    } else {
-      _cachedSyncedProfiles[parsed.pubkey] = parsed;
+      final UserProfileModel sanitizedIntl = _sanitizeInternationalProfileView(
+        parsed,
+      );
+      _putInternationalProfileBounded(sanitizedIntl);
+      return sanitizedIntl.copyWith(
+        isFollowing: _followedPubkeys.contains(sanitizedIntl.pubkey),
+      );
     }
+    _cachedSyncedProfiles[parsed.pubkey] = parsed;
     return parsed.copyWith(
       isFollowing: _followedPubkeys.contains(parsed.pubkey),
     );
   }
 
+  static UserProfileModel _sanitizeInternationalProfileView(
+    UserProfileModel profile,
+  ) {
+    return profile.copyWith(
+      isShopProfile: false,
+      clearNeighborhoodLabel: true,
+      roleBadge: 'Nostr Member',
+      clearAuthoritativeRole: true,
+      isVerifiedMerchant: false,
+      isCommunitySteward: false,
+    );
+  }
+
   @override
-  UserProfileModel? loadPublicProfile(String pubkey) {
+  UserProfileModel? loadPublicProfile(
+    String pubkey, {
+    TownsquareScope? scope,
+  }) {
     final String clean = pubkey.trim();
     if (clean.isEmpty) return null;
     final String cleanLower = clean.toLowerCase();
+    // SEC-SA-07: Strict International scope isolation — resolve strictly from isolated
+    // International sources and NEVER return LocalCommunity neighborhood/role/shop fields.
+    if (scope == TownsquareScope.international) {
+      final UserProfileModel? cachedIntl =
+          _cachedInternationalProfiles[clean] ??
+              _cachedInternationalProfiles[cleanLower];
+      if (cachedIntl != null) {
+        return _sanitizeInternationalProfileView(cachedIntl).copyWith(
+          isFollowing: _followedPubkeys.contains(cachedIntl.pubkey),
+        );
+      }
+      final UserProfileModel? fromRustIntl = queryProfileByPubkeyFromRust(
+        cleanLower,
+        scope: TownsquareScope.international,
+      );
+      if (fromRustIntl != null) {
+        return _sanitizeInternationalProfileView(fromRustIntl).copyWith(
+          isFollowing: _followedPubkeys.contains(fromRustIntl.pubkey),
+        );
+      }
+      return null;
+    }
     // Check own & local community profiles first so LocalCommunity stays strictly Blossom-pinned.
     if (_cachedPersonalProfile != null &&
         _cachedPersonalProfile!.pubkey.toLowerCase() == cleanLower) {
@@ -6938,7 +7193,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       );
     }
     // Live Rust FFI lookup via `query_profile_by_pubkey` (resolves LocalCommunity + isolated International `kind: 0` with full bio/avatar/banner/lud16/nip05/website).
-    final UserProfileModel? fromRust = queryProfileByPubkeyFromRust(cleanLower);
+    final UserProfileModel? fromRust = queryProfileByPubkeyFromRust(
+      cleanLower,
+      scope: scope,
+    );
     if (fromRust != null) {
       return fromRust;
     }
@@ -7222,6 +7480,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     required String about,
     String? pictureAssetPath,
     String? bannerAssetPath,
+    bool clearPicture = false,
+    bool clearBanner = false,
     String? website,
     String? neighborhoodLabel,
     String? linkedShopPubkey,
@@ -7250,8 +7510,30 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
     final String traceId = 'dart-ffi-pub-profile-${_cmdCounter++}';
     final String slot = isShop ? 'shop' : 'personal';
-    final String? wirePicture = _wireMediaUrlOrNull(pictureAssetPath);
-    final String? wireBanner = _wireMediaUrlOrNull(bannerAssetPath);
+    final UserProfileModel? cachedOwn =
+        isShop ? _cachedShopProfile : _cachedPersonalProfile;
+    final String? activeOrigin = _activeBlossomOriginUrl();
+    // C3 #1/#5: Preserve existing pinned picture/banner URL when caller leaves
+    // pictureAssetPath/bannerAssetPath null and clearPicture/clearBanner is false.
+    final String? preservedExistingPic = (!clearPicture && pictureAssetPath == null)
+        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            cachedOwn?.pictureUrl,
+            allowedBlossomOriginUrl: activeOrigin,
+          )
+        : null;
+    final String? preservedExistingBanner =
+        (!clearBanner && bannerAssetPath == null)
+            ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+                cachedOwn?.bannerUrl,
+                allowedBlossomOriginUrl: activeOrigin,
+              )
+            : null;
+    final String? wirePicture = clearPicture
+        ? null
+        : (_wireMediaUrlOrNull(pictureAssetPath) ?? preservedExistingPic);
+    final String? wireBanner = clearBanner
+        ? null
+        : (_wireMediaUrlOrNull(bannerAssetPath) ?? preservedExistingBanner);
     final String? wireWebsite =
         (website == null || website.trim().isEmpty) ? null : website.trim();
     final String? wireNeighborhood =
@@ -7268,6 +7550,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         'about': about,
         'picture_url': wirePicture,
         'banner_url': wireBanner,
+        'clear_picture': clearPicture,
+        'clear_banner': clearBanner,
         'website': wireWebsite,
         'neighborhood_label': wireNeighborhood,
         'linked_shop_pubkey': linkedShopPubkey ??
@@ -7278,12 +7562,24 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       traceId,
     );
     if (resp['status'] == 'ok') {
-      if (pictureAssetPath != null && pictureAssetPath.startsWith('assets/')) {
+      if (clearPicture) {
+        _localProfilePictureAssets.remove(slot);
+        AppRuntimeFacade.zeroizeByteBuffer(
+          _localProfilePictureBytes.remove(slot),
+        );
+      } else if (pictureAssetPath != null &&
+          pictureAssetPath.startsWith('assets/')) {
         _localProfilePictureAssets[slot] = pictureAssetPath;
       } else if (wirePicture != null && wirePicture.startsWith('https://')) {
         _localProfilePictureAssets.remove(slot);
       }
-      if (bannerAssetPath != null && bannerAssetPath.startsWith('assets/')) {
+      if (clearBanner) {
+        _localProfileBannerAssets.remove(slot);
+        AppRuntimeFacade.zeroizeByteBuffer(
+          _localProfileBannerBytes.remove(slot),
+        );
+      } else if (bannerAssetPath != null &&
+          bannerAssetPath.startsWith('assets/')) {
         _localProfileBannerAssets[slot] = bannerAssetPath;
       } else if (wireBanner != null && wireBanner.startsWith('https://')) {
         _localProfileBannerAssets.remove(slot);
@@ -7400,6 +7696,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     required bool isShop,
     required PickedProfileImage image,
     required bool isBanner,
+    String? displayName,
+    String? about,
+    String? website,
+    String? neighborhoodLabel,
   }) async {
     _ensureOpen();
     final String traceId = 'dart-ffi-profile-upload-${_cmdCounter++}';
@@ -7466,7 +7766,21 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         );
       }
 
+      // Seed authenticated Class B-1 RAM cache immediately under Rust's authoritative hash (`C2`).
+      final String uploadedDigest = uploaded.sha256.trim().toLowerCase();
+      if (RegExp(r'^[0-9a-f]{64}$').hasMatch(uploadedDigest)) {
+        _blossomImageCache.putOwnedCopy(uploadedDigest, cleanBytes);
+      }
+
       final UserProfileModel current = loadOwnProfile(isShop: isShop);
+      final String effectiveDisplayName =
+          (displayName != null && displayName.trim().isNotEmpty)
+              ? displayName.trim()
+              : current.displayName;
+      final String effectiveAbout = about ?? current.about;
+      final String? effectiveWebsite = website ?? current.website;
+      final String? effectiveNeighborhood =
+          neighborhoodLabel ?? current.neighborhoodLabel;
       final String? nextPicture = isBanner
           ? (current.pictureUrl ?? current.pictureAssetPath)
           : pinnedUploadedUrl;
@@ -7475,12 +7789,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           : (current.bannerUrl ?? current.bannerAssetPath);
       final ProfileOperationResult saveRes = updateOwnProfile(
         isShop: isShop,
-        displayName: current.displayName,
-        about: current.about,
+        displayName: effectiveDisplayName,
+        about: effectiveAbout,
         pictureAssetPath: nextPicture,
         bannerAssetPath: nextBanner,
-        website: current.website,
-        neighborhoodLabel: current.neighborhoodLabel,
+        website: effectiveWebsite,
+        neighborhoodLabel: effectiveNeighborhood,
         linkedShopPubkey: current.linkedShopPubkey,
         linkedOwnerPubkey: current.linkedOwnerPubkey,
       );
@@ -8143,6 +8457,117 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       message: err.message,
       traceId: err.traceId ?? traceId,
     );
+  }
+
+  /// Serializes a flat sensitive command JSON object (`String`, `bool`, `int`, `null`)
+  /// directly into a mutable UTF-8 [Uint8List] via [BytesBuilder] so NO combined
+  /// immutable Dart `String` holds Spend PINs or recovery secrets (`MED-02`, `HIGH-04`).
+  static Uint8List _buildSensitiveCommandUtf8Bytes(Map<String, Object?> fields) {
+    final BytesBuilder builder = BytesBuilder(copy: false);
+    final List<Uint8List> transientChunks = <Uint8List>[];
+
+    void appendAscii(String ascii) {
+      final Uint8List chunk = Uint8List.fromList(ascii.codeUnits);
+      transientChunks.add(chunk);
+      builder.add(chunk);
+    }
+
+    void appendJsonEscapedUtf8(String value) {
+      final Uint8List raw = Uint8List.fromList(utf8.encode(value));
+      try {
+        int escapedLen = 0;
+        for (int i = 0; i < raw.length; i++) {
+          final int b = raw[i];
+          if (b == 0x22 ||
+              b == 0x5C ||
+              b == 0x08 ||
+              b == 0x0C ||
+              b == 0x0A ||
+              b == 0x0D ||
+              b == 0x09) {
+            escapedLen += 2;
+          } else if (b < 0x20) {
+            escapedLen += 6;
+          } else {
+            escapedLen += 1;
+          }
+        }
+        final Uint8List escaped = Uint8List(escapedLen + 2);
+        int pos = 0;
+        escaped[pos++] = 0x22;
+        for (int i = 0; i < raw.length; i++) {
+          final int b = raw[i];
+          if (b == 0x22) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x22;
+          } else if (b == 0x5C) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x5C;
+          } else if (b == 0x08) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x62;
+          } else if (b == 0x0C) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x66;
+          } else if (b == 0x0A) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x6E;
+          } else if (b == 0x0D) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x72;
+          } else if (b == 0x09) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x74;
+          } else if (b < 0x20) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x75;
+            escaped[pos++] = 0x30;
+            escaped[pos++] = 0x30;
+            escaped[pos++] = _hexAsciiLower[(b >> 4) & 0x0F];
+            escaped[pos++] = _hexAsciiLower[b & 0x0F];
+          } else {
+            escaped[pos++] = b;
+          }
+        }
+        escaped[pos++] = 0x22;
+        transientChunks.add(escaped);
+        builder.add(escaped);
+      } finally {
+        AppRuntimeFacade.zeroizeByteBuffer(raw);
+      }
+    }
+
+    try {
+      appendAscii('{');
+      bool first = true;
+      for (final MapEntry<String, Object?> entry in fields.entries) {
+        if (!first) {
+          appendAscii(',');
+        }
+        first = false;
+        appendJsonEscapedUtf8(entry.key);
+        appendAscii(':');
+        final Object? val = entry.value;
+        if (val == null) {
+          appendAscii('null');
+        } else if (val is bool) {
+          appendAscii(val ? 'true' : 'false');
+        } else if (val is int) {
+          appendAscii(val.toString());
+        } else if (val is String) {
+          appendJsonEscapedUtf8(val);
+        } else {
+          throw ArgumentError('Unsupported sensitive JSON field type: ${val.runtimeType}');
+        }
+      }
+      appendAscii('}');
+      return builder.takeBytes();
+    } finally {
+      for (final Uint8List chunk in transientChunks) {
+        AppRuntimeFacade.zeroizeByteBuffer(chunk);
+      }
+      transientChunks.clear();
+    }
   }
 
   /// Builds `import_sovereign_account` JSON UTF-8 bytes directly via a wipeable
@@ -8928,6 +9353,335 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     return BlossomFetchResultDto.fromJson(_parseOkJsonPayload(resp, traceId));
   }
 
+  @override
+  Future<TownsquarePhotoUploadBatchResult> uploadCommunityPhotos(
+    List<Uint8List> photos,
+  ) async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-comm-photo-batch-${_cmdCounter++}';
+    if (isWebSurface && isLiveNetworkEnabled) {
+      return TownsquarePhotoUploadBatchResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Uploading community photos requires your phone app.',
+        traceId: traceId,
+      );
+    }
+    if (photos.isEmpty) {
+      return TownsquarePhotoUploadBatchResult(
+        success: true,
+        urls: const <String>[],
+        traceId: traceId,
+      );
+    }
+
+    final List<({String digest, Uint8List bytes, String mimeType})> sanitizedList =
+        <({String digest, Uint8List bytes, String mimeType})>[];
+    try {
+      for (final Uint8List raw in photos.take(4)) {
+        try {
+          final PickedProfileImage sanitized = sanitizePickedImageBytes(raw);
+          sanitizedList.add((
+            digest: sha256Hex(sanitized.bytes),
+            bytes: sanitized.bytes,
+            mimeType: sanitized.mimeType,
+          ));
+        } on ImageValidationException catch (e) {
+          return TownsquarePhotoUploadBatchResult(
+            success: false,
+            errorCode: e.errorCode,
+            message: e.message,
+            traceId: traceId,
+          );
+        } on FormatException catch (e) {
+          return TownsquarePhotoUploadBatchResult(
+            success: false,
+            errorCode: 'IMAGE_FORMAT_UNSUPPORTED',
+            message: e.message,
+            traceId: traceId,
+          );
+        }
+      }
+
+      final String? blossomOrigin = _activeBlossomOriginUrl();
+      if (!isLiveNetworkEnabled || blossomOrigin == null) {
+        final List<String> offlineRefs = <String>[];
+        for (final ({String digest, Uint8List bytes, String mimeType}) item
+            in sanitizedList) {
+          _listingPhotoCache.putOwnedCopy(item.digest, item.bytes);
+          _blossomImageCache.putOwnedCopy(item.digest, item.bytes);
+          final String ref = 'blossom://${item.digest}';
+          if (!offlineRefs.contains(ref)) {
+            offlineRefs.add(ref);
+          }
+        }
+        return TownsquarePhotoUploadBatchResult(
+          success: true,
+          urls: List<String>.unmodifiable(offlineRefs),
+          message: 'Photos prepared for community preview.',
+          traceId: traceId,
+        );
+      }
+
+      final String? rootDir = _storageRootDir;
+      if (rootDir == null || rootDir.trim().isEmpty) {
+        return TownsquarePhotoUploadBatchResult(
+          success: false,
+          errorCode: 'MEDIA_UPLOAD_FAILED',
+          message:
+              'Local media staging storage is unavailable. Cannot upload community photo.',
+          traceId: traceId,
+        );
+      }
+
+      final Directory stagingDir =
+          Directory('$rootDir${Platform.pathSeparator}media_staging');
+      await stagingDir.create(recursive: true);
+      final List<String> verifiedRefs = <String>[];
+
+      for (final ({String digest, Uint8List bytes, String mimeType}) item
+          in sanitizedList) {
+        final String? ext = _safeImageExtensionForMime(item.mimeType);
+        if (ext == null) {
+          return TownsquarePhotoUploadBatchResult(
+            success: false,
+            errorCode: 'IMAGE_FORMAT_UNSUPPORTED',
+            message: 'Only JPEG, PNG, and WebP photos are supported.',
+            traceId: traceId,
+          );
+        }
+        final File stagedFile = File(
+          '${stagingDir.path}${Platform.pathSeparator}comm_media_${++_stagingFileCounter}.$ext',
+        );
+        try {
+          await stagedFile.writeAsBytes(item.bytes, flush: true);
+          final BlossomUploadResultDto uploaded = await uploadBlossomImageFile(
+            stagedFilePath: stagedFile.path,
+            mime: item.mimeType,
+            storageClass: 'B-1',
+          );
+          final String rustSha256 = uploaded.sha256.trim().toLowerCase();
+          final String? pinnedUrl =
+              AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            uploaded.fullUrl,
+            allowedBlossomOriginUrl: blossomOrigin,
+          );
+          if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(rustSha256) ||
+              pinnedUrl == null) {
+            return TownsquarePhotoUploadBatchResult(
+              success: false,
+              errorCode: 'MEDIA_UPLOAD_FAILED',
+              message:
+                  'Community media server returned an unverified upload response.',
+              traceId: traceId,
+            );
+          }
+          // Cache under Rust's authoritative post-EXIF-strip SHA-256 (`C4`).
+          _listingPhotoCache.putOwnedCopy(rustSha256, item.bytes);
+          _blossomImageCache.putOwnedCopy(rustSha256, item.bytes);
+          final String ref = 'blossom://$rustSha256';
+          if (!verifiedRefs.contains(ref)) {
+            verifiedRefs.add(ref);
+          }
+        } on RuntimeCommandException catch (e) {
+          return TownsquarePhotoUploadBatchResult(
+            success: false,
+            errorCode: e.errorCode,
+            message: e.message,
+            traceId: e.traceId ?? traceId,
+          );
+        } on Object {
+          return TownsquarePhotoUploadBatchResult(
+            success: false,
+            errorCode: 'MEDIA_UPLOAD_FAILED',
+            message:
+                'Could not upload photo to your community server. Please try again when online.',
+            traceId: traceId,
+          );
+        } finally {
+          if (await stagedFile.exists()) {
+            try {
+              await stagedFile.delete();
+            } on Object {
+              // Best-effort cleanup if Rust RAII guard already unlinked the file.
+            }
+          }
+        }
+      }
+
+      return TownsquarePhotoUploadBatchResult(
+        success: true,
+        urls: List<String>.unmodifiable(verifiedRefs),
+        message: 'Photos uploaded to community server.',
+        traceId: traceId,
+      );
+    } finally {
+      for (final ({String digest, Uint8List bytes, String mimeType}) item
+          in sanitizedList) {
+        AppRuntimeFacade.zeroizeByteBuffer(item.bytes);
+      }
+    }
+  }
+
+  @override
+  Uint8List? peekCachedBlossomImageBytes(String urlOrSha256) {
+    if (_disposing || _disposed || _handle == nullptr) {
+      return null;
+    }
+    final String? sha256 = AppRuntimeFacade.extractPinnedBlossomSha256(
+      urlOrSha256,
+      allowedBlossomOriginUrl: _activeBlossomOriginUrl(),
+    );
+    if (sha256 == null) {
+      return null;
+    }
+    final Uint8List? hit = _blossomImageCache.get(sha256);
+    if (hit != null) return hit;
+    final Uint8List? listingHit = _listingPhotoCache.get(sha256);
+    return listingHit != null ? Uint8List.fromList(listingHit) : null;
+  }
+
+  @override
+  Future<Uint8List?> fetchAuthenticatedBlossomImage(String urlOrSha256) async {
+    if (_disposing || _disposed || _handle == nullptr || isWebSurface) {
+      return null;
+    }
+    final String? sha256 = AppRuntimeFacade.extractPinnedBlossomSha256(
+      urlOrSha256,
+      allowedBlossomOriginUrl: _activeBlossomOriginUrl(),
+    );
+    if (sha256 == null) {
+      return null;
+    }
+    final Uint8List? cached = peekCachedBlossomImageBytes(sha256);
+    if (cached != null) {
+      return cached;
+    }
+    final Future<Uint8List?>? existing = _inFlightBlossomImageFetches[sha256];
+    if (existing != null) {
+      return existing;
+    }
+    if (!isLiveNetworkEnabled && workerHookForTest == null) {
+      return null;
+    }
+
+    final int fetchEpoch = _blossomCacheEpoch;
+    late final Future<Uint8List?> future;
+    future = _fetchAuthenticatedBlossomImageInternal(sha256, fetchEpoch)
+        .whenComplete(() {
+      if (identical(_inFlightBlossomImageFetches[sha256], future)) {
+        _inFlightBlossomImageFetches.remove(sha256);
+      }
+    });
+    _inFlightBlossomImageFetches[sha256] = future;
+    return future;
+  }
+
+  Future<Uint8List?> _fetchAuthenticatedBlossomImageInternal(
+    String sha256,
+    int fetchEpoch,
+  ) async {
+    Uint8List? rawBytes;
+    Uint8List? sanitizedBytes;
+    try {
+      final BlossomFetchResultDto fetched = await fetchBlossomImageFile(
+        sha256: sha256,
+        storageClass: 'B-1',
+      );
+      if (_disposing ||
+          _disposed ||
+          fetchEpoch != _blossomCacheEpoch ||
+          fetched.cachedFilePath.trim().isEmpty) {
+        return null;
+      }
+      final File cachedFile = File(fetched.cachedFilePath);
+      if (!await cachedFile.exists()) {
+        return null;
+      }
+      rawBytes = await cachedFile.readAsBytes();
+      if (rawBytes.isEmpty) {
+        return null;
+      }
+      // CR-A-C1: Class B-1 Blossom fetch allows up to 5 MiB (matching Rust/relay MEDIA_IMAGE_MAX_BYTES).
+      final PickedProfileImage sanitized = sanitizePickedImageBytes(
+        rawBytes,
+        maxBytes: maxBlossomFetchImageBytes,
+      );
+      sanitizedBytes = sanitized.bytes;
+      if (_disposing || _disposed || fetchEpoch != _blossomCacheEpoch) {
+        return null;
+      }
+      return _blossomImageCache.putOwnedCopy(sha256, sanitizedBytes);
+    } on Object {
+      return null;
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(rawBytes);
+      AppRuntimeFacade.zeroizeByteBuffer(sanitizedBytes);
+    }
+  }
+
+  @override
+  Future<bool> copySensitiveToClipboard(
+    String text, {
+    int autoClearSeconds = 60,
+  }) {
+    final ScreenSecurityChannel channel =
+        screenSecurityChannelOverrideForTest ?? const ScreenSecurityChannel();
+    return channel.copySensitiveToClipboard(
+      text,
+      autoClearSeconds: autoClearSeconds,
+    );
+  }
+
+  bool _isAuthoritativeMerchantProfile(UserProfileModel profile) {
+    if (profile.isShopProfile || profile.isVerifiedMerchant) {
+      return true;
+    }
+    final String pkLower = profile.pubkey.trim().toLowerCase();
+    if (pkLower.isNotEmpty) {
+      if ((_provisionedShopPubkey != null &&
+              _provisionedShopPubkey!.toLowerCase() == pkLower) ||
+          (_cachedShopProfile != null &&
+              _cachedShopProfile!.pubkey.isNotEmpty &&
+              _cachedShopProfile!.pubkey.toLowerCase() == pkLower)) {
+        return true;
+      }
+      if (_isOwnPersonalPubkey(pkLower) &&
+          _isMerchantOrStaffRole(_cachedActiveCommunityRole)) {
+        return true;
+      }
+    }
+    final String? authRole = profile.authoritativeRole?.trim().toLowerCase();
+    if (authRole != null && authRole.isNotEmpty) {
+      return AppRuntimeFacade.isAuthoritativeMerchantRoleTag(authRole);
+    }
+    final String exactBadge = profile.roleBadge.trim().toLowerCase();
+    return exactBadge == 'verified merchant' || exactBadge == 'shop profile';
+  }
+
+  bool _isOwnPersonalPubkey(String pkLower) {
+    return (_provisionedPubkey != null &&
+            _provisionedPubkey!.toLowerCase() == pkLower) ||
+        (_cachedPersonalProfile != null &&
+            _cachedPersonalProfile!.pubkey.isNotEmpty &&
+            _cachedPersonalProfile!.pubkey.toLowerCase() == pkLower);
+  }
+
+  @override
+  bool isAuthoritativeMerchantOrSteward(UserProfileModel profile) {
+    if (_isAuthoritativeMerchantProfile(profile) ||
+        profile.isCommunitySteward) {
+      return true;
+    }
+    final String pkLower = profile.pubkey.trim().toLowerCase();
+    if (pkLower.isNotEmpty &&
+        _isOwnPersonalPubkey(pkLower) &&
+        isActiveMemberSteward) {
+      return true;
+    }
+    return AppRuntimeFacade.isVerifiedMerchantOrStewardProfile(profile);
+  }
+
   // ==========================================================================
   // Milestone 2 · Slice M2.3 RuntimeCommand FFI Dispatch (`0` New C-ABI Exports)
   // ==========================================================================
@@ -9667,16 +10421,19 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _guardNoNul(currentPin, 'currentPin');
     _guardNoNul(newPin, 'newPin');
     final String traceId = 'dart-ffi-change-pin-${_cmdCounter++}';
-    final Map<String, dynamic> resp = _lib.dispatch(
-      _handle,
-      <String, dynamic>{
+    Uint8List? cmdUtf8;
+    final Map<String, dynamic> resp;
+    try {
+      cmdUtf8 = _buildSensitiveCommandUtf8Bytes(<String, Object?>{
         'command': 'change_spend_pin',
         'current_pin': currentPin,
         'new_pin': newPin,
         'slot': slot.wireName,
-      },
-      traceId,
-    );
+      });
+      resp = _lib.dispatchUtf8Bytes(_handle, cmdUtf8, traceId);
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
+    }
     if (resp['status'] == 'ok') {
       return SimpleActionResult(
         success: true,
@@ -9742,19 +10499,27 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   SimpleActionResult resetDeviceToOnboarding({
     required bool confirmBackupAcknowledged,
     required String confirmWipePhrase,
+    String? spendPin,
   }) {
     _ensureOpen();
     _guardNoNul(confirmWipePhrase, 'confirmWipePhrase');
+    if (spendPin != null) {
+      _guardNoNul(spendPin, 'spendPin');
+    }
     final String traceId = 'dart-ffi-reset-device-${_cmdCounter++}';
-    final Map<String, dynamic> resp = _lib.dispatch(
-      _handle,
-      <String, dynamic>{
+    Uint8List? cmdUtf8;
+    final Map<String, dynamic> resp;
+    try {
+      cmdUtf8 = _buildSensitiveCommandUtf8Bytes(<String, Object?>{
         'command': 'reset_device_to_onboarding',
         'confirm_backup_acknowledged': confirmBackupAcknowledged,
         'confirm_wipe_phrase': confirmWipePhrase,
-      },
-      traceId,
-    );
+        if (spendPin != null && spendPin.isNotEmpty) 'spend_pin': spendPin,
+      });
+      resp = _lib.dispatchUtf8Bytes(_handle, cmdUtf8, traceId);
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
+    }
     if (resp['status'] == 'ok') {
       _clearCommunityScopedTownsquareAndChatCaches();
       _clearSlice5Caches();
@@ -9769,6 +10534,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       _cachedPublicBlossomServerUrl =
           AppRuntimeFacade.defaultPublicBlossomServerUrl;
       _cachedShowInternationalImages = true;
+      // SEC-SA-02 / CR-A-01: Native Keystore MSK + vault wipe MUST be awaited strictly
+      // AFTER `disposeAndDrain()` via `completeNativeDeviceResetStorageWipe()` (no fire-and-forget `.ignore()`).
       return SimpleActionResult(
         success: true,
         message: 'Device keys and local data wiped cleanly.',
@@ -9787,6 +10554,23 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       message: err.message,
       traceId: err.traceId ?? traceId,
     );
+  }
+
+  @override
+  Future<bool> completeNativeDeviceResetStorageWipe() async {
+    // SEC-SA-02 / CR-A-01: Intentionally omits `_ensureOpen()` so callers can execute
+    // `await disposeAndDrain()` FIRST (closing SQLite DB/WAL cleanly) and then await
+    // `completeNativeDeviceResetStorageWipe()` without Split-Brain brick or swallowed failure.
+    _blossomCacheEpoch++;
+    _blossomImageCache.clearAndZeroize();
+    _inFlightBlossomImageFetches.clear();
+    _listingPhotoCache.clearAndZeroize();
+    if (isWebSurface) {
+      return true;
+    }
+    final KeystoreVaultChannel vaultChannel =
+        keystoreVaultChannelOverrideForTest ?? const KeystoreVaultChannel();
+    return vaultChannel.wipeMasterStorageKey();
   }
 
   @override

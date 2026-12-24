@@ -26,6 +26,31 @@ use img_parts::{
     ImageEXIF,
 };
 
+/// Hard decompression-bomb pixel ceiling (`100 MP`, `MED-04`).
+pub const MAX_IMAGE_PIXELS: u64 = 100_000_000;
+
+/// Fails closed when declared image dimensions are zero or exceed `100 MP` (`MED-04`).
+fn validate_image_dimensions(width: u64, height: u64, trace_id: &str) -> Result<(), DomainError> {
+    if width == 0 || height == 0 || width.saturating_mul(height) > MAX_IMAGE_PIXELS {
+        return Err(DomainError::new(
+            ErrorCode::ModerationScanQuarantined,
+            "adapter-blossom-security",
+            trace_id,
+        )
+        .with_detail("image dimensions are zero or exceed 100 MP decompression-bomb cap"));
+    }
+    Ok(())
+}
+
+/// Returns true for ITU-T T.81 JPEG Start-Of-Frame markers carrying `height`/`width` (`SOF0`..`SOF15`
+/// excluding `DHT` `0xC4`, `JPG` `0xC8`, and `DAC` `0xCC`).
+fn is_jpeg_sof_marker(marker: u8) -> bool {
+    matches!(
+        marker,
+        0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+    )
+}
+
 /// Result of structurally sanitizing an image upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SanitizedImageResult {
@@ -117,6 +142,7 @@ fn rewrite_jpeg_strict(raw: &[u8], trace_id: &str) -> Result<SanitizedImageResul
     let mut pos = 2usize;
     let mut stripped_segments = 0usize;
     let mut saw_eoi = false;
+    let mut saw_sof = false;
 
     while pos < raw.len() {
         if raw[pos] != 0xFF {
@@ -181,6 +207,21 @@ fn rewrite_jpeg_strict(raw: &[u8], trace_id: &str) -> Result<SanitizedImageResul
         let seg_bytes = &raw[pos..pos + seg_len];
         pos += seg_len;
 
+        if is_jpeg_sof_marker(marker) {
+            if payload.len() < 5 {
+                return Err(DomainError::new(
+                    ErrorCode::ModerationScanQuarantined,
+                    "adapter-blossom-security",
+                    trace_id,
+                )
+                .with_detail("malformed JPEG SOF frame header"));
+            }
+            let height = u64::from(u16::from_be_bytes([payload[1], payload[2]]));
+            let width = u64::from(u16::from_be_bytes([payload[3], payload[4]]));
+            validate_image_dimensions(width, height, trace_id)?;
+            saw_sof = true;
+        }
+
         if marker == markers::SOS {
             out.extend_from_slice(&[0xFF, markers::SOS]);
             out.extend_from_slice(seg_bytes);
@@ -235,6 +276,14 @@ fn rewrite_jpeg_strict(raw: &[u8], trace_id: &str) -> Result<SanitizedImageResul
             trace_id,
         )
         .with_detail("JPEG missing EOI marker"));
+    }
+    if !saw_sof {
+        return Err(DomainError::new(
+            ErrorCode::ModerationScanQuarantined,
+            "adapter-blossom-security",
+            trace_id,
+        )
+        .with_detail("JPEG missing SOF frame dimension header"));
     }
 
     let stripped_trailing_bytes = raw.len().saturating_sub(pos);
@@ -303,6 +352,34 @@ fn strip_png(raw: &[u8], trace_id: &str) -> Result<SanitizedImageResult, DomainE
         )
         .with_detail("failed parsing PNG chunks")
     })?;
+
+    // MED-04: Validate PNG IHDR dimensions against 100 MP decompression-bomb cap fail-closed!
+    let mut ihdr_count = 0usize;
+    for chunk in png.chunks() {
+        if chunk.kind() == *b"IHDR" {
+            ihdr_count += 1;
+            let data = chunk.contents();
+            if data.len() < 8 {
+                return Err(DomainError::new(
+                    ErrorCode::ModerationScanQuarantined,
+                    "adapter-blossom-security",
+                    trace_id,
+                )
+                .with_detail("malformed PNG IHDR chunk"));
+            }
+            let width = u64::from(u32::from_be_bytes([data[0], data[1], data[2], data[3]]));
+            let height = u64::from(u32::from_be_bytes([data[4], data[5], data[6], data[7]]));
+            validate_image_dimensions(width, height, trace_id)?;
+        }
+    }
+    if ihdr_count != 1 {
+        return Err(DomainError::new(
+            ErrorCode::ModerationScanQuarantined,
+            "adapter-blossom-security",
+            trace_id,
+        )
+        .with_detail("PNG must contain exactly one valid IHDR chunk"));
+    }
 
     let mut pre_strip_encoded = Vec::with_capacity(raw.len());
     png.clone()
@@ -385,6 +462,118 @@ fn strip_webp(raw: &[u8], trace_id: &str) -> Result<SanitizedImageResult, Domain
         .with_detail("failed parsing WebP RIFF chunks")
     })?;
 
+    // MED-04: Validate WebP VP8X/VP8/VP8L/ANMF dimensions against 100 MP decompression-bomb cap fail-closed!
+    let mut saw_webp_dims = false;
+    for chunk in webp.chunks() {
+        match &chunk.id() {
+            b"VP8X" => {
+                let RiffContent::Data(data) = chunk.content() else {
+                    return Err(DomainError::new(
+                        ErrorCode::ModerationScanQuarantined,
+                        "adapter-blossom-security",
+                        trace_id,
+                    )
+                    .with_detail("malformed WebP VP8X chunk"));
+                };
+                if data.len() < 10 {
+                    return Err(DomainError::new(
+                        ErrorCode::ModerationScanQuarantined,
+                        "adapter-blossom-security",
+                        trace_id,
+                    )
+                    .with_detail("truncated WebP VP8X header"));
+                }
+                let width = u64::from(
+                    u32::from(data[4]) | (u32::from(data[5]) << 8) | (u32::from(data[6]) << 16),
+                ) + 1;
+                let height = u64::from(
+                    u32::from(data[7]) | (u32::from(data[8]) << 8) | (u32::from(data[9]) << 16),
+                ) + 1;
+                validate_image_dimensions(width, height, trace_id)?;
+                saw_webp_dims = true;
+            }
+            b"VP8 " => {
+                let RiffContent::Data(data) = chunk.content() else {
+                    return Err(DomainError::new(
+                        ErrorCode::ModerationScanQuarantined,
+                        "adapter-blossom-security",
+                        trace_id,
+                    )
+                    .with_detail("malformed WebP VP8 chunk"));
+                };
+                if data.len() < 10 || (data[0] & 0x01) != 0 || data[3..6] != [0x9D, 0x01, 0x2A] {
+                    return Err(DomainError::new(
+                        ErrorCode::ModerationScanQuarantined,
+                        "adapter-blossom-security",
+                        trace_id,
+                    )
+                    .with_detail("malformed WebP VP8 bitstream keyframe header"));
+                }
+                let width = u64::from(u16::from_le_bytes([data[6], data[7]]) & 0x3FFF);
+                let height = u64::from(u16::from_le_bytes([data[8], data[9]]) & 0x3FFF);
+                validate_image_dimensions(width, height, trace_id)?;
+                saw_webp_dims = true;
+            }
+            b"VP8L" => {
+                let RiffContent::Data(data) = chunk.content() else {
+                    return Err(DomainError::new(
+                        ErrorCode::ModerationScanQuarantined,
+                        "adapter-blossom-security",
+                        trace_id,
+                    )
+                    .with_detail("malformed WebP VP8L chunk"));
+                };
+                if data.len() < 5 || data[0] != 0x2F {
+                    return Err(DomainError::new(
+                        ErrorCode::ModerationScanQuarantined,
+                        "adapter-blossom-security",
+                        trace_id,
+                    )
+                    .with_detail("malformed WebP VP8L header"));
+                }
+                let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+                let width = u64::from(bits & 0x3FFF) + 1;
+                let height = u64::from((bits >> 14) & 0x3FFF) + 1;
+                validate_image_dimensions(width, height, trace_id)?;
+                saw_webp_dims = true;
+            }
+            b"ANMF" => {
+                let RiffContent::Data(data) = chunk.content() else {
+                    return Err(DomainError::new(
+                        ErrorCode::ModerationScanQuarantined,
+                        "adapter-blossom-security",
+                        trace_id,
+                    )
+                    .with_detail("malformed WebP ANMF chunk"));
+                };
+                if data.len() < 12 {
+                    return Err(DomainError::new(
+                        ErrorCode::ModerationScanQuarantined,
+                        "adapter-blossom-security",
+                        trace_id,
+                    )
+                    .with_detail("truncated WebP ANMF header"));
+                }
+                let width = u64::from(
+                    u32::from(data[6]) | (u32::from(data[7]) << 8) | (u32::from(data[8]) << 16),
+                ) + 1;
+                let height = u64::from(
+                    u32::from(data[9]) | (u32::from(data[10]) << 8) | (u32::from(data[11]) << 16),
+                ) + 1;
+                validate_image_dimensions(width, height, trace_id)?;
+            }
+            _ => {}
+        }
+    }
+    if !saw_webp_dims {
+        return Err(DomainError::new(
+            ErrorCode::ModerationScanQuarantined,
+            "adapter-blossom-security",
+            trace_id,
+        )
+        .with_detail("WebP missing VP8X/VP8/VP8L dimension header"));
+    }
+
     let mut pre_strip_encoded = Vec::with_capacity(raw.len());
     webp.clone()
         .encoder()
@@ -456,4 +645,187 @@ fn strip_webp(raw: &[u8], trace_id: &str) -> Result<SanitizedImageResult, Domain
         stripped_segments,
         stripped_trailing_bytes,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn crafted_jpeg(sof_marker: u8, width: u16, height: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        out.extend_from_slice(&[0xFF, sof_marker, 0x00, 0x0B, 0x08]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        out.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x01,
+        ]);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    fn crafted_png(width: u32, height: u32) -> Vec<u8> {
+        let minimal_png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00,
+            0x90, 0x77, 0x53, 0xDE,
+            0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T',
+            0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
+            0x18, 0xDD, 0x8D, 0xB0,
+            0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D',
+            0xAE, 0x42, 0x60, 0x82,
+        ];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[0x08, 0x02, 0x00, 0x00, 0x00]);
+        let mut png = Png::from_bytes(Bytes::copy_from_slice(minimal_png)).unwrap();
+        png.chunks_mut()[0] = img_parts::png::PngChunk::new(*b"IHDR", Bytes::from(ihdr));
+        let mut out = Vec::new();
+        png.encoder().write_to(&mut out).unwrap();
+        out
+    }
+
+    fn crafted_webp_vp8x(width: u32, height: u32) -> Vec<u8> {
+        let w_m1 = width.saturating_sub(1);
+        let h_m1 = height.saturating_sub(1);
+        let payload = [
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            (w_m1 & 0xFF) as u8,
+            ((w_m1 >> 8) & 0xFF) as u8,
+            ((w_m1 >> 16) & 0xFF) as u8,
+            (h_m1 & 0xFF) as u8,
+            ((h_m1 >> 8) & 0xFF) as u8,
+            ((h_m1 >> 16) & 0xFF) as u8,
+        ];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"RIFF");
+        raw.extend_from_slice(&(4u32 + 8 + payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(b"WEBP");
+        raw.extend_from_slice(b"VP8X");
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        raw
+    }
+
+    fn crafted_webp_vp8(width: u16, height: u16) -> Vec<u8> {
+        let mut payload = vec![0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A];
+        payload.extend_from_slice(&(width & 0x3FFF).to_le_bytes());
+        payload.extend_from_slice(&(height & 0x3FFF).to_le_bytes());
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"RIFF");
+        raw.extend_from_slice(&(4u32 + 8 + payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(b"WEBP");
+        raw.extend_from_slice(b"VP8 ");
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        raw
+    }
+
+    fn crafted_webp_vp8l(width: u32, height: u32) -> Vec<u8> {
+        let bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14);
+        let mut payload = vec![0x2F];
+        payload.extend_from_slice(&bits.to_le_bytes());
+        let padded_len = payload.len() + (payload.len() & 1);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"RIFF");
+        raw.extend_from_slice(&(4u32 + 8 + padded_len as u32).to_le_bytes());
+        raw.extend_from_slice(b"WEBP");
+        raw.extend_from_slice(b"VP8L");
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        if payload.len() & 1 == 1 {
+            raw.push(0x00);
+        }
+        raw
+    }
+
+    #[test]
+    fn med_04_100mp_pixel_cap_rejects_decompression_bombs_across_jpeg_png_and_webp() {
+        // JPEG: exact 100 MP (10000 x 10000) passes; 10001 x 10000 (SOF0 & SOF2) and 0x10 fail!
+        let ok_jpg = crafted_jpeg(0xC0, 10_000, 10_000);
+        assert!(strip_image_metadata_strict(&ok_jpg, "image/jpeg", "t-jpg-ok").is_ok());
+
+        for (marker, w, h) in [
+            (0xC0, 10_001, 10_000),
+            (0xC2, 20_000, 10_000),
+            (0xC0, 0, 100),
+            (0xC2, 100, 0),
+        ] {
+            let bomb = crafted_jpeg(marker, w, h);
+            assert_eq!(
+                strip_image_metadata_strict(&bomb, "image/jpeg", "t-jpg-bomb")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ModerationScanQuarantined
+            );
+            assert_eq!(
+                assert_image_metadata_clean(&bomb, "image/jpeg", "t-jpg-bomb-clean")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ModerationScanQuarantined
+            );
+        }
+
+        // PNG: 10000 x 10000 passes; 10001 x 10000 and 0x10 fail!
+        assert!(strip_image_metadata_strict(
+            &crafted_png(10_000, 10_000),
+            "image/png",
+            "t-png-ok"
+        )
+        .is_ok());
+        for (w, h) in [(10_001, 10_000), (65_535, 65_535), (0, 100), (100, 0)] {
+            let bomb = crafted_png(w, h);
+            assert_eq!(
+                strip_image_metadata_strict(&bomb, "image/png", "t-png-bomb")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ModerationScanQuarantined
+            );
+        }
+
+        // WebP: VP8X, VP8, VP8L > 100 MP fail closed; valid <= 100 MP pass!
+        assert!(strip_image_metadata_strict(
+            &crafted_webp_vp8x(10_000, 10_000),
+            "image/webp",
+            "t-vp8x-ok"
+        )
+        .is_ok());
+        assert_eq!(
+            strip_image_metadata_strict(
+                &crafted_webp_vp8x(10_001, 10_000),
+                "image/webp",
+                "t-vp8x-bomb"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ModerationScanQuarantined
+        );
+        assert_eq!(
+            strip_image_metadata_strict(
+                &crafted_webp_vp8(12_000, 10_000),
+                "image/webp",
+                "t-vp8-bomb"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ModerationScanQuarantined
+        );
+        assert_eq!(
+            strip_image_metadata_strict(
+                &crafted_webp_vp8l(12_000, 10_000),
+                "image/webp",
+                "t-vp8l-bomb"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ModerationScanQuarantined
+        );
+    }
 }

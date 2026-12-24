@@ -21,6 +21,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 
@@ -29,12 +30,16 @@ import '../widgets/stift_icon.dart';
 /// Returns `({int amountSats, String comment})` when confirmed, or `null` when dismissed.
 Future<({int amountSats, String comment})?> showNip57ZapSheet({
   required BuildContext context,
+  AppRuntimeFacade? facade,
   required HomeSnapshot snapshot,
   required String recipientName,
   String? recipientInitials,
   String? recipientPictureUrl,
   Uint8List? recipientPictureBytes,
   String? allowedBlossomOriginUrl,
+  bool isInternational = false,
+  bool showInternationalImages = false,
+  Set<String> privateCommunityHosts = const <String>{},
   String? targetPreview,
   String? channelScope,
   bool? isRestrictedPrivateChannel,
@@ -44,12 +49,16 @@ Future<({int amountSats, String comment})?> showNip57ZapSheet({
     context: context,
     builder: (BuildContext sheetContext) {
       return Nip57ZapSheet(
+        facade: facade,
         snapshot: snapshot,
         recipientName: recipientName,
         recipientInitials: recipientInitials,
         recipientPictureUrl: recipientPictureUrl,
         recipientPictureBytes: recipientPictureBytes,
         allowedBlossomOriginUrl: allowedBlossomOriginUrl,
+        isInternational: isInternational,
+        showInternationalImages: showInternationalImages,
+        privateCommunityHosts: privateCommunityHosts,
         targetPreview: targetPreview,
         channelScope: channelScope,
         isRestrictedPrivateChannel: isRestrictedPrivateChannel,
@@ -62,24 +71,32 @@ Future<({int amountSats, String comment})?> showNip57ZapSheet({
 class Nip57ZapSheet extends StatefulWidget {
   const Nip57ZapSheet({
     super.key,
+    this.facade,
     required this.snapshot,
     required this.recipientName,
     this.recipientInitials,
     this.recipientPictureUrl,
     this.recipientPictureBytes,
     this.allowedBlossomOriginUrl,
+    this.isInternational = false,
+    this.showInternationalImages = false,
+    this.privateCommunityHosts = const <String>{},
     this.targetPreview,
     this.channelScope,
     this.isRestrictedPrivateChannel,
     this.initialAmountSats = 21,
   });
 
+  final AppRuntimeFacade? facade;
   final HomeSnapshot snapshot;
   final String recipientName;
   final String? recipientInitials;
   final String? recipientPictureUrl;
   final Uint8List? recipientPictureBytes;
   final String? allowedBlossomOriginUrl;
+  final bool isInternational;
+  final bool showInternationalImages;
+  final Set<String> privateCommunityHosts;
   final String? targetPreview;
   final String? channelScope;
   final bool? isRestrictedPrivateChannel;
@@ -198,31 +215,25 @@ class _Nip57ZapSheetState extends State<Nip57ZapSheet> {
       ),
     );
 
-    final String? pinnedPictureUrl =
-        AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
-      widget.recipientPictureUrl,
-      allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+    final Widget content = KijijiBlossomImage(
+      facade: widget.facade,
+      imageUrl: widget.recipientPictureUrl,
+      localBytes: widget.recipientPictureBytes,
+      allowedBlossomOriginUrl:
+          widget.allowedBlossomOriginUrl ??
+          widget.facade?.activeBlossomOriginUrl,
+      isInternational: widget.isInternational,
+      showInternationalImages:
+          widget.showInternationalImages ||
+          (widget.facade?.showInternationalImages ?? false),
+      privateCommunityHosts: widget.privateCommunityHosts.isNotEmpty
+          ? widget.privateCommunityHosts
+          : (widget.facade?.privateCommunityHosts ?? const <String>{}),
+      width: 40,
+      height: 40,
+      fit: BoxFit.cover,
+      fallbackBuilder: (_) => fallback,
     );
-    Widget content = fallback;
-    if (widget.recipientPictureBytes != null &&
-        widget.recipientPictureBytes!.isNotEmpty) {
-      content = Image.memory(
-        widget.recipientPictureBytes!,
-        width: 40,
-        height: 40,
-        fit: BoxFit.cover,
-        gaplessPlayback: true,
-        errorBuilder: (_, __, ___) => fallback,
-      );
-    } else if (pinnedPictureUrl != null) {
-      content = Image.network(
-        pinnedPictureUrl,
-        width: 40,
-        height: 40,
-        fit: BoxFit.cover,
-        errorBuilder: (_, __, ___) => fallback,
-      );
-    }
 
     return Container(
       width: 40,

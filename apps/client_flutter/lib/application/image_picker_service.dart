@@ -27,6 +27,10 @@ import 'image_picker_stub.dart'
 /// Maximum accepted final sanitized/compressed image size (2 MiB).
 const int maxProfileImageBytes = 2 * 1024 * 1024;
 
+/// Maximum accepted remote Class `B-1` Blossom image fetch size (5 MiB),
+/// matching Rust/relay `MEDIA_IMAGE_MAX_BYTES` (`CR-A-C1`).
+const int maxBlossomFetchImageBytes = 5 * 1024 * 1024;
+
 /// Maximum raw file size accepted before client-side downscale/compression (15 MiB).
 /// Matches Android `MediaPickerBridge.kt` (`MAX_RAW_READ_BYTES = 15 * 1024 * 1024`).
 const int maxRawUploadImageBytes = 15 * 1024 * 1024;
@@ -153,43 +157,87 @@ bool areImageDimensionsWithinSafeLimits(int width, int height) {
   if (riffPayloadSize < 4 || riffPayloadSize > bytes.length - 8) {
     return null;
   }
-  final String fourCc = String.fromCharCodes(
-    Uint8List.sublistView(bytes, 12, 16),
-  );
-  final int chunkSize = view.getUint32(16, Endian.little);
+  final int endLimit = 8 + riffPayloadSize;
+  int offset = 12;
+  int chunksVisited = 0;
 
-  if (fourCc == 'VP8X') {
-    if (chunkSize != 10 || bytes.length < 30) return null;
-    final int width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
-    final int height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
-    if (width <= 0 || height <= 0) return null;
-    return (width: width, height: height);
-  }
-
-  if (fourCc == 'VP8L') {
-    if (chunkSize < 5 || bytes.length < 25) return null;
-    // RFC 9649 §3 lossless signature byte MUST be 0x2F.
-    if (bytes[20] != 0x2F) return null;
-    final int bits = view.getUint32(21, Endian.little);
-    final int width = 1 + (bits & 0x3FFF);
-    final int height = 1 + ((bits >> 14) & 0x3FFF);
-    if (width <= 0 || height <= 0) return null;
-    return (width: width, height: height);
-  }
-
-  if (fourCc == 'VP8 ') {
-    if (chunkSize < 10 || bytes.length < 30) return null;
-    // RFC 6386 §9.1: keyframe bit (bit 0) MUST be 0 and start code MUST be 9D 01 2A.
-    if ((bytes[20] & 0x01) != 0 ||
-        bytes[23] != 0x9D ||
-        bytes[24] != 0x01 ||
-        bytes[25] != 0x2A) {
+  while (offset < endLimit) {
+    if (++chunksVisited > 1024 || offset + 8 > endLimit) {
       return null;
     }
-    final int width = (bytes[26] | (bytes[27] << 8)) & 0x3FFF;
-    final int height = (bytes[28] | (bytes[29] << 8)) & 0x3FFF;
-    if (width <= 0 || height <= 0) return null;
-    return (width: width, height: height);
+    final String fourCc = String.fromCharCodes(
+      Uint8List.sublistView(bytes, offset, offset + 4),
+    );
+    final int chunkSize = view.getUint32(offset + 4, Endian.little);
+    final int remaining = endLimit - offset - 8;
+    if (chunkSize < 0 || chunkSize > remaining) {
+      return null;
+    }
+    final int payloadStart = offset + 8;
+
+    if (fourCc == 'VP8X') {
+      if (chunkSize != 10 || payloadStart + 10 > endLimit) return null;
+      final int width = 1 +
+          (bytes[payloadStart + 4] |
+              (bytes[payloadStart + 5] << 8) |
+              (bytes[payloadStart + 6] << 16));
+      final int height = 1 +
+          (bytes[payloadStart + 7] |
+              (bytes[payloadStart + 8] << 8) |
+              (bytes[payloadStart + 9] << 16));
+      if (width <= 0 || height <= 0) return null;
+      return (width: width, height: height);
+    }
+
+    if (fourCc == 'VP8L') {
+      if (chunkSize < 5 || payloadStart + 5 > endLimit) return null;
+      // RFC 9649 §3 lossless signature byte MUST be 0x2F.
+      if (bytes[payloadStart] != 0x2F) return null;
+      final int bits = view.getUint32(payloadStart + 1, Endian.little);
+      final int width = 1 + (bits & 0x3FFF);
+      final int height = 1 + ((bits >> 14) & 0x3FFF);
+      if (width <= 0 || height <= 0) return null;
+      return (width: width, height: height);
+    }
+
+    if (fourCc == 'VP8 ') {
+      if (chunkSize < 10 || payloadStart + 10 > endLimit) return null;
+      // RFC 6386 §9.1: keyframe bit (bit 0) MUST be 0 and start code MUST be 9D 01 2A.
+      if ((bytes[payloadStart] & 0x01) != 0 ||
+          bytes[payloadStart + 3] != 0x9D ||
+          bytes[payloadStart + 4] != 0x01 ||
+          bytes[payloadStart + 5] != 0x2A) {
+        return null;
+      }
+      final int width =
+          (bytes[payloadStart + 6] | (bytes[payloadStart + 7] << 8)) & 0x3FFF;
+      final int height =
+          (bytes[payloadStart + 8] | (bytes[payloadStart + 9] << 8)) & 0x3FFF;
+      if (width <= 0 || height <= 0) return null;
+      return (width: width, height: height);
+    }
+
+    if (fourCc == 'ANMF') {
+      // RFC 9649 §2.7.1.2: ANMF frame header is 16 bytes; width-1 at [6..8], height-1 at [9..11].
+      if (chunkSize < 16 || payloadStart + 16 > endLimit) return null;
+      final int width = 1 +
+          (bytes[payloadStart + 6] |
+              (bytes[payloadStart + 7] << 8) |
+              (bytes[payloadStart + 8] << 16));
+      final int height = 1 +
+          (bytes[payloadStart + 9] |
+              (bytes[payloadStart + 10] << 8) |
+              (bytes[payloadStart + 11] << 16));
+      if (width <= 0 || height <= 0) return null;
+      return (width: width, height: height);
+    }
+
+    // Strictly monotonic advance (`>= 8` bytes per chunk) skips leading ICCP/EXIF/XMP chunks safely.
+    final int pad = chunkSize.isOdd ? 1 : 0;
+    if (pad > remaining - chunkSize) {
+      return null;
+    }
+    offset += 8 + chunkSize + pad;
   }
 
   return null;
@@ -263,6 +311,15 @@ class ImageValidationException extends FormatException {
   final String errorCode;
 }
 
+/// Fail-closed device/platform photo-picker error thrown by platform picker bridges.
+///
+/// Extends [ImageValidationException] (and therefore [FormatException]) so both
+/// `on ImagePickerException` and existing `on ImageValidationException` handlers
+/// receive calm, human-readable copy and [errorCode] without silently returning `null`.
+class ImagePickerException extends ImageValidationException {
+  const ImagePickerException(super.errorCode, super.message);
+}
+
 /// Cross-platform profile/cover photo picker with deterministic offline test hook.
 class ProfileImagePicker {
   const ProfileImagePicker._();
@@ -299,26 +356,44 @@ class ProfileImagePicker {
 Future<PickedProfileImage?> pickImageFromDevice() =>
     ProfileImagePicker.pickImage();
 
-/// Validates magic bytes + size ceiling (<= 2 MiB) and strips EXIF/IPTC/XMP/comment metadata.
+/// Validates magic bytes + size ceiling (<= [maxBytes], default 2 MiB; 5 MiB for
+/// Class `B-1` fetches per `CR-A-C1`) + fail-closed 100 MP decompression-bomb
+/// dimension cap (`MED-04`, `SEC-SA-03`) and strips EXIF/IPTC/XMP/comment metadata.
 ///
 /// Fails closed with [ImageValidationException] for empty, oversized, malformed,
-/// or disallowed formats (SVG, HTML, GIF, PDF, text, unknown binary).
-PickedProfileImage sanitizePickedImageBytes(Uint8List rawBytes) {
+/// unverifiable-dimension, or disallowed formats (SVG, HTML, GIF, PDF, text, unknown binary).
+PickedProfileImage sanitizePickedImageBytes(
+  Uint8List rawBytes, {
+  int maxBytes = maxProfileImageBytes,
+}) {
   if (rawBytes.isEmpty) {
     throw const ImageValidationException(
       'IMAGE_EMPTY',
       'That photo file is empty. Please choose a different image.',
     );
   }
-  if (rawBytes.length > maxProfileImageBytes) {
+  final int effectiveMaxBytes = maxBytes <= 0 ? maxProfileImageBytes : maxBytes;
+  if (rawBytes.length > effectiveMaxBytes) {
     throw const ImageValidationException(
       'IMAGE_TOO_LARGE',
       'Photo is too large. Please choose a JPEG, PNG, or WebP image under 2 MB.',
     );
   }
 
+  // Fail-fast on verifiable pre-strip decompression bombs (> 16384px edge or > 100 MP).
+  final ({int width, int height})? preDims =
+      extractImageDimensionsFromHeader(rawBytes);
+  if (preDims != null &&
+      !areImageDimensionsWithinSafeLimits(preDims.width, preDims.height)) {
+    throw const ImageValidationException(
+      'IMAGE_TOO_LARGE',
+      'That photo is too large to open safely. Please choose a smaller photo.',
+    );
+  }
+
   if (_isJpeg(rawBytes)) {
     final Uint8List stripped = _stripJpegMetadata(rawBytes);
+    _assertImageHeaderDimensionsWithinCap(stripped);
     return PickedProfileImage(
       bytes: stripped,
       mimeType: 'image/jpeg',
@@ -328,6 +403,7 @@ PickedProfileImage sanitizePickedImageBytes(Uint8List rawBytes) {
 
   if (_isPng(rawBytes)) {
     final Uint8List stripped = _stripPngMetadata(rawBytes);
+    _assertImageHeaderDimensionsWithinCap(stripped);
     return PickedProfileImage(
       bytes: stripped,
       mimeType: 'image/png',
@@ -337,6 +413,7 @@ PickedProfileImage sanitizePickedImageBytes(Uint8List rawBytes) {
 
   if (_isWebp(rawBytes)) {
     final Uint8List stripped = _stripWebpMetadata(rawBytes);
+    _assertImageHeaderDimensionsWithinCap(stripped);
     return PickedProfileImage(
       bytes: stripped,
       mimeType: 'image/webp',
@@ -350,10 +427,30 @@ PickedProfileImage sanitizePickedImageBytes(Uint8List rawBytes) {
   );
 }
 
+void _assertImageHeaderDimensionsWithinCap(Uint8List bytes) {
+  final ({int width, int height})? dims =
+      extractImageDimensionsFromHeader(bytes);
+  if (dims == null) {
+    throw const ImageValidationException(
+      'IMAGE_INVALID_FORMAT',
+      'Unable to verify image dimensions safely.',
+    );
+  }
+  if (!areImageDimensionsWithinSafeLimits(dims.width, dims.height)) {
+    throw const ImageValidationException(
+      'IMAGE_TOO_LARGE',
+      'That photo is too large to open safely. Please choose a smaller photo.',
+    );
+  }
+}
+
 /// Non-throwing wrapper returning `null` if [rawBytes] fails validation.
-PickedProfileImage? trySanitizePickedImageBytes(Uint8List rawBytes) {
+PickedProfileImage? trySanitizePickedImageBytes(
+  Uint8List rawBytes, {
+  int maxBytes = maxProfileImageBytes,
+}) {
   try {
-    return sanitizePickedImageBytes(rawBytes);
+    return sanitizePickedImageBytes(rawBytes, maxBytes: maxBytes);
   } on FormatException {
     return null;
   }

@@ -134,7 +134,7 @@ use townsquare_chat::{
 use workshop_settings::{UpdateSettingsPreferencesParams, WorkshopRuntimeState};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -781,6 +781,10 @@ pub enum RuntimeCommand {
         #[serde(default)]
         banner_url: Option<String>,
         #[serde(default)]
+        clear_picture: bool,
+        #[serde(default)]
+        clear_banner: bool,
+        #[serde(default)]
         website: Option<String>,
         #[serde(default)]
         neighborhood_label: Option<String>,
@@ -1033,6 +1037,8 @@ pub enum RuntimeCommand {
     ResetDeviceToOnboarding {
         confirm_backup_acknowledged: bool,
         confirm_wipe_phrase: String,
+        #[serde(default)]
+        spend_pin: Option<RedactedPin>,
     },
     BuildSafeDiagnostics {
         #[serde(default)]
@@ -1287,9 +1293,16 @@ impl fmt::Debug for RuntimeCommand {
                 .debug_struct("DeleteMarketListing")
                 .field("listing_id", &"<REDACTED_LISTING_FIELD>")
                 .finish(),
-            Self::PublishProfileMetadata { slot, .. } => f
+            Self::PublishProfileMetadata {
+                slot,
+                clear_picture,
+                clear_banner,
+                ..
+            } => f
                 .debug_struct("PublishProfileMetadata")
                 .field("slot", slot)
+                .field("clear_picture", clear_picture)
+                .field("clear_banner", clear_banner)
                 .field("profile", &"<REDACTED_PROFILE_METADATA>")
                 .finish(),
             Self::JoinCommunityWithInvite { .. } => f
@@ -1577,11 +1590,13 @@ impl fmt::Debug for RuntimeCommand {
             Self::LeaveActiveCommunity => f.write_str("LeaveActiveCommunity"),
             Self::ResetDeviceToOnboarding {
                 confirm_backup_acknowledged,
+                spend_pin,
                 ..
             } => f
                 .debug_struct("ResetDeviceToOnboarding")
                 .field("confirm_backup_acknowledged", confirm_backup_acknowledged)
                 .field("confirm_wipe_phrase", &"<REDACTED_CONFIRM>")
+                .field("has_spend_pin", &spend_pin.is_some())
                 .finish(),
             Self::BuildSafeDiagnostics {
                 app_version,
@@ -2153,6 +2168,9 @@ pub struct AppRuntime {
     network: Arc<dyn LiveNetworkTransport>,
     outbox: Mutex<OutboxStore>,
     sync_cursors: Mutex<PersistedSyncCursors>,
+    /// Volatile session-only set of relay URLs already hydrated in RAM during the current session (`C1`).
+    /// Cleared on cold restart, `wipe_all_volatile_state`, and (for private relays) on community switch/leave/CLOSED!
+    hydrated_relays_this_session: Mutex<HashSet<String>>,
     public_relays: Mutex<PersistedPublicRelays>,
     sync_tracker: Mutex<SyncRuntimeTracker>,
     lnurl_client: Arc<dyn LnurlHttpClientPort>,
@@ -2288,6 +2306,7 @@ impl AppRuntime {
             network,
             outbox: Mutex::new(OutboxStore::new()),
             sync_cursors: Mutex::new(PersistedSyncCursors::default()),
+            hydrated_relays_this_session: Mutex::new(HashSet::new()),
             public_relays: Mutex::new(PersistedPublicRelays::default()),
             sync_tracker: Mutex::new(SyncRuntimeTracker::default()),
             lnurl_client,
@@ -2309,6 +2328,12 @@ impl AppRuntime {
             entropy,
             rate_fetched_at_unix,
         }
+    }
+
+    /// Returns whether live network transport is enabled on this runtime instance.
+    #[must_use]
+    pub fn is_live_network_enabled(&self) -> bool {
+        self.network.is_live_enabled()
     }
 
     fn default_communities_state(&self) -> CommunityRegistryState {
@@ -2573,6 +2598,11 @@ impl AppRuntime {
         self.wipe_market_listings();
         self.reset_community_scoped_townsquare_and_chat_state();
         self.reset_workshop_state();
+        // C1: Force full history hydration on next community sync whenever private RAM feed was purged!
+        let public_urls = self.query_public_relays();
+        if let Ok(mut hyd) = self.hydrated_relays_this_session.lock() {
+            hyd.retain(|url| public_urls.iter().any(|p| p == url));
+        }
     }
 
     fn persist_outbox_state_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
@@ -3205,6 +3235,63 @@ impl AppRuntime {
         guard.as_ref().map(Arc::clone)
     }
 
+    /// Atomically wipes all 4 encrypted SQLite namespaces (or volatile `NS_APP_STATE`), swaps
+    /// `self.persistence` back to `VolatilePersistenceStore`, drops the `SqlitePersistenceStore`
+    /// handle (synchronously joining its SQLite worker thread and closing all DB file descriptors),
+    /// clears `storage_configured` + `storage_root_dir`, and returns the detached `storage_root_dir`
+    /// for recursive subdirectory purge (`SEC-SA-01`, `HIGH-04`).
+    pub(crate) fn wipe_and_release_storage_for_device_reset(
+        &self,
+        trace_id: &str,
+    ) -> Result<Option<PathBuf>, DomainError> {
+        let _op_guard = self.storage_op_lock.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })?;
+
+        let detached_store = {
+            let mut v_write = self
+                .vault_store
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            v_write.take()
+        };
+        let prev_persistence = {
+            let mut p_write = self
+                .persistence
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(
+                &mut *p_write,
+                Arc::new(VolatilePersistenceStore::default()) as Arc<dyn LocalPersistencePort>,
+            )
+        };
+        let detached_root = {
+            let mut r_write = self
+                .storage_root_dir
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            r_write.take()
+        };
+        self.storage_configured.store(false, Ordering::SeqCst);
+
+        let wipe_res = if let Some(store) = detached_store {
+            let res = store.wipe_all_namespaces_for_device_reset(trace_id);
+            // Drop both `prev_persistence` (which holds an Arc clone to `store`) and `store`
+            // synchronously before returning so `SqlitePersistenceStore::drop` joins the worker
+            // thread and releases every file descriptor on `kijiji_vault.db` + `-wal`/`-shm`!
+            drop(prev_persistence);
+            drop(store);
+            res
+        } else {
+            let _ = prev_persistence.wipe_namespace(NS_APP_STATE);
+            drop(prev_persistence);
+            Ok(())
+        };
+
+        wipe_res?;
+        Ok(detached_root)
+    }
+
     /// Returns `true` if `ConfigureNativeStorage` has installed an encrypted local SQLite store.
     #[must_use]
     pub fn is_native_storage_configured(&self) -> bool {
@@ -3809,6 +3896,13 @@ impl AppRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cur.cursors_by_relay.clear();
+        }
+        {
+            let mut hyd = self
+                .hydrated_relays_this_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hyd.clear();
         }
         {
             let mut pub_r = self
@@ -4799,16 +4893,22 @@ impl AppRuntime {
     }
 
     /// Returns volatile NIP-17 private DMs in chronological order (`pca_runtime_query_private_dms_json`),
-    /// explicitly populating `peer_pubkey` and `is_outgoing` against loaded Personal/Shop pubkeys (`CR Blocking #1`).
+    /// explicitly populating `peer_pubkey` and `is_outgoing` against loaded Personal/Shop pubkeys
+    /// (`CR Blocking #1`) and excluding muted senders/peers (`SEC-SA-05` / `LOW-02`).
     #[must_use]
     pub fn query_private_dms(&self) -> Vec<PrivateDmRecordDto> {
         let own_personal = self.security.loaded_vault_pubkey("query-dms").ok();
         let own_shop = self.security.loaded_shop_vault_pubkey();
+        let muted_pubkeys = self
+            .townsquare_chat
+            .lock()
+            .map(|g| g.muted_pubkeys.clone())
+            .unwrap_or_default();
         self.private_dms
             .lock()
             .map(|g| {
                 g.iter()
-                    .map(|raw| {
+                    .filter_map(|raw| {
                         let mut dm = raw.clone();
                         let is_out = own_personal.as_deref() == Some(dm.sender_pubkey.as_str())
                             || own_shop.as_deref() == Some(dm.sender_pubkey.as_str());
@@ -4818,7 +4918,12 @@ impl AppRuntime {
                         } else {
                             dm.sender_pubkey.clone()
                         };
-                        dm
+                        if muted_pubkeys.contains(&dm.sender_pubkey)
+                            || muted_pubkeys.contains(&dm.peer_pubkey)
+                        {
+                            return None;
+                        }
+                        Some(dm)
                     })
                     .collect()
             })
@@ -5479,6 +5584,8 @@ impl AppRuntime {
                 mut about,
                 mut picture_url,
                 mut banner_url,
+                clear_picture,
+                clear_banner,
                 mut website,
                 mut neighborhood_label,
                 linked_shop_pubkey,
@@ -5490,6 +5597,8 @@ impl AppRuntime {
                     &about,
                     picture_url.as_deref(),
                     banner_url.as_deref(),
+                    clear_picture,
+                    clear_banner,
                     website.as_deref(),
                     neighborhood_label.as_deref(),
                     linked_shop_pubkey.as_deref(),
@@ -5884,13 +5993,18 @@ impl AppRuntime {
             RuntimeCommand::ResetDeviceToOnboarding {
                 confirm_backup_acknowledged,
                 mut confirm_wipe_phrase,
+                mut spend_pin,
             } => {
                 let outcome = self.reset_device_to_onboarding_inner(
                     confirm_backup_acknowledged,
                     &confirm_wipe_phrase,
+                    spend_pin.as_ref().map(RedactedPin::as_str),
                     trace_id,
                 );
                 confirm_wipe_phrase.zeroize();
+                if let Some(ref mut pin) = spend_pin {
+                    pin.zeroize();
+                }
                 outcome
             }
             RuntimeCommand::BuildSafeDiagnostics {
@@ -6723,6 +6837,8 @@ impl AppRuntime {
         about: &str,
         picture_url: Option<&str>,
         banner_url: Option<&str>,
+        clear_picture: bool,
+        clear_banner: bool,
         website: Option<&str>,
         neighborhood_label: Option<&str>,
         linked_shop_pubkey: Option<&str>,
@@ -6735,6 +6851,48 @@ impl AppRuntime {
             .lock()
             .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
             .active();
+
+        // C3 #2/#5: Preserve existing profile `picture` / `banner` on Name/Bio saves unless
+        // explicitly replaced with a new URL or explicitly cleared via `clear_picture`/`clear_banner`!
+        let (existing_picture, existing_banner) = self
+            .profiles
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .by_slot
+            .get(&slot)
+            .map(|(m, _)| (m.picture.clone(), m.banner.clone()))
+            .unwrap_or((None, None));
+        let active_blossom_host = (!active_comm.blossom_url.is_empty())
+            .then(|| validate_public_https_url(&active_comm.blossom_url, trace_id).ok().map(|(h, _)| h))
+            .flatten();
+        let preserve_if_compatible = |existing: Option<String>| -> Option<String> {
+            let url = existing?;
+            match active_blossom_host.as_deref() {
+                Some(blossom_host) => validate_public_https_url(&url, trace_id)
+                    .ok()
+                    .filter(|(h, _)| h == blossom_host)
+                    .map(|_| url),
+                None => Some(url),
+            }
+        };
+        let resolved_picture = if clear_picture {
+            None
+        } else {
+            picture_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| preserve_if_compatible(existing_picture))
+        };
+        let resolved_banner = if clear_banner {
+            None
+        } else {
+            banner_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| preserve_if_compatible(existing_banner))
+        };
 
         let bound = self.wallet_for_slot(slot).bound_address(slot);
         let (name, lud16, nip05) = match bound {
@@ -6764,14 +6922,8 @@ impl AppRuntime {
             name,
             display_name: display_name.trim().to_string(),
             about: about.to_string(),
-            picture: picture_url
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            banner: banner_url
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
+            picture: resolved_picture,
+            banner: resolved_banner,
             lud16,
             nip05,
             website: website
@@ -8026,11 +8178,22 @@ impl AppRuntime {
             }
             comm_err = Some(err);
         } else {
-            let since_comm = self
-                .sync_cursors
+            // C1: Pass `since = None` on the first sync after cold restart / lock-wipe when
+            // volatile RAM feed is empty; only pass persisted `sync_cursors[url]` on subsequent
+            // incremental syncs within the same session!
+            let comm_hydrated = self
+                .hydrated_relays_this_session
                 .lock()
-                .ok()
-                .and_then(|g| g.cursors_by_relay.get(&active_comm.relay_url).copied());
+                .map(|g| g.contains(&active_comm.relay_url))
+                .unwrap_or(false);
+            let since_comm = if comm_hydrated {
+                self.sync_cursors
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.cursors_by_relay.get(&active_comm.relay_url).copied())
+            } else {
+                None
+            };
 
             let cancel_rx = self.cancel_tx.subscribe();
             let net = Arc::clone(&self.network);
@@ -8122,11 +8285,19 @@ impl AppRuntime {
             attempted_public_relays = !pub_relays.is_empty();
             for pub_url in pub_relays {
                 self.ensure_epoch_unchanged(epoch, trace_id)?;
-                let pub_since = self
-                    .sync_cursors
+                let pub_hydrated = self
+                    .hydrated_relays_this_session
                     .lock()
-                    .ok()
-                    .and_then(|g| g.cursors_by_relay.get(&pub_url).copied());
+                    .map(|g| g.contains(&pub_url))
+                    .unwrap_or(false);
+                let pub_since = if pub_hydrated {
+                    self.sync_cursors
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.cursors_by_relay.get(&pub_url).copied())
+                } else {
+                    None
+                };
                 let c_rx = self.cancel_tx.subscribe();
                 let n = Arc::clone(&self.network);
                 let p_url = pub_url.clone();
@@ -8180,8 +8351,11 @@ impl AppRuntime {
             if let Ok(mut cur_guard) = self.sync_cursors.lock() {
                 let current = cur_guard.cursors_by_relay.get(&pub_url).copied();
                 if let Some(next_since) = compute_clamped_next_cursor(current, &p_ts, now_unix) {
-                    cur_guard.cursors_by_relay.insert(pub_url, next_since);
+                    cur_guard.cursors_by_relay.insert(pub_url.clone(), next_since);
                 }
+            }
+            if let Ok(mut hyd) = self.hydrated_relays_this_session.lock() {
+                hyd.insert(pub_url);
             }
         }
 
@@ -8200,6 +8374,9 @@ impl AppRuntime {
                                 .cursors_by_relay
                                 .insert(active_comm.relay_url.clone(), next_since);
                         }
+                    }
+                    if let Ok(mut hyd) = self.hydrated_relays_this_session.lock() {
+                        hyd.insert(active_comm.relay_url.clone());
                     }
                 }
                 if let Ok(mut tr) = self.sync_tracker.lock() {
@@ -9010,16 +9187,18 @@ impl AppRuntime {
                 .lock()
                 .map(|g| g.synced_by_pubkey.clone())
                 .unwrap_or_default();
-            let last_read_by_thread = self
+            let (last_read_by_thread, muted_pubkeys) = self
                 .townsquare_chat
                 .lock()
-                .map(|g| g.chat_last_read_unix.clone())
+                .map(|g| (g.chat_last_read_unix.clone(), g.muted_pubkeys.clone()))
                 .unwrap_or_default();
 
             let mut count: u32 = 0;
             let mut by_sender: BTreeMap<String, UnreadDmSenderSummaryDto> = BTreeMap::new();
             for dm in dms {
-                if own_personal_pk.as_deref() == Some(dm.sender_pubkey.as_str()) {
+                if own_personal_pk.as_deref() == Some(dm.sender_pubkey.as_str())
+                    || muted_pubkeys.contains(&dm.sender_pubkey)
+                {
                     continue;
                 }
                 let last_read = last_read_by_thread
@@ -9479,6 +9658,19 @@ impl AppRuntime {
             return serde_json::to_string(&payload).map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             });
+        }
+
+        // CRIT-01 (Fund-Safety): NEVER fall back to unspendable synthetic `bc1q...` / `spark1...`
+        // burn addresses when live networking is enabled and no live Spark node is connected!
+        if self.is_live_network_enabled() {
+            return Err(DomainError::new(
+                ErrorCode::WalletSspUnreachable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail(
+                "live Bitcoin wallet node is not connected; refusing unowned receive address",
+            ));
         }
 
         let address = self
@@ -11908,6 +12100,8 @@ mod tests {
                 about: "Local neighbor".to_string(),
                 picture_url: None,
                 banner_url: None,
+                clear_picture: false,
+                clear_banner: false,
                 website: None,
                 neighborhood_label: Some("Local Hub".to_string()),
                 linked_shop_pubkey: None,
@@ -11983,6 +12177,8 @@ mod tests {
                 about: "Fresh produce".to_string(),
                 picture_url: None,
                 banner_url: None,
+                clear_picture: false,
+                clear_banner: false,
                 website: None,
                 neighborhood_label: None,
                 linked_shop_pubkey: None,
@@ -12315,6 +12511,8 @@ mod tests {
                     about: "Onboarding before joining a community".to_string(),
                     picture_url: None,
                     banner_url: None,
+                    clear_picture: false,
+                    clear_banner: false,
                     website: None,
                     neighborhood_label: None,
                     linked_shop_pubkey: None,
@@ -13067,6 +13265,8 @@ mod tests {
                     about: "Local bio".to_string(),
                     picture_url: Some(own_blossom_pic.clone()),
                     banner_url: None,
+                    clear_picture: false,
+                    clear_banner: false,
                     website: None,
                     neighborhood_label: Some("Market Square".to_string()),
                     linked_shop_pubkey: None,
@@ -15605,5 +15805,521 @@ mod tests {
         assert!(key.as_str().is_empty());
         assert!(pass.as_str().is_empty());
         assert!(mnemonic.as_str().is_empty());
+    }
+
+    #[test]
+    fn crit_01_live_network_refuses_synthetic_receive_addresses_when_spark_absent() {
+        let clock = Arc::new(VirtualClock::new(1_799_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(91_001));
+        let rt_live = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(MockLiveEnabledTransport {
+                allow_live_join_for_host: None,
+            }));
+        assert!(rt_live.is_live_network_enabled());
+
+        let _p_pk = rt_live
+            .provision_native_account(rng.as_ref(), "112233", "t-crit01-p")
+            .unwrap();
+        let _s_pk = rt_live
+            .provision_shop_account(rng.as_ref(), "445566", "t-crit01-s")
+            .unwrap();
+        let p_words = rt_live
+            .security()
+            .wallet_words_for_backup("t-crit01-pw")
+            .unwrap()
+            .words()
+            .to_vec();
+        rt_live
+            .complete_backup_quiz(
+                [0, 1, 2],
+                [&p_words[0], &p_words[1], &p_words[2]],
+                "t-crit01-pq",
+            )
+            .unwrap();
+        let s_words = rt_live
+            .security()
+            .shop_wallet_words_for_backup("t-crit01-sw")
+            .unwrap()
+            .words()
+            .to_vec();
+        rt_live
+            .complete_shop_backup_quiz(
+                [0, 1, 2],
+                [&s_words[0], &s_words[1], &s_words[2]],
+                "t-crit01-sq",
+            )
+            .unwrap();
+
+        // Both bitcoin_l1 and spark MUST fail closed with WalletSspUnreachable (NEVER return burn addresses!)
+        for slot in [ProfileSlot::Personal, ProfileSlot::Shop] {
+            for rail in ["bitcoin_l1", "spark"] {
+                match rt_live.execute_command(
+                    RuntimeCommand::CreateReceiveAddress {
+                        slot,
+                        rail: rail.to_string(),
+                    },
+                    "t-crit01-deny",
+                ) {
+                    RuntimeCommandResponse::Err { error } => {
+                        assert_eq!(
+                            error.code,
+                            ErrorCode::WalletSspUnreachable,
+                            "expected WalletSspUnreachable for {slot:?}/{rail}"
+                        );
+                        assert!(
+                            error
+                                .safe_detail
+                                .as_deref()
+                                .unwrap_or("")
+                                .contains("refusing unowned receive address"),
+                            "unexpected detail: {:?}",
+                            error.safe_detail
+                        );
+                    }
+                    RuntimeCommandResponse::Ok { message } => {
+                        panic!("CRIT-01 VIOLATION: live runtime returned synthetic address for {slot:?}/{rail}: {message}");
+                    }
+                }
+            }
+        }
+
+        // Offline mock transport still yields deterministic receive addresses for offline dev/tests
+        let rt_offline = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        assert!(!rt_offline.is_live_network_enabled());
+        let _ = rt_offline
+            .provision_native_account(rng.as_ref(), "112233", "t-crit01-off-p")
+            .unwrap();
+        let off_words = rt_offline
+            .security()
+            .wallet_words_for_backup("t-crit01-off-w")
+            .unwrap()
+            .words()
+            .to_vec();
+        rt_offline
+            .complete_backup_quiz(
+                [0, 1, 2],
+                [&off_words[0], &off_words[1], &off_words[2]],
+                "t-crit01-off-q",
+            )
+            .unwrap();
+        assert!(matches!(
+            rt_offline.execute_command(
+                RuntimeCommand::CreateReceiveAddress {
+                    slot: ProfileSlot::Personal,
+                    rail: "bitcoin_l1".to_string(),
+                },
+                "t-crit01-off-ok",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+    }
+
+    #[test]
+    fn c3_profile_metadata_preserves_picture_banner_on_save_and_clears_explicitly() {
+        let clock = Arc::new(VirtualClock::new(1_799_100_000));
+        let rng = Arc::new(SeededDeterministicRng::new(91_002));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let _pk = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-c3-prof")
+            .unwrap();
+
+        let pic_url = format!("{DEFAULT_COMMUNITY_BLOSSOM_URL}/blossom/{}", "a".repeat(64));
+        let ban_url = format!("{DEFAULT_COMMUNITY_BLOSSOM_URL}/blossom/{}", "b".repeat(64));
+
+        // 1. Initial publish sets both picture & banner
+        let cmd1: RuntimeCommand = serde_json::from_value(serde_json::json!({
+            "command": "publish_profile_metadata",
+            "slot": "personal",
+            "display_name": "Amina K.",
+            "about": "Initial bio",
+            "picture_url": pic_url,
+            "banner_url": ban_url,
+        }))
+        .unwrap();
+        let ev1: NostrEventEnvelope = match rt.execute_command(cmd1, "t-c3-1") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok on initial profile save, got {other:?}"),
+        };
+        let meta1: NostrProfileMetadata = serde_json::from_str(&ev1.content).unwrap();
+        assert_eq!(meta1.picture.as_deref(), Some(pic_url.as_str()));
+        assert_eq!(meta1.banner.as_deref(), Some(ban_url.as_str()));
+
+        // 2. Backwards-compatible Name/Bio save omitting picture_url/banner_url & clear_* MUST preserve BOTH!
+        let cmd2: RuntimeCommand = serde_json::from_value(serde_json::json!({
+            "command": "publish_profile_metadata",
+            "slot": "personal",
+            "display_name": "Amina Kamau",
+            "about": "Updated bio without re-uploading photos"
+        }))
+        .unwrap();
+        let ev2: NostrEventEnvelope = match rt.execute_command(cmd2, "t-c3-2") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok on bio save, got {other:?}"),
+        };
+        let meta2: NostrProfileMetadata = serde_json::from_str(&ev2.content).unwrap();
+        assert_eq!(meta2.display_name, "Amina Kamau");
+        assert_eq!(meta2.picture.as_deref(), Some(pic_url.as_str()));
+        assert_eq!(meta2.banner.as_deref(), Some(ban_url.as_str()));
+
+        // 3. Explicit clear_picture=true removes ONLY picture, preserving banner!
+        let cmd3: RuntimeCommand = serde_json::from_value(serde_json::json!({
+            "command": "publish_profile_metadata",
+            "slot": "personal",
+            "display_name": "Amina Kamau",
+            "about": "Removed avatar only",
+            "clear_picture": true
+        }))
+        .unwrap();
+        let ev3: NostrEventEnvelope = match rt.execute_command(cmd3, "t-c3-3") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok on clear_picture, got {other:?}"),
+        };
+        let meta3: NostrProfileMetadata = serde_json::from_str(&ev3.content).unwrap();
+        assert_eq!(meta3.picture, None);
+        assert_eq!(meta3.banner.as_deref(), Some(ban_url.as_str()));
+
+        // 4. Explicit clear_banner=true removes banner cleanly!
+        let cmd4: RuntimeCommand = serde_json::from_value(serde_json::json!({
+            "command": "publish_profile_metadata",
+            "slot": "personal",
+            "display_name": "Amina Kamau",
+            "about": "Removed banner too",
+            "clear_banner": true
+        }))
+        .unwrap();
+        let ev4: NostrEventEnvelope = match rt.execute_command(cmd4, "t-c3-4") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok on clear_banner, got {other:?}"),
+        };
+        let meta4: NostrProfileMetadata = serde_json::from_str(&ev4.content).unwrap();
+        assert_eq!(meta4.picture, None);
+        assert_eq!(meta4.banner, None);
+    }
+
+    #[test]
+    fn low_02_muted_pubkeys_excluded_from_home_unread_dms_replies_and_group_messages() {
+        let now = 1_799_200_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(91_003));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let own_pk = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-low02-prov")
+            .unwrap();
+
+        let muted_vault = SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(91_010),
+            "123456",
+            "t-low02-mv",
+        )
+        .unwrap();
+        let muted_pk = muted_vault.nostr_pubkey_hex64().to_string();
+        let friend_vault = SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(91_011),
+            "123456",
+            "t-low02-fv",
+        )
+        .unwrap();
+        let friend_pk = friend_vault.nostr_pubkey_hex64().to_string();
+
+        // 1. Seed unread incoming DMs from BOTH muted_pk and friend_pk
+        let dummy_env = muted_vault
+            .sign_nostr_event(now, 1059, vec![vec!["-".to_string()]], "x".to_string(), "t-dm-ev")
+            .unwrap();
+        {
+            let mut dms = rt.private_dms.lock().unwrap();
+            dms.push(PrivateDmRecordDto {
+                id: "dm-muted-1".to_string(),
+                sender_pubkey: muted_pk.clone(),
+                recipient_pubkey: own_pk.clone(),
+                peer_pubkey: muted_pk.clone(),
+                is_outgoing: false,
+                content: "Spam from muted sender".to_string(),
+                created_at_unix: now + 10,
+                timestamp_unix: now + 10,
+                protocol: "nip17".to_string(),
+                inner_kind: 14,
+                wrap_kind: 1059,
+                gift_wrap_event: dummy_env.clone(),
+            });
+            dms.push(PrivateDmRecordDto {
+                id: "dm-friend-1".to_string(),
+                sender_pubkey: friend_pk.clone(),
+                recipient_pubkey: own_pk.clone(),
+                peer_pubkey: friend_pk.clone(),
+                is_outgoing: false,
+                content: "Hello from friend".to_string(),
+                created_at_unix: now + 12,
+                timestamp_unix: now + 12,
+                protocol: "nip17".to_string(),
+                inner_kind: 14,
+                wrap_kind: 1059,
+                gift_wrap_event: dummy_env,
+            });
+        }
+
+        // 2. Seed a root post + replies from BOTH muted_pk and friend_pk + group messages in `#general`
+        let root_post_ev: NostrEventEnvelope = match rt.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "publish_townsquare_post",
+                "scope": "local_community",
+                "channel_h": "general",
+                "content": "Community check-in"
+            }))
+            .unwrap(),
+            "t-low02-root",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected root post Ok, got {other:?}"),
+        };
+        let muted_reply = muted_vault
+            .sign_nostr_event(
+                now + 20,
+                1,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), "general".to_string()],
+                    vec!["e".to_string(), root_post_ev.id.clone(), String::new(), "root".to_string()],
+                ],
+                "Muted reply".to_string(),
+                "t-low02-mrep",
+            )
+            .unwrap();
+        let friend_reply = friend_vault
+            .sign_nostr_event(
+                now + 21,
+                1,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), "general".to_string()],
+                    vec!["e".to_string(), root_post_ev.id.clone(), String::new(), "root".to_string()],
+                ],
+                "Friend reply".to_string(),
+                "t-low02-frep",
+            )
+            .unwrap();
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, muted_reply, "t-ing-mrep")
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, friend_reply, "t-ing-frep")
+            .unwrap());
+
+        let created_grp: serde_json::Value = match rt.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "create_chat_group",
+                "name": "Bakers Circle",
+                "kind": "community_nip29",
+                "slug": "group-bakers"
+            }))
+            .unwrap(),
+            "t-low02-mkgrp",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected create_chat_group Ok, got {other:?}"),
+        };
+        let group_id = created_grp["group_id"].as_str().unwrap().to_string();
+
+        // Also create a second group that ONLY receives messages from `muted_pk` (CR-A-03)
+        let created_muted_only_grp: serde_json::Value = match rt.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "create_chat_group",
+                "name": "Quiet Circle",
+                "kind": "community_nip29",
+                "slug": "group-quiet"
+            }))
+            .unwrap(),
+            "t-low02-mkgrp2",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected create_chat_group Ok, got {other:?}"),
+        };
+        let quiet_group_id = created_muted_only_grp["group_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // In `group-bakers`, give `muted_grp` a NEWER timestamp than `friend_grp` to prove
+        // `last_message_preview` / `last_message_at_unix` pick the latest NON-MUTED message!
+        let friend_grp = friend_vault
+            .sign_nostr_event(
+                now + 31,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), group_id.clone()],
+                ],
+                "Friend group message".to_string(),
+                "t-low02-fgrp",
+            )
+            .unwrap();
+        let muted_grp = muted_vault
+            .sign_nostr_event(
+                now + 35,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), group_id.clone()],
+                ],
+                "Muted group message MUST NOT LEAK".to_string(),
+                "t-low02-mgrp",
+            )
+            .unwrap();
+        let quiet_muted_grp = muted_vault
+            .sign_nostr_event(
+                now + 36,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), quiet_group_id.clone()],
+                ],
+                "Quiet group muted text MUST NOT LEAK".to_string(),
+                "t-low02-qmgrp",
+            )
+            .unwrap();
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, friend_grp, "t-ing-fgrp")
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, muted_grp, "t-ing-mgrp")
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(
+                RelayScope::LocalCommunity,
+                quiet_muted_grp,
+                "t-ing-qmgrp"
+            )
+            .unwrap());
+
+        // 3. Mute `muted_pk`!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ToggleMutePubkey {
+                    pubkey: muted_pk.clone(),
+                    muted: true,
+                },
+                "t-low02-mute",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // SEC-SA-05: `query_private_dms()` MUST exclude muted DM peer from the DM inbox!
+        let visible_dms = rt.query_private_dms();
+        assert_eq!(visible_dms.len(), 1);
+        assert_eq!(visible_dms[0].sender_pubkey, friend_pk);
+        assert_eq!(visible_dms[0].peer_pubkey, friend_pk);
+        assert!(visible_dms
+            .iter()
+            .all(|d| d.sender_pubkey != muted_pk && d.peer_pubkey != muted_pk));
+
+        // Home UnreadDms tile MUST exclude `muted_pk` completely (unread_count == 1, only friend_pk chip!)
+        let tiles_json: serde_json::Value = match rt.execute_command(RuntimeCommand::QueryHomeTiles, "t-low02-tiles") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected QueryHomeTiles Ok, got {other:?}"),
+        };
+        let dm_tile = tiles_json["tiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["tile_kind"] == "unread_dms")
+            .expect("expected unread_dms tile for friend_pk");
+        assert_eq!(dm_tile["unread_count"], 1);
+        let senders = dm_tile["senders"].as_array().unwrap();
+        assert_eq!(senders.len(), 1);
+        assert_eq!(senders[0]["pubkey_hex64"], friend_pk);
+
+        // Raw replies query (`load_townsquare_state`) MUST omit muted_pk's reply!
+        let ts_state: serde_json::Value = match rt.execute_command(RuntimeCommand::LoadTownsquareState, "t-low02-ts") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected LoadTownsquareState Ok, got {other:?}"),
+        };
+        let replies = ts_state["replies"][&root_post_ev.id].as_array().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["pubkey"], friend_pk);
+
+        // Raw group messages query (`load_group_chat_messages`) MUST omit muted_pk's message!
+        let grp_msgs: serde_json::Value = match rt.execute_command(
+            RuntimeCommand::LoadGroupChatMessages {
+                group_id: group_id.clone(),
+            },
+            "t-low02-grp",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected LoadGroupChatMessages Ok, got {other:?}"),
+        };
+        let msgs = grp_msgs["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["sender_pubkey"], friend_pk);
+
+        // CR-A-03: `load_chat_groups` MUST align `groups[i].unread_count` with `unread_counts[gid]`
+        // and NEVER leak muted text in `last_message_preview` or `last_message_at_unix`!
+        let groups_json: serde_json::Value = match rt.execute_command(RuntimeCommand::LoadChatGroups, "t-low02-cg") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected LoadChatGroups Ok, got {other:?}"),
+        };
+        assert!(groups_json["unread_counts"].get(&muted_pk).is_none());
+        assert!(groups_json["unread_counts"].get(&quiet_group_id).is_none());
+        assert_eq!(groups_json["unread_counts"][&friend_pk], 1);
+        assert_eq!(groups_json["unread_counts"][&group_id], 1);
+
+        let groups_arr = groups_json["groups"].as_array().unwrap();
+        let bakers_dto = groups_arr
+            .iter()
+            .find(|g| g["group_id"] == group_id)
+            .expect("expected group-bakers DTO");
+        assert_eq!(bakers_dto["unread_count"], 1);
+        assert_eq!(bakers_dto["last_message_at_unix"], now + 31);
+        assert_eq!(bakers_dto["last_message_preview"], "Friend group message");
+        assert!(
+            !bakers_dto["last_message_preview"]
+                .as_str()
+                .unwrap_or("")
+                .contains("MUST NOT LEAK")
+        );
+
+        let quiet_dto = groups_arr
+            .iter()
+            .find(|g| g["group_id"] == quiet_group_id)
+            .expect("expected group-quiet DTO");
+        assert_eq!(quiet_dto["unread_count"], 0);
+        assert!(quiet_dto["last_message_preview"].is_null());
+        assert!(quiet_dto["last_message_at_unix"].is_null());
+
+        // Unmuting `muted_pk` immediately restores DM inbox, Home unread counts & group projections
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ToggleMutePubkey {
+                    pubkey: muted_pk,
+                    muted: false,
+                },
+                "t-low02-unmute",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert_eq!(rt.query_private_dms().len(), 2);
+        let tiles_after: serde_json::Value = match rt.execute_command(RuntimeCommand::QueryHomeTiles, "t-low02-tiles2") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected QueryHomeTiles Ok, got {other:?}"),
+        };
+        let dm_tile_after = tiles_after["tiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["tile_kind"] == "unread_dms")
+            .unwrap();
+        assert_eq!(dm_tile_after["unread_count"], 2);
+        let groups_after: serde_json::Value = match rt.execute_command(RuntimeCommand::LoadChatGroups, "t-low02-cg2") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected LoadChatGroups Ok, got {other:?}"),
+        };
+        let quiet_after = groups_after["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["group_id"] == quiet_group_id)
+            .unwrap();
+        assert_eq!(quiet_after["unread_count"], 1);
     }
 }

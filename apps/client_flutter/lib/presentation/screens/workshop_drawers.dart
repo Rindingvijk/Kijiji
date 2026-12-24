@@ -14,6 +14,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../theme.dart';
+import '../widgets/empty_state_sticker.dart' show BorderlessCard;
 import '../widgets/qr_code_view.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
@@ -55,7 +56,9 @@ class _WorkshopNeighborInviteSheetState
   static const double _kMaxExtent = 1.0;
 
   PhysicalQrInviteResult? _invite;
+  int _initialTtlSeconds = 90;
   int _secondsRemaining = 0;
+  bool _showManualCode = false;
   Timer? _countdownTimer;
   final ValueNotifier<double> _sheetExtentNotifier =
       ValueNotifier<double>(_kInitialExtent);
@@ -118,9 +121,12 @@ class _WorkshopNeighborInviteSheetState
   void _generateInvite() {
     _countdownTimer?.cancel();
     final PhysicalQrInviteResult res = widget.facade.issuePhysicalQrInvite();
+    final int ttl = res.success ? res.ttlSeconds.clamp(1, 300) : 90;
     setState(() {
       _invite = res;
-      _secondsRemaining = res.success ? res.ttlSeconds.clamp(1, 300) : 0;
+      _initialTtlSeconds = ttl;
+      _secondsRemaining = res.success ? ttl : 0;
+      _showManualCode = false;
     });
     if (res.success && _secondsRemaining > 0) {
       _countdownTimer = Timer.periodic(const Duration(seconds: 1), (Timer t) {
@@ -185,53 +191,82 @@ class _WorkshopNeighborInviteSheetState
                 ),
               ),
             ] else ...<Widget>[
-              Container(
+              BorderlessCard(
                 padding: const EdgeInsets.all(18),
-                decoration: BoxDecoration(
-                  color: KijijiTokens.surfaceCardWhite,
-                  borderRadius: BorderRadius.circular(22),
-                  boxShadow: KijijiTokens.cardShadow,
-                ),
                 child: Column(
                   children: <Widget>[
-                    Container(
-                      key: const Key('workshop_qr_countdown_badge'),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: isActive
-                            ? KijijiTokens.statusPositiveTint
-                            : KijijiTokens.statusCautionTint,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          KijijiStiftIcon(
-                            StiftIconId.clock,
-                            size: 14,
-                            color: isActive
-                                ? KijijiTokens.statusPositive
-                                : KijijiTokens.statusCaution,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            isActive
-                                ? 'Expires in ${_secondsRemaining}s'
-                                : 'QR Expired · Tap Generate New QR',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w800,
-                              fontFeatures: KijijiTokens.tabularFigures,
-                              color: isActive
-                                  ? KijijiTokens.statusPositive
-                                  : KijijiTokens.statusCaution,
+                    Builder(
+                      builder: (BuildContext _) {
+                        final bool isUrgent =
+                            isActive && _secondsRemaining <= 15;
+                        final Color badgeBg = !isActive
+                            ? KijijiTokens.statusCautionTint
+                            : (isUrgent
+                                ? KijijiTokens.statusDangerTint
+                                : KijijiTokens.statusPositiveTint);
+                        final Color badgeFg = !isActive
+                            ? KijijiTokens.statusCaution
+                            : (isUrgent
+                                ? KijijiTokens.statusDanger
+                                : KijijiTokens.statusPositiveInk);
+                        final Color barFill = isUrgent
+                            ? KijijiTokens.statusDanger
+                            : KijijiTokens.statusPositive;
+                        final double progress = isActive && _initialTtlSeconds > 0
+                            ? (_secondsRemaining / _initialTtlSeconds)
+                                .clamp(0.0, 1.0)
+                            : 0.0;
+                        return Column(
+                          children: <Widget>[
+                            Container(
+                              key: const Key('workshop_qr_countdown_badge'),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: badgeBg,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  KijijiStiftIcon(
+                                    StiftIconId.clock,
+                                    size: 14,
+                                    color: badgeFg,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    isActive
+                                        ? 'Expires in ${_secondsRemaining}s'
+                                        : 'QR Expired · Tap Generate New QR',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w800,
+                                      fontFeatures: KijijiTokens.tabularFigures,
+                                      color: badgeFg,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
-                        ],
-                      ),
+                            const SizedBox(height: 10),
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(999),
+                              child: LinearProgressIndicator(
+                                key: const Key('workshop_qr_countdown_bar'),
+                                value: progress,
+                                minHeight: 6,
+                                backgroundColor: KijijiTokens.surfacePaper,
+                                valueColor: AlwaysStoppedAnimation<Color>(
+                                  barFill,
+                                ),
+                              ),
+                            ),
+                          ],
+                        );
+                      },
                     ),
                     const SizedBox(height: 16),
                     if (isActive)
@@ -272,21 +307,51 @@ class _WorkshopNeighborInviteSheetState
                         ),
                       ),
                     if (inv?.tokenPreview != null) ...<Widget>[
-                      const SizedBox(height: 12),
-                      Directionality(
-                        textDirection: TextDirection.ltr,
+                      const SizedBox(height: 10),
+                      TextButton(
+                        key: const Key('workshop_qr_manual_code_toggle'),
+                        onPressed: () => setState(
+                          () => _showManualCode = !_showManualCode,
+                        ),
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(44, 44),
+                          foregroundColor: KijijiTokens.inkSecondary,
+                        ),
                         child: Text(
-                          inv!.tokenPreview!,
-                          key: const Key('workshop_qr_token_preview'),
+                          _showManualCode
+                              ? 'Hide manual code'
+                              : 'Show manual code',
                           style: const TextStyle(
-                            fontSize: 12,
-                            fontFamily: 'monospace',
-                            color: KijijiTokens.inkSecondary,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
                       ),
+                      if (_showManualCode)
+                        Directionality(
+                          textDirection: TextDirection.ltr,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: KijijiTokens.surfacePaper,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              inv!.tokenPreview!,
+                              key: const Key('workshop_qr_token_preview'),
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontFamily: 'monospace',
+                                color: KijijiTokens.inkPrimary,
+                              ),
+                            ),
+                          ),
+                        ),
                     ],
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 14),
                     SizedBox(
                       width: double.infinity,
                       child: FilledButton.icon(
@@ -552,12 +617,8 @@ class _WorkshopCommunityInfoSheetState
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
           children: <Widget>[
             if (info.marketDays.isNotEmpty) ...<Widget>[
-              Container(
+              BorderlessCard(
                 padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: KijijiTokens.surfaceCardWhite,
-                  borderRadius: BorderRadius.circular(18),
-                ),
                 child: Row(
                   children: <Widget>[
                     const KijijiStiftIcon(
@@ -595,12 +656,8 @@ class _WorkshopCommunityInfoSheetState
               ),
               const SizedBox(height: 10),
             ],
-            Container(
+            BorderlessCard(
               padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: KijijiTokens.surfaceCardWhite,
-                borderRadius: BorderRadius.circular(18),
-              ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
@@ -633,7 +690,7 @@ class _WorkshopCommunityInfoSheetState
                               style: const TextStyle(
                                 fontSize: 12.5,
                                 fontWeight: FontWeight.w800,
-                                color: KijijiTokens.accentBitcoin,
+                                color: KijijiTokens.accentBitcoinInk,
                               ),
                             ),
                             const SizedBox(width: 8),
@@ -656,12 +713,9 @@ class _WorkshopCommunityInfoSheetState
             if (info.emergencyNote != null &&
                 info.emergencyNote!.isNotEmpty) ...<Widget>[
               const SizedBox(height: 10),
-              Container(
+              BorderlessCard(
+                color: KijijiTokens.statusCautionTint,
                 padding: const EdgeInsets.all(13),
-                decoration: BoxDecoration(
-                  color: KijijiTokens.statusCautionTint,
-                  borderRadius: BorderRadius.circular(16),
-                ),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
@@ -686,12 +740,8 @@ class _WorkshopCommunityInfoSheetState
               ),
             ],
             const SizedBox(height: 12),
-            Container(
+            BorderlessCard(
               padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: KijijiTokens.surfaceCardWhite,
-                borderRadius: BorderRadius.circular(18),
-              ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[

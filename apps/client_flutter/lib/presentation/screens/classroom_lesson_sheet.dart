@@ -19,7 +19,9 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../application/classroom/lesson_audio_service.dart';
 import '../../application/classroom/lesson_markdown_parser.dart';
+import '../../application/screen_security_controller.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/classroom_video_card.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
@@ -40,6 +42,7 @@ typedef SubmitClassroomHomeworkCallback = ClassroomHomeworkResult Function(
 
 Future<void> showClassroomLessonSheet({
   required BuildContext context,
+  AppRuntimeFacade? facade,
   ClassroomTrackItem? lesson,
   ClassroomLessonModel? richLesson,
   ClassroomCourseModel? course,
@@ -68,6 +71,7 @@ Future<void> showClassroomLessonSheet({
     context: context,
     builder: (BuildContext sheetContext) {
       return ClassroomLessonSheet(
+        facade: facade,
         lesson: resolvedLesson,
         course: course,
         allowedBlossomOriginUrl: allowedBlossomOriginUrl,
@@ -128,6 +132,7 @@ ClassroomLessonModel _lessonFromLegacyTrack(ClassroomTrackItem track) {
 class ClassroomLessonSheet extends StatefulWidget {
   const ClassroomLessonSheet({
     super.key,
+    this.facade,
     required this.lesson,
     this.course,
     this.allowedBlossomOriginUrl,
@@ -138,6 +143,7 @@ class ClassroomLessonSheet extends StatefulWidget {
     this.onOpenCertificate,
   });
 
+  final AppRuntimeFacade? facade;
   final ClassroomLessonModel lesson;
   final ClassroomCourseModel? course;
   final String? allowedBlossomOriginUrl;
@@ -404,7 +410,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                         fontSize: 10,
                         fontWeight: FontWeight.w800,
                         letterSpacing: 0.6,
-                        color: KijijiTokens.accentBitcoin,
+                        color: KijijiTokens.accentBitcoinInk,
                       ),
                     ),
                   ),
@@ -447,7 +453,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                 14,
                 16,
                 MediaQuery.viewInsetsOf(ctx).bottom +
-                    MediaQuery.viewPaddingOf(ctx).bottom +
+                    effectiveBottomSafeInset(ctx) +
                     24,
               ),
               child: Column(
@@ -764,13 +770,17 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
       case LessonBlossomImageBlock():
         return ClipRRect(
           borderRadius: BorderRadius.circular(14),
-          child: Image.network(
-            block.imageUrl,
+          child: KijijiBlossomImage(
+            facade: widget.facade,
+            imageUrl: block.imageUrl,
+            allowedBlossomOriginUrl:
+                widget.allowedBlossomOriginUrl ??
+                widget.facade?.activeBlossomOriginUrl,
             fit: BoxFit.cover,
             semanticLabel: block.altText.isNotEmpty
                 ? block.altText
                 : 'Lesson illustration',
-            errorBuilder: (_, __, ___) => Container(
+            fallbackBuilder: (_) => Container(
               height: 96,
               color: KijijiTokens.surfacePaper,
               alignment: Alignment.center,
@@ -1300,7 +1310,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
               const KijijiStiftIcon(
                 StiftIconId.check,
                 size: 15,
-                color: KijijiTokens.statusPositive,
+                color: KijijiTokens.statusPositiveInk,
               ),
               const SizedBox(width: 6),
               Expanded(
@@ -1311,7 +1321,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                   style: const TextStyle(
                     fontSize: 13.5,
                     fontWeight: FontWeight.w800,
-                    color: KijijiTokens.statusPositive,
+                    color: KijijiTokens.statusPositiveInk,
                   ),
                 ),
               ),
@@ -1337,7 +1347,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                 KijijiStiftIcon(
                   StiftIconId.padlock,
                   size: 13,
-                  color: KijijiTokens.statusPositive,
+                  color: KijijiTokens.statusPositiveInk,
                 ),
                 SizedBox(width: 5),
                 Expanded(
@@ -1346,7 +1356,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                     style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.w700,
-                      color: KijijiTokens.statusPositive,
+                      color: KijijiTokens.statusPositiveInk,
                     ),
                   ),
                 ),
@@ -1375,12 +1385,24 @@ class _ClassroomHomeworkSheet extends StatefulWidget {
 
 class _ClassroomHomeworkSheetState extends State<_ClassroomHomeworkSheet> {
   final TextEditingController _controller = TextEditingController();
+  ScreenSecurityController? _activeScreenSecurity;
   String? _errorMsg;
   String? _successMsg;
   bool _sending = false;
 
   @override
+  void initState() {
+    super.initState();
+    _activeScreenSecurity =
+        ScreenSecurityScope.readOf(context) ?? ScreenSecurityController.shared;
+    _activeScreenSecurity!.acquireSensitiveLock().ignore();
+  }
+
+  @override
   void dispose() {
+    _activeScreenSecurity?.releaseSensitiveLock().ignore();
+    _activeScreenSecurity = null;
+    _controller.clear();
     _controller.dispose();
     super.dispose();
   }
@@ -1513,7 +1535,7 @@ class _ClassroomHomeworkSheetState extends State<_ClassroomHomeworkSheet> {
                   const KijijiStiftIcon(
                     StiftIconId.checkCircle,
                     size: 16,
-                    color: KijijiTokens.statusPositive,
+                    color: KijijiTokens.statusPositiveInk,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -1522,7 +1544,7 @@ class _ClassroomHomeworkSheetState extends State<_ClassroomHomeworkSheet> {
                       style: const TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w800,
-                        color: KijijiTokens.statusPositive,
+                        color: KijijiTokens.statusPositiveInk,
                       ),
                     ),
                   ),

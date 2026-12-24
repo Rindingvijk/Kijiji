@@ -612,6 +612,7 @@ class DesktopMasterSidebar extends StatelessWidget {
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 4),
                     child: ListTile(
+                      key: Key('desktop_tab_${tab.name}'),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(14),
                       ),
@@ -638,25 +639,6 @@ class DesktopMasterSidebar extends StatelessWidget {
                   );
                 }).toList(),
               ),
-            ),
-            const Divider(height: 1),
-            ListTile(
-              key: const Key('desktop_workshop_reserved_slot'),
-              enabled: true,
-              leading: const KijijiStiftIcon(
-                kWorkshopTabStiftIcon,
-                size: 21,
-                color: KijijiTokens.inkSecondary,
-              ),
-              title: const Text(
-                'Workshop · Preview',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: KijijiTokens.inkSecondary,
-                ),
-              ),
-              onTap: () => onSelectTab(AppTab.workshop),
             ),
           ],
         ),

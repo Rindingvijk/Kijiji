@@ -306,6 +306,7 @@ class KijijiRootBootstrapHost extends StatefulWidget {
     this.initialResult,
     required this.screenSecurityController,
     this.bootstrapLoader,
+    this.nowProvider,
   });
 
   final Uri baseUri;
@@ -313,19 +314,26 @@ class KijijiRootBootstrapHost extends StatefulWidget {
   final RuntimeBootstrapResult? initialResult;
   final ScreenSecurityController screenSecurityController;
   final Future<RuntimeBootstrapResult> Function()? bootstrapLoader;
+  final DateTime Function()? nowProvider;
 
   @override
   State<KijijiRootBootstrapHost> createState() =>
       _KijijiRootBootstrapHostState();
 }
 
-class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
+class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
+    with WidgetsBindingObserver {
   RuntimeBootstrapResult? _result;
   bool _booting = false;
   bool _hasCompletedOnboarding = false;
   bool _isSessionLocked = false;
   bool _retrying = false;
   bool _bootOrTeardownLockHeld = false;
+  bool _backgroundPrivacyLockHeld = false;
+  bool _lockingSession = false;
+  DateTime? _backgroundedAt;
+
+  DateTime _now() => (widget.nowProvider ?? DateTime.now)();
 
   bool _isUnlockedNormalShellReady() {
     final RuntimeBootstrapResult? res = _result;
@@ -382,6 +390,7 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final RuntimeBootstrapResult? initial = widget.initialResult;
     if (initial != null) {
       _result = initial;
@@ -477,34 +486,112 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
     }
   }
 
-  Future<void> _handleLockRequested() async {
-    // SEC-B1-01 #1: Re-assert FLAG_SECURE BEFORE async wipe & disposeAndDrain
-    // so no sensitive frame can be captured during lock teardown!
-    await _acquireBootOrTeardownLock();
-    final AppRuntimeFacade? current = _result?.facade;
-    if (current != null) {
-      try {
-        current.lockAndWipeWebSession();
-      } on Object {
-        // Proceed to drain and lock even if partially wiped.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      if (!widget.isWeb && !_backgroundPrivacyLockHeld) {
+        _backgroundPrivacyLockHeld = true;
+        widget.screenSecurityController.acquireSensitiveLock().ignore();
       }
-      await current.disposeAndDrain();
+      _backgroundedAt ??= _now();
+      return;
     }
-    if (!mounted) return;
-    setState(() {
-      _isSessionLocked = true;
-      _result = const RuntimeBootstrapResult.failure(
-        errorCode: 'PIN_LOCKED_COOLDOWN',
-        safeMessage: 'Session locked.',
-      );
-    });
+
+    if (state == AppLifecycleState.resumed) {
+      final DateTime? bgAt = _backgroundedAt;
+      _backgroundedAt = null;
+      bool shouldAutoLock = false;
+      final RuntimeBootstrapResult? current = _result;
+      if (bgAt != null &&
+          _isUnlockedNormalShellReady() &&
+          current != null &&
+          current.isNativeAndroidRuntime &&
+          current.facade != null) {
+        try {
+          final int autoLockSeconds =
+              current.facade!.loadSettingsPreferences().autoLockSeconds;
+          if (autoLockSeconds > 0 &&
+              _now().difference(bgAt) >= Duration(seconds: autoLockSeconds)) {
+            shouldAutoLock = true;
+          }
+        } on Object {
+          // Never crash lifecycle resume if preferences are transiently unavailable.
+        }
+      }
+      if (shouldAutoLock) {
+        // Acquire teardown lock BEFORE releasing the background lock (zero unprotected gap).
+        _acquireBootOrTeardownLockSync();
+        _handleLockRequested().ignore();
+      }
+      if (_backgroundPrivacyLockHeld) {
+        _backgroundPrivacyLockHeld = false;
+        widget.screenSecurityController.releaseSensitiveLock().ignore();
+      }
+    }
+  }
+
+  Future<void> _handleLockRequested() async {
+    if (_lockingSession) return;
+    _lockingSession = true;
+    try {
+      // SEC-B1-01 #1: Re-assert FLAG_SECURE BEFORE async wipe & disposeAndDrain
+      // so no sensitive frame can be captured during lock teardown!
+      await _acquireBootOrTeardownLock();
+      final AppRuntimeFacade? current = _result?.facade;
+      if (current != null) {
+        try {
+          current.lockAndWipeWebSession();
+        } on Object {
+          // Proceed to drain and lock even if partially wiped.
+        }
+        await current.disposeAndDrain();
+      }
+      if (!mounted) return;
+      setState(() {
+        _isSessionLocked = true;
+        _result = const RuntimeBootstrapResult.failure(
+          errorCode: 'PIN_LOCKED_COOLDOWN',
+          safeMessage: 'Session locked.',
+        );
+      });
+    } finally {
+      _lockingSession = false;
+    }
   }
 
   Future<void> _handleResetToOnboarding() async {
     await _acquireBootOrTeardownLock();
-    final AppRuntimeFacade? current = _result?.facade;
+    final RuntimeBootstrapResult? previous = _result;
+    final AppRuntimeFacade? current = previous?.facade;
+    final bool isNativeRuntime =
+        previous?.isNativeAndroidRuntime ?? !widget.isWeb;
     if (current != null) {
+      // SEC-SA-01 / SEC-SA-02: Strictly close SQLite completely BEFORE invoking
+      // Kotlin KeystoreVaultBridge.wipeMasterStorageKey (which zeroes & deletes
+      // kijiji_vault.db*, deletes KEY_ALIAS, and zeroes & deletes kijiji_msk.bin*).
       await current.disposeAndDrain();
+      bool wiped = false;
+      try {
+        wiped = await current.completeNativeDeviceResetStorageWipe();
+      } on Object {
+        wiped = false;
+      }
+      if (!wiped && isNativeRuntime) {
+        if (!mounted) return;
+        setState(() {
+          _result = const RuntimeBootstrapResult.failure(
+            errorCode: 'KEYSTORE_UNAVAILABLE',
+            safeMessage:
+                'Device storage wipe did not complete cleanly. Please retry.',
+          );
+          _booting = false;
+          _isSessionLocked = false;
+          _hasCompletedOnboarding = false;
+        });
+        return;
+      }
     }
     RuntimeBootstrapResult next;
     try {
@@ -572,6 +659,11 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    if (_backgroundPrivacyLockHeld) {
+      _backgroundPrivacyLockHeld = false;
+      widget.screenSecurityController.releaseSensitiveLock().ignore();
+    }
     if (_bootOrTeardownLockHeld) {
       _bootOrTeardownLockHeld = false;
       widget.screenSecurityController.releaseSensitiveLock().ignore();

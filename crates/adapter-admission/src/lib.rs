@@ -598,13 +598,28 @@ impl AdmissionPort for AdmissionAdapter {
             .with_detail("voucher is not an admitted community member"));
         };
 
-        if voucher.role == CommunityRole::ProbationMember {
+        let can_vouch = matches!(
+            voucher.role,
+            CommunityRole::Neighbor
+                | CommunityRole::ProgramMember
+                | CommunityRole::VerifiedMerchant
+                | CommunityRole::Educator
+                | CommunityRole::Moderator
+                | CommunityRole::BoardAdmin
+                | CommunityRole::Owner
+        );
+        if !can_vouch {
+            let err_code = if voucher.role == CommunityRole::ProbationMember {
+                ErrorCode::VoucherInProbation
+            } else {
+                ErrorCode::RelayMembershipDenied
+            };
             return Err(DomainError::new(
-                ErrorCode::VoucherInProbation,
+                err_code,
                 MODULE_BOUNDARY,
                 "admission-vouch",
             )
-            .with_detail("probation members cannot vouch for newcomers"));
+            .with_detail("voucher role is not permitted to vouch for newcomers"));
         }
 
         // 14-day newcomer cooldown (backward-clock-drift safe)
@@ -689,5 +704,86 @@ impl AdmissionPort for AdmissionAdapter {
             });
 
         Ok(new_role)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use test_doubles::SeededDeterministicRng;
+
+    fn hex_pk(ch: char) -> String {
+        std::iter::repeat_n(ch, 64).collect()
+    }
+
+    #[test]
+    fn high_03_wot_vouch_enforces_strict_role_allowlist_and_blocks_tourist_staff_probation() {
+        let rng = Arc::new(SeededDeterministicRng::new(9001));
+        let adapter = AdmissionAdapter::new(rng);
+        let relay = "wss://kijiji.community.example";
+        let now = 1_750_000_000_i64;
+        let veteran_ts = now - WOT_NEWCOMER_COOLDOWN_SECONDS - 3600;
+
+        // Disallowed roles MUST fail closed even long past the 14-day cooldown!
+        let disallowed = [
+            ('1', CommunityRole::Tourist, ErrorCode::RelayMembershipDenied),
+            (
+                '2',
+                CommunityRole::ProbationMember,
+                ErrorCode::VoucherInProbation,
+            ),
+            (
+                '3',
+                CommunityRole::ShopManager,
+                ErrorCode::RelayMembershipDenied,
+            ),
+            (
+                '4',
+                CommunityRole::CashierPos,
+                ErrorCode::RelayMembershipDenied,
+            ),
+        ];
+        let target = hex_pk('a');
+        for (ch, role, expected_code) in disallowed {
+            let voucher = hex_pk(ch);
+            adapter
+                .register_member(relay, &voucher, role, veteran_ts, "t-reg-deny")
+                .unwrap();
+            let err = adapter
+                .submit_neighbor_vouch(relay, &voucher, &target, now)
+                .unwrap_err();
+            assert_eq!(
+                err.code, expected_code,
+                "role {role:?} must be denied WoT vouching"
+            );
+            assert_eq!(
+                adapter.member_role(relay, &target),
+                None,
+                "denied role {role:?} must never admit target"
+            );
+        }
+
+        // All 7 explicitly allowlisted roles succeed!
+        let allowed = [
+            ('5', CommunityRole::Neighbor),
+            ('6', CommunityRole::ProgramMember),
+            ('7', CommunityRole::VerifiedMerchant),
+            ('8', CommunityRole::Educator),
+            ('9', CommunityRole::Moderator),
+            ('b', CommunityRole::BoardAdmin),
+            ('c', CommunityRole::Owner),
+        ];
+        for (idx, (ch, role)) in allowed.iter().enumerate() {
+            let voucher = hex_pk(*ch);
+            let t = format!("{:064x}", idx + 0x1000);
+            adapter
+                .register_member(relay, &voucher, *role, veteran_ts, "t-reg-ok")
+                .unwrap();
+            let res = adapter
+                .submit_neighbor_vouch(relay, &voucher, &t, now)
+                .unwrap();
+            assert_eq!(res, CommunityRole::ProbationMember);
+        }
     }
 }

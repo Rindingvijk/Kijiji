@@ -85,7 +85,7 @@ pub struct AdmissionRedeemWireResult {
     pub admitted: bool,
 }
 
-/// Validated `PUT /blossom/upload` `201 Created` response.
+/// Validated `PUT /blossom/upload` `200 OK` / `201 Created` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlossomUploadWireResult {
     pub sha256: String,
@@ -493,10 +493,10 @@ pub fn parse_blossom_upload_http_response(
         );
     }
     match status {
-        201 => {
+        200 | 201 => {
             let parsed: BlossomUploadServerJson = serde_json::from_slice(body).map_err(|_| {
                 DomainError::new(ErrorCode::BlossomHashMismatch, MODULE_BOUNDARY, trace_id)
-                    .with_detail("Blossom upload 201 response failed JSON parsing")
+                    .with_detail("Blossom upload 2xx response failed JSON parsing")
             })?;
             if parsed.sha256 != expected_sha256 {
                 return Err(DomainError::new(
@@ -544,6 +544,10 @@ pub fn parse_blossom_upload_http_response(
             DomainError::new(ErrorCode::BlossomHashMismatch, MODULE_BOUNDARY, trace_id)
                 .with_detail("Blossom upload SHA-256 conflict (409)"),
         ),
+        410 => Err(
+            DomainError::new(ErrorCode::BlossomHashDenylisted, MODULE_BOUNDARY, trace_id)
+                .with_detail("Blossom upload hash is permanently denylisted (410)"),
+        ),
         413 => Err(
             DomainError::new(ErrorCode::BlossomQuotaExceeded, MODULE_BOUNDARY, trace_id)
                 .with_detail("Blossom upload exceeded server quota or size limit"),
@@ -558,7 +562,8 @@ pub fn parse_blossom_upload_http_response(
                 ErrorCode::BlossomExifStripFailed
                 | ErrorCode::BlossomMimeRejected
                 | ErrorCode::BlossomHashMismatch
-                | ErrorCode::BlossomQuotaExceeded => err_code,
+                | ErrorCode::BlossomQuotaExceeded
+                | ErrorCode::ModerationScanQuarantined => err_code,
                 _ => ErrorCode::BlossomMimeRejected,
             };
             Err(DomainError::new(mapped, MODULE_BOUNDARY, trace_id)
@@ -2374,6 +2379,10 @@ mod tests {
             jpeg.extend_from_slice(&[0xFF, 0xE1]);
             jpeg.extend_from_slice(&app1_len.to_be_bytes());
             jpeg.extend_from_slice(exif_payload);
+            // Valid 1x1 SOF0 frame header (required by MED-04 100 MP dimension check)
+            jpeg.extend_from_slice(&[
+                0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+            ]);
             // Minimal SOS + entropy + EOI
             jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0x01, 0x02, 0xFF, 0xD9]);
             jpeg
@@ -2527,7 +2536,7 @@ mod tests {
             assert_eq!(uploaded.sha256, sha);
             assert_eq!(uploaded.scan_status, "CLEAN");
 
-            // Duplicate SHA upload returns 409 -> BlossomHashMismatch
+            // Same-class duplicate SHA upload succeeds idempotently with 200 OK (C3 #1)!
             clock.advance_seconds(1);
             let put_auth_dup = neighbor
                 .sign_nostr_event(
@@ -2543,7 +2552,7 @@ mod tests {
                     "t-put-dup-auth",
                 )
                 .unwrap();
-            let err_409 = media_client
+            let dup_ok = media_client
                 .upload_blossom_bytes_pinned_addr(
                     media_tls_addr,
                     "media.http.example",
@@ -2552,6 +2561,39 @@ mod tests {
                     &stripped.bytes,
                     &sha,
                     &serde_json::to_string(&put_auth_dup).unwrap(),
+                    "t-put-200-idem",
+                )
+                .await
+                .unwrap();
+            assert_eq!(dup_ok.sha256, sha);
+            assert_eq!(dup_ok.storage_class, MediaClass::ClassB1);
+            assert_eq!(dup_ok.scan_status, "CLEAN");
+
+            // Cross-class SHA collision (`B-1` -> `A` by owner) still fails closed with 409 -> BlossomHashMismatch!
+            clock.advance_seconds(1);
+            let put_auth_retag = owner
+                .sign_nostr_event(
+                    clock.now_unix(),
+                    27235,
+                    vec![
+                        vec!["method".to_string(), "PUT".to_string()],
+                        vec!["u".to_string(), "https://media.http.example/blossom/upload".to_string()],
+                        vec!["payload".to_string(), sha.clone()],
+                        vec!["x".to_string(), sha.clone()],
+                    ],
+                    String::new(),
+                    "t-put-retag-auth",
+                )
+                .unwrap();
+            let err_409 = media_client
+                .upload_blossom_bytes_pinned_addr(
+                    media_tls_addr,
+                    "media.http.example",
+                    "A",
+                    "image/jpeg",
+                    &stripped.bytes,
+                    &sha,
+                    &serde_json::to_string(&put_auth_retag).unwrap(),
                     "t-put-409",
                 )
                 .await

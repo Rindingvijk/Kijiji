@@ -44,6 +44,7 @@ class SettingsTabBody extends StatelessWidget {
     this.onLockAppRequested,
     this.onCommunityLeft,
     this.onResetToOnboarding,
+    this.showDemoUnlock = false,
   });
 
   final HomeSnapshot snapshot;
@@ -64,6 +65,7 @@ class SettingsTabBody extends StatelessWidget {
   final VoidCallback? onLockAppRequested;
   final VoidCallback? onCommunityLeft;
   final Future<void> Function()? onResetToOnboarding;
+  final bool showDemoUnlock;
 
   @override
   Widget build(BuildContext context) {
@@ -149,7 +151,7 @@ class SettingsTabBody extends StatelessWidget {
                             fontSize: 14,
                             fontWeight: FontWeight.w800,
                             color: unlocked
-                                ? KijijiTokens.statusPositive
+                                ? KijijiTokens.statusPositiveInk
                                 : KijijiTokens.inkPrimary,
                           ),
                         ),
@@ -196,7 +198,7 @@ class SettingsTabBody extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (!unlocked) ...<Widget>[
+                  if (!unlocked && showDemoUnlock) ...<Widget>[
                     const SizedBox(width: 8),
                     OutlinedButton(
                       key: const Key('settings_complete_backup_btn'),
@@ -247,7 +249,6 @@ class SettingsTabBody extends StatelessWidget {
                 color: KijijiTokens.inkSecondary,
               ),
             ),
-            activeThumbColor: KijijiTokens.accentBitcoin,
             value: showDockLabels,
             onChanged: onToggleDockLabels,
           ),
@@ -264,7 +265,9 @@ class SettingsTabBody extends StatelessWidget {
                   tileKey: const Key('settings_profiles_tile'),
                   icon: StiftIconId.idCard,
                   title: 'Profile',
-                  subtitle: 'Personal & Shop identity, photo & Lightning Address',
+                  subtitle: snapshot.isMerchantOrStaff
+                      ? 'Personal & Shop profiles, Lightning Address'
+                      : 'Name, photo & Lightning Address',
                   onTap: onOpenProfiles!,
                 ),
                 const Divider(height: 1, indent: 16, endIndent: 16),

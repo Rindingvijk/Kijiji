@@ -18,12 +18,14 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../screens/local_merchant_map_sheet.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/stift_icon.dart';
 
 class MarketTabBody extends StatefulWidget {
   const MarketTabBody({
     super.key,
+    this.facade,
     required this.section,
     required this.searchQuery,
     required this.snapshot,
@@ -44,6 +46,7 @@ class MarketTabBody extends StatefulWidget {
     this.isLiveNetworkEnabled = false,
   });
 
+  final AppRuntimeFacade? facade;
   final MarketSection section;
   final String searchQuery;
   final HomeSnapshot snapshot;
@@ -436,12 +439,23 @@ class _MarketTabBodyState extends State<MarketTabBody> {
     final bool isSold = item.status == MarketListingStatus.sold;
 
     final List<Uint8List> memPhotos = item.effectivePhotoBytesList;
-    final String? pinnedPhotoUrl = item.effectiveImageRefs.isNotEmpty
-        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
-            item.effectiveImageRefs.first,
-            allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+    final String? effectiveOrigin =
+        widget.allowedBlossomOriginUrl ?? widget.facade?.activeBlossomOriginUrl;
+    final String? rawPhotoRef =
+        item.effectiveImageRefs.isNotEmpty ? item.effectiveImageRefs.first : null;
+    final String? pinnedPhotoUrl = rawPhotoRef != null
+        ? AppRuntimeFacade.resolvePinnedBlossomImageUrl(
+            rawPhotoRef,
+            allowedBlossomOriginUrl: effectiveOrigin,
           )
         : null;
+    final bool hasPinnedPhotoRef = pinnedPhotoUrl != null ||
+        (rawPhotoRef != null &&
+            AppRuntimeFacade.extractPinnedBlossomSha256(
+                  rawPhotoRef,
+                  allowedBlossomOriginUrl: effectiveOrigin,
+                ) !=
+                null);
 
     const Widget photoPlaceholder = KijijiStiftIcon(
       StiftIconId.marketStall,
@@ -458,12 +472,14 @@ class _MarketTabBodyState extends State<MarketTabBody> {
         gaplessPlayback: true,
         errorBuilder: (_, __, ___) => photoPlaceholder,
       );
-    } else if (pinnedPhotoUrl != null) {
-      photoWidget = Image.network(
-        pinnedPhotoUrl,
+    } else if (hasPinnedPhotoRef) {
+      photoWidget = KijijiBlossomImage(
         key: Key('market_product_photo_${item.id}'),
+        facade: widget.facade,
+        imageUrl: pinnedPhotoUrl ?? rawPhotoRef,
+        allowedBlossomOriginUrl: effectiveOrigin,
         fit: BoxFit.cover,
-        errorBuilder: (_, __, ___) => photoPlaceholder,
+        fallbackBuilder: (_) => photoPlaceholder,
       );
     }
 
@@ -638,10 +654,12 @@ class _MarketTabBodyState extends State<MarketTabBody> {
   }
 
   Widget _buildMerchantCard(BuildContext context, MarketMerchantItem m) {
+    final String? effectiveOrigin =
+        widget.allowedBlossomOriginUrl ?? widget.facade?.activeBlossomOriginUrl;
     final String? pinnedAvatarUrl =
-        AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+        AppRuntimeFacade.resolvePinnedBlossomImageUrl(
       m.avatarUrl,
-      allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+      allowedBlossomOriginUrl: effectiveOrigin,
     );
     final bool hasDiscount =
         m.activeDiscountBadge != null && m.activeDiscountBadge!.trim().isNotEmpty;
@@ -681,12 +699,14 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                   ),
                   clipBehavior: Clip.antiAlias,
                   child: pinnedAvatarUrl != null
-                      ? Image.network(
-                          pinnedAvatarUrl,
+                      ? KijijiBlossomImage(
+                          facade: widget.facade,
+                          imageUrl: pinnedAvatarUrl,
+                          allowedBlossomOriginUrl: effectiveOrigin,
                           width: 44,
                           height: 44,
                           fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) => avatarFallback,
+                          fallbackBuilder: (_) => avatarFallback,
                         )
                       : avatarFallback,
                 ),

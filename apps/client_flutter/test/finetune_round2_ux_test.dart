@@ -1465,11 +1465,19 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('•••••• sats'), findsOneWidget);
 
-      // Tapping QR opens default Static Lightning Address QR (NOT On-Chain directly!)
-      await tester.tap(find.byKey(const Key('wallet_action_qr_btn')));
+      // P0-7: Tapping Receive opens default Static Lightning Address QR (NOT On-Chain directly!),
+      // while Pay / Scan QR opens Send flow instead of duplicating Receive!
+      await tester.tap(find.byKey(const Key('wallet_action_receive_btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('receive_static_ln_view')), findsOneWidget);
       expect(find.byKey(const Key('receive_onchain_view')), findsNothing);
+      await tester.tap(find.byKey(const Key('amount_sheet_close_btn')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('wallet_action_qr_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('bitcoin_amount_sheet')), findsOneWidget);
+      expect(find.byKey(const Key('receive_static_ln_view')), findsNothing);
       expect(tester.takeException(), isNull);
     });
 

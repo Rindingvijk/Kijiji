@@ -19,6 +19,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 
@@ -85,6 +86,10 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
   ScreenSecurityController? _activeScreenSecurity;
   bool _securityLockHeld = false;
 
+  static bool _requiresScreenSecurity(ChatGroupModel group) =>
+      group.kind == ChatGroupKind.privateE2ee ||
+      group.kind == ChatGroupKind.roleChannel;
+
   @override
   void initState() {
     super.initState();
@@ -95,12 +100,29 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
         (widget.onThreadRead ?? widget.onStateChanged)();
       }
     });
-    if (widget.initialGroup.kind == ChatGroupKind.privateE2ee) {
+    if (_requiresScreenSecurity(widget.initialGroup)) {
       _activeScreenSecurity = widget.screenSecurity ??
           ScreenSecurityScope.readOf(context) ??
           ScreenSecurityController.shared;
       _securityLockHeld = true;
       _activeScreenSecurity!.acquireSensitiveLock().ignore();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant GroupChatSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_securityLockHeld &&
+        !identical(oldWidget.screenSecurity, widget.screenSecurity)) {
+      final ScreenSecurityController? previous = _activeScreenSecurity;
+      final ScreenSecurityController next = widget.screenSecurity ??
+          ScreenSecurityScope.readOf(context) ??
+          ScreenSecurityController.shared;
+      if (!identical(previous, next)) {
+        _activeScreenSecurity = next;
+        next.acquireSensitiveLock().ignore();
+        previous?.releaseSensitiveLock().ignore();
+      }
     }
   }
 
@@ -163,6 +185,53 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
     _GroupChatMenuAction action,
   ) async {
     if (action == _GroupChatMenuAction.leave) {
+      final bool? confirmed = await showDialog<bool>(
+        context: context,
+        builder: (BuildContext dialogContext) {
+          return AlertDialog(
+            key: const Key('group_chat_leave_confirm_dialog'),
+            backgroundColor: KijijiTokens.surfaceCardWhite,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(22),
+            ),
+            title: Text(
+              'Leave ${group.name}?',
+              style: const TextStyle(
+                fontSize: 16.5,
+                fontWeight: FontWeight.w800,
+                color: KijijiTokens.inkPrimary,
+              ),
+            ),
+            content: const Text(
+              'You will stop receiving new messages from this group until you rejoin.',
+              style: TextStyle(
+                fontSize: 13.5,
+                height: 1.4,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+            actions: <Widget>[
+              TextButton(
+                key: const Key('group_chat_leave_cancel_btn'),
+                style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                key: const Key('group_chat_leave_confirm_btn'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: KijijiTokens.statusDanger,
+                  foregroundColor: const Color(0xFFFFFFFF),
+                  minimumSize: const Size(44, 44),
+                ),
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('Leave Group'),
+              ),
+            ],
+          );
+        },
+      );
+      if (!mounted || confirmed != true) return;
       final ChatGroupOperationResult res = widget.facade.joinOrLeaveChatGroup(
         groupId: group.id,
         join: false,
@@ -170,7 +239,9 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
       if (!mounted) return;
       if (res.success) {
         widget.onStateChanged();
-        Navigator.of(context).pop();
+        if (context.mounted) {
+          Navigator.of(context).pop();
+        }
       } else {
         setState(() {
           _errorMessage = res.message;
@@ -236,7 +307,7 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
     final double topSafe = viewPadTop > padTop ? viewPadTop : padTop;
     final double effectiveTopSafe = topSafe * expandProgress;
     final double bottomInset = MediaQuery.viewInsetsOf(context).bottom;
-    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+    final double bottomSafe = effectiveBottomSafeInset(context);
     final double maxBubbleWidth =
         math.min(264.0, MediaQuery.sizeOf(context).width * 0.76);
 
@@ -468,7 +539,7 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                                         style: const TextStyle(
                                           fontSize: 11,
                                           fontWeight: FontWeight.w800,
-                                          color: KijijiTokens.accentBitcoin,
+                                          color: KijijiTokens.accentBitcoinInk,
                                         ),
                                       ),
                                       const SizedBox(height: 1),
@@ -536,19 +607,22 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                                           KijijiTokens.surfacePaper,
                                       child: pinnedAvatarUrl != null
                                           ? ClipOval(
-                                              child: Image.network(
-                                                pinnedAvatarUrl,
+                                              child: KijijiBlossomImage(
+                                                facade: widget.facade,
+                                                imageUrl: pinnedAvatarUrl,
                                                 width: 28,
                                                 height: 28,
                                                 fit: BoxFit.cover,
-                                                errorBuilder: (_, __, ___) =>
-                                                    Text(
-                                                  msg.senderInitials,
-                                                  style: const TextStyle(
-                                                    fontSize: 10.5,
-                                                    fontWeight: FontWeight.w800,
-                                                    color:
-                                                        KijijiTokens.inkPrimary,
+                                                fallbackBuilder: (_) => Center(
+                                                  child: Text(
+                                                    msg.senderInitials,
+                                                    style: const TextStyle(
+                                                      fontSize: 10.5,
+                                                      fontWeight:
+                                                          FontWeight.w800,
+                                                      color: KijijiTokens
+                                                          .inkPrimary,
+                                                    ),
                                                   ),
                                                 ),
                                               ),

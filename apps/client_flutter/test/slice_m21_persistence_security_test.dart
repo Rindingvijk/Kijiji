@@ -834,7 +834,13 @@ void main() {
       ).readAsStringSync();
       expect(
         mainActivitySrc,
-        contains('ScreenSecurityGuard.applyDefaultProtection(window)'),
+        contains('ScreenSecurityGuard.applyDefaultProtection(this)'),
+      );
+      expect(
+        mainActivitySrc.indexOf('ScreenSecurityGuard.applyDefaultProtection(this)'),
+        lessThan(mainActivitySrc.indexOf('super.onCreate(savedInstanceState)')),
+        reason:
+            'MainActivity.onCreate must apply FLAG_SECURE + recents protection BEFORE super.onCreate()',
       );
       expect(mainActivitySrc, contains('MediaPickerBridge'));
       final String mainDartSrc = File('lib/main.dart').readAsStringSync();

@@ -43,6 +43,7 @@ import 'screens/wallet_receipt_sheet.dart';
 import 'screens/workshop_drawers.dart';
 import 'screens/zap_sheet.dart';
 import 'theme.dart';
+import 'widgets/blossom_image.dart';
 import 'widgets/empty_state_sticker.dart';
 import 'widgets/master_chrome.dart';
 import 'widgets/rounded_sheet.dart';
@@ -581,16 +582,17 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                       ],
                     ),
             ),
-            IconButton(
-              key: const Key('hide_balance_toggle'),
-              tooltip: 'Toggle Hide Balance',
-              icon: KijijiStiftIcon(
-                _hideBalance ? StiftIconId.eyeOff : StiftIconId.eye,
-                color: KijijiTokens.inkOnEspresso,
-                size: 21,
+            if (!locked)
+              IconButton(
+                key: const Key('hide_balance_toggle'),
+                tooltip: 'Toggle Hide Balance',
+                icon: KijijiStiftIcon(
+                  _hideBalance ? StiftIconId.eyeOff : StiftIconId.eye,
+                  color: KijijiTokens.inkOnEspresso,
+                  size: 21,
+                ),
+                onPressed: () => setState(() => _hideBalance = !_hideBalance),
               ),
-              onPressed: () => setState(() => _hideBalance = !_hideBalance),
-            ),
           ],
         ),
         const SizedBox(height: 12),
@@ -668,6 +670,25 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   ),
                 ),
               ),
+              if (_marketQuery.isNotEmpty)
+                SizedBox(
+                  width: 36,
+                  height: 36,
+                  child: IconButton(
+                    key: const Key('market_search_clear_btn'),
+                    tooltip: 'Clear search',
+                    padding: EdgeInsets.zero,
+                    icon: const KijijiStiftIcon(
+                      StiftIconId.close,
+                      size: 16,
+                      color: KijijiTokens.inkOnEspressoMuted,
+                    ),
+                    onPressed: () {
+                      _marketSearchController.clear();
+                      setState(() => _marketQuery = '');
+                    },
+                  ),
+                ),
             ],
           ),
         ),
@@ -745,26 +766,30 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           key: const Key('classroom_progress_label'),
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
+          style: TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.w800,
-            color: KijijiTokens.accentBitcoin,
+            color: totalCount == 0
+                ? KijijiTokens.inkOnEspressoMuted
+                : KijijiTokens.accentBitcoin,
             fontFeatures: KijijiTokens.tabularFigures,
           ),
         ),
-        const SizedBox(height: 8),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(999),
-          child: LinearProgressIndicator(
-            key: const Key('classroom_progress_bar'),
-            minHeight: 8,
-            value: progress,
-            backgroundColor: KijijiTokens.surfaceEspressoElevated,
-            valueColor: const AlwaysStoppedAnimation<Color>(
-              KijijiTokens.accentBitcoin,
+        if (totalCount > 0) ...<Widget>[
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: LinearProgressIndicator(
+              key: const Key('classroom_progress_bar'),
+              minHeight: 8,
+              value: progress,
+              backgroundColor: KijijiTokens.surfaceEspressoElevated,
+              valueColor: const AlwaysStoppedAnimation<Color>(
+                KijijiTokens.accentBitcoin,
+              ),
             ),
           ),
-        ),
+        ],
       ],
     );
   }
@@ -1092,14 +1117,16 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           });
         },
         borderRadius: BorderRadius.circular(999),
-        child: Padding(
-          padding: const EdgeInsets.all(7),
-          child: KijijiStiftIcon(
-            StiftIconId.search,
-            size: 16,
-            color: active
-                ? KijijiTokens.surfaceEspresso
-                : KijijiTokens.inkOnEspresso,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+          child: Center(
+            child: KijijiStiftIcon(
+              StiftIconId.search,
+              size: 17,
+              color: active
+                  ? KijijiTokens.surfaceEspresso
+                  : KijijiTokens.inkOnEspresso,
+            ),
           ),
         ),
       ),
@@ -1123,21 +1150,26 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           key: key,
           onTap: onTap,
           borderRadius: BorderRadius.circular(999),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(
-              horizontal: 12,
-              vertical: 6,
-            ),
-            child: Text(
-              label,
-              maxLines: 1,
-              softWrap: false,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w800,
-                color: selected
-                    ? KijijiTokens.surfaceEspresso
-                    : KijijiTokens.inkOnEspresso,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: 10,
+              ),
+              child: Center(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: selected
+                        ? KijijiTokens.surfaceEspresso
+                        : KijijiTokens.inkOnEspresso,
+                  ),
+                ),
               ),
             ),
           ),
@@ -1147,15 +1179,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   }
 
   Widget _buildWorkshopHeaderContent() {
-    return Container(
-      key: const Key('workshop_header_banner'),
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(
-        color: KijijiTokens.surfaceEspressoElevated,
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: const Row(
+    return const Padding(
+      key: Key('workshop_header_banner'),
+      padding: EdgeInsets.symmetric(vertical: 4),
+      child: Row(
         children: <Widget>[
           KijijiStiftIcon(
             StiftIconId.wrench,
@@ -1169,7 +1196,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                fontSize: 12.5,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
                 color: KijijiTokens.inkOnEspressoMuted,
               ),
             ),
@@ -1185,6 +1213,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   ) {
     final bool isShopActive =
         snapshot.hasShopVault && snapshot.activeWalletSlot == ProfileSlot.shop;
+    final bool activeSlotLocked = isShopActive
+        ? widget.facade.shopBackupState != WalletBackupState.active
+        : !snapshot.isWalletUnlocked;
     final int activeSats = snapshot.activeBalanceSats;
     final int? balanceFiat = snapshot.activeBalanceFiatMajor;
     final Color primaryInk =
@@ -1271,76 +1302,168 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           ),
           const SizedBox(height: 10),
         ],
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: <Widget>[
-            Expanded(
-              child: InkWell(
-                key: const Key('wallet_balance_privacy_toggle'),
-                onTap: () => setState(() => _hideBalance = !_hideBalance),
-                borderRadius: BorderRadius.circular(10),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: Directionality(
-                    textDirection: TextDirection.ltr,
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: AlignmentDirectional.centerStart,
-                      child: Text(
-                        _hideBalance
-                            ? '•••••• sats'
-                            : '${formatGroupedInt(activeSats)} sats',
-                        key: const Key('wallet_tab_balance_ltr'),
+        if (activeSlotLocked) ...<Widget>[
+          Container(
+            key: const Key('wallet_header_locked_banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: isShopActive
+                  ? const Color(0x201E1512)
+                  : KijijiTokens.surfaceEspressoElevated,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: <Widget>[
+                KijijiStiftIcon(
+                  StiftIconId.padlock,
+                  size: 20,
+                  color: isShopActive
+                      ? KijijiTokens.surfaceEspresso
+                      : KijijiTokens.accentBitcoin,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        'Wallet Locked',
+                        key: const Key('wallet_header_locked_title'),
                         style: TextStyle(
-                          fontSize: 26,
+                          fontSize: 17,
                           fontWeight: FontWeight.w800,
                           color: primaryInk,
-                          letterSpacing: -0.4,
-                          fontFeatures: KijijiTokens.tabularFigures,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Complete your 12-word Backup Check to unlock Bitcoin.',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: mutedInk,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: EspressoActionPill(
+              key: const Key('wallet_header_unlock_backup_btn'),
+              icon: StiftIconId.shield,
+              label: 'Start Backup Check',
+              isPrimary: true,
+              onSunGold: isShopActive,
+              onPressed: () => _openSovereignBackupSheet(context, snapshot),
+            ),
+          ),
+        ] else ...<Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              Expanded(
+                child: InkWell(
+                  key: const Key('wallet_balance_privacy_toggle'),
+                  onTap: () => setState(() => _hideBalance = !_hideBalance),
+                  borderRadius: BorderRadius.circular(10),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: AlignmentDirectional.centerStart,
+                        child: Text(
+                          _hideBalance
+                              ? '•••••• sats'
+                              : '${formatGroupedInt(activeSats)} sats',
+                          key: const Key('wallet_tab_balance_ltr'),
+                          style: TextStyle(
+                            fontSize: 26,
+                            fontWeight: FontWeight.w800,
+                            color: primaryInk,
+                            letterSpacing: -0.4,
+                            fontFeatures: KijijiTokens.tabularFigures,
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
               ),
-            ),
-            IconButton(
-              key: const Key('wallet_hide_balance_toggle'),
-              tooltip: _hideBalance ? 'Show balance' : 'Hide balance',
-              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-              padding: EdgeInsets.zero,
-              icon: KijijiStiftIcon(
-                _hideBalance ? StiftIconId.eyeOff : StiftIconId.eye,
-                color: toggleIconInk,
-                size: 21,
+              IconButton(
+                key: const Key('wallet_hide_balance_toggle'),
+                tooltip: _hideBalance ? 'Show balance' : 'Hide balance',
+                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                padding: EdgeInsets.zero,
+                icon: KijijiStiftIcon(
+                  _hideBalance ? StiftIconId.eyeOff : StiftIconId.eye,
+                  color: toggleIconInk,
+                  size: 21,
+                ),
+                onPressed: () => setState(() => _hideBalance = !_hideBalance),
               ),
-              onPressed: () => setState(() => _hideBalance = !_hideBalance),
-            ),
-          ],
-        ),
-        if (balanceFiat != null && !_hideBalance)
-          Directionality(
-            textDirection: TextDirection.ltr,
-            child: Text(
-              '≈ ${formatGroupedInt(balanceFiat)} ${snapshot.fiatCurrency}',
-              key: const Key('wallet_tab_fiat_ltr'),
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-                color: mutedInk,
-                fontFeatures: KijijiTokens.tabularFigures,
-              ),
-            ),
+            ],
           ),
-        const SizedBox(height: 12),
-        Row(
-          children: <Widget>[
-            Expanded(
-              child: EspressoActionPill(
-                key: const Key('wallet_action_send_btn'),
-                icon: StiftIconId.arrowUp,
-                label: 'Send',
-                isPrimary: true,
+          if (balanceFiat != null && !_hideBalance)
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: Text(
+                '≈ ${formatGroupedInt(balanceFiat)} ${snapshot.fiatCurrency}',
+                key: const Key('wallet_tab_fiat_ltr'),
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: mutedInk,
+                  fontFeatures: KijijiTokens.tabularFigures,
+                ),
+              ),
+            ),
+          const SizedBox(height: 12),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: EspressoActionPill(
+                  key: const Key('wallet_action_send_btn'),
+                  icon: StiftIconId.arrowUp,
+                  label: 'Send',
+                  isPrimary: true,
+                  onSunGold: isShopActive,
+                  onPressed: () => _openAmountSheet(
+                    context,
+                    snapshot: snapshot,
+                    mode: BitcoinAmountSheetMode.send,
+                    walletSlot: snapshot.activeWalletSlot,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: EspressoActionPill(
+                  key: const Key('wallet_action_receive_btn'),
+                  icon: StiftIconId.arrowDown,
+                  label: 'Receive',
+                  onSunGold: isShopActive,
+                  onPressed: () => _openAmountSheet(
+                    context,
+                    snapshot: snapshot,
+                    mode: BitcoinAmountSheetMode.receive,
+                    walletSlot: snapshot.activeWalletSlot,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              EspressoActionPill(
+                key: const Key('wallet_action_qr_btn'),
+                icon: StiftIconId.qrScan,
+                label: 'Pay / Scan',
                 onSunGold: isShopActive,
                 onPressed: () => _openAmountSheet(
                   context,
@@ -1349,37 +1472,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   walletSlot: snapshot.activeWalletSlot,
                 ),
               ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: EspressoActionPill(
-                key: const Key('wallet_action_receive_btn'),
-                icon: StiftIconId.arrowDown,
-                label: 'Receive',
-                onSunGold: isShopActive,
-                onPressed: () => _openAmountSheet(
-                  context,
-                  snapshot: snapshot,
-                  mode: BitcoinAmountSheetMode.receive,
-                  walletSlot: snapshot.activeWalletSlot,
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            EspressoActionPill(
-              key: const Key('wallet_action_qr_btn'),
-              icon: StiftIconId.qrCode,
-              label: 'QR',
-              onSunGold: isShopActive,
-              onPressed: () => _openAmountSheet(
-                context,
-                snapshot: snapshot,
-                mode: BitcoinAmountSheetMode.receive,
-                walletSlot: snapshot.activeWalletSlot,
-              ),
-            ),
-          ],
-        ),
+            ],
+          ),
+        ],
       ],
     );
   }
@@ -1486,18 +1581,16 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 )
               : (pinnedOwnPictureUrl != null
                   ? ClipOval(
-                      child: Image.network(
-                        pinnedOwnPictureUrl,
+                      child: KijijiBlossomImage(
                         key: const Key('settings_header_avatar_network_image'),
+                        facade: widget.facade,
+                        imageUrl: pinnedOwnPictureUrl,
+                        allowedBlossomOriginUrl:
+                            widget.facade.activeBlossomOriginUrl,
                         width: 40,
                         height: 40,
                         fit: BoxFit.cover,
-                        errorBuilder: (
-                          BuildContext context,
-                          Object error,
-                          StackTrace? stackTrace,
-                        ) =>
-                            Text(
+                        fallbackBuilder: (BuildContext _) => Text(
                           initials,
                           key: const Key('settings_header_initials'),
                           style: const TextStyle(
@@ -1634,7 +1727,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               subtitle:
                   'Your ${_safeCommunityLabel(snapshot.communityShortName)} feed is quiet right now — check back shortly or share an update.',
               ctaLabel: 'Refresh Relay',
-              onCtaPressed: () => setState(() {}),
+              onCtaPressed: () => _handleSyncRefresh().ignore(),
             ),
           ),
         );
@@ -1649,7 +1742,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               subtitle:
                   'Something went wrong — please retry (trace_id attached).',
               ctaLabel: 'Retry Sync',
-              onCtaPressed: () => setState(() {}),
+              onCtaPressed: () => _handleSyncRefresh().ignore(),
             ),
           ),
         );
@@ -1701,6 +1794,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             language: _language,
             connectivity: widget.initialConnectivity,
             homeTiles: widget.facade.loadHomeTiles(),
+            facade: widget.facade,
             activeBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
             onOpenBackupKit: () => _openSovereignBackupSheet(context, snapshot),
             onOpenDms: () {
@@ -1817,6 +1911,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             section: _marketSection,
             searchQuery: _marketQuery,
             snapshot: snapshot,
+            facade: widget.facade,
             products: marketListings,
             merchants: marketMerchants,
             regionalMapMerchants: widget.facade.loadRegionalMapMerchants(),
@@ -1862,6 +1957,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           child: ClassroomTabBody(
             courses: courses,
             certificatesCount: certificates.length,
+            facade: widget.facade,
             allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
             onRefresh: () => _handleSyncRefresh().ignore(),
             onOpenCourse: (ClassroomCourseModel course) =>
@@ -1897,6 +1993,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             filter: _townsquareFilter,
             internationalFilter: _internationalFilter,
             language: _language,
+            facade: widget.facade,
             posts: feedPosts,
             savedPostIds: persistedSaved,
             rsvpEventIds: activeRsvpIds,
@@ -1998,13 +2095,16 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               _syncSensitiveTabSecurityLock();
             },
             onOpenProfile: (String pubkey) {
+              final bool isIntl =
+                  _townsquareScope == TownsquareScope.international;
               final String activeScopeWire =
-                  _townsquareScope == TownsquareScope.international
-                      ? 'PUBLIC_INTERNATIONAL'
-                      : 'LOCAL_COMMUNITY';
+                  isIntl ? 'PUBLIC_INTERNATIONAL' : 'LOCAL_COMMUNITY';
               _openPublicProfileSheet(
                 context,
                 pubkey,
+                scope: isIntl
+                    ? TownsquareScope.international
+                    : TownsquareScope.community,
                 zapScope: activeScopeWire,
                 zapOriginScope: activeScopeWire,
               );
@@ -2091,6 +2191,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         return SettingsTabBody(
           snapshot: snapshot,
           showDockLabels: _showDockLabels,
+          showDemoUnlock: widget.facade.supportsDemoBackupUnlock,
           language: _language,
           facade: widget.facade,
           onStateChanged: () => setState(() {}),
@@ -2261,10 +2362,14 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     final ({int amountSats, String comment})? picked = await showNip57ZapSheet(
       context: context,
       snapshot: snapshot,
+      facade: widget.facade,
       recipientName: authorProfile?.displayName ?? post.authorName,
       recipientInitials: post.authorInitials,
       recipientPictureBytes: authorProfile?.pictureBytes,
       recipientPictureUrl: authorProfile?.pictureUrl ?? post.authorPictureUrl,
+      isInternational: post.isInternational,
+      showInternationalImages: widget.facade.showInternationalImages,
+      privateCommunityHosts: widget.facade.privateCommunityHosts,
       allowedBlossomOriginUrl:
           post.isInternational ? null : widget.facade.activeBlossomOriginUrl,
       targetPreview: post.body,
@@ -2508,6 +2613,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       context: context,
       communityShortName: snapshot.communityShortName,
       merchants: widget.facade.loadAllMapMerchants(),
+      facade: widget.facade,
       focusedMerchant: focusedMerchant,
       mapConfig: widget.facade.loadCommunityMapConfig(),
       activeRelayHost: widget.facade.activeRelayHost,
@@ -2551,6 +2657,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   void _openPublicProfileSheet(
     BuildContext context,
     String pubkey, {
+    TownsquareScope scope = TownsquareScope.community,
     String zapScope = 'LOCAL_COMMUNITY',
     String? zapOriginScope,
     int? initialTabIndex,
@@ -2560,6 +2667,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       context: context,
       facade: widget.facade,
       initialPubkey: pubkey,
+      scope: scope,
       zapScope: zapScope,
       zapOriginScope: effectiveOrigin,
       initialTabIndex: initialTabIndex,
@@ -2890,6 +2998,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         _openPublicProfileSheet(
           context,
           pubkey,
+          scope: post.isInternational
+              ? TownsquareScope.international
+              : TownsquareScope.community,
           zapScope: scopeWire,
           zapOriginScope: scopeWire,
         );
@@ -3245,8 +3356,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         int? eventStartUnix,
         String? eventLocationLabel,
         bool pinAnnouncement = false,
-      }) {
-        final TownsquarePublishResult res = widget.facade.publishTownsquarePost(
+      }) async {
+        final TownsquarePublishResult res =
+            await widget.facade.publishTownsquarePostWithPhotos(
           scope: targetScope,
           originScope: targetScope,
           content: content,
@@ -3262,7 +3374,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           eventLocationLabel: eventLocationLabel,
           pinAnnouncement: pinAnnouncement,
         );
-        if (res.success) {
+        if (res.success && mounted) {
           setState(() {
             _townsquareScope = targetScope;
             _townsquareFilter = TownsquareFilter.all;
@@ -3314,6 +3426,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       context: context,
       item: item,
       snapshot: snapshot,
+      facade: widget.facade,
       allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
       onPayProduct: (MarketProductItem selected) =>
           _payMarketProduct(context, selected, widget.facade.loadHomeSnapshot()),
@@ -3402,9 +3515,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         String? pickupArea,
         ProfileSlot? authorSlot,
         String? listingId,
-      }) {
+      }) async {
         final MarketListingPublishResult res =
-            widget.facade.publishMarketListing(
+            await widget.facade.publishMarketListingWithPhotos(
           title: title,
           description: description,
           priceSats: priceSats,
@@ -3423,7 +3536,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           authorSlot: authorSlot,
           listingId: listingId,
         );
-        if (res.success) {
+        if (res.success && mounted) {
           setState(() {
             _marketSection = MarketSection.products;
             _marketQuery = '';
@@ -3496,6 +3609,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       context: context,
       initialCourse: course,
       loadLatestCourse: _findLatestCourseById,
+      facade: widget.facade,
       allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
       onToggleSaveOffline: (String courseId, bool savedOffline) {
         final bool ok = widget.facade.toggleCourseOfflineSaved(
@@ -3536,6 +3650,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       context: context,
       course: course,
       richLesson: lesson,
+      facade: widget.facade,
       allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
       onCompleteLesson: (
         String courseId,

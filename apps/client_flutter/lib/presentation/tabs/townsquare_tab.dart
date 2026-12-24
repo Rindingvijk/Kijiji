@@ -16,6 +16,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/stift_icon.dart';
 
@@ -31,6 +32,7 @@ enum _PostOverflowAction {
 class TownsquareTabBody extends StatelessWidget {
   const TownsquareTabBody({
     super.key,
+    this.facade,
     required this.scope,
     required this.filter,
     this.internationalFilter = InternationalFilter.all,
@@ -75,6 +77,7 @@ class TownsquareTabBody extends StatelessWidget {
     this.onJoinGroup,
   });
 
+  final AppRuntimeFacade? facade;
   final TownsquareScope scope;
   final TownsquareFilter filter;
   final InternationalFilter internationalFilter;
@@ -678,20 +681,25 @@ class TownsquareTabBody extends StatelessWidget {
                           backgroundColor: KijijiTokens.surfacePaper,
                           child: pinnedPeerPictureUrl != null
                               ? ClipOval(
-                                  child: Image.network(
-                                    pinnedPeerPictureUrl,
+                                  child: KijijiBlossomImage(
                                     key: Key(
                                       'dm_thread_avatar_${latest.peerPubkey}',
                                     ),
+                                    facade: facade,
+                                    imageUrl: pinnedPeerPictureUrl,
+                                    allowedBlossomOriginUrl:
+                                        _allowedBlossomOrigin,
                                     width: 40,
                                     height: 40,
                                     fit: BoxFit.cover,
-                                    errorBuilder: (_, __, ___) => Text(
-                                      initials,
-                                      style: const TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w800,
-                                        color: KijijiTokens.inkPrimary,
+                                    fallbackBuilder: (_) => Center(
+                                      child: Text(
+                                        initials,
+                                        style: const TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: KijijiTokens.inkPrimary,
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -950,8 +958,9 @@ class TownsquareTabBody extends StatelessWidget {
     }
     if (tiles.isEmpty && !post.isInternational && post.imageRefs.isNotEmpty) {
       for (int i = 0; i < post.imageRefs.length; i++) {
+        final String rawRef = post.imageRefs[i];
         final String? pinnedUrl = AppRuntimeFacade.resolvePinnedBlossomImageUrl(
-          post.imageRefs[i],
+          rawRef,
           allowedBlossomOriginUrl: _allowedBlossomOrigin,
         );
         if (pinnedUrl == null) continue;
@@ -960,16 +969,34 @@ class TownsquareTabBody extends StatelessWidget {
             key: Key('post_photo_net_${post.id}_$i'),
             onTap: () => _openLightbox(
               context,
-              Image.network(pinnedUrl, fit: BoxFit.contain),
+              KijijiBlossomImage(
+                facade: facade,
+                imageUrl: pinnedUrl,
+                allowedBlossomOriginUrl: _allowedBlossomOrigin,
+                fit: BoxFit.contain,
+                fallbackBuilder: (_) => const SizedBox.shrink(),
+              ),
             ),
             child: ClipRRect(
               borderRadius: BorderRadius.circular(14),
-              child: Image.network(
-                pinnedUrl,
+              child: KijijiBlossomImage(
+                facade: facade,
+                imageUrl: pinnedUrl,
+                allowedBlossomOriginUrl: _allowedBlossomOrigin,
                 width: 172,
                 height: 126,
                 fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                fallbackBuilder: (_) => Container(
+                  width: 172,
+                  height: 126,
+                  color: KijijiTokens.surfaceEditorialTint,
+                  alignment: Alignment.center,
+                  child: const KijijiStiftIcon(
+                    StiftIconId.image,
+                    size: 24,
+                    color: KijijiTokens.inkMuted,
+                  ),
+                ),
               ),
             ),
           ),
@@ -1493,18 +1520,28 @@ class TownsquareTabBody extends StatelessWidget {
                                     : KijijiTokens.surfacePaper,
                             child: resolvedAuthorPictureUrl != null
                                 ? ClipOval(
-                                    child: Image.network(
-                                      resolvedAuthorPictureUrl,
+                                    child: KijijiBlossomImage(
                                       key: Key('post_author_avatar_${post.id}'),
+                                      facade: facade,
+                                      imageUrl: resolvedAuthorPictureUrl,
+                                      isInternational: post.isInternational,
+                                      showInternationalImages:
+                                          showInternationalImages,
+                                      privateCommunityHosts:
+                                          privateCommunityHosts,
+                                      allowedBlossomOriginUrl:
+                                          _allowedBlossomOrigin,
                                       width: 38,
                                       height: 38,
                                       fit: BoxFit.cover,
-                                      errorBuilder: (_, __, ___) => Text(
-                                        post.authorInitials,
-                                        style: const TextStyle(
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w800,
-                                          color: KijijiTokens.inkPrimary,
+                                      fallbackBuilder: (_) => Center(
+                                        child: Text(
+                                          post.authorInitials,
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w800,
+                                            color: KijijiTokens.inkPrimary,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -1708,7 +1745,7 @@ class TownsquareTabBody extends StatelessWidget {
                       onPressed: () => onToggleRsvp(post.id),
                       style: FilledButton.styleFrom(
                         backgroundColor: isGoing
-                            ? KijijiTokens.statusPositive
+                            ? KijijiTokens.statusPositiveInk
                             : KijijiTokens.surfaceEspresso,
                         foregroundColor: const Color(0xFFFFFFFF),
                         minimumSize: const Size(44, 34),
@@ -1777,7 +1814,7 @@ class TownsquareTabBody extends StatelessWidget {
                             fontSize: 10.5,
                             fontWeight: FontWeight.w800,
                             letterSpacing: 0.6,
-                            color: KijijiTokens.accentBitcoin,
+                            color: KijijiTokens.accentBitcoinInk,
                           ),
                         ),
                         const SizedBox(height: 3),
@@ -1844,7 +1881,7 @@ class TownsquareTabBody extends StatelessWidget {
                       style: const TextStyle(
                         fontSize: 11.5,
                         fontWeight: FontWeight.w700,
-                        color: KijijiTokens.accentBitcoin,
+                        color: KijijiTokens.accentBitcoinInk,
                       ),
                     ),
                   ),
@@ -1987,10 +2024,10 @@ class TownsquareTabBody extends StatelessWidget {
                         key: Key('repost_post_${post.id}'),
                         icon: StiftIconId.repost,
                         iconColor: post.isRepostedByMe
-                            ? KijijiTokens.statusPositive
+                            ? KijijiTokens.statusPositiveInk
                             : KijijiTokens.inkSecondary,
                         labelColor: post.isRepostedByMe
-                            ? KijijiTokens.statusPositive
+                            ? KijijiTokens.statusPositiveInk
                             : KijijiTokens.inkSecondary,
                         label: '${post.repostsCount}',
                         onTap: onRepostPost != null
@@ -2002,10 +2039,10 @@ class TownsquareTabBody extends StatelessWidget {
                         key: Key('like_post_${post.id}'),
                         icon: StiftIconId.heart,
                         iconColor: post.isLikedByMe
-                            ? KijijiTokens.accentBitcoin
+                            ? KijijiTokens.accentBitcoinInk
                             : KijijiTokens.inkSecondary,
                         labelColor: post.isLikedByMe
-                            ? KijijiTokens.accentBitcoin
+                            ? KijijiTokens.accentBitcoinInk
                             : KijijiTokens.inkSecondary,
                         label: '${post.likesCount}',
                         onTap: onLikePost != null

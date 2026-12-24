@@ -652,6 +652,21 @@ void main() {
           'RESET',
         );
         await tester.pumpAndSettle();
+        // HIGH-04: Confirm remains disabled until valid Spend PIN is also entered!
+        expect(
+          tester
+              .widget<FilledButton>(
+                find.byKey(const Key('settings_reset_confirm_btn')),
+              )
+              .onPressed,
+          isNull,
+        );
+        // Wrong Spend PIN ('123456' after earlier Change PIN -> '654321') MUST fail closed!
+        await tester.enterText(
+          find.byKey(const Key('reset_device_spend_pin_input')),
+          '123456',
+        );
+        await tester.pumpAndSettle();
         expect(
           tester
               .widget<FilledButton>(
@@ -660,7 +675,20 @@ void main() {
               .onPressed,
           isNotNull,
         );
+        await tester.tap(find.byKey(const Key('settings_reset_confirm_btn')));
+        await tester.pumpAndSettle();
+        expect(resetCallbackFired, isFalse);
+        expect(
+          find.byKey(const Key('settings_reset_device_dialog')),
+          findsOneWidget,
+        );
 
+        // Correct updated Spend PIN ('654321') wipes cleanly!
+        await tester.enterText(
+          find.byKey(const Key('reset_device_spend_pin_input')),
+          '654321',
+        );
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('settings_reset_confirm_btn')));
         await tester.pumpAndSettle();
         expect(resetCallbackFired, isTrue);

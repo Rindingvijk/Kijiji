@@ -18,6 +18,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
@@ -423,14 +424,21 @@ class _CustomerPosDisplayScreenState extends State<CustomerPosDisplayScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final Widget screen;
     if (_tokenInvalid) {
-      return _buildInvalidTokenView();
+      screen = _buildInvalidTokenView();
+    } else if (_state.isPaid) {
+      screen = _buildPaidCelebrationView(context);
+    } else {
+      screen = _buildMainDisplayScaffold(context);
     }
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: KijijiTokens.darkHeaderOverlayStyle,
+      child: screen,
+    );
+  }
 
-    if (_state.isPaid) {
-      return _buildPaidCelebrationView(context);
-    }
-
+  Widget _buildMainDisplayScaffold(BuildContext context) {
     final Color bg = _isDaylightMode
         ? KijijiTokens.surfacePaper
         : KijijiTokens.surfaceEspresso;

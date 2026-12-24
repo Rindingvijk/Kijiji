@@ -18,6 +18,7 @@ import '../../application/app_runtime_facade.dart';
 import '../../application/classroom/lesson_markdown_parser.dart'
     show sanitizePinnedBlossomAttachmentUrl;
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/stift_icon.dart';
 
@@ -29,6 +30,7 @@ class ClassroomTabBody extends StatelessWidget {
     required this.onOpenCourse,
     required this.onContinueLesson,
     required this.onOpenCertificates,
+    this.facade,
     this.allowedBlossomOriginUrl,
     this.onRefresh,
   });
@@ -41,6 +43,7 @@ class ClassroomTabBody extends StatelessWidget {
     ClassroomLessonModel lesson,
   ) onContinueLesson;
   final VoidCallback onOpenCertificates;
+  final AppRuntimeFacade? facade;
   final String? allowedBlossomOriginUrl;
   final VoidCallback? onRefresh;
 
@@ -175,7 +178,7 @@ class ClassroomTabBody extends StatelessWidget {
                         fontSize: 10.5,
                         fontWeight: FontWeight.w800,
                         letterSpacing: 0.6,
-                        color: KijijiTokens.accentBitcoin,
+                        color: KijijiTokens.accentBitcoinInk,
                       ),
                     ),
                     const SizedBox(height: 3),
@@ -356,7 +359,7 @@ class ClassroomTabBody extends StatelessWidget {
                           style: TextStyle(
                             fontSize: 9.5,
                             fontWeight: FontWeight.w800,
-                            color: KijijiTokens.statusPositive,
+                            color: KijijiTokens.statusPositiveInk,
                           ),
                         ),
                       ),
@@ -453,7 +456,7 @@ class ClassroomTabBody extends StatelessWidget {
                             fontSize: 11,
                             fontWeight: FontWeight.w800,
                             color: course.isCompleted
-                                ? KijijiTokens.statusPositive
+                                ? KijijiTokens.statusPositiveInk
                                 : KijijiTokens.inkSecondary,
                             fontFeatures: KijijiTokens.tabularFigures,
                           ),
@@ -475,11 +478,13 @@ class ClassroomTabBody extends StatelessWidget {
     String? pinnedCoverUrl,
   ) {
     if (pinnedCoverUrl != null) {
-      return Image.network(
-        pinnedCoverUrl,
+      return KijijiBlossomImage(
+        facade: facade,
+        imageUrl: pinnedCoverUrl,
+        allowedBlossomOriginUrl: allowedBlossomOriginUrl,
         fit: BoxFit.cover,
         alignment: Alignment.topCenter,
-        errorBuilder: (_, __, ___) => _buildVectorFallbackCover(course),
+        fallbackBuilder: (_) => _buildVectorFallbackCover(course),
       );
     }
     if (course.coverAssetPath != null &&

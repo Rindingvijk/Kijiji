@@ -23,6 +23,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../application/map/map_tile_service.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
@@ -33,6 +34,7 @@ Future<void> showLocalMerchantMapSheet({
   required BuildContext context,
   required String communityShortName,
   required List<MarketMerchantItem> merchants,
+  AppRuntimeFacade? facade,
   MarketMerchantItem? focusedMerchant,
   CommunityMapConfig? mapConfig,
   String? activeRelayHost,
@@ -56,6 +58,7 @@ Future<void> showLocalMerchantMapSheet({
       return LocalMerchantMapSheet(
         communityShortName: communityShortName,
         merchants: merchants,
+        facade: facade,
         focusedMerchant: focusedMerchant,
         mapConfig: mapConfig,
         activeRelayHost: activeRelayHost,
@@ -81,6 +84,7 @@ class LocalMerchantMapSheet extends StatefulWidget {
     super.key,
     required this.communityShortName,
     required this.merchants,
+    this.facade,
     this.focusedMerchant,
     this.mapConfig,
     this.activeRelayHost,
@@ -100,6 +104,7 @@ class LocalMerchantMapSheet extends StatefulWidget {
 
   final String communityShortName;
   final List<MarketMerchantItem> merchants;
+  final AppRuntimeFacade? facade;
   final MarketMerchantItem? focusedMerchant;
   final CommunityMapConfig? mapConfig;
   final String? activeRelayHost;
@@ -395,7 +400,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   Widget build(BuildContext context) {
     final List<MerchantMapPinModel> pins = _buildPins();
     final double topSafe = MediaQuery.paddingOf(context).top;
-    final double bottomSafe = MediaQuery.viewPaddingOf(context).bottom;
+    final double bottomSafe = effectiveBottomSafeInset(context);
 
     final double expandProgress =
         ((_sheetExtent - _initialExtent) / (_maxExtent - _initialExtent))
@@ -1461,12 +1466,14 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
                 ),
                 clipBehavior: Clip.antiAlias,
                 child: pin.avatarUrl != null
-                    ? Image.network(
-                        pin.avatarUrl!,
+                    ? KijijiBlossomImage(
+                        facade: widget.facade,
+                        imageUrl: pin.avatarUrl,
+                        allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
                         width: 44,
                         height: 44,
                         fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => avatarFallback,
+                        fallbackBuilder: (_) => avatarFallback,
                       )
                     : avatarFallback,
               ),

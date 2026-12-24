@@ -1480,6 +1480,9 @@ class UserProfileModel {
     this.website,
     this.neighborhoodLabel,
     this.roleBadge = 'Community Member',
+    this.authoritativeRole,
+    this.isVerifiedMerchant = false,
+    this.isCommunitySteward = false,
     this.linkedShopPubkey,
     this.linkedOwnerPubkey,
     this.payoutTargetChangedRecently = false,
@@ -1518,6 +1521,17 @@ class UserProfileModel {
   final String? website;
   final String? neighborhoodLabel;
   final String roleBadge;
+
+  /// Canonical authoritative community role wire tag hydrated from Rust/community
+  /// state (e.g. `verified_merchant`, `owner`, `board_admin`, `moderator`), or `null`
+  /// when unavailable (`MED-05`).
+  final String? authoritativeRole;
+
+  /// Authoritative Verified Merchant flag hydrated from structured slot/role data (`MED-05`).
+  final bool isVerifiedMerchant;
+
+  /// Authoritative Community Steward flag (`Owner`/`BoardAdmin`/`Moderator`) (`MED-05`).
+  final bool isCommunitySteward;
   final String? linkedShopPubkey;
   final String? linkedOwnerPubkey;
   final bool payoutTargetChangedRecently;
@@ -1591,6 +1605,10 @@ class UserProfileModel {
     String? neighborhoodLabel,
     bool clearNeighborhoodLabel = false,
     String? roleBadge,
+    String? authoritativeRole,
+    bool clearAuthoritativeRole = false,
+    bool? isVerifiedMerchant,
+    bool? isCommunitySteward,
     String? linkedShopPubkey,
     String? linkedOwnerPubkey,
     bool? payoutTargetChangedRecently,
@@ -1635,6 +1653,11 @@ class UserProfileModel {
           ? null
           : (neighborhoodLabel ?? this.neighborhoodLabel),
       roleBadge: roleBadge ?? this.roleBadge,
+      authoritativeRole: clearAuthoritativeRole
+          ? null
+          : (authoritativeRole ?? this.authoritativeRole),
+      isVerifiedMerchant: isVerifiedMerchant ?? this.isVerifiedMerchant,
+      isCommunitySteward: isCommunitySteward ?? this.isCommunitySteward,
       linkedShopPubkey: linkedShopPubkey ?? this.linkedShopPubkey,
       linkedOwnerPubkey: linkedOwnerPubkey ?? this.linkedOwnerPubkey,
       payoutTargetChangedRecently:
@@ -2322,7 +2345,8 @@ String? _canonicalizeSecureCommunityOrigin(String rawOrigin) {
   return 'wss://$host';
 }
 
-/// Strictly parses `nostr+community://`, `wss://`, or `https://` community address / invite URI.
+/// Strictly parses `nostr+community://`, `wss://`, `https://`, or bare public FQDN
+/// community address / invite URI (auto-prepending `wss://` for bare hostnames, `M1`).
 ///
 /// Security invariants (`ARCH-M2S2-001` §3, `SEC-M22-SPEC-06`):
 /// - Rejects `http://`, `ws://`, `javascript:`, `file:`, embedded userinfo (`@`),
@@ -2335,7 +2359,17 @@ ParsedCommunityInviteUri? parseCommunityInviteUri(String rawInput) {
   if (trimmed.isEmpty || _forbiddenUriCtlOrBidiPattern.hasMatch(trimmed)) {
     return null;
   }
-  final Uri? uri = Uri.tryParse(trimmed);
+  String candidate = trimmed;
+  // M1: Accept bare public hostnames (e.g. `relay.community.example`) with no
+  // `://` scheme, no `:`, no `@`, and at least one `.` by prepending `wss://`
+  // before running strict host/port/path/query validation.
+  if (!candidate.contains('://') &&
+      !candidate.contains(':') &&
+      !candidate.contains('@') &&
+      candidate.contains('.')) {
+    candidate = 'wss://$candidate';
+  }
+  final Uri? uri = Uri.tryParse(candidate);
   if (uri == null || !uri.hasScheme || !uri.hasAuthority) {
     return null;
   }

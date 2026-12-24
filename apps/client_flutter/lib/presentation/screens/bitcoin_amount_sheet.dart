@@ -175,9 +175,6 @@ class _DmPickerPeer {
 }
 
 class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
-  static const String _defaultOnChainAddress =
-      'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
-
   late bool _isSatsPrimary;
   late bool _receiveOnChainTab;
   bool _receiveAmountKeypadActive = false;
@@ -189,6 +186,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   final TextEditingController _spendPinController = TextEditingController();
   final FocusNode _spendPinFocus = FocusNode();
 
+  bool _hasSheetSensitiveLock = false;
+  ScreenSecurityController? _sheetSecurityController;
   bool _awaitingPin = false;
   bool _hasPinSensitiveLock = false;
   ScreenSecurityController? _pinSecurityController;
@@ -279,19 +278,29 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         slot: widget.walletSlot,
         rail: 'bitcoin_l1',
       );
-      if (res.success && res.address != null && res.address!.isNotEmpty) {
-        _resolvedOnChainAddress = res.address;
+      final String? trimmed = res.address?.trim();
+      if (res.success && trimmed != null && trimmed.isNotEmpty) {
+        _resolvedOnChainAddress = trimmed;
       } else {
-        _onChainAddressError = res.message;
+        _onChainAddressError = res.message.trim().isNotEmpty
+            ? res.message.trim()
+            : 'Bitcoin receive address unavailable until live wallet connects.';
       }
     } on Object {
-      _resolvedOnChainAddress = _defaultOnChainAddress;
+      _onChainAddressError =
+          'Bitcoin receive address unavailable until live wallet connects.';
     }
   }
 
   @override
   void initState() {
     super.initState();
+    _sheetSecurityController =
+        widget.screenSecurity ??
+        ScreenSecurityScope.readOf(context) ??
+        ScreenSecurityController.shared;
+    _hasSheetSensitiveLock = true;
+    _sheetSecurityController!.acquireSensitiveLock().ignore();
     _isSatsPrimary = _isSatsOnlyLocked;
     _receiveOnChainTab = widget.mode == BitcoinAmountSheetMode.receive &&
         widget.initialOnChainTab;
@@ -314,23 +323,30 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   @override
   void didUpdateWidget(covariant BitcoinAmountSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (_hasPinSensitiveLock &&
-        !identical(oldWidget.screenSecurity, widget.screenSecurity)) {
-      _pinSecurityController?.releaseSensitiveLock().ignore();
-      _pinSecurityController =
+    if (!identical(oldWidget.screenSecurity, widget.screenSecurity)) {
+      final ScreenSecurityController next =
           widget.screenSecurity ??
           ScreenSecurityScope.readOf(context) ??
           ScreenSecurityController.shared;
-      _pinSecurityController!.acquireSensitiveLock().ignore();
-    }
-    if (_hasCompletedSensitiveLock &&
-        !identical(oldWidget.screenSecurity, widget.screenSecurity)) {
-      _completedSecurityController?.releaseSensitiveLock().ignore();
-      _completedSecurityController =
-          widget.screenSecurity ??
-          ScreenSecurityScope.readOf(context) ??
-          ScreenSecurityController.shared;
-      _completedSecurityController!.acquireSensitiveLock().ignore();
+      if (_hasSheetSensitiveLock && !identical(_sheetSecurityController, next)) {
+        final ScreenSecurityController? previous = _sheetSecurityController;
+        _sheetSecurityController = next;
+        next.acquireSensitiveLock().ignore();
+        previous?.releaseSensitiveLock().ignore();
+      }
+      if (_hasPinSensitiveLock && !identical(_pinSecurityController, next)) {
+        final ScreenSecurityController? previous = _pinSecurityController;
+        _pinSecurityController = next;
+        next.acquireSensitiveLock().ignore();
+        previous?.releaseSensitiveLock().ignore();
+      }
+      if (_hasCompletedSensitiveLock &&
+          !identical(_completedSecurityController, next)) {
+        final ScreenSecurityController? previous = _completedSecurityController;
+        _completedSecurityController = next;
+        next.acquireSensitiveLock().ignore();
+        previous?.releaseSensitiveLock().ignore();
+      }
     }
     if (oldWidget.recipientTarget != widget.recipientTarget ||
         oldWidget.recipientPubkey != widget.recipientPubkey ||
@@ -390,6 +406,11 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   void dispose() {
     _releasePinSensitiveLock();
     _releaseCompletedSensitiveLock();
+    if (_hasSheetSensitiveLock) {
+      _hasSheetSensitiveLock = false;
+      _sheetSecurityController?.releaseSensitiveLock().ignore();
+      _sheetSecurityController = null;
+    }
     _clearPendingPayoutConfirmation();
     _spendPinController.clear();
     _spendPinController.dispose();
@@ -942,13 +963,15 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       });
       return;
     }
-    _releasePinSensitiveLock();
     setState(() {
       _awaitingPin = false;
       _errorMessage = null;
       _errorTraceId = null;
     });
     _submitAction();
+    if (!_awaitingPin) {
+      _releasePinSensitiveLock();
+    }
   }
 
   Widget _buildSpendPinUnlockCard() {
@@ -1148,6 +1171,17 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       for (final UserProfileModel p in widget.facade.loadKnownProfiles())
         p.pubkey: p,
     };
+    final bool restrictToMerchantsOrStewards =
+        widget.facade.isActiveMemberTourist;
+    bool isAllowedDmPeer(String pk, UserProfileModel? known) {
+      if (!restrictToMerchantsOrStewards) {
+        return true;
+      }
+      final UserProfileModel? resolved =
+          known ?? widget.facade.loadPublicProfile(pk);
+      return resolved != null &&
+          widget.facade.isAuthoritativeMerchantOrSteward(resolved);
+    }
 
     final Map<String, _DmPickerPeer> ordered = <String, _DmPickerPeer>{};
 
@@ -1160,6 +1194,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         continue;
       }
       final UserProfileModel? known = knownByPubkey[pk];
+      if (!isAllowedDmPeer(pk, known)) {
+        continue;
+      }
       final String? knownLoc = known?.neighborhoodLabel;
       ordered[pk] = _DmPickerPeer(
         pubkey: pk,
@@ -1177,6 +1214,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         continue;
       }
       final UserProfileModel? known = knownByPubkey[pk];
+      if (!isAllowedDmPeer(pk, known)) {
+        continue;
+      }
       final String? knownLoc = known?.neighborhoodLabel;
       ordered[pk] = _DmPickerPeer(
         pubkey: pk,
@@ -1190,6 +1230,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     for (final UserProfileModel p in widget.facade.loadKnownProfiles()) {
       final String pk = p.pubkey.trim();
       if (pk.isEmpty || excludedPubkeys.contains(pk) || ordered.containsKey(pk)) {
+        continue;
+      }
+      if (!isAllowedDmPeer(pk, p)) {
         continue;
       }
       final String? loc = p.neighborhoodLabel;
@@ -1931,10 +1974,78 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
 
   Widget _buildOnChainAddressView() {
     _ensureOnChainReceiveAddressLoaded();
-    final String activeAddr =
-        (_resolvedOnChainAddress != null && _resolvedOnChainAddress!.isNotEmpty)
-            ? _resolvedOnChainAddress!
-            : _defaultOnChainAddress;
+    final String? activeAddr =
+        (_resolvedOnChainAddress != null &&
+                _resolvedOnChainAddress!.trim().isNotEmpty)
+            ? _resolvedOnChainAddress!.trim()
+            : null;
+    if (activeAddr == null) {
+      final String errorText =
+          (_onChainAddressError != null &&
+                  _onChainAddressError!.trim().isNotEmpty)
+              ? _onChainAddressError!.trim()
+              : 'Bitcoin receive address unavailable until live wallet connects.';
+      return Column(
+        key: const Key('receive_onchain_view'),
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          const Text(
+            'Bitcoin Address (On-Chain)',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.inkPrimary,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Container(
+            key: const Key('receive_onchain_error_card'),
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: KijijiTokens.statusCautionTint,
+              borderRadius: BorderRadius.circular(18),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                const Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: <Widget>[
+                    KijijiStiftIcon(
+                      StiftIconId.warning,
+                      size: 20,
+                      color: KijijiTokens.statusCaution,
+                    ),
+                    SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        'Address Unavailable',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  errorText,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    height: 1.4,
+                    color: KijijiTokens.inkSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
     final String chunked =
         widget.facade.formatL1AddressChunks(activeAddr);
     return Column(

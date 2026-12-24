@@ -110,7 +110,11 @@ class WorkshopTabBody extends StatelessWidget {
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
         final int crossAxisCount = constraints.maxWidth < 300 ? 1 : 2;
-        final double aspectRatio = constraints.maxWidth < 340 ? 0.98 : 1.08;
+        final double textScale =
+            MediaQuery.textScalerOf(context).scale(14.0) / 14.0;
+        final double tileExtent =
+            (158.0 + (textScale > 1.05 ? (textScale - 1.0) * 64.0 : 0.0))
+                .clamp(158.0, 240.0);
         return GridView.builder(
           key: const Key('workshop_tools_grid'),
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 116),
@@ -118,7 +122,7 @@ class WorkshopTabBody extends StatelessWidget {
             crossAxisCount: crossAxisCount,
             crossAxisSpacing: 12,
             mainAxisSpacing: 12,
-            childAspectRatio: aspectRatio,
+            mainAxisExtent: tileExtent,
           ),
           itemCount: snapshot.tools.length,
           itemBuilder: (BuildContext context, int index) {
@@ -148,20 +152,14 @@ class _WorkshopToolTile extends StatelessWidget {
     final bool isExternal = tool.kind == WorkshopToolKind.externalLink;
     final StiftIconId icon = resolveWorkshopStiftIcon(tool.iconId);
 
-    return Material(
-      color: KijijiTokens.surfaceCardWhite,
-      borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
-      clipBehavior: Clip.antiAlias,
+    return BorderlessCard(
+      padding: EdgeInsets.zero,
       child: InkWell(
         key: Key('workshop_tool_tile_${tool.id}'),
         onTap: onTap,
         borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
-        child: Container(
+        child: Padding(
           padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
-            boxShadow: KijijiTokens.cardShadow,
-          ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
@@ -205,7 +203,7 @@ class _WorkshopToolTile extends StatelessWidget {
                     ),
                 ],
               ),
-              const Spacer(),
+              const SizedBox(height: 14),
               Text(
                 tool.title,
                 maxLines: 2,
@@ -218,14 +216,16 @@ class _WorkshopToolTile extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 4),
-              Text(
-                tool.subtitle,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 11.5,
-                  height: 1.3,
-                  color: KijijiTokens.inkSecondary,
+              Flexible(
+                child: Text(
+                  tool.subtitle,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    height: 1.3,
+                    color: KijijiTokens.inkSecondary,
+                  ),
                 ),
               ),
             ],

@@ -4,6 +4,7 @@
 ///
 /// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi` or `lib/core/security/` imports.
 
+import 'dart:async' show FutureOr;
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
@@ -13,7 +14,8 @@ import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 
-typedef TownsquareRichPublishCallback = TownsquarePublishResult Function({
+typedef TownsquareRichPublishCallback = FutureOr<TownsquarePublishResult>
+    Function({
   required String content,
   required TownsquarePostKind postKind,
   required ProfileSlot authorSlot,
@@ -214,6 +216,13 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
         _error = null;
         _errorTraceId = null;
       });
+    } on ImagePickerException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isPickingPhoto = false;
+        _error = e.message;
+        _errorTraceId = 'img-picker-${e.errorCode.toLowerCase()}';
+      });
     } on ImageValidationException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -358,38 +367,61 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
       }
     }
 
-    final TownsquarePublishResult res = widget.onPublishRich != null
-        ? widget.onPublishRich!(
-            content: _contentController.text.trim(),
-            postKind: effectiveKind,
-            authorSlot: effectiveSlot,
-            discountPercent: isDiscount ? _discountPercent : null,
-            photoBytesList: _pickedPhotos.isNotEmpty
-                ? List<Uint8List>.unmodifiable(_pickedPhotos)
-                : null,
-            imageRefs: verifiedImageRefs,
-            linkedListingId: isDiscount ? _selectedListingId : null,
-            discountExpiresAtUnix: discountExpiresAtUnix,
-            eventTitle: isEvent ? _eventTitleController.text.trim() : null,
-            eventStartUnix: eventStartUnix,
-            eventLocationLabel:
-                isEvent ? _eventLocationController.text.trim() : null,
-            pinAnnouncement:
-                isAnnouncement && widget.isSteward && _pinAnnouncement,
-          )
-        : widget.onPublish!(
-            content: _contentController.text.trim(),
-            discountPercent: isDiscount ? _discountPercent : null,
-          );
+    setState(() {
+      _isUploadingPhotos = true;
+      _error = null;
+      _errorTraceId = null;
+    });
+    late final TownsquarePublishResult res;
+    try {
+      res = widget.onPublishRich != null
+          ? await widget.onPublishRich!(
+              content: _contentController.text.trim(),
+              postKind: effectiveKind,
+              authorSlot: effectiveSlot,
+              discountPercent: isDiscount ? _discountPercent : null,
+              photoBytesList: _pickedPhotos.isNotEmpty
+                  ? List<Uint8List>.unmodifiable(_pickedPhotos)
+                  : null,
+              imageRefs: verifiedImageRefs,
+              linkedListingId: isDiscount ? _selectedListingId : null,
+              discountExpiresAtUnix: discountExpiresAtUnix,
+              eventTitle: isEvent ? _eventTitleController.text.trim() : null,
+              eventStartUnix: eventStartUnix,
+              eventLocationLabel:
+                  isEvent ? _eventLocationController.text.trim() : null,
+              pinAnnouncement:
+                  isAnnouncement && widget.isSteward && _pinAnnouncement,
+            )
+          : widget.onPublish!(
+              content: _contentController.text.trim(),
+              discountPercent: isDiscount ? _discountPercent : null,
+            );
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _isUploadingPhotos = false;
+        _error = 'Unable to publish right now. Please try again.';
+        _errorTraceId = 'compose-publish-error';
+      });
+      return;
+    }
 
-    if (res.success) {
-      _zeroizeAndClearPickedPhotos();
-      if (mounted) {
-        Navigator.of(context).maybePop();
+    if (!mounted) {
+      if (res.success) {
+        _zeroizeAndClearPickedPhotos();
       }
       return;
     }
+
+    if (res.success) {
+      _zeroizeAndClearPickedPhotos();
+      setState(() => _isUploadingPhotos = false);
+      Navigator.of(context).maybePop();
+      return;
+    }
     setState(() {
+      _isUploadingPhotos = false;
       _error = res.errorCode != null
           ? '${res.message} (${res.errorCode})'
           : res.message;
@@ -1118,7 +1150,6 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                         ),
                       ),
                       value: _pinAnnouncement,
-                      activeThumbColor: KijijiTokens.accentBitcoin,
                       onChanged: (bool v) =>
                           setState(() => _pinAnnouncement = v),
                     ),
@@ -1173,9 +1204,13 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
             width: double.infinity,
             child: FilledButton(
               key: const Key('compose_publish_btn'),
-              onPressed: _isUploadingPhotos ? null : _submit,
+              onPressed: _isUploadingPhotos ? null : () => _submit().ignore(),
               child: Text(
-                _isUploadingPhotos ? 'Uploading photos…' : publishButtonLabel,
+                _isUploadingPhotos
+                    ? (_pickedPhotos.isNotEmpty
+                        ? 'Uploading photos…'
+                        : 'Publishing…')
+                    : publishButtonLabel,
               ),
             ),
           ),
@@ -1190,7 +1225,7 @@ Future<void> showMarketAddProductSheet({
   required HomeSnapshot snapshot,
   MarketProductItem? initialListing,
   TextPolishService textPolishService = TextPolishService.disabled,
-  required MarketListingPublishResult Function({
+  required FutureOr<MarketListingPublishResult> Function({
     required String title,
     required String description,
     required int priceSats,
@@ -1235,7 +1270,7 @@ class MarketAddProductSheet extends StatefulWidget {
   final HomeSnapshot snapshot;
   final MarketProductItem? initialListing;
   final TextPolishService textPolishService;
-  final MarketListingPublishResult Function({
+  final FutureOr<MarketListingPublishResult> Function({
     required String title,
     required String description,
     required int priceSats,
@@ -1282,6 +1317,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
   final List<Uint8List> _pickedPhotos = <Uint8List>[];
   final List<String> _retainedImageRefs = <String>[];
   bool _isPickingPhoto = false;
+  bool _isSubmitting = false;
   bool _isPolishingText = false;
   String? _prePolishTitle;
   String? _prePolishDescription;
@@ -1516,6 +1552,13 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
         _error = null;
         _errorTraceId = null;
       });
+    } on ImagePickerException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isPickingPhoto = false;
+        _error = e.message;
+        _errorTraceId = 'img-picker-${e.errorCode.toLowerCase()}';
+      });
     } on ImageValidationException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -1630,7 +1673,8 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
     return (tags: parsed, error: null);
   }
 
-  void _submit() {
+  Future<void> _submit() async {
+    if (_isSubmitting || _isPickingPhoto) return;
     final String title = _nameController.text.trim();
     if (title.isEmpty || title.runes.length > 80) {
       setState(() {
@@ -1728,37 +1772,59 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
             : '${fiatMinor ~/ 100}.${(fiatMinor % 100).toString().padLeft(2, '0')}')
         : '$priceSats';
 
-    final MarketListingPublishResult res = widget.onPublishListing(
-      title: title,
-      description: description,
-      priceSats: priceSats,
-      priceAmountStr: effectiveAmountStr,
-      currency: effectiveCurrency,
-      category: selectedCategory,
-      discountLabel: discountLabel,
-      photoBytes: _pickedPhotos.isNotEmpty ? _pickedPhotos.first : null,
-      photoBytesList: _pickedPhotos.isNotEmpty
-          ? List<Uint8List>.unmodifiable(_pickedPhotos)
-          : null,
-      retainedImageRefs: _retainedImageRefs.isNotEmpty
-          ? List<String>.unmodifiable(_retainedImageRefs)
-          : null,
-      tags: tags,
-      stockMode: _stockMode,
-      fulfillmentMode: _fulfillmentMode,
-      paymentPreference: _paymentPreference,
-      pickupArea: pickupArea,
-      authorSlot: _authorSlot,
-      listingId: widget.initialListing?.listingId,
-    );
-    if (res.success) {
-      _zeroizeAndClearPickedPhotos();
-      if (mounted) {
-        Navigator.of(context).maybePop();
+    setState(() {
+      _isSubmitting = true;
+      _error = null;
+      _errorTraceId = null;
+    });
+    late final MarketListingPublishResult res;
+    try {
+      res = await widget.onPublishListing(
+        title: title,
+        description: description,
+        priceSats: priceSats,
+        priceAmountStr: effectiveAmountStr,
+        currency: effectiveCurrency,
+        category: selectedCategory,
+        discountLabel: discountLabel,
+        photoBytes: _pickedPhotos.isNotEmpty ? _pickedPhotos.first : null,
+        photoBytesList: _pickedPhotos.isNotEmpty
+            ? List<Uint8List>.unmodifiable(_pickedPhotos)
+            : null,
+        retainedImageRefs: _retainedImageRefs.isNotEmpty
+            ? List<String>.unmodifiable(_retainedImageRefs)
+            : null,
+        tags: tags,
+        stockMode: _stockMode,
+        fulfillmentMode: _fulfillmentMode,
+        paymentPreference: _paymentPreference,
+        pickupArea: pickupArea,
+        authorSlot: _authorSlot,
+        listingId: widget.initialListing?.listingId,
+      );
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _error = 'Unable to publish listing right now. Please try again.';
+        _errorTraceId = 'market-publish-error';
+      });
+      return;
+    }
+    if (!mounted) {
+      if (res.success) {
+        _zeroizeAndClearPickedPhotos();
       }
       return;
     }
+    if (res.success) {
+      _zeroizeAndClearPickedPhotos();
+      setState(() => _isSubmitting = false);
+      Navigator.of(context).maybePop();
+      return;
+    }
     setState(() {
+      _isSubmitting = false;
       _error = res.errorCode != null
           ? '${res.message} (${res.errorCode})'
           : res.message;
@@ -2514,11 +2580,17 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
             width: double.infinity,
             child: FilledButton(
               key: const Key('market_publish_product_btn'),
-              onPressed: _submit,
+              onPressed: _isSubmitting ? null : () => _submit().ignore(),
               style: FilledButton.styleFrom(
                 minimumSize: const Size(double.infinity, 48),
               ),
-              child: Text(_isEditMode ? 'Save Changes' : 'Publish Listing'),
+              child: Text(
+                _isSubmitting
+                    ? (_pickedPhotos.isNotEmpty
+                        ? 'Uploading photos…'
+                        : (_isEditMode ? 'Saving…' : 'Publishing…'))
+                    : (_isEditMode ? 'Save Changes' : 'Publish Listing'),
+              ),
             ),
           ),
         ],

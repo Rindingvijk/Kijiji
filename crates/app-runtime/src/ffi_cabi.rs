@@ -1386,6 +1386,29 @@ mod tests {
             r#"{"command":"publish_townsquare_post","scope":"local_community","channel_h":"discounts","content":"Fresh mangoes 15% off today!","discount_percent":15}"#,
         )
         .unwrap();
+        // Default Neighbor role is denied merchant-gated `#discounts` fail-closed
+        let local_post_denied = unsafe {
+            read_and_free(pca_runtime_dispatch_json(
+                handle,
+                local_post_cmd.as_ptr(),
+                trace.as_ptr(),
+            ))
+        };
+        assert_eq!(local_post_denied["status"], "err");
+        assert_eq!(
+            local_post_denied["error"]["code"],
+            "RELAY_CHANNEL_ACL_DENIED"
+        );
+        // Promote test merchant account to VerifiedMerchant before posting to `#discounts`
+        unsafe {
+            let mut c_guard = (*handle).runtime.communities.lock().unwrap();
+            let aid = c_guard.active_community_id.clone();
+            for c in &mut c_guard.joined {
+                if c.community_id == aid {
+                    c.role = core_types::CommunityRole::VerifiedMerchant;
+                }
+            }
+        }
         let local_post = unsafe {
             read_and_free(pca_runtime_dispatch_json(
                 handle,
