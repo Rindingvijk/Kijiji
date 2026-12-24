@@ -1118,7 +1118,13 @@ impl AppRuntime {
                 }
             }
         }
-        // 4. Own provisioned Shop vault pubkey
+        // 4. Active-community Board/Owner-verified Stewards from authenticated Workshop manifest (`SEC-S11-04`)
+        if let Ok(ws) = self.workshop.lock() {
+            if ws.stewards.iter().any(|s| s.pubkey == recipient_pubkey) {
+                return true;
+            }
+        }
+        // 5. Own provisioned Shop vault pubkey
         self.security.loaded_shop_vault_pubkey().as_deref() == Some(recipient_pubkey)
     }
 

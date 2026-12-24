@@ -1053,6 +1053,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   final List<WalletContactItem> _walletContacts = <WalletContactItem>[];
   final Map<String, String> _localProfilePictureAssets = <String, String>{};
   final Map<String, String> _localProfileBannerAssets = <String, String>{};
+  SettingsPreferencesModel _cachedSettingsPreferences =
+      SettingsPreferencesModel.defaults;
   final Map<String, Uint8List> _localProfilePictureBytes = <String, Uint8List>{};
   final Map<String, Uint8List> _localProfileBannerBytes = <String, Uint8List>{};
   final BoundedListingPhotoCache _listingPhotoCache =
@@ -6444,15 +6446,19 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     // before `_parseProfileMap` pins own and synced profile image URLs (`SEC-B1-02`).
     final Map<String, dynamic>? activeCommMap =
         _tryDecodeJsonMap(resp['active_community']);
-    if (activeCommMap != null) {
+    final String? activeCommId = activeCommMap != null
+        ? _nonEmptyString(activeCommMap['community_id']) ??
+            _nonEmptyString(activeCommMap['id'])
+        : null;
+    if (activeCommMap != null && activeCommId != null) {
       final String? parsedRole = _nonEmptyString(activeCommMap['role']);
-      if (parsedRole != null) {
-        _cachedActiveCommunityRole = parsedRole;
-      }
+      _cachedActiveCommunityRole = parsedRole;
       _cachedActiveBlossomUrl = _nonEmptyString(activeCommMap['blossom_url']);
       _cachedActiveCommunity = _parseCommunityMap(activeCommMap);
     } else {
+      _cachedActiveCommunity = null;
       _cachedActiveBlossomUrl = null;
+      _cachedActiveCommunityRole = null;
     }
     final Map<String, dynamic>? personalMap =
         _tryDecodeJsonMap(resp['personal_profile']);
@@ -7154,6 +7160,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         return _unjoinedLiveCommunity;
       }
       return active;
+    }
+    if (_cachedActiveCommunity == null && _cachedCommunities.isEmpty) {
+      return _unjoinedLiveCommunity;
     }
     return _cachedActiveCommunity ?? _contentDelegate.loadActiveCommunity();
   }
@@ -8676,6 +8685,358 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }) err = _extractError(resp);
     throw StateError(
       'drain_received_zap_receipts failed (${err.code}): ${err.message}',
+    );
+  }
+
+  // ==========================================================================
+  // ADR-0006 §11 — Tab 5 Workshop Toolbox & Tab 6 Samsung-Style Settings (FFI)
+  // ==========================================================================
+
+  @override
+  WorkshopSnapshot loadWorkshopTools() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-workshop-load-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      const <String, dynamic>{'command': 'load_workshop_tools'},
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null) {
+        return WorkshopSnapshot.fromJson(dto);
+      }
+    }
+    if (!isLiveCommunityMode) {
+      return _contentDelegate.loadWorkshopTools();
+    }
+    return WorkshopSnapshot(
+      aiEnabled: false,
+      tools: const <WorkshopToolItem>[],
+      communityInfo: WorkshopCommunityInfo(
+        communityName: _cachedActiveCommunity?.name ?? '',
+      ),
+      activeRole: _cachedActiveCommunityRole ?? 'tourist',
+      canIssuePhysicalQr: false,
+    );
+  }
+
+  @override
+  PhysicalQrInviteResult issuePhysicalQrInvite() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-workshop-pqr-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      const <String, dynamic>{'command': 'issue_physical_qr_invite'},
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final String? qrPayload = _nonEmptyString(dto?['qr_payload']);
+      return PhysicalQrInviteResult(
+        success: true,
+        message: _nonEmptyString(dto?['message']) ??
+            'Face-to-face neighbor invite ready for 90 seconds.',
+        qrPayload: qrPayload,
+        tokenPreview: _nonEmptyString(dto?['token_preview']),
+        issuedAtUnix: (dto?['issued_at_unix'] as num?)?.toInt() ?? 0,
+        expiresAtUnix: (dto?['expires_at_unix'] as num?)?.toInt() ?? 0,
+        ttlSeconds: (dto?['ttl_seconds'] as num?)?.toInt() ?? 90,
+        activeCommunityName: _nonEmptyString(dto?['active_community_name']) ??
+            _cachedActiveCommunity?.name ??
+            '',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return PhysicalQrInviteResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  LocalAiHelperResult askLocalAiHelper(String prompt) {
+    _ensureOpen();
+    _guardNoNul(prompt, 'prompt');
+    final String traceId = 'dart-ffi-workshop-ai-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'ask_local_ai_helper',
+        'prompt': prompt,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      return LocalAiHelperResult(
+        success: true,
+        answerPlainText: _nonEmptyString(dto?['answer_plain_text']) ??
+            (resp['message'] as String? ?? '').trim(),
+        disclaimer: _nonEmptyString(dto?['disclaimer']) ??
+            'Plain-text helper · Never accesses your wallet, keys, or private messages.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return LocalAiHelperResult(
+      success: false,
+      errorCode: err.code,
+      answerPlainText: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  SettingsPreferencesModel loadSettingsPreferences() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-settings-load-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      const <String, dynamic>{'command': 'load_settings_preferences'},
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null) {
+        _cachedSettingsPreferences = SettingsPreferencesModel.fromJson(dto);
+      }
+    }
+    return _cachedSettingsPreferences;
+  }
+
+  @override
+  SettingsPreferencesModel updateSettingsPreferences({
+    bool? notificationsEnabled,
+    bool? notifyChats,
+    bool? notifyPayments,
+    bool? notifyAnnouncements,
+    bool? notifyMarket,
+    bool? notifyClassroom,
+    bool? hideLockscreenPreview,
+    bool? quietHoursEnabled,
+    int? quietStartHour,
+    int? quietEndHour,
+    int? autoLockSeconds,
+  }) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-settings-upd-${_cmdCounter++}';
+    final Map<String, dynamic> cmd = <String, dynamic>{
+      'command': 'update_settings_preferences',
+      if (notificationsEnabled != null)
+        'notifications_enabled': notificationsEnabled,
+      if (notifyChats != null) 'notify_chats': notifyChats,
+      if (notifyPayments != null) 'notify_payments': notifyPayments,
+      if (notifyAnnouncements != null)
+        'notify_announcements': notifyAnnouncements,
+      if (notifyMarket != null) 'notify_market': notifyMarket,
+      if (notifyClassroom != null) 'notify_classroom': notifyClassroom,
+      if (hideLockscreenPreview != null)
+        'hide_lockscreen_preview': hideLockscreenPreview,
+      if (quietHoursEnabled != null) 'quiet_hours_enabled': quietHoursEnabled,
+      if (quietStartHour != null) 'quiet_start_hour': quietStartHour,
+      if (quietEndHour != null) 'quiet_end_hour': quietEndHour,
+      if (autoLockSeconds != null) 'auto_lock_seconds': autoLockSeconds,
+    };
+    final Map<String, dynamic> resp = _lib.dispatch(_handle, cmd, traceId);
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null) {
+        _cachedSettingsPreferences = SettingsPreferencesModel.fromJson(dto);
+      }
+    }
+    return _cachedSettingsPreferences;
+  }
+
+  @override
+  SimpleActionResult changeSpendPin({
+    required String currentPin,
+    required String newPin,
+    ProfileSlot slot = ProfileSlot.personal,
+  }) {
+    _ensureOpen();
+    _guardNoNul(currentPin, 'currentPin');
+    _guardNoNul(newPin, 'newPin');
+    final String traceId = 'dart-ffi-change-pin-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'change_spend_pin',
+        'current_pin': currentPin,
+        'new_pin': newPin,
+        'slot': slot.wireName,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      return SimpleActionResult(
+        success: true,
+        message: slot == ProfileSlot.shop
+            ? 'Shop Spend PIN updated securely.'
+            : 'Spend PIN updated securely.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return SimpleActionResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  SimpleActionResult leaveActiveCommunity() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-leave-comm-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      const <String, dynamic>{'command': 'leave_active_community'},
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      _clearCommunityScopedTownsquareAndChatCaches();
+      _cachedCommunities.clear();
+      _cachedActiveCommunity = null;
+      _cachedActiveBlossomUrl = null;
+      _cachedActiveCommunityRole = null;
+      _cachedSyncedProfiles.clear();
+      _refreshProfileStateFromRust();
+      return SimpleActionResult(
+        success: true,
+        message:
+            'Left community cleanly. Your Bitcoin wallet and Permanent Kijiji Lightning Address remain yours.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return SimpleActionResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  SimpleActionResult resetDeviceToOnboarding({
+    required bool confirmBackupAcknowledged,
+    required String confirmWipePhrase,
+  }) {
+    _ensureOpen();
+    _guardNoNul(confirmWipePhrase, 'confirmWipePhrase');
+    final String traceId = 'dart-ffi-reset-device-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'reset_device_to_onboarding',
+        'confirm_backup_acknowledged': confirmBackupAcknowledged,
+        'confirm_wipe_phrase': confirmWipePhrase,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      _clearCommunityScopedTownsquareAndChatCaches();
+      _clearSlice5Caches();
+      _provisionedPubkey = null;
+      _provisionedShopPubkey = null;
+      _cachedActiveCommunity = null;
+      _cachedCommunities.clear();
+      _cachedActiveBlossomUrl = null;
+      _cachedActiveCommunityRole = null;
+      _cachedSyncedProfiles.clear();
+      _cachedSettingsPreferences = SettingsPreferencesModel.defaults;
+      _cachedPublicBlossomServerUrl =
+          AppRuntimeFacade.defaultPublicBlossomServerUrl;
+      _cachedShowInternationalImages = true;
+      return SimpleActionResult(
+        success: true,
+        message: 'Device keys and local data wiped cleanly.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return SimpleActionResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  SafeDiagnosticsResult buildSafeDiagnostics({
+    String appVersion = '0.5.0-beta',
+    String platform = 'client',
+    String? lastTraceId,
+  }) {
+    _ensureOpen();
+    _guardNoNul(appVersion, 'appVersion');
+    _guardNoNul(platform, 'platform');
+    if (lastTraceId != null) _guardNoNul(lastTraceId, 'lastTraceId');
+    final String traceId = 'dart-ffi-diag-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'build_safe_diagnostics',
+        'app_version': appVersion,
+        'platform': platform,
+        if (lastTraceId != null && lastTraceId.trim().isNotEmpty)
+          'last_trace_id': lastTraceId.trim(),
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      return SafeDiagnosticsResult(
+        success: true,
+        diagnosticsText: _nonEmptyString(dto?['diagnostics_text']) ??
+            (resp['message'] as String? ?? '').trim(),
+        redactionVerified: (dto?['redaction_verified'] as bool?) ?? true,
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return SafeDiagnosticsResult(
+      success: false,
+      errorCode: err.code,
+      diagnosticsText: '',
+      redactionVerified: false,
+      traceId: err.traceId ?? traceId,
     );
   }
 }

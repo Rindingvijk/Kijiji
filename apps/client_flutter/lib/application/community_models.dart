@@ -3490,3 +3490,338 @@ class GroupMessageOperationResult {
   final String? errorCode;
   final String? traceId;
 }
+
+// ============================================================================
+// ADR-0006 §11 — Tab 5 Workshop Toolbox & Tab 6 Samsung-Style Settings DTOs
+// ============================================================================
+
+/// Distinguishes built-in expandable drawers from Board-signed external link tiles (`ADR-0006` §11.1).
+enum WorkshopToolKind {
+  builtinDrawer,
+  externalLink;
+
+  static WorkshopToolKind fromWire(String? raw) {
+    final String lower = (raw ?? '').trim().toLowerCase();
+    if (lower == 'external_link' || lower == 'externallink') {
+      return WorkshopToolKind.externalLink;
+    }
+    return WorkshopToolKind.builtinDrawer;
+  }
+}
+
+/// Role-gated Workshop toolbox tile (`ADR-0006` §11.1).
+class WorkshopToolItem {
+  const WorkshopToolItem({
+    required this.id,
+    required this.title,
+    required this.subtitle,
+    required this.iconId,
+    required this.kind,
+    this.drawerType,
+    this.url,
+    this.allowedRoles = const <String>[],
+    this.category = 'community',
+  });
+
+  factory WorkshopToolItem.fromJson(Map<String, dynamic> json) {
+    final List<String> roles = (json['allowed_roles'] as List<dynamic>? ??
+            const <dynamic>[])
+        .map((dynamic e) => e.toString().trim().toLowerCase())
+        .where((String s) => s.isNotEmpty)
+        .toList();
+    final String rawDrawer = (json['drawer_type'] ?? '').toString().trim();
+    final String rawUrl = (json['url'] ?? '').toString().trim();
+    return WorkshopToolItem(
+      id: (json['id'] ?? '').toString().trim(),
+      title: (json['title'] ?? '').toString().trim(),
+      subtitle: (json['subtitle'] ?? '').toString().trim(),
+      iconId: (json['icon_id'] ?? 'wrench').toString().trim(),
+      kind: WorkshopToolKind.fromWire(json['kind']?.toString()),
+      drawerType: rawDrawer.isNotEmpty ? rawDrawer : null,
+      url: rawUrl.isNotEmpty ? rawUrl : null,
+      allowedRoles: List<String>.unmodifiable(roles),
+      category: (json['category'] ?? 'community').toString().trim(),
+    );
+  }
+
+  final String id;
+  final String title;
+  final String subtitle;
+  final String iconId;
+  final WorkshopToolKind kind;
+  final String? drawerType;
+  final String? url;
+  final List<String> allowedRoles;
+  final String category;
+}
+
+/// Verified community steward contact surfaced inside `Community Info & Stewards` (`ADR-0006` §11.1).
+class WorkshopStewardContact {
+  const WorkshopStewardContact({
+    required this.pubkey,
+    required this.displayName,
+    required this.role,
+    this.pictureUrl,
+  });
+
+  factory WorkshopStewardContact.fromJson(Map<String, dynamic> json) {
+    final String rawPic = (json['picture_url'] ?? '').toString().trim();
+    return WorkshopStewardContact(
+      pubkey: (json['pubkey'] ?? '').toString().trim(),
+      displayName: (json['display_name'] ?? 'Community Steward').toString().trim(),
+      role: (json['role'] ?? 'moderator').toString().trim(),
+      pictureUrl: rawPic.isNotEmpty ? rawPic : null,
+    );
+  }
+
+  final String pubkey;
+  final String displayName;
+  final String role;
+  final String? pictureUrl;
+}
+
+/// Board-authored community house rules, market schedule & steward roster (`ADR-0006` §11.1).
+class WorkshopCommunityInfo {
+  const WorkshopCommunityInfo({
+    required this.communityName,
+    this.houseRules = const <String>[],
+    this.marketDays = '',
+    this.emergencyNote,
+    this.stewards = const <WorkshopStewardContact>[],
+  });
+
+  factory WorkshopCommunityInfo.fromJson(Map<String, dynamic> json) {
+    final dynamic rawRules = json['house_rules'];
+    final List<String> rules;
+    if (rawRules is List<dynamic>) {
+      rules = rawRules
+          .map((dynamic e) => e.toString().trim())
+          .where((String s) => s.isNotEmpty)
+          .toList();
+    } else if (rawRules is String && rawRules.trim().isNotEmpty) {
+      rules = rawRules
+          .split('\n')
+          .map((String s) => s.trim())
+          .where((String s) => s.isNotEmpty)
+          .toList();
+    } else {
+      rules = const <String>[];
+    }
+    final List<WorkshopStewardContact> stewards =
+        (json['stewards'] as List<dynamic>? ?? const <dynamic>[])
+            .whereType<Map<String, dynamic>>()
+            .map(WorkshopStewardContact.fromJson)
+            .toList();
+    final String rawEmergency =
+        (json['emergency_note'] ?? '').toString().trim();
+    final String rawSchedule =
+        (json['market_schedule'] ?? json['market_days'] ?? '').toString().trim();
+    return WorkshopCommunityInfo(
+      communityName: (json['community_name'] ?? '').toString().trim(),
+      houseRules: List<String>.unmodifiable(rules),
+      marketDays: rawSchedule,
+      emergencyNote: rawEmergency.isNotEmpty ? rawEmergency : null,
+      stewards: List<WorkshopStewardContact>.unmodifiable(stewards),
+    );
+  }
+
+  final String communityName;
+  final List<String> houseRules;
+  final String marketDays;
+  final String? emergencyNote;
+  final List<WorkshopStewardContact> stewards;
+}
+
+/// Complete role-filtered Workshop snapshot returned by `load_workshop_tools` (`ADR-0006` §11.1).
+class WorkshopSnapshot {
+  const WorkshopSnapshot({
+    required this.aiEnabled,
+    required this.tools,
+    required this.communityInfo,
+    required this.activeRole,
+    required this.canIssuePhysicalQr,
+  });
+
+  factory WorkshopSnapshot.fromJson(Map<String, dynamic> json) {
+    final List<WorkshopToolItem> tools =
+        (json['tools'] as List<dynamic>? ?? const <dynamic>[])
+            .whereType<Map<String, dynamic>>()
+            .map(WorkshopToolItem.fromJson)
+            .toList();
+    final Map<String, dynamic> infoMap =
+        (json['community_info'] as Map<String, dynamic>?) ??
+            const <String, dynamic>{};
+    return WorkshopSnapshot(
+      aiEnabled: json['ai_enabled'] == true,
+      tools: List<WorkshopToolItem>.unmodifiable(tools),
+      communityInfo: WorkshopCommunityInfo.fromJson(infoMap),
+      activeRole: (json['active_role'] ?? 'tourist').toString().trim(),
+      canIssuePhysicalQr: json['can_issue_physical_qr'] == true,
+    );
+  }
+
+  final bool aiEnabled;
+  final List<WorkshopToolItem> tools;
+  final WorkshopCommunityInfo communityInfo;
+  final String activeRole;
+  final bool canIssuePhysicalQr;
+}
+
+/// Ephemeral `90 s` physical face-to-face invite QR result (`ADR-0006` §11.1 #2).
+class PhysicalQrInviteResult {
+  const PhysicalQrInviteResult({
+    required this.success,
+    required this.message,
+    this.qrPayload,
+    this.tokenPreview,
+    this.issuedAtUnix = 0,
+    this.expiresAtUnix = 0,
+    this.ttlSeconds = 90,
+    this.activeCommunityName = '',
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final String? qrPayload;
+  final String? tokenPreview;
+  final int issuedAtUnix;
+  final int expiresAtUnix;
+  final int ttlSeconds;
+  final String activeCommunityName;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Plain-text Local AI Helper answer (`DAG-02` & `SEC-EXP-03`, `ADR-0006` §11.1 #2).
+class LocalAiHelperResult {
+  const LocalAiHelperResult({
+    required this.success,
+    this.answerPlainText = '',
+    this.disclaimer =
+        'Plain-text helper · Never accesses your wallet, keys, or private messages.',
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String answerPlainText;
+  final String disclaimer;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Encrypted local notification & auto-lock preferences (`ADR-0006` §11.2, `settings_prefs_v1`).
+class SettingsPreferencesModel {
+  const SettingsPreferencesModel({
+    this.notificationsEnabled = true,
+    this.notifyChats = true,
+    this.notifyPayments = true,
+    this.notifyAnnouncements = true,
+    this.notifyMarket = true,
+    this.notifyClassroom = true,
+    this.hideLockscreenPreview = true,
+    this.quietHoursEnabled = false,
+    this.quietStartHour = 22,
+    this.quietEndHour = 7,
+    this.autoLockSeconds = 300,
+  });
+
+  static const SettingsPreferencesModel defaults = SettingsPreferencesModel();
+
+  factory SettingsPreferencesModel.fromJson(Map<String, dynamic> json) {
+    final int rawStart = (json['quiet_start_hour'] as num?)?.toInt() ?? 22;
+    final int rawEnd = (json['quiet_end_hour'] as num?)?.toInt() ?? 7;
+    final int rawAutoLock = (json['auto_lock_seconds'] as num?)?.toInt() ?? 300;
+    return SettingsPreferencesModel(
+      notificationsEnabled: (json['notifications_enabled'] as bool?) ?? true,
+      notifyChats: (json['notify_chats'] as bool?) ?? true,
+      notifyPayments: (json['notify_payments'] as bool?) ?? true,
+      notifyAnnouncements: (json['notify_announcements'] as bool?) ?? true,
+      notifyMarket: (json['notify_market'] as bool?) ?? true,
+      notifyClassroom: (json['notify_classroom'] as bool?) ?? true,
+      hideLockscreenPreview: (json['hide_lockscreen_preview'] as bool?) ?? true,
+      quietHoursEnabled: (json['quiet_hours_enabled'] as bool?) ?? false,
+      quietStartHour: rawStart.clamp(0, 23),
+      quietEndHour: rawEnd.clamp(0, 23),
+      autoLockSeconds:
+          (rawAutoLock == 60 || rawAutoLock == 300 || rawAutoLock == 900)
+              ? rawAutoLock
+              : 300,
+    );
+  }
+
+  final bool notificationsEnabled;
+  final bool notifyChats;
+  final bool notifyPayments;
+  final bool notifyAnnouncements;
+  final bool notifyMarket;
+  final bool notifyClassroom;
+  final bool hideLockscreenPreview;
+  final bool quietHoursEnabled;
+  final int quietStartHour;
+  final int quietEndHour;
+  final int autoLockSeconds;
+
+  SettingsPreferencesModel copyWith({
+    bool? notificationsEnabled,
+    bool? notifyChats,
+    bool? notifyPayments,
+    bool? notifyAnnouncements,
+    bool? notifyMarket,
+    bool? notifyClassroom,
+    bool? hideLockscreenPreview,
+    bool? quietHoursEnabled,
+    int? quietStartHour,
+    int? quietEndHour,
+    int? autoLockSeconds,
+  }) {
+    return SettingsPreferencesModel(
+      notificationsEnabled: notificationsEnabled ?? this.notificationsEnabled,
+      notifyChats: notifyChats ?? this.notifyChats,
+      notifyPayments: notifyPayments ?? this.notifyPayments,
+      notifyAnnouncements: notifyAnnouncements ?? this.notifyAnnouncements,
+      notifyMarket: notifyMarket ?? this.notifyMarket,
+      notifyClassroom: notifyClassroom ?? this.notifyClassroom,
+      hideLockscreenPreview:
+          hideLockscreenPreview ?? this.hideLockscreenPreview,
+      quietHoursEnabled: quietHoursEnabled ?? this.quietHoursEnabled,
+      quietStartHour: (quietStartHour ?? this.quietStartHour).clamp(0, 23),
+      quietEndHour: (quietEndHour ?? this.quietEndHour).clamp(0, 23),
+      autoLockSeconds: autoLockSeconds ?? this.autoLockSeconds,
+    );
+  }
+}
+
+/// Generic status result for Settings custody/lifecycle actions (`ADR-0006` §11.2).
+class SimpleActionResult {
+  const SimpleActionResult({
+    required this.success,
+    required this.message,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Redacted PII-free diagnostics bundle returned by `build_safe_diagnostics` (`ADR-0006` §11.2).
+class SafeDiagnosticsResult {
+  const SafeDiagnosticsResult({
+    required this.success,
+    this.diagnosticsText = '',
+    this.redactionVerified = true,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String diagnosticsText;
+  final bool redactionVerified;
+  final String? errorCode;
+  final String? traceId;
+}

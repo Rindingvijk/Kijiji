@@ -589,7 +589,9 @@ class DesktopMasterSidebar extends StatelessWidget {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    communityShortName,
+                    communityShortName.trim().isNotEmpty
+                        ? communityShortName.trim()
+                        : 'No Community',
                     style: const TextStyle(
                       color: KijijiTokens.accentBitcoin,
                       fontSize: 12,

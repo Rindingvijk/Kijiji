@@ -688,12 +688,12 @@ void main() {
       await tester.pumpAndSettle();
 
       await tester.scrollUntilVisible(
-        find.byKey(const Key('settings_wallet_preferences_toggle')),
+        find.byKey(const Key('settings_wallet_tile')),
         200,
         scrollable: find.byType(Scrollable).last,
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('settings_wallet_preferences_toggle')));
+      await tester.tap(find.byKey(const Key('settings_wallet_tile')));
       await tester.pumpAndSettle();
 
       // Select EUR currency override

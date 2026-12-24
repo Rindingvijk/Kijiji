@@ -1262,16 +1262,25 @@ void main() {
         expect(security.activeSensitiveLocks, equals(0));
         expect(transport.calls.last, isFalse);
 
-        // Settings -> Advanced Wallet Settings -> Shop PIN acquires & releases cleanly + IME hygiene (`SEC-B1-05`)!
+        // Settings -> Wallet -> Advanced Wallet Settings -> Shop PIN acquires & releases cleanly + IME hygiene (`SEC-B1-05`)!
         await tester.tap(find.byKey(const Key('dock_tab_settings')));
         await tester.pumpAndSettle();
         expect(security.activeSensitiveLocks, equals(0));
 
+        await tester.drag(find.byType(ListView).first, const Offset(0, -320));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('settings_wallet_tile')));
+        await tester.pumpAndSettle();
+
         await tester.scrollUntilVisible(
           find.byKey(const Key('settings_advanced_wallet_toggle')),
           200,
-          scrollable: find.byType(Scrollable).first,
+          scrollable: find.byType(Scrollable).last,
         );
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_advanced_wallet_toggle')),
+        );
+        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const Key('settings_advanced_wallet_toggle')),
         );
@@ -1282,10 +1291,18 @@ void main() {
         await tester.scrollUntilVisible(
           find.byKey(const Key('settings_external_ln_slot_shop')),
           180,
-          scrollable: find.byType(Scrollable).first,
+          scrollable: find.byType(Scrollable).last,
         );
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_external_ln_slot_shop')),
+        );
+        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const Key('settings_external_ln_slot_shop')),
+        );
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_external_ln_shop_pin_input')),
         );
         await tester.pumpAndSettle();
         expect(
@@ -1317,7 +1334,7 @@ void main() {
         expect(transport.calls.last, isTrue);
 
         await tester.drag(
-          find.byType(Scrollable).first,
+          find.byType(Scrollable).last,
           const Offset(0, 180),
         );
         await tester.pumpAndSettle();

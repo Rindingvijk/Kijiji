@@ -361,6 +361,11 @@ pub fn check_governance_kind_write(
             .with_detail("NIP-58 badge events restricted to Owner, BoardAdmin, or Educator"));
         }
     }
+    if event.kind == crate::workshop::KIND_WORKSHOP_MANIFEST
+        && event.first_tag_value("d") == Some(crate::workshop::WORKSHOP_MANIFEST_D_TAG)
+    {
+        crate::workshop::check_workshop_manifest_write(event, author_roles, trace_id)?;
+    }
     Ok(())
 }
 
@@ -629,6 +634,12 @@ pub fn check_community_event_write(
         }
     }
 
+    if event.kind == crate::workshop::KIND_WORKSHOP_MANIFEST
+        && event.first_tag_value("d") == Some(crate::workshop::WORKSHOP_MANIFEST_D_TAG)
+    {
+        crate::workshop::check_workshop_manifest_write(event, author_roles, trace_id)?;
+    }
+
     if !author_roles.iter().any(|r| *r != CommunityRole::Tourist) {
         let scopes = extract_event_channel_scopes(event);
         let has_e_tag = event
@@ -654,6 +665,7 @@ pub fn check_community_event_write(
                     | KIND_NIP23_LONGFORM
                     | KIND_CLASSROOM_SYLLABUS
                     | KIND_CLASSROOM_DRAFT
+                    | crate::workshop::KIND_WORKSHOP_MANIFEST
             )
         {
             return Err(DomainError::new(
@@ -1176,5 +1188,61 @@ mod tests {
             check_member_group_create_rate_limit(&[now - 86_401, now - 100, now - 1], now, "t-rl-exp")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn sec_s11_01_kind30078_workshop_manifest_acl_denies_non_board_and_allows_owner_board_admin() {
+        let policy = ChannelAclPolicy::default();
+        let manifest_ev = mk_event(
+            crate::workshop::KIND_WORKSHOP_MANIFEST,
+            vec![
+                vec!["-"],
+                vec!["d", crate::workshop::WORKSHOP_MANIFEST_D_TAG],
+            ],
+            "{}",
+        );
+
+        for denied in [
+            CommunityRole::Tourist,
+            CommunityRole::ProbationMember,
+            CommunityRole::Neighbor,
+            CommunityRole::Moderator,
+            CommunityRole::Educator,
+            CommunityRole::VerifiedMerchant,
+        ] {
+            assert_eq!(
+                check_governance_kind_write(&manifest_ev, &[denied], "t-s11-gov")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayChannelAclDenied
+            );
+            assert_eq!(
+                check_community_event_write(&manifest_ev, &[denied], &policy, "t-s11-wr")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayChannelAclDenied
+            );
+        }
+
+        // Tourist is also denied ANY kind:30078 write (even with another d-tag!)
+        let other_30078 = mk_event(
+            crate::workshop::KIND_WORKSHOP_MANIFEST,
+            vec![vec!["-"], vec!["d", "other-app-data"]],
+            "{}",
+        );
+        assert_eq!(
+            check_community_event_write(&other_30078, &[CommunityRole::Tourist], &policy, "t-s11-t")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+
+        for allowed in [CommunityRole::Owner, CommunityRole::BoardAdmin] {
+            assert!(check_governance_kind_write(&manifest_ev, &[allowed], "t-s11-ok-g").is_ok());
+            assert!(
+                check_community_event_write(&manifest_ev, &[allowed], &policy, "t-s11-ok-w")
+                    .is_ok()
+            );
+        }
     }
 }

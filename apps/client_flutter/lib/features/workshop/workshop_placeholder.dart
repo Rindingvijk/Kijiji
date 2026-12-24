@@ -5,6 +5,8 @@
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../presentation/widgets/stift_icon.dart';
+
 class WorkshopReservedPlaceholder extends StatelessWidget {
   const WorkshopReservedPlaceholder({
     super.key,
@@ -36,8 +38,8 @@ class WorkshopReservedPlaceholder extends StatelessWidget {
         children: <Widget>[
           const Row(
             children: <Widget>[
-              Icon(
-                Icons.shield_outlined,
+              KijijiStiftIcon(
+                StiftIconId.shield,
                 size: 18,
                 color: Color(0xFFF7931A),
               ),

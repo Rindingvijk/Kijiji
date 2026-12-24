@@ -1207,23 +1207,20 @@ void main() {
       await tester.tap(find.byKey(const Key('private_dms_close_btn')));
       await tester.pumpAndSettle();
 
-      // Settings -> International Media card: expand accordion, toggle Show photos OFF & verify International falls back to privacy link card!
+      // Settings -> Privacy & Safety -> International Media card: toggle Show photos OFF & verify International falls back to privacy link card!
       await tester.tap(find.byKey(const Key('dock_tab_settings')));
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
-        find.byKey(const Key('settings_international_media_toggle')),
+        find.byKey(const Key('settings_privacy_safety_tile')),
         240,
         scrollable: find.byType(Scrollable).first,
       );
-      await tester.pumpAndSettle();
-      await tester.tap(
-        find.byKey(const Key('settings_international_media_toggle')),
-      );
+      await tester.tap(find.byKey(const Key('settings_privacy_safety_tile')));
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
         find.byKey(const Key('settings_intl_images_switch')),
-        120,
-        scrollable: find.byType(Scrollable).first,
+        180,
+        scrollable: find.byType(Scrollable).last,
       );
       await tester.pumpAndSettle();
       expect(
@@ -1238,7 +1235,7 @@ void main() {
       await tester.scrollUntilVisible(
         find.byKey(const Key('settings_public_blossom_row')),
         120,
-        scrollable: find.byType(Scrollable).first,
+        scrollable: find.byType(Scrollable).last,
       );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_public_blossom_row')));
@@ -1267,6 +1264,8 @@ void main() {
         facade.publicBlossomServerUrl,
         equals('https://blossom.nostr.build'),
       );
+      await tester.tap(find.byKey(const Key('settings_privacy_safety_close_btn')));
+      await tester.pumpAndSettle();
 
       // Return to Townsquare International -> direct Image.network is OFF, privacy link card is rendered!
       await tester.tap(find.byKey(const Key('dock_tab_townsquare')));

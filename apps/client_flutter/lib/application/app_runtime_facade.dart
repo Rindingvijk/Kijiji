@@ -1471,6 +1471,40 @@ abstract class AppRuntimeFacade {
     required String category,
     required String targetRef,
   });
+
+  /// ADR-0006 §11 — Tab 5 Workshop Toolbox & Tab 6 Samsung-Style Settings.
+  WorkshopSnapshot loadWorkshopTools();
+  PhysicalQrInviteResult issuePhysicalQrInvite();
+  LocalAiHelperResult askLocalAiHelper(String prompt);
+  SettingsPreferencesModel loadSettingsPreferences();
+  SettingsPreferencesModel updateSettingsPreferences({
+    bool? notificationsEnabled,
+    bool? notifyChats,
+    bool? notifyPayments,
+    bool? notifyAnnouncements,
+    bool? notifyMarket,
+    bool? notifyClassroom,
+    bool? hideLockscreenPreview,
+    bool? quietHoursEnabled,
+    int? quietStartHour,
+    int? quietEndHour,
+    int? autoLockSeconds,
+  });
+  SimpleActionResult changeSpendPin({
+    required String currentPin,
+    required String newPin,
+    ProfileSlot slot = ProfileSlot.personal,
+  });
+  SimpleActionResult leaveActiveCommunity();
+  SimpleActionResult resetDeviceToOnboarding({
+    required bool confirmBackupAcknowledged,
+    required String confirmWipePhrase,
+  });
+  SafeDiagnosticsResult buildSafeDiagnostics({
+    String appVersion = '0.5.0-beta',
+    String platform = 'client',
+    String? lastTraceId,
+  });
 }
 
 /// Volatile RAM-only bounded photo preview cache for `kind: 30402` Market listings (`SEC-FT2-04`).
@@ -1935,7 +1969,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
 
   final bool _isLiveCommunityMode;
   final String _platformLnurlDomain;
-  final bool _hasShopVault;
+  bool _hasShopVault;
   final String _bitcoinNetwork;
   final CommunityMapConfig? _mapConfigOverride;
   ProfileSlot _activeWalletSlot = ProfileSlot.personal;
@@ -8853,6 +8887,12 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   // ---- Slice M2.2 deterministic zero-sleep offline doubles ----
 
   String? _configuredSpendPin;
+  String? _configuredShopSpendPin;
+  int _failedPersonalPinAttempts = 0;
+  int _failedShopPinAttempts = 0;
+  int _physicalQrCounter = 1;
+  SettingsPreferencesModel _settingsPreferences =
+      SettingsPreferencesModel.defaults;
   bool _accountProvisioned;
   SyncStatusDto _syncStatus;
 
@@ -10135,6 +10175,554 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       escposBytes: out,
       byteLen: out.length,
       message: 'Receipt formatted.',
+      traceId: traceId,
+    );
+  }
+
+  // ==========================================================================
+  // ADR-0006 §11 — Tab 5 Workshop Toolbox & Tab 6 Samsung-Style Settings (Fake)
+  // ==========================================================================
+
+  String _primaryActiveRoleSlug() {
+    final Set<String> lower = _activeMemberRoles
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    if (lower.isEmpty) return 'tourist';
+    const List<String> precedence = <String>[
+      'owner',
+      'board_admin',
+      'moderator',
+      'educator',
+      'verified_merchant',
+      'shop_manager',
+      'cashier_pos',
+      'program_member',
+      'neighbor',
+      'probation_member',
+      'tourist',
+    ];
+    for (final String r in precedence) {
+      if (lower.contains(r)) return r;
+    }
+    return 'tourist';
+  }
+
+  bool _canIssuePhysicalQrForActiveRole() {
+    final String role = _primaryActiveRoleSlug();
+    return role != 'tourist' && role != 'probation_member';
+  }
+
+  @override
+  WorkshopSnapshot loadWorkshopTools() {
+    final String activeRole = _primaryActiveRoleSlug();
+    final bool canIssueQr = _canIssuePhysicalQrForActiveRole();
+    final bool aiEnabled = !_isLiveCommunityMode;
+    final List<WorkshopToolItem> tools = <WorkshopToolItem>[
+      if (canIssueQr)
+        const WorkshopToolItem(
+          id: 'builtin_invite_neighbor',
+          title: 'Invite a Neighbor',
+          subtitle: '90s in-person QR invite',
+          iconId: 'qrCode',
+          kind: WorkshopToolKind.builtinDrawer,
+          drawerType: 'invite_neighbor_qr',
+          allowedRoles: <String>[
+            'neighbor',
+            'program_member',
+            'verified_merchant',
+            'shop_manager',
+            'cashier_pos',
+            'educator',
+            'moderator',
+            'board_admin',
+            'owner',
+          ],
+          category: 'community',
+        ),
+      if (aiEnabled)
+        const WorkshopToolItem(
+          id: 'builtin_local_ai',
+          title: 'Local AI Helper',
+          subtitle: 'Private plain-text guide',
+          iconId: 'sparkle',
+          kind: WorkshopToolKind.builtinDrawer,
+          drawerType: 'local_ai_assistant',
+          allowedRoles: <String>[
+            'tourist',
+            'probation_member',
+            'neighbor',
+            'program_member',
+            'verified_merchant',
+            'shop_manager',
+            'cashier_pos',
+            'educator',
+            'moderator',
+            'board_admin',
+            'owner',
+          ],
+          category: 'learning',
+        ),
+      const WorkshopToolItem(
+        id: 'builtin_community_info',
+        title: 'Community Info & Stewards',
+        subtitle: 'House rules & steward contacts',
+        iconId: 'info',
+        kind: WorkshopToolKind.builtinDrawer,
+        drawerType: 'community_info_stewards',
+        allowedRoles: <String>[
+          'tourist',
+          'probation_member',
+          'neighbor',
+          'program_member',
+          'verified_merchant',
+          'shop_manager',
+          'cashier_pos',
+          'educator',
+          'moderator',
+          'board_admin',
+          'owner',
+        ],
+        category: 'community',
+      ),
+      if (!_isLiveCommunityMode)
+        const WorkshopToolItem(
+          id: 'ext_bitcoin_exchange',
+          title: 'Bitcoin Exchange',
+          subtitle: 'Peer-to-peer Bitcoin tools',
+          iconId: 'bitcoin',
+          kind: WorkshopToolKind.externalLink,
+          url: 'https://peachbitcoin.com',
+          allowedRoles: <String>[
+            'tourist',
+            'probation_member',
+            'neighbor',
+            'program_member',
+            'verified_merchant',
+            'shop_manager',
+            'cashier_pos',
+            'educator',
+            'moderator',
+            'board_admin',
+            'owner',
+          ],
+          category: 'external',
+        ),
+    ];
+
+    final WorkshopCommunityInfo communityInfo = _isLiveCommunityMode
+        ? WorkshopCommunityInfo(
+            communityName: loadActiveCommunity().name,
+          )
+        : WorkshopCommunityInfo(
+            communityName: loadActiveCommunity().name,
+            houseRules: const <String>[
+              'Treat neighbors, merchants, and visitors with respect.',
+              'Never share private community messages or member details outside the hub.',
+              'Use coarse neighborhood areas only — never post exact home GPS coordinates.',
+              'Verify payment addresses in person before sending large Bitcoin amounts.',
+            ],
+            marketDays: 'Saturdays 09:00–15:00 · Community Town Square',
+            emergencyNote:
+                'For urgent safety concerns, message a verified Community Steward below.',
+            stewards: const <WorkshopStewardContact>[
+              WorkshopStewardContact(
+                pubkey: coachJohnPubkey,
+                displayName: 'Coach John',
+                role: 'board_admin',
+              ),
+              WorkshopStewardContact(
+                pubkey: faithPubkey,
+                displayName: 'Educator Faith',
+                role: 'moderator',
+              ),
+            ],
+          );
+
+    return WorkshopSnapshot(
+      aiEnabled: aiEnabled,
+      tools: List<WorkshopToolItem>.unmodifiable(tools),
+      communityInfo: communityInfo,
+      activeRole: activeRole,
+      canIssuePhysicalQr: canIssueQr,
+    );
+  }
+
+  @override
+  PhysicalQrInviteResult issuePhysicalQrInvite() {
+    final String traceId = _nextTrace('pqr');
+    if (isWebSurface) {
+      return PhysicalQrInviteResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Issuing in-person neighbor invites requires the mobile app.',
+        traceId: traceId,
+      );
+    }
+    if (!_canIssuePhysicalQrForActiveRole()) {
+      return PhysicalQrInviteResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message:
+            'Only verified community neighbors can issue face-to-face invite QR codes.',
+        traceId: traceId,
+      );
+    }
+    final int seq = _physicalQrCounter++;
+    final String hex32 = sha256Hex(
+      Uint8List.fromList(utf8.encode('pqr:$nowUnix:$seq:${_personalProfile.pubkey}')),
+    ).substring(0, 32);
+    final String token = 'pqr_$hex32';
+    final String relay = _syncStatus.activeRelayUrl.isNotEmpty
+        ? _syncStatus.activeRelayUrl
+        : 'wss://relay.kijiji.example';
+    final int expiresAtUnix = nowUnix + 90;
+    final String qrPayload =
+        'kijiji://invite?relay=${Uri.encodeComponent(relay)}&token=$token&exp=$expiresAtUnix';
+    return PhysicalQrInviteResult(
+      success: true,
+      message: 'Face-to-face neighbor invite ready for 90 seconds.',
+      qrPayload: qrPayload,
+      tokenPreview: '${token.substring(0, 12)}…',
+      issuedAtUnix: nowUnix,
+      expiresAtUnix: expiresAtUnix,
+      ttlSeconds: 90,
+      activeCommunityName: loadActiveCommunity().name,
+      traceId: traceId,
+    );
+  }
+
+  static String _scrubAiPlainText(String raw) {
+    return raw
+        .replaceAll(RegExp(r'<[^>]*>'), '')
+        .replaceAll(RegExp(r'(?:https?|javascript|lightning|nostr|data):[^\s]+', caseSensitive: false), '[link removed]')
+        .trim();
+  }
+
+  @override
+  LocalAiHelperResult askLocalAiHelper(String prompt) {
+    final String traceId = _nextTrace('local-ai');
+    if (_isLiveCommunityMode) {
+      return LocalAiHelperResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        answerPlainText: 'Local AI Helper is disabled in this community.',
+        traceId: traceId,
+      );
+    }
+    final String clean = prompt.trim();
+    if (clean.isEmpty) {
+      return LocalAiHelperResult(
+        success: false,
+        errorCode: 'INVALID_INPUT',
+        answerPlainText: 'Type a question to ask the local plain-text helper.',
+        traceId: traceId,
+      );
+    }
+    final String lower = clean.toLowerCase();
+    String reply;
+    if (lower.contains('sat') || lower.contains('bitcoin')) {
+      reply =
+          '100,000,000 sats equal 1 Bitcoin. In your local circular economy, everyday groceries and transport are priced in small sats amounts paid instantly.';
+    } else if (lower.contains('backup') || lower.contains('word') || lower.contains('seed')) {
+      reply =
+          'Write your 12 recovery words on paper in ink, store them away from moisture, and never type them into a website or screenshot them.';
+    } else if (lower.contains('market') || lower.contains('shop')) {
+      reply =
+          'Browse Tab 2 Market for verified local shops and neighbor listings. Always agree on a public pickup spot and verify the shop badge before paying.';
+    } else {
+      reply =
+          'Offline guidance: Kijiji keeps your Bitcoin keys on your phone and isolates each local community privately. Ask about sats, backups, or Market tips.';
+    }
+    return LocalAiHelperResult(
+      success: true,
+      answerPlainText: _scrubAiPlainText(reply),
+      disclaimer:
+          'Plain-text helper · Never accesses your wallet, keys, or private messages.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  SettingsPreferencesModel loadSettingsPreferences() => _settingsPreferences;
+
+  @override
+  SettingsPreferencesModel updateSettingsPreferences({
+    bool? notificationsEnabled,
+    bool? notifyChats,
+    bool? notifyPayments,
+    bool? notifyAnnouncements,
+    bool? notifyMarket,
+    bool? notifyClassroom,
+    bool? hideLockscreenPreview,
+    bool? quietHoursEnabled,
+    int? quietStartHour,
+    int? quietEndHour,
+    int? autoLockSeconds,
+  }) {
+    final int? validatedAutoLock = (autoLockSeconds == 60 ||
+            autoLockSeconds == 300 ||
+            autoLockSeconds == 900)
+        ? autoLockSeconds
+        : null;
+    _settingsPreferences = _settingsPreferences.copyWith(
+      notificationsEnabled: notificationsEnabled,
+      notifyChats: notifyChats,
+      notifyPayments: notifyPayments,
+      notifyAnnouncements: notifyAnnouncements,
+      notifyMarket: notifyMarket,
+      notifyClassroom: notifyClassroom,
+      hideLockscreenPreview: hideLockscreenPreview,
+      quietHoursEnabled: quietHoursEnabled,
+      quietStartHour: quietStartHour,
+      quietEndHour: quietEndHour,
+      autoLockSeconds: validatedAutoLock,
+    );
+    return _settingsPreferences;
+  }
+
+  @override
+  SimpleActionResult changeSpendPin({
+    required String currentPin,
+    required String newPin,
+    ProfileSlot slot = ProfileSlot.personal,
+  }) {
+    final String traceId = _nextTrace('change-pin');
+    if (isWebSurface) {
+      return SimpleActionResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Spend PIN changes require your phone app.',
+        traceId: traceId,
+      );
+    }
+    final String cleanCurrent = currentPin.trim();
+    final String cleanNew = newPin.trim();
+    final RegExp pinPattern = RegExp(r'^[0-9]{4,12}$');
+    if (!pinPattern.hasMatch(cleanCurrent) || !pinPattern.hasMatch(cleanNew)) {
+      return SimpleActionResult(
+        success: false,
+        errorCode: 'PIN_INVALID_FORMAT',
+        message: 'Spend PIN must be 4 to 12 numeric digits.',
+        traceId: traceId,
+      );
+    }
+    if (cleanCurrent == cleanNew) {
+      return SimpleActionResult(
+        success: false,
+        errorCode: 'PIN_SAME_AS_CURRENT',
+        message: 'Choose a new Spend PIN different from your current PIN.',
+        traceId: traceId,
+      );
+    }
+    final bool isShop = slot == ProfileSlot.shop;
+    final int attempts =
+        isShop ? _failedShopPinAttempts : _failedPersonalPinAttempts;
+    if (attempts >= 5) {
+      return SimpleActionResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Too many incorrect PIN attempts. Wait before trying again.',
+        traceId: traceId,
+      );
+    }
+    final String expected = isShop
+        ? (_configuredShopSpendPin ?? '369258')
+        : (_configuredSpendPin ?? '123456');
+    if (cleanCurrent != expected) {
+      if (isShop) {
+        _failedShopPinAttempts += 1;
+      } else {
+        _failedPersonalPinAttempts += 1;
+      }
+      return SimpleActionResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Current Spend PIN is incorrect.',
+        traceId: traceId,
+      );
+    }
+    if (isShop) {
+      _configuredShopSpendPin = cleanNew;
+      _failedShopPinAttempts = 0;
+    } else {
+      _configuredSpendPin = cleanNew;
+      _failedPersonalPinAttempts = 0;
+    }
+    return SimpleActionResult(
+      success: true,
+      message: isShop
+          ? 'Shop Spend PIN updated securely.'
+          : 'Spend PIN updated securely.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  SimpleActionResult leaveActiveCommunity() {
+    final String traceId = _nextTrace('leave-comm');
+    final String leavingId = _activeCommunityId;
+    _communities.removeWhere((CommunitySummaryModel c) => c.id == leavingId);
+    if (_communities.isNotEmpty) {
+      final CommunitySummaryModel promoted = _communities.first;
+      _activeCommunityId = promoted.id;
+      communityName = promoted.name;
+      communityShortName = promoted.shortName;
+    } else {
+      _activeCommunityId = '';
+      communityName = 'No Community';
+      communityShortName = 'No Community';
+    }
+    _communityFeed.clear();
+    _townsquareReplies.clear();
+    _chatGroups.clear();
+    _groupChatMessages.clear();
+    _privateDms.clear();
+    _readChatMessageIds.clear();
+    _savedTownsquarePostIds.clear();
+    _rsvpEventPostIds.clear();
+    _likedPostIds.clear();
+    _repostedPostIds.clear();
+    _hiddenPostIds.clear();
+    _mutedPubkeys.clear();
+    _products.clear();
+    _classroomCourses.clear();
+    _classroomCertificates.clear();
+    _syncStatus = SyncStatusDto(
+      connectivity: _communities.isNotEmpty
+          ? SyncConnectivityState.online
+          : SyncConnectivityState.offline,
+      activeRelayUrl:
+          _communities.isNotEmpty ? _communities.first.relayUrl : '',
+      activeBlossomUrl: '',
+      lastSyncUnix: nowUnix,
+      pendingOutboxCount: 0,
+      revokedOrClosed: false,
+      isLiveNetworkEnabled: _syncStatus.isLiveNetworkEnabled,
+    );
+    return SimpleActionResult(
+      success: true,
+      message:
+          'Left community cleanly. Your Bitcoin wallet and Permanent Kijiji Lightning Address remain yours.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  SimpleActionResult resetDeviceToOnboarding({
+    required bool confirmBackupAcknowledged,
+    required String confirmWipePhrase,
+  }) {
+    final String traceId = _nextTrace('reset-device');
+    if (!confirmBackupAcknowledged ||
+        confirmWipePhrase.trim().toUpperCase() != 'RESET') {
+      return SimpleActionResult(
+        success: false,
+        errorCode: 'WALLET_BACKUP_REQUIRED',
+        message:
+            'Confirm your 12-word recovery backup and type RESET to wipe this device.',
+        traceId: traceId,
+      );
+    }
+    lockAndWipeWebSession();
+    balanceSats = 0;
+    shopBalanceSats = 0;
+    walletBackupState = WalletBackupState.lockedUnbacked;
+    _hasShopVault = false;
+    _accountProvisioned = false;
+    _configuredSpendPin = null;
+    _configuredShopSpendPin = null;
+    _failedPersonalPinAttempts = 0;
+    _failedShopPinAttempts = 0;
+    _personalSpendPinUnlocked = false;
+    _shopSpendPinUnlocked = false;
+    _activities.clear();
+    _shopActivities.clear();
+    _communities.clear();
+    _activeCommunityId = '';
+    _communityFeed.clear();
+    _internationalFeed.clear();
+    _townsquareReplies.clear();
+    _chatGroups.clear();
+    _groupChatMessages.clear();
+    _privateDms.clear();
+    _readChatMessageIds.clear();
+    _savedTownsquarePostIds.clear();
+    _rsvpEventPostIds.clear();
+    _likedPostIds.clear();
+    _repostedPostIds.clear();
+    _hiddenPostIds.clear();
+    _mutedPubkeys.clear();
+    _products.clear();
+    _classroomCourses.clear();
+    _classroomCertificates.clear();
+    _settingsPreferences = SettingsPreferencesModel.defaults;
+    return SimpleActionResult(
+      success: true,
+      message: 'Device keys and local data wiped cleanly.',
+      traceId: traceId,
+    );
+  }
+
+  static String _scrubDiagnosticsR33(String raw) {
+    return raw
+        .replaceAll(
+          RegExp(r'kijiji://invite\?[^\s]+', caseSensitive: false),
+          '<REDACTED_R3_3>',
+        )
+        .replaceAll(
+          RegExp(r'(?:nsec|npub|ncryptsec)1[0-9a-z]{16,}', caseSensitive: false),
+          '<REDACTED_R3_3>',
+        )
+        .replaceAll(
+          RegExp(r'\b(?:pqr|pop|adm|inv|pos)_[0-9a-zA-Z_\-]{4,}\b', caseSensitive: false),
+          '<REDACTED_R3_3>',
+        )
+        .replaceAll(
+          RegExp(r'[0-9a-fA-F]{64,}'),
+          '<REDACTED_R3_3>',
+        )
+        .replaceAll(
+          RegExp(r'[^\s@]+@[^\s@]+\.[^\s@]+'),
+          '<REDACTED_R3_3>',
+        );
+  }
+
+  @override
+  SafeDiagnosticsResult buildSafeDiagnostics({
+    String appVersion = '0.5.0-beta',
+    String platform = 'client',
+    String? lastTraceId,
+  }) {
+    final String traceId = _nextTrace('diag');
+    final String safeVersion = _scrubDiagnosticsR33(
+      appVersion.replaceAll(RegExp(r'[^a-zA-Z0-9._\-+]'), ''),
+    );
+    final String safePlatform = _scrubDiagnosticsR33(
+      platform.replaceAll(RegExp(r'[^a-zA-Z0-9._\-]'), ''),
+    );
+    final String rawTrace = (lastTraceId ?? '').trim();
+    final String scrubbedTrace = _scrubDiagnosticsR33(rawTrace);
+    final String safeLastTrace = scrubbedTrace.isEmpty
+        ? 'none'
+        : (scrubbedTrace.contains('<REDACTED_R3_3>')
+            ? '<REDACTED_R3_3>'
+            : (RegExp(r'^[a-zA-Z0-9._\-:]{1,64}$').hasMatch(scrubbedTrace)
+                ? scrubbedTrace
+                : 'none'));
+    final StringBuffer sb = StringBuffer()
+      ..writeln('app_version=${safeVersion.isEmpty ? '0.5.0-beta' : safeVersion}')
+      ..writeln('platform=${safePlatform.isEmpty ? 'client' : safePlatform}')
+      ..writeln('bitcoin_network=$_bitcoinNetwork')
+      ..writeln('live_network_enabled=${_syncStatus.isLiveNetworkEnabled}')
+      ..writeln('active_community_connected=${_communities.isNotEmpty}')
+      ..writeln('active_role=${_primaryActiveRoleSlug()}')
+      ..writeln('outbox_pending_count=${_syncStatus.pendingOutboxCount}')
+      ..writeln('last_trace_id=$safeLastTrace');
+    return SafeDiagnosticsResult(
+      success: true,
+      diagnosticsText: _scrubDiagnosticsR33(sb.toString().trim()),
+      redactionVerified: true,
       traceId: traceId,
     );
   }

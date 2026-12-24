@@ -640,14 +640,19 @@ void main() {
 
       expect(find.byType(SovereignCommunityApp), findsOneWidget);
 
-      // Navigate to Settings -> scroll to Lock App -> tap Lock App
+      // Navigate to Settings -> Privacy & Safety -> scroll to Lock App -> tap Lock App
       await tester.tap(find.byKey(const Key('dock_tab_settings')));
+      await tester.pumpAndSettle();
+      await tester.drag(find.byType(ListView).first, const Offset(0, -420));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_privacy_safety_tile')));
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
         find.byKey(const Key('settings_lock_app_btn')),
         180,
         scrollable: find.byType(Scrollable).last,
       );
+      await tester.ensureVisible(find.byKey(const Key('settings_lock_app_btn')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_lock_app_btn')));
       await tester.pumpAndSettle();

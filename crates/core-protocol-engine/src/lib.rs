@@ -15,6 +15,7 @@ pub mod nip57;
 pub mod receipt;
 pub mod scope_firewall;
 pub mod ssrf;
+pub mod workshop;
 
 pub use commerce::{
     classify_and_hash_payout_target_for_network, classify_and_hash_payout_target_v1,

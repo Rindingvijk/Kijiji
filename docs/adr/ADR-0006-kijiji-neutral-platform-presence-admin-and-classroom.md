@@ -1,6 +1,6 @@
 # ADR-0006: Kijiji Neutral Platform Separation, Proof-of-Presence Without GPS, Self-Hosted Admin Dashboard, Federated Classroom & Sovereignty Packaging
 
-- **Status:** `Accepted` *(Unanimous 4/4 Round 2 Gate PASS archived in `docs/reviews/{sec,qa,ops,cr}-adr0006-alignment-gate.md`, commit `4fc516e`; Approved by Human Operator Ramon Korpel with Interim Domain Split — 2026-12-17; Amended via `§8 Amendment 1` Approved by Founder Ramon Korpel — 2026-12-19; Amended via `§9 Amendment 2` Approved by Founder / Human Operator Ramon Korpel — 2026-12-20; Amended via `§10 Amendment 3` Approved by Founder / Human Operator Ramon Korpel — 2026-12-23)*
+- **Status:** `Accepted` *(Unanimous 4/4 Round 2 Gate PASS archived in `docs/reviews/{sec,qa,ops,cr}-adr0006-alignment-gate.md`, commit `4fc516e`; Approved by Human Operator Ramon Korpel with Interim Domain Split — 2026-12-17; Amended via `§8 Amendment 1` Approved by Founder Ramon Korpel — 2026-12-19; Amended via `§9 Amendment 2` Approved by Founder / Human Operator Ramon Korpel — 2026-12-20; Amended via `§10 Amendment 3` Approved by Founder / Human Operator Ramon Korpel — 2026-12-23; Amended via `§11 Amendment 4` Approved by Founder / Human Operator Ramon Korpel — 2026-12-24)*
 - **Date:** `2026-12-17`
 - **Authors:** `architect`
 - **Reviewers:** `security-auditor`, `qa-strategist`, `deploy-ops`, `code-reviewer`, `design`
@@ -492,3 +492,40 @@ flowchart TD
    - **Narrow `/app/*`-Only CSP Update:** Updates **ONLY** the `/app/*` Web Companion (`apps/client_flutter/web/index.html`, `infra/caddy/Caddyfile`, `infra/caddy/Caddyfile.local`, `scripts/verify_web_sri_and_csp.mjs`) from `img-src 'self' data:` to **`img-src 'self' data: https:`**. **`/admin/*` and the isolated Blossom media host (`{$PCA_MEDIA_HOST}`) remain 100% unchanged** (`img-src 'self' data:` / `default-src 'none'; sandbox`), and `script-src`, `connect-src`, `object-src`, `base-uri`, `frame-ancestors`, and `frame-src` remain 100% unchanged.
    - **Uploading (`BUD-02`/`BUD-03`):** Enables `[Add <image>]` (1–4 EXIF-stripped `<= 2 MiB` photos) in the `International` composer targeting a user-configurable **Public Blossom Server** (`public_blossom_server_url`, default `https://blossom.primal.net`, freely configurable in Settings and 1-config-swappable to future neutral `https://media.<PENDING_FINAL_KIJIJI_DOMAIN>` once ClamAV/PDQ `INT-06` + `BUD-09` moderation is live). Private community Blossom/relay URLs remain strictly blocked from `PublicInternational` by `scope_firewall.rs` (`RELAY_SCOPE_LEAK_BLOCKED`).
 6. **Invariants Preserved:** `0` new C-ABI exports (`17 prod / 0 test`), `0` new Cargo/Dart dependencies, `0` `/admin/*` CSP changes, `0` GPS permissions, `0` pilot strings (`NEG-19`), and `0` mockup data in empty live communities.
+
+---
+
+## 11. Amendment 4 (2026-12-24 — Tab 5 Workshop Toolbox & Tab 6 Samsung-Style Settings)
+
+- **Approval:** Explicitly approved by Founder / Human Operator **Ramon Korpel** (`akkoord!`, `2026-12-24`).
+
+### 11.1 Tab 5: Workshop — Role-Gated Community Toolbox (`BC-09`, `DAG-02`, `SEC-EXP-03`, `SEC-EXP-05`)
+1. **2-Column Role-Gated Tile Grid (Zero Slop, Zero Legacy Icons):** Replaces the legacy Workshop placeholder (`Icons.shield_outlined`) and hardcoded header quick-prompts with a clean 2-column tile grid using strictly canonical `KijijiStiftIcon`s (`design/icons/svg-stift/`), zero POS/exchange-calculator clutter, and strict fail-closed per-tool `allowed_roles` visibility (identical fail-closed intersection model to `§9.1` Classroom; extends `§4.3` Module 4 by materializing Tab 5's non-AI Workshop Toolbox while keeping `Local AI Assistant` disabled and hidden by default in live communities unless Board-enabled via `/admin`).
+2. **Three Built-In Expandable Drawer Tools (`DraggableScrollableSheet`):**
+   - **`Invite a Neighbor` (`90 s` Physical QR):** Strictly `Neighbor+` (`CommunityRole::Tourist` and `CommunityRole::ProbationMember` strictly DENIED fail-closed), backed by `ClockPort` + `EntropyPort` (`pqr_<32hex>`, `90 s` TTL, max `1` active nonce per inviter, Zero-GPS, honoring `14 d` newcomer cooldown per `§4.2`).
+   - **`Local AI Assistant` (Chat Drawer):** Strictly `DAG-02` isolated (zero imports/access to wallet, custody, keys, DMs, or private channels) and `SEC-EXP-03` compliant (plain non-clickable `Text` output only, raw HTML/links scrubbed). **Zero-slop visibility:** hidden automatically in live communities when `ai_enabled == false` (configurable in `/admin` with per-tool `allowed_roles`); testable in offline demo preview.
+   - **`Community Info & Stewards`:** Board-authored house rules, market schedule, and verified Steward contact list with 1-tap `Message Steward` (opening a 1-on-1 `NIP-17` DM — accessible to ALL roles including `Tourist`!).
+3. **Board-Signed External Tool Links (`kind:30078`, `d = "kijiji-workshop-tools"`, `NIP-70` `["-"]`):**
+   - Exclusively writable by `Owner` / `BoardAdmin` (fail-closed `RELAY_CHANNEL_ACL_DENIED` otherwise).
+   - Every external link tile carries `title`, `subtitle`, canonical `icon_id`, `url`, and explicit non-empty `allowed_roles[]`.
+   - Validated fail-closed in Tier-1 pure Rust (`crates/core-protocol-engine/src/workshop.rs`, governed by Tier-1 `crates/core-protocol-engine/**`): `https://`-only, `is_valid_public_fqdn`, port `443` only, zero userinfo/control/BiDi/raw-HTML, zero private community relay/Blossom hosts (`SEC-EXP-05`), zero wallet/`NIP-07`/keystore bridge.
+   - Opening an external link displays a calm confirmation sheet naming the exact domain and affirming *"Kijiji never shares your wallet or keys with external websites"* before launching externally (`no-referrer`) or copying the URL.
+
+### 11.2 Tab 6: Samsung-Style Settings Architecture (`DraggableScrollableSheet` Sections)
+1. **Clean Top-Level Structure (`320×640` Safe):** Retains the compact **Backup Status** card and **`Show Dock Labels`** quick switch above the fold, followed by clean Samsung-style section rows opening expandable drawers:
+   - **`Profile`** (Personal & Shop, photo, bio, Permanent Kijiji vs. Community Alias LN addresses)
+   - **`Connections`** (Community switch/join & Public Relays)
+   - **`My Shop`** *(Merchant/Staff only: POS, Cashiers, Customer Display)*
+   - **`Wallet`** (unified drawer consolidating Fiat Currency / Hide Fiat, Quick-Zap default sats, and External BYO Lightning Address)
+   - **`Notifications`** (master toggle, 5 local blind-wakeup categories [`Chats`, `Payments & Zaps`, `Announcements & Events`, `Market`, `Classroom`], `Hide Lockscreen Preview` default `true`, optional Quiet Hours `start_hour`..`end_hour`, persisted in encrypted `NS_APP_STATE` `settings_prefs_v1` with `0` new SQL migrations)
+   - **`Privacy & Safety`** (`Muted Users` list with 1-tap `Unmute`, `International Media` + `BUD-03` Public Blossom Server, `Auto-Lock` selector [`60 s` / `300 s` default / `900 s`], **`Change Spend PIN`**, **`Lock App`** / Web Session Wipe, **`Leave Community`**, and red **Danger Zone → `Reset Device / Return to Onboarding`**)
+   - **`App & About`** (`Language` [`EN` / `FR` / `SW` / `UR`], app version/build info, and 1-tap **PII-Free `Copy Diagnostics`**)
+2. **Tier-1 Custody, Leave & Reset Invariants:**
+   - **`Change Spend PIN` (`change_spend_pin`):** Wraps current & new PINs in `RedactedPin` (zeroized on drop, never logged), verifies current PIN strictly via existing 5-attempt exponential backoff lock (`SEC-P4S3-03`), enforces `4..=12` ASCII digits (rejecting empty/identical/malformed PINs), re-seals vault PIN verifier, and persists encrypted vault state atomically.
+   - **`Leave Community` (`leave_active_community`):** Cleanly disconnects the active community and wipes all community-scoped local feed/DMs/market/townsquare/workshop caches while **preserving** the member's non-custodial Personal & Shop Bitcoin/Spark wallets, Permanent Kijiji LN address (`§8.1`), and `PublicInternational` relays, returning cleanly to Community Onboarding/Join.
+   - **`Reset Device / Return to Onboarding` (`reset_device_to_onboarding`):** Requires explicit double confirmation (including 12-word recovery backup acknowledgement), wipes & zeroizes ALL volatile RAM vaults/keys/caches AND clears local encrypted storage (`NS_APP_STATE` + vault namespaces), returning cleanly to fresh Onboarding.
+   - **PII-Free Team Diagnostics (`build_safe_diagnostics`):** Runs output strictly through Tier-1 `core_redaction::redact_str` (R3.3 16-class scrubber) and includes ONLY app version, platform, Bitcoin network mode, active relay connectivity status, active role slug, sync summary, and last error `trace_id` — **ZERO** pubkeys, `npub`, `nsec`, seeds, PINs, balances, LN addresses, messages, or secret tokens.
+
+### 11.3 Invariants & Verification Delta
+1. **Hard Platform Invariants:** Adds **`0` new C-ABI exports** (`17 prod / 0 test` locked via `pca_runtime_dispatch_json`), **`0` new Cargo or Dart dependencies**, **`0` new SQL migrations**, **`0` GPS permissions**, **`0` `Icons.*` in `lib/presentation/**`**, **`0` `DAG-02`/`DAG-03` violations**, **`0` pilot strings (`NEG-19`)**, and **`0` mockup data in empty live communities**.
+2. **Verification Delta:** Deterministic unit, FFI parity, widget, and security tests covering `crates/core-protocol-engine/src/workshop.rs` ACLs & URL sandbox, `90 s` QR `Tourist`/`ProbationMember` denial, `DAG-02`/`SEC-EXP-03` plain-text AI isolation, `settings_prefs_v1` encrypted persistence, `change_spend_pin` backoff + zeroization, `leave_active_community` wallet preservation + local wipe, `reset_device_to_onboarding` full wipe, and `build_safe_diagnostics` R3.3 zero-PII canary verification.

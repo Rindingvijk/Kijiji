@@ -197,12 +197,16 @@ void main() {
     expect(activeWorkshopIcon.color, KijijiTokens.surfaceEspresso);
     expect(activeWorkshopIcon.color, isNot(Colors.white));
 
-    // Quick prompt in Workshop header populates SEC-EXP-03 plain-text AI answer
-    await tester.tap(find.byKey(const Key('workshop_prompt_How do sats work?')));
+    // Open Local AI Helper drawer from 2-column Workshop grid -> verify SEC-EXP-03 plain-text AI answer
+    await tester.tap(find.byKey(const Key('workshop_tool_tile_builtin_local_ai')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('workshop_ai_starter_How do sats work?')));
     await tester.pumpAndSettle();
     final Finder aiPlain = find.byKey(const Key('workshop_ai_plain_text'));
     expect(aiPlain, findsOneWidget);
     expect(tester.widget<Text>(aiPlain).textSpan, isNull);
+    await tester.tap(find.byKey(const Key('workshop_local_ai_close_btn')));
+    await tester.pumpAndSettle();
   });
 
   testWidgets(

@@ -17,6 +17,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../application/app_runtime_facade.dart';
 import '../application/screen_security_controller.dart';
+import '../features/workshop/workshop_local_ai_sheet.dart';
 import '../l10n/app_strings.dart';
 import 'screens/bitcoin_amount_sheet.dart';
 import 'screens/classroom_certificate_sheet.dart';
@@ -38,6 +39,7 @@ import 'screens/sovereign_backup_sheet.dart';
 import 'screens/townsquare_thread_sheet.dart';
 import 'screens/wallet_contacts_sheet.dart';
 import 'screens/wallet_receipt_sheet.dart';
+import 'screens/workshop_drawers.dart';
 import 'screens/zap_sheet.dart';
 import 'theme.dart';
 import 'widgets/empty_state_sticker.dart';
@@ -54,6 +56,8 @@ class SovereignCommunityApp extends StatefulWidget {
     this.initialViewState = ViewState.normal,
     this.initialConnectivity = ConnectivityState.online,
     this.onLockRequested,
+    this.onCommunityLeft,
+    this.onResetToOnboarding,
     this.textPolishService = TextPolishService.disabled,
   });
 
@@ -62,6 +66,8 @@ class SovereignCommunityApp extends StatefulWidget {
   final ViewState initialViewState;
   final ConnectivityState initialConnectivity;
   final Future<void> Function()? onLockRequested;
+  final VoidCallback? onCommunityLeft;
+  final Future<void> Function()? onResetToOnboarding;
   final TextPolishService textPolishService;
 
   @override
@@ -78,7 +84,6 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   String _marketQuery = '';
   bool _hideBalance = false;
   bool _showDockLabels = false;
-  String? _workshopPlainTextAnswer;
   WalletOperationResult? _lastWalletOperation;
   SyncStatusDto? _syncStatus;
   bool _isSyncing = false;
@@ -252,7 +257,6 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     final Future<void> Function()? lockCallback = widget.onLockRequested;
     if (lockCallback == null) return;
     _lastWalletOperation = null;
-    _workshopPlainTextAnswer = null;
     _marketQuery = '';
     _marketSearchController.clear();
     _townsquareSearchOpen = false;
@@ -658,7 +662,13 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     );
   }
 
+  static String _safeCommunityLabel(String raw) {
+    final String clean = raw.trim();
+    return clean.isNotEmpty ? clean : 'No Community';
+  }
+
   Widget _buildClassroomHeaderContent(HomeSnapshot snapshot) {
+    final String commLabel = _safeCommunityLabel(snapshot.communityShortName);
     final List<ClassroomCourseModel> courses =
         widget.facade.loadClassroomCourses();
     final int completedCount = courses.fold<int>(
@@ -678,8 +688,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       children: <Widget>[
         Text(
           courses.isEmpty
-              ? '${snapshot.communityShortName} · Classroom'
-              : '${snapshot.communityShortName} · ${courses.length} ${courses.length == 1 ? 'Course' : 'Courses'}',
+              ? '$commLabel · Classroom'
+              : '$commLabel · ${courses.length} ${courses.length == 1 ? 'Course' : 'Courses'}',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(
@@ -746,7 +756,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   children: <Widget>[
                     _buildDarkSegmentPill(
                       key: const Key('townsquare_scope_community'),
-                      label: snapshot.communityShortName,
+                      label: _safeCommunityLabel(snapshot.communityShortName),
                       selected: _townsquareScope == TownsquareScope.community,
                       fontSize: compact ? 11.5 : 12.0,
                       minHeight: 38,
@@ -1098,96 +1108,35 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   }
 
   Widget _buildWorkshopHeaderContent() {
-    const List<({String label, String answer})> quickPrompts =
-        <({String label, String answer})>[
-      (
-        label: 'How do sats work?',
-        answer:
-            '100,000,000 sats equal 1 Bitcoin. In your local circular economy, everyday groceries and bus fares are priced in small sats amounts paid instantly with Bitcoin.',
+    return Container(
+      key: const Key('workshop_header_banner'),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfaceEspressoElevated,
+        borderRadius: BorderRadius.circular(999),
       ),
-      (
-        label: 'Backup checklist',
-        answer:
-            'Write your 12 recovery words on paper in ink, store them away from moisture, and never type them into a website or screenshot them.',
-      ),
-      (
-        label: 'Saturday market hours',
-        answer:
-            'Community Market meets regularly with verified produce stalls, merchant onboarding, and offline audio sync.',
-      ),
-    ];
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          decoration: BoxDecoration(
-            color: KijijiTokens.surfaceEspressoElevated,
-            borderRadius: BorderRadius.circular(999),
+      child: const Row(
+        children: <Widget>[
+          KijijiStiftIcon(
+            StiftIconId.wrench,
+            size: 16,
+            color: KijijiTokens.accentBitcoin,
           ),
-          child: const Row(
-            children: <Widget>[
-              KijijiStiftIcon(
-                StiftIconId.sparkle,
-                size: 16,
-                color: KijijiTokens.accentBitcoin,
+          SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Community Tools · Role-scoped & private',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: KijijiTokens.inkOnEspressoMuted,
               ),
-              SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'Community AI Helper · Plain-text answers only',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: KijijiTokens.inkOnEspressoMuted,
-                  ),
-                ),
-              ),
-            ],
+            ),
           ),
-        ),
-        const SizedBox(height: 10),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: quickPrompts.map((prompt) {
-              return Padding(
-                padding: const EdgeInsetsDirectional.only(end: 8),
-                child: Material(
-                  color: KijijiTokens.surfaceEspressoElevated,
-                  borderRadius: BorderRadius.circular(999),
-                  child: InkWell(
-                    key: Key('workshop_prompt_${prompt.label}'),
-                    onTap: () => setState(
-                      () => _workshopPlainTextAnswer = prompt.answer,
-                    ),
-                    borderRadius: BorderRadius.circular(999),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      child: Text(
-                        prompt.label,
-                        maxLines: 1,
-                        softWrap: false,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: KijijiTokens.inkOnEspresso,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              );
-            }).toList(),
-          ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -1569,7 +1518,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             borderRadius: BorderRadius.circular(999),
           ),
           child: Text(
-            snapshot.communityShortName,
+            _safeCommunityLabel(snapshot.communityShortName),
             maxLines: 1,
             softWrap: false,
             style: const TextStyle(
@@ -1644,7 +1593,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               assetPath: 'assets/stickers/townsquare_empty.png',
               title: 'Nothing here yet.',
               subtitle:
-                  'Your ${snapshot.communityShortName} feed is quiet right now — check back shortly or share an update.',
+                  'Your ${_safeCommunityLabel(snapshot.communityShortName)} feed is quiet right now — check back shortly or share an update.',
               ctaLabel: 'Refresh Relay',
               onCtaPressed: () => setState(() {}),
             ),
@@ -2036,8 +1985,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           ),
         );
       case AppTab.workshop:
+        final WorkshopSnapshot workshopSnapshot =
+            widget.facade.loadWorkshopTools();
         return WorkshopTabBody(
-          plainTextAiAnswer: _workshopPlainTextAnswer,
+          snapshot: workshopSnapshot,
+          onOpenTool: (WorkshopToolItem tool) =>
+              _openWorkshopTool(context, tool, workshopSnapshot),
         );
       case AppTab.wallet:
         final bool isShopSlot =
@@ -2112,7 +2065,6 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   setState(() {
                     widget.facade.lockAndWipeWebSession();
                     _lastWalletOperation = null;
-                    _workshopPlainTextAnswer = null;
                     _marketQuery = '';
                     _marketSearchController.clear();
                     _townsquareQuery = '';
@@ -2127,6 +2079,41 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   _syncSensitiveTabSecurityLock();
                 }
               : null,
+          onCommunityLeft: () {
+            setState(() {
+              _lastWalletOperation = null;
+              _marketQuery = '';
+              _marketSearchController.clear();
+              _townsquareQuery = '';
+              _townsquareSearchOpen = false;
+              _townsquareSearchController.clear();
+              _townsquareScope = TownsquareScope.community;
+              _townsquareFilter = TownsquareFilter.all;
+              _internationalFilter = InternationalFilter.all;
+            });
+            widget.onCommunityLeft?.call();
+            _openCommunitiesRelaysSheet(context);
+          },
+          onResetToOnboarding: () async {
+            _lastWalletOperation = null;
+            _marketQuery = '';
+            _marketSearchController.clear();
+            _townsquareQuery = '';
+            _townsquareSearchOpen = false;
+            _townsquareSearchController.clear();
+            if (widget.onResetToOnboarding != null) {
+              await widget.onResetToOnboarding!();
+            } else if (mounted) {
+              setState(() {
+                _activeTab = AppTab.home;
+                _townsquareScope = TownsquareScope.community;
+                _townsquareFilter = TownsquareFilter.all;
+                _internationalFilter = InternationalFilter.all;
+                _hideBalance = false;
+              });
+              _syncSensitiveTabSecurityLock();
+            }
+          },
           onToggleDockLabels: (bool v) => setState(() => _showDockLabels = v),
           onOpenBackupQuiz: () => _openSovereignBackupSheet(context, snapshot),
           onOpenMerchantPos: () => _openShopManagementSheet(context, snapshot),
@@ -2154,6 +2141,56 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           onSelectLanguage: (AppLanguage lang) =>
               setState(() => _language = lang),
         );
+    }
+  }
+
+  void _openWorkshopTool(
+    BuildContext context,
+    WorkshopToolItem tool,
+    WorkshopSnapshot workshopSnapshot,
+  ) {
+    if (tool.kind == WorkshopToolKind.externalLink) {
+      showWorkshopExternalLinkConfirmSheet(
+        context: context,
+        tool: tool,
+        blockedHosts: widget.facade.privateCommunityHosts,
+      ).ignore();
+      return;
+    }
+    switch (tool.drawerType) {
+      case 'invite_neighbor_qr':
+      case 'neighbor_invite':
+        showWorkshopNeighborInviteSheet(
+          context: context,
+          facade: widget.facade,
+        ).ignore();
+        return;
+      case 'local_ai_assistant':
+      case 'local_ai':
+        showWorkshopLocalAiSheet(
+          context: context,
+          onAskPrompt: (String prompt) {
+            final LocalAiHelperResult res =
+                widget.facade.askLocalAiHelper(prompt);
+            return (
+              success: res.success,
+              answerPlainText: res.answerPlainText,
+              disclaimer: res.disclaimer,
+            );
+          },
+        ).ignore();
+        return;
+      case 'community_info_stewards':
+      case 'community_info':
+        showWorkshopCommunityInfoSheet(
+          context: context,
+          communityInfo: workshopSnapshot.communityInfo,
+          onMessageSteward: (String pubkey) =>
+              _openPrivateDmsSheet(context, initialPeerPubkey: pubkey),
+        ).ignore();
+        return;
+      default:
+        return;
     }
   }
 

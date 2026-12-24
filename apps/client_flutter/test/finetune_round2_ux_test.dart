@@ -1521,11 +1521,23 @@ void main() {
       await tester.tap(find.byKey(const Key('profiles_sheet_close_btn')));
       await tester.pumpAndSettle();
 
-      // C. Resize to 390x844 -> test Settings Advanced Wallet Settings Personal Save + Switch Back + Shop PIN guard
+      // C. Resize to 390x844 -> test Settings -> Wallet -> Advanced Wallet Settings Personal Save + Switch Back + Shop PIN guard
       tester.view.physicalSize = const Size(390, 844);
       await tester.pumpAndSettle();
 
-      await tester.drag(find.byType(ListView).first, const Offset(0, -360));
+      await tester.drag(find.byType(ListView).first, const Offset(0, -320));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_wallet_tile')));
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_advanced_wallet_toggle')),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_advanced_wallet_toggle')),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_advanced_wallet_toggle')));
       await tester.pumpAndSettle();
@@ -1537,11 +1549,25 @@ void main() {
       // Personal external save -> preserves prior community handle -> read-only notice in Edit Profile -> Switch Back restores!
       final String? priorPersonalHandle =
           facade.loadOwnProfile(isShop: false).lud16;
-      await tester.drag(find.byType(ListView).first, const Offset(0, -320));
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_external_ln_switch')),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_external_ln_switch')),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_external_ln_switch')));
       await tester.pumpAndSettle();
-      await tester.drag(find.byType(ListView).first, const Offset(0, -240));
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_external_ln_save_btn')),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_external_ln_save_btn')),
+      );
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('settings_external_ln_input')),
@@ -1559,7 +1585,14 @@ void main() {
       );
 
       // Switch Back to App Wallet restores prior community handle!
-      await tester.drag(find.byType(ListView).first, const Offset(0, -240));
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_external_ln_reset_btn')),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_external_ln_reset_btn')),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_external_ln_reset_btn')));
       await tester.pumpAndSettle();
@@ -1573,11 +1606,26 @@ void main() {
       );
 
       // Shop slot: missing/wrong PIN MUST fail closed on BOTH Save AND Switch Back (`LOW-FT2-02`)!
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_external_ln_slot_shop')),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_external_ln_slot_shop')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_external_ln_switch')),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_external_ln_switch')));
       await tester.pumpAndSettle();
-      await tester.drag(find.byType(ListView).first, const Offset(0, -260));
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_external_ln_save_btn')),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_external_ln_save_btn')),
+      );
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('settings_external_ln_input')),
@@ -1595,10 +1643,18 @@ void main() {
       );
 
       // Valid Shop PIN succeeds & clears PIN input immediately in finally!
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_external_ln_shop_pin_input')),
+      );
+      await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('settings_external_ln_shop_pin_input')),
         '369258',
       );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_external_ln_save_btn')),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_external_ln_save_btn')));
       await tester.pumpAndSettle();
       expect(
@@ -1615,7 +1671,14 @@ void main() {
       expect(pinFieldAfterSave.controller?.text ?? '', isEmpty);
 
       // Shop Switch Back without PIN fails closed (`LOW-FT2-02`)!
-      await tester.drag(find.byType(ListView).first, const Offset(0, -260));
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_external_ln_reset_btn')),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_external_ln_reset_btn')),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_external_ln_reset_btn')));
       await tester.pumpAndSettle();
@@ -1625,10 +1688,18 @@ void main() {
       );
 
       // Shop Switch Back WITH valid PIN succeeds & clears PIN input!
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_external_ln_shop_pin_input')),
+      );
+      await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('settings_external_ln_shop_pin_input')),
         '369258',
       );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_external_ln_reset_btn')),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_external_ln_reset_btn')));
       await tester.pumpAndSettle();
       expect(
@@ -1974,16 +2045,34 @@ void main() {
       await tester.tap(find.byKey(const Key('amount_sheet_close_btn')));
       await tester.pumpAndSettle();
 
-      // Sweep Settings (expanded Advanced Wallet Settings) + EditProfilePage at 320x640
+      // Sweep Settings (Wallet drawer -> expanded Advanced Wallet Settings) + EditProfilePage at 320x640
       await tester.tap(find.byKey(const Key('dock_tab_settings')));
       await tester.pumpAndSettle();
       assertZeroJargonAndOverflow('Settings');
 
-      await tester.drag(find.byType(ListView).first, const Offset(0, -320));
+      await tester.drag(find.byType(ListView).first, const Offset(0, -340));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_wallet_tile')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_advanced_wallet_toggle')),
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byKey(const Key('settings_wallet_sheet')),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_advanced_wallet_toggle')),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_advanced_wallet_toggle')));
       await tester.pumpAndSettle();
       assertZeroJargonAndOverflow('Settings Advanced Wallet Settings');
+      await tester.tap(find.byKey(const Key('settings_wallet_close_btn')));
+      await tester.pumpAndSettle();
 
       await tester.drag(find.byType(ListView).first, const Offset(0, 400));
       await tester.pumpAndSettle();
@@ -2018,11 +2107,39 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.drag(find.byType(ListView).first, const Offset(0, -360));
+      await tester.drag(find.byType(ListView).first, const Offset(0, -340));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_wallet_tile')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_advanced_wallet_toggle')),
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byKey(const Key('settings_wallet_sheet')),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_advanced_wallet_toggle')),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_advanced_wallet_toggle')));
       await tester.pumpAndSettle();
-      await tester.drag(find.byType(ListView).first, const Offset(0, -240));
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings_external_ln_switch')),
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byKey(const Key('settings_wallet_sheet')),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_external_ln_switch')),
+      );
       await tester.pumpAndSettle();
       expect(
         find.text(
@@ -2035,6 +2152,8 @@ void main() {
       );
       expect(webSwitch.onChanged, isNull);
       assertZeroJargonAndOverflow('SettingsTabBody(isWebSurface: true)');
+      await tester.tap(find.byKey(const Key('settings_wallet_close_btn')));
+      await tester.pumpAndSettle();
 
       // CR-FT2-02: MarketTabBody Image.memory defines defense-in-depth errorBuilder falling back cleanly to storefront icon
       final MarketProductItem corruptPhotoItem = MarketProductItem(

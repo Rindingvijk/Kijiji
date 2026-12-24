@@ -55,7 +55,20 @@ pub const fn is_allowed_sync_or_outbox_kind(scope: RelayScope, kind: u16) -> boo
     match scope {
         RelayScope::LocalCommunity => matches!(
             kind,
-            0 | 1 | 5 | 6 | 7 | 9 | 1059 | 9735 | 30004 | 30023 | 30402 | 31922 | 31923 | 31925
+            0 | 1
+                | 5
+                | 6
+                | 7
+                | 9
+                | 1059
+                | 9735
+                | 30004
+                | 30023
+                | 30078
+                | 30402
+                | 31922
+                | 31923
+                | 31925
         ),
         RelayScope::PublicInternational => matches!(kind, 0 | 1 | 5 | 6 | 7 | 9735),
     }
@@ -338,6 +351,25 @@ impl OutboxStore {
         }
         self.entries.clear();
     }
+
+    /// Removes and zeroizes all queued `LocalCommunity` entries targeting `relay_url`
+    /// while preserving entries for other joined communities and `PublicInternational` (`SEC-S11-02`).
+    pub fn purge_local_relay(&mut self, relay_url: &str) -> usize {
+        let mut removed = 0usize;
+        let mut idx = 0usize;
+        while idx < self.entries.len() {
+            let matches_left = self.entries[idx].origin_scope == RelayScope::LocalCommunity
+                && self.entries[idx].origin_relay_url == relay_url;
+            if matches_left {
+                let mut entry = self.entries.remove(idx);
+                entry.zeroize_fields();
+                removed = removed.saturating_add(1);
+            } else {
+                idx += 1;
+            }
+        }
+        removed
+    }
 }
 
 /// Computes the clamped next `since` watermark for a relay (`SEC-M22-SPEC-05`):
@@ -445,6 +477,14 @@ mod tests {
         assert!(is_allowed_sync_or_outbox_kind(
             RelayScope::PublicInternational,
             6
+        ));
+        assert!(is_allowed_sync_or_outbox_kind(
+            RelayScope::LocalCommunity,
+            30078
+        ));
+        assert!(!is_allowed_sync_or_outbox_kind(
+            RelayScope::PublicInternational,
+            30078
         ));
     }
 }

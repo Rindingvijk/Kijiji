@@ -170,7 +170,11 @@ void main() {
       );
     }
 
-    // Both language_switcher and lock_and_wipe_web_session live cleanly in Settings
+    // Both language_switcher (App & About) and lock_and_wipe_web_session (Privacy & Safety) live cleanly in Settings
+    await tester.drag(find.byType(ListView).first, const Offset(0, -380));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_app_about_tile')));
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('language_switcher')), findsOneWidget);
     await tester.ensureVisible(find.byKey(const Key('lang_chip_ur')));
     await tester.tap(find.byKey(const Key('lang_chip_ur')));
@@ -185,12 +189,17 @@ void main() {
     );
     await tester.tap(find.byKey(const Key('lang_chip_en')));
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_app_about_close_btn')));
+    await tester.pumpAndSettle();
 
+    await tester.tap(find.byKey(const Key('settings_privacy_safety_tile')));
+    await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
       find.byKey(const Key('lock_and_wipe_web_session')),
       180,
       scrollable: find.byType(Scrollable).last,
     );
+    await tester.ensureVisible(find.byKey(const Key('lock_and_wipe_web_session')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('lock_and_wipe_web_session')), findsOneWidget);
   });
@@ -1463,14 +1472,19 @@ void main() {
     expect(find.byKey(const Key('wallet_operation_status_card')), findsNothing);
     expect(find.byKey(const Key('wallet_confirmation_toast')), findsOneWidget);
 
-    // Navigate to Settings -> Lock & Wipe Web Session
+    // Navigate to Settings -> Privacy & Safety -> Lock & Wipe Web Session
     await tester.tap(find.byKey(const Key('dock_tab_settings')));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, -360));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_privacy_safety_tile')));
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
       find.byKey(const Key('lock_and_wipe_web_session')),
       180,
       scrollable: find.byType(Scrollable).last,
     );
+    await tester.ensureVisible(find.byKey(const Key('lock_and_wipe_web_session')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('lock_and_wipe_web_session')));
     await tester.pumpAndSettle();

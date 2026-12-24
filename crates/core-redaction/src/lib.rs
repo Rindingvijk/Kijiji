@@ -394,8 +394,10 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         non_uri_match = true;
     }
 
-    // Class 7: Invite / POS pairing URIs & raw pair_/del_/inv_/xfer_/pos_ tokens (`SEC-P4S4-03`, `SEC-P4S5-06`, `SEC-P4S6-SPEC-10`, `SEC-M22-08`)
+    // Class 7: Invite / POS pairing URIs & raw pair_/del_/inv_/xfer_/pos_/pqr_/pop_/adm_ tokens
+    // (`SEC-P4S4-03`, `SEC-P4S5-06`, `SEC-P4S6-SPEC-10`, `SEC-M22-08`, `SEC-S11-03`)
     if (lower.contains("nostr+community://") && lower.contains("invite="))
+        || lower.contains("kijiji://invite?")
         || lower.contains("pos_pair:")
         || lower.contains("invite_code=")
         || contains_key_value_marker(&lower, "invite_code")
@@ -406,6 +408,9 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_hex_prefixed_token(&lower, "inv_", 16)
         || contains_hex_prefixed_token(&lower, "xfer_", 16)
         || contains_hex_prefixed_token(&lower, "pos_", 16)
+        || contains_hex_prefixed_token(&lower, "pqr_", 16)
+        || contains_hex_prefixed_token(&lower, "pop_", 16)
+        || contains_hex_prefixed_token(&lower, "adm_", 16)
     {
         push_unique(&mut matched, RedactionClass::InviteOrPosPairingCode);
         non_uri_match = true;
@@ -1437,6 +1442,27 @@ mod tests {
                 out.matched_classes
             );
             assert_eq!(out.scrubbed, benign);
+        }
+    }
+
+    #[test]
+    fn sec_s11_03_class7_redacts_pqr_pop_adm_tokens_and_kijiji_invite_uri() {
+        let samples = [
+            "token=pqr_0123456789abcdef0123456789abcdef",
+            "nonce pop_abcdef0123456789abcdef0123456789",
+            "session adm_fedcba9876543210fedcba9876543210",
+            "kijiji://invite?relay=wss%3A%2F%2Frelay.community.example&token=pqr_0123456789abcdef0123456789abcdef&exp=1800000090",
+        ];
+        for sample in samples {
+            let out = scrub_text_value(sample);
+            assert!(out.had_leak(), "expected Class 7 leak for {sample}");
+            assert!(
+                out.matched_classes
+                    .contains(&RedactionClass::InviteOrPosPairingCode),
+                "expected InviteOrPosPairingCode for {sample}, got {:?}",
+                out.matched_classes
+            );
+            assert_eq!(out.scrubbed, REDACTED_TOKEN);
         }
     }
 }

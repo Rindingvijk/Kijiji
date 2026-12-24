@@ -25,8 +25,9 @@ use core_protocol_engine::{
 use core_redaction::scrub_text_value;
 use core_types::{
     CommunityRole, DirectoryCard7Fields, DomainError, ErrorCode, NostrEventEnvelope, ProfileSlot,
-    RelayScope, WalletBackupState, WALLET_BACKUP_QUIZ_WORDS,
+    RelayScope, WalletBackupState, SPEND_PIN_AUTOLOCK_SECONDS, WALLET_BACKUP_QUIZ_WORDS,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Web Companion auth mode aligned 1-to-1 with `apps/client_flutter/lib/core/security/security_guards.dart` (`CR-P4S1-10`).
@@ -46,6 +47,7 @@ pub struct RuntimeSecurityBoundary {
     web_auth_mode: Mutex<RuntimeWebAuthMode>,
     vault: Mutex<Option<SeparatedKeyVault>>,
     shop_vault: Mutex<Option<SeparatedKeyVault>>,
+    auto_lock_seconds: AtomicU64,
 }
 
 impl RuntimeSecurityBoundary {
@@ -57,6 +59,7 @@ impl RuntimeSecurityBoundary {
             web_auth_mode: Mutex::new(RuntimeWebAuthMode::UnauthenticatedGate),
             vault: Mutex::new(None),
             shop_vault: Mutex::new(None),
+            auto_lock_seconds: AtomicU64::new(SPEND_PIN_AUTOLOCK_SECONDS),
         }
     }
 
@@ -215,6 +218,15 @@ impl RuntimeSecurityBoundary {
             )
             .with_detail("cannot hydrate vaults after a vault is already loaded in session RAM"));
         }
+        let auto_lock = self.auto_lock_seconds.load(Ordering::SeqCst);
+        let mut personal = personal;
+        let mut shop = shop;
+        if let Some(ref mut pv) = personal {
+            pv.set_auto_lock_seconds(auto_lock);
+        }
+        if let Some(ref mut sv) = shop {
+            sv.set_auto_lock_seconds(auto_lock);
+        }
         *p_slot = personal;
         *s_slot = shop;
         Ok(())
@@ -274,7 +286,8 @@ impl RuntimeSecurityBoundary {
                 .with_detail("Personal vault is already provisioned; refusing overwrite"));
             }
         }
-        let vault = SeparatedKeyVault::generate_new(entropy, initial_spend_pin, trace_id)?;
+        let mut vault = SeparatedKeyVault::generate_new(entropy, initial_spend_pin, trace_id)?;
+        vault.set_auto_lock_seconds(self.auto_lock_seconds.load(Ordering::SeqCst));
         let pubkey = vault.nostr_pubkey_hex64().to_string();
         let mut slot = self.vault.lock().map_err(|_| {
             DomainError::new(
@@ -334,7 +347,8 @@ impl RuntimeSecurityBoundary {
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|v| v.nostr_pubkey_hex64().to_string()));
-        let vault = SeparatedKeyVault::generate_new(entropy, initial_spend_pin, trace_id)?;
+        let mut vault = SeparatedKeyVault::generate_new(entropy, initial_spend_pin, trace_id)?;
+        vault.set_auto_lock_seconds(self.auto_lock_seconds.load(Ordering::SeqCst));
         let shop_pk = vault.nostr_pubkey_hex64().to_string();
         if personal_pk.as_deref() == Some(shop_pk.as_str()) {
             return Err(DomainError::new(
@@ -902,7 +916,7 @@ impl RuntimeSecurityBoundary {
         )
     }
 
-    /// Unlocks Spend PIN for `300s` using the runtime's injected `ClockPort` (`SEC-P4S1-03`).
+    /// Unlocks Spend PIN for the configured auto-lock window using the runtime's injected `ClockPort` (`SEC-P4S1-03`).
     pub fn unlock_spend_pin(&self, pin: &str, trace_id: &str) -> Result<String, DomainError> {
         let slot = self.vault.lock().map_err(|_| {
             DomainError::new(
@@ -919,6 +933,89 @@ impl RuntimeSecurityBoundary {
             )
         })?;
         vault.verify_spend_pin_with_trace(pin, self.clock.now_unix(), trace_id)
+    }
+
+    /// Updates Spend PIN auto-lock timeout (`60..=900` s) across Personal & Shop vaults (`ADR-0006` §11.2 #1).
+    pub fn set_auto_lock_seconds(&self, seconds: u64) {
+        let clamped = seconds.clamp(60, 900);
+        self.auto_lock_seconds.store(clamped, Ordering::SeqCst);
+        if let Ok(mut guard) = self.vault.lock() {
+            if let Some(ref mut v) = *guard {
+                v.set_auto_lock_seconds(clamped);
+            }
+        }
+        if let Ok(mut guard) = self.shop_vault.lock() {
+            if let Some(ref mut v) = *guard {
+                v.set_auto_lock_seconds(clamped);
+            }
+        }
+    }
+
+    /// Changes the Spend PIN for `slot` (`Personal` or `Shop`) after verifying `current_pin` through
+    /// the 5-attempt exponential backoff lock (`ADR-0006` §11.2 #2). Strictly forbidden on Web!
+    pub fn change_spend_pin(
+        &self,
+        slot: ProfileSlot,
+        current_pin: &str,
+        new_pin: &str,
+        entropy: &dyn EntropyPort,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        if self.is_web_surface {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Web Companion has zero local key custody"));
+        }
+        let mu = match slot {
+            ProfileSlot::Personal => &self.vault,
+            ProfileSlot::Shop => &self.shop_vault,
+        };
+        let mut guard = mu.lock().map_err(|_| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+        })?;
+        let vault = guard.as_mut().ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("target vault is not provisioned")
+        })?;
+        vault.change_spend_pin_with_trace(
+            current_pin,
+            new_pin,
+            self.clock.now_unix(),
+            entropy,
+            trace_id,
+        )
+    }
+
+    /// Atomically restores a previously exported vault record into RAM if encrypted SQLite sealing
+    /// fails during `change_spend_pin` (`ADR-0006` §11.2 #2).
+    pub(crate) fn rollback_vault_slot(
+        &self,
+        slot: ProfileSlot,
+        previous: PersistedVaultRecord,
+        trace_id: &str,
+    ) {
+        if let Ok(mut restored) = SeparatedKeyVault::from_persisted_record(previous, trace_id) {
+            restored.set_auto_lock_seconds(self.auto_lock_seconds.load(Ordering::SeqCst));
+            let mu = match slot {
+                ProfileSlot::Personal => &self.vault,
+                ProfileSlot::Shop => &self.shop_vault,
+            };
+            let mut guard = mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(restored);
+        }
     }
 
     /// Enforces native-surface custody boundary and Decision A2 `Active` backup state

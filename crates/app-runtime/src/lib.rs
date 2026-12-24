@@ -9,11 +9,16 @@ pub mod outbox;
 pub mod queries;
 pub mod security;
 pub mod townsquare_chat;
+pub mod workshop_settings;
 
 pub use adapter_merchant_delegation::ActiveDelegationSnapshot;
 pub use townsquare_chat::{
     ChatGroupDto, EventRsvpSummaryDto, GroupChatMessageDto, LoadChatGroupsResponseDto,
     ModerationAuditEntryDto, TownsquareStateDto,
+};
+pub use workshop_settings::{
+    LoadWorkshopToolsResponseDto, SettingsPreferencesDto, WorkshopCommunityInfoDto,
+    WorkshopStewardDto, WorkshopToolDto,
 };
 pub use network::{
     FetchBlossomImageResponseDto, FlushOutboxResponseDto, JoinCommunityLiveResponseDto,
@@ -126,6 +131,7 @@ use security::{
 use townsquare_chat::{
     PersistedTownsquareChatState, PublishTownsquarePostParams, TownsquareAndChatState,
 };
+use workshop_settings::{UpdateSettingsPreferencesParams, WorkshopRuntimeState};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -178,6 +184,7 @@ const APP_STATE_KEY_WALLET_PREFS: &str = "wallet_prefs_v1";
 const APP_STATE_KEY_RATE_HISTORY: &str = "rate_history_v1";
 const APP_STATE_KEY_FIAT_RATES_CACHE: &str = "fiat_rates_cache_v1";
 pub(crate) const APP_STATE_KEY_TOWNSQUARE_CHAT: &str = "townsquare_chat_v1";
+pub(crate) const APP_STATE_KEY_SETTINGS_PREFS: &str = "settings_prefs_v1";
 const RATE_HISTORY_MAX_POINTS: usize = 24;
 const RATE_HISTORY_MIN_CADENCE_SECS: i64 = 300;
 
@@ -860,6 +867,56 @@ pub enum RuntimeCommand {
         #[serde(default)]
         read_at_unix: Option<i64>,
     },
+    // ADR-0006 §11 Tab 5 Workshop Toolbox & Tab 6 Samsung-Style Settings (0 new C-ABI exports!)
+    LoadWorkshopTools,
+    IssuePhysicalQrInvite,
+    AskLocalAiHelper {
+        prompt: String,
+    },
+    LoadSettingsPreferences,
+    UpdateSettingsPreferences {
+        #[serde(default)]
+        notifications_enabled: Option<bool>,
+        #[serde(default)]
+        notify_chats: Option<bool>,
+        #[serde(default)]
+        notify_payments: Option<bool>,
+        #[serde(default)]
+        notify_announcements: Option<bool>,
+        #[serde(default)]
+        notify_market: Option<bool>,
+        #[serde(default)]
+        notify_classroom: Option<bool>,
+        #[serde(default)]
+        hide_lockscreen_preview: Option<bool>,
+        #[serde(default)]
+        quiet_hours_enabled: Option<bool>,
+        #[serde(default)]
+        quiet_start_hour: Option<u8>,
+        #[serde(default)]
+        quiet_end_hour: Option<u8>,
+        #[serde(default)]
+        auto_lock_seconds: Option<u64>,
+    },
+    ChangeSpendPin {
+        current_pin: RedactedPin,
+        new_pin: RedactedPin,
+        #[serde(default)]
+        slot: Option<ProfileSlot>,
+    },
+    LeaveActiveCommunity,
+    ResetDeviceToOnboarding {
+        confirm_backup_acknowledged: bool,
+        confirm_wipe_phrase: String,
+    },
+    BuildSafeDiagnostics {
+        #[serde(default)]
+        app_version: Option<String>,
+        #[serde(default)]
+        platform: Option<String>,
+        #[serde(default)]
+        last_trace_id: Option<String>,
+    },
     LockAndWipeSession,
 }
 
@@ -1339,6 +1396,48 @@ impl fmt::Debug for RuntimeCommand {
                 .field("thread_id", &"<REDACTED_THREAD_ID>")
                 .field("read_at_unix", read_at_unix)
                 .finish(),
+            Self::LoadWorkshopTools => f.write_str("LoadWorkshopTools"),
+            Self::IssuePhysicalQrInvite => f.write_str("IssuePhysicalQrInvite"),
+            Self::AskLocalAiHelper { .. } => f
+                .debug_struct("AskLocalAiHelper")
+                .field("prompt", &"<REDACTED_PROMPT>")
+                .finish(),
+            Self::LoadSettingsPreferences => f.write_str("LoadSettingsPreferences"),
+            Self::UpdateSettingsPreferences {
+                notifications_enabled,
+                quiet_hours_enabled,
+                auto_lock_seconds,
+                ..
+            } => f
+                .debug_struct("UpdateSettingsPreferences")
+                .field("notifications_enabled", notifications_enabled)
+                .field("quiet_hours_enabled", quiet_hours_enabled)
+                .field("auto_lock_seconds", auto_lock_seconds)
+                .finish(),
+            Self::ChangeSpendPin { slot, .. } => f
+                .debug_struct("ChangeSpendPin")
+                .field("current_pin", &"<REDACTED_PIN>")
+                .field("new_pin", &"<REDACTED_PIN>")
+                .field("slot", slot)
+                .finish(),
+            Self::LeaveActiveCommunity => f.write_str("LeaveActiveCommunity"),
+            Self::ResetDeviceToOnboarding {
+                confirm_backup_acknowledged,
+                ..
+            } => f
+                .debug_struct("ResetDeviceToOnboarding")
+                .field("confirm_backup_acknowledged", confirm_backup_acknowledged)
+                .field("confirm_wipe_phrase", &"<REDACTED_CONFIRM>")
+                .finish(),
+            Self::BuildSafeDiagnostics {
+                app_version,
+                platform,
+                ..
+            } => f
+                .debug_struct("BuildSafeDiagnostics")
+                .field("app_version", app_version)
+                .field("platform", platform)
+                .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
     }
@@ -1729,6 +1828,30 @@ impl ClassroomRuntimeState {
         self.paid_courses.clear();
         self.drip_clock_floor = DripClockFloor::default();
     }
+
+    fn clear_community(&mut self, community_id: &str) {
+        if let Some(mut courses) = self.syllabi_by_community.remove(community_id) {
+            for ev in courses.values_mut() {
+                zeroize_envelope(ev);
+            }
+        }
+        if let Some(mut lessons) = self.lessons_by_community.remove(community_id) {
+            for ev in lessons.values_mut() {
+                zeroize_envelope(ev);
+            }
+        }
+        self.completed_lessons.retain(|(cid, _, _)| cid != community_id);
+        self.last_quiz_scores.retain(|(cid, _, _), _| cid != community_id);
+        self.saved_offline_courses.retain(|(cid, _)| cid != community_id);
+        self.certificates.retain(|_, (cid, _)| cid != community_id);
+        self.certificate_profile_visibility
+            .retain(|(cid, _), _| cid != community_id);
+        self.educator_progress_receipts_queued_by_community
+            .remove(community_id);
+        self.allowlisted_educators_by_course
+            .retain(|(cid, _), _| cid != community_id);
+        self.paid_courses.retain(|(cid, _)| cid != community_id);
+    }
 }
 
 impl Default for SyncRuntimeTracker {
@@ -1808,6 +1931,8 @@ pub struct AppRuntime {
     rate_history: Mutex<BTreeMap<String, Vec<RateHistoryPointDto>>>,
     classroom: Mutex<ClassroomRuntimeState>,
     townsquare_chat: Mutex<TownsquareAndChatState>,
+    workshop: Mutex<WorkshopRuntimeState>,
+    settings_prefs: Mutex<SettingsPreferencesDto>,
     entropy: Arc<dyn EntropyPort>,
     rate_fetched_at_unix: i64,
 }
@@ -1941,6 +2066,8 @@ impl AppRuntime {
             rate_history: Mutex::new(BTreeMap::new()),
             classroom: Mutex::new(ClassroomRuntimeState::default()),
             townsquare_chat: Mutex::new(TownsquareAndChatState::default()),
+            workshop: Mutex::new(WorkshopRuntimeState::default()),
+            settings_prefs: Mutex::new(SettingsPreferencesDto::default()),
             entropy,
             rate_fetched_at_unix,
         }
@@ -2122,6 +2249,7 @@ impl AppRuntime {
         self.wipe_private_dms_only();
         self.wipe_market_listings();
         self.reset_community_scoped_townsquare_and_chat_state();
+        self.reset_workshop_state();
     }
 
     fn persist_outbox_state_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
@@ -2620,6 +2748,15 @@ impl AppRuntime {
                 zeroize_envelope(&mut ev);
                 Ok(ingested)
             }
+            core_protocol_engine::workshop::KIND_WORKSHOP_MANIFEST => {
+                let ingested = if scope == RelayScope::LocalCommunity {
+                    self.ingest_synced_workshop_manifest_30078(&ev, trace_id)
+                } else {
+                    false
+                };
+                zeroize_envelope(&mut ev);
+                Ok(ingested)
+            }
             KIND_GIFT_WRAP => {
                 zeroize_envelope(&mut ev);
                 Ok(false)
@@ -2999,6 +3136,21 @@ impl AppRuntime {
             None => None,
         };
 
+        let hydrated_settings_prefs = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_SETTINGS_PREFS)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: SettingsPreferencesDto =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted settings_prefs_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
         let canon_root = std::fs::canonicalize(storage_root_dir).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                 .with_detail("failed to canonicalize storage root directory")
@@ -3143,6 +3295,10 @@ impl AppRuntime {
             self.hydrate_townsquare_chat_state(ts_state, &active_comm_id, trace_id)?;
         }
 
+        if let Some(settings) = hydrated_settings_prefs {
+            self.hydrate_settings_prefs(settings, trace_id)?;
+        }
+
         // SEC-M22-SPEC-03: Unconditionally purge Class B-1 private cache & staging leftovers on cold start!
         purge_private_media_b1_and_staging(&canon_root);
         {
@@ -3204,6 +3360,7 @@ impl AppRuntime {
         self.wipe_profiles_and_dms();
         self.wipe_classroom_state();
         self.wipe_townsquare_and_chat_state();
+        self.wipe_workshop_and_settings_state();
 
         {
             let mut prefs = self
@@ -4894,6 +5051,77 @@ impl AppRuntime {
                 thread_id.zeroize();
                 outcome
             }
+            RuntimeCommand::LoadWorkshopTools => self.load_workshop_tools_inner(trace_id),
+            RuntimeCommand::IssuePhysicalQrInvite => self.issue_physical_qr_invite_inner(trace_id),
+            RuntimeCommand::AskLocalAiHelper { mut prompt } => {
+                let outcome = self.ask_local_ai_helper_inner(&prompt, trace_id);
+                prompt.zeroize();
+                outcome
+            }
+            RuntimeCommand::LoadSettingsPreferences => {
+                self.load_settings_preferences_inner(trace_id)
+            }
+            RuntimeCommand::UpdateSettingsPreferences {
+                notifications_enabled,
+                notify_chats,
+                notify_payments,
+                notify_announcements,
+                notify_market,
+                notify_classroom,
+                hide_lockscreen_preview,
+                quiet_hours_enabled,
+                quiet_start_hour,
+                quiet_end_hour,
+                auto_lock_seconds,
+            } => self.update_settings_preferences_inner(
+                UpdateSettingsPreferencesParams {
+                    notifications_enabled,
+                    notify_chats,
+                    notify_payments,
+                    notify_announcements,
+                    notify_market,
+                    notify_classroom,
+                    hide_lockscreen_preview,
+                    quiet_hours_enabled,
+                    quiet_start_hour,
+                    quiet_end_hour,
+                    auto_lock_seconds,
+                },
+                trace_id,
+            ),
+            RuntimeCommand::ChangeSpendPin {
+                current_pin,
+                new_pin,
+                slot,
+            } => self.change_spend_pin_inner(
+                current_pin.as_str(),
+                new_pin.as_str(),
+                slot,
+                trace_id,
+            ),
+            RuntimeCommand::LeaveActiveCommunity => self.leave_active_community_inner(trace_id),
+            RuntimeCommand::ResetDeviceToOnboarding {
+                confirm_backup_acknowledged,
+                mut confirm_wipe_phrase,
+            } => {
+                let outcome = self.reset_device_to_onboarding_inner(
+                    confirm_backup_acknowledged,
+                    &confirm_wipe_phrase,
+                    trace_id,
+                );
+                confirm_wipe_phrase.zeroize();
+                outcome
+            }
+            RuntimeCommand::BuildSafeDiagnostics {
+                app_version,
+                platform,
+                last_trace_id,
+            } => self.build_safe_diagnostics_inner(
+                app_version.as_deref(),
+                platform.as_deref(),
+                last_trace_id.as_deref(),
+                trace_id,
+            ),
             RuntimeCommand::LockAndWipeSession => {
                 self.wipe_all_volatile_state();
                 Ok("session-wiped".to_string())
@@ -9228,6 +9456,14 @@ impl AppRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.zeroize_and_clear();
+    }
+
+    pub(crate) fn clear_classroom_state_for_community(&self, community_id: &str) {
+        let mut guard = self
+            .classroom
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear_community(community_id);
     }
 
     /// Caches a validated local `kind:30004` syllabus or `kind:30023` lesson event for the active

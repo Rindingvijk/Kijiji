@@ -3711,4 +3711,218 @@ void main() {
       facade.dispose();
     }
   });
+
+  test(
+      'ADR-0006 §11 live Rust cdylib FFI parity: load_workshop_tools, issue_physical_qr_invite (90s + role ACL), ask_local_ai_helper (hidden by default), load/update_settings_preferences, change_spend_pin, build_safe_diagnostics (0 PII), leave_active_community (wallet preserved) & double-confirmed reset_device_to_onboarding',
+      () {
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700010000,
+    );
+    try {
+      final Map<String, dynamic> prov = facade.provisionNativeAccount('246810');
+      expect(prov['status'], equals('ok'));
+      final String ownerPubkey = prov['message'] as String;
+
+      // Complete backup quiz so wallet is Active & balance/LN preservation can be verified across leaveActiveCommunity!
+      final List<String> rustWords = facade.fetchBackupWords().words;
+      final List<int> indices = facade.generateBackupQuizIndices();
+      expect(
+        facade.submitBackupQuiz(
+          indices,
+          <String>[
+            rustWords[indices[0]],
+            rustWords[indices[1]],
+            rustWords[indices[2]],
+          ],
+        ).success,
+        isTrue,
+      );
+      expect(
+        facade.reserveLightningHandle(isShop: false, handle: 'grace11').success,
+        isTrue,
+      );
+      final String lnBeforeLeave = facade.loadOwnProfile(isShop: false).lud16!;
+      expect(lnBeforeLeave, contains('grace11@'));
+
+      // 1. Default Live Workshop: AI hidden by default, Neighbor+ sees Invite a Neighbor & Community Info!
+      final WorkshopSnapshot wsSnap = facade.loadWorkshopTools();
+      expect(wsSnap.aiEnabled, isFalse);
+      expect(wsSnap.canIssuePhysicalQr, isTrue);
+      expect(
+        wsSnap.tools.any((WorkshopToolItem t) => t.id == 'builtin_invite_neighbor'),
+        isTrue,
+      );
+      expect(
+        wsSnap.tools.any((WorkshopToolItem t) => t.id == 'builtin_community_info'),
+        isTrue,
+      );
+      expect(
+        wsSnap.tools.any((WorkshopToolItem t) => t.id == 'builtin_local_ai'),
+        isFalse,
+      );
+
+      // 2. AskLocalAiHelper fails closed when AI is disabled by default in live Rust!
+      final LocalAiHelperResult aiDenied =
+          facade.askLocalAiHelper('What are the market hours?');
+      expect(aiDenied.success, isFalse);
+      expect(aiDenied.errorCode, equals('RELAY_CHANNEL_ACL_DENIED'));
+
+      // 3. IssuePhysicalQrInvite: 90s TTL, pqr_ nonce, virtual-clock rotation!
+      final PhysicalQrInviteResult qr1 = facade.issuePhysicalQrInvite();
+      expect(qr1.success, isTrue, reason: qr1.message);
+      expect(qr1.ttlSeconds, equals(90));
+      expect(qr1.qrPayload, contains('token=pqr_'));
+      expect(qr1.expiresAtUnix - qr1.issuedAtUnix, equals(90));
+
+      facade.advanceVirtualClockForTest(15);
+      final PhysicalQrInviteResult qr2 = facade.issuePhysicalQrInvite();
+      expect(qr2.success, isTrue, reason: qr2.message);
+      expect(qr2.qrPayload, isNot(equals(qr1.qrPayload)));
+      expect(qr2.issuedAtUnix, equals(qr1.issuedAtUnix + 15));
+
+      // 4. Settings Preferences: load defaults -> update categories + Quiet Hours + Auto-Lock -> reload parity!
+      final SettingsPreferencesModel defaults = facade.loadSettingsPreferences();
+      expect(defaults.notificationsEnabled, isTrue);
+      expect(defaults.hideLockscreenPreview, isTrue);
+      expect(defaults.quietHoursEnabled, isFalse);
+      expect(defaults.autoLockSeconds, equals(300));
+
+      final SettingsPreferencesModel updated = facade.updateSettingsPreferences(
+        notifyMarket: false,
+        quietHoursEnabled: true,
+        quietStartHour: 21,
+        quietEndHour: 6,
+        autoLockSeconds: 900,
+      );
+      expect(updated.notifyMarket, isFalse);
+      expect(updated.quietHoursEnabled, isTrue);
+      expect(updated.quietStartHour, equals(21));
+      expect(updated.quietEndHour, equals(6));
+      expect(updated.autoLockSeconds, equals(900));
+      expect(facade.loadSettingsPreferences().autoLockSeconds, equals(900));
+
+      // 5. ChangeSpendPin: wrong current PIN rejected, valid PIN rotates cleanly (including 4-digit & 12-digit!) & old PIN no longer unlocks!
+      final SimpleActionResult badPin = facade.changeSpendPin(
+        currentPin: '000000',
+        newPin: '135790',
+      );
+      expect(badPin.success, isFalse);
+      // Advance virtual clock past 1st-failure Spend PIN backoff before valid rotation!
+      facade.advanceVirtualClockForTest(31);
+      final SimpleActionResult goodPin4 = facade.changeSpendPin(
+        currentPin: '246810',
+        newPin: '4321',
+      );
+      expect(goodPin4.success, isTrue, reason: goodPin4.message);
+      expect(facade.unlockSpendPin('4321').success, isTrue);
+      expect(facade.unlockSpendPin('246810').success, isFalse);
+
+      facade.advanceVirtualClockForTest(31);
+      final SimpleActionResult goodPin12 = facade.changeSpendPin(
+        currentPin: '4321',
+        newPin: '123456789012',
+      );
+      expect(goodPin12.success, isTrue, reason: goodPin12.message);
+      expect(facade.unlockSpendPin('123456789012').success, isTrue);
+
+      // 6. BuildSafeDiagnostics: redaction verified + ZERO pubkey/npub/nsec/pqr_/pop_/adm_/pos_/64-hex/LN address!
+      final SafeDiagnosticsResult diag = facade.buildSafeDiagnostics(
+        appVersion: '0.5.0-beta',
+        platform: 'android',
+        lastTraceId: 'trace-s11-check',
+      );
+      expect(diag.success, isTrue);
+      expect(diag.redactionVerified, isTrue);
+      expect(diag.diagnosticsText, contains('app_version=0.5.0-beta'));
+      expect(diag.diagnosticsText, contains('platform=android'));
+      expect(diag.diagnosticsText, isNot(contains(ownerPubkey)));
+      expect(diag.diagnosticsText, isNot(contains('nsec1')));
+      expect(diag.diagnosticsText, isNot(contains('npub1')));
+      expect(diag.diagnosticsText, isNot(contains('grace11@')));
+      expect(
+        RegExp(r'[0-9a-fA-F]{64}').hasMatch(diag.diagnosticsText),
+        isFalse,
+      );
+
+      final List<String> diagCanaries = <String>[
+        'pqr_0123456789abcdef0123456789abcdef',
+        'pop_0123456789abcdef0123456789abcdef',
+        'adm_0123456789abcdef0123456789abcdef',
+        'pos_0123456789abcdef0123456789abcdef',
+        'npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqs',
+        'nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqs',
+        ownerPubkey,
+      ];
+      for (final String canary in diagCanaries) {
+        final SafeDiagnosticsResult scrubbed = facade.buildSafeDiagnostics(
+          appVersion: '0.5.0-beta',
+          platform: 'android',
+          lastTraceId: canary,
+        );
+        expect(scrubbed.success, isTrue);
+        expect(
+          scrubbed.diagnosticsText,
+          isNot(contains(canary)),
+          reason: 'Live Rust build_safe_diagnostics leaked canary "$canary"!',
+        );
+      }
+
+      // 7. Multi-community LeaveActiveCommunity: promotes remaining community cleanly & 0-community clears active community while preserving wallet!
+      final String firstCommunityId = facade.loadActiveCommunity().id;
+      expect(firstCommunityId, isNotEmpty);
+      final CommunityOperationResult joined2 = facade.joinCommunityWithInvite(
+        relayUrl: 'wss://kilifi.circular.example',
+        inviteCode: 'KIJIJI-KILIFI-2026',
+      );
+      expect(joined2.success, isTrue, reason: joined2.message);
+      expect(facade.loadJoinedCommunities().length, greaterThanOrEqualTo(2));
+      final String secondCommunityId = facade.loadActiveCommunity().id;
+      expect(secondCommunityId, isNot(equals(firstCommunityId)));
+
+      // Leave 2nd community -> 1st community is promoted active automatically & cache stays synced!
+      final SimpleActionResult leaveFirst = facade.leaveActiveCommunity();
+      expect(leaveFirst.success, isTrue, reason: leaveFirst.message);
+      expect(facade.loadActiveCommunity().id, equals(firstCommunityId));
+      expect(
+        facade.loadHomeSnapshot().walletBackupState,
+        equals(WalletBackupState.active),
+      );
+
+      // Leave remaining community -> 0 communities remain, active id empty, physical QR fails closed, wallet still Active!
+      final SimpleActionResult leaveLast = facade.leaveActiveCommunity();
+      expect(leaveLast.success, isTrue, reason: leaveLast.message);
+      expect(facade.loadJoinedCommunities(), isEmpty);
+      expect(facade.loadActiveCommunity().id, isEmpty);
+      expect(
+        facade.loadHomeSnapshot().walletBackupState,
+        equals(WalletBackupState.active),
+      );
+      expect(facade.issuePhysicalQrInvite().success, isFalse);
+
+      // 8. ResetDeviceToOnboarding: fails closed without BOTH backup ack + 'RESET'; succeeds with both & wipes vault!
+      final SimpleActionResult resetNoAck = facade.resetDeviceToOnboarding(
+        confirmBackupAcknowledged: false,
+        confirmWipePhrase: 'RESET',
+      );
+      expect(resetNoAck.success, isFalse);
+      expect(resetNoAck.errorCode, equals('WALLET_BACKUP_REQUIRED'));
+
+      final SimpleActionResult resetBadPhrase = facade.resetDeviceToOnboarding(
+        confirmBackupAcknowledged: true,
+        confirmWipePhrase: 'NOPE',
+      );
+      expect(resetBadPhrase.success, isFalse);
+      expect(resetBadPhrase.errorCode, equals('WALLET_BACKUP_REQUIRED'));
+
+      final SimpleActionResult resetOk = facade.resetDeviceToOnboarding(
+        confirmBackupAcknowledged: true,
+        confirmWipePhrase: 'RESET',
+      );
+      expect(resetOk.success, isTrue, reason: resetOk.message);
+      // Vault wiped: Spend PIN unlock now fails closed cleanly
+      expect(facade.unlockSpendPin('123456789012').success, isFalse);
+    } finally {
+      facade.dispose();
+    }
+  });
 }

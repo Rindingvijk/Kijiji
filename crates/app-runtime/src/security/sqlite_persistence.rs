@@ -1001,6 +1001,36 @@ impl SqlitePersistenceStore {
             .recv()
             .map_err(|_| storage_err(trace_id, "SQLite worker failed to reply to checkpoint"))?
     }
+
+    /// Privileged factory-reset wipe clearing ALL 4 encrypted namespaces (`vault_personal`,
+    /// `vault_shop`, `app_state`, `merchant_payout_pins`) strictly on double-confirmed
+    /// `RuntimeCommand::ResetDeviceToOnboarding` (`ADR-0006` §11.2 #2).
+    /// `LocalPersistencePort::wipe_namespace` remains unconditionally restricted to `NS_APP_STATE`.
+    pub fn wipe_all_namespaces_for_device_reset(&self, trace_id: &str) -> Result<(), DomainError> {
+        for ns in [
+            NS_APP_STATE,
+            NS_VAULT_PERSONAL,
+            NS_VAULT_SHOP,
+            NS_MERCHANT_PAYOUT_PINS,
+        ] {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            self.send_op(
+                DbOp::WipeNamespace {
+                    namespace: ns.to_string(),
+                    trace_id: trace_id.to_string(),
+                    reply: reply_tx,
+                },
+                trace_id,
+            )?;
+            reply_rx.recv().map_err(|_| {
+                storage_err(
+                    trace_id,
+                    "SQLite worker failed to reply to device-reset namespace wipe",
+                )
+            })??;
+        }
+        self.wal_checkpoint_full(trace_id)
+    }
 }
 
 impl LocalPersistencePort for SqlitePersistenceStore {

@@ -183,15 +183,20 @@ void main() {
 
     await tester.tap(find.byKey(const Key('web_pair_nip46_btn')));
     await tester.pumpAndSettle();
-    // Lock & Wipe Browser Session lives cleanly in Settings -> Browser Session Security (not in header!)
+    // Lock & Wipe Browser Session lives cleanly in Settings -> Privacy & Safety (not in header!)
     expect(find.byKey(const Key('lock_and_wipe_web_session')), findsNothing);
     await tester.tap(find.byKey(const Key('dock_tab_settings')));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, -400));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_privacy_safety_tile')));
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
       find.byKey(const Key('lock_and_wipe_web_session')),
       200,
       scrollable: find.byType(Scrollable).last,
     );
+    await tester.ensureVisible(find.byKey(const Key('lock_and_wipe_web_session')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('lock_and_wipe_web_session')), findsOneWidget);
 

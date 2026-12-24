@@ -300,6 +300,8 @@ struct VaultMutableState {
     pin_locked_until: Option<i64>,
     /// `(unlocked_at_unix, expires_at_unix)` — active iff `unlocked_at <= now_unix < expires_at`.
     pin_session: Option<(i64, i64)>,
+    /// Configurable Spend PIN auto-lock timeout clamped to `60..=900` seconds (default `300`).
+    auto_lock_seconds: u64,
 }
 
 impl SeparatedKeyVault {
@@ -341,6 +343,7 @@ impl SeparatedKeyVault {
                 failed_pin_attempts: 0,
                 pin_locked_until: None,
                 pin_session: None,
+                auto_lock_seconds: SPEND_PIN_AUTOLOCK_SECONDS,
             }),
         })
     }
@@ -502,6 +505,7 @@ impl SeparatedKeyVault {
                 pin_locked_until: record.pin_locked_until,
                 // ALWAYS LOCKED on hydration (`ARCH-M2S1-001` §1.2)
                 pin_session: None,
+                auto_lock_seconds: SPEND_PIN_AUTOLOCK_SECONDS,
             }),
         })
     }
@@ -853,7 +857,7 @@ impl SeparatedKeyVault {
         let candidate = hash_spend_pin_scrypt(&self.pin_salt, pin, trace_id)?;
         if bool::from(candidate.ct_eq(&self.pin_hash)) {
             let expires_at = now_unix
-                .checked_add(SPEND_PIN_AUTOLOCK_SECONDS as i64)
+                .checked_add(guard.auto_lock_seconds as i64)
                 .ok_or_else(|| {
                     DomainError::new(ErrorCode::PinLockedCooldown, "core-custody", trace_id)
                         .with_detail("clock overflow computing Spend PIN expiry")
@@ -890,6 +894,76 @@ impl SeparatedKeyVault {
             trace_id,
         )
         .with_detail("incorrect Spend PIN; backoff cooldown applied"))
+    }
+
+    /// Configures the Spend PIN session auto-lock window (clamped strictly to `60..=900` seconds,
+    /// defaulting to `SPEND_PIN_AUTOLOCK_SECONDS = 300`, `ADR-0006` §11.2 #1).
+    pub fn set_auto_lock_seconds(&mut self, seconds: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.auto_lock_seconds = seconds.clamp(60, 900);
+        }
+    }
+
+    /// Returns the currently configured Spend PIN auto-lock window in seconds (`60..=900`).
+    #[must_use]
+    pub fn auto_lock_seconds(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|g| g.auto_lock_seconds)
+            .unwrap_or(SPEND_PIN_AUTOLOCK_SECONDS)
+    }
+
+    /// Changes the vault's Spend PIN after authenticating `current_pin` through the exact
+    /// 5-attempt exponential backoff gate (`SEC-P4S1-03`, `ADR-0006` §11.2 #2):
+    /// 1. Calls [`Self::verify_spend_pin_with_trace`] on `current_pin`.
+    /// 2. Enforces `4..=12` ASCII digits on `new_pin` and rejects `new_pin == current_pin`.
+    /// 3. Generates fresh Scrypt salt from `entropy`, zeroizes prior `pin_salt`/`pin_hash` before
+    ///    overwriting, and refreshes the active Spend PIN session using `self.auto_lock_seconds()`.
+    pub fn change_spend_pin_with_trace(
+        &mut self,
+        current_pin: &str,
+        new_pin: &str,
+        now_unix: i64,
+        entropy: &dyn EntropyPort,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        let _ = self.verify_spend_pin_with_trace(current_pin, now_unix, trace_id)?;
+        validate_pin_format(new_pin, trace_id)?;
+
+        let identical = new_pin.len() == current_pin.len()
+            && bool::from(new_pin.as_bytes().ct_eq(current_pin.as_bytes()));
+        if identical {
+            return Err(DomainError::new(
+                ErrorCode::PinLockedCooldown,
+                "core-custody",
+                trace_id,
+            )
+            .with_detail("new Spend PIN must differ from current PIN"));
+        }
+
+        let raw_rand = Zeroizing::new(entropy.random_32_bytes());
+        let mut new_salt = [0u8; 16];
+        new_salt.copy_from_slice(&raw_rand[..16]);
+        let new_hash = hash_spend_pin_scrypt(&new_salt, new_pin, trace_id)?;
+
+        self.pin_salt.zeroize();
+        self.pin_hash.zeroize();
+        self.pin_salt = new_salt;
+        self.pin_hash = new_hash;
+
+        let mut guard = self.state.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+        })?;
+        let expires_at = now_unix
+            .checked_add(guard.auto_lock_seconds as i64)
+            .ok_or_else(|| {
+                DomainError::new(ErrorCode::PinLockedCooldown, "core-custody", trace_id)
+                    .with_detail("clock overflow computing refreshed Spend PIN expiry")
+            })?;
+        guard.failed_pin_attempts = 0;
+        guard.pin_locked_until = None;
+        guard.pin_session = Some((now_unix, expires_at));
+        Ok(())
     }
 
     /// Trace-propagating `NIP-42` `AUTH` signing (`CR-P4S1-10`).
@@ -1409,5 +1483,80 @@ mod tests {
                 .code,
             ErrorCode::KeystoreUnavailable
         );
+    }
+
+    #[test]
+    fn change_spend_pin_enforces_backoff_format_different_pin_auto_lock_and_rejects_old_pin() {
+        let rng = SeededDeterministicRng::new(0x5112_u64);
+        let mut vault = SeparatedKeyVault::generate_new(&rng, "123456", "t-cp-gen").unwrap();
+        let now = 1_700_000_000_i64;
+
+        // Custom auto_lock_seconds clamping (60..=900)
+        vault.set_auto_lock_seconds(10);
+        assert_eq!(vault.auto_lock_seconds(), 60);
+        vault.set_auto_lock_seconds(5_000);
+        assert_eq!(vault.auto_lock_seconds(), 900);
+        vault.set_auto_lock_seconds(60);
+        assert_eq!(vault.auto_lock_seconds(), 60);
+
+        // Wrong current PIN increments backoff and rejects change
+        assert_eq!(
+            vault
+                .change_spend_pin_with_trace("000000", "654321", now, &rng, "t-cp-wrong")
+                .unwrap_err()
+                .code,
+            ErrorCode::PinLockedCooldown
+        );
+        assert_eq!(vault.failed_pin_attempts(), 1);
+        assert!(vault.pin_locked_until().is_some());
+
+        // Still locked during 30s backoff even with correct PIN
+        assert_eq!(
+            vault
+                .change_spend_pin_with_trace("123456", "654321", now + 10, &rng, "t-cp-cool")
+                .unwrap_err()
+                .code,
+            ErrorCode::PinLockedCooldown
+        );
+
+        let after_cooldown = now + 35;
+        // Same PIN rejected
+        assert_eq!(
+            vault
+                .change_spend_pin_with_trace("123456", "123456", after_cooldown, &rng, "t-cp-same")
+                .unwrap_err()
+                .code,
+            ErrorCode::PinLockedCooldown
+        );
+        // Invalid new PIN formats rejected
+        for bad_new in ["", "123", "1234567890123", "12ab56"] {
+            assert_eq!(
+                vault
+                    .change_spend_pin_with_trace("123456", bad_new, after_cooldown, &rng, "t-cp-fmt")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::PinLockedCooldown
+            );
+        }
+
+        // Valid PIN change succeeds, refreshes session for 60s auto_lock_seconds, and invalidates old PIN!
+        vault
+            .change_spend_pin_with_trace("123456", "654321", after_cooldown, &rng, "t-cp-ok")
+            .unwrap();
+        assert_eq!(vault.failed_pin_attempts(), 0);
+        assert!(vault.is_spend_pin_session_active(after_cooldown + 59));
+        assert!(!vault.is_spend_pin_session_active(after_cooldown + 60));
+
+        // Old PIN fails; new PIN succeeds after backoff clears
+        assert_eq!(
+            vault
+                .verify_spend_pin_with_trace("123456", after_cooldown + 65, "t-cp-old")
+                .unwrap_err()
+                .code,
+            ErrorCode::PinLockedCooldown
+        );
+        assert!(vault
+            .verify_spend_pin_with_trace("654321", after_cooldown + 100, "t-cp-new")
+            .is_ok());
     }
 }

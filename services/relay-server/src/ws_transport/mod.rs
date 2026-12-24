@@ -7964,4 +7964,67 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn sec_s11_01_relay_pipeline_restricts_kind30078_workshop_manifest_to_owner_and_board_admin() {
+        use core_custody::SeparatedKeyVault;
+        use core_protocol_engine::{
+            channel_acl::{check_community_event_write, ChannelAclPolicy},
+            workshop::{KIND_WORKSHOP_MANIFEST, WORKSHOP_MANIFEST_D_TAG},
+        };
+
+        let rng = SeededDeterministicRng::new(11_777);
+        let vault = SeparatedKeyVault::generate_new(&rng, "123456", "t-r-s11").unwrap();
+        let ev = vault
+            .sign_nostr_event_with_aux(
+                1_798_100_000,
+                KIND_WORKSHOP_MANIFEST,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), WORKSHOP_MANIFEST_D_TAG.to_string()],
+                ],
+                r#"{"ai_enabled":true,"ai_allowed_roles":["neighbor"]}"#.to_string(),
+                &rng,
+                "t-r-s11-ev",
+            )
+            .unwrap();
+        let policy = ChannelAclPolicy::default();
+
+        let run_relay_policy = |roles: &[CommunityRole]| -> Result<Option<i64>, DomainError> {
+            validate_outbound_scope(
+                &ev,
+                RelayScope::LocalCommunity,
+                RelayScope::LocalCommunity,
+                &[],
+                "ws-event-scope",
+            )
+            .and_then(|()| verify_nostr_event_signature(&ev, "ws-event-sig"))
+            .and_then(|()| check_governance_kind_write(&ev, roles, "ws-event-gov"))
+            .and_then(|()| check_event_channel_writes(&ev, roles, &policy, "ws-event-acl"))
+            .and_then(|()| check_news_and_calendar_write(&ev, roles, "ws-event-news"))
+            .and_then(|()| check_community_event_write(&ev, roles, &policy, "ws-event-write"))
+            .and_then(|()| enforce_zero_gps_on_event(&ev, "ws-event-gps"))
+            .and_then(|()| parse_nip40_expiration(&ev, "ws-event-exp"))
+        };
+
+        for denied in [
+            CommunityRole::Tourist,
+            CommunityRole::ProbationMember,
+            CommunityRole::Neighbor,
+            CommunityRole::Moderator,
+        ] {
+            assert_eq!(
+                run_relay_policy(&[denied]).unwrap_err().code,
+                ErrorCode::RelayChannelAclDenied,
+                "expected relay pipeline to block {denied:?} on kind:30078 workshop manifest"
+            );
+        }
+
+        for allowed in [CommunityRole::Owner, CommunityRole::BoardAdmin] {
+            assert!(
+                run_relay_policy(&[allowed]).is_ok(),
+                "expected relay pipeline to admit {allowed:?} on kind:30078 workshop manifest"
+            );
+        }
+    }
 }

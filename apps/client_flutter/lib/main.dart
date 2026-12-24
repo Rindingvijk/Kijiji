@@ -196,6 +196,8 @@ Widget buildRootAppForUri(
   VoidCallback? onRetryBootstrap,
   VoidCallback? onOnboardingComplete,
   Future<void> Function()? onLockRequested,
+  VoidCallback? onCommunityLeft,
+  Future<void> Function()? onResetToOnboarding,
   bool isSessionLocked = false,
   SpendPinUnlockCallback? onUnlockWithPin,
   bool forceOnboardingComplete = false,
@@ -220,6 +222,8 @@ Widget buildRootAppForUri(
     rootWidget = SovereignCommunityApp(
       facade: facadeOverride,
       onLockRequested: onLockRequested,
+      onCommunityLeft: onCommunityLeft,
+      onResetToOnboarding: onResetToOnboarding,
     );
   } else if (isSessionLocked && onUnlockWithPin != null) {
     rootWidget = MaterialApp(
@@ -256,12 +260,16 @@ Widget buildRootAppForUri(
       rootWidget = SovereignCommunityApp(
         facade: bootstrapResult.facade!,
         onLockRequested: onLockRequested,
+        onCommunityLeft: onCommunityLeft,
+        onResetToOnboarding: onResetToOnboarding,
       );
     }
   } else {
     rootWidget = SovereignCommunityApp(
       facade: FakeAppRuntimeFacade(isWebSurface: isWeb),
       onLockRequested: onLockRequested,
+      onCommunityLeft: onCommunityLeft,
+      onResetToOnboarding: onResetToOnboarding,
     );
   }
 
@@ -479,6 +487,37 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
     });
   }
 
+  Future<void> _handleResetToOnboarding() async {
+    await _acquireBootOrTeardownLock();
+    final AppRuntimeFacade? current = _result?.facade;
+    if (current != null) {
+      await current.disposeAndDrain();
+    }
+    RuntimeBootstrapResult next;
+    try {
+      next = await _loadBootstrap();
+    } on Object {
+      next = const RuntimeBootstrapResult.failure(
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        safeMessage:
+            'Secure device storage could not be re-initialized. Tap Retry to continue.',
+      );
+    }
+    if (!mounted) {
+      next.facade?.disposeAndDrain().ignore();
+      return;
+    }
+    setState(() {
+      _result = next;
+      _booting = false;
+      _isSessionLocked = false;
+      _hasCompletedOnboarding = false;
+    });
+    if (_isUnlockedNormalShellReady()) {
+      _scheduleReleaseBootLockIfUnlocked();
+    }
+  }
+
   Future<WalletOperationResult> _handleUnlockWithPin(String spendPin) async {
     RuntimeBootstrapResult next;
     try {
@@ -549,6 +588,14 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost> {
       },
       onLockRequested: resolved.isNativeAndroidRuntime
           ? _handleLockRequested
+          : null,
+      onCommunityLeft: () {
+        if (mounted) {
+          setState(() {});
+        }
+      },
+      onResetToOnboarding: resolved.isNativeAndroidRuntime
+          ? _handleResetToOnboarding
           : null,
       isSessionLocked: _isSessionLocked,
       onUnlockWithPin: _handleUnlockWithPin,
