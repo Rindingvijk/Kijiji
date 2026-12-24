@@ -532,9 +532,10 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                     padding: EdgeInsets.only(bottom: bottomSafe),
                     child: SingleChildScrollView(
                       key: const Key('communities_relays_sheet'),
+                      physics: const AlwaysScrollableScrollPhysics(),
                       keyboardDismissBehavior:
                           ScrollViewKeyboardDismissBehavior.onDrag,
-                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 36),
+                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 40),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[

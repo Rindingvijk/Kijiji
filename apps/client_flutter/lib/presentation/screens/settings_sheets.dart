@@ -33,7 +33,7 @@ class _ExpandableSettingsSheetFrame extends StatefulWidget {
     required this.title,
     required this.subtitle,
     required this.children,
-    this.initialExtent = 0.84,
+    this.initialExtent = 0.85,
   });
 
   final Key sheetKey;
@@ -52,15 +52,18 @@ class _ExpandableSettingsSheetFrame extends StatefulWidget {
 class _ExpandableSettingsSheetFrameState
     extends State<_ExpandableSettingsSheetFrame> {
   static const double _kMaxExtent = 1.0;
-  late double _sheetExtent = widget.initialExtent;
+  late final ValueNotifier<double> _sheetExtentNotifier =
+      ValueNotifier<double>(widget.initialExtent);
+
+  @override
+  void dispose() {
+    _sheetExtentNotifier.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final double denom = (_kMaxExtent - widget.initialExtent).clamp(0.05, 1.0);
-    final double expandProgress =
-        ((_sheetExtent - widget.initialExtent) / denom).clamp(0.0, 1.0);
-    final double topRadius =
-        KijijiTokens.sheetTopRadius * (1.0 - expandProgress);
     final double padTop = MediaQuery.paddingOf(context).top;
     final double viewPadTop = MediaQuery.viewPaddingOf(context).top;
     final double topSafe = viewPadTop > padTop ? viewPadTop : padTop;
@@ -68,137 +71,154 @@ class _ExpandableSettingsSheetFrameState
     final double bottomSafe = effectiveBottomSafeInset(context);
 
     return DraggableScrollableSheet(
+      expand: false,
       initialChildSize: widget.initialExtent,
-      minChildSize: 0.55,
+      minChildSize: 0.45,
       maxChildSize: _kMaxExtent,
-      snap: true,
-      snapSizes: <double>[widget.initialExtent, _kMaxExtent],
+      snap: false,
       builder: (BuildContext context, ScrollController scrollController) {
+        final Widget listView = ListView(
+          controller: scrollController,
+          physics: const AlwaysScrollableScrollPhysics(),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: EdgeInsets.fromLTRB(
+            16,
+            14,
+            16,
+            32 + bottomInset,
+          ),
+          children: widget.children,
+        );
+
         return NotificationListener<DraggableScrollableNotification>(
           onNotification: (DraggableScrollableNotification n) {
-            if ((n.extent - _sheetExtent).abs() > 0.008) {
-              setState(() => _sheetExtent = n.extent);
+            if ((n.extent - _sheetExtentNotifier.value).abs() > 0.004) {
+              _sheetExtentNotifier.value = n.extent;
             }
             return false;
           },
-          child: Container(
-            key: widget.sheetKey,
-            decoration: BoxDecoration(
-              color: KijijiTokens.surfacePaper,
-              borderRadius: BorderRadius.vertical(
-                top: Radius.circular(topRadius),
-              ),
-              boxShadow: KijijiTokens.cardShadow,
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.vertical(
-                top: Radius.circular(topRadius),
-              ),
-              child: Column(
-                children: <Widget>[
-                  Container(
-                    color: KijijiTokens.surfaceCardWhite,
-                    padding: EdgeInsets.fromLTRB(
-                      16,
-                      (topSafe * expandProgress) + 10,
-                      12,
-                      12,
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Container(
-                          width: 40,
-                          height: 4,
-                          margin: const EdgeInsets.only(bottom: 10),
-                          decoration: BoxDecoration(
-                            color: KijijiTokens.inkMuted.withValues(
-                              alpha: 0.35,
-                            ),
-                            borderRadius: BorderRadius.circular(999),
-                          ),
+          child: ValueListenableBuilder<double>(
+            valueListenable: _sheetExtentNotifier,
+            child: listView,
+            builder: (BuildContext context, double extent, Widget? body) {
+              final double expandProgress =
+                  ((extent - widget.initialExtent) / denom).clamp(0.0, 1.0);
+              final double topRadius =
+                  KijijiTokens.sheetTopRadius * (1.0 - expandProgress);
+
+              return Container(
+                key: widget.sheetKey,
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfacePaper,
+                  borderRadius: BorderRadius.vertical(
+                    top: Radius.circular(topRadius),
+                  ),
+                  boxShadow: KijijiTokens.cardShadow,
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.vertical(
+                    top: Radius.circular(topRadius),
+                  ),
+                  child: Column(
+                    children: <Widget>[
+                      Container(
+                        color: KijijiTokens.surfaceCardWhite,
+                        padding: EdgeInsets.fromLTRB(
+                          16,
+                          (topSafe * expandProgress) + 10,
+                          12,
+                          12,
                         ),
-                        Row(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
                             Container(
-                              width: 38,
-                              height: 38,
+                              width: 40,
+                              height: 4,
+                              margin: const EdgeInsets.only(bottom: 10),
                               decoration: BoxDecoration(
-                                color: KijijiTokens.surfacePaper,
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Center(
-                                child: KijijiStiftIcon(
-                                  widget.icon,
-                                  size: 20,
-                                  color: KijijiTokens.surfaceEspresso,
+                                color: KijijiTokens.inkMuted.withValues(
+                                  alpha: 0.35,
                                 ),
+                                borderRadius: BorderRadius.circular(999),
                               ),
                             ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Text(
-                                    widget.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 16.5,
-                                      fontWeight: FontWeight.w800,
-                                      color: KijijiTokens.inkPrimary,
+                            Row(
+                              children: <Widget>[
+                                Container(
+                                  width: 38,
+                                  height: 38,
+                                  decoration: BoxDecoration(
+                                    color: KijijiTokens.surfacePaper,
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Center(
+                                    child: KijijiStiftIcon(
+                                      widget.icon,
+                                      size: 20,
+                                      color: KijijiTokens.surfaceEspresso,
                                     ),
                                   ),
-                                  const SizedBox(height: 1),
-                                  Text(
-                                    widget.subtitle,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      color: KijijiTokens.inkSecondary,
-                                    ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: <Widget>[
+                                      Text(
+                                        widget.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 16.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: KijijiTokens.inkPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 1),
+                                      Text(
+                                        widget.subtitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          color: KijijiTokens.inkSecondary,
+                                        ),
+                                      ),
+                                    ],
                                   ),
-                                ],
-                              ),
-                            ),
-                            IconButton(
-                              key: widget.closeButtonKey,
-                              tooltip: 'Close',
-                              onPressed: () => Navigator.of(context).pop(),
-                              icon: const KijijiStiftIcon(
-                                StiftIconId.close,
-                                size: 20,
-                                color: KijijiTokens.inkSecondary,
-                              ),
+                                ),
+                                IconButton(
+                                  key: widget.closeButtonKey,
+                                  tooltip: 'Close',
+                                  onPressed: () => Navigator.of(context).pop(),
+                                  icon: const KijijiStiftIcon(
+                                    StiftIconId.close,
+                                    size: 20,
+                                    color: KijijiTokens.inkSecondary,
+                                  ),
+                                ),
+                              ],
                             ),
                           ],
                         ),
-                      ],
-                    ),
-                  ),
-                  const Divider(height: 1, color: KijijiTokens.surfaceCappuccino),
-                  Expanded(
-                    child: ListView(
-                      controller: scrollController,
-                      padding: EdgeInsets.fromLTRB(
-                        16,
-                        14,
-                        16,
-                        24 + bottomInset,
                       ),
-                      children: widget.children,
-                    ),
+                      const Divider(
+                        height: 1,
+                        color: KijijiTokens.surfaceCappuccino,
+                      ),
+                      Expanded(child: body!),
+                      if (bottomSafe > 0)
+                        SizedBox(
+                          key: const Key('settings_sheet_bottom_safe_inset'),
+                          height: bottomSafe,
+                        ),
+                    ],
                   ),
-                  if (bottomSafe > 0)
-                    SizedBox(
-                      key: const Key('settings_sheet_bottom_safe_inset'),
-                      height: bottomSafe,
-                    ),
-                ],
-              ),
-            ),
+                ),
+              );
+            },
           ),
         );
       },

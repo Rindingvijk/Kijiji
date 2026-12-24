@@ -21,18 +21,20 @@ use adapter_relay_sync::{
 };
 use app_runtime::{
     network::{
-        Nip42SignerFn, RelayPublishResult, RelaySyncBatchResult, TransportFuture,
-        MEDIA_CACHE_A_SUBDIR, MEDIA_CACHE_B1_SUBDIR, MEDIA_CACHE_DIR_NAME, MEDIA_CACHE_MAX_FILES,
-        MEDIA_STAGING_DIR_NAME,
+        fetch_public_relay_two_stage, Nip42SignerFn, RelayPublishResult, RelaySyncBatchResult,
+        TransportFuture, MEDIA_CACHE_A_SUBDIR, MEDIA_CACHE_B1_SUBDIR, MEDIA_CACHE_DIR_NAME,
+        MEDIA_CACHE_MAX_FILES, MEDIA_STAGING_DIR_NAME,
     },
     outbox::{
         compute_clamped_next_cursor, OutboxEntry, OutboxStore, PersistedPublicRelays,
         MAX_OUTBOX_EVENTS, MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS,
     },
-    AppRuntime, FetchBlossomImageResponseDto, FlushOutboxResponseDto, JoinCommunityLiveResponseDto,
-    LiveNetworkTransport, Nip11PreviewResponseDto, PublicRelaysResponseDto, RedactedInviteCode,
-    RedactedMskHex, RuntimeCommand, RuntimeCommandResponse, SyncActiveCommunityResponseDto,
-    SyncConnectivity, SyncStatusDto, UploadBlossomImageResponseDto,
+    AppRuntime, FetchBlossomImageResponseDto, FlushOutboxResponseDto,
+    ImportSovereignAccountResponseDto, JoinCommunityLiveResponseDto, LiveNetworkTransport,
+    Nip11PreviewResponseDto, PublicRelaysResponseDto, QueryProfileByPubkeyResponseDto,
+    QueryTownsquareFeedResponseDto, RedactedInviteCode, RedactedMskHex, RuntimeCommand,
+    RuntimeCommandResponse, SyncActiveCommunityResponseDto, SyncConnectivity, SyncStatusDto,
+    UploadBlossomImageResponseDto,
 };
 use axum::{http::StatusCode, routing::get, Router};
 use core_custody::SeparatedKeyVault;
@@ -41,7 +43,7 @@ use core_protocol_engine::nip42::RelayBootConfig;
 use core_redaction::{classify_forbidden_key, scrub_text_value, RedactionClass, REDACTED_TOKEN};
 use core_types::{
     CommunityRole, DirectoryCard7Fields, DomainError, ErrorCode, MediaClass, NostrEventEnvelope,
-    RelayScope,
+    ProfileSlot, RelayScope, WalletBackupState,
 };
 use futures_util::{SinkExt, StreamExt};
 use relay_server::{
@@ -192,6 +194,7 @@ struct LoopbackTransportState {
     host_to_addr: HashMap<String, SocketAddr>,
     ws_host_to_addr: HashMap<String, SocketAddr>,
     public_ws_host_to_addr: HashMap<String, SocketAddr>,
+    use_two_stage_public_sync: bool,
     blossom_request_count: AtomicUsize,
     public_publish_count: AtomicUsize,
     sync_barrier_gate: Option<(
@@ -241,6 +244,10 @@ impl LoopbackLiveTransport {
             .unwrap()
             .public_ws_host_to_addr
             .insert(host.to_ascii_lowercase(), addr);
+    }
+
+    fn enable_two_stage_public_sync(&self) {
+        self.state.lock().unwrap().use_two_stage_public_sync = true;
     }
 
     fn blossom_requests(&self) -> usize {
@@ -596,15 +603,27 @@ impl LiveNetworkTransport for LoopbackLiveTransport {
                 trace_id,
             )
             .await?;
-            let mut filter = serde_json::Map::new();
-            filter.insert("kinds".to_string(), serde_json::json!([0, 1, 7, 9735]));
-            filter.insert("limit".to_string(), serde_json::json!(200));
-            if let Some(since) = since_unix {
-                filter.insert("since".to_string(), serde_json::json!(since));
-            }
-            let events = client
-                .fetch_events_until_eose("sub-pub", Value::Object(filter), IO_TIMEOUT, trace_id)
-                .await?;
+            let two_stage = self.state.lock().unwrap().use_two_stage_public_sync;
+            let events = if two_stage {
+                fetch_public_relay_two_stage(
+                    &mut client,
+                    since_unix,
+                    IO_TIMEOUT,
+                    Duration::from_secs(2),
+                    trace_id,
+                )
+                .await?
+            } else {
+                let mut filter = serde_json::Map::new();
+                filter.insert("kinds".to_string(), serde_json::json!([0, 1, 7, 9735]));
+                filter.insert("limit".to_string(), serde_json::json!(200));
+                if let Some(since) = since_unix {
+                    filter.insert("since".to_string(), serde_json::json!(since));
+                }
+                client
+                    .fetch_events_until_eose("sub-pub", Value::Object(filter), IO_TIMEOUT, trace_id)
+                    .await?
+            };
             client.close().await;
             Ok(events)
         })
@@ -3729,6 +3748,822 @@ async fn sync_connectivity_never_stuck_in_syncing_on_early_errors_and_preserves_
     );
 
     srv.abort();
+}
+
+// =========================================================================
+// Feature 1, 2 & 3 Deterministic Integration Tests (Live-Device Feedback Upgrades)
+// =========================================================================
+
+async fn spawn_two_stage_mock_public_relay(
+    note_events: Vec<NostrEventEnvelope>,
+    meta_events: Vec<NostrEventEnvelope>,
+    recorded_reqs: Arc<Mutex<Vec<(String, Value)>>>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let notes_arc = Arc::new(note_events);
+    let metas_arc = Arc::new(meta_events);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let notes = Arc::clone(&notes_arc);
+            let metas = Arc::clone(&metas_arc);
+            let reqs = Arc::clone(&recorded_reqs);
+            tokio::spawn(async move {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let WsMessage::Text(req_txt) = msg else {
+                            if matches!(msg, WsMessage::Close(_)) {
+                                break;
+                            }
+                            continue;
+                        };
+                        let Ok(v) = serde_json::from_str::<Vec<Value>>(&req_txt) else {
+                            continue;
+                        };
+                        let Some(frame_type) = v.first().and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if frame_type != "REQ" {
+                            continue;
+                        }
+                        let Some(sub_id) = v.get(1).and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let filter = v.get(2).cloned().unwrap_or(Value::Null);
+                        reqs.lock().unwrap().push((sub_id.to_string(), filter.clone()));
+
+                        let kinds: Vec<u64> = filter
+                            .get("kinds")
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                            .unwrap_or_default();
+
+                        if kinds.contains(&1) {
+                            for ev in notes.iter() {
+                                let _ = ws
+                                    .send(WsMessage::Text(
+                                        serde_json::json!(["EVENT", sub_id, ev])
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                        if kinds.contains(&0) {
+                            let authors: Vec<String> = filter
+                                .get("authors")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(ToString::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for ev in metas.iter() {
+                                if authors.is_empty() || authors.iter().any(|a| a == &ev.pubkey) {
+                                    let _ = ws
+                                        .send(WsMessage::Text(
+                                            serde_json::json!(["EVENT", sub_id, ev])
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                }
+                            }
+                        }
+                        let _ = ws
+                            .send(WsMessage::Text(
+                                serde_json::json!(["EOSE", sub_id]).to_string().into(),
+                            ))
+                            .await;
+                    }
+                }
+            });
+        }
+    });
+    (addr, handle)
+}
+
+#[test]
+fn import_sovereign_account_via_json_command_supports_nsec_ncryptsec_bip39_and_fails_closed() {
+    // Official NIP-19 test vector:
+    // nsec -> 67dea2ed018072d675f5415ecfaed7d2597555e202d85b3d65ea4e58d2d92ffa
+    // pubkey -> 7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e
+    // npub -> npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg
+    const TEST_NSEC: &str = "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5";
+    const EXPECTED_PUBKEY: &str =
+        "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e";
+    const EXPECTED_NPUB: &str =
+        "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg";
+
+    let now = 1_700_980_000_i64;
+    let clock = Arc::new(VirtualClock::new(now));
+    let rng = Arc::new(SeededDeterministicRng::new(4101));
+    let sandbox_a = M22TestSandbox::new("import-sov-a");
+    let msk_a = "7a".repeat(32);
+
+    // 1. Verify Debug redaction on RuntimeCommand::ImportSovereignAccount
+    let cmd_for_dbg: RuntimeCommand = serde_json::from_value(serde_json::json!({
+        "command": "import_sovereign_account",
+        "spend_pin": "246810",
+        "nostr_key": TEST_NSEC,
+        "nostr_passphrase": "secret-passphrase-never-logged",
+        "wallet_mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+    }))
+    .unwrap();
+    let dbg_str = format!("{cmd_for_dbg:?}");
+    assert!(dbg_str.contains("ImportSovereignAccount"));
+    assert!(dbg_str.contains("has_wallet_mnemonic: true"));
+    assert!(!dbg_str.contains("246810"));
+    assert!(!dbg_str.contains(TEST_NSEC));
+    assert!(!dbg_str.contains("secret-passphrase-never-logged"));
+    assert!(!dbg_str.contains("abandon"));
+
+    // 2. Import via JSON command with nsec1 + NO wallet_mnemonic -> LOCKED_UNBACKED + persists to SQLite
+    let rt1 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+    assert!(matches!(
+        rt1.execute_command(
+            RuntimeCommand::ConfigureNativeStorage {
+                storage_root_dir: sandbox_a.root_str(),
+                db_path: sandbox_a.db_path_str(),
+                master_storage_key_hex: RedactedMskHex::from(msk_a.clone()),
+            },
+            "t-imp-cfg-a"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    // Rejects npub1 before importing valid key
+    let cmd_npub: RuntimeCommand = serde_json::from_value(serde_json::json!({
+        "command": "import_sovereign_account",
+        "spend_pin": "246810",
+        "nostr_key": EXPECTED_NPUB
+    }))
+    .unwrap();
+    match rt1.execute_command(cmd_npub, "t-imp-npub") {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            assert_eq!(
+                error.safe_detail.as_deref(),
+                Some("public npub cannot sign in; import ncryptsec1 or nsec1")
+            );
+        }
+        other => panic!("expected npub1 rejection, got {other:?}"),
+    }
+
+    // Valid nsec1 import succeeds
+    let cmd_nsec: RuntimeCommand = serde_json::from_value(serde_json::json!({
+        "command": "import_sovereign_account",
+        "spend_pin": "246810",
+        "nostr_key": TEST_NSEC
+    }))
+    .unwrap();
+    let imported: ImportSovereignAccountResponseDto = match rt1.execute_command(cmd_nsec, "t-imp-ok")
+    {
+        RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+        other => panic!("expected nsec1 import Ok, got {other:?}"),
+    };
+    assert_eq!(imported.pubkey_hex, EXPECTED_PUBKEY);
+    assert_eq!(imported.npub, EXPECTED_NPUB);
+    assert_eq!(imported.wallet_backup_state, WalletBackupState::LockedUnbacked);
+    assert!(imported.has_personal_vault);
+    assert!(rt1.security().nostr_backup_confirmed(ProfileSlot::Personal));
+
+    // Fails closed if already provisioned (refuses overwrite!)
+    let cmd_overwrite: RuntimeCommand = serde_json::from_value(serde_json::json!({
+        "command": "import_sovereign_account",
+        "spend_pin": "999999",
+        "nostr_key": TEST_NSEC
+    }))
+    .unwrap();
+    match rt1.execute_command(cmd_overwrite, "t-imp-overwrite") {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            assert_eq!(
+                error.safe_detail.as_deref(),
+                Some("Personal vault is already provisioned; refusing overwrite")
+            );
+        }
+        other => panic!("expected already-provisioned refusal, got {other:?}"),
+    }
+
+    // Export NIP-49 ncryptsec1 card + capture generated 12-word BIP-39 phrase for round-trip restore
+    let words_vec = rt1
+        .security()
+        .wallet_words_for_backup("t-imp-words")
+        .unwrap()
+        .words()
+        .to_vec();
+    let mnemonic_str = words_vec.join(" ");
+    let ncryptsec = match rt1.execute_command(
+        RuntimeCommand::ExportNostrBackupCard {
+            passphrase: "sovereign-import-pass-2026".into(),
+        },
+        "t-imp-export",
+    ) {
+        RuntimeCommandResponse::Ok { message } => message,
+        other => panic!("expected NIP-49 export Ok, got {other:?}"),
+    };
+    assert!(ncryptsec.starts_with("ncryptsec1"));
+    drop(rt1);
+
+    // 3. Cold restart on sandbox_a hydrates persisted imported vault cleanly!
+    let rt_reopen = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+    assert!(matches!(
+        rt_reopen.execute_command(
+            RuntimeCommand::ConfigureNativeStorage {
+                storage_root_dir: sandbox_a.root_str(),
+                db_path: sandbox_a.db_path_str(),
+                master_storage_key_hex: RedactedMskHex::from(msk_a),
+            },
+            "t-imp-reopen"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    assert_eq!(
+        rt_reopen.security().loaded_vault_pubkey("t-reopen-pk").unwrap(),
+        EXPECTED_PUBKEY
+    );
+    // SEC-S24R2-04: Even after LockAndWipeSession clears RAM vaults, disk overwrite guard still refuses import!
+    assert!(matches!(
+        rt_reopen.execute_command(RuntimeCommand::LockAndWipeSession, "t-reopen-wipe"),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    let cmd_disk_overwrite: RuntimeCommand = serde_json::from_value(serde_json::json!({
+        "command": "import_sovereign_account",
+        "spend_pin": "246810",
+        "nostr_key": TEST_NSEC
+    }))
+    .unwrap();
+    match rt_reopen.execute_command(cmd_disk_overwrite, "t-imp-disk-overwrite") {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            assert_eq!(
+                error.safe_detail.as_deref(),
+                Some("existing vault already present on disk; refusing overwrite")
+            );
+        }
+        other => panic!("expected disk overwrite refusal, got {other:?}"),
+    }
+    drop(rt_reopen);
+
+    // 4. Fresh device sandbox_b: import via ncryptsec1 + passphrase + optional 12-word BIP-39 restore -> ACTIVE!
+    let sandbox_b = M22TestSandbox::new("import-sov-b");
+    let rt2 = AppRuntime::new_with_entropy(false, clock, rng);
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::ConfigureNativeStorage {
+                storage_root_dir: sandbox_b.root_str(),
+                db_path: sandbox_b.db_path_str(),
+                master_storage_key_hex: RedactedMskHex::from("7b".repeat(32)),
+            },
+            "t-imp-cfg-b"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+
+    // Wrong passphrase fails closed
+    let cmd_bad_pass: RuntimeCommand = serde_json::from_value(serde_json::json!({
+        "command": "import_sovereign_account",
+        "spend_pin": "135790",
+        "nostr_key": ncryptsec,
+        "nostr_passphrase": "wrong-passphrase-2026",
+        "wallet_mnemonic": mnemonic_str
+    }))
+    .unwrap();
+    assert!(matches!(
+        rt2.execute_command(cmd_bad_pass, "t-imp-bad-pass"),
+        RuntimeCommandResponse::Err { .. }
+    ));
+
+    // Correct ncryptsec1 + passphrase + 12-word BIP-39 restores Active wallet & exact Nostr pubkey
+    let cmd_restore: RuntimeCommand = serde_json::from_value(serde_json::json!({
+        "command": "import_sovereign_account",
+        "spend_pin": "135790",
+        "nostr_key": ncryptsec,
+        "nostr_passphrase": "sovereign-import-pass-2026",
+        "wallet_mnemonic": mnemonic_str
+    }))
+    .unwrap();
+    let restored: ImportSovereignAccountResponseDto =
+        match rt2.execute_command(cmd_restore, "t-imp-restore") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected ncryptsec1+BIP39 restore Ok, got {other:?}"),
+        };
+    assert_eq!(restored.pubkey_hex, EXPECTED_PUBKEY);
+    assert_eq!(restored.npub, EXPECTED_NPUB);
+    assert_eq!(restored.wallet_backup_state, WalletBackupState::Active);
+    assert!(restored.has_personal_vault);
+
+    // Unlock Spend PIN & confirm exact restored BIP-39 wallet mnemonic words
+    assert!(matches!(
+        rt2.execute_command(
+            RuntimeCommand::UnlockSpendPin {
+                pin: "135790".into()
+            },
+            "t-imp-unlock"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    let restored_words = rt2
+        .security()
+        .wallet_words_for_backup("t-imp-verify-words")
+        .unwrap()
+        .words()
+        .to_vec();
+    assert_eq!(restored_words, words_vec);
+
+    // 5. SEC-S24R2-04: Shop-only vault on disk (with RAM wiped & zero Personal vault) also refuses import!
+    let sandbox_shop = M22TestSandbox::new("import-sov-shop-disk");
+    let rt_shop_disk = AppRuntime::new_with_entropy(false, Arc::new(VirtualClock::new(now)), Arc::new(SeededDeterministicRng::new(4199)));
+    assert!(matches!(
+        rt_shop_disk.execute_command(
+            RuntimeCommand::ConfigureNativeStorage {
+                storage_root_dir: sandbox_shop.root_str(),
+                db_path: sandbox_shop.db_path_str(),
+                master_storage_key_hex: RedactedMskHex::from("7c".repeat(32)),
+            },
+            "t-imp-shop-cfg"
+        ),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    let shop_rng = SeededDeterministicRng::new(4200);
+    let _ = rt_shop_disk
+        .provision_shop_account(&shop_rng, "654321", "t-imp-shop-prov")
+        .unwrap();
+    assert!(matches!(
+        rt_shop_disk.execute_command(RuntimeCommand::LockAndWipeSession, "t-imp-shop-wipe"),
+        RuntimeCommandResponse::Ok { .. }
+    ));
+    let cmd_shop_disk_overwrite: RuntimeCommand = serde_json::from_value(serde_json::json!({
+        "command": "import_sovereign_account",
+        "spend_pin": "246810",
+        "nostr_key": TEST_NSEC
+    }))
+    .unwrap();
+    match rt_shop_disk.execute_command(cmd_shop_disk_overwrite, "t-imp-shop-disk-overwrite") {
+        RuntimeCommandResponse::Err { error } => {
+            assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            assert_eq!(
+                error.safe_detail.as_deref(),
+                Some("existing vault already present on disk; refusing overwrite")
+            );
+        }
+        other => panic!("expected Shop-on-disk overwrite refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_international_kind0_isolated_cache_neg01_sec_b1_02_and_two_stage_sync() {
+    let now = 1_700_990_000_i64;
+    let clock = Arc::new(VirtualClock::new(now));
+    let rng = Arc::new(SeededDeterministicRng::new(4202));
+    let sandbox = M22TestSandbox::new("intl-kind0-2stage");
+
+    let alice_global = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-alice").unwrap();
+    let alice_pk = alice_global.nostr_pubkey_hex64().to_string();
+    let bob_leaky = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-bob").unwrap();
+    let bob_pk = bob_leaky.nostr_pubkey_hex64().to_string();
+    let junk_bot = SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-bot").unwrap();
+    let junk_bot_pk = junk_bot.nostr_pubkey_hex64().to_string();
+
+    // Stage 1 notes: Alice (Swahili), Bob (French), Junk bot (raw JSON object -> must be filtered & NOT queried in Stage 2!)
+    let note_alice = alice_global
+        .sign_nostr_event(
+            now - 10,
+            1,
+            vec![],
+            "Habari za asubuhi kutoka pwani! Sats kwa wote 🇰🇪".to_string(),
+            "t-note-alice",
+        )
+        .unwrap();
+    let note_bob = bob_leaky
+        .sign_nostr_event(
+            now - 5,
+            1,
+            vec![],
+            "Bonjour depuis Marseille, café payé en sats !".to_string(),
+            "t-note-bob",
+        )
+        .unwrap();
+    let note_junk = junk_bot
+        .sign_nostr_event(
+            now - 3,
+            1,
+            vec![],
+            r#"{"kind":1,"pubkey":"deadbeef","sig":"cafebabe"}"#.to_string(),
+            "t-note-junk",
+        )
+        .unwrap();
+
+    // Stage 2 kind:0 metadata:
+    // - Alice: valid public https:// picture & banner with NEWER timestamp (now - 1) than Stage 1
+    //   notes (now - 10, now - 5) to prove SEC-S24R2-08 (kind:0 NEVER advances sync_cursors past kind:1!)
+    // - Bob: tries to inject private community Blossom/relay host & http:// / .onion (NEG-01 must strip!)
+    let meta_alice = alice_global
+        .sign_nostr_event(
+            now - 1,
+            0,
+            vec![],
+            serde_json::json!({
+                "name": "alice_global",
+                "display_name": "Alice Global",
+                "about": "Building circular economies worldwide",
+                "picture": "https://nostr.build/i/alice-avatar.jpg",
+                "banner": "https://nostr.build/i/alice-banner.png",
+                "lud16": "alice@getalby.com",
+                "nip05": "alice@nostr.build",
+                "website": "https://alice.nostr.build"
+            })
+            .to_string(),
+            "t-meta-alice",
+        )
+        .unwrap();
+    let meta_bob_leaky = bob_leaky
+        .sign_nostr_event(
+            now - 15,
+            0,
+            vec![],
+            serde_json::json!({
+                "name": "bob_leaky",
+                "display_name": "Bob Leaky",
+                "about": "Testing NEG-01 filters",
+                "picture": "https://media.kilifi.circular.example/blossom/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "banner": "http://insecure.example/banner.jpg",
+                "website": "https://kilifi.circular.example/private"
+            })
+            .to_string(),
+            "t-meta-bob",
+        )
+        .unwrap();
+    let meta_bot = junk_bot
+        .sign_nostr_event(
+            now - 15,
+            0,
+            vec![],
+            serde_json::json!({
+                "name": "bot_spam",
+                "display_name": "Bot Spam",
+                "picture": "https://nostr.build/i/bot.png"
+            })
+            .to_string(),
+            "t-meta-bot",
+        )
+        .unwrap();
+
+    let recorded_reqs = Arc::new(Mutex::new(Vec::new()));
+    let (pub_addr, pub_srv) = spawn_two_stage_mock_public_relay(
+        vec![note_alice.clone(), note_bob.clone(), note_junk.clone()],
+        vec![meta_alice.clone(), meta_bob_leaky.clone(), meta_bot],
+        Arc::clone(&recorded_reqs),
+    )
+    .await;
+
+    let transport = Arc::new(LoopbackLiveTransport::new());
+    transport.enable_two_stage_public_sync();
+    transport.bind_public_ws_host("global.twostage.example", pub_addr);
+
+    run_outside_tokio(|| {
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.root_str(),
+                    db_path: sandbox.db_path_str(),
+                    master_storage_key_hex: RedactedMskHex::from("8a".repeat(32)),
+                },
+                "t-cfg"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let own_pk = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-prov")
+            .unwrap();
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::JoinCommunityWithInvite {
+                    relay_url: "wss://kilifi.circular.example".to_string(),
+                    invite_code: app_runtime::DEFAULT_KILIFI_INVITE_CODE.to_string(),
+                },
+                "t-join-kilifi"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // Publish own LocalCommunity profile so we verify SEC-B1-02 (PublicInternational NEVER overwrites by_slot!)
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::PublishProfileMetadata {
+                    slot: ProfileSlot::Personal,
+                    display_name: "Local Steward".to_string(),
+                    about: "Kilifi local bio".to_string(),
+                    picture_url: None,
+                    banner_url: None,
+                    website: None,
+                    neighborhood_label: Some("Kilifi Creek".to_string()),
+                    linked_shop_pubkey: None,
+                    linked_owner_pubkey: None,
+                },
+                "t-own-prof"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        rt.configure_public_relays(
+            vec!["wss://global.twostage.example".to_string()],
+            "t-cfg-pub",
+        )
+        .unwrap();
+
+        let synced: SyncActiveCommunityResponseDto = match rt.execute_command(
+            RuntimeCommand::SyncActiveCommunity {
+                include_public_international: true,
+                flush_outbox_first: false,
+            },
+            "t-sync-2stage",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected 2-stage public sync Ok, got {other:?}"),
+        };
+        // 2 kind:0 metadata events (Alice & Bob) + 2 readable kind:1 notes (Alice & Bob); junk note dropped!
+        assert_eq!(synced.pulled_public_events, 4);
+
+        // SEC-S24R2-08: Stage 2 kind:0 (now - 1) MUST NOT advance sync_cursors past Stage 1 kind:1 (now - 5)!
+        assert_eq!(
+            rt.query_sync_cursors()
+                .get("wss://global.twostage.example")
+                .copied(),
+            Some(now - 5),
+            "PublicInternational sync cursor must advance strictly from kind:1 notes, never kind:0 metadata"
+        );
+
+        // Verify exact 2-stage REQ wire protocol on same WebSocket!
+        let reqs = recorded_reqs.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2, "expected exact 2-stage REQ sequence");
+        assert_eq!(reqs[0].0, "sub-m22-pub-notes");
+        assert_eq!(reqs[0].1["kinds"], serde_json::json!([1]));
+        assert_eq!(reqs[0].1["limit"], serde_json::json!(80));
+        assert_eq!(reqs[1].0, "sub-m22-pub-meta");
+        assert_eq!(reqs[1].1["kinds"], serde_json::json!([0]));
+        let meta_authors: Vec<String> = reqs[1].1["authors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(meta_authors.contains(&alice_pk));
+        assert!(meta_authors.contains(&bob_pk));
+        assert!(
+            !meta_authors.contains(&junk_bot_pk),
+            "Stage 2 must only request metadata for readable kind:1 authors"
+        );
+
+        // Verify SEC-B1-02: LocalCommunity synced_profiles & own by_slot remain 100% untouched!
+        let prof_state = rt.query_profile_state();
+        assert_eq!(prof_state.personal_profile.display_name, "Local Steward");
+        assert!(
+            prof_state.synced_profiles.is_empty(),
+            "PublicInternational kind:0 MUST NEVER write into LocalCommunity synced_by_pubkey"
+        );
+
+        // Verify enriched QueryTownsquareFeed JSON for PublicInternational resolves author_name/picture/banner!
+        let feed_cmd: RuntimeCommand = serde_json::from_value(serde_json::json!({
+            "command": "query_townsquare_feed",
+            "scope": "public_international"
+        }))
+        .unwrap();
+        let feed_dto: QueryTownsquareFeedResponseDto =
+            match rt.execute_command(feed_cmd, "t-q-feed-intl") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryTownsquareFeed Ok, got {other:?}"),
+            };
+        assert_eq!(feed_dto.scope, RelayScope::PublicInternational);
+        assert_eq!(feed_dto.events.len(), 2);
+
+        let alice_entry = feed_dto
+            .events
+            .iter()
+            .find(|e| e.event.id == note_alice.id)
+            .expect("Alice note present");
+        assert_eq!(alice_entry.author_name.as_deref(), Some("Alice Global"));
+        assert_eq!(
+            alice_entry.author_picture_url.as_deref(),
+            Some("https://nostr.build/i/alice-avatar.jpg")
+        );
+        assert_eq!(
+            alice_entry.author_banner_url.as_deref(),
+            Some("https://nostr.build/i/alice-banner.png")
+        );
+
+        // NEG-01: Bob's private community Blossom picture & http:// banner MUST be stripped to None!
+        let bob_entry = feed_dto
+            .events
+            .iter()
+            .find(|e| e.event.id == note_bob.id)
+            .expect("Bob note present");
+        assert_eq!(bob_entry.author_name.as_deref(), Some("Bob Leaky"));
+        assert!(
+            bob_entry.author_picture_url.is_none(),
+            "NEG-01: private community Blossom host MUST be blocked in International kind:0 picture"
+        );
+        assert!(
+            bob_entry.author_banner_url.is_none(),
+            "http:// banner MUST be blocked in International kind:0"
+        );
+
+        // Verify QueryProfileByPubkey resolves Alice with is_international = true, picture_url, banner_url!
+        let q_alice_cmd: RuntimeCommand = serde_json::from_value(serde_json::json!({
+            "command": "query_profile_by_pubkey",
+            "pubkey": alice_pk
+        }))
+        .unwrap();
+        let q_alice: QueryProfileByPubkeyResponseDto =
+            match rt.execute_command(q_alice_cmd, "t-q-prof-alice") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryProfileByPubkey Ok, got {other:?}"),
+            };
+        assert!(q_alice.found);
+        let ap = q_alice.profile.unwrap();
+        assert!(ap.is_international);
+        assert_eq!(ap.display_name, "Alice Global");
+        assert_eq!(
+            ap.picture_url.as_deref(),
+            Some("https://nostr.build/i/alice-avatar.jpg")
+        );
+        assert_eq!(
+            ap.banner_url.as_deref(),
+            Some("https://nostr.build/i/alice-banner.png")
+        );
+        assert_eq!(ap.website.as_deref(), Some("https://alice.nostr.build"));
+
+        // Verify Bob's private community website was ALSO stripped
+        let q_bob_cmd: RuntimeCommand = serde_json::from_value(serde_json::json!({
+            "command": "query_profile_by_pubkey",
+            "pubkey": bob_pk
+        }))
+        .unwrap();
+        let q_bob: QueryProfileByPubkeyResponseDto =
+            match rt.execute_command(q_bob_cmd, "t-q-prof-bob") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryProfileByPubkey Ok, got {other:?}"),
+            };
+        let bp = q_bob.profile.unwrap();
+        assert!(bp.is_international);
+        assert!(bp.picture_url.is_none());
+        assert!(bp.banner_url.is_none());
+        assert!(bp.website.is_none());
+
+        // Verify own LocalCommunity profile emits is_international = false
+        let q_own_cmd: RuntimeCommand = serde_json::from_value(serde_json::json!({
+            "command": "query_profile_by_pubkey",
+            "pubkey": own_pk
+        }))
+        .unwrap();
+        let q_own: QueryProfileByPubkeyResponseDto =
+            match rt.execute_command(q_own_cmd, "t-q-prof-own") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryProfileByPubkey Ok, got {other:?}"),
+            };
+        let op = q_own.profile.unwrap();
+        assert!(!op.is_international);
+        assert_eq!(op.display_name, "Local Steward");
+
+        // Verify LockAndWipeSession clears isolated international_profiles AND enforces SEC-S24R2-01 auth gate!
+        assert!(matches!(
+            rt.execute_command(RuntimeCommand::LockAndWipeSession, "t-wipe-intl"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        match rt.execute_command(
+            RuntimeCommand::QueryProfileByPubkey {
+                pubkey: alice_pk.clone(),
+                scope: None,
+            },
+            "t-q-after-wipe",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!("expected post-wipe QueryProfileByPubkey Err(KeystoreUnavailable), got {other:?}"),
+        }
+        match rt.execute_command(
+            RuntimeCommand::QueryTownsquareFeed {
+                scope: RelayScope::PublicInternational,
+            },
+            "t-q-feed-after-wipe",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!("expected post-wipe QueryTownsquareFeed Err(KeystoreUnavailable), got {other:?}"),
+        }
+    });
+
+    pub_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_international_clean_feed_filter_drops_junk_and_keeps_multilingual_notes() {
+    let now = 1_700_995_000_i64;
+    let clock = Arc::new(VirtualClock::new(now));
+    let rng = Arc::new(SeededDeterministicRng::new(4303));
+    let sandbox = M22TestSandbox::new("intl-clean-feed");
+
+    let author = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-auth").unwrap();
+    let junk_payloads = [
+        r#"{"op":"mint","amount":100}"#,
+        r#"["REQ","sub",{"kinds":[1]}]"#,
+        r#"raw {"pubkey":"aaaa","created_at":1700000000,"sig":"bbbb"}"#,
+        "U2FsdGVkX1+abcDEF123456==?iv=YWJjZGVmZ2hpamtsbW5vcA==",
+        "cashuAeyJ0b2tlbiI6W3sicHJvb2ZzIjpbXX1dfQ==",
+        "lnbc1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdpl2pkx2ctnv5sxxmmwwd5",
+        "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "nostr:nevent1qqsqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+    ];
+    let human_payloads = [
+        "Good morning Bitcoin circular economy builders!",
+        "Habari za asubuhi Nairobi! Tunajenga uchumi wa mzunguko.",
+        "Bonjour les amis ! Le café du matin est délicieux.",
+        "السلام علیکم! بٹ کوائن کمیونٹی میں خوش آمدید",
+        "https://nostr.build/i/community-market.jpg",
+    ];
+
+    let mut all_notes = Vec::new();
+    for (idx, body) in junk_payloads.iter().enumerate() {
+        all_notes.push(
+            author
+                .sign_nostr_event(
+                    now - 100 + idx as i64,
+                    1,
+                    vec![],
+                    (*body).to_string(),
+                    &format!("t-junk-{idx}"),
+                )
+                .unwrap(),
+        );
+    }
+    let mut expected_human_ids = Vec::new();
+    for (idx, body) in human_payloads.iter().enumerate() {
+        let ev = author
+            .sign_nostr_event(
+                now - 50 + idx as i64,
+                1,
+                vec![],
+                (*body).to_string(),
+                &format!("t-human-{idx}"),
+            )
+            .unwrap();
+        expected_human_ids.push(ev.id.clone());
+        all_notes.push(ev);
+    }
+
+    let (pub_addr, pub_srv) = spawn_mock_public_international_relay(all_notes).await;
+    let transport = Arc::new(LoopbackLiveTransport::new());
+    transport.bind_public_ws_host("global.cleanfeed.example", pub_addr);
+
+    run_outside_tokio(|| {
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.root_str(),
+                    db_path: sandbox.db_path_str(),
+                    master_storage_key_hex: RedactedMskHex::from("8b".repeat(32)),
+                },
+                "t-cfg"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let _ = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-prov")
+            .unwrap();
+        rt.configure_public_relays(
+            vec!["wss://global.cleanfeed.example".to_string()],
+            "t-cfg-pub",
+        )
+        .unwrap();
+
+        let synced: SyncActiveCommunityResponseDto = match rt.execute_command(
+            RuntimeCommand::SyncActiveCommunity {
+                include_public_international: true,
+                flush_outbox_first: false,
+            },
+            "t-sync-clean",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected sync Ok, got {other:?}"),
+        };
+        assert_eq!(synced.pulled_public_events, human_payloads.len() as u32);
+
+        let pub_feed = rt.query_townsquare_feed(RelayScope::PublicInternational);
+        assert_eq!(pub_feed.len(), human_payloads.len());
+        let actual_ids: Vec<String> = pub_feed.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(actual_ids, expected_human_ids);
+    });
+
+    pub_srv.abort();
 }
 
 // =========================================================================

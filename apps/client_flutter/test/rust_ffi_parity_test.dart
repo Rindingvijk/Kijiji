@@ -4096,4 +4096,468 @@ void main() {
       h3.dispose();
     }
   });
+
+  test(
+      'S24+ Round 2 live Rust cdylib FFI parity: import_sovereign_account (npub1 reject, nsec1 LOCKED_UNBACKED, overwrite fail-closed, ncryptsec1+BIP39 ACTIVE, encrypted SQLite persistence)',
+      () async {
+    // Official NIP-19 test vector matching Rust m22_live_relay_tests.rs:
+    const String testNsec =
+        'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5';
+    const String expectedPubkey =
+        '7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e';
+    const String expectedNpub =
+        'npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg';
+    const String backupPassphrase = 'KijijiSovImportPass2026!';
+
+    final String sandboxA = _allocateM21TestSandboxDir('s24_r2_import_a');
+    final String dbPathA =
+        '$sandboxA${Platform.pathSeparator}kijiji_import_a.db';
+    late final List<String> generatedWords;
+    late final String exportedNcryptsec;
+
+    // 1. Device A: reject npub1 -> import valid nsec1 (fresh wallet LOCKED_UNBACKED) -> reject duplicate overwrite -> export ncryptsec1 + 12 words
+    final RustFfiRuntimeFacade hA = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700980000,
+    );
+    try {
+      final NativeStorageInitResult initA = hA.configureNativeStorage(
+        storageRootDir: sandboxA,
+        dbPath: dbPathA,
+        masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x4E),
+      );
+      expect(initA.success, isTrue, reason: initA.message);
+      expect(initA.hasPersonalVault, isFalse);
+
+      // Public npub1 MUST be rejected fail-closed
+      final WalletOperationResult npubReject = await hA.importSovereignAccount(
+        spendPin: '246810',
+        nostrKey: expectedNpub,
+      );
+      expect(npubReject.success, isFalse);
+      expect(npubReject.errorCode, equals('KEYSTORE_UNAVAILABLE'));
+
+      // Valid nsec1 without walletMnemonic -> fresh wallet (LOCKED_UNBACKED) + hydrated public relays
+      final WalletOperationResult nsecOk = await hA.importSovereignAccount(
+        spendPin: '246810',
+        nostrKey: testNsec,
+      );
+      expect(nsecOk.success, isTrue, reason: nsecOk.message);
+      expect(nsecOk.invoiceOrReceipt, equals(expectedPubkey));
+      expect(
+        hA.loadHomeSnapshot().walletBackupState,
+        equals(WalletBackupState.lockedUnbacked),
+      );
+      expect(
+        hA.loadPublicRelays(),
+        equals(<String>['wss://relay.damus.io', 'wss://nos.lol']),
+      );
+      expect(
+        hA.loadOwnProfile(isShop: false).pubkey,
+        equals(expectedPubkey),
+      );
+
+      // Duplicate import on already-provisioned vault MUST fail closed (refuse overwrite!)
+      final WalletOperationResult dupReject = await hA.importSovereignAccount(
+        spendPin: '999999',
+        nostrKey: testNsec,
+      );
+      expect(dupReject.success, isFalse);
+      expect(dupReject.errorCode, equals('KEYSTORE_UNAVAILABLE'));
+
+      // Capture real Rust-generated 12-word BIP-39 phrase & NIP-49 ncryptsec1 backup card
+      final BackupWordsResult wordsRes = hA.fetchBackupWords();
+      expect(wordsRes.success, isTrue, reason: wordsRes.message);
+      expect(wordsRes.words.length, equals(12));
+      generatedWords = wordsRes.words;
+
+      expect(hA.unlockSpendPin('246810').success, isTrue);
+      final WalletOperationResult nip49Res =
+          hA.exportNostrBackupCard(backupPassphrase);
+      expect(nip49Res.success, isTrue, reason: nip49Res.message);
+      exportedNcryptsec = nip49Res.invoiceOrReceipt!;
+      expect(exportedNcryptsec, startsWith('ncryptsec1'));
+    } finally {
+      await hA.disposeAndDrain();
+    }
+
+    // 2. Cold reopen Device A encrypted SQLite -> imported vault + LOCKED_UNBACKED + relays persist & overwrite still blocked
+    final RustFfiRuntimeFacade hAReopen =
+        RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700980060,
+    );
+    try {
+      final NativeStorageInitResult initReopen = hAReopen.configureNativeStorage(
+        storageRootDir: sandboxA,
+        dbPath: dbPathA,
+        masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x4E),
+      );
+      expect(initReopen.success, isTrue, reason: initReopen.message);
+      expect(initReopen.hasPersonalVault, isTrue);
+      expect(
+        initReopen.personalBackupState,
+        equals(WalletBackupState.lockedUnbacked),
+      );
+      expect(initReopen.personalNostrBackupConfirmed, isTrue);
+      expect(
+        hAReopen.loadOwnProfile(isShop: false).pubkey,
+        equals(expectedPubkey),
+      );
+      expect(
+        hAReopen.loadPublicRelays(),
+        equals(<String>['wss://relay.damus.io', 'wss://nos.lol']),
+      );
+
+      final WalletOperationResult reopenDupReject =
+          await hAReopen.importSovereignAccount(
+        spendPin: '888888',
+        nostrKey: testNsec,
+      );
+      expect(reopenDupReject.success, isFalse);
+      expect(reopenDupReject.errorCode, equals('KEYSTORE_UNAVAILABLE'));
+    } finally {
+      await hAReopen.disposeAndDrain();
+    }
+
+    // 3. Device B: fresh encrypted SQLite -> wrong passphrase rejected -> ncryptsec1 + passphrase + 12-word BIP-39 restores ACTIVE!
+    final String sandboxB = _allocateM21TestSandboxDir('s24_r2_import_b');
+    final String dbPathB =
+        '$sandboxB${Platform.pathSeparator}kijiji_import_b.db';
+    final RustFfiRuntimeFacade hB = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700980120,
+    );
+    try {
+      final NativeStorageInitResult initB = hB.configureNativeStorage(
+        storageRootDir: sandboxB,
+        dbPath: dbPathB,
+        masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x71),
+      );
+      expect(initB.success, isTrue, reason: initB.message);
+      expect(initB.hasPersonalVault, isFalse);
+
+      // Wrong passphrase fails closed
+      final WalletOperationResult wrongPass = await hB.importSovereignAccount(
+        spendPin: '135790',
+        nostrKey: exportedNcryptsec,
+        nostrPassphrase: 'wrong-passphrase-2026',
+        walletMnemonic: generatedWords.join(' '),
+      );
+      expect(wrongPass.success, isFalse);
+
+      // Valid ncryptsec1 + passphrase + 12-word BIP-39 restores ACTIVE unlocked wallet & exact Nostr pubkey
+      final WalletOperationResult restoreOk = await hB.importSovereignAccount(
+        spendPin: '135790',
+        nostrKey: exportedNcryptsec,
+        nostrPassphrase: backupPassphrase,
+        walletMnemonic: generatedWords.join(' '),
+      );
+      expect(restoreOk.success, isTrue, reason: restoreOk.message);
+      expect(restoreOk.invoiceOrReceipt, equals(expectedPubkey));
+      final HomeSnapshot snapB = hB.loadHomeSnapshot();
+      expect(snapB.walletBackupState, equals(WalletBackupState.active));
+      expect(snapB.isWalletUnlocked, isTrue);
+      expect(
+        hB.loadPublicRelays(),
+        equals(<String>['wss://relay.damus.io', 'wss://nos.lol']),
+      );
+
+      // Unlock Spend PIN & verify restored 12-word BIP-39 wallet matches Device A word-for-word!
+      expect(hB.unlockSpendPin('135790').success, isTrue);
+      final BackupWordsResult restoredWords = hB.fetchBackupWords();
+      expect(restoredWords.success, isTrue, reason: restoredWords.message);
+      expect(restoredWords.words, equals(generatedWords));
+    } finally {
+      await hB.disposeAndDrain();
+    }
+
+    // 4. Cold reopen Device B encrypted SQLite -> stays ACTIVE with exact restored pubkey!
+    final RustFfiRuntimeFacade hBReopen =
+        RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700980180,
+    );
+    try {
+      final NativeStorageInitResult initBReopen =
+          hBReopen.configureNativeStorage(
+        storageRootDir: sandboxB,
+        dbPath: dbPathB,
+        masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x71),
+      );
+      expect(initBReopen.success, isTrue, reason: initBReopen.message);
+      expect(initBReopen.hasPersonalVault, isTrue);
+      expect(
+        initBReopen.personalBackupState,
+        equals(WalletBackupState.active),
+      );
+      expect(
+        hBReopen.loadHomeSnapshot().walletBackupState,
+        equals(WalletBackupState.active),
+      );
+      expect(
+        hBReopen.loadOwnProfile(isShop: false).pubkey,
+        equals(expectedPubkey),
+      );
+    } finally {
+      await hBReopen.disposeAndDrain();
+    }
+  });
+
+  test(
+      'S24+ Round 2 live Rust cdylib FFI parity: query_townsquare_feed (public_international), query_profile_by_pubkey contract & fail-closed validation, and International avatar/banner hydration',
+      () {
+    final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700990000,
+    );
+    try {
+      final Map<String, dynamic> prov = facade.provisionNativeAccount('246810');
+      expect(prov['status'], equals('ok'));
+      final String ownerPubkey = prov['message'] as String;
+      expect(ownerPubkey.length, equals(64));
+
+      // 1. Live query_townsquare_feed(public_international) dispatches cleanly & returns graceful empty list before sync
+      final Map<String, dynamic> rawIntlFeed =
+          facade.queryTownsquareFeedRawForTest('public_international');
+      expect(rawIntlFeed['status'], equals('ok'));
+      final Map<String, dynamic> feedDto =
+          jsonDecode(rawIntlFeed['message'] as String) as Map<String, dynamic>;
+      expect(feedDto['scope'], equals('PUBLIC_INTERNATIONAL'));
+      expect(feedDto['events'], isA<List<dynamic>>());
+      expect(feedDto['events'] as List<dynamic>, isEmpty);
+      expect(
+        facade.loadLiveTownsquareEvents(TownsquareScope.international),
+        isEmpty,
+      );
+
+      // 2. Live query_profile_by_pubkey: unknown canonical hex64 -> ok with found=false, profile=null
+      final String unknownPk = 'a' * 64;
+      final Map<String, dynamic> rawNotFound =
+          facade.queryProfileByPubkeyRawForTest(unknownPk);
+      expect(rawNotFound['status'], equals('ok'));
+      final Map<String, dynamic> notFoundDto =
+          jsonDecode(rawNotFound['message'] as String) as Map<String, dynamic>;
+      expect(notFoundDto['found'], isFalse);
+      expect(notFoundDto['profile'], isNull);
+      expect(facade.queryProfileByPubkeyFromRust(unknownPk), isNull);
+
+      // 3. Invalid non-hex64 pubkey MUST fail closed in Rust with PROFILE_METADATA_INVALID
+      final Map<String, dynamic> rawInvalid =
+          facade.queryProfileByPubkeyRawForTest('not-a-hex64-key!');
+      expect(rawInvalid['status'], equals('err'));
+      expect(
+        (rawInvalid['error'] as Map<String, dynamic>)['code'],
+        equals('PROFILE_METADATA_INVALID'),
+      );
+      expect(facade.queryProfileByPubkeyFromRust('not-a-hex64-key!'), isNull);
+
+      // 4. LocalCommunity own profile lookup via query_profile_by_pubkey returns is_international=false (Blossom isolation preserved!)
+      final ProfileOperationResult profUpd = facade.updateOwnProfile(
+        isShop: false,
+        displayName: 'Steward Amina',
+        about: 'Community steward in Kilifi.',
+      );
+      expect(profUpd.success, isTrue, reason: profUpd.message);
+
+      final Map<String, dynamic> rawOwn =
+          facade.queryProfileByPubkeyRawForTest(ownerPubkey);
+      expect(rawOwn['status'], equals('ok'));
+      final Map<String, dynamic> ownDto =
+          jsonDecode(rawOwn['message'] as String) as Map<String, dynamic>;
+      expect(ownDto['found'], isTrue);
+      final Map<String, dynamic> ownProfileJson =
+          ownDto['profile'] as Map<String, dynamic>;
+      expect(ownProfileJson['pubkey'], equals(ownerPubkey));
+      expect(ownProfileJson['display_name'], equals('Steward Amina'));
+      expect(ownProfileJson['is_international'], isFalse);
+
+      final UserProfileModel? resolvedOwn =
+          facade.queryProfileByPubkeyFromRust(ownerPubkey);
+      expect(resolvedOwn, isNotNull);
+      expect(resolvedOwn!.displayName, equals('Steward Amina'));
+      expect(facade.isInternationalProfile(ownerPubkey), isFalse);
+
+      // 5. Enriched International TownsquareFeedEntryDto mapping populates authorPictureUrl & _cachedInternationalProfiles
+      //    while strictly blocking privateCommunityHosts (NEG-01)!
+      final CommunityOperationResult joined = facade.joinCommunityWithInvite(
+        relayUrl: 'wss://kilifi.circular.example',
+        inviteCode: 'KIJIJI-KILIFI-2026',
+      );
+      expect(joined.success, isTrue, reason: joined.message);
+
+      final String alicePk = 'b' * 64;
+      final String bobLeakyPk = 'c' * 64;
+      final TownsquarePostItem alicePost = facade.envelopeToPostForTest(
+        <String, dynamic>{
+          'id': '1' * 64,
+          'pubkey': alicePk,
+          'created_at': 1700989990,
+          'kind': 1,
+          'tags': const <List<String>>[],
+          'content': 'Habari za asubuhi kutoka pwani! Sats kwa wote.',
+          'sig': '2' * 128,
+          'author_name': 'Alice Global',
+          'author_picture_url': 'https://nostr.build/i/alice-avatar.jpg',
+          'author_banner_url': 'https://nostr.build/i/alice-banner.png',
+        },
+        isInternational: true,
+      );
+      expect(alicePost.isInternational, isTrue);
+      expect(alicePost.authorName, equals('Alice Global'));
+      expect(
+        alicePost.authorPictureUrl,
+        equals('https://nostr.build/i/alice-avatar.jpg'),
+      );
+      expect(facade.isInternationalProfile(alicePk), isTrue);
+      final UserProfileModel? aliceCached = facade.loadPublicProfile(alicePk);
+      expect(aliceCached, isNotNull);
+      expect(aliceCached!.displayName, equals('Alice Global'));
+      expect(
+        aliceCached.pictureUrl,
+        equals('https://nostr.build/i/alice-avatar.jpg'),
+      );
+      expect(
+        aliceCached.bannerUrl,
+        equals('https://nostr.build/i/alice-banner.png'),
+      );
+      expect(aliceCached.roleBadge, equals('Nostr Member'));
+
+      // NEG-01: private community Blossom host & plaintext http:// MUST be stripped to null!
+      final TownsquarePostItem bobPost = facade.envelopeToPostForTest(
+        <String, dynamic>{
+          'id': '3' * 64,
+          'pubkey': bobLeakyPk,
+          'created_at': 1700989995,
+          'kind': 1,
+          'tags': const <List<String>>[],
+          'content': 'Bonjour depuis Marseille!',
+          'sig': '4' * 128,
+          'author_name': 'Bob Leaky',
+          'author_picture_url':
+              'https://kilifi.circular.example/blossom/secret.jpg',
+          'author_banner_url': 'http://insecure.example/banner.png',
+        },
+        isInternational: true,
+      );
+      expect(bobPost.authorName, equals('Bob Leaky'));
+      expect(bobPost.authorPictureUrl, isNull);
+      final UserProfileModel? bobCached = facade.loadPublicProfile(bobLeakyPk);
+      expect(bobCached, isNotNull);
+      expect(bobCached!.pictureUrl, isNull);
+      expect(bobCached.bannerUrl, isNull);
+
+      // 6. CR-R2-01 & SEC-S24R2-03: International strangers MUST NEVER appear in LocalCommunity
+      //    loadKnownProfiles() (DM / E2EE group pickers), and own pubkey posting on International
+      //    MUST keep isInternationalProfile(ownerPubkey) == false!
+      final List<String> knownPubkeys = facade
+          .loadKnownProfiles()
+          .map((UserProfileModel p) => p.pubkey)
+          .toList(growable: false);
+      expect(knownPubkeys, isNot(contains(alicePk)));
+      expect(knownPubkeys, isNot(contains(bobLeakyPk)));
+
+      facade.envelopeToPostForTest(
+        <String, dynamic>{
+          'id': '5' * 64,
+          'pubkey': ownerPubkey,
+          'created_at': 1700989999,
+          'kind': 1,
+          'tags': const <List<String>>[],
+          'content': 'Own post mirrored to International.',
+          'sig': '6' * 128,
+          'author_name': 'Spoofed Intl Owner',
+          'author_picture_url': 'https://nostr.build/i/spoof.jpg',
+          'author_banner_url': 'https://nostr.build/i/spoof-banner.png',
+        },
+        isInternational: true,
+      );
+      expect(facade.isInternationalProfile(ownerPubkey), isFalse);
+
+      // Bounded cache cap (256) + lockAndWipeWebSession() zeroes slice5CacheEntryCountForTest cleanly
+      expect(facade.slice5CacheEntryCountForTest, greaterThanOrEqualTo(2));
+      facade.lockAndWipeWebSession();
+      expect(facade.slice5CacheEntryCountForTest, equals(0));
+      expect(facade.isInternationalProfile(alicePk), isFalse);
+
+      // SEC-S24R2-01: After lockAndWipeWebSession(), query_townsquare_feed & query_profile_by_pubkey
+      // MUST fail closed with KEYSTORE_UNAVAILABLE, and loadLiveTownsquareEvents returns [] cleanly!
+      final Map<String, dynamic> lockedFeed =
+          facade.queryTownsquareFeedRawForTest('public_international');
+      expect(lockedFeed['status'], equals('err'));
+      expect(
+        (lockedFeed['error'] as Map<String, dynamic>)['code'],
+        equals('KEYSTORE_UNAVAILABLE'),
+      );
+      final Map<String, dynamic> lockedProf =
+          facade.queryProfileByPubkeyRawForTest(ownerPubkey);
+      expect(lockedProf['status'], equals('err'));
+      expect(
+        (lockedProf['error'] as Map<String, dynamic>)['code'],
+        equals('KEYSTORE_UNAVAILABLE'),
+      );
+      expect(
+        facade.loadLiveTownsquareEvents(TownsquareScope.international),
+        isEmpty,
+      );
+    } finally {
+      facade.dispose();
+    }
+  });
+
+  test(
+      'SEC-S24R2-01 & CR-R2-03 live Rust cdylib FFI parity: unprovisioned auth-gate fail-closed & NUL-byte import safety',
+      () async {
+    final RustFfiRuntimeFacade unprov = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: 1700991000,
+    );
+    try {
+      // 1. SEC-S24R2-01: Before provisioning, BOTH query_townsquare_feed & query_profile_by_pubkey
+      //    MUST fail closed with KEYSTORE_UNAVAILABLE, and loadLiveTownsquareEvents returns [] without fallback!
+      final Map<String, dynamic> preFeed =
+          unprov.queryTownsquareFeedRawForTest('public_international');
+      expect(preFeed['status'], equals('err'));
+      expect(
+        (preFeed['error'] as Map<String, dynamic>)['code'],
+        equals('KEYSTORE_UNAVAILABLE'),
+      );
+      final Map<String, dynamic> preProf =
+          unprov.queryProfileByPubkeyRawForTest('a' * 64);
+      expect(preProf['status'], equals('err'));
+      expect(
+        (preProf['error'] as Map<String, dynamic>)['code'],
+        equals('KEYSTORE_UNAVAILABLE'),
+      );
+      expect(
+        unprov.loadLiveTownsquareEvents(TownsquareScope.international),
+        isEmpty,
+      );
+
+      // 2. CR-R2-03 & SEC-S24R2-05: NUL byte in any importSovereignAccount field returns structured
+      //    success=false WITHOUT throwing uncaught ArgumentError!
+      final WalletOperationResult nulInKey = await unprov.importSovereignAccount(
+        spendPin: '246810',
+        nostrKey:
+            'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5\u0000',
+      );
+      expect(nulInKey.success, isFalse);
+      expect(nulInKey.errorCode, equals('KEYSTORE_UNAVAILABLE'));
+
+      final WalletOperationResult nulInPass =
+          await unprov.importSovereignAccount(
+        spendPin: '246810',
+        nostrKey: 'ncryptsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq',
+        nostrPassphrase: 'pass\u0000word',
+      );
+      expect(nulInPass.success, isFalse);
+      expect(nulInPass.errorCode, equals('KEYSTORE_UNAVAILABLE'));
+
+      final WalletOperationResult nulInMnemonic =
+          await unprov.importSovereignAccount(
+        spendPin: '246810',
+        nostrKey:
+            'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5',
+        walletMnemonic: 'abandon\u0000 abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
+      );
+      expect(nulInMnemonic.success, isFalse);
+      expect(nulInMnemonic.errorCode, equals('KEYSTORE_UNAVAILABLE'));
+    } finally {
+      await unprov.disposeAndDrain();
+    }
+  });
 }

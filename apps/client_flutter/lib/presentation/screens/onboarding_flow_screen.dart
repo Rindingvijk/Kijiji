@@ -45,11 +45,20 @@ class KijijiOnboardingFlow extends StatefulWidget {
 }
 
 class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
-  // 0 = Welcome, 1 = Create & Confirm Spend PIN, 2 = Join Community & 7-Field Preview, 3 = 12-Word Backup Offer / Quiz
+  // 0 = Welcome, 1 = Create & Confirm Spend PIN, 2 = Join Community & 7-Field Preview,
+  // 3 = 12-Word Backup Offer / Quiz, 10 = Import Existing Account (`ncryptsec1`/`nsec1`)
+  static const int _stepImportAccount = 10;
   int _step = 0;
+  bool _isImportFlow = false;
+  bool _importedWalletAlreadyBackedUp = false;
 
   final TextEditingController _pinController = TextEditingController();
   final TextEditingController _pinConfirmController = TextEditingController();
+  final TextEditingController _nostrKeyController = TextEditingController();
+  final TextEditingController _nostrPassphraseController =
+      TextEditingController();
+  final TextEditingController _walletMnemonicController =
+      TextEditingController();
   final TextEditingController _communityAddressController =
       TextEditingController();
   final TextEditingController _inviteCodeController = TextEditingController();
@@ -60,6 +69,11 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
   ];
 
   ScreenSecurityController? _activeScreenSecurity;
+  bool _obscureNostrKey = true;
+  bool _obscureNostrPassphrase = true;
+  bool _obscureWalletMnemonic = true;
+  bool _restoreWalletMnemonic = false;
+  String? _importError;
   bool _showManualJoinFields = false;
   bool _isBusy = false;
   String? _pinError;
@@ -89,6 +103,10 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
     _activeScreenSecurity?.releaseSensitiveLock().ignore();
     _activeScreenSecurity = null;
     _wipePendingQrInvite();
+    _clearImportSecretControllers();
+    _nostrKeyController.dispose();
+    _nostrPassphraseController.dispose();
+    _walletMnemonicController.dispose();
     _pinController.clear();
     _pinController.dispose();
     _pinConfirmController.clear();
@@ -105,12 +123,80 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
     super.dispose();
   }
 
+  void _clearImportSecretControllers() {
+    _nostrKeyController.clear();
+    _nostrPassphraseController.clear();
+    _walletMnemonicController.clear();
+  }
+
   void _wipePendingQrInvite() {
     AppRuntimeFacade.zeroizeByteBuffer(_pendingQrInviteUtf8);
     _pendingQrInviteUtf8 = null;
   }
 
-  void _submitSpendPin() {
+  bool get _enteredKeyIsNpub =>
+      _nostrKeyController.text.trim().toLowerCase().startsWith('npub1');
+
+  bool get _enteredKeyIsNcryptsec =>
+      _nostrKeyController.text.trim().toLowerCase().startsWith('ncryptsec1');
+
+  void _continueFromImportStep() {
+    if (_isBusy) return;
+    final String cleanKey = _nostrKeyController.text.trim();
+    final String lowerKey = cleanKey.toLowerCase();
+    if (cleanKey.isEmpty) {
+      setState(() {
+        _importError =
+            'Paste your private nsec1... or encrypted ncryptsec1... key to continue.';
+      });
+      return;
+    }
+    if (lowerKey.startsWith('npub1')) {
+      setState(() {
+        _importError =
+            "That's your public npub address — to sign in and post, paste your private nsec1... or encrypted ncryptsec1... key.";
+      });
+      return;
+    }
+    final bool isNsec = lowerKey.startsWith('nsec1') && lowerKey.length >= 45;
+    final bool isNcryptsec =
+        lowerKey.startsWith('ncryptsec1') && lowerKey.length >= 50;
+    if (!isNsec && !isNcryptsec) {
+      setState(() {
+        _importError =
+            'Enter a valid private nsec1... or encrypted ncryptsec1... key.';
+      });
+      return;
+    }
+    if (isNcryptsec && _nostrPassphraseController.text.isEmpty) {
+      setState(() {
+        _importError =
+            'Enter the backup passphrase for your encrypted ncryptsec1... key.';
+      });
+      return;
+    }
+    if (_restoreWalletMnemonic) {
+      final List<String> words = _walletMnemonicController.text
+          .trim()
+          .split(RegExp(r'\s+'))
+          .where((String w) => w.isNotEmpty)
+          .toList();
+      if (words.length != 12) {
+        setState(() {
+          _importError =
+              'Enter all 12 recovery words separated by spaces, or switch off wallet restore to create a fresh Bitcoin wallet.';
+        });
+        return;
+      }
+    }
+    setState(() {
+      _importError = null;
+      _pinError = null;
+      _step = 1;
+    });
+  }
+
+  Future<void> _submitSpendPin() async {
     if (_isBusy) return;
     final String pin = _pinController.text.trim();
     final String confirm = _pinConfirmController.text.trim();
@@ -128,27 +214,74 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
       _pinError = null;
     });
 
-    final WalletOperationResult res =
-        widget.facade.provisionSovereignAccount(pin);
-    _pinController.clear();
-    _pinConfirmController.clear();
-
-    if (!mounted) return;
-    if (!res.success) {
-      setState(() {
-        _isBusy = false;
-        _pinError = res.message.isNotEmpty
-            ? res.message
-            : 'Unable to create your account right now. Please try again.';
-      });
-      return;
+    WalletOperationResult res = WalletOperationResult(
+      success: false,
+      errorCode: 'KEYSTORE_UNAVAILABLE',
+      message: _isImportFlow
+          ? 'Unable to import your account right now. Please check your key and try again.'
+          : 'Unable to create your account right now. Please try again.',
+    );
+    bool succeeded = false;
+    bool alreadyUnlocked = false;
+    try {
+      if (_isImportFlow) {
+        final String nostrKey = _nostrKeyController.text.trim();
+        final String? passphrase =
+            _enteredKeyIsNcryptsec ? _nostrPassphraseController.text : null;
+        final String? mnemonic = _restoreWalletMnemonic
+            ? _walletMnemonicController.text.trim()
+            : null;
+        res = await widget.facade.importSovereignAccount(
+          spendPin: pin,
+          nostrKey: nostrKey,
+          nostrPassphrase: passphrase,
+          walletMnemonic: mnemonic,
+        );
+      } else {
+        res = widget.facade.provisionSovereignAccount(pin);
+      }
+      if (res.success) {
+        succeeded = true;
+        try {
+          alreadyUnlocked = widget.facade.loadHomeSnapshot().isWalletUnlocked;
+        } on Object {
+          alreadyUnlocked = false;
+        }
+      }
+    } on Object {
+      succeeded = false;
+    } finally {
+      // CR-R2-03 & SEC-S24R2-07: Always clear PIN inputs, wipe passphrase on failed import,
+      // and reset _isBusy even if an unexpected exception occurs.
+      _pinController.clear();
+      _pinConfirmController.clear();
+      if (_isImportFlow) {
+        if (succeeded) {
+          _clearImportSecretControllers();
+        } else {
+          _nostrPassphraseController.clear();
+        }
+      }
+      if (mounted) {
+        if (succeeded) {
+          setState(() {
+            _isBusy = false;
+            _pinError = null;
+            _importedWalletAlreadyBackedUp = _isImportFlow && alreadyUnlocked;
+            _step = 2;
+          });
+        } else {
+          setState(() {
+            _isBusy = false;
+            _pinError = res.message.isNotEmpty
+                ? res.message
+                : (_isImportFlow
+                    ? 'Unable to import your account right now. Please check your key and try again.'
+                    : 'Unable to create your account right now. Please try again.');
+          });
+        }
+      }
     }
-
-    setState(() {
-      _isBusy = false;
-      _pinError = null;
-      _step = 2;
-    });
   }
 
   Future<void> _handleScanQrTap() async {
@@ -317,6 +450,12 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
   void _enterBackupStep() {
     _wipePendingQrInvite();
     _inviteCodeController.clear();
+    if (_importedWalletAlreadyBackedUp ||
+        (_isImportFlow && widget.facade.loadHomeSnapshot().isWalletUnlocked)) {
+      _backupWords = null;
+      widget.onOnboardingComplete();
+      return;
+    }
     final BackupWordsResult words = widget.facade.fetchBackupWords();
     setState(() {
       _isBusy = false;
@@ -405,10 +544,25 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
   }
 
   Widget _buildStepIndicator() {
+    final int totalSteps =
+        _isImportFlow ? (_restoreWalletMnemonic ? 4 : 5) : 4;
+    final int visualIndex;
+    if (!_isImportFlow) {
+      visualIndex = _step.clamp(0, 3);
+    } else {
+      visualIndex = switch (_step) {
+        0 => 0,
+        _stepImportAccount => 1,
+        1 => 2,
+        2 => 3,
+        _ => totalSteps - 1,
+      };
+    }
+
     return Row(
       children: <Widget>[
         Text(
-          'Step ${_step + 1} of 4',
+          'Step ${visualIndex + 1} of $totalSteps',
           style: const TextStyle(
             fontSize: 12.5,
             fontWeight: FontWeight.w700,
@@ -419,12 +573,14 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
         const SizedBox(width: 12),
         Expanded(
           child: Row(
-            children: List<Widget>.generate(4, (int idx) {
-              final bool active = idx <= _step;
+            children: List<Widget>.generate(totalSteps, (int idx) {
+              final bool active = idx <= visualIndex;
               return Expanded(
                 child: Container(
                   height: 5,
-                  margin: EdgeInsetsDirectional.only(end: idx < 3 ? 6 : 0),
+                  margin: EdgeInsetsDirectional.only(
+                    end: idx < totalSteps - 1 ? 6 : 0,
+                  ),
                   decoration: BoxDecoration(
                     color: active
                         ? KijijiTokens.accentBitcoin
@@ -445,6 +601,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
     final bool disableAnimations = MediaQuery.disableAnimationsOf(context);
     final Widget stepBody = switch (_step) {
       0 => _buildStepWelcome(),
+      _stepImportAccount => _buildStepImportAccount(),
       1 => _buildStepSpendPin(),
       2 => _buildStepJoinCommunity(),
       _ => _buildStepBackupOffer(),
@@ -490,7 +647,15 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                       : const Duration(milliseconds: 180),
                   child: SingleChildScrollView(
                     key: ValueKey<int>(_step),
-                    padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    keyboardDismissBehavior:
+                        ScrollViewKeyboardDismissBehavior.onDrag,
+                    padding: EdgeInsets.fromLTRB(
+                      20,
+                      20,
+                      20,
+                      MediaQuery.viewPaddingOf(context).bottom + 32,
+                    ),
                     child: stepBody,
                   ),
                 ),
@@ -575,11 +740,349 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
               borderRadius: BorderRadius.circular(999),
             ),
           ),
-          onPressed: () => setState(() => _step = 1),
+          onPressed: () => setState(() {
+            _isImportFlow = false;
+            _importedWalletAlreadyBackedUp = false;
+            _importError = null;
+            _pinError = null;
+            _step = 1;
+          }),
           child: const Text(
             'Create My Account',
             style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
           ),
+        ),
+        const SizedBox(height: 10),
+        OutlinedButton(
+          key: const Key('kijiji_onboard_import_btn'),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: KijijiTokens.inkPrimary,
+            side: const BorderSide(
+              color: KijijiTokens.surfaceEspresso,
+              width: 1.5,
+            ),
+            minimumSize: const Size(double.infinity, 52),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(999),
+            ),
+          ),
+          onPressed: () => setState(() {
+            _isImportFlow = true;
+            _importedWalletAlreadyBackedUp = false;
+            _importError = null;
+            _pinError = null;
+            _step = _stepImportAccount;
+          }),
+          child: const Text(
+            'I Already Have an Account',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildStepImportAccount() {
+    final bool isNpub = _enteredKeyIsNpub;
+    final bool isNcryptsec = _enteredKeyIsNcryptsec;
+
+    return Column(
+      key: const Key('kijiji_onboard_import_step'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildFlagSecureBadge(),
+        const SizedBox(height: 16),
+        const Text(
+          'Import Your Account',
+          style: TextStyle(
+            fontSize: 20,
+            fontWeight: FontWeight.w800,
+            color: KijijiTokens.inkPrimary,
+          ),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Paste your encrypted ncryptsec1... backup card or private nsec1... key. Your keys stay encrypted on this phone.',
+          style: TextStyle(
+            fontSize: 13.5,
+            height: 1.45,
+            color: KijijiTokens.inkSecondary,
+          ),
+        ),
+        const SizedBox(height: 16),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: KijijiTokens.surfaceCardWhite,
+            borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+            boxShadow: KijijiTokens.cardShadow,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: TextField(
+                  key: const Key('kijiji_onboard_nostr_key_input'),
+                  controller: _nostrKeyController,
+                  obscureText: _obscureNostrKey,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  onChanged: (_) => setState(() {
+                    _importError = null;
+                  }),
+                  decoration: InputDecoration(
+                    labelText: 'Private Key (ncryptsec1... or nsec1...)',
+                    hintText: 'ncryptsec1... or nsec1...',
+                    filled: true,
+                    fillColor: KijijiTokens.surfaceEditorialTint,
+                    suffixIcon: IconButton(
+                      key: const Key('kijiji_onboard_nostr_key_visibility_btn'),
+                      tooltip: _obscureNostrKey ? 'Show key' : 'Hide key',
+                      onPressed: () => setState(
+                        () => _obscureNostrKey = !_obscureNostrKey,
+                      ),
+                      icon: KijijiStiftIcon(
+                        _obscureNostrKey ? StiftIconId.eye : StiftIconId.eyeOff,
+                        size: 19,
+                        color: KijijiTokens.inkSecondary,
+                      ),
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
+              if (isNpub) ...<Widget>[
+                const SizedBox(height: 12),
+                Container(
+                  key: const Key('kijiji_onboard_npub_warning_banner'),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.statusCautionTint,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: const Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      KijijiStiftIcon(
+                        StiftIconId.alertCircle,
+                        size: 18,
+                        color: KijijiTokens.statusCaution,
+                      ),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          "That's your public npub address — to sign in and post, paste your private nsec1... or encrypted ncryptsec1... key.",
+                          style: TextStyle(
+                            fontSize: 13,
+                            height: 1.38,
+                            fontWeight: FontWeight.w700,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (isNcryptsec) ...<Widget>[
+                const SizedBox(height: 12),
+                Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: TextField(
+                    key: const Key('kijiji_onboard_nostr_passphrase_input'),
+                    controller: _nostrPassphraseController,
+                    obscureText: _obscureNostrPassphrase,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    onChanged: (_) => setState(() {
+                      _importError = null;
+                    }),
+                    decoration: InputDecoration(
+                      labelText: 'Backup Passphrase',
+                      hintText: 'Enter passphrase to decrypt ncryptsec1...',
+                      filled: true,
+                      fillColor: KijijiTokens.surfaceEditorialTint,
+                      suffixIcon: IconButton(
+                        key: const Key(
+                          'kijiji_onboard_nostr_passphrase_visibility_btn',
+                        ),
+                        tooltip: _obscureNostrPassphrase
+                            ? 'Show passphrase'
+                            : 'Hide passphrase',
+                        onPressed: () => setState(
+                          () => _obscureNostrPassphrase =
+                              !_obscureNostrPassphrase,
+                        ),
+                        icon: KijijiStiftIcon(
+                          _obscureNostrPassphrase
+                              ? StiftIconId.eye
+                              : StiftIconId.eyeOff,
+                          size: 19,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              const Divider(height: 1, color: KijijiTokens.surfaceCappuccino),
+              Material(
+                type: MaterialType.transparency,
+                child: SwitchListTile(
+                  key: const Key('kijiji_onboard_restore_wallet_toggle'),
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Also restore 12-word Bitcoin wallet',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ),
+                  subtitle: Text(
+                    _restoreWalletMnemonic
+                        ? 'Restore your existing 12-word wallet balance & history'
+                        : 'Off — creates a fresh separated Kijiji Bitcoin wallet',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                  activeThumbColor: KijijiTokens.accentBitcoin,
+                  value: _restoreWalletMnemonic,
+                  onChanged: (bool next) => setState(() {
+                    _restoreWalletMnemonic = next;
+                    _importError = null;
+                    if (!next) {
+                      _walletMnemonicController.clear();
+                    }
+                  }),
+                ),
+              ),
+              if (_restoreWalletMnemonic) ...<Widget>[
+                const SizedBox(height: 8),
+                Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: TextField(
+                    key: const Key('kijiji_onboard_wallet_mnemonic_input'),
+                    controller: _walletMnemonicController,
+                    obscureText: _obscureWalletMnemonic,
+                    maxLines: _obscureWalletMnemonic ? 1 : 3,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    onChanged: (_) => setState(() {
+                      _importError = null;
+                    }),
+                    decoration: InputDecoration(
+                      labelText: '12 Recovery Words',
+                      hintText: 'word1 word2 ... word12',
+                      filled: true,
+                      fillColor: KijijiTokens.surfaceEditorialTint,
+                      suffixIcon: IconButton(
+                        key: const Key(
+                          'kijiji_onboard_wallet_mnemonic_visibility_btn',
+                        ),
+                        tooltip: _obscureWalletMnemonic
+                            ? 'Show words'
+                            : 'Hide words',
+                        onPressed: () => setState(
+                          () => _obscureWalletMnemonic = !_obscureWalletMnemonic,
+                        ),
+                        icon: KijijiStiftIcon(
+                          _obscureWalletMnemonic
+                              ? StiftIconId.eye
+                              : StiftIconId.eyeOff,
+                          size: 19,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              if (_importError != null && !isNpub) ...<Widget>[
+                const SizedBox(height: 12),
+                Container(
+                  key: const Key('kijiji_onboard_import_error_banner'),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.statusDangerTint,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      const KijijiStiftIcon(
+                        StiftIconId.alertCircle,
+                        size: 18,
+                        color: KijijiTokens.statusDanger,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _importError!,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        FilledButton(
+          key: const Key('kijiji_onboard_import_continue_btn'),
+          style: FilledButton.styleFrom(
+            backgroundColor: KijijiTokens.accentBitcoin,
+            foregroundColor: KijijiTokens.inkPrimary,
+            minimumSize: const Size(double.infinity, 52),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(999),
+            ),
+          ),
+          onPressed: (_isBusy || isNpub) ? null : _continueFromImportStep,
+          child: const Text(
+            'Continue to Spend PIN',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+          ),
+        ),
+        const SizedBox(height: 10),
+        TextButton(
+          key: const Key('kijiji_onboard_import_back_btn'),
+          style: TextButton.styleFrom(
+            foregroundColor: KijijiTokens.inkSecondary,
+            minimumSize: const Size(double.infinity, 48),
+          ),
+          onPressed: _isBusy
+              ? null
+              : () {
+                  _clearImportSecretControllers();
+                  setState(() {
+                    _isImportFlow = false;
+                    _restoreWalletMnemonic = false;
+                    _importError = null;
+                    _step = 0;
+                  });
+                },
+          child: const Text('Back'),
         ),
       ],
     );
@@ -649,7 +1152,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                   keyboardType: TextInputType.number,
                   autocorrect: false,
                   enableSuggestions: false,
-                  onSubmitted: (_) => _submitSpendPin(),
+                  onSubmitted: (_) => _submitSpendPin().ignore(),
                   decoration: InputDecoration(
                     labelText: 'Confirm Spend PIN',
                     filled: true,
@@ -706,9 +1209,11 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
               borderRadius: BorderRadius.circular(999),
             ),
           ),
-          onPressed: _isBusy ? null : _submitSpendPin,
+          onPressed: _isBusy ? null : () => _submitSpendPin().ignore(),
           child: Text(
-            _isBusy ? 'Creating account...' : 'Confirm Spend PIN',
+            _isBusy
+                ? (_isImportFlow ? 'Importing account...' : 'Creating account...')
+                : 'Confirm Spend PIN',
             style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
           ),
         ),
@@ -718,7 +1223,12 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
             foregroundColor: KijijiTokens.inkSecondary,
             minimumSize: const Size(double.infinity, 48),
           ),
-          onPressed: _isBusy ? null : () => setState(() => _step = 0),
+          onPressed: _isBusy
+              ? null
+              : () => setState(() {
+                    _pinError = null;
+                    _step = _isImportFlow ? _stepImportAccount : 0;
+                  }),
           child: const Text('Back'),
         ),
       ],
@@ -879,7 +1389,11 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
             minimumSize: const Size(double.infinity, 48),
           ),
           onPressed: _isBusy ? null : _enterBackupStep,
-          child: const Text('Continue to Backup Setup'),
+          child: Text(
+            _importedWalletAlreadyBackedUp
+                ? 'Continue into Kijiji'
+                : 'Continue to Backup Setup',
+          ),
         ),
       ],
     );

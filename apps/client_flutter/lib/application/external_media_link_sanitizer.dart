@@ -7,6 +7,8 @@
 ///
 /// Strictly Tier-2 pure Dart: zero Flutter UI, zero `dart:io`, zero `dart:ffi`.
 
+import 'dart:convert' show jsonDecode;
+
 import 'app_runtime_facade.dart';
 
 /// Classification of a sanitized external `https://` URL.
@@ -59,6 +61,32 @@ class ExternalMediaLinkSanitizer {
 
   static final RegExp _hashtagPattern = RegExp(
     r'(?:^|[\s(])#([a-zA-Z0-9_]{2,32})\b',
+  );
+
+  static final RegExp _nostrSigFieldPattern = RegExp(r'"sig"\s*:');
+  static final RegExp _nostrPubkeyFieldPattern = RegExp(r'"pubkey"\s*:');
+  static final RegExp _nip04CiphertextPattern = RegExp(
+    r'(?:^|\s)[A-Za-z0-9+/=]{12,}\?iv=[A-Za-z0-9+/=]{12,}(?:\s|$)',
+  );
+  static final RegExp _lightningInvoicePattern = RegExp(
+    r'^lnbc(?:[0-9]+[munp]?)?1[0-9a-z]{24,}$',
+    caseSensitive: false,
+  );
+  static final RegExp _longHexDumpPattern = RegExp(r'^[0-9a-fA-F]{80,}$');
+  static final RegExp _longBase64DumpPattern = RegExp(
+    r'^[A-Za-z0-9+/=_-]{80,}$',
+  );
+  static final RegExp _inlineHttpsUrlPattern = RegExp(
+    r'https://[^\s<>"\)\]]+',
+    caseSensitive: false,
+  );
+  static final RegExp _nip27ProfileEntityPattern = RegExp(
+    r'nostr:((?:npub1|nprofile1)[a-z0-9]{10,})',
+    caseSensitive: false,
+  );
+  static final RegExp _nip27QuoteEntityPattern = RegExp(
+    r'nostr:(?:nevent1|note1|naddr1)[a-z0-9]{10,}',
+    caseSensitive: false,
   );
 
   static const Set<String> _imageExtensions = <String>{
@@ -410,5 +438,149 @@ class ExternalMediaLinkSanitizer {
       return 'https://njump.me/$nevent';
     }
     return 'https://njump.me/${Uri.encodeComponent(cleanId)}';
+  }
+
+  /// Returns `true` when [raw] is an unreadable machine payload that should be
+  /// hidden from human International Townsquare feeds:
+  /// - Raw JSON objects/arrays (`{...}` / `[...]` successfully parsed via `jsonDecode`)
+  /// - Embedded raw Nostr event JSON (`"sig":` + `"pubkey":`)
+  /// - Legacy NIP-04 `?iv=` ciphertext
+  /// - Single-token raw `cashuA...` / `cashuB...`, `lnbc1...` BOLT11 invoice, or
+  ///   `>= 80`-char hex/base64 dumps
+  /// - Corrupted text containing `>= 3` Unicode replacement characters (`\uFFFD`)
+  ///
+  /// Preserves normal multilingual human prose (Latin, Swahili, Arabic, CJK, etc.).
+  static bool isUnreadableMachinePayload(String raw) {
+    final String trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return false;
+    }
+
+    int replacementCount = 0;
+    for (int i = 0; i < trimmed.length; i++) {
+      if (trimmed.codeUnitAt(i) == 0xFFFD) {
+        replacementCount++;
+        if (replacementCount >= 3) {
+          return true;
+        }
+      }
+    }
+
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+        (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        final Object? decoded = jsonDecode(trimmed);
+        if (decoded is Map<dynamic, dynamic> || decoded is List<dynamic>) {
+          return true;
+        }
+      } on FormatException {
+        // Not valid JSON; continue checking other machine payload signatures.
+      }
+    }
+
+    if (_nostrSigFieldPattern.hasMatch(trimmed) &&
+        _nostrPubkeyFieldPattern.hasMatch(trimmed)) {
+      return true;
+    }
+
+    if (_nip04CiphertextPattern.hasMatch(trimmed)) {
+      return true;
+    }
+
+    if (!RegExp(r'\s').hasMatch(trimmed)) {
+      if ((trimmed.startsWith('cashuA') || trimmed.startsWith('cashuB')) &&
+          trimmed.length >= 20) {
+        return true;
+      }
+      if (_lightningInvoicePattern.hasMatch(trimmed)) {
+        return true;
+      }
+      final String lower = trimmed.toLowerCase();
+      if (trimmed.length >= 80 &&
+          !lower.startsWith('https://') &&
+          !lower.startsWith('http://') &&
+          !lower.startsWith('nostr:')) {
+        if (_longHexDumpPattern.hasMatch(trimmed) ||
+            _longBase64DumpPattern.hasMatch(trimmed)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  /// Formats an International Nostr note body for clean human reading:
+  /// - Removes inline URLs already rendered in [renderedImageUrls] so image
+  ///   posts display crisp prose + photo without raw 100-char image links.
+  /// - Replaces raw NIP-27 Bech32 entities:
+  ///   - `nostr:npub1...` / `nostr:nprofile1...` -> compact `@<first9>…<last4>`
+  ///   - `nostr:nevent1...` / `nostr:note1...` / `nostr:naddr1...` -> `[Quoted post]`
+  /// - Collapses 3+ consecutive newlines to `\n\n` and trims cleanly.
+  static String formatReadablePostBody(
+    String raw, {
+    Set<String> renderedImageUrls = const <String>{},
+  }) {
+    if (raw.trim().isEmpty) {
+      return '';
+    }
+
+    String text = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+
+    if (renderedImageUrls.isNotEmpty) {
+      final Set<String> normalizedRendered = <String>{};
+      for (final String url in renderedImageUrls) {
+        final String clean = url.trim();
+        if (clean.isEmpty) continue;
+        normalizedRendered.add(clean);
+        final SanitizedExternalUrl? canonical = sanitizeUrl(
+          clean,
+          forceImageKind: true,
+        );
+        if (canonical != null) {
+          normalizedRendered.add(canonical.url);
+        }
+      }
+
+      if (normalizedRendered.isNotEmpty) {
+        text = text.replaceAllMapped(_inlineHttpsUrlPattern, (Match m) {
+          final String full = m.group(0)!;
+          final String stripped = full.replaceFirst(_trailingPunctuation, '');
+          final SanitizedExternalUrl? canonical = sanitizeUrl(
+            stripped,
+            forceImageKind: true,
+          );
+          if (normalizedRendered.contains(full) ||
+              normalizedRendered.contains(stripped) ||
+              (canonical != null &&
+                  normalizedRendered.contains(canonical.url))) {
+            return '';
+          }
+          return full;
+        });
+      }
+    }
+
+    text = text.replaceAllMapped(_nip27ProfileEntityPattern, (Match m) {
+      final String entity = (m.group(1) ?? '').toLowerCase();
+      if (entity.length > 13) {
+        return '@${entity.substring(0, 9)}…${entity.substring(entity.length - 4)}';
+      }
+      return '@$entity';
+    });
+
+    text = text.replaceAll(_nip27QuoteEntityPattern, '[Quoted post]');
+
+    final List<String> lines = text
+        .split('\n')
+        .map(
+          (String line) => line.replaceAll(RegExp(r'[ \t]{2,}'), ' ').trim(),
+        )
+        .toList(growable: false);
+
+    return lines
+        .join('\n')
+        .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+        .trim();
   }
 }

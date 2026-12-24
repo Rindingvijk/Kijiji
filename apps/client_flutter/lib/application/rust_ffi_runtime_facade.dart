@@ -1022,6 +1022,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   bool? _liveNetworkEnabledOverrideForTest;
   final Map<String, UserProfileModel> _cachedSyncedProfiles =
       <String, UserProfileModel>{};
+  final Map<String, UserProfileModel> _cachedInternationalProfiles =
+      <String, UserProfileModel>{};
   final List<CommunitySummaryModel> _cachedCommunities =
       <CommunitySummaryModel>[];
   final List<PrivateDmMessage> _cachedPrivateDms = <PrivateDmMessage>[];
@@ -1303,6 +1305,35 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @override
   int get cachedListingPhotoCount => _listingPhotoCache.count;
 
+  static const int _maxCachedInternationalProfiles = 256;
+
+  bool _isOwnProfilePubkey(String pubkey) {
+    final String cleanLower = pubkey.trim().toLowerCase();
+    if (cleanLower.isEmpty) return false;
+    return (_cachedPersonalProfile != null &&
+            _cachedPersonalProfile!.pubkey.toLowerCase() == cleanLower) ||
+        (_cachedShopProfile != null &&
+            _cachedShopProfile!.pubkey.toLowerCase() == cleanLower) ||
+        (_provisionedPubkey != null &&
+            _provisionedPubkey!.toLowerCase() == cleanLower) ||
+        (_provisionedShopPubkey != null &&
+            _provisionedShopPubkey!.toLowerCase() == cleanLower);
+  }
+
+  void _putInternationalProfileBounded(UserProfileModel profile) {
+    final String key = profile.pubkey.trim().toLowerCase();
+    if (key.isEmpty || _isOwnProfilePubkey(key)) {
+      return;
+    }
+    _cachedInternationalProfiles.remove(key);
+    while (_cachedInternationalProfiles.length >=
+        _maxCachedInternationalProfiles) {
+      _cachedInternationalProfiles
+          .remove(_cachedInternationalProfiles.keys.first);
+    }
+    _cachedInternationalProfiles[key] = profile;
+  }
+
   @visibleForTesting
   int get slice5CacheEntryCountForTest =>
       (_cachedPersonalProfile != null ? 1 : 0) +
@@ -1310,6 +1341,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       (_cachedActiveCommunity != null ? 1 : 0) +
       (_cachedActiveBlossomUrl != null ? 1 : 0) +
       _cachedSyncedProfiles.length +
+      _cachedInternationalProfiles.length +
       _cachedCommunities.length +
       _cachedPrivateDms.length +
       _followedPubkeys.length +
@@ -1378,6 +1410,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedRateDeltaBps = null;
     _cachedFallbackNotice = null;
     _cachedSyncedProfiles.clear();
+    _cachedInternationalProfiles.clear();
     _cachedCommunities.clear();
     _cachedPrivateDms.clear();
     _followedPubkeys.clear();
@@ -2599,7 +2632,14 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
-  /// Queries raw live Rust-signed `NostrEventEnvelope` JSON maps via `pca_runtime_query_townsquare_feed_json`.
+  /// Queries live Rust Townsquare events.
+  ///
+  /// For `TownsquareScope.international`, dispatches `RuntimeCommand::QueryTownsquareFeed`
+  /// (`{"command": "query_townsquare_feed", "scope": "public_international"}`) so every
+  /// International event carries scope-isolated `author_name`, `author_picture_url`, and
+  /// `author_banner_url` without leaking LocalCommunity data.
+  /// For `TownsquareScope.community`, uses `pca_runtime_query_townsquare_feed_json` with
+  /// strict LocalCommunity Blossom pinning.
   List<Map<String, dynamic>> loadLiveTownsquareEvents(TownsquareScope scope) {
     _ensureOpen();
     if (scope == TownsquareScope.dms) {
@@ -2607,6 +2647,37 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
     final String scopeWire = _scopeToWire(scope);
     final String traceId = 'dart-ffi-ts-feed-${_cmdCounter++}';
+    if (scope == TownsquareScope.international) {
+      final Map<String, dynamic> cmdResp = _lib.dispatch(
+        _handle,
+        <String, dynamic>{
+          'command': 'query_townsquare_feed',
+          'scope': scopeWire,
+        },
+        traceId,
+      );
+      if (cmdResp['status'] == 'ok') {
+        final Map<String, dynamic>? dto = _tryDecodeJsonMap(cmdResp['message']);
+        final dynamic rawEvents = dto?['events'];
+        if (rawEvents is List<dynamic>) {
+          return rawEvents
+              .whereType<Map<dynamic, dynamic>>()
+              .map((Map<dynamic, dynamic> e) => Map<String, dynamic>.from(e))
+              .toList(growable: false);
+        }
+      } else {
+        // SEC-S24R2-01: Never bypass Rust auth/lock gate via legacy C-ABI fallback.
+        final ({
+          String code,
+          String message,
+          String? traceId,
+          String? pendingConfirmTargetSha256,
+        }) err = _extractError(cmdResp);
+        if (err.code == 'KEYSTORE_UNAVAILABLE') {
+          return const <Map<String, dynamic>>[];
+        }
+      }
+    }
     final Map<String, dynamic> resp =
         _lib.queryTownsquareFeed(_handle, scopeWire, traceId);
     if (resp['status'] != 'ok') {
@@ -2625,6 +2696,51 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     return events
         .map((dynamic e) => Map<String, dynamic>.from(e as Map<dynamic, dynamic>))
         .toList(growable: false);
+  }
+
+  /// Test-only raw dispatch helper for `RuntimeCommand::QueryTownsquareFeed`.
+  @visibleForTesting
+  Map<String, dynamic> queryTownsquareFeedRawForTest(
+    String scopeWire, {
+    String? traceId,
+  }) {
+    _ensureOpen();
+    _guardNoNul(scopeWire, 'scopeWire');
+    final String effectiveTraceId =
+        traceId ?? 'dart-ffi-ts-cmd-raw-${_cmdCounter++}';
+    _guardNoNul(effectiveTraceId, 'traceId');
+    return _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'query_townsquare_feed',
+        'scope': scopeWire,
+      },
+      effectiveTraceId,
+    );
+  }
+
+  /// Test-only raw dispatch helper for `RuntimeCommand::QueryProfileByPubkey`.
+  @visibleForTesting
+  Map<String, dynamic> queryProfileByPubkeyRawForTest(
+    String pubkey, {
+    String? scope,
+    String? traceId,
+  }) {
+    _ensureOpen();
+    _guardNoNul(pubkey, 'pubkey');
+    if (scope != null) _guardNoNul(scope, 'scope');
+    final String effectiveTraceId =
+        traceId ?? 'dart-ffi-prof-pk-raw-${_cmdCounter++}';
+    _guardNoNul(effectiveTraceId, 'traceId');
+    return _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'query_profile_by_pubkey',
+        'pubkey': pubkey,
+        'scope': scope,
+      },
+      effectiveTraceId,
+    );
   }
 
   static bool _isDisplayableTownsquareEvent(Map<String, dynamic> env) {
@@ -2780,16 +2896,86 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
     final String shortKey =
         pubkey.length >= 8 ? '${pubkey.substring(0, 8)}…' : 'Member';
+    final Set<String> blockedHosts =
+        isInternational ? privateCommunityHosts : const <String>{};
+    final String? envAuthorName = _nonEmptyString(env['author_name']);
+    final String? envAuthorPictureRaw =
+        _nonEmptyString(env['author_picture_url']) ??
+            _nonEmptyString(env['author_picture']);
+    final String? envAuthorBannerRaw =
+        _nonEmptyString(env['author_banner_url']) ??
+            _nonEmptyString(env['author_banner']);
+    final String? envAuthorPictureSanitized = envAuthorPictureRaw == null
+        ? null
+        : (isInternational
+            ? ExternalMediaLinkSanitizer.sanitizeUrl(
+                envAuthorPictureRaw,
+                forceImageKind: true,
+                blockedHosts: blockedHosts,
+              )?.url
+            : AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+                envAuthorPictureRaw,
+                allowedBlossomOriginUrl: pinnedBlossomOrigin,
+              ));
+    final String? envAuthorBannerSanitized = envAuthorBannerRaw == null
+        ? null
+        : (isInternational
+            ? ExternalMediaLinkSanitizer.sanitizeUrl(
+                envAuthorBannerRaw,
+                forceImageKind: true,
+                blockedHosts: blockedHosts,
+              )?.url
+            : AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+                envAuthorBannerRaw,
+                allowedBlossomOriginUrl: pinnedBlossomOrigin,
+              ));
+    if (isInternational &&
+        pubkey.isNotEmpty &&
+        !_isOwnProfilePubkey(pubkey) &&
+        (envAuthorName != null ||
+            envAuthorPictureSanitized != null ||
+            envAuthorBannerSanitized != null)) {
+      final String pkLower = pubkey.toLowerCase();
+      final UserProfileModel? existingIntl =
+          _cachedInternationalProfiles[pkLower];
+      if (existingIntl == null) {
+        _putInternationalProfileBounded(
+          UserProfileModel(
+            pubkey: pubkey,
+            isShopProfile: false,
+            displayName: envAuthorName ?? 'Member $shortKey',
+            pictureUrl: envAuthorPictureSanitized,
+            bannerUrl: envAuthorBannerSanitized,
+            roleBadge: 'Nostr Member',
+            isFollowing: _followedPubkeys.contains(pubkey),
+          ),
+        );
+      } else {
+        _putInternationalProfileBounded(
+          existingIntl.copyWith(
+            displayName: envAuthorName ?? existingIntl.displayName,
+            pictureUrl: envAuthorPictureSanitized ?? existingIntl.pictureUrl,
+            bannerUrl: envAuthorBannerSanitized ?? existingIntl.bannerUrl,
+            isFollowing: _followedPubkeys.contains(pubkey),
+          ),
+        );
+      }
+    }
+    final UserProfileModel? intlProfile = isInternational
+        ? _cachedInternationalProfiles[pubkey.toLowerCase()]
+        : null;
     String resolvedAuthorName;
     String? resolvedAuthorPictureUrl;
-    if (_cachedShopProfile != null &&
+    if (!isInternational &&
+        _cachedShopProfile != null &&
         _cachedShopProfile!.pubkey.isNotEmpty &&
         _cachedShopProfile!.pubkey == pubkey &&
         _cachedShopProfile!.displayName.trim().isNotEmpty) {
       resolvedAuthorName = _cachedShopProfile!.displayName;
       resolvedAuthorPictureUrl = _cachedShopProfile!.pictureUrl;
       isShopSlot = true;
-    } else if (_provisionedShopPubkey != null &&
+    } else if (!isInternational &&
+        _provisionedShopPubkey != null &&
         _provisionedShopPubkey!.isNotEmpty &&
         _provisionedShopPubkey == pubkey) {
       resolvedAuthorName = _cachedShopProfile?.displayName.trim().isNotEmpty == true
@@ -2802,18 +2988,43 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _cachedPersonalProfile!.pubkey == pubkey &&
         _cachedPersonalProfile!.displayName.trim().isNotEmpty) {
       resolvedAuthorName = _cachedPersonalProfile!.displayName;
-      resolvedAuthorPictureUrl = _cachedPersonalProfile!.pictureUrl;
-    } else if (_cachedSyncedProfiles[pubkey] != null &&
+      resolvedAuthorPictureUrl = isInternational
+          ? (envAuthorPictureSanitized ??
+              intlProfile?.pictureUrl ??
+              ExternalMediaLinkSanitizer.sanitizeUrl(
+                _cachedPersonalProfile!.pictureUrl,
+                forceImageKind: true,
+                blockedHosts: blockedHosts,
+              )?.url)
+          : _cachedPersonalProfile!.pictureUrl;
+    } else if (isInternational &&
+        intlProfile != null &&
+        intlProfile.displayName.trim().isNotEmpty) {
+      resolvedAuthorName = intlProfile.displayName;
+      resolvedAuthorPictureUrl =
+          envAuthorPictureSanitized ?? intlProfile.pictureUrl;
+    } else if (!isInternational &&
+        _cachedSyncedProfiles[pubkey] != null &&
         _cachedSyncedProfiles[pubkey]!.displayName.trim().isNotEmpty) {
       resolvedAuthorName = _cachedSyncedProfiles[pubkey]!.displayName;
-      resolvedAuthorPictureUrl = _cachedSyncedProfiles[pubkey]!.pictureUrl;
+      resolvedAuthorPictureUrl =
+          _cachedSyncedProfiles[pubkey]!.pictureUrl ?? envAuthorPictureSanitized;
       if (_cachedSyncedProfiles[pubkey]!.isShopProfile) {
         isShopSlot = true;
       }
+    } else if (envAuthorName != null) {
+      resolvedAuthorName = envAuthorName;
+      resolvedAuthorPictureUrl = envAuthorPictureSanitized ??
+          (isInternational
+              ? intlProfile?.pictureUrl
+              : _cachedSyncedProfiles[pubkey]?.pictureUrl);
     } else {
       resolvedAuthorName =
           isDiscount ? 'Verified Shop ($shortKey)' : 'Member $shortKey';
-      resolvedAuthorPictureUrl = _cachedSyncedProfiles[pubkey]?.pictureUrl;
+      resolvedAuthorPictureUrl = envAuthorPictureSanitized ??
+          (isInternational
+              ? intlProfile?.pictureUrl
+              : _cachedSyncedProfiles[pubkey]?.pictureUrl);
     }
     final String initials = _deriveInitials(resolvedAuthorName, pubkey);
     final bool isOwnPost = pubkey.isNotEmpty &&
@@ -2859,8 +3070,6 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         eventMeta = parts.join(' · ');
       }
     }
-    final Set<String> blockedHosts =
-        isInternational ? privateCommunityHosts : const <String>{};
     final List<String> externalMediaUrls = isInternational
         ? List<String>.unmodifiable(<String>{
             ...ExternalMediaLinkSanitizer.extractSanitizedUrls(
@@ -3169,6 +3378,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String body = (map['body'] ?? map['content'] ?? '').toString();
     final UserProfileModel? known = pubkey.isNotEmpty
         ? (_cachedSyncedProfiles[pubkey] ??
+            _cachedInternationalProfiles[pubkey] ??
             (_cachedPersonalProfile?.pubkey == pubkey
                 ? _cachedPersonalProfile
                 : (_cachedShopProfile?.pubkey == pubkey
@@ -3442,6 +3652,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
     if (_cachedPersonalProfile == null &&
         _cachedSyncedProfiles.isEmpty &&
+        _cachedInternationalProfiles.isEmpty &&
         !_disposed &&
         _handle != nullptr) {
       try {
@@ -3465,7 +3676,11 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               !_cachedHiddenPostIds.contains(p.id) &&
               (p.authorPubkey == null ||
                   !_cachedMutedPubkeys
-                      .contains(p.authorPubkey!.trim().toLowerCase())),
+                      .contains(p.authorPubkey!.trim().toLowerCase())) &&
+              (scope != TownsquareScope.international ||
+                  !ExternalMediaLinkSanitizer.isUnreadableMachinePayload(
+                    p.body,
+                  )),
         )
         .toList();
     if (isLiveCommunityMode) {
@@ -6124,10 +6339,18 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     Map<String, dynamic> map, {
     required bool isShopFallback,
     bool isOwnProfile = true,
+    bool isInternational = false,
   }) {
     final bool liveMode =
         _liveNetworkEnabledOverrideForTest == true ||
         _cachedLiveNetworkEnabled == true;
+    final bool effectiveInternational = isInternational ||
+        (map['is_international'] as bool?) == true ||
+        (map['scope'] ?? '')
+            .toString()
+            .trim()
+            .toLowerCase()
+            .contains('international');
     final String slot = (map['slot'] ?? '').toString().toLowerCase();
     final bool isShop = (map['is_shop_profile'] as bool?) ??
         (slot.isNotEmpty ? slot == 'shop' : isShopFallback);
@@ -6167,15 +6390,28 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String? rawBanner =
         _nonEmptyString(map['banner_url']) ?? _nonEmptyString(map['banner']);
     final String? allowedBlossomOrigin = _cachedActiveBlossomUrl?.trim();
-    final String? remotePicUrl = AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
-      rawPic,
-      allowedBlossomOriginUrl: allowedBlossomOrigin,
-    );
-    final String? remoteBannerUrl =
-        AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
-      rawBanner,
-      allowedBlossomOriginUrl: allowedBlossomOrigin,
-    );
+    final Set<String> blockedHosts =
+        effectiveInternational ? privateCommunityHosts : const <String>{};
+    final String? remotePicUrl = effectiveInternational
+        ? ExternalMediaLinkSanitizer.sanitizeUrl(
+            rawPic,
+            forceImageKind: true,
+            blockedHosts: blockedHosts,
+          )?.url
+        : AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            rawPic,
+            allowedBlossomOriginUrl: allowedBlossomOrigin,
+          );
+    final String? remoteBannerUrl = effectiveInternational
+        ? ExternalMediaLinkSanitizer.sanitizeUrl(
+            rawBanner,
+            forceImageKind: true,
+            blockedHosts: blockedHosts,
+          )?.url
+        : AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            rawBanner,
+            allowedBlossomOriginUrl: allowedBlossomOrigin,
+          );
     final String? safeAssetPic =
         (rawPic != null && rawPic.startsWith('assets/')) ? rawPic : null;
     final String? safeAssetBanner =
@@ -6220,7 +6456,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       neighborhoodLabel: _nonEmptyString(map['neighborhood_label']) ??
           _nonEmptyString(map['neighborhood']),
       roleBadge: _nonEmptyString(map['role_badge']) ??
-          (isShop ? 'Verified Merchant' : 'Community Member'),
+          (isShop
+              ? 'Verified Merchant'
+              : (effectiveInternational ? 'Nostr Member' : 'Community Member')),
       linkedShopPubkey: _nonEmptyString(map['linked_shop_pubkey']),
       linkedOwnerPubkey: _nonEmptyString(map['linked_owner_pubkey']),
       payoutTargetChangedRecently: payoutChanged,
@@ -6520,18 +6758,55 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
     final List<dynamic>? rawSyncedProfiles =
         (resp['synced_profiles'] ?? resp['known_profiles']) as List<dynamic>?;
-    if (rawSyncedProfiles != null) {
-      _cachedSyncedProfiles.clear();
-      for (final dynamic rawP in rawSyncedProfiles) {
-        final Map<String, dynamic>? pm = _tryDecodeJsonMap(rawP);
-        if (pm != null) {
-          final UserProfileModel parsed = _parseProfileMap(
-            pm,
-            isShopFallback: false,
-            isOwnProfile: false,
-          );
-          if (parsed.pubkey.isNotEmpty) {
-            _cachedSyncedProfiles[parsed.pubkey] = parsed;
+    final List<dynamic>? rawIntlProfiles =
+        (resp['international_profiles'] ??
+            resp['public_international_profiles']) as List<dynamic>?;
+    if (rawSyncedProfiles != null || rawIntlProfiles != null) {
+      if (rawSyncedProfiles != null) {
+        _cachedSyncedProfiles.clear();
+      }
+      if (rawIntlProfiles != null) {
+        _cachedInternationalProfiles.clear();
+      }
+      if (rawSyncedProfiles != null) {
+        for (final dynamic rawP in rawSyncedProfiles) {
+          final Map<String, dynamic>? pm = _tryDecodeJsonMap(rawP);
+          if (pm != null) {
+            final bool isIntl = (pm['is_international'] as bool?) == true ||
+                (pm['scope'] ?? '')
+                    .toString()
+                    .trim()
+                    .toLowerCase()
+                    .contains('international');
+            final UserProfileModel parsed = _parseProfileMap(
+              pm,
+              isShopFallback: false,
+              isOwnProfile: false,
+              isInternational: isIntl,
+            );
+            if (parsed.pubkey.isNotEmpty) {
+              if (isIntl) {
+                _putInternationalProfileBounded(parsed);
+              } else {
+                _cachedSyncedProfiles[parsed.pubkey] = parsed;
+              }
+            }
+          }
+        }
+      }
+      if (rawIntlProfiles != null) {
+        for (final dynamic rawP in rawIntlProfiles) {
+          final Map<String, dynamic>? pm = _tryDecodeJsonMap(rawP);
+          if (pm != null) {
+            final UserProfileModel parsed = _parseProfileMap(
+              pm,
+              isShopFallback: false,
+              isOwnProfile: false,
+              isInternational: true,
+            );
+            if (parsed.pubkey.isNotEmpty) {
+              _putInternationalProfileBounded(parsed);
+            }
           }
         }
       }
@@ -6582,14 +6857,121 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     return _contentDelegate.loadOwnProfile(isShop: isShop);
   }
 
+  /// Queries Rust `RuntimeCommand::QueryProfileByPubkey` directly over FFI.
+  ///
+  /// When `found == true && is_international == true`, caches the sanitized profile
+  /// in `_cachedInternationalProfiles[pk]` so `isInternationalProfile(pk)` returns `true`.
+  /// When `found == true && is_international == false`, preserves strict LocalCommunity
+  /// Blossom pinning in `_cachedSyncedProfiles[pk]`.
+  UserProfileModel? queryProfileByPubkeyFromRust(
+    String pubkey, {
+    TownsquareScope? scope,
+  }) {
+    if (_disposed || _disposing || _handle == nullptr) return null;
+    final String clean = pubkey.trim().toLowerCase();
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(clean)) {
+      return null;
+    }
+    final String? scopeWire = scope == null || scope == TownsquareScope.dms
+        ? null
+        : _scopeToWire(scope);
+    final String traceId = 'dart-ffi-prof-pk-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'query_profile_by_pubkey',
+        'pubkey': clean,
+        'scope': scopeWire,
+      },
+      traceId,
+    );
+    if (resp['status'] != 'ok') {
+      return null;
+    }
+    final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+    if (dto == null || dto['found'] != true) {
+      return null;
+    }
+    final Map<String, dynamic>? pm = _tryDecodeJsonMap(dto['profile']);
+    if (pm == null) {
+      return null;
+    }
+    final bool isIntl = (pm['is_international'] as bool?) == true;
+    final UserProfileModel parsed = _parseProfileMap(
+      pm,
+      isShopFallback: false,
+      isOwnProfile: false,
+      isInternational: isIntl,
+    );
+    if (parsed.pubkey.isEmpty) {
+      return null;
+    }
+    if (isIntl) {
+      _putInternationalProfileBounded(parsed);
+    } else {
+      _cachedSyncedProfiles[parsed.pubkey] = parsed;
+    }
+    return parsed.copyWith(
+      isFollowing: _followedPubkeys.contains(parsed.pubkey),
+    );
+  }
+
   @override
   UserProfileModel? loadPublicProfile(String pubkey) {
     final String clean = pubkey.trim();
     if (clean.isEmpty) return null;
+    final String cleanLower = clean.toLowerCase();
+    // Check own & local community profiles first so LocalCommunity stays strictly Blossom-pinned.
+    if (_cachedPersonalProfile != null &&
+        _cachedPersonalProfile!.pubkey.toLowerCase() == cleanLower) {
+      return _cachedPersonalProfile!;
+    }
+    if (_cachedShopProfile != null &&
+        _cachedShopProfile!.pubkey.toLowerCase() == cleanLower) {
+      return _cachedShopProfile!;
+    }
+    final UserProfileModel? localSynced =
+        _cachedSyncedProfiles[clean] ?? _cachedSyncedProfiles[cleanLower];
+    if (localSynced != null) {
+      return localSynced.copyWith(
+        isFollowing: _followedPubkeys.contains(localSynced.pubkey),
+      );
+    }
+    // Live Rust FFI lookup via `query_profile_by_pubkey` (resolves LocalCommunity + isolated International `kind: 0` with full bio/avatar/banner/lud16/nip05/website).
+    final UserProfileModel? fromRust = queryProfileByPubkeyFromRust(cleanLower);
+    if (fromRust != null) {
+      return fromRust;
+    }
+    final UserProfileModel? cachedIntl =
+        _cachedInternationalProfiles[clean] ??
+            _cachedInternationalProfiles[cleanLower];
+    if (cachedIntl != null) {
+      return cachedIntl.copyWith(
+        isFollowing: _followedPubkeys.contains(cachedIntl.pubkey),
+      );
+    }
     for (final UserProfileModel p in loadKnownProfiles()) {
-      if (p.pubkey == clean) return p;
+      if (p.pubkey.toLowerCase() == cleanLower) return p;
     }
     return null;
+  }
+
+  @override
+  bool isInternationalProfile(String pubkey) {
+    final String clean = pubkey.trim();
+    if (clean.isEmpty) return false;
+    final String cleanLower = clean.toLowerCase();
+    // CR-R2-01 / SEC-S24R2-03: Own Personal/Shop & LocalCommunity pubkeys NEVER classify as International.
+    if (_isOwnProfilePubkey(cleanLower)) {
+      return false;
+    }
+    final bool inLocal = _cachedSyncedProfiles.containsKey(clean) ||
+        _cachedSyncedProfiles.containsKey(cleanLower);
+    if (inLocal) {
+      return false;
+    }
+    return _cachedInternationalProfiles.containsKey(clean) ||
+        _cachedInternationalProfiles.containsKey(cleanLower);
   }
 
   @override
@@ -6633,6 +7015,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         );
       }
     }
+    // CR-R2-01 / SEC-S24R2-03: Never mix untrusted International profiles into LocalCommunity member/DM/group pickers.
     for (final UserProfileModel p in _cachedSyncedProfiles.values) {
       if (p.pubkey.isNotEmpty) {
         byPubkey[p.pubkey] = p.copyWith(
@@ -7760,6 +8143,229 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       message: err.message,
       traceId: err.traceId ?? traceId,
     );
+  }
+
+  /// Builds `import_sovereign_account` JSON UTF-8 bytes directly via a wipeable
+  /// [BytesBuilder] so no combined immutable Dart JSON `String` holds all 4 Tier-1
+  /// secrets simultaneously (`SEC-S24R2-05`).
+  static Uint8List _buildImportSovereignAccountUtf8Bytes({
+    required String spendPin,
+    required String nostrKey,
+    String? nostrPassphrase,
+    String? walletMnemonic,
+  }) {
+    final BytesBuilder builder = BytesBuilder(copy: false);
+    final List<Uint8List> transientChunks = <Uint8List>[];
+
+    void appendAscii(String ascii) {
+      final Uint8List chunk = Uint8List.fromList(ascii.codeUnits);
+      transientChunks.add(chunk);
+      builder.add(chunk);
+    }
+
+    void appendJsonEscapedUtf8(String? value) {
+      if (value == null) {
+        appendAscii('null');
+        return;
+      }
+      final Uint8List raw = Uint8List.fromList(utf8.encode(value));
+      try {
+        int escapedLen = 0;
+        for (int i = 0; i < raw.length; i++) {
+          final int b = raw[i];
+          if (b == 0x22 ||
+              b == 0x5C ||
+              b == 0x08 ||
+              b == 0x0C ||
+              b == 0x0A ||
+              b == 0x0D ||
+              b == 0x09) {
+            escapedLen += 2;
+          } else if (b < 0x20) {
+            escapedLen += 6;
+          } else {
+            escapedLen += 1;
+          }
+        }
+        final Uint8List escaped = Uint8List(escapedLen + 2);
+        int pos = 0;
+        escaped[pos++] = 0x22; // '"'
+        for (int i = 0; i < raw.length; i++) {
+          final int b = raw[i];
+          if (b == 0x22) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x22;
+          } else if (b == 0x5C) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x5C;
+          } else if (b == 0x08) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x62;
+          } else if (b == 0x0C) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x66;
+          } else if (b == 0x0A) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x6E;
+          } else if (b == 0x0D) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x72;
+          } else if (b == 0x09) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x74;
+          } else if (b < 0x20) {
+            escaped[pos++] = 0x5C;
+            escaped[pos++] = 0x75;
+            escaped[pos++] = 0x30;
+            escaped[pos++] = 0x30;
+            escaped[pos++] = _hexAsciiLower[(b >> 4) & 0x0F];
+            escaped[pos++] = _hexAsciiLower[b & 0x0F];
+          } else {
+            escaped[pos++] = b;
+          }
+        }
+        escaped[pos++] = 0x22; // '"'
+        transientChunks.add(escaped);
+        builder.add(escaped);
+      } finally {
+        AppRuntimeFacade.zeroizeByteBuffer(raw);
+      }
+    }
+
+    try {
+      appendAscii('{"command":"import_sovereign_account","spend_pin":');
+      appendJsonEscapedUtf8(spendPin);
+      appendAscii(',"nostr_key":');
+      appendJsonEscapedUtf8(nostrKey);
+      appendAscii(',"nostr_passphrase":');
+      appendJsonEscapedUtf8(nostrPassphrase);
+      appendAscii(',"wallet_mnemonic":');
+      appendJsonEscapedUtf8(walletMnemonic);
+      appendAscii('}');
+      return builder.takeBytes();
+    } finally {
+      for (final Uint8List chunk in transientChunks) {
+        AppRuntimeFacade.zeroizeByteBuffer(chunk);
+      }
+      transientChunks.clear();
+    }
+  }
+
+  @override
+  Future<WalletOperationResult> importSovereignAccount({
+    required String spendPin,
+    required String nostrKey,
+    String? nostrPassphrase,
+    String? walletMnemonic,
+  }) async {
+    final String traceId = 'dart-ffi-sov-import-${_cmdCounter++}';
+    if (isWebSurface) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Account keys are stored only on your phone.',
+        traceId: traceId,
+      );
+    }
+    if (!isValidSpendPinFormat(spendPin)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Choose a Spend PIN between 4 and 12 digits.',
+        traceId: traceId,
+      );
+    }
+    final String cleanKey = nostrKey.trim();
+    final String? cleanPass =
+        (nostrPassphrase != null && nostrPassphrase.isNotEmpty)
+            ? nostrPassphrase
+            : null;
+    final String? cleanMnemonic =
+        (walletMnemonic != null && walletMnemonic.trim().isNotEmpty)
+            ? walletMnemonic.trim().split(RegExp(r'\s+')).join(' ')
+            : null;
+    // CR-R2-03: Never throw uncaught ArgumentError on pasted NUL control bytes; fail closed cleanly.
+    if (spendPin.contains('\u0000') ||
+        cleanKey.contains('\u0000') ||
+        (cleanPass != null && cleanPass.contains('\u0000')) ||
+        (cleanMnemonic != null && cleanMnemonic.contains('\u0000'))) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Invalid control character in key input',
+        traceId: traceId,
+      );
+    }
+
+    Uint8List? cmdUtf8;
+    try {
+      cmdUtf8 = _buildImportSovereignAccountUtf8Bytes(
+        spendPin: spendPin,
+        nostrKey: cleanKey,
+        nostrPassphrase: cleanPass,
+        walletMnemonic: cleanMnemonic,
+      );
+      final Map<String, dynamic> resp =
+          await _dispatchAsyncUtf8Bytes(cmdUtf8, traceId);
+      if (resp['status'] == 'ok') {
+        final Map<String, dynamic>? payload = _tryDecodeJsonMap(resp['message']);
+        final String? pubkeyHex = _nonEmptyString(payload?['pubkey_hex']) ??
+            _nonEmptyString(payload?['pubkey']) ??
+            (resp['message'] is String &&
+                    !(resp['message'] as String).trim().startsWith('{')
+                ? _nonEmptyString(resp['message'])
+                : null);
+        if (pubkeyHex != null) {
+          _provisionedPubkey = pubkeyHex;
+        }
+        if (!_disposing && !_disposed) {
+          try {
+            _hydrateOrSeedPublicRelaysFromRust();
+            _refreshProfileStateFromRust();
+            _queryRawWalletSnapshot();
+          } on StateError {
+            // Ignore if disposed concurrently.
+          }
+        }
+        final String walletState =
+            (payload?['wallet_backup_state'] ?? '')
+                .toString()
+                .trim()
+                .toUpperCase();
+        final bool restoredWallet = walletState == 'ACTIVE' ||
+            walletState == 'BACKED_UP_UNLOCKED' ||
+            (walletState != 'LOCKED_UNBACKED' && cleanMnemonic != null);
+        return WalletOperationResult(
+          success: true,
+          invoiceOrReceipt: pubkeyHex,
+          message: restoredWallet
+              ? 'Account and 12-word Bitcoin wallet restored cleanly.'
+              : 'Account imported cleanly.',
+          traceId: traceId,
+        );
+      }
+      final ({
+        String code,
+        String message,
+        String? traceId,
+        String? pendingConfirmTargetSha256,
+      }) err = _extractError(resp);
+      return WalletOperationResult(
+        success: false,
+        errorCode: err.code,
+        message: err.message,
+        traceId: err.traceId ?? traceId,
+      );
+    } on Object {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Unable to import your account right now. Please try again.',
+        traceId: traceId,
+      );
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
+    }
   }
 
   Future<Map<String, dynamic>> _dispatchAsyncUtf8Bytes(

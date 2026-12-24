@@ -797,7 +797,7 @@ void main() {
         await tester.tap(find.byKey(const Key('public_profile_close_btn')));
         await tester.pumpAndSettle();
 
-        // Negative SEC-B1-02 test: Townsquare International feed suppresses unpinned author avatars (zero Image.network)!
+        // Negative SEC-B1-02 / SEC-S106-01 test: Townsquare International suppresses external author avatars when `showInternationalImages == false` AND always blocks private community hosts even when `true`!
         await tester.pumpWidget(
           MaterialApp(
             theme: buildKijijiTheme(),
@@ -807,6 +807,8 @@ void main() {
                 filter: TownsquareFilter.all,
                 language: AppLanguage.en,
                 activeBlossomOriginUrl: peerFacade.activeBlossomOriginUrl,
+                showInternationalImages: false,
+                privateCommunityHosts: peerFacade.privateCommunityHosts,
                 posts: const <TownsquarePostItem>[
                   TownsquarePostItem(
                     id: 'intl_tracker_1',

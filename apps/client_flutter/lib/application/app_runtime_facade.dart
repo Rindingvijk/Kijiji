@@ -479,6 +479,40 @@ abstract class AppRuntimeFacade {
     );
   }
 
+  /// Resolves a display image URL (`pictureUrl`, `bannerUrl`, `authorPictureUrl`)
+  /// respecting scope & privacy invariants (`SEC-B1-02`, `SEC-S106-01`, `NEG-01`):
+  /// - For `LocalCommunity` (`isInternational == false`): strictly enforces
+  ///   [sanitizePinnedBlossomImageUrl] against [allowedBlossomOriginUrl].
+  /// - For `International` (`isInternational == true`):
+  ///   - Returns `null` when [showInternationalImages] is `false` (zero external fetches).
+  ///   - Validates `https://` public FQDN & blocks [privateCommunityHosts] via
+  ///     [ExternalMediaLinkSanitizer.sanitizeUrl] (`forceImageKind: true`) when `true`.
+  static String? resolveDisplayImageUrl(
+    String? rawUrl, {
+    required bool isInternational,
+    required bool showInternationalImages,
+    required String? allowedBlossomOriginUrl,
+    Set<String> privateCommunityHosts = const <String>{},
+  }) {
+    if (rawUrl == null || rawUrl.trim().isEmpty) {
+      return null;
+    }
+    if (isInternational) {
+      if (!showInternationalImages) {
+        return null;
+      }
+      return ExternalMediaLinkSanitizer.sanitizeUrl(
+        rawUrl,
+        forceImageKind: true,
+        blockedHosts: privateCommunityHosts,
+      )?.url;
+    }
+    return sanitizePinnedBlossomImageUrl(
+      rawUrl,
+      allowedBlossomOriginUrl: allowedBlossomOriginUrl,
+    );
+  }
+
   /// Returns `true` when [profile] represents a Verified Merchant / Shop or a
   /// Community Steward (`Owner` / `BoardAdmin` / `Moderator`), enforcing the
   /// `Tourist` direct-message recipient allowlist (`ADR-0006` §10.4, `SEC-T4-03`).
@@ -1337,8 +1371,15 @@ abstract class AppRuntimeFacade {
   void dispose();
 
   /// Slice M2.2 Sovereign Account Provisioning (user-chosen `4..=12` digit Spend PIN, `0` defaults),
+  /// Existing Account Import (`ncryptsec1...` / `nsec1...` + optional 12-word Bitcoin wallet restore),
   /// Live NIP-11 / Relay Sync / Outbox / Blossom Media & Graceful Drain (`ARCH-M2S2-001` §2).
   WalletOperationResult provisionSovereignAccount(String spendPin);
+  Future<WalletOperationResult> importSovereignAccount({
+    required String spendPin,
+    required String nostrKey,
+    String? nostrPassphrase,
+    String? walletMnemonic,
+  });
   Future<Nip11CommunityPreviewDto> fetchCommunityNip11Preview(String relayUrl);
   Future<JoinCommunityLiveResultDto> joinCommunityLive({
     required String relayUrl,
@@ -1367,6 +1408,11 @@ abstract class AppRuntimeFacade {
   /// Relays, Private NIP-17 DMs, Wallet Contacts & Confidential Reports.
   UserProfileModel loadOwnProfile({required bool isShop});
   UserProfileModel? loadPublicProfile(String pubkey);
+
+  /// Returns `true` when [pubkey] is known strictly from Public International
+  /// Nostr relays rather than the private LocalCommunity profile set.
+  /// Defaults to `false` so all LocalCommunity profiles remain strictly Blossom-pinned.
+  bool isInternationalProfile(String pubkey) => false;
   UserProfileModel? findProfileByLud16OrName(String query);
   UserProfileModel? loadVerifiedLinkedProfile(UserProfileModel profile);
   List<UserProfileModel> loadKnownProfiles();
@@ -7841,12 +7887,47 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   UserProfileModel? loadPublicProfile(String pubkey) {
     final String clean = pubkey.trim();
     if (clean.isEmpty) return null;
+    final UserProfileModel? intlProfile = _internationalProfilesByPubkey[clean];
     for (final UserProfileModel p in loadKnownProfiles()) {
       if (p.pubkey == clean) {
         return p;
       }
     }
+    if (intlProfile != null) {
+      return intlProfile.copyWith(
+        isFollowing: _followedPubkeys.contains(intlProfile.pubkey),
+      );
+    }
     return null;
+  }
+
+  final Map<String, UserProfileModel> _internationalProfilesByPubkey =
+      <String, UserProfileModel>{};
+
+  @override
+  bool isInternationalProfile(String pubkey) {
+    final String clean = pubkey.trim();
+    if (clean.isEmpty) return false;
+    final String cleanLower = clean.toLowerCase();
+    // CR-R2-01 / SEC-S24R2-03: Own Personal/Shop & LocalCommunity profiles NEVER classify as International.
+    if (_personalProfile.pubkey.toLowerCase() == cleanLower ||
+        _shopProfile.pubkey.toLowerCase() == cleanLower) {
+      return false;
+    }
+    for (final UserProfileModel p in loadKnownProfiles()) {
+      if (p.pubkey.toLowerCase() == cleanLower) {
+        return false;
+      }
+    }
+    return _internationalProfilesByPubkey.containsKey(clean) ||
+        _internationalProfilesByPubkey.containsKey(cleanLower);
+  }
+
+  void registerInternationalProfileForTest(UserProfileModel profile) {
+    final String clean = profile.pubkey.trim();
+    if (clean.isNotEmpty) {
+      _internationalProfilesByPubkey[clean] = profile;
+    }
   }
 
   @override
@@ -8915,6 +8996,8 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
 
   int syncCallCount = 0;
   int flushOutboxCallCount = 0;
+  int importAccountCallCount = 0;
+  bool lastImportRestoredWallet = false;
   bool disposedAndDrained = false;
 
   bool get isAccountProvisioned => _accountProvisioned;
@@ -8959,6 +9042,129 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       success: true,
       invoiceOrReceipt: defaultPersonalPubkey,
       message: 'Account created cleanly.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  Future<WalletOperationResult> importSovereignAccount({
+    required String spendPin,
+    required String nostrKey,
+    String? nostrPassphrase,
+    String? walletMnemonic,
+  }) async {
+    final String traceId = _nextTrace('import-account');
+    if (isWebSurface) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Account keys are stored only on your phone.',
+        traceId: traceId,
+      );
+    }
+    if (!isValidSpendPinFormat(spendPin)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Choose a Spend PIN between 4 and 12 digits.',
+        traceId: traceId,
+      );
+    }
+    if (_accountProvisioned) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Account already exists on this device.',
+        traceId: traceId,
+      );
+    }
+    final String cleanKey = nostrKey.trim();
+    final String lowerKey = cleanKey.toLowerCase();
+    if (spendPin.contains('\u0000') ||
+        cleanKey.contains('\u0000') ||
+        (nostrPassphrase != null && nostrPassphrase.contains('\u0000')) ||
+        (walletMnemonic != null && walletMnemonic.contains('\u0000'))) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Invalid control character in key input',
+        traceId: traceId,
+      );
+    }
+    if (cleanKey.isEmpty) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'INVALID_NOSTR_KEY',
+        message:
+            'Paste your private nsec1... or encrypted ncryptsec1... key to continue.',
+        traceId: traceId,
+      );
+    }
+    if (lowerKey.startsWith('npub1')) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'INVALID_NOSTR_KEY',
+        message:
+            "That's your public npub address — to sign in and post, paste your private nsec1... or encrypted ncryptsec1... key.",
+        traceId: traceId,
+      );
+    }
+    final bool isNsec = lowerKey.startsWith('nsec1') &&
+        RegExp(r'^nsec1[02-9ac-hj-np-z]{40,}$').hasMatch(lowerKey);
+    final bool isNcryptsec = lowerKey.startsWith('ncryptsec1') &&
+        RegExp(r'^ncryptsec1[02-9ac-hj-np-z]{40,}$').hasMatch(lowerKey);
+    if (!isNsec && !isNcryptsec) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'INVALID_NOSTR_KEY',
+        message: 'Enter a valid private nsec1... or encrypted ncryptsec1... key.',
+        traceId: traceId,
+      );
+    }
+    if (isNcryptsec && (nostrPassphrase == null || nostrPassphrase.isEmpty)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'INVALID_PASSPHRASE',
+        message: 'Enter the backup passphrase for your encrypted ncryptsec1... key.',
+        traceId: traceId,
+      );
+    }
+
+    bool restoredWallet = false;
+    if (walletMnemonic != null && walletMnemonic.trim().isNotEmpty) {
+      final List<String> words = walletMnemonic
+          .trim()
+          .split(RegExp(r'\s+'))
+          .where((String w) => w.isNotEmpty)
+          .toList();
+      final bool allAlpha =
+          words.every((String w) => RegExp(r'^[a-zA-Z]{2,16}$').hasMatch(w));
+      if (words.length != 12 || !allAlpha) {
+        return WalletOperationResult(
+          success: false,
+          errorCode: 'INVALID_MNEMONIC',
+          message: 'Enter all 12 recovery words separated by spaces.',
+          traceId: traceId,
+        );
+      }
+      restoredWallet = true;
+    }
+
+    importAccountCallCount++;
+    lastImportRestoredWallet = restoredWallet;
+    _configuredSpendPin = spendPin;
+    _accountProvisioned = true;
+    _personalSpendPinUnlocked = false;
+    _personalSpendPinUnlockedAtUnix = null;
+    walletBackupState = restoredWallet
+        ? WalletBackupState.active
+        : WalletBackupState.lockedUnbacked;
+    return WalletOperationResult(
+      success: true,
+      invoiceOrReceipt: defaultPersonalPubkey,
+      message: restoredWallet
+          ? 'Account and 12-word Bitcoin wallet restored cleanly.'
+          : 'Account imported cleanly.',
       traceId: traceId,
     );
   }

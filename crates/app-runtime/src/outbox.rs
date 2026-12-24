@@ -74,6 +74,235 @@ pub const fn is_allowed_sync_or_outbox_kind(scope: RelayScope, kind: u16) -> boo
     }
 }
 
+/// Returns `true` iff an inbound `RelayScope::PublicInternational` `kind:1` note contains
+/// human-readable content (or an `https://` image post) rather than machine JSON, serialized
+/// Nostr event fragments, legacy NIP-04 ciphertext, raw ecash/bolt11/hex/base64 dumps, or
+/// replacement/control-character spam.
+///
+/// Strictly applied ONLY to `RelayScope::PublicInternational` `kind:1` — NEVER weakens or drops
+/// `RelayScope::LocalCommunity` posts, and preserves all Unicode human scripts (Swahili, French,
+/// Urdu, Arabic, CJK, emoji, etc.).
+#[must_use]
+pub fn is_readable_public_international_note(ev: &NostrEventEnvelope) -> bool {
+    let trimmed = ev.content.trim();
+    if trimmed.is_empty() {
+        return event_has_https_image_tag(ev);
+    }
+
+    let mut total_chars: usize = 0;
+    let mut replacement_chars: usize = 0;
+    let mut junk_chars: usize = 0;
+    for ch in trimmed.chars() {
+        total_chars += 1;
+        if ch == '\u{FFFD}' {
+            replacement_chars += 1;
+            if replacement_chars >= 3 {
+                return false;
+            }
+        }
+        let cp = ch as u32;
+        let is_disallowed_control = ch.is_control() && !matches!(ch, '\n' | '\r' | '\t');
+        let is_zero_width_or_bidi = matches!(
+            ch,
+            '\u{200B}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        );
+        let is_private_use = matches!(
+            cp,
+            0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+        );
+        if is_disallowed_control || is_zero_width_or_bidi || is_private_use {
+            junk_chars += 1;
+        }
+    }
+    if total_chars == 0 || junk_chars.saturating_mul(10) > total_chars.saturating_mul(3) {
+        return false;
+    }
+
+    // Reject raw JSON objects or arrays
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && matches!(
+            serde_json::from_str::<serde_json::Value>(trimmed),
+            Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_))
+        )
+    {
+        return false;
+    }
+
+    // Reject raw serialized Nostr event JSON fragments
+    let has_sig = contains_json_key(trimmed, "sig");
+    let has_pubkey = contains_json_key(trimmed, "pubkey");
+    let has_created_at = contains_json_key(trimmed, "created_at");
+    let has_tags = contains_json_key(trimmed, "tags");
+    let has_kind = contains_json_key(trimmed, "kind");
+    if (has_sig && (has_pubkey || has_created_at))
+        || (has_pubkey && has_created_at && has_tags && has_kind)
+    {
+        return false;
+    }
+
+    // Reject raw NIP-04 ciphertext (`<base64>?iv=<base64>`)
+    if looks_like_nip04_ciphertext(trimmed) {
+        return false;
+    }
+
+    let mut has_https_image_url = event_has_https_image_tag(ev);
+    let mut saw_machine_dump = false;
+    let mut readable_human_chars: usize = 0;
+
+    for raw_token in trimmed.split_whitespace() {
+        let token = raw_token.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';')
+        });
+        if token.is_empty() {
+            continue;
+        }
+
+        if starts_with_ascii_ci(token, "https://") || starts_with_ascii_ci(token, "http://") {
+            if is_https_image_url(token) {
+                has_https_image_url = true;
+            }
+            continue;
+        }
+
+        if starts_with_ascii_ci(token, "nostr:") {
+            continue;
+        }
+
+        if is_machine_dump_token(token) {
+            saw_machine_dump = true;
+            continue;
+        }
+
+        for ch in token.chars() {
+            if ch.is_alphanumeric() || is_emoji_pictograph(ch) {
+                readable_human_chars += 1;
+            }
+        }
+    }
+
+    readable_human_chars > 0 || (has_https_image_url && !saw_machine_dump)
+}
+
+#[must_use]
+fn starts_with_ascii_ci(s: &str, prefix_ascii: &str) -> bool {
+    s.len() >= prefix_ascii.len()
+        && s.is_char_boundary(prefix_ascii.len())
+        && s[..prefix_ascii.len()].eq_ignore_ascii_case(prefix_ascii)
+}
+
+#[must_use]
+fn contains_json_key(haystack: &str, key: &str) -> bool {
+    let needle = format!("\"{key}\"");
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(&needle) {
+        let after = &haystack[offset + pos + needle.len()..];
+        if after.trim_start_matches([' ', '\t', '\r', '\n']).starts_with(':') {
+            return true;
+        }
+        offset += pos + needle.len();
+    }
+    false
+}
+
+#[must_use]
+fn is_base64_blob(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
+#[must_use]
+fn looks_like_nip04_ciphertext(text: &str) -> bool {
+    for raw_token in text.split_whitespace() {
+        let token = raw_token.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '(' | '[')
+        });
+        if let Some((ct, iv)) = token.split_once("?iv=") {
+            if starts_with_ascii_ci(ct, "http://") || starts_with_ascii_ci(ct, "https://") {
+                continue;
+            }
+            if ct.len() >= 12 && iv.len() >= 16 && is_base64_blob(ct) && is_base64_blob(iv) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[must_use]
+fn is_https_image_url(token: &str) -> bool {
+    if !starts_with_ascii_ci(token, "https://") {
+        return false;
+    }
+    let path_part = token
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(token)
+        .trim_end_matches('.');
+    let lower = path_part.to_ascii_lowercase();
+    matches!(
+        lower.rsplit_once('.').map(|(_, ext)| ext),
+        Some("jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "bmp" | "heic")
+    )
+}
+
+#[must_use]
+fn event_has_https_image_tag(ev: &NostrEventEnvelope) -> bool {
+    for tag in &ev.tags {
+        if tag.len() >= 2 && tag[0] == "image" && starts_with_ascii_ci(tag[1].trim(), "https://") {
+            return true;
+        }
+        if tag.len() >= 2 && tag[0] == "imeta" {
+            let mut has_https_url = false;
+            let mut has_image_mime = false;
+            for entry in tag.iter().skip(1) {
+                let e = entry.trim();
+                if starts_with_ascii_ci(e, "url https://") {
+                    has_https_url = true;
+                } else if starts_with_ascii_ci(e, "m image/") {
+                    has_image_mime = true;
+                }
+            }
+            if has_https_url && has_image_mime {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[must_use]
+fn is_machine_dump_token(token: &str) -> bool {
+    if !token.is_ascii() {
+        return false;
+    }
+    if (starts_with_ascii_ci(token, "cashua") || starts_with_ascii_ci(token, "cashub"))
+        && token.len() >= 20
+        && is_base64_blob(token)
+    {
+        return true;
+    }
+    if (starts_with_ascii_ci(token, "lnbc1")
+        || starts_with_ascii_ci(token, "lntb1")
+        || starts_with_ascii_ci(token, "lnbcrt1")
+        || starts_with_ascii_ci(token, "lnurl1"))
+        && token.len() >= 30
+        && token.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    token.len() >= 80 && is_base64_blob(token)
+}
+
+#[must_use]
+fn is_emoji_pictograph(ch: char) -> bool {
+    matches!(ch as u32, 0x1F300..=0x1FAFF | 0x2600..=0x27BF)
+}
+
 /// Validates an inbound event pulled from a live relay before admitting it into RAM feed or advancing cursors
 /// (`SEC-M22-SPEC-05`):
 /// 1. Hard-bans `kind:4` (`RelayNip04Forbidden`) and non-allowlisted kinds (`RelayKindUnsupported`).
@@ -82,6 +311,7 @@ pub const fn is_allowed_sync_or_outbox_kind(scope: RelayScope, kind: u16) -> boo
 /// 4. Enforces Zero-GPS (`ZeroGpsViolation`).
 /// 5. Verifies real BIP-340 Schnorr signature (`verify_nostr_event_signature`).
 /// 6. Drops future-skewed events with `created_at > now_unix + 600` (`RelayRateLimited`).
+/// 7. Filters machine JSON / ciphertext / base64 dumps on `PublicInternational` `kind:1` only.
 pub fn validate_inbound_synced_event(
     scope: RelayScope,
     event: &NostrEventEnvelope,
@@ -120,6 +350,14 @@ pub fn validate_inbound_synced_event(
                     trace_id,
                 )
                 .with_detail("NIP-70 or community channel tag forbidden on PublicInternational"));
+            }
+            if event.kind == 1 && !is_readable_public_international_note(event) {
+                return Err(DomainError::new(
+                    ErrorCode::RelayKindUnsupported,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("unreadable or machine-JSON PublicInternational kind:1 note filtered"));
             }
         }
         RelayScope::LocalCommunity => {
@@ -525,5 +763,94 @@ mod tests {
             .ok(),
             Some(vec!["wss://global.public.example".to_string()])
         );
+    }
+
+    fn note_with_content_and_tags(content: &str, tags: Vec<Vec<String>>) -> NostrEventEnvelope {
+        NostrEventEnvelope {
+            id: "11".repeat(32),
+            pubkey: "22".repeat(32),
+            created_at: 1_700_000_000,
+            kind: 1,
+            tags,
+            content: content.to_string(),
+            sig: "33".repeat(64),
+        }
+    }
+
+    #[test]
+    fn international_clean_feed_filter_rejects_machine_junk_and_preserves_multilingual_human_notes() {
+        // Rejected machine / spam / corrupted payloads
+        let rejected = [
+            "",
+            "   \n\t  ",
+            r#"{"kind":1,"pubkey":"abcdef","content":"bot"}"#,
+            r#"["EVENT","sub",{"id":"123"}]"#,
+            r#"repost {"pubkey":"aaaa","created_at":1700000000,"sig":"bbbb"}"#,
+            r#"snippet "sig": "deadbeef" and "pubkey": "cafebabe""#,
+            "SGVsbG8gd29ybGQgMTIzNDU2Nzg5MA==?iv=YWJjZGVmZ2hpamtsbW5vcA==",
+            "cashuAeyJ0b2tlbiI6W3sicHJvb2ZzIjpbXX1dfQ==",
+            "lnbc1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdpl2pkx2ctnv5sxxmmwwd5",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "nostr:nevent1qqsqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+            "https://example.com/just-a-link-without-text",
+            "Broken\u{FFFD}\u{FFFD}\u{FFFD}encoding",
+            "Hi\u{200B}\u{200B}\u{200B}\u{200B}\u{200B}",
+            "A\u{E000}\u{E001}\u{E002}",
+            "...\n---",
+        ];
+        for sample in rejected {
+            let ev = note_with_content_and_tags(sample, vec![]);
+            assert!(
+                !is_readable_public_international_note(&ev),
+                "expected unreadable International note to be rejected: {sample:?}"
+            );
+        }
+
+        // Accepted multilingual human notes & photo posts
+        let accepted = [
+            "Hello international world!",
+            "Habari za asubuhi kutoka Nairobi! Karibu sokoni 🇰🇪",
+            "Bonjour tout le monde, café chaud ce matin à Lyon !",
+            "السلام علیکم! بٹ کوائن کے ذریعے مقامی تجارت بہت آسان ہے\u{200C}",
+            "مرحبا بالعالم! بيتكوين للجميع ⚡",
+            "こんにちは世界！今日はとても良い天気です。ビットコインで美味しいコーヒーを買って友達と楽しい時間を過ごしました。コミュニティの皆さんありがとうございます！これからもよろしくお願いします！",
+            "GM! Check this out: https://example.com/story nostr:npub1qqqqqqqqqq",
+            "Here is a coffee tip cashuAeyJ0b2tlbiI6W3sicHJvb2ZzIjpbXX1dfQ==",
+            "https://nostr.build/i/kilifi-sunrise.jpg",
+            "☀️☕",
+            "👨‍👩‍👧‍👦",
+            "می\u{200C}خواهم بگویم سلام",
+        ];
+        for sample in accepted {
+            let ev = note_with_content_and_tags(sample, vec![]);
+            assert!(
+                is_readable_public_international_note(&ev),
+                "expected readable International note to pass: {sample:?}"
+            );
+        }
+
+        // Blossom hash image URL without extension passes when accompanied by https imeta image tag
+        let imeta_photo = note_with_content_and_tags(
+            "https://blossom.primal.net/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            vec![vec![
+                "imeta".to_string(),
+                "url https://blossom.primal.net/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                "m image/jpeg".to_string(),
+            ]],
+        );
+        assert!(is_readable_public_international_note(&imeta_photo));
+
+        // CR-R2-02: Empty-content note with valid https:// imeta image tag passes, while empty-content without image tag fails!
+        let empty_imeta_photo = note_with_content_and_tags(
+            "",
+            vec![vec![
+                "imeta".to_string(),
+                "url https://nostr.build/i/empty-body-photo.png".to_string(),
+                "m image/png".to_string(),
+            ]],
+        );
+        assert!(is_readable_public_international_note(&empty_imeta_photo));
+        let empty_without_image = note_with_content_and_tags("   ", vec![]);
+        assert!(!is_readable_public_international_note(&empty_without_image));
     }
 }

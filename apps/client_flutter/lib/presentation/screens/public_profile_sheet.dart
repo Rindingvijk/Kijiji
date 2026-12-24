@@ -105,7 +105,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
 
   late String _currentPubkey = widget.initialPubkey;
   int _activeTab = 0; // 0 = Posts, 1 = Listings, 2 = Shop & Deals
-  double _sheetExtent = _initialExtent;
+  final ValueNotifier<double> _sheetExtentNotifier =
+      ValueNotifier<double>(_initialExtent);
   bool _copiedLud16 = false;
   Timer? _copiedLud16Timer;
   bool _rateLimitedNotice = false;
@@ -146,6 +147,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     _cancelCopiedTimer();
     _sheetController.removeListener(_onSheetControllerChanged);
     _sheetController.dispose();
+    _sheetExtentNotifier.dispose();
     super.dispose();
   }
 
@@ -161,10 +163,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
 
   void _updateSheetExtent(double nextExtent) {
     final double clamped = nextExtent.clamp(_minExtent, _maxExtent);
-    if ((clamped - _sheetExtent).abs() > 0.001) {
-      setState(() {
-        _sheetExtent = clamped;
-      });
+    if ((clamped - _sheetExtentNotifier.value).abs() > 0.001) {
+      _sheetExtentNotifier.value = clamped;
     }
   }
 
@@ -187,7 +187,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
   }
 
   void _toggleFullScreen(BuildContext context) {
-    final bool isFullScreen = _sheetExtent >= _fullScreenThreshold;
+    final bool isFullScreen =
+        _sheetExtentNotifier.value >= _fullScreenThreshold;
     _animateOrJumpExtent(context, isFullScreen ? _initialExtent : _maxExtent);
   }
 
@@ -206,13 +207,14 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
   }
 
   void _handleDragHandleEnd(BuildContext context, DragEndDetails details) {
+    final double currentExtent = _sheetExtentNotifier.value;
     final double velocity = details.primaryVelocity ?? 0.0;
     if (velocity < -250.0) {
       _animateOrJumpExtent(context, _maxExtent);
       return;
     }
     if (velocity > 250.0) {
-      if (_sheetExtent < 0.72) {
+      if (currentExtent < 0.72) {
         final NavigatorState nav = Navigator.of(context);
         if (nav.canPop()) {
           nav.pop();
@@ -224,9 +226,9 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
       }
       return;
     }
-    if (_sheetExtent >= 0.91) {
+    if (currentExtent >= 0.91) {
       _animateOrJumpExtent(context, _maxExtent);
-    } else if (_sheetExtent <= 0.56) {
+    } else if (currentExtent <= 0.56) {
       final NavigatorState nav = Navigator.of(context);
       if (nav.canPop()) {
         nav.pop();
@@ -565,15 +567,24 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           ? null
           : widget.facade.activeBlossomOriginUrl;
 
-  String? _pinnedBlossomUrl(String? rawUrl) =>
-      AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+  String? _resolveProfileImageUrl(
+    String? rawUrl, {
+    required bool isInternational,
+  }) =>
+      AppRuntimeFacade.resolveDisplayImageUrl(
         rawUrl,
+        isInternational: isInternational,
+        showInternationalImages: widget.facade.showInternationalImages,
         allowedBlossomOriginUrl: _allowedBlossomOrigin,
+        privateCommunityHosts: widget.facade.privateCommunityHosts,
       );
 
   @override
   Widget build(BuildContext context) {
     final UserProfileModel profile = _resolveProfile();
+    final bool isInternationalScope =
+        widget.zapScope == 'PUBLIC_INTERNATIONAL' ||
+            widget.facade.isInternationalProfile(profile.pubkey);
     final bool isFollowing = widget.facade.isFollowingPubkey(profile.pubkey);
     final UserProfileModel? linkedProfile =
         widget.facade.loadVerifiedLinkedProfile(profile);
@@ -587,10 +598,14 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     final List<TownsquarePostItem> authorPosts = allPosts
         .where(
           (TownsquarePostItem p) =>
-              p.authorPubkey != null && p.authorPubkey!.trim().isNotEmpty
+              !(p.isInternational &&
+                  ExternalMediaLinkSanitizer.isUnreadableMachinePayload(
+                    p.body,
+                  )) &&
+              (p.authorPubkey != null && p.authorPubkey!.trim().isNotEmpty
                   ? p.authorPubkey == profile.pubkey
                   : p.authorName.toLowerCase() ==
-                      profile.displayName.toLowerCase(),
+                      profile.displayName.toLowerCase()),
         )
         .toList();
 
@@ -612,23 +627,23 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 KijijiTokens.surfaceSunGold.toARGB32()
             ? KijijiTokens.surfaceEspresso
             : Color(profile.bannerColorHex));
+    final String? resolvedBannerUrl = _resolveProfileImageUrl(
+      profile.bannerUrl,
+      isInternational: isInternationalScope,
+    );
+    final String? resolvedAvatarUrl = _resolveProfileImageUrl(
+      profile.pictureUrl,
+      isInternational: isInternationalScope,
+    );
     final bool hasCustomBannerImage = profile.bannerBytes != null ||
-        _pinnedBlossomUrl(profile.bannerUrl) != null ||
+        resolvedBannerUrl != null ||
         (profile.bannerAssetPath != null &&
             profile.bannerAssetPath!.startsWith('assets/'));
     final bool isLightCover = profile.isShopProfile && !hasCustomBannerImage;
 
-    final double expandProgress =
-        ((_sheetExtent - _initialExtent) / (_maxExtent - _initialExtent))
-            .clamp(0.0, 1.0);
-    final double dynamicTopRadius =
-        KijijiTokens.sheetTopRadius * (1.0 - expandProgress);
-    final bool isFullScreen = _sheetExtent >= _fullScreenThreshold;
     final double padTop = MediaQuery.paddingOf(context).top;
     final double viewPadTop = MediaQuery.viewPaddingOf(context).top;
     final double topSafe = viewPadTop > padTop ? viewPadTop : padTop;
-    final double effectiveTopSafe = topSafe * expandProgress;
-    final double coverHeight = 96.0 + effectiveTopSafe;
     final bool largeText = MediaQuery.textScalerOf(context).scale(12.0) > 15.0;
 
     return PopScope(
@@ -648,8 +663,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           initialChildSize: _initialExtent,
           minChildSize: _minExtent,
           maxChildSize: _maxExtent,
-          snap: true,
-          snapSizes: const <double>[_initialExtent, _maxExtent],
+          snap: false,
           expand: false,
           builder: (BuildContext sheetContext, ScrollController scrollController) {
             return LayoutBuilder(
@@ -661,166 +675,192 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 final double avatarSize = compact ? 64.0 : 68.0;
                 final double avatarGap = compact ? 8.0 : 10.0;
 
-                return RoundedSheetFrame(
-                  key: const Key('public_profile_sheet'),
-                  topRadius: dynamicTopRadius,
-                  maxHeightFraction: 1.0,
-                  expandBody: true,
-                  showDragHandle: false,
-                  showCloseButton: false,
-                  showHeaderDivider: false,
-                  scrollable: false,
-                  child: Stack(
-                    children: <Widget>[
-                      SingleChildScrollView(
-                        controller: scrollController,
-                        physics: const ClampingScrollPhysics(),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            _buildHeroTransitionHeader(
-                              context: layoutContext,
-                              profile: profile,
-                              isFollowing: isFollowing,
-                              bannerBg: bannerBg,
-                              isLightCover: isLightCover,
-                              coverHeight: coverHeight,
-                              effectiveTopSafe: effectiveTopSafe,
-                              avatarSize: avatarSize,
-                              avatarGap: avatarGap,
-                              compact: compact,
-                              largeText: largeText,
-                            ),
-                            if (largeText)
-                              Padding(
-                                padding: const EdgeInsetsDirectional.fromSTEB(
-                                  16,
-                                  4,
-                                  16,
-                                  0,
-                                ),
-                                child: Align(
-                                  alignment: AlignmentDirectional.centerEnd,
-                                  child: Wrap(
-                                    spacing: 6,
-                                    runSpacing: 6,
-                                    alignment: WrapAlignment.end,
-                                    crossAxisAlignment:
-                                        WrapCrossAlignment.center,
-                                    children: <Widget>[
-                                      _buildFollowButton(
-                                        profile: profile,
-                                        isFollowing: isFollowing,
-                                        compact: compact,
-                                        allowFlex: false,
-                                      ),
-                                      if (_canMessageProfile(profile))
-                                        _buildMessageButton(
-                                          context: layoutContext,
-                                          profile: profile,
-                                          compact: compact,
-                                        ),
-                                      _buildPayOrZapButton(
-                                        context: layoutContext,
-                                        profile: profile,
-                                        compact: compact,
-                                      ),
-                                      _buildMoreOverflowButton(
-                                        context: layoutContext,
-                                        profile: profile,
-                                        compact: compact,
-                                      ),
-                                    ],
-                                  ),
-                                ),
+                final Widget profileDetailsBody = Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    if (largeText)
+                      Padding(
+                        padding: const EdgeInsetsDirectional.fromSTEB(
+                          16,
+                          4,
+                          16,
+                          0,
+                        ),
+                        child: Align(
+                          alignment: AlignmentDirectional.centerEnd,
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            alignment: WrapAlignment.end,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: <Widget>[
+                              _buildFollowButton(
+                                profile: profile,
+                                isFollowing: isFollowing,
+                                compact: compact,
+                                allowFlex: false,
                               ),
-                            Padding(
-                              padding: EdgeInsetsDirectional.fromSTEB(
-                                16,
-                                10,
-                                16,
-                                MediaQuery.viewInsetsOf(layoutContext).bottom +
-                                    MediaQuery.viewPaddingOf(layoutContext)
-                                        .bottom +
-                                    24,
+                              if (_canMessageProfile(profile))
+                                _buildMessageButton(
+                                  context: layoutContext,
+                                  profile: profile,
+                                  compact: compact,
+                                ),
+                              _buildPayOrZapButton(
+                                context: layoutContext,
+                                profile: profile,
+                                compact: compact,
                               ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  _buildIdentityRow(profile),
-                                  if (_hasMetaRow(profile)) ...<Widget>[
-                                    const SizedBox(height: 6),
-                                    _buildCalmMetaRow(profile),
-                                  ],
-                                  if (profile.isShopProfile &&
-                                      profile
-                                          .payoutTargetChangedRecently) ...<Widget>[
-                                    const SizedBox(height: 8),
-                                    _buildPayoutGuardBanner(),
-                                  ],
-                                  if (_errorMessage != null) ...<Widget>[
-                                    const SizedBox(height: 8),
-                                    _buildErrorBanner(),
-                                  ],
-                                  if (_rateLimitedNotice) ...<Widget>[
-                                    const SizedBox(height: 8),
-                                    _buildRateLimitedBanner(),
-                                  ],
-                                  if (profile.about.trim().isNotEmpty) ...<Widget>[
-                                    const SizedBox(height: 8),
-                                    Text(
-                                      profile.about,
-                                      style: const TextStyle(
-                                        fontSize: 13.5,
-                                        height: 1.4,
-                                        color: KijijiTokens.inkSecondary,
-                                      ),
-                                    ),
-                                  ],
-                                  if (visibleCertificates.isNotEmpty) ...<Widget>[
-                                    const SizedBox(height: 10),
-                                    _buildCourseBadgeChips(visibleCertificates),
-                                  ],
-                                  if (linkedProfile != null) ...<Widget>[
-                                    const SizedBox(height: 10),
-                                    _buildVerifiedLinkedRow(linkedProfile),
-                                  ],
-                                  const SizedBox(height: 12),
-                                  _buildContextTabs(profile),
-                                  const SizedBox(height: 12),
-                                  if (!profile.isShopProfile && _activeTab == 2)
-                                    _buildPostsSection(authorPosts)
-                                  else if (_activeTab == 0)
-                                    _buildPostsSection(authorPosts)
-                                  else if (_activeTab == 1)
-                                    _buildListingsSection(listings, profile)
-                                  else if (_activeTab == 2 &&
-                                      profile.isShopProfile)
-                                    _buildShopDealsSection(
-                                      listings,
-                                      authorPosts,
-                                      profile,
-                                    )
-                                  else
-                                    _buildPostsSection(authorPosts),
-                                ],
+                              _buildMoreOverflowButton(
+                                context: layoutContext,
+                                profile: profile,
+                                compact: compact,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    Padding(
+                      padding: EdgeInsetsDirectional.fromSTEB(
+                        16,
+                        10,
+                        16,
+                        MediaQuery.viewInsetsOf(layoutContext).bottom +
+                            MediaQuery.viewPaddingOf(layoutContext).bottom +
+                            32,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          _buildIdentityRow(profile),
+                          if (_hasMetaRow(profile)) ...<Widget>[
+                            const SizedBox(height: 6),
+                            _buildCalmMetaRow(profile),
+                          ],
+                          if (profile.isShopProfile &&
+                              profile.payoutTargetChangedRecently) ...<Widget>[
+                            const SizedBox(height: 8),
+                            _buildPayoutGuardBanner(),
+                          ],
+                          if (_errorMessage != null) ...<Widget>[
+                            const SizedBox(height: 8),
+                            _buildErrorBanner(),
+                          ],
+                          if (_rateLimitedNotice) ...<Widget>[
+                            const SizedBox(height: 8),
+                            _buildRateLimitedBanner(),
+                          ],
+                          if (profile.about.trim().isNotEmpty) ...<Widget>[
+                            const SizedBox(height: 8),
+                            Text(
+                              profile.about,
+                              style: const TextStyle(
+                                fontSize: 13.5,
+                                height: 1.4,
+                                color: KijijiTokens.inkSecondary,
                               ),
                             ),
                           ],
-                        ),
+                          if (visibleCertificates.isNotEmpty) ...<Widget>[
+                            const SizedBox(height: 10),
+                            _buildCourseBadgeChips(visibleCertificates),
+                          ],
+                          if (linkedProfile != null) ...<Widget>[
+                            const SizedBox(height: 10),
+                            _buildVerifiedLinkedRow(linkedProfile),
+                          ],
+                          const SizedBox(height: 12),
+                          _buildContextTabs(profile),
+                          const SizedBox(height: 12),
+                          if (!profile.isShopProfile && _activeTab == 2)
+                            _buildPostsSection(authorPosts)
+                          else if (_activeTab == 0)
+                            _buildPostsSection(authorPosts)
+                          else if (_activeTab == 1)
+                            _buildListingsSection(listings, profile)
+                          else if (_activeTab == 2 && profile.isShopProfile)
+                            _buildShopDealsSection(
+                              listings,
+                              authorPosts,
+                              profile,
+                            )
+                          else
+                            _buildPostsSection(authorPosts),
+                        ],
                       ),
-                      Positioned(
-                        top: effectiveTopSafe + 6.0,
-                        left: 8.0,
-                        right: 8.0,
-                        child: _buildTopOverlayControls(
-                          context: layoutContext,
-                          isFullScreen: isFullScreen,
-                          isLightCover: isLightCover,
-                        ),
+                    ),
+                  ],
+                );
+
+                return ValueListenableBuilder<double>(
+                  valueListenable: _sheetExtentNotifier,
+                  child: profileDetailsBody,
+                  builder: (
+                    BuildContext animContext,
+                    double sheetExtent,
+                    Widget? staticBody,
+                  ) {
+                    final double expandProgress =
+                        ((sheetExtent - _initialExtent) /
+                                (_maxExtent - _initialExtent))
+                            .clamp(0.0, 1.0);
+                    final double dynamicTopRadius =
+                        KijijiTokens.sheetTopRadius * (1.0 - expandProgress);
+                    final bool isFullScreen =
+                        sheetExtent >= _fullScreenThreshold;
+                    final double effectiveTopSafe = topSafe * expandProgress;
+                    final double coverHeight = 96.0 + effectiveTopSafe;
+
+                    return RoundedSheetFrame(
+                      key: const Key('public_profile_sheet'),
+                      topRadius: dynamicTopRadius,
+                      maxHeightFraction: 1.0,
+                      expandBody: true,
+                      showDragHandle: false,
+                      showCloseButton: false,
+                      showHeaderDivider: false,
+                      scrollable: false,
+                      child: Stack(
+                        children: <Widget>[
+                          SingleChildScrollView(
+                            controller: scrollController,
+                            physics: const AlwaysScrollableScrollPhysics(),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                _buildHeroTransitionHeader(
+                                  context: layoutContext,
+                                  profile: profile,
+                                  isFollowing: isFollowing,
+                                  bannerBg: bannerBg,
+                                  resolvedBannerUrl: resolvedBannerUrl,
+                                  resolvedAvatarUrl: resolvedAvatarUrl,
+                                  isLightCover: isLightCover,
+                                  coverHeight: coverHeight,
+                                  effectiveTopSafe: effectiveTopSafe,
+                                  avatarSize: avatarSize,
+                                  avatarGap: avatarGap,
+                                  compact: compact,
+                                  largeText: largeText,
+                                ),
+                                staticBody!,
+                              ],
+                            ),
+                          ),
+                          Positioned(
+                            top: effectiveTopSafe + 6.0,
+                            left: 8.0,
+                            right: 8.0,
+                            child: _buildTopOverlayControls(
+                              context: layoutContext,
+                              isFullScreen: isFullScreen,
+                              isLightCover: isLightCover,
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
+                    );
+                  },
                 );
               },
             );
@@ -1027,6 +1067,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     required UserProfileModel profile,
     required bool isFollowing,
     required Color bannerBg,
+    required String? resolvedBannerUrl,
+    required String? resolvedAvatarUrl,
     required bool isLightCover,
     required double coverHeight,
     required double effectiveTopSafe,
@@ -1037,8 +1079,8 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
   }) {
     final double transitionBandHeight = largeText ? (avatarSize - 24.0) : 48.0;
     final double totalHeaderHeight = coverHeight + transitionBandHeight;
-    final String? pinnedBannerUrl = _pinnedBlossomUrl(profile.bannerUrl);
-    final String? pinnedAvatarUrl = _pinnedBlossomUrl(profile.pictureUrl);
+    final String? pinnedBannerUrl = resolvedBannerUrl;
+    final String? pinnedAvatarUrl = resolvedAvatarUrl;
 
     return SizedBox(
       height: totalHeaderHeight,
@@ -2090,7 +2132,11 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               Text(
-                post.body,
+                post.isInternational
+                    ? ExternalMediaLinkSanitizer.formatReadablePostBody(
+                        post.body,
+                      )
+                    : post.body,
                 style: const TextStyle(
                   fontSize: 12.5,
                   height: 1.4,

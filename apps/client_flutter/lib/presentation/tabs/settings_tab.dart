@@ -112,7 +112,8 @@ class SettingsTabBody extends StatelessWidget {
             : 'No Community';
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 116),
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 124),
       children: <Widget>[
         // Compact Sovereign Backup Kit Card (kept lean so toggle_dock_labels stays visible at 320x640!)
         BorderlessCard(

@@ -83,7 +83,7 @@ Future<T?> showExpandableCommunitySheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
   bool isDismissible = true,
-  bool enableDrag = true,
+  bool enableDrag = false,
 }) {
   // Capture ambient top/bottom padding as fallback; inside `builder(sheetContext)`,
   // compute `liveTop`/`liveBottom` dynamically so rotations and edge-to-edge
@@ -207,7 +207,7 @@ class RoundedSheetFrame extends StatelessWidget {
           16,
           12,
           16,
-          (footer == null ? bottomInset : 0) + 20,
+          (footer == null ? bottomInset : 0) + 24,
         );
 
     return ClipRRect(
@@ -314,6 +314,7 @@ class RoundedSheetFrame extends StatelessWidget {
               if (scrollable)
                 Flexible(
                   child: SingleChildScrollView(
+                    physics: const AlwaysScrollableScrollPhysics(),
                     keyboardDismissBehavior:
                         ScrollViewKeyboardDismissBehavior.onDrag,
                     padding: resolvedPadding,

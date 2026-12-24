@@ -189,6 +189,10 @@ class TownsquareTabBody extends StatelessWidget {
     final List<TownsquarePostItem> unmuted = posts.where((TownsquarePostItem p) {
       final String pk = (p.authorPubkey ?? '').trim().toLowerCase();
       if (pk.isNotEmpty && mutedPubkeys.contains(pk)) return false;
+      if ((scope == TownsquareScope.international || p.isInternational) &&
+          ExternalMediaLinkSanitizer.isUnreadableMachinePayload(p.body)) {
+        return false;
+      }
       return _matchesQuery(p, cleanQuery);
     }).toList();
 
@@ -622,6 +626,7 @@ class TownsquareTabBody extends StatelessWidget {
       );
 
     return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 116),
       children: <Widget>[
         if (officialGroups.isNotEmpty) ...<Widget>[
@@ -907,6 +912,7 @@ class TownsquareTabBody extends StatelessWidget {
     }
 
     return ListView.separated(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 116),
       itemCount: visible.length,
       separatorBuilder: (BuildContext context, int index) =>
@@ -1257,6 +1263,15 @@ class TownsquareTabBody extends StatelessWidget {
             )
             .toList()
         : const <SanitizedExternalUrl>[];
+    final Set<String> renderedImageUrls = directExternalImages
+        .map((SanitizedExternalUrl u) => u.url)
+        .toSet();
+    final String displayBody = post.isInternational
+        ? ExternalMediaLinkSanitizer.formatReadablePostBody(
+            post.body,
+            renderedImageUrls: renderedImageUrls,
+          )
+        : post.body;
 
     // Compact Pinned Official Announcement banner-card so pinned notices stay calm
     // above the fold without pushing regular feed posts off-screen!
@@ -1462,12 +1477,13 @@ class TownsquareTabBody extends StatelessWidget {
                     children: <Widget>[
                       Builder(
                         builder: (BuildContext ctx) {
-                          final String? pinnedAuthorPictureUrl =
-                              AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+                          final String? resolvedAuthorPictureUrl =
+                              AppRuntimeFacade.resolveDisplayImageUrl(
                             post.authorPictureUrl,
-                            allowedBlossomOriginUrl: post.isInternational
-                                ? null
-                                : _allowedBlossomOrigin,
+                            isInternational: post.isInternational,
+                            showInternationalImages: showInternationalImages,
+                            allowedBlossomOriginUrl: _allowedBlossomOrigin,
+                            privateCommunityHosts: privateCommunityHosts,
                           );
                           return CircleAvatar(
                             radius: 19,
@@ -1475,10 +1491,10 @@ class TownsquareTabBody extends StatelessWidget {
                                 post.authorSlot == ProfileSlot.shop
                                     ? KijijiTokens.surfaceSunGold
                                     : KijijiTokens.surfacePaper,
-                            child: pinnedAuthorPictureUrl != null
+                            child: resolvedAuthorPictureUrl != null
                                 ? ClipOval(
                                     child: Image.network(
-                                      pinnedAuthorPictureUrl,
+                                      resolvedAuthorPictureUrl,
                                       key: Key('post_author_avatar_${post.id}'),
                                       width: 38,
                                       height: 38,
@@ -1783,22 +1799,23 @@ class TownsquareTabBody extends StatelessWidget {
           ],
 
           // Tappable post body -> opens Thread sheet
-          InkWell(
-            key: Key('post_card_tap_${post.id}'),
-            onTap: onOpenThread != null ? () => onOpenThread!(post) : null,
-            borderRadius: BorderRadius.circular(10),
-            child: SizedBox(
-              width: double.infinity,
-              child: Text(
-                post.body,
-                style: const TextStyle(
-                  fontSize: 13.5,
-                  height: 1.42,
-                  color: KijijiTokens.inkPrimary,
+          if (displayBody.isNotEmpty)
+            InkWell(
+              key: Key('post_card_tap_${post.id}'),
+              onTap: onOpenThread != null ? () => onOpenThread!(post) : null,
+              borderRadius: BorderRadius.circular(10),
+              child: SizedBox(
+                width: double.infinity,
+                child: Text(
+                  displayBody,
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    height: 1.42,
+                    color: KijijiTokens.inkPrimary,
+                  ),
                 ),
               ),
             ),
-          ),
 
           // Tappable #hashtag chips
           if (hashtags.isNotEmpty) ...<Widget>[

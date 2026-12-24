@@ -46,8 +46,8 @@ use adapter_wallet_spark::{
     validate_bitcoin_payment_target, BoundLightningAddressRecord, SparkWalletAdapter,
 };
 use core_custody::{
-    is_canonical_lower_hex, verify_nostr_event_signature, PersistedVaultRecord, SeparatedKeyVault,
-    NIP49_MIN_EXPORT_LOG_N,
+    encode_nostr_npub_bech32, is_canonical_lower_hex, verify_nostr_event_signature,
+    PersistedVaultRecord, SeparatedKeyVault, NIP49_MIN_EXPORT_LOG_N,
 };
 use core_ports::{
     AdmissionPort, ClockPort, EntropyPort, ExchangeRateSnapshot, LnurlHttpClientPort,
@@ -110,10 +110,10 @@ use network::{
     StagingFileCleanupGuard,
 };
 use outbox::{
-    compute_clamped_next_cursor, validate_inbound_synced_event, validate_public_relay_list,
-    OutboxEntry, OutboxStore, PersistedOutboxQueue, PersistedPublicRelays, PersistedSyncCursors,
-    APP_STATE_KEY_OUTBOX_QUEUE, APP_STATE_KEY_PUBLIC_RELAYS, APP_STATE_KEY_SYNC_CURSORS,
-    MAX_FEED_EVENTS_IN_RAM,
+    compute_clamped_next_cursor, is_readable_public_international_note,
+    validate_inbound_synced_event, validate_public_relay_list, OutboxEntry, OutboxStore,
+    PersistedOutboxQueue, PersistedPublicRelays, PersistedSyncCursors, APP_STATE_KEY_OUTBOX_QUEUE,
+    APP_STATE_KEY_PUBLIC_RELAYS, APP_STATE_KEY_SYNC_CURSORS, MAX_FEED_EVENTS_IN_RAM,
 };
 use queries::{
     build_home_snapshot, build_wallet_snapshot, compute_rate_delta_bps, AgendaDayDto,
@@ -134,7 +134,7 @@ use townsquare_chat::{
 use workshop_settings::{UpdateSettingsPreferencesParams, WorkshopRuntimeState};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -172,6 +172,7 @@ const MAX_RECENT_ZAP_ATTEMPTS: usize = 256;
 const KIND_METADATA: u16 = 0;
 const KIND_GIFT_WRAP: u16 = 1059;
 const MAX_SYNCED_PROFILES_IN_RAM: usize = 512;
+const MAX_INTERNATIONAL_PROFILES_IN_RAM: usize = 256;
 const MAX_SYNCED_PROFILE_JSON_BYTES: usize = 16_384;
 const MAX_MARKET_LISTINGS_CACHE: usize = 256;
 const MAX_CLASSROOM_COURSES_PER_COMMUNITY: usize = 64;
@@ -442,6 +443,56 @@ impl<'de> Deserialize<'de> for RedactedMskHex {
     }
 }
 
+/// Zeroizing, NON-`Clone` secret string wrapper for transient imported Nostr keys,
+/// NIP-49 passphrases, and BIP-39 wallet mnemonics (`SEC-S24R2-02`).
+/// Guarantees immediate `Zeroizing<String>` wrapping during deserialization so even failed
+/// partial JSON parses zeroize all allocated secret bytes on drop.
+#[derive(PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct RedactedSecretString(Zeroizing<String>);
+
+impl RedactedSecretString {
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(Zeroizing::new(value.into()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<String> for RedactedSecretString {
+    fn from(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+}
+
+impl From<&str> for RedactedSecretString {
+    fn from(value: &str) -> Self {
+        Self(Zeroizing::new(value.to_string()))
+    }
+}
+
+impl fmt::Debug for RedactedSecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<REDACTED_SECRET>")
+    }
+}
+
+impl Serialize for RedactedSecretString {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for RedactedSecretString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self(Zeroizing::new(raw)))
+    }
+}
+
 /// Non-secret status payload serialized inside `RuntimeCommandResponse::Ok { message }`
 /// for `RuntimeCommand::ConfigureNativeStorage` (`ARCH-M2S1-001` §1.2 #4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,6 +511,68 @@ pub struct ConfigureNativeStorageStatusDto {
 pub struct PublicRelaysResponseDto {
     pub public_relays: Vec<String>,
     pub configured: bool,
+}
+
+/// Non-secret response payload serialized inside `RuntimeCommandResponse::Ok { message }`
+/// for `RuntimeCommand::ImportSovereignAccount`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSovereignAccountResponseDto {
+    pub pubkey_hex: String,
+    pub npub: String,
+    pub wallet_backup_state: WalletBackupState,
+    pub has_personal_vault: bool,
+}
+
+/// Townsquare feed event enriched with scope-isolated author metadata returned by
+/// `RuntimeCommand::QueryTownsquareFeed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TownsquareFeedEntryDto {
+    #[serde(flatten)]
+    pub event: NostrEventEnvelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_picture_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_banner_url: Option<String>,
+}
+
+/// Read-only response payload serialized inside `RuntimeCommandResponse::Ok { message }`
+/// for `RuntimeCommand::QueryTownsquareFeed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryTownsquareFeedResponseDto {
+    pub scope: RelayScope,
+    pub events: Vec<TownsquareFeedEntryDto>,
+}
+
+/// Single resolved profile record returned by `RuntimeCommand::QueryProfileByPubkey`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileByPubkeyDto {
+    pub pubkey: String,
+    pub name: String,
+    pub display_name: String,
+    pub about: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lud16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nip05: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<String>,
+    pub updated_at_unix: i64,
+    pub is_international: bool,
+}
+
+/// Read-only response payload serialized inside `RuntimeCommandResponse::Ok { message }`
+/// for `RuntimeCommand::QueryProfileByPubkey`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryProfileByPubkeyResponseDto {
+    pub found: bool,
+    #[serde(default)]
+    pub profile: Option<ProfileByPubkeyDto>,
 }
 
 /// Canonical JSON command envelope for FFI / host-parity dispatch across Flutter and Rust.
@@ -928,6 +1041,30 @@ pub enum RuntimeCommand {
         platform: Option<String>,
         #[serde(default)]
         last_trace_id: Option<String>,
+    },
+    /// Imports an existing sovereign Nostr identity (`ncryptsec1...` + passphrase, OR `nsec1...`)
+    /// with optional 12-word BIP-39 Bitcoin wallet restore (0 new C-ABI exports!).
+    ImportSovereignAccount {
+        spend_pin: RedactedPin,
+        nostr_key: RedactedSecretString,
+        #[serde(default)]
+        nostr_passphrase: Option<RedactedSecretString>,
+        #[serde(default)]
+        wallet_mnemonic: Option<RedactedSecretString>,
+    },
+    /// Queries a scope-isolated Townsquare feed enriched with scope-isolated author metadata
+    /// (`author_name`, `author_picture_url`, `author_banner_url`).
+    QueryTownsquareFeed {
+        #[serde(deserialize_with = "deserialize_relay_scope_compat")]
+        scope: RelayScope,
+    },
+    /// Resolves a single profile by canonical 64-hex pubkey (LocalCommunity first with
+    /// `is_international: false`, falling back to isolated `international_profiles` with
+    /// `is_international: true`).
+    QueryProfileByPubkey {
+        pubkey: String,
+        #[serde(default, deserialize_with = "deserialize_opt_relay_scope_compat")]
+        scope: Option<RelayScope>,
     },
     LockAndWipeSession,
 }
@@ -1455,6 +1592,26 @@ impl fmt::Debug for RuntimeCommand {
                 .field("app_version", app_version)
                 .field("platform", platform)
                 .finish(),
+            Self::ImportSovereignAccount {
+                nostr_passphrase,
+                wallet_mnemonic,
+                ..
+            } => f
+                .debug_struct("ImportSovereignAccount")
+                .field("spend_pin", &"<REDACTED_PIN>")
+                .field("nostr_key", &"<REDACTED_NOSTR_KEY>")
+                .field("has_nostr_passphrase", &nostr_passphrase.is_some())
+                .field("has_wallet_mnemonic", &wallet_mnemonic.is_some())
+                .finish(),
+            Self::QueryTownsquareFeed { scope } => f
+                .debug_struct("QueryTownsquareFeed")
+                .field("scope", scope)
+                .finish(),
+            Self::QueryProfileByPubkey { scope, .. } => f
+                .debug_struct("QueryProfileByPubkey")
+                .field("pubkey", &"<REDACTED_PUBKEY>")
+                .field("scope", scope)
+                .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
     }
@@ -1642,6 +1799,8 @@ struct SyncedProfileRecord {
     banner: Option<String>,
     lud16: Option<String>,
     nip05: Option<String>,
+    website: Option<String>,
+    event_id: String,
     updated_at_unix: i64,
 }
 
@@ -1662,6 +1821,10 @@ impl SyncedProfileRecord {
         if let Some(ref mut v) = self.nip05 {
             v.zeroize();
         }
+        if let Some(ref mut v) = self.website {
+            v.zeroize();
+        }
+        self.event_id.zeroize();
         self.updated_at_unix = 0;
     }
 }
@@ -1670,6 +1833,64 @@ impl SyncedProfileRecord {
 struct VolatileProfileStore {
     by_slot: BTreeMap<ProfileSlot, (NostrProfileMetadata, Option<NostrEventEnvelope>)>,
     synced_by_pubkey: BTreeMap<String, SyncedProfileRecord>,
+    /// Strictly isolated `PublicInternational` `kind:0` profile cache (capped at `256` entries,
+    /// NEVER writes into `LocalCommunity` `synced_by_pubkey` or own `by_slot`, `SEC-B1-02`).
+    international_profiles: HashMap<String, SyncedProfileRecord>,
+}
+
+/// Extracts canonical lowercase host from a `wss://` or `https://` origin string.
+#[must_use]
+fn extract_origin_host_lower(raw_origin: &str) -> Option<String> {
+    let trimmed = raw_origin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest);
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp);
+    let host = if host_port.starts_with('[') {
+        host_port
+    } else {
+        host_port.split_once(':').map_or(host_port, |(h, _)| h)
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    (!lower.is_empty()).then_some(lower)
+}
+
+/// Validates a `PublicInternational` `kind:0` `picture`/`banner`/`website` URL via
+/// `validate_public_https_url` AND rejects any URL whose host collides with any known private
+/// community relay or Blossom origin (`NEG-01`).
+#[must_use]
+fn validate_international_profile_media_url(
+    raw_url: &str,
+    private_hosts: &[String],
+    trace_id: &str,
+) -> Option<String> {
+    let (host_lower, clean_url) = validate_public_https_url(raw_url, trace_id).ok()?;
+    let norm_host = host_lower.trim_end_matches('.');
+    if private_hosts.iter().any(|ph| ph == norm_host) {
+        return None;
+    }
+    Some(clean_url)
+}
+
+#[must_use]
+fn preferred_profile_name(display_name: &str, name: &str) -> Option<String> {
+    let d = display_name.trim();
+    if !d.is_empty() {
+        Some(d.to_string())
+    } else {
+        let n = name.trim();
+        if !n.is_empty() {
+            Some(n.to_string())
+        } else {
+            None
+        }
+    }
 }
 
 /// Strict Townsquare feed kind allowlist: ONLY real feed kinds may enter `townsquare_feed`
@@ -2155,7 +2376,7 @@ impl AppRuntime {
                     "app-runtime",
                     trace_id,
                 )
-                .with_detail("public relay access requires an authenticated session"));
+                .with_detail("operation requires an authenticated session"));
             }
             Ok(())
         } else {
@@ -2269,6 +2490,18 @@ impl AppRuntime {
             .lock()
             .map(|g| g.known_private_origins())
             .unwrap_or_default()
+    }
+
+    fn known_private_hosts_snapshot(&self) -> Vec<String> {
+        let mut hosts = Vec::new();
+        for origin in self.known_private_origins_snapshot() {
+            if let Some(h) = extract_origin_host_lower(&origin) {
+                if !hosts.iter().any(|existing| existing == &h) {
+                    hosts.push(h);
+                }
+            }
+        }
+        hosts
     }
 
     fn storage_root_dir_opt(&self) -> Option<PathBuf> {
@@ -2431,6 +2664,13 @@ impl AppRuntime {
             zeroize_envelope(&mut envelope);
             return Ok(false);
         }
+        if scope == RelayScope::PublicInternational
+            && envelope.kind == 1
+            && !is_readable_public_international_note(&envelope)
+        {
+            zeroize_envelope(&mut envelope);
+            return Ok(false);
+        }
         let mut feed = self.townsquare_feed.lock().map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
         })?;
@@ -2455,12 +2695,6 @@ impl AppRuntime {
         ev: &NostrEventEnvelope,
         trace_id: &str,
     ) -> Result<bool, DomainError> {
-        // SEC-B1-02 / BLOCKING-03: Isolate synced_by_pubkey and own local by_slot strictly
-        // to RelayScope::LocalCommunity so PublicInternational kind:0 events can NEVER inject
-        // external tracking-pixel URLs or overwrite local Blossom picture/banner & ["-"] envelopes!
-        if scope != RelayScope::LocalCommunity {
-            return Ok(false);
-        }
         if !is_canonical_hex64(&ev.pubkey)
             || ev.content.is_empty()
             || ev.content.len() > MAX_SYNCED_PROFILE_JSON_BYTES
@@ -2473,6 +2707,85 @@ impl AppRuntime {
         let Some(obj) = parsed_val.as_object() else {
             return Ok(false);
         };
+        let raw_str = |key: &str| -> Option<&str> { obj.get(key).and_then(|v| v.as_str()) };
+
+        // SEC-B1-02 & NEG-01: Strictly isolate `PublicInternational` `kind:0` into
+        // `self.profiles.international_profiles` ONLY! NEVER write into `LocalCommunity`
+        // `synced_by_pubkey` or overwrite own `by_slot`!
+        if scope == RelayScope::PublicInternational {
+            let private_hosts = self.known_private_hosts_snapshot();
+            let name = raw_str("name")
+                .map(|s| sanitize_inbound_profile_text(s, 64, false, trace_id))
+                .unwrap_or_default();
+            let display_name_raw = raw_str("display_name")
+                .map(|s| sanitize_inbound_profile_text(s, 64, false, trace_id))
+                .unwrap_or_default();
+            let display_name = if display_name_raw.is_empty() {
+                name.clone()
+            } else {
+                display_name_raw
+            };
+            let about = raw_str("about")
+                .map(|s| sanitize_inbound_profile_text(s, 500, true, trace_id))
+                .unwrap_or_default();
+            let picture = raw_str("picture")
+                .and_then(|s| validate_international_profile_media_url(s, &private_hosts, trace_id));
+            let banner = raw_str("banner")
+                .and_then(|s| validate_international_profile_media_url(s, &private_hosts, trace_id));
+            let lud16 = raw_str("lud16").and_then(|s| validate_lud16_format(s, trace_id).ok());
+            let nip05 = raw_str("nip05").and_then(|s| validate_lud16_format(s, trace_id).ok());
+            let website = raw_str("website")
+                .and_then(|s| validate_international_profile_media_url(s, &private_hosts, trace_id));
+
+            let mut p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let should_upsert = match p_guard.international_profiles.get(&ev.pubkey) {
+                Some(existing) => {
+                    ev.created_at > existing.updated_at_unix
+                        || (ev.created_at == existing.updated_at_unix
+                            && ev.id > existing.event_id)
+                }
+                None => true,
+            };
+            if !should_upsert {
+                return Ok(false);
+            }
+            if !p_guard.international_profiles.contains_key(&ev.pubkey)
+                && p_guard.international_profiles.len() >= MAX_INTERNATIONAL_PROFILES_IN_RAM
+            {
+                if let Some(oldest_key) = p_guard
+                    .international_profiles
+                    .iter()
+                    .min_by(|(ka, ra), (kb, rb)| {
+                        ra.updated_at_unix
+                            .cmp(&rb.updated_at_unix)
+                            .then_with(|| ka.cmp(kb))
+                    })
+                    .map(|(k, _)| k.clone())
+                {
+                    if let Some(mut evicted) = p_guard.international_profiles.remove(&oldest_key) {
+                        evicted.zeroize_fields();
+                    }
+                }
+            }
+            p_guard.international_profiles.insert(
+                ev.pubkey.clone(),
+                SyncedProfileRecord {
+                    name,
+                    display_name,
+                    about,
+                    picture,
+                    banner,
+                    lud16,
+                    nip05,
+                    website,
+                    event_id: ev.id.clone(),
+                    updated_at_unix: ev.created_at,
+                },
+            );
+            return Ok(true);
+        }
 
         let active_blossom_origin = {
             let c_guard = self.communities.lock().map_err(|_| {
@@ -2481,7 +2794,6 @@ impl AppRuntime {
             c_guard.active().blossom_url
         };
 
-        let raw_str = |key: &str| -> Option<&str> { obj.get(key).and_then(|v| v.as_str()) };
         let name = raw_str("name")
             .map(|s| sanitize_inbound_profile_text(s, 64, false, trace_id))
             .unwrap_or_default();
@@ -2571,6 +2883,8 @@ impl AppRuntime {
                         banner: banner.clone(),
                         lud16: lud16.clone(),
                         nip05: nip05.clone(),
+                        website: website.clone(),
+                        event_id: ev.id.clone(),
                         updated_at_unix: ev.created_at,
                     },
                 );
@@ -2852,7 +3166,13 @@ impl AppRuntime {
                 Ok(false)
             }
             1 if ev.first_tag_value("e").is_some() => {
-                let ingested = self.ingest_synced_reply_kind1(scope, &ev, trace_id);
+                let ingested = if scope == RelayScope::PublicInternational
+                    && !is_readable_public_international_note(&ev)
+                {
+                    false
+                } else {
+                    self.ingest_synced_reply_kind1(scope, &ev, trace_id)
+                };
                 zeroize_envelope(&mut ev);
                 Ok(ingested)
             }
@@ -3567,6 +3887,10 @@ impl AppRuntime {
             pk.zeroize();
             rec.zeroize_fields();
         }
+        for (mut pk, mut rec) in std::mem::take(&mut p_guard.international_profiles) {
+            pk.zeroize();
+            rec.zeroize_fields();
+        }
         self.wipe_private_dms_only();
         let mut comm_guard = self
             .communities
@@ -3616,7 +3940,8 @@ impl AppRuntime {
     }
 
     /// Returns signed Townsquare events strictly isolated to `scope` and allowlisted
-    /// Townsquare feed kinds in chronological order.
+    /// Townsquare feed kinds in chronological order (also filtering any unreadable/machine-JSON
+    /// `PublicInternational` `kind:1` notes while NEVER altering `LocalCommunity` posts).
     #[must_use]
     pub fn query_townsquare_feed(&self, scope: RelayScope) -> Vec<NostrEventEnvelope> {
         self.townsquare_feed
@@ -3624,11 +3949,369 @@ impl AppRuntime {
             .map(|guard| {
                 guard
                     .iter()
-                    .filter(|(ev_scope, ev)| *ev_scope == scope && is_townsquare_feed_event(ev))
+                    .filter(|(ev_scope, ev)| {
+                        *ev_scope == scope
+                            && is_townsquare_feed_event(ev)
+                            && (scope != RelayScope::PublicInternational
+                                || ev.kind != 1
+                                || is_readable_public_international_note(ev))
+                    })
                     .map(|(_, ev)| ev.clone())
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Queries a scope-isolated Townsquare feed enriched with scope-isolated author metadata
+    /// (`author_name`, `author_picture_url`, `author_banner_url`).
+    /// - `PublicInternational`: resolves strictly from isolated `international_profiles`
+    ///   (NEVER touches `LocalCommunity` `synced_by_pubkey` or `by_slot`, and re-enforces `NEG-01`!).
+    /// - `LocalCommunity`: resolves strictly from `by_slot` + `synced_by_pubkey`
+    ///   (NEVER touches `international_profiles`!).
+    fn query_townsquare_feed_inner(
+        &self,
+        scope: RelayScope,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let events = self.query_townsquare_feed(scope);
+        let private_hosts = if scope == RelayScope::PublicInternational {
+            self.known_private_hosts_snapshot()
+        } else {
+            Vec::new()
+        };
+        let own_personal_pk = if scope == RelayScope::LocalCommunity {
+            self.security.loaded_vault_pubkey(trace_id).ok()
+        } else {
+            None
+        };
+        let own_shop_pk = if scope == RelayScope::LocalCommunity {
+            self.security.loaded_shop_vault_pubkey()
+        } else {
+            None
+        };
+
+        let entries: Vec<TownsquareFeedEntryDto> = {
+            let p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            events
+                .into_iter()
+                .map(|event| match scope {
+                    RelayScope::PublicInternational => {
+                        let rec = p_guard.international_profiles.get(&event.pubkey);
+                        let author_name =
+                            rec.and_then(|r| preferred_profile_name(&r.display_name, &r.name));
+                        let author_picture_url = rec
+                            .and_then(|r| r.picture.as_deref())
+                            .and_then(|u| {
+                                validate_international_profile_media_url(u, &private_hosts, trace_id)
+                            });
+                        let author_banner_url = rec
+                            .and_then(|r| r.banner.as_deref())
+                            .and_then(|u| {
+                                validate_international_profile_media_url(u, &private_hosts, trace_id)
+                            });
+                        TownsquareFeedEntryDto {
+                            event,
+                            author_name,
+                            author_picture_url,
+                            author_banner_url,
+                        }
+                    }
+                    RelayScope::LocalCommunity => {
+                        let (author_name, author_picture_url, author_banner_url) =
+                            if own_shop_pk.as_deref() == Some(event.pubkey.as_str()) {
+                                p_guard
+                                    .by_slot
+                                    .get(&ProfileSlot::Shop)
+                                    .map(|(m, _)| {
+                                        (
+                                            preferred_profile_name(&m.display_name, &m.name),
+                                            m.picture.clone(),
+                                            m.banner.clone(),
+                                        )
+                                    })
+                                    .unwrap_or((None, None, None))
+                            } else if own_personal_pk.as_deref() == Some(event.pubkey.as_str()) {
+                                p_guard
+                                    .by_slot
+                                    .get(&ProfileSlot::Personal)
+                                    .map(|(m, _)| {
+                                        (
+                                            preferred_profile_name(&m.display_name, &m.name),
+                                            m.picture.clone(),
+                                            m.banner.clone(),
+                                        )
+                                    })
+                                    .unwrap_or((None, None, None))
+                            } else {
+                                p_guard
+                                    .synced_by_pubkey
+                                    .get(&event.pubkey)
+                                    .map(|r| {
+                                        (
+                                            preferred_profile_name(&r.display_name, &r.name),
+                                            r.picture.clone(),
+                                            r.banner.clone(),
+                                        )
+                                    })
+                                    .unwrap_or((None, None, None))
+                            };
+                        TownsquareFeedEntryDto {
+                            event,
+                            author_name,
+                            author_picture_url,
+                            author_banner_url,
+                        }
+                    }
+                })
+                .collect()
+        };
+
+        serde_json::to_string(&QueryTownsquareFeedResponseDto {
+            scope,
+            events: entries,
+        })
+        .map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode QueryTownsquareFeedResponseDto JSON")
+        })
+    }
+
+    /// Resolves a single profile by canonical 64-hex pubkey:
+    /// - Checks `LocalCommunity` own `by_slot` & `synced_by_pubkey` first (`is_international: false`)
+    ///   unless `scope_filter == Some(RelayScope::PublicInternational)`.
+    /// - Falls back to isolated `international_profiles` (`is_international: true`, re-checking
+    ///   `NEG-01` private hosts) unless `scope_filter == Some(RelayScope::LocalCommunity)`.
+    fn query_profile_by_pubkey_inner(
+        &self,
+        pubkey_raw: &str,
+        scope_filter: Option<RelayScope>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let pubkey = pubkey_raw.trim().to_ascii_lowercase();
+        if !is_canonical_hex64(&pubkey) {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("pubkey must be canonical 64-char hex"));
+        }
+
+        let private_hosts = self.known_private_hosts_snapshot();
+        let own_personal_pk = self.security.loaded_vault_pubkey(trace_id).ok();
+        let own_shop_pk = self.security.loaded_shop_vault_pubkey();
+
+        let resolved: Option<ProfileByPubkeyDto> = {
+            let p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+
+            let mut local_match: Option<ProfileByPubkeyDto> = None;
+            if scope_filter != Some(RelayScope::PublicInternational) {
+                let matched_slot = if own_personal_pk.as_deref() == Some(pubkey.as_str()) {
+                    Some(ProfileSlot::Personal)
+                } else if own_shop_pk.as_deref() == Some(pubkey.as_str()) {
+                    Some(ProfileSlot::Shop)
+                } else {
+                    None
+                };
+                if let Some(slot) = matched_slot {
+                    if let Some((meta, ev_opt)) = p_guard.by_slot.get(&slot) {
+                        let has_local_content = ev_opt.is_some()
+                            || !meta.name.trim().is_empty()
+                            || !meta.display_name.trim().is_empty()
+                            || !meta.about.trim().is_empty()
+                            || meta.picture.is_some()
+                            || meta.banner.is_some()
+                            || meta.lud16.is_some()
+                            || meta.nip05.is_some()
+                            || meta.website.is_some();
+                        if has_local_content {
+                            let display_name = if meta.display_name.trim().is_empty() {
+                                meta.name.clone()
+                            } else {
+                                meta.display_name.clone()
+                            };
+                            local_match = Some(ProfileByPubkeyDto {
+                                pubkey: pubkey.clone(),
+                                name: meta.name.clone(),
+                                display_name,
+                                about: meta.about.clone(),
+                                picture_url: meta.picture.clone(),
+                                banner_url: meta.banner.clone(),
+                                lud16: meta.lud16.clone(),
+                                nip05: meta.nip05.clone(),
+                                website: meta.website.clone(),
+                                updated_at_unix: ev_opt.as_ref().map_or(0, |e| e.created_at),
+                                is_international: false,
+                            });
+                        }
+                    }
+                }
+                if local_match.is_none() {
+                    if let Some(rec) = p_guard.synced_by_pubkey.get(&pubkey) {
+                        local_match = Some(ProfileByPubkeyDto {
+                            pubkey: pubkey.clone(),
+                            name: rec.name.clone(),
+                            display_name: rec.display_name.clone(),
+                            about: rec.about.clone(),
+                            picture_url: rec.picture.clone(),
+                            banner_url: rec.banner.clone(),
+                            lud16: rec.lud16.clone(),
+                            nip05: rec.nip05.clone(),
+                            website: rec.website.clone(),
+                            updated_at_unix: rec.updated_at_unix,
+                            is_international: false,
+                        });
+                    }
+                }
+            }
+
+            if local_match.is_some() {
+                local_match
+            } else if scope_filter != Some(RelayScope::LocalCommunity) {
+                p_guard.international_profiles.get(&pubkey).map(|rec| {
+                    let picture_url = rec.picture.as_deref().and_then(|u| {
+                        validate_international_profile_media_url(u, &private_hosts, trace_id)
+                    });
+                    let banner_url = rec.banner.as_deref().and_then(|u| {
+                        validate_international_profile_media_url(u, &private_hosts, trace_id)
+                    });
+                    let website = rec.website.as_deref().and_then(|u| {
+                        validate_international_profile_media_url(u, &private_hosts, trace_id)
+                    });
+                    ProfileByPubkeyDto {
+                        pubkey: pubkey.clone(),
+                        name: rec.name.clone(),
+                        display_name: rec.display_name.clone(),
+                        about: rec.about.clone(),
+                        picture_url,
+                        banner_url,
+                        lud16: rec.lud16.clone(),
+                        nip05: rec.nip05.clone(),
+                        website,
+                        updated_at_unix: rec.updated_at_unix,
+                        is_international: true,
+                    }
+                })
+            } else {
+                None
+            }
+        };
+
+        serde_json::to_string(&QueryProfileByPubkeyResponseDto {
+            found: resolved.is_some(),
+            profile: resolved,
+        })
+        .map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode QueryProfileByPubkeyResponseDto JSON")
+        })
+    }
+
+    /// Imports an existing sovereign Nostr identity (`ncryptsec1...` + passphrase, OR `nsec1...`)
+    /// with optional 12-word BIP-39 Bitcoin wallet restore, mirroring `provision_native_account`'s
+    /// fail-closed overwrite guards, encrypted SQLite vault sealing, and `ProfileSlot::Personal` setup.
+    fn import_sovereign_account_inner(
+        &self,
+        spend_pin: &str,
+        nostr_key: &str,
+        nostr_passphrase: Option<&str>,
+        wallet_mnemonic: Option<&str>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        if self.security.is_web_surface() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Web Companion cannot import or store wallet seeds (zero IndexedDB custody)"));
+        }
+
+        let _op_guard = self.storage_op_lock.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })?;
+        if self.security.has_loaded_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Personal vault is already provisioned; refusing overwrite"));
+        }
+        if self.security.has_loaded_shop_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("cannot import Personal vault after a Shop vault is already loaded"));
+        }
+        if let Some(store) = self.vault_store_opt() {
+            if store.has_vault(NS_VAULT_PERSONAL, trace_id)?
+                || store.has_vault(NS_VAULT_SHOP, trace_id)?
+            {
+                return Err(DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("existing vault already present on disk; refusing overwrite"));
+            }
+        }
+
+        let mnemonic_words_opt: Option<Vec<&str>> = wallet_mnemonic.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.split_whitespace().collect())
+            }
+        });
+
+        let vault = SeparatedKeyVault::from_imported_keys(
+            self.entropy.as_ref(),
+            spend_pin,
+            nostr_key,
+            nostr_passphrase,
+            mnemonic_words_opt.as_deref(),
+            trace_id,
+        )?;
+        let pubkey_hex = vault.nostr_pubkey_hex64().to_string();
+        let wallet_backup_state = vault.wallet_backup_state();
+        let npub = encode_nostr_npub_bech32(&pubkey_hex, trace_id)?;
+
+        self.security
+            .hydrate_persisted_vaults(Some(vault), None, trace_id)?;
+        if let Err(err) = self.persist_vault_slot_if_configured(ProfileSlot::Personal, trace_id) {
+            self.security
+                .rollback_unpersisted_vault(ProfileSlot::Personal);
+            return Err(err);
+        }
+
+        {
+            let mut p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            p_guard.by_slot.entry(ProfileSlot::Personal).or_default();
+        }
+        self.persist_profiles_state_if_configured(trace_id)?;
+
+        serde_json::to_string(&ImportSovereignAccountResponseDto {
+            pubkey_hex,
+            npub,
+            wallet_backup_state,
+            has_personal_vault: true,
+        })
+        .map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode ImportSovereignAccountResponseDto JSON")
+        })
     }
 
     /// Returns active-community NIP-99 (`kind: 30402`) Market Listings ordered newest-first
@@ -3751,13 +4434,15 @@ impl AppRuntime {
             .with_detail("Personal vault is already provisioned; refusing overwrite"));
         }
         if let Some(store) = self.vault_store_opt() {
-            if store.has_vault(NS_VAULT_PERSONAL, trace_id)? {
+            if store.has_vault(NS_VAULT_PERSONAL, trace_id)?
+                || store.has_vault(NS_VAULT_SHOP, trace_id)?
+            {
                 return Err(DomainError::new(
                     ErrorCode::KeystoreUnavailable,
                     "app-runtime",
                     trace_id,
                 )
-                .with_detail("Personal vault already exists on disk; refusing overwrite"));
+                .with_detail("existing vault already present on disk; refusing overwrite"));
             }
         }
         let pubkey = self
@@ -5218,6 +5903,37 @@ impl AppRuntime {
                 last_trace_id.as_deref(),
                 trace_id,
             ),
+            RuntimeCommand::ImportSovereignAccount {
+                mut spend_pin,
+                mut nostr_key,
+                mut nostr_passphrase,
+                mut wallet_mnemonic,
+            } => {
+                let outcome = self.import_sovereign_account_inner(
+                    spend_pin.as_str(),
+                    nostr_key.as_str(),
+                    nostr_passphrase.as_ref().map(RedactedSecretString::as_str),
+                    wallet_mnemonic.as_ref().map(RedactedSecretString::as_str),
+                    trace_id,
+                );
+                spend_pin.zeroize();
+                nostr_key.zeroize();
+                if let Some(ref mut p) = nostr_passphrase {
+                    p.zeroize();
+                }
+                if let Some(ref mut m) = wallet_mnemonic {
+                    m.zeroize();
+                }
+                outcome
+            }
+            RuntimeCommand::QueryTownsquareFeed { scope } => {
+                self.query_townsquare_feed_inner(scope, trace_id)
+            }
+            RuntimeCommand::QueryProfileByPubkey { mut pubkey, scope } => {
+                let outcome = self.query_profile_by_pubkey_inner(&pubkey, scope, trace_id);
+                pubkey.zeroize();
+                outcome
+            }
             RuntimeCommand::LockAndWipeSession => {
                 self.wipe_all_volatile_state();
                 Ok("session-wiped".to_string())
@@ -7430,7 +8146,9 @@ impl AppRuntime {
                         )
                         .is_ok()
                         {
-                            p_ts.push(ev.created_at);
+                            if ev.kind == 1 {
+                                p_ts.push(ev.created_at);
+                            }
                             p_valid.push(ev);
                         }
                     }
@@ -12381,7 +13099,10 @@ mod tests {
                 "t-pin-pub-own",
             )
             .unwrap();
-        assert!(!accepted_public_own, "PublicInternational kind:0 MUST NOT overwrite own local slot");
+        assert!(
+            accepted_public_own,
+            "PublicInternational kind:0 is cached strictly inside isolated international_profiles"
+        );
 
         let state_after_public = rt.query_profile_state();
         assert_eq!(state_after_public.personal_profile.display_name, "Local Me");
@@ -12400,9 +13121,14 @@ mod tests {
                 own_ev.tags.iter().any(|t| t.first().map(String::as_str) == Some("-")),
                 "LocalCommunity ['-'] envelope MUST remain intact after PublicInternational kind:0"
             );
+            assert!(
+                !p_guard.synced_by_pubkey.contains_key(&own_pubkey),
+                "PublicInternational kind:0 MUST NOT write into LocalCommunity synced_by_pubkey"
+            );
         }
 
-        // Also ensure foreign PublicInternational kind:0 never pollutes local synced_by_pubkey
+        // Also ensure foreign PublicInternational kind:0 populates isolated international_profiles
+        // while NEVER polluting local synced_by_pubkey
         let ev_public_foreign = sign_deterministic_test_event(
             0x44,
             now + 600,
@@ -12416,7 +13142,7 @@ mod tests {
             .to_string(),
         );
         let foreign_pk = ev_public_foreign.pubkey.clone();
-        assert!(!rt
+        assert!(rt
             .ingest_synced_event_bounded(
                 RelayScope::PublicInternational,
                 ev_public_foreign,
@@ -12430,6 +13156,18 @@ mod tests {
                 .all(|p| p.pubkey != foreign_pk),
             "PublicInternational kind:0 MUST NOT pollute synced_profiles"
         );
+        {
+            let p_guard = rt.profiles.lock().unwrap();
+            let intl = p_guard
+                .international_profiles
+                .get(&foreign_pk)
+                .expect("foreign PublicInternational kind:0 cached in isolated international_profiles");
+            assert_eq!(intl.display_name, "Global Stranger");
+            assert_eq!(
+                intl.picture.as_deref(),
+                Some("https://stranger.example/track.png")
+            );
+        }
 
         // 3. COND-01: Joining/switching to a different community clears & zeroizes synced_by_pubkey!
         assert!(!rt.query_profile_state().synced_profiles.is_empty());
@@ -14669,5 +15407,203 @@ mod tests {
         assert!(after_wipe.courses.is_empty());
         assert!(after_wipe.certificates.is_empty());
         assert_eq!(after_wipe.educator_progress_receipts_queued, 0);
+    }
+
+    #[test]
+    fn sec_s24r2_01_query_feed_and_profile_by_pubkey_require_authenticated_session() {
+        let clock = Arc::new(VirtualClock::new(1_700_999_000));
+        let rng = Arc::new(SeededDeterministicRng::new(2401));
+        let sample_pk = "a".repeat(64);
+
+        // 1. Web UnauthenticatedGate fails closed with KeystoreUnavailable
+        let web_rt = AppRuntime::new_with_entropy(true, clock.clone(), rng.clone());
+        match web_rt.execute_command(
+            RuntimeCommand::QueryTownsquareFeed {
+                scope: RelayScope::PublicInternational,
+            },
+            "t-web-unauth-feed",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+                assert_eq!(
+                    error.safe_detail.as_deref(),
+                    Some("operation requires an authenticated session")
+                );
+            }
+            other => panic!("expected Web UnauthenticatedGate feed Err, got {other:?}"),
+        }
+        match web_rt.execute_command(
+            RuntimeCommand::QueryProfileByPubkey {
+                pubkey: sample_pk.clone(),
+                scope: None,
+            },
+            "t-web-unauth-prof",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+                assert_eq!(
+                    error.safe_detail.as_deref(),
+                    Some("operation requires an authenticated session")
+                );
+            }
+            other => panic!("expected Web UnauthenticatedGate profile Err, got {other:?}"),
+        }
+
+        // Web paired via NIP-44 v2 succeeds
+        assert!(matches!(
+            web_rt.execute_command(
+                RuntimeCommand::PairWebNip46 {
+                    encryption_scheme: "nip44_v2".to_string(),
+                },
+                "t-web-pair"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            web_rt.execute_command(
+                RuntimeCommand::QueryTownsquareFeed {
+                    scope: RelayScope::PublicInternational,
+                },
+                "t-web-auth-feed"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            web_rt.execute_command(
+                RuntimeCommand::QueryProfileByPubkey {
+                    pubkey: sample_pk.clone(),
+                    scope: None,
+                },
+                "t-web-auth-prof"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // 2. Unprovisioned Native handle fails closed with KeystoreUnavailable
+        let native_rt = AppRuntime::new_with_entropy(false, clock, rng.clone());
+        match native_rt.execute_command(
+            RuntimeCommand::QueryTownsquareFeed {
+                scope: RelayScope::LocalCommunity,
+            },
+            "t-nat-unprov-feed",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!("expected unprovisioned native feed Err, got {other:?}"),
+        }
+        match native_rt.execute_command(
+            RuntimeCommand::QueryProfileByPubkey {
+                pubkey: sample_pk.clone(),
+                scope: None,
+            },
+            "t-nat-unprov-prof",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!("expected unprovisioned native profile Err, got {other:?}"),
+        }
+
+        // Provisioned Native handle succeeds
+        let _ = native_rt
+            .provision_native_account(rng.as_ref(), "123456", "t-nat-prov")
+            .unwrap();
+        assert!(matches!(
+            native_rt.execute_command(
+                RuntimeCommand::QueryTownsquareFeed {
+                    scope: RelayScope::PublicInternational,
+                },
+                "t-nat-auth-feed"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            native_rt.execute_command(
+                RuntimeCommand::QueryProfileByPubkey {
+                    pubkey: sample_pk.clone(),
+                    scope: None,
+                },
+                "t-nat-auth-prof"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // 3. Post-LockAndWipeSession Native handle fails closed with KeystoreUnavailable
+        assert!(matches!(
+            native_rt.execute_command(RuntimeCommand::LockAndWipeSession, "t-nat-wipe"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(
+            native_rt.profiles.lock().unwrap().international_profiles.is_empty(),
+            "LockAndWipeSession must clear international_profiles"
+        );
+        match native_rt.execute_command(
+            RuntimeCommand::QueryTownsquareFeed {
+                scope: RelayScope::PublicInternational,
+            },
+            "t-nat-wiped-feed",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!("expected post-wipe native feed Err, got {other:?}"),
+        }
+        match native_rt.execute_command(
+            RuntimeCommand::QueryProfileByPubkey {
+                pubkey: sample_pk,
+                scope: None,
+            },
+            "t-nat-wiped-prof",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
+            }
+            other => panic!("expected post-wipe native profile Err, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sec_s24r2_02_import_sovereign_account_fields_redact_debug_and_zeroize() {
+        let mut pin = RedactedPin::new("246810");
+        let mut key = RedactedSecretString::new("nsec1secretkeymaterialdonotleak");
+        let mut pass = RedactedSecretString::new("super-secret-nip49-passphrase");
+        let mut mnemonic = RedactedSecretString::new(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        );
+
+        assert_eq!(format!("{pin:?}"), "<REDACTED_PIN>");
+        assert_eq!(format!("{key:?}"), "<REDACTED_SECRET>");
+        assert_eq!(format!("{pass:?}"), "<REDACTED_SECRET>");
+        assert_eq!(format!("{mnemonic:?}"), "<REDACTED_SECRET>");
+
+        let cmd: RuntimeCommand = serde_json::from_value(serde_json::json!({
+            "command": "import_sovereign_account",
+            "spend_pin": "246810",
+            "nostr_key": "nsec1secretkeymaterialdonotleak",
+            "nostr_passphrase": "super-secret-nip49-passphrase",
+            "wallet_mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+        }))
+        .unwrap();
+        let dbg_cmd = format!("{cmd:?}");
+        assert!(dbg_cmd.contains("ImportSovereignAccount"));
+        assert!(dbg_cmd.contains("<REDACTED_PIN>"));
+        assert!(dbg_cmd.contains("<REDACTED_NOSTR_KEY>"));
+        assert!(dbg_cmd.contains("has_nostr_passphrase: true"));
+        assert!(dbg_cmd.contains("has_wallet_mnemonic: true"));
+        assert!(!dbg_cmd.contains("246810"));
+        assert!(!dbg_cmd.contains("nsec1secretkeymaterialdonotleak"));
+        assert!(!dbg_cmd.contains("super-secret-nip49-passphrase"));
+        assert!(!dbg_cmd.contains("abandon"));
+
+        // Explicit zeroize wipes all 4 secret wrappers cleanly (also invoked unconditionally on Drop via ZeroizeOnDrop)
+        pin.zeroize();
+        key.zeroize();
+        pass.zeroize();
+        mnemonic.zeroize();
+        assert!(pin.as_str().is_empty());
+        assert!(key.as_str().is_empty());
+        assert!(pass.as_str().is_empty());
+        assert!(mnemonic.as_str().is_empty());
     }
 }

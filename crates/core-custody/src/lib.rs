@@ -348,6 +348,93 @@ impl SeparatedKeyVault {
         })
     }
 
+    /// Imports an existing sovereign Nostr identity (`NIP-49` `ncryptsec1...` + passphrase, OR
+    /// `NIP-19` `nsec1...`) alongside either a restored 12-word BIP-39 Bitcoin wallet (`Active`)
+    /// or a freshly generated independent 12-word BIP-39 Bitcoin wallet (`LockedUnbacked`),
+    /// strictly preserving `ADR-0002` Bitcoin/Nostr key separation.
+    pub fn from_imported_keys(
+        entropy: &dyn EntropyPort,
+        initial_spend_pin: &str,
+        nostr_key_input: &str,
+        nostr_passphrase: Option<&str>,
+        wallet_mnemonic_words: Option<&[&str]>,
+        trace_id: &str,
+    ) -> Result<Self, DomainError> {
+        validate_pin_format(initial_spend_pin, trace_id)?;
+
+        let trimmed = nostr_key_input.trim();
+        let (nostr_secret, nostr_pubkey_hex64) = if starts_with_ascii_ci(trimmed, "ncryptsec1") {
+            let pass = nostr_passphrase
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                        .with_detail("passphrase required for ncryptsec1 import")
+                })?;
+            Self::decrypt_nostr_card(trimmed, pass, trace_id)?
+        } else if starts_with_ascii_ci(trimmed, "nsec1") {
+            let key_bytes = decode_nostr_nsec_bech32(trimmed, trace_id)?;
+            let signing_key = SigningKey::from_bytes(&*key_bytes).map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                    .with_detail("invalid secp256k1 scalar in nsec1 key")
+            })?;
+            let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+            (SecretKeyBytes(*key_bytes), pubkey_hex)
+        } else if starts_with_ascii_ci(trimmed, "npub1") {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "core-custody",
+                trace_id,
+            )
+            .with_detail("public npub cannot sign in; import ncryptsec1 or nsec1"));
+        } else {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "core-custody",
+                trace_id,
+            )
+            .with_detail("unsupported Nostr key format; expected ncryptsec1 or nsec1"));
+        };
+
+        let (wallet_mnemonic, backup_state) = match wallet_mnemonic_words {
+            Some(words) => (
+                Self::validate_bip39_restore_phrase(words, trace_id)?,
+                WalletBackupState::Active,
+            ),
+            None => {
+                // Stream 1: Independent 128-bit zeroizing entropy -> fresh 12-word BIP-39 Bitcoin wallet
+                let mut wallet_entropy = Zeroizing::new([0u8; 16]);
+                entropy.fill_bytes(&mut *wallet_entropy);
+                let mnemonic =
+                    Mnemonic::from_entropy_in(Language::English, wallet_entropy.as_ref()).map_err(
+                        |_| DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id),
+                    )?;
+                let words: Vec<String> = mnemonic.words().map(ToString::to_string).collect();
+                (WalletMnemonicWords(words), WalletBackupState::LockedUnbacked)
+            }
+        };
+
+        // Stream 3: Salted memory-hard Scrypt Spend PIN hash (`SEC-P4S1-11`)
+        let mut pin_salt = [0u8; 16];
+        entropy.fill_bytes(&mut pin_salt);
+        let pin_hash = hash_spend_pin_scrypt(&pin_salt, initial_spend_pin, trace_id)?;
+
+        Ok(Self {
+            wallet_mnemonic,
+            nostr_secret,
+            nostr_pubkey_hex64,
+            pin_salt,
+            pin_hash,
+            state: Mutex::new(VaultMutableState {
+                backup_state,
+                nostr_backup_confirmed: true,
+                failed_pin_attempts: 0,
+                pin_locked_until: None,
+                pin_session: None,
+                auto_lock_seconds: SPEND_PIN_AUTOLOCK_SECONDS,
+            }),
+        })
+    }
+
     /// Independently restores a 12-word BIP-39 wallet mnemonic (validating BIP-39 checksum)
     /// while zeroizing the joined temporary phrase unconditionally on drop (`CR-P4S1-05`).
     pub fn validate_bip39_restore_phrase(
@@ -676,7 +763,7 @@ impl SeparatedKeyVault {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
                     .with_detail("malformed NIP-49 Bech32 ncryptsec card")
             })?;
-        if checked.hrp().as_str() != "ncryptsec" {
+        if !checked.hrp().as_str().eq_ignore_ascii_case("ncryptsec") {
             return Err(DomainError::new(
                 ErrorCode::KeystoreUnavailable,
                 "core-custody",
@@ -1107,6 +1194,115 @@ impl SignerAndKeyCustodyPort for SeparatedKeyVault {
 #[must_use]
 pub fn is_canonical_lower_hex(s: &str, expected_hex_len: usize) -> bool {
     s.len() == expected_hex_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Zero-allocation case-insensitive ASCII prefix check (never duplicates secret strings on the heap).
+#[must_use]
+fn starts_with_ascii_ci(s: &str, prefix_ascii: &str) -> bool {
+    s.len() >= prefix_ascii.len()
+        && s.is_char_boundary(prefix_ascii.len())
+        && s[..prefix_ascii.len()].eq_ignore_ascii_case(prefix_ascii)
+}
+
+/// Encodes a canonical 64-char lowercase hex x-only Nostr public key into NIP-19 Bech32 `npub1...`.
+pub fn encode_nostr_npub_bech32(
+    pubkey_hex64: &str,
+    trace_id: &str,
+) -> Result<String, DomainError> {
+    if !is_canonical_lower_hex(pubkey_hex64, 64) {
+        return Err(
+            DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                .with_detail("pubkey must be canonical 64-char lowercase hex"),
+        );
+    }
+    let pk_bytes = hex::decode(pubkey_hex64).map_err(|_| {
+        DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+            .with_detail("invalid pubkey hex")
+    })?;
+    let hrp = Hrp::parse("npub").map_err(|_| {
+        DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+    })?;
+    bech32::encode::<Bech32>(hrp, &pk_bytes).map_err(|_| {
+        DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+            .with_detail("failed to encode NIP-19 npub Bech32")
+    })
+}
+
+/// Pure, zeroizing NIP-19 Bech32 `nsec1...` decoder:
+/// - Trims surrounding whitespace and rejects internal whitespace or invalid Bech32 chars.
+/// - Rejects `npub1...` with static detail `"public npub cannot sign in; import ncryptsec1 or nsec1"`.
+/// - Validates exact Bech32 HRP `"nsec"`, exact 32-byte payload, non-zero key, and valid secp256k1
+///   scalar via `k256::schnorr::SigningKey::from_bytes`.
+/// - Zeroizes all intermediate secret byte buffers unconditionally on every exit path.
+pub fn decode_nostr_nsec_bech32(
+    nsec: &str,
+    trace_id: &str,
+) -> Result<Zeroizing<[u8; 32]>, DomainError> {
+    let trimmed = nsec.trim();
+    if trimmed.is_empty() {
+        return Err(
+            DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                .with_detail("empty Nostr nsec1 secret key"),
+        );
+    }
+    if starts_with_ascii_ci(trimmed, "npub1") {
+        return Err(
+            DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                .with_detail("public npub cannot sign in; import ncryptsec1 or nsec1"),
+        );
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || !c.is_ascii())
+    {
+        return Err(
+            DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                .with_detail("malformed NIP-19 Bech32 nsec1 secret key"),
+        );
+    }
+
+    let checked = bech32::primitives::decode::CheckedHrpstring::new::<Bech32>(trimmed).map_err(
+        |_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                .with_detail("malformed NIP-19 Bech32 nsec1 secret key")
+        },
+    )?;
+    if !checked.hrp().as_str().eq_ignore_ascii_case("nsec") {
+        return Err(
+            DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                .with_detail("unexpected Bech32 HRP; expected nsec"),
+        );
+    }
+
+    let mut key_arr = Zeroizing::new([0u8; 32]);
+    let mut count: usize = 0;
+    for byte in checked.byte_iter() {
+        if count >= 32 {
+            return Err(
+                DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                    .with_detail("NIP-19 nsec payload must decode to exactly 32 bytes"),
+            );
+        }
+        key_arr[count] = byte;
+        count += 1;
+    }
+    if count != 32 {
+        return Err(
+            DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                .with_detail("NIP-19 nsec payload must decode to exactly 32 bytes"),
+        );
+    }
+    if bool::from(key_arr.ct_eq(&[0u8; 32])) {
+        return Err(
+            DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+                .with_detail("NIP-19 nsec secret scalar cannot be all zeros"),
+        );
+    }
+    let _ = SigningKey::from_bytes(&*key_arr).map_err(|_| {
+        DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
+            .with_detail("NIP-19 nsec decoded bytes are not a valid secp256k1 scalar")
+    })?;
+    Ok(key_arr)
 }
 
 /// Verifies canonical lowercase hex (`id`, `pubkey`, `sig`), NIP-01 `sha256` event ID,
@@ -1558,5 +1754,231 @@ mod tests {
         assert!(vault
             .verify_spend_pin_with_trace("654321", after_cooldown + 100, "t-cp-new")
             .is_ok());
+    }
+
+    #[test]
+    fn decode_nsec_and_import_sovereign_account_roundtrip_bip39_separation_and_zero_leak() {
+        let rng = SeededDeterministicRng::new(0x7101_u64);
+        let now = 1_700_500_000_i64;
+
+        // 1. Construct a known valid secp256k1 secret key -> nsec1 & expected pubkey/npub
+        let sk_bytes = [0x19u8; 32];
+        let sk = SigningKey::from_bytes(&sk_bytes).unwrap();
+        let expected_pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let expected_npub = encode_nostr_npub_bech32(&expected_pk_hex, "t-npub").unwrap();
+        assert!(expected_npub.starts_with("npub1"));
+        let nsec_hrp = Hrp::parse("nsec").unwrap();
+        let nsec_bech32 = bech32::encode::<Bech32>(nsec_hrp, &sk_bytes).unwrap();
+        assert!(nsec_bech32.starts_with("nsec1"));
+
+        // Direct decode accepts whitespace-padded and uppercase Bech32 forms
+        let decoded = decode_nostr_nsec_bech32(&format!("  {nsec_bech32}\n"), "t-dec").unwrap();
+        assert_eq!(*decoded, sk_bytes);
+        let decoded_upper =
+            decode_nostr_nsec_bech32(&nsec_bech32.to_ascii_uppercase(), "t-dec-up").unwrap();
+        assert_eq!(*decoded_upper, sk_bytes);
+
+        // npub1 rejected fail-closed with exact static detail
+        let err_npub = decode_nostr_nsec_bech32(&expected_npub, "t-npub-rej").unwrap_err();
+        assert_eq!(err_npub.code, ErrorCode::KeystoreUnavailable);
+        assert_eq!(
+            err_npub.safe_detail.as_deref(),
+            Some("public npub cannot sign in; import ncryptsec1 or nsec1")
+        );
+        assert!(!format!("{err_npub:?}").contains(&expected_npub));
+
+        // Malformed / trailing garbage / wrong HRP / short payload / all-zero scalar rejected
+        let bad_trailing = format!("{nsec_bech32}zzz");
+        let err_trail = decode_nostr_nsec_bech32(&bad_trailing, "t-trail").unwrap_err();
+        assert_eq!(err_trail.code, ErrorCode::KeystoreUnavailable);
+        assert!(!format!("{err_trail:?}").contains(&nsec_bech32));
+
+        let short_nsec = bech32::encode::<Bech32>(nsec_hrp, &[0x11u8; 16]).unwrap();
+        assert!(decode_nostr_nsec_bech32(&short_nsec, "t-short").is_err());
+        let long_nsec = bech32::encode::<Bech32>(nsec_hrp, &[0x11u8; 33]).unwrap();
+        assert!(decode_nostr_nsec_bech32(&long_nsec, "t-long").is_err());
+        let zero_nsec = bech32::encode::<Bech32>(nsec_hrp, &[0x00u8; 32]).unwrap();
+        assert!(decode_nostr_nsec_bech32(&zero_nsec, "t-zero").is_err());
+
+        // 2. Import via nsec1 WITHOUT wallet mnemonic -> fresh independent wallet in LockedUnbacked
+        let vault_nsec = SeparatedKeyVault::from_imported_keys(
+            &rng,
+            "246810",
+            &nsec_bech32,
+            None,
+            None,
+            "t-imp-nsec",
+        )
+        .unwrap();
+        assert_eq!(vault_nsec.nostr_pubkey_hex64(), expected_pk_hex);
+        assert_eq!(
+            vault_nsec.wallet_backup_state(),
+            WalletBackupState::LockedUnbacked
+        );
+        assert!(vault_nsec.nostr_backup_confirmed());
+
+        // Signs valid NIP-01 and NIP-42 events verified by real BIP-340 Schnorr verifier
+        let signed_note = vault_nsec
+            .sign_nostr_event(now, 1, vec![], "Imported sovereign note".to_string(), "t-n1")
+            .unwrap();
+        verify_nostr_event_signature(&signed_note, "t-v1").unwrap();
+        let signed_auth = vault_nsec
+            .sign_nip42_auth_with_trace(
+                "wss://relay.alpha.example",
+                "wss://relay.alpha.example",
+                "chal-imported-01",
+                now,
+                "t-n42",
+            )
+            .unwrap();
+        verify_nostr_event_signature(&signed_auth, "t-v42").unwrap();
+
+        // Capture fresh wallet mnemonic and export NIP-49 ncryptsec1 card
+        let wallet_words: Vec<String> = vault_nsec
+            .wallet_words_for_initial_onboarding("t-imp-words")
+            .unwrap()
+            .words()
+            .to_vec();
+        assert_eq!(wallet_words.len(), 12);
+        let card_pass = "sovereign-card-pass-2026";
+        let ncryptsec = vault_nsec
+            .export_encrypted_nostr_card(
+                card_pass,
+                &rng,
+                NIP49_MIN_EXPORT_LOG_N,
+                now,
+                "t-imp-exp",
+            )
+            .unwrap();
+        assert!(ncryptsec.starts_with("ncryptsec1"));
+
+        // 3. Round-trip ncryptsec1 + passphrase + optional 12-word BIP-39 restore -> Active!
+        let word_refs: Vec<&str> = wallet_words.iter().map(String::as_str).collect();
+        let vault_restored = SeparatedKeyVault::from_imported_keys(
+            &rng,
+            "135790",
+            &ncryptsec,
+            Some(card_pass),
+            Some(&word_refs),
+            "t-imp-ncrypt",
+        )
+        .unwrap();
+        assert_eq!(vault_restored.nostr_pubkey_hex64(), expected_pk_hex);
+        assert_eq!(
+            vault_restored.wallet_backup_state(),
+            WalletBackupState::Active
+        );
+        assert!(vault_restored.nostr_backup_confirmed());
+
+        // Also verify uppercase QR-code NCRYPTSEC1... import succeeds cleanly
+        let vault_restored_upper = SeparatedKeyVault::from_imported_keys(
+            &rng,
+            "135790",
+            &ncryptsec.to_ascii_uppercase(),
+            Some(card_pass),
+            None,
+            "t-imp-ncrypt-up",
+        )
+        .unwrap();
+        assert_eq!(vault_restored_upper.nostr_pubkey_hex64(), expected_pk_hex);
+        assert_eq!(
+            vault_restored_upper.wallet_backup_state(),
+            WalletBackupState::LockedUnbacked
+        );
+
+        // Unlock Spend PIN on restored vault and verify exact restored BIP-39 words match!
+        vault_restored
+            .verify_spend_pin_with_trace("135790", now, "t-imp-pin")
+            .unwrap();
+        let restored_words = vault_restored
+            .wallet_words_for_backup_display_guarded(now, "t-imp-reveal")
+            .unwrap()
+            .words()
+            .to_vec();
+        assert_eq!(restored_words, wallet_words);
+
+        // Vault Debug leaks zero secrets
+        let dbg_vault = format!("{vault_restored:?}");
+        assert!(!dbg_vault.contains(&nsec_bech32));
+        assert!(!dbg_vault.contains(&ncryptsec));
+        assert!(!dbg_vault.contains(card_pass));
+        assert!(!dbg_vault.contains("135790"));
+        assert!(!dbg_vault.contains(&wallet_words.join(" ")));
+
+        // 4. Negative fail-closed checks: wrong passphrase, missing passphrase, npub1, unknown format, bad BIP-39
+        let err_wrong_pass = SeparatedKeyVault::from_imported_keys(
+            &rng,
+            "135790",
+            &ncryptsec,
+            Some("wrong-passphrase-999"),
+            None,
+            "t-bad-pass",
+        )
+        .unwrap_err();
+        assert_eq!(err_wrong_pass.code, ErrorCode::KeystoreUnavailable);
+        assert!(!format!("{err_wrong_pass:?}").contains("wrong-passphrase-999"));
+        assert!(!format!("{err_wrong_pass:?}").contains(&ncryptsec));
+
+        let err_missing_pass = SeparatedKeyVault::from_imported_keys(
+            &rng,
+            "135790",
+            &ncryptsec,
+            None,
+            None,
+            "t-no-pass",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_missing_pass.safe_detail.as_deref(),
+            Some("passphrase required for ncryptsec1 import")
+        );
+
+        let err_imp_npub = SeparatedKeyVault::from_imported_keys(
+            &rng,
+            "135790",
+            &expected_npub,
+            None,
+            None,
+            "t-imp-npub",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_imp_npub.safe_detail.as_deref(),
+            Some("public npub cannot sign in; import ncryptsec1 or nsec1")
+        );
+
+        let secret_garbage = "hex_super_secret_key_material_do_not_echo_9999";
+        let err_unknown = SeparatedKeyVault::from_imported_keys(
+            &rng,
+            "135790",
+            secret_garbage,
+            None,
+            None,
+            "t-imp-unk",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_unknown.safe_detail.as_deref(),
+            Some("unsupported Nostr key format; expected ncryptsec1 or nsec1")
+        );
+        assert!(!format!("{err_unknown:?}").contains(secret_garbage));
+
+        let bad_words = [
+            "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon",
+            "abandon", "abandon", "abandon", "abandon",
+        ];
+        assert_eq!(
+            SeparatedKeyVault::from_imported_keys(
+                &rng,
+                "135790",
+                &nsec_bech32,
+                None,
+                Some(&bad_words),
+                "t-imp-bad-bip39",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::KeystoreUnavailable
+        );
     }
 }

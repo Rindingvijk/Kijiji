@@ -17,10 +17,9 @@ use adapter_relay_sync::http_client::{
     AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
     Nip11FetchedDocument, PublicBlossomUploadWireResult,
 };
+use adapter_relay_sync::PublicInternationalRelayClient;
 #[cfg(feature = "live-network")]
-use adapter_relay_sync::{
-    http_client::PinnedRelayHttpsClient, CommunityRelayClient, PublicInternationalRelayClient,
-};
+use adapter_relay_sync::{http_client::PinnedRelayHttpsClient, CommunityRelayClient};
 use core_protocol_engine::handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64};
 use core_types::{
     CommunityLnurlMode, CommunityRole, DirectoryCard7Fields, DomainError, ErrorCode, MediaClass,
@@ -32,7 +31,6 @@ use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-#[cfg(feature = "live-network")]
 use std::time::Duration;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -66,7 +64,82 @@ const FORBIDDEN_ROOT_PREFIXES: &[&str] = &[
 #[cfg(feature = "live-network")]
 const LIVE_WS_SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(feature = "live-network")]
+const LIVE_WS_META_SYNC_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(feature = "live-network")]
 const LIVE_WS_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
+
+const PUBLIC_SYNC_NOTES_LIMIT: usize = 80;
+const PUBLIC_SYNC_MAX_META_AUTHORS: usize = 60;
+
+/// Executes a clean two-stage `PublicInternational` pull over a single already-open
+/// [`PublicInternationalRelayClient`] WebSocket connection:
+/// - **Stage 1 (`sub-m22-pub-notes`):** fetches `{"kinds": [1], "limit": 80}` (+ optional `since`).
+/// - Collects up to `60` unique canonical 64-hex `ev.pubkey` authors from fetched `kind:1` notes
+///   passing [`crate::outbox::is_readable_public_international_note`].
+/// - **Stage 2 (`sub-m22-pub-meta`):** best-effort fetches `{"kinds": [0], "authors": ..., "limit": ...}`
+///   on the same open socket with bounded `meta_timeout`. If Stage 2 times out or fails, Stage 1
+///   notes are still returned cleanly.
+/// - Returns `meta_events` FIRST followed by `note_events` so author metadata is ingested before notes.
+pub async fn fetch_public_relay_two_stage(
+    client: &mut PublicInternationalRelayClient,
+    since_unix: Option<i64>,
+    notes_timeout: Duration,
+    meta_timeout: Duration,
+    trace_id: &str,
+) -> Result<Vec<NostrEventEnvelope>, DomainError> {
+    let mut notes_filter = serde_json::Map::new();
+    notes_filter.insert("kinds".to_string(), serde_json::json!([1]));
+    notes_filter.insert("limit".to_string(), serde_json::json!(PUBLIC_SYNC_NOTES_LIMIT));
+    if let Some(since) = since_unix {
+        notes_filter.insert("since".to_string(), serde_json::json!(since));
+    }
+    let note_events = client
+        .fetch_events_until_eose(
+            "sub-m22-pub-notes",
+            serde_json::Value::Object(notes_filter),
+            notes_timeout,
+            trace_id,
+        )
+        .await?;
+
+    let mut unique_authors: Vec<String> = Vec::new();
+    for ev in &note_events {
+        if ev.kind == 1
+            && crate::outbox::is_readable_public_international_note(ev)
+            && is_canonical_hex64(&ev.pubkey)
+            && !unique_authors.iter().any(|pk| pk == &ev.pubkey)
+        {
+            unique_authors.push(ev.pubkey.clone());
+            if unique_authors.len() >= PUBLIC_SYNC_MAX_META_AUTHORS {
+                break;
+            }
+        }
+    }
+
+    let mut meta_events = Vec::new();
+    if !unique_authors.is_empty() {
+        let mut meta_filter = serde_json::Map::new();
+        meta_filter.insert("kinds".to_string(), serde_json::json!([0]));
+        meta_filter.insert("authors".to_string(), serde_json::json!(unique_authors));
+        meta_filter.insert("limit".to_string(), serde_json::json!(unique_authors.len()));
+        if let Ok(fetched_meta) = client
+            .fetch_events_until_eose(
+                "sub-m22-pub-meta",
+                serde_json::Value::Object(meta_filter),
+                meta_timeout,
+                trace_id,
+            )
+            .await
+        {
+            meta_events = fetched_meta;
+        }
+    }
+
+    let mut combined = Vec::with_capacity(meta_events.len().saturating_add(note_events.len()));
+    combined.extend(meta_events);
+    combined.extend(note_events);
+    Ok(combined)
+}
 
 /// Zeroizing, NON-`Clone` admission invite code wrapper (`SEC-M22-03`).
 /// Never persisted to SQLite, never echoed in errors or `Debug` output.
@@ -686,23 +759,14 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                     trace_id,
                 )
                 .await?;
-                let mut filter = serde_json::Map::new();
-                filter.insert("kinds".to_string(), serde_json::json!([0, 1, 7, 9735]));
-                filter.insert(
-                    "limit".to_string(),
-                    serde_json::json!(adapter_relay_sync::MAX_REQ_LIMIT),
-                );
-                if let Some(since) = since_unix {
-                    filter.insert("since".to_string(), serde_json::json!(since));
-                }
-                let res = client
-                    .fetch_events_until_eose(
-                        "sub-m22-pub",
-                        serde_json::Value::Object(filter),
-                        LIVE_WS_SYNC_TIMEOUT,
-                        trace_id,
-                    )
-                    .await;
+                let res = fetch_public_relay_two_stage(
+                    &mut client,
+                    since_unix,
+                    LIVE_WS_SYNC_TIMEOUT,
+                    LIVE_WS_META_SYNC_TIMEOUT,
+                    trace_id,
+                )
+                .await;
                 client.close().await;
                 res
             })

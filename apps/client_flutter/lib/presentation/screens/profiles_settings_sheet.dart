@@ -670,6 +670,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                 color: KijijiTokens.surfacePaper,
                 child: SingleChildScrollView(
                   key: const Key('profiles_settings_sheet'),
+                  physics: const AlwaysScrollableScrollPhysics(),
                   keyboardDismissBehavior:
                       ScrollViewKeyboardDismissBehavior.onDrag,
                   padding: EdgeInsets.fromLTRB(
