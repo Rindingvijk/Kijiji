@@ -26,12 +26,170 @@ fn is_community_only_kind(kind: u16) -> bool {
     )
 }
 
+fn is_host_label_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
+}
+
+fn is_loopback_host(host_lower: &str) -> bool {
+    host_lower == "localhost"
+        || host_lower == "127.0.0.1"
+        || host_lower == "::1"
+        || host_lower == "[::1]"
+}
+
+/// Extracts canonical lowercased hostname (stripping `ws://`, `wss://`, `http://`, `https://`,
+/// userinfo, port, path, and trailing dot) from a private community origin (`SEC-D-01`).
+/// For loopback hosts with an explicit port, retains `host:port` so multi-port loopback test
+/// servers do not collide across scopes while still blocking cross-scheme leaks on that server.
+fn extract_private_origin_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .strip_prefix("wss://")
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(&trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp)
+        .trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    let (host, port) = if host_port.starts_with('[') {
+        if let Some(end_bracket) = host_port.find(']') {
+            let h = &host_port[..=end_bracket];
+            let rest = &host_port[end_bracket + 1..];
+            let p = rest.strip_prefix(':').filter(|s| !s.is_empty());
+            (h, p)
+        } else {
+            (host_port, None)
+        }
+    } else if let Some((h, p)) = host_port.split_once(':') {
+        (h, (!p.is_empty()).then_some(p))
+    } else {
+        (host_port, None)
+    };
+    let clean_host = host.trim_end_matches('.');
+    if clean_host.is_empty() {
+        return None;
+    }
+    if is_loopback_host(clean_host) {
+        if let Some(p) = port {
+            return Some(format!("{clean_host}:{p}"));
+        }
+    }
+    Some(clean_host.to_string())
+}
+
+fn contains_token_at_host_boundary(haystack_lower: &str, token_lower: &str) -> bool {
+    if token_lower.is_empty() || haystack_lower.len() < token_lower.len() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = haystack_lower[offset..].find(token_lower) {
+        let start = offset + rel;
+        let end = start + token_lower.len();
+        let left_ok = start == 0 || !is_host_label_char(bytes[start - 1]);
+        let right_ok = if end == bytes.len() {
+            true
+        } else if bytes[end] == b'.' {
+            end + 1 == bytes.len() || !is_host_label_char(bytes[end + 1])
+        } else {
+            !is_host_label_char(bytes[end])
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 fn contains_any_private_relay(haystack: &str, known_private_community_relays: &[&str]) -> bool {
     let lower = haystack.to_ascii_lowercase();
     known_private_community_relays.iter().any(|priv_r| {
-        let norm = priv_r.trim_end_matches('/').to_ascii_lowercase();
-        !norm.is_empty() && lower.contains(&norm)
+        let norm = priv_r.trim().trim_end_matches('/').to_ascii_lowercase();
+        if !norm.is_empty() && lower.contains(&norm) {
+            return true;
+        }
+        if let Some(token) = extract_private_origin_token(priv_r) {
+            if contains_token_at_host_boundary(&lower, &token) {
+                return true;
+            }
+        }
+        false
     })
+}
+
+fn is_forbidden_public_kind0_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "neighborhood_label"
+            | "linked_shop_pubkey"
+            | "linked_owner_pubkey"
+            | "kijiji_slot"
+            | "is_shop_profile"
+            | "role_badge"
+    )
+}
+
+fn json_value_violates_public_scope(
+    val: &serde_json::Value,
+    known_private_community_relays: &[&str],
+    check_forbidden_kind0_keys: bool,
+) -> Option<&'static str> {
+    match val {
+        serde_json::Value::String(s) => {
+            if contains_any_private_relay(s, known_private_community_relays) {
+                return Some("private community origin in decoded JSON value blocked from PublicRelayPool");
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if let Some(reason) = json_value_violates_public_scope(
+                    item,
+                    known_private_community_relays,
+                    check_forbidden_kind0_keys,
+                ) {
+                    return Some(reason);
+                }
+            }
+            None
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if check_forbidden_kind0_keys && is_forbidden_public_kind0_key(k) && !v.is_null() {
+                    return Some("community-only kind:0 field blocked from PublicInternational");
+                }
+                if contains_any_private_relay(k, known_private_community_relays) {
+                    return Some("private community origin in JSON key blocked from PublicRelayPool");
+                }
+                if let Some(reason) = json_value_violates_public_scope(
+                    v,
+                    known_private_community_relays,
+                    check_forbidden_kind0_keys,
+                ) {
+                    return Some(reason);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Validates an outbound event against the Dual-Scope `NIP-70` Firewall and `NIP-04` hard ban.
@@ -71,56 +229,92 @@ pub fn validate_outbound_scope(
                 .with_detail("LOCAL_COMMUNITY, NIP-70 ['-'], or community-only kind blocked from PublicRelayPool"));
             }
 
-            // Block leaking private community relay/Blossom URLs across kind:0, 1, 3, 5, 6, 7, 10002, 9734, 9735 (`SEC-P4S5-02`, `ADR-0006` §10.3 & §10.6)
-            if matches!(
-                event.kind,
-                KIND_PROFILE_METADATA
-                    | 1
-                    | KIND_FOLLOW_LIST
-                    | KIND_DELETION
-                    | KIND_REPOST
-                    | KIND_REACTION
-                    | KIND_RELAY_LIST_METADATA
-                    | KIND_ZAP_REQUEST
-                    | KIND_ZAP_RECEIPT
-            ) {
-                for tag in &event.tags {
-                    for val in tag.iter().skip(1) {
-                        if contains_any_private_relay(val, known_private_community_relays) {
-                            return Err(DomainError::new(
-                                ErrorCode::RelayScopeLeakBlocked,
-                                "core-protocol-engine::scope_firewall",
-                                trace_id,
-                            )
-                            .with_detail("private community relay or Blossom URL blocked from PublicRelayPool"));
-                        }
-                    }
-                }
-                if contains_any_private_relay(&event.content, known_private_community_relays) {
-                    return Err(DomainError::new(
-                        ErrorCode::RelayScopeLeakBlocked,
-                        "core-protocol-engine::scope_firewall",
-                        trace_id,
-                    )
-                    .with_detail("private community relay or Blossom URL in event content blocked from PublicRelayPool"));
-                }
-            }
-
-            // Block LocalCommunity neighborhood_label leakage in PublicInternational kind:0 (`NEG-01`)
-            if event.kind == KIND_PROFILE_METADATA {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&event.content) {
-                    if val
-                        .get("neighborhood_label")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())
-                    {
+            // Block leaking private community relay/Blossom hosts across ALL PublicInternational events
+            // regardless of scheme (`ws://`, `wss://`, `http://`, `https://`, `@<host>`, bare host) (`SEC-D-01`, `NEG-01`).
+            for tag in &event.tags {
+                for val in tag {
+                    if contains_any_private_relay(val, known_private_community_relays) {
                         return Err(DomainError::new(
                             ErrorCode::RelayScopeLeakBlocked,
                             "core-protocol-engine::scope_firewall",
                             trace_id,
                         )
-                        .with_detail("neighborhood_label blocked from PublicInternational kind:0"));
+                        .with_detail(
+                            "private community relay or Blossom origin blocked from PublicRelayPool",
+                        ));
                     }
+                }
+            }
+            if contains_any_private_relay(&event.content, known_private_community_relays) {
+                return Err(DomainError::new(
+                    ErrorCode::RelayScopeLeakBlocked,
+                    "core-protocol-engine::scope_firewall",
+                    trace_id,
+                )
+                .with_detail(
+                    "private community relay or Blossom origin in event content blocked from PublicRelayPool",
+                ));
+            }
+
+            // Strict fail-closed validation on PublicInternational kind:0 (`SEC-D-01`, `NEG-01`):
+            // - Reject any `["kijiji_slot", ...]` tag
+            // - Require valid JSON object content
+            // - Reject any present non-null community-only key (case-insensitive)
+            // - Inspect decoded JSON strings/keys to defeat `\/` and `\u002f` escape bypasses
+            if event.kind == KIND_PROFILE_METADATA {
+                if event.tags.iter().any(|t| {
+                    t.first()
+                        .is_some_and(|k| k.eq_ignore_ascii_case("kijiji_slot"))
+                }) {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayScopeLeakBlocked,
+                        "core-protocol-engine::scope_firewall",
+                        trace_id,
+                    )
+                    .with_detail("kijiji_slot tag blocked from PublicInternational kind:0"));
+                }
+                let parsed = serde_json::from_str::<serde_json::Value>(&event.content).map_err(
+                    |_| {
+                        DomainError::new(
+                            ErrorCode::RelayScopeLeakBlocked,
+                            "core-protocol-engine::scope_firewall",
+                            trace_id,
+                        )
+                        .with_detail(
+                            "PublicInternational kind:0 content must be a valid JSON object",
+                        )
+                    },
+                )?;
+                if !parsed.is_object() {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayScopeLeakBlocked,
+                        "core-protocol-engine::scope_firewall",
+                        trace_id,
+                    )
+                    .with_detail("PublicInternational kind:0 content must be a JSON object"));
+                }
+                if let Some(reason) =
+                    json_value_violates_public_scope(&parsed, known_private_community_relays, true)
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayScopeLeakBlocked,
+                        "core-protocol-engine::scope_firewall",
+                        trace_id,
+                    )
+                    .with_detail(reason));
+                }
+            } else if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&event.content) {
+                // Also inspect decoded JSON content on other PublicInternational kinds (e.g., kind:3)
+                // so JSON escapes (`\/`, `\u002f`, `\u0065`) cannot bypass private-origin checks.
+                if let Some(reason) =
+                    json_value_violates_public_scope(&parsed, known_private_community_relays, false)
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayScopeLeakBlocked,
+                        "core-protocol-engine::scope_firewall",
+                        trace_id,
+                    )
+                    .with_detail(reason));
                 }
             }
 
@@ -134,9 +328,11 @@ pub fn validate_outbound_scope(
                             .any(|t| t.first().map(String::as_str) == Some("-"));
                         let inner_has_priv_relay = inner.tags.iter().any(|t| {
                             t.iter()
-                                .skip(1)
                                 .any(|v| contains_any_private_relay(v, known_private_community_relays))
-                        });
+                        }) || contains_any_private_relay(
+                            &inner.content,
+                            known_private_community_relays,
+                        );
                         if inner_has_dash
                             || inner.first_tag_value("h").is_some()
                             || inner_has_priv_relay
@@ -544,5 +740,153 @@ mod tests {
             .code,
             ErrorCode::RelayScopeLeakBlocked
         );
+    }
+
+    #[test]
+    fn sec_d_01_public_kind0_blocks_forbidden_keys_invalid_json_escapes_and_cross_scheme_hosts() {
+        let priv_origins = [
+            "wss://relay.kijiji.example",
+            "https://media.kijiji.example",
+        ];
+
+        // 1. Clean PublicInternational kind:0 passes
+        let clean_k0 = mk_event(
+            KIND_PROFILE_METADATA,
+            vec![],
+            r#"{"name":"alice","display_name":"Alice","picture":"https://blossom.primal.net/a.jpg","lud16":"alice@getalby.com"}"#,
+        );
+        assert!(validate_outbound_scope(
+            &clean_k0,
+            RelayScope::PublicInternational,
+            RelayScope::PublicInternational,
+            &priv_origins,
+            "t-secd01-ok"
+        )
+        .is_ok());
+
+        // 2. Non-JSON and non-object kind:0 fail closed
+        for bad_content in ["not-json", "[1,2,3]", "\"string\"", "123", "null"] {
+            let ev = mk_event(KIND_PROFILE_METADATA, vec![], bad_content);
+            assert_eq!(
+                validate_outbound_scope(
+                    &ev,
+                    RelayScope::PublicInternational,
+                    RelayScope::PublicInternational,
+                    &priv_origins,
+                    "t-secd01-bad-json"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::RelayScopeLeakBlocked,
+                "expected fail-closed on non-object kind:0 content: {bad_content}"
+            );
+        }
+
+        // 3. Every forbidden community-only key (including mixed-case variants) rejected when non-null
+        for forbidden_payload in [
+            r#"{"name":"alice","neighborhood_label":"Westside"}"#,
+            r#"{"name":"alice","Neighborhood_Label":""}"#,
+            r#"{"name":"alice","linked_shop_pubkey":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+            r#"{"name":"alice","LINKED_OWNER_PUBKEY":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
+            r#"{"name":"alice","kijiji_slot":"shop"}"#,
+            r#"{"name":"alice","is_shop_profile":false}"#,
+            r#"{"name":"alice","role_badge":"VerifiedMerchant"}"#,
+        ] {
+            let ev = mk_event(KIND_PROFILE_METADATA, vec![], forbidden_payload);
+            assert_eq!(
+                validate_outbound_scope(
+                    &ev,
+                    RelayScope::PublicInternational,
+                    RelayScope::PublicInternational,
+                    &priv_origins,
+                    "t-secd01-forbidden-key"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::RelayScopeLeakBlocked,
+                "expected forbidden kind:0 key blocked: {forbidden_payload}"
+            );
+        }
+
+        // 4. ["kijiji_slot", ...] tag blocked on PublicInternational kind:0
+        let tagged_k0 = mk_event(
+            KIND_PROFILE_METADATA,
+            vec![vec!["kijiji_slot", "shop"]],
+            r#"{"name":"alice"}"#,
+        );
+        assert_eq!(
+            validate_outbound_scope(
+                &tagged_k0,
+                RelayScope::PublicInternational,
+                RelayScope::PublicInternational,
+                &priv_origins,
+                "t-secd01-slot-tag"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+
+        // 5. JSON-escaped private media/relay URLs (`\/`, `\u002f`, unicode-escaped host char) blocked
+        for escaped_payload in [
+            r#"{"name":"alice","picture":"https:\/\/media.kijiji.example\/avatar.png"}"#,
+            r#"{"name":"alice","picture":"https:\u002f\u002fmedia.kijiji.example\u002favatar.png"}"#,
+            r#"{"name":"alice","picture":"https://media.kijiji.\u0065xample/avatar.png"}"#,
+        ] {
+            let ev = mk_event(KIND_PROFILE_METADATA, vec![], escaped_payload);
+            assert_eq!(
+                validate_outbound_scope(
+                    &ev,
+                    RelayScope::PublicInternational,
+                    RelayScope::PublicInternational,
+                    &priv_origins,
+                    "t-secd01-escaped"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::RelayScopeLeakBlocked,
+                "expected JSON-escaped private origin blocked: {escaped_payload}"
+            );
+        }
+
+        // 6. Cross-scheme private relay host (`https://`, `http://`, `ws://`, `@<host>`, bare host) blocked
+        for cross_scheme_payload in [
+            r#"{"name":"alice","website":"https://relay.kijiji.example/about"}"#,
+            r#"{"name":"alice","website":"http://relay.kijiji.example:8080/x"}"#,
+            r#"{"name":"alice","about":"find me at ws://relay.kijiji.example"}"#,
+            r#"{"name":"alice","lud16":"alice@relay.kijiji.example"}"#,
+            r#"{"name":"alice","nip05":"alice@relay.kijiji.example"}"#,
+            r#"{"name":"alice","about":"join relay.kijiji.example today"}"#,
+        ] {
+            let ev = mk_event(KIND_PROFILE_METADATA, vec![], cross_scheme_payload);
+            assert_eq!(
+                validate_outbound_scope(
+                    &ev,
+                    RelayScope::PublicInternational,
+                    RelayScope::PublicInternational,
+                    &priv_origins,
+                    "t-secd01-cross-scheme"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::RelayScopeLeakBlocked,
+                "expected cross-scheme private host blocked: {cross_scheme_payload}"
+            );
+        }
+
+        // 7. Unrelated superstring / different domain must NOT false-positive
+        let unrelated_k0 = mk_event(
+            KIND_PROFILE_METADATA,
+            vec![],
+            r#"{"name":"alice","website":"https://notrelay.kijiji.example/bio","about":"also relay.kijiji.example.org"}"#,
+        );
+        assert!(validate_outbound_scope(
+            &unrelated_k0,
+            RelayScope::PublicInternational,
+            RelayScope::PublicInternational,
+            &priv_origins,
+            "t-secd01-no-false-positive"
+        )
+        .is_ok());
     }
 }

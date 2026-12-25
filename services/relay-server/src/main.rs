@@ -5,14 +5,14 @@
 //! invalid `PCA_LNURL_*` / `FF_*` / `PCA_METRICS_BIND_ADDR`, or any weakened 7-point `startup_preflight`
 //! invariant, and optionally binds an isolated loopback/private `/metrics` listener (`0` new crates).
 
-use core_ports::{ClockPort, EntropyPort};
+use core_ports::{ClockPort, EntropyPort, TileUpstreamPort};
 use core_protocol_engine::nip42::RelayBootConfig;
 use core_redaction::RedactionGate;
-use core_types::{DirectoryCard7Fields, ErrorCode};
+use core_types::{DirectoryCard7Fields, DomainError, ErrorCode};
 use relay_server::{
     admission::{parse_issue_invite_cli, run_issue_invite},
     db::{init_relay_db_pool, validate_database_url_policy},
-    map_tiles::{RelayMapConfig, UnavailableTileUpstream},
+    map_tiles::{PinnedHttpsTileUpstream, RelayMapConfig, UnavailableTileUpstream},
     startup_preflight::{
         parse_feature_flags_env_config, parse_lnurl_env_config, parse_metrics_bind_addr,
         parse_trusted_proxy_ip, RelayServerConfig,
@@ -200,6 +200,21 @@ async fn probe_local_readyz(target: SocketAddr) -> bool {
     )
 }
 
+/// Selects the boot [`TileUpstreamPort`] (`ADR-0007` §4.2):
+/// - `tile_proxy_enabled == true`: constructs live SSRF-pinned [`PinnedHttpsTileUpstream`]
+/// - `tile_proxy_enabled == false`: keeps fail-closed [`UnavailableTileUpstream`].
+fn build_boot_tile_upstream(
+    map_config: &RelayMapConfig,
+    trace_id: &str,
+) -> Result<Arc<dyn TileUpstreamPort>, DomainError> {
+    if map_config.tile_proxy_enabled {
+        let upstream = PinnedHttpsTileUpstream::new(&map_config.tile_upstream_base_url, trace_id)?;
+        Ok(Arc::new(upstream))
+    } else {
+        Ok(Arc::new(UnavailableTileUpstream))
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli_args: Vec<String> = env::args().skip(1).collect();
@@ -374,6 +389,16 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let tile_upstream = match build_boot_tile_upstream(&map_config, "boot") {
+        Ok(u) => u,
+        Err(e) => {
+            emit_boot_error(
+                e.code,
+                "failed initializing ADR-0007 pinned HTTPS tile upstream (fail-closed pre-bind exit)",
+            );
+            return ExitCode::FAILURE;
+        }
+    };
 
     let cfg = RelayServerConfig {
         community_slug: env::var("PCA_COMMUNITY_SLUG").unwrap_or_default(),
@@ -424,7 +449,7 @@ async fn main() -> ExitCode {
         Arc::new(SystemClock),
         Arc::new(OsCsprngEntropy),
         map_config,
-        Arc::new(UnavailableTileUpstream),
+        tile_upstream,
         "boot",
     )
     .await
@@ -655,5 +680,64 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn boot_tile_upstream_switches_cleanly_between_disabled_and_enabled_map_configs() {
+        // 1. Default disabled config with unset PCA_MAP_BBOX boots fail-closed with UnavailableTileUpstream
+        let disabled_cfg = RelayMapConfig::from_env_lookup(
+            |k| match k {
+                "FF_MAP_TILE_PROXY_ENABLED" => Some("false".to_string()),
+                "FF_MAP_BTCMAP_SYNC_ENABLED" => Some("false".to_string()),
+                "PCA_TILE_CACHE_DIR" => Some("/var/lib/pca/tile-cache".to_string()),
+                "PCA_TILE_CACHE_MAX_BYTES" => Some("52428800".to_string()),
+                "PCA_TILE_CACHE_TTL_SECONDS" => Some("1209600".to_string()),
+                _ => None,
+            },
+            "t-boot-off",
+        )
+        .unwrap();
+        assert!(!disabled_cfg.tile_proxy_enabled);
+        assert!(disabled_cfg.bbox.is_none());
+        let disabled_upstream = build_boot_tile_upstream(&disabled_cfg, "t-boot-off").unwrap();
+        let disabled_err = disabled_upstream
+            .fetch_tile_png(15, 19736, 16502, "t-off-call")
+            .unwrap_err();
+        assert_eq!(disabled_err.code, ErrorCode::RelayUnreachable);
+        assert_eq!(
+            disabled_err.safe_detail.as_deref(),
+            Some("tile upstream transport not configured")
+        );
+
+        // 2. Empty PCA_MAP_BBOX="" MUST still fail closed!
+        assert_eq!(
+            RelayMapConfig::from_env_lookup(
+                |k| match k {
+                    "PCA_MAP_BBOX" => Some(String::new()),
+                    _ => None,
+                },
+                "t-empty-bbox"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // 3. Enabled tile proxy with valid PCA_MAP_BBOX constructs live PinnedHttpsTileUpstream
+        let enabled_cfg = RelayMapConfig::from_env_lookup(
+            |k| match k {
+                "FF_MAP_TILE_PROXY_ENABLED" => Some("true".to_string()),
+                "PCA_MAP_BBOX" => Some("-1.35,36.75,-1.25,36.85".to_string()),
+                "PCA_TILE_CACHE_DIR" => Some("/var/lib/pca/tile-cache".to_string()),
+                "PCA_TILE_CACHE_MAX_BYTES" => Some("52428800".to_string()),
+                "PCA_TILE_CACHE_TTL_SECONDS" => Some("1209600".to_string()),
+                _ => None,
+            },
+            "t-boot-on",
+        )
+        .unwrap();
+        assert!(enabled_cfg.tile_proxy_enabled);
+        assert!(enabled_cfg.bbox.is_some());
+        assert!(build_boot_tile_upstream(&enabled_cfg, "t-boot-on").is_ok());
     }
 }

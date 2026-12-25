@@ -107,6 +107,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
   bool _copiedLud16 = false;
   bool _isUploadingPhoto = false;
   bool _uploadingBanner = false;
+  bool _isHydratingFromNostr = false;
   final Set<bool> _clearedAvatarSlots = <bool>{};
   final Set<bool> _clearedCoverSlots = <bool>{};
   bool _hasShopPinSensitiveLock = false;
@@ -383,6 +384,76 @@ class _EditProfilePageState extends State<EditProfilePage> {
     });
     if (res.success) {
       widget.onStateChanged();
+    }
+  }
+
+  void _togglePublicNostrSync(bool enabled) {
+    if (_isShop) return;
+    final ProfileOperationResult res =
+        widget.facade.setSyncProfileToPublicNostr(enabled);
+    setState(() {
+      if (res.success) {
+        _refreshProfileModelOnly();
+        _statusMessage = res.message;
+        _statusTraceId = null;
+        _statusIsError = false;
+      } else {
+        _statusMessage = res.errorCode != null
+            ? '${res.message} (${res.errorCode})'
+            : res.message;
+        _statusTraceId = res.traceId;
+        _statusIsError = true;
+      }
+    });
+    if (res.success) {
+      widget.onStateChanged();
+    }
+  }
+
+  Future<void> _refreshFromPublicNostr() async {
+    if (_isShop || _isHydratingFromNostr) return;
+    setState(() {
+      _isHydratingFromNostr = true;
+      _statusMessage = null;
+      _statusTraceId = null;
+      _statusIsError = false;
+    });
+    try {
+      final ProfileHydrationResult res =
+          await widget.facade.hydrateOwnProfileFromPublicRelays();
+      if (!mounted) return;
+      setState(() {
+        _isHydratingFromNostr = false;
+        if (res.success) {
+          if (res.hydrated) {
+            _clearedAvatarSlots.remove(false);
+            _clearedCoverSlots.remove(false);
+            _loadCurrentSlot();
+          } else {
+            _refreshProfileModelOnly();
+          }
+          _statusMessage = res.message;
+          _statusTraceId = null;
+          _statusIsError = false;
+        } else {
+          _statusMessage = res.errorCode != null
+              ? '${res.message} (${res.errorCode})'
+              : res.message;
+          _statusTraceId = res.traceId;
+          _statusIsError = true;
+        }
+      });
+      if (res.success && res.hydrated) {
+        widget.onStateChanged();
+      }
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _isHydratingFromNostr = false;
+        _statusMessage = 'Could not reach public Nostr relays right now.';
+        _statusTraceId = 'profile-hydrate-error';
+        _statusIsError = true;
+      });
     }
   }
 
@@ -883,6 +954,12 @@ class _EditProfilePageState extends State<EditProfilePage> {
                       _buildAboutCard(),
                       const SizedBox(height: 12),
 
+                      // Section 2.5: Public Nostr Profile Sync & Refresh (Personal tab only; Shop stays community-only)
+                      if (!_isShop) ...<Widget>[
+                        _buildPublicNostrSyncCard(),
+                        const SizedBox(height: 12),
+                      ],
+
                       // Section 3: Lightning Address Card (ZERO BYO jargon!)
                       _buildLightningAddressCard(
                         snapshot: snapshot,
@@ -920,22 +997,31 @@ class _EditProfilePageState extends State<EditProfilePage> {
 
   Widget _buildCoverAndPhotoCard() {
     final String? allowedBlossomOrigin = widget.facade.activeBlossomOriginUrl;
-    final String? pinnedCoverUrl = !_clearedCoverSlots.contains(_isShop)
-        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+    final bool allowPublicProfileMedia = !_isShop;
+    final String? resolvedCoverUrl = !_clearedCoverSlots.contains(_isShop)
+        ? AppRuntimeFacade.resolveDisplayImageUrl(
             _activeProfile.bannerUrl,
+            isInternational: false,
+            showInternationalImages: false,
             allowedBlossomOriginUrl: allowedBlossomOrigin,
+            privateCommunityHosts: widget.facade.privateCommunityHosts,
+            allowPublicHttps: allowPublicProfileMedia,
           )
         : null;
-    final String? pinnedAvatarUrl = !_clearedAvatarSlots.contains(_isShop)
-        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+    final String? resolvedAvatarUrl = !_clearedAvatarSlots.contains(_isShop)
+        ? AppRuntimeFacade.resolveDisplayImageUrl(
             _activeProfile.pictureUrl,
+            isInternational: false,
+            showInternationalImages: false,
             allowedBlossomOriginUrl: allowedBlossomOrigin,
+            privateCommunityHosts: widget.facade.privateCommunityHosts,
+            allowPublicHttps: allowPublicProfileMedia,
           )
         : null;
     final bool hasCoverBytes = _activeProfile.bannerBytes != null;
-    final bool hasCoverUrl = !hasCoverBytes && pinnedCoverUrl != null;
+    final bool hasCoverUrl = !hasCoverBytes && resolvedCoverUrl != null;
     final bool hasAvatarBytes = _activeProfile.pictureBytes != null;
-    final bool hasAvatarUrl = !hasAvatarBytes && pinnedAvatarUrl != null;
+    final bool hasAvatarUrl = !hasAvatarBytes && resolvedAvatarUrl != null;
     final bool hasAnyCover = hasCoverBytes || hasCoverUrl;
     final bool hasAnyAvatar = hasAvatarBytes || hasAvatarUrl;
 
@@ -974,7 +1060,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
                         ? KijijiBlossomImage(
                             key: const Key('profile_cover_network_image'),
                             facade: widget.facade,
-                            imageUrl: pinnedCoverUrl,
+                            imageUrl: resolvedCoverUrl,
+                            allowPublicHttps: allowPublicProfileMedia,
                             fit: BoxFit.cover,
                             fallbackBuilder: (_) => const SizedBox.shrink(),
                           )
@@ -1015,7 +1102,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
                                     'profile_avatar_network_image',
                                   ),
                                   facade: widget.facade,
-                                  imageUrl: pinnedAvatarUrl,
+                                  imageUrl: resolvedAvatarUrl,
+                                  allowPublicHttps: allowPublicProfileMedia,
                                   width: 70,
                                   height: 70,
                                   fit: BoxFit.cover,
@@ -1247,6 +1335,75 @@ class _EditProfilePageState extends State<EditProfilePage> {
     );
   }
 
+  Widget _buildPublicNostrSyncCard() {
+    return BorderlessCard(
+      key: const Key('profile_public_sync_card'),
+      padding: const EdgeInsets.fromLTRB(4, 6, 4, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          SwitchListTile(
+            key: const Key('profile_public_sync_switch'),
+            contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+            title: const Text(
+              'Sync profile to Public Nostr',
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w800,
+                color: KijijiTokens.inkPrimary,
+              ),
+            ),
+            subtitle: const Text(
+              'Shares name, bio, public photo & Lightning Address with global Nostr. Neighborhood & Shop stay private.',
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.35,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+            value: _activeProfile.syncProfileToPublicNostr,
+            onChanged: _togglePublicNostrSync,
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+            child: OutlinedButton.icon(
+              key: const Key('profile_refresh_from_nostr_btn'),
+              onPressed: _isHydratingFromNostr
+                  ? null
+                  : () => _refreshFromPublicNostr().ignore(),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(44, 42),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 8,
+                ),
+              ),
+              icon: _isHydratingFromNostr
+                  ? const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: KijijiTokens.accentBitcoin,
+                      ),
+                    )
+                  : const KijijiStiftIcon(StiftIconId.refresh, size: 16),
+              label: Text(
+                _isHydratingFromNostr ? 'Refreshing…' : 'Refresh from Nostr',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   String? _addressRailLabel() {
     final String? address = _activeProfile.lud16?.trim();
     if (address == null || address.isEmpty) {
@@ -1270,6 +1427,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
   }) {
     final bool hasAddress =
         _activeProfile.lud16 != null && _activeProfile.lud16!.isNotEmpty;
+    final bool isExternalAddress =
+        _activeProfile.lud16State == Lud16States.activeByoOverride;
     final String? railLabel = _addressRailLabel();
 
     return BorderlessCard(
@@ -1299,9 +1458,11 @@ class _EditProfilePageState extends State<EditProfilePage> {
             ],
           ),
           const SizedBox(height: 4),
-          const Text(
-            'Linked directly to your Bitcoin wallet in this app. Friends and customers can send you Bitcoin or zap your posts using this address.',
-            style: TextStyle(
+          Text(
+            isExternalAddress
+                ? 'Your external Lightning Address is active. Zaps and payments sent here arrive in your external wallet.'
+                : 'Linked directly to your Bitcoin wallet in this app. Friends and customers can send you Bitcoin or zap your posts using this address.',
+            style: const TextStyle(
               fontSize: 12.5,
               height: 1.35,
               color: KijijiTokens.inkSecondary,
@@ -1498,7 +1659,18 @@ class _EditProfilePageState extends State<EditProfilePage> {
           ],
           const SizedBox(height: 12),
 
-          // Simple Username Claim Row
+          // Simple Username Claim Row (clearly optional when External Address is active)
+          if (isExternalAddress) ...<Widget>[
+            const Text(
+              'Optional: you can also claim an app wallet address anytime.',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+            const SizedBox(height: 6),
+          ],
           Row(
             children: <Widget>[
               Expanded(
@@ -1510,7 +1682,9 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   enableSuggestions: false,
                   scrollPadding: _keyboardSafeScrollPadding,
                   decoration: _softInputDecoration(
-                    label: 'Choose your name',
+                    label: isExternalAddress
+                        ? 'Optional app address'
+                        : 'Choose your name',
                     suffixText: '@${widget.facade.platformLnurlDomain}',
                   ),
                 ),
@@ -1632,15 +1806,15 @@ class _EditProfilePageState extends State<EditProfilePage> {
             ),
           ],
 
-          // Read-only notice if an External Lightning Address is active (configured in Settings -> Advanced Wallet Settings)
-          if (_activeProfile.lud16State == Lud16States.activeByoOverride) ...<Widget>[
+          // Calm notice if an External Lightning Address is active (configured in Settings -> Wallet)
+          if (isExternalAddress) ...<Widget>[
             const SizedBox(height: 12),
             Container(
               key: const Key('profile_external_address_active_notice'),
               width: double.infinity,
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: KijijiTokens.statusCautionTint,
+                color: KijijiTokens.surfacePaper,
                 borderRadius: BorderRadius.circular(14),
               ),
               child: Row(
@@ -1649,17 +1823,17 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   const KijijiStiftIcon(
                     StiftIconId.externalLink,
                     size: 16,
-                    color: KijijiTokens.statusCaution,
+                    color: KijijiTokens.inkSecondary,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Using external address ${_activeProfile.lud16 ?? ''}. Payments go to that other wallet. Change or turn this off in Settings → Advanced Wallet Settings.',
+                      'Active external address: ${_activeProfile.lud16 ?? ''}. Zaps and payments arrive in your external wallet. Manage anytime in Settings → Wallet.',
                       style: const TextStyle(
                         fontSize: 12,
                         height: 1.35,
                         fontWeight: FontWeight.w600,
-                        color: KijijiTokens.statusCaution,
+                        color: KijijiTokens.inkSecondary,
                       ),
                     ),
                   ),

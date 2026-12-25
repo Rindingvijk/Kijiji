@@ -418,6 +418,7 @@ class _SettingsSectionRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final bool isRtl = Directionality.of(context) == TextDirection.rtl;
     return ListTile(
       key: tileKey,
       leading: CircleAvatar(
@@ -448,9 +449,12 @@ class _SettingsSectionRow extends StatelessWidget {
           color: KijijiTokens.inkSecondary,
         ),
       ),
-      trailing: const KijijiStiftIcon(
-        StiftIconId.chevronRight,
-        color: KijijiTokens.inkMuted,
+      trailing: Transform.flip(
+        flipX: isRtl,
+        child: const KijijiStiftIcon(
+          StiftIconId.chevronRight,
+          color: KijijiTokens.inkMuted,
+        ),
       ),
       onTap: onTap,
     );

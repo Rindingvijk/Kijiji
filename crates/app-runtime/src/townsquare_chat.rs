@@ -2381,6 +2381,7 @@ impl AppRuntime {
         let (slug, bound_owner_pk): (&str, Option<&str>) =
             if let Some((slug_part, owner_part)) = remainder.split_once('/') {
                 if owner_part.contains('/')
+                    || slug_part.starts_with('#')
                     || !is_valid_member_group_slug(slug_part)
                     || !is_canonical_hex64(owner_part)
                 {
@@ -2401,7 +2402,10 @@ impl AppRuntime {
                 }
                 (slug_part, Some(owner_part))
             } else {
-                if !is_valid_member_group_slug(remainder) || !is_auth_steward {
+                if remainder.starts_with('#')
+                    || !is_valid_member_group_slug(remainder)
+                    || !is_auth_steward
+                {
                     return false;
                 }
                 (remainder, None)
@@ -2428,7 +2432,8 @@ impl AppRuntime {
             return false;
         };
         if let Some(ref wire_slug) = wire.slug {
-            if wire_slug.trim() != slug {
+            let trimmed_wire_slug = wire_slug.trim();
+            if trimmed_wire_slug.starts_with('#') || trimmed_wire_slug != slug {
                 return false;
             }
         }
@@ -8512,5 +8517,95 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn sec_d_02_ingest_group_metadata_30078_rejects_leading_hash_slugs_fail_closed() {
+        let (rt, _clock, _rng, own_pk) = mk_runtime(1_760_000_000, 9901);
+        let suffix = creator_slug_tag(&own_pk);
+        let valid_slug = format!("group-builders-{suffix}");
+
+        // Helper to sign a local NIP-70 kind:30078 event from own vault
+        let sign_30078 = |d_tag: &str, content: serde_json::Value| {
+            rt.security
+                .sign_and_validate_egress_event(
+                    RelayScope::LocalCommunity,
+                    RelayScope::LocalCommunity,
+                    &[],
+                    30078,
+                    vec![vec!["-".to_string()], vec!["d".to_string(), d_tag.to_string()]],
+                    content.to_string(),
+                    rt.entropy.as_ref(),
+                    "t-secd02-sign",
+                )
+                .expect("sign 30078")
+        };
+
+        // 1. Leading `#` in `d`-tag slug (`kijiji/group/#group-builders-.../<pk>`) rejected fail-closed
+        let bad_d_tag_owner = sign_30078(
+            &format!("{GROUP_METADATA_D_TAG_PREFIX}#{valid_slug}/{own_pk}"),
+            serde_json::json!({
+                "slug": format!("#{valid_slug}"),
+                "name": "Hash Prefix Group",
+                "access_mode": "open_community",
+                "archived": false
+            }),
+        );
+        assert!(
+            !rt.ingest_synced_nip29_group_metadata_30078(&bad_d_tag_owner, "t-secd02-bad-d1"),
+            "leading '#' in d-tag owner slug must be rejected fail-closed"
+        );
+
+        // 2. Leading `#` in steward vanity `d`-tag (`kijiji/group/#group-stewards`) rejected fail-closed
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            let active_id = cg.active_community_id.clone();
+            if let Some(c) = cg.joined.iter_mut().find(|c| c.community_id == active_id) {
+                c.role = CommunityRole::Owner;
+            }
+        }
+        let bad_d_tag_steward = sign_30078(
+            &format!("{GROUP_METADATA_D_TAG_PREFIX}#group-stewards"),
+            serde_json::json!({
+                "slug": "#group-stewards",
+                "name": "Hash Steward Group",
+                "access_mode": "open_community",
+                "archived": false
+            }),
+        );
+        assert!(
+            !rt.ingest_synced_nip29_group_metadata_30078(&bad_d_tag_steward, "t-secd02-bad-d2"),
+            "leading '#' in steward vanity d-tag slug must be rejected fail-closed"
+        );
+
+        // 3. Clean `d`-tag with `#`-prefixed JSON `slug` rejected fail-closed
+        let bad_json_slug = sign_30078(
+            &format!("{GROUP_METADATA_D_TAG_PREFIX}{valid_slug}/{own_pk}"),
+            serde_json::json!({
+                "slug": format!("#{valid_slug}"),
+                "name": "Mismatch JSON Hash Slug",
+                "access_mode": "open_community",
+                "archived": false
+            }),
+        );
+        assert!(
+            !rt.ingest_synced_nip29_group_metadata_30078(&bad_json_slug, "t-secd02-bad-json"),
+            "leading '#' in JSON slug must be rejected fail-closed"
+        );
+
+        // 4. Clean `d`-tag and clean JSON `slug` ingests cleanly
+        let clean_ev = sign_30078(
+            &format!("{GROUP_METADATA_D_TAG_PREFIX}{valid_slug}/{own_pk}"),
+            serde_json::json!({
+                "slug": valid_slug,
+                "name": "Builders Circle",
+                "access_mode": "open_community",
+                "archived": false
+            }),
+        );
+        assert!(
+            rt.ingest_synced_nip29_group_metadata_30078(&clean_ev, "t-secd02-clean"),
+            "clean group metadata 30078 must ingest"
+        );
     }
 }

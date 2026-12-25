@@ -1713,7 +1713,9 @@ class UserProfileModel {
     this.payoutTargetChangedRecently = false,
     this.payoutTargetUpdatedAtUnix,
     this.isFollowing = false,
-  });
+    bool? syncProfileToPublicNostr,
+  }) : syncProfileToPublicNostr =
+            isShopProfile ? false : (syncProfileToPublicNostr ?? true);
 
   final String pubkey;
   final bool isShopProfile;
@@ -1762,6 +1764,11 @@ class UserProfileModel {
   final bool payoutTargetChangedRecently;
   final int? payoutTargetUpdatedAtUnix;
   final bool isFollowing;
+
+  /// Decision A1: Whether Personal `kind:0` profile metadata & avatar/cover sync
+  /// to global public Nostr relays & Public Blossom (defaults `true` for Personal,
+  /// ALWAYS `false` for Shop).
+  final bool syncProfileToPublicNostr;
 
   bool get isLud16Active =>
       lud16State == Lud16States.activeSparkBound ||
@@ -1840,10 +1847,12 @@ class UserProfileModel {
     int? payoutTargetUpdatedAtUnix,
     bool clearPayoutTargetUpdatedAtUnix = false,
     bool? isFollowing,
+    bool? syncProfileToPublicNostr,
   }) {
+    final bool nextIsShop = isShopProfile ?? this.isShopProfile;
     return UserProfileModel(
       pubkey: pubkey ?? this.pubkey,
-      isShopProfile: isShopProfile ?? this.isShopProfile,
+      isShopProfile: nextIsShop,
       displayName: displayName ?? this.displayName,
       handle: clearHandle ? null : (handle ?? this.handle),
       lud16: clearLud16 ? null : (lud16 ?? this.lud16),
@@ -1891,8 +1900,47 @@ class UserProfileModel {
           ? null
           : (payoutTargetUpdatedAtUnix ?? this.payoutTargetUpdatedAtUnix),
       isFollowing: isFollowing ?? this.isFollowing,
+      syncProfileToPublicNostr: nextIsShop
+          ? false
+          : (syncProfileToPublicNostr ?? this.syncProfileToPublicNostr),
     );
   }
+}
+
+/// Result of querying public Nostr relays for the user's own `kind:0` metadata
+/// (`hydrate_own_profile_from_public_relays`, Sprint D Decision A1/A2).
+class ProfileHydrationResult {
+  const ProfileHydrationResult({
+    required this.success,
+    required this.hydrated,
+    required this.message,
+    this.displayName,
+    this.about,
+    this.pictureUrl,
+    this.bannerUrl,
+    this.website,
+    this.lud16,
+    this.nip05,
+    this.appliedExternalLud16 = false,
+    this.profile,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final bool hydrated;
+  final String message;
+  final String? displayName;
+  final String? about;
+  final String? pictureUrl;
+  final String? bannerUrl;
+  final String? website;
+  final String? lud16;
+  final String? nip05;
+  final bool appliedExternalLud16;
+  final UserProfileModel? profile;
+  final String? errorCode;
+  final String? traceId;
 }
 
 /// Multi-community summary & closed invite non-PII preview DTO.

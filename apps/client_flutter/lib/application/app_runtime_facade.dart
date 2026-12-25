@@ -487,8 +487,15 @@ abstract class AppRuntimeFacade {
 
   /// Resolves a display image URL (`pictureUrl`, `bannerUrl`, `authorPictureUrl`)
   /// respecting scope & privacy invariants (`SEC-B1-02`, `SEC-S106-01`, `NEG-01`):
-  /// - For `LocalCommunity` (`isInternational == false`): strictly enforces
-  ///   [sanitizePinnedBlossomImageUrl] against [allowedBlossomOriginUrl].
+  /// - For `LocalCommunity` (`isInternational == false`):
+  ///   - Always tries [sanitizePinnedBlossomImageUrl] against [allowedBlossomOriginUrl] first.
+  ///   - When [allowPublicHttps] is `false` (default — private attachments & Shop media),
+  ///     fails closed (`null`) for any non-pinned URL.
+  ///   - When [allowPublicHttps] is `true` (opt-in — Personal avatars/covers synced via
+  ///     Decision A1/A2 Public Blossom or imported from public Nostr), validates
+  ///     `https://` public FQDN while blocking [privateCommunityHosts] AND the
+  ///     [allowedBlossomOriginUrl] host (never falling back to unauthenticated fetches
+  ///     against a private community host).
   /// - For `International` (`isInternational == true`):
   ///   - Returns `null` when [showInternationalImages] is `false` (zero external fetches).
   ///   - Validates `https://` public FQDN & blocks [privateCommunityHosts] via
@@ -499,6 +506,7 @@ abstract class AppRuntimeFacade {
     required bool showInternationalImages,
     required String? allowedBlossomOriginUrl,
     Set<String> privateCommunityHosts = const <String>{},
+    bool allowPublicHttps = false,
   }) {
     if (rawUrl == null || rawUrl.trim().isEmpty) {
       return null;
@@ -513,10 +521,27 @@ abstract class AppRuntimeFacade {
         blockedHosts: privateCommunityHosts,
       )?.url;
     }
-    return sanitizePinnedBlossomImageUrl(
+    final String? pinned = sanitizePinnedBlossomImageUrl(
       rawUrl,
       allowedBlossomOriginUrl: allowedBlossomOriginUrl,
     );
+    if (pinned != null) {
+      return pinned;
+    }
+    if (!allowPublicHttps) {
+      return null;
+    }
+    final Set<String> blocked = <String>{...privateCommunityHosts};
+    final String? allowedHost =
+        _parsePinnedHttpsOriginHost(allowedBlossomOriginUrl);
+    if (allowedHost != null) {
+      blocked.add(allowedHost);
+    }
+    return ExternalMediaLinkSanitizer.sanitizeUrl(
+      rawUrl,
+      forceImageKind: true,
+      blockedHosts: blocked,
+    )?.url;
   }
 
   static final RegExp _canonicalHex64Pattern = RegExp(r'^[0-9a-f]{64}$');
@@ -710,6 +735,12 @@ abstract class AppRuntimeFacade {
 
   WalletOperationResult setActiveWalletSlot(ProfileSlot slot);
   FiatRateRefreshResult refreshFiatRates();
+
+  /// Non-blocking async fiat rate refresh (executes live HTTP fetch off the UI
+  /// thread in `RustFfiRuntimeFacade`, falling back cleanly to [refreshFiatRates]
+  /// in offline facades/test doubles).
+  Future<FiatRateRefreshResult> refreshFiatRatesAsync() =>
+      Future<FiatRateRefreshResult>.value(refreshFiatRates());
   WalletOperationResult configureFiatPreferences(String? currency);
   WalletOperationResult configureQuickZapDefault(int amountSats);
   SmartSendClassificationResult classifyPaymentTarget(String raw);
@@ -1711,6 +1742,8 @@ abstract class AppRuntimeFacade {
     required String about,
     String? pictureAssetPath,
     String? bannerAssetPath,
+    String? publicPictureUrl,
+    String? publicBannerUrl,
     bool clearPicture = false,
     bool clearBanner = false,
     String? website,
@@ -1745,6 +1778,15 @@ abstract class AppRuntimeFacade {
     String? website,
     String? neighborhoodLabel,
   });
+
+  /// Queries public Nostr relays for the user's own `kind:0` profile metadata
+  /// and hydrates empty/default Personal profile fields & external `lud16`
+  /// (`hydrate_own_profile_from_public_relays`, Sprint D Decision A1/A2).
+  Future<ProfileHydrationResult> hydrateOwnProfileFromPublicRelays();
+
+  /// Persists the Personal profile's dual-scope Public Nostr sync preference
+  /// (`set_sync_profile_to_public_nostr`, Sprint D Decision A1; Shop is always community-only).
+  ProfileOperationResult setSyncProfileToPublicNostr(bool enabled);
   List<CommunitySummaryModel> loadJoinedCommunities();
   CommunitySummaryModel loadActiveCommunity();
   CommunitySummaryModel previewClosedCommunityByInvite(String inviteCode);
@@ -9109,6 +9151,12 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     );
   }
 
+  /// Tracks Option 1 Dual-Upload public Blossom URLs & upload counts in tests (`CR-SD-B01`).
+  String? lastPublishedPublicPictureUrl;
+  String? lastPublishedPublicBannerUrl;
+  int publicBlossomUploadCount = 0;
+  int communityBlossomUploadCount = 0;
+
   @override
   ProfileOperationResult updateOwnProfile({
     required bool isShop,
@@ -9116,6 +9164,8 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     required String about,
     String? pictureAssetPath,
     String? bannerAssetPath,
+    String? publicPictureUrl,
+    String? publicBannerUrl,
     bool clearPicture = false,
     bool clearBanner = false,
     String? website,
@@ -9193,15 +9243,23 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     }
     final String? pinnedOrigin = activeBlossomOriginUrl;
     final String? sanitizedPicUrl = (!clearPicture && pictureAssetPath != null)
-        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+        ? AppRuntimeFacade.resolveDisplayImageUrl(
             pictureAssetPath,
+            isInternational: false,
+            showInternationalImages: false,
             allowedBlossomOriginUrl: pinnedOrigin,
+            privateCommunityHosts: privateCommunityHosts,
+            allowPublicHttps: !isShop,
           )
         : null;
     final String? sanitizedBannerUrl = (!clearBanner && bannerAssetPath != null)
-        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+        ? AppRuntimeFacade.resolveDisplayImageUrl(
             bannerAssetPath,
+            isInternational: false,
+            showInternationalImages: false,
             allowedBlossomOriginUrl: pinnedOrigin,
+            privateCommunityHosts: privateCommunityHosts,
+            allowPublicHttps: !isShop,
           )
         : null;
     final String? nextPicAsset = clearPicture
@@ -9245,6 +9303,24 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       shopName = cleanName;
     } else {
       _personalProfile = updated;
+      if (clearPicture) {
+        lastPublishedPublicPictureUrl = null;
+      } else if (publicPictureUrl != null) {
+        lastPublishedPublicPictureUrl = ExternalMediaLinkSanitizer.sanitizeUrl(
+          publicPictureUrl,
+          forceImageKind: true,
+          blockedHosts: privateCommunityHosts,
+        )?.url;
+      }
+      if (clearBanner) {
+        lastPublishedPublicBannerUrl = null;
+      } else if (publicBannerUrl != null) {
+        lastPublishedPublicBannerUrl = ExternalMediaLinkSanitizer.sanitizeUrl(
+          publicBannerUrl,
+          forceImageKind: true,
+          blockedHosts: privateCommunityHosts,
+        )?.url;
+      }
     }
     final String rawEvent = jsonEncode(<String, dynamic>{
       'kind': 0,
@@ -9356,14 +9432,43 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     final Uint8List cleanBytes =
         (isBanner ? current.bannerBytes : current.pictureBytes) ?? image.bytes;
     final String digest = sha256Hex(cleanBytes);
-    _blossomImageCache.putOwnedCopy(digest, cleanBytes);
+    final bool usePublicBlossom =
+        !isShop && current.syncProfileToPublicNostr && isLiveNetworkEnabled;
     final String? pinnedOrigin = activeBlossomOriginUrl;
-    final String? previewUrl = pinnedOrigin == null
-        ? null
-        : AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
-            '$pinnedOrigin/blossom/$digest',
-            allowedBlossomOriginUrl: pinnedOrigin,
-          );
+    final bool hasCommunityBlossom =
+        pinnedOrigin != null && pinnedOrigin.trim().isNotEmpty;
+    String? previewUrl;
+    String? publicMetaUrl;
+    if (usePublicBlossom) {
+      publicBlossomUploadCount += 1;
+      final String ext = image.mimeType == 'image/png'
+          ? 'png'
+          : (image.mimeType == 'image/webp' ? 'webp' : 'jpg');
+      publicMetaUrl = ExternalMediaLinkSanitizer.sanitizeUrl(
+        '$_publicBlossomServerUrl/$digest.$ext',
+        forceImageKind: true,
+        blockedHosts: privateCommunityHosts,
+      )?.url;
+      if (hasCommunityBlossom) {
+        communityBlossomUploadCount += 1;
+        _blossomImageCache.putOwnedCopy(digest, cleanBytes);
+        previewUrl = AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+          '$pinnedOrigin/blossom/$digest',
+          allowedBlossomOriginUrl: pinnedOrigin,
+        );
+      } else {
+        previewUrl = publicMetaUrl;
+      }
+    } else {
+      communityBlossomUploadCount += 1;
+      _blossomImageCache.putOwnedCopy(digest, cleanBytes);
+      previewUrl = !hasCommunityBlossom
+          ? null
+          : AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+              '$pinnedOrigin/blossom/$digest',
+              allowedBlossomOriginUrl: pinnedOrigin,
+            );
+    }
     final bool hasDraftOverrides = displayName != null ||
         about != null ||
         website != null ||
@@ -9383,6 +9488,8 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         bannerAssetPath: isBanner
             ? (previewUrl ?? current.bannerAssetPath)
             : (current.bannerUrl ?? current.bannerAssetPath),
+        publicPictureUrl: isBanner ? null : publicMetaUrl,
+        publicBannerUrl: isBanner ? publicMetaUrl : null,
         website: website ?? current.website,
         neighborhoodLabel: neighborhoodLabel ?? current.neighborhoodLabel,
         linkedShopPubkey: current.linkedShopPubkey,
@@ -9396,6 +9503,13 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
           message: saveRes.message,
           traceId: saveRes.traceId ?? localRes.traceId,
         );
+      }
+      if (!isShop && publicMetaUrl == null) {
+        if (isBanner) {
+          lastPublishedPublicBannerUrl = null;
+        } else {
+          lastPublishedPublicPictureUrl = null;
+        }
       }
       return ProfileOperationResult(
         success: true,
@@ -9425,6 +9539,11 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       _shopProfile = updated;
     } else {
       _personalProfile = updated;
+      if (isBanner) {
+        lastPublishedPublicBannerUrl = publicMetaUrl;
+      } else {
+        lastPublishedPublicPictureUrl = publicMetaUrl;
+      }
     }
     return ProfileOperationResult(
       success: true,
@@ -9435,6 +9554,106 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
           ? 'Cover photo updated with location metadata removed.'
           : 'Profile photo updated with location metadata removed.',
       traceId: localRes.traceId,
+    );
+  }
+
+  /// Optional test hook overriding [hydrateOwnProfileFromPublicRelays].
+  Future<ProfileHydrationResult> Function()? hydrateOwnProfileOverride;
+
+  /// Optional deterministic public Nostr profile payload applied by default
+  /// in [hydrateOwnProfileFromPublicRelays] when [hydrateOwnProfileOverride] is null.
+  ProfileHydrationResult? cannedHydrationResult;
+
+  int hydrateOwnProfileCallCount = 0;
+
+  @override
+  Future<ProfileHydrationResult> hydrateOwnProfileFromPublicRelays() async {
+    hydrateOwnProfileCallCount += 1;
+    final String traceId = _nextTrace('hydrate-profile');
+    if (hydrateOwnProfileOverride != null) {
+      return hydrateOwnProfileOverride!();
+    }
+    final ProfileHydrationResult? canned = cannedHydrationResult;
+    if (canned != null) {
+      if (canned.success && canned.hydrated) {
+        final String? safePic = AppRuntimeFacade.resolveDisplayImageUrl(
+          canned.pictureUrl,
+          isInternational: false,
+          showInternationalImages: false,
+          allowedBlossomOriginUrl: activeBlossomOriginUrl,
+          privateCommunityHosts: privateCommunityHosts,
+          allowPublicHttps: true,
+        );
+        final String? safeBanner = AppRuntimeFacade.resolveDisplayImageUrl(
+          canned.bannerUrl,
+          isInternational: false,
+          showInternationalImages: false,
+          allowedBlossomOriginUrl: activeBlossomOriginUrl,
+          privateCommunityHosts: privateCommunityHosts,
+          allowPublicHttps: true,
+        );
+        final String? validExtLud16 = canned.appliedExternalLud16 &&
+                canned.lud16 != null &&
+                canned.lud16!.trim().isNotEmpty
+            ? AppRuntimeFacade.validateLud16FormatStrict(canned.lud16!)
+            : null;
+        _personalProfile = _personalProfile.copyWith(
+          displayName: (canned.displayName != null &&
+                  canned.displayName!.trim().isNotEmpty)
+              ? canned.displayName!.trim()
+              : _personalProfile.displayName,
+          about: canned.about ?? _personalProfile.about,
+          pictureUrl: safePic ?? _personalProfile.pictureUrl,
+          bannerUrl: safeBanner ?? _personalProfile.bannerUrl,
+          website: canned.website ?? _personalProfile.website,
+          nip05: canned.nip05 ?? _personalProfile.nip05,
+          lud16: validExtLud16 ?? _personalProfile.lud16,
+          lud16State: validExtLud16 != null
+              ? Lud16States.activeByoOverride
+              : _personalProfile.lud16State,
+        );
+      }
+      return ProfileHydrationResult(
+        success: canned.success,
+        hydrated: canned.hydrated,
+        displayName: canned.displayName,
+        about: canned.about,
+        pictureUrl: canned.pictureUrl,
+        bannerUrl: canned.bannerUrl,
+        website: canned.website,
+        lud16: canned.lud16,
+        nip05: canned.nip05,
+        appliedExternalLud16: canned.appliedExternalLud16,
+        profile: _personalProfile,
+        message: canned.message,
+        errorCode: canned.errorCode,
+        traceId: canned.traceId ?? traceId,
+      );
+    }
+    return ProfileHydrationResult(
+      success: true,
+      hydrated: false,
+      profile: _personalProfile,
+      message: 'No public Nostr profile updates found.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  ProfileOperationResult setSyncProfileToPublicNostr(bool enabled) {
+    final String traceId = _nextTrace('public-sync-toggle');
+    _personalProfile = _personalProfile.copyWith(
+      syncProfileToPublicNostr: enabled,
+    );
+    return ProfileOperationResult(
+      success: true,
+      profile: _personalProfile,
+      lud16: _personalProfile.lud16,
+      lud16State: _personalProfile.lud16State,
+      message: enabled
+          ? 'Public Nostr profile sync turned on.'
+          : 'Public Nostr profile sync turned off. Your profile stays community-only.',
+      traceId: traceId,
     );
   }
 
@@ -10685,8 +10904,11 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     );
   }
 
+  int refreshFiatRatesCallCount = 0;
+
   @override
   FiatRateRefreshResult refreshFiatRates() {
+    refreshFiatRatesCallCount += 1;
     final String traceId = _nextTrace('rates');
     final CommunitySummaryModel activeComm = loadActiveCommunity();
     final String currency = _effectiveFiatCurrency(activeComm);
@@ -10714,6 +10936,10 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       traceId: traceId,
     );
   }
+
+  @override
+  Future<FiatRateRefreshResult> refreshFiatRatesAsync() =>
+      Future<FiatRateRefreshResult>.value(refreshFiatRates());
 
   @override
   WalletOperationResult configureFiatPreferences(String? currency) {

@@ -80,6 +80,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
   bool _showManualJoinFields = false;
   bool _isBusy = false;
   String? _pinError;
+  String? _hydrationNotice;
   String? _joinError;
   bool _joinErrorIsOffline = false;
   Nip11CommunityPreviewDto? _preview;
@@ -224,6 +225,24 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
     'PIN_LOCKED_COOLDOWN',
   };
 
+  Future<void> _hydrateImportedProfileBestEffort() async {
+    try {
+      final ProfileHydrationResult hydrated =
+          await widget.facade.hydrateOwnProfileFromPublicRelays();
+      if (!mounted || !hydrated.success || !hydrated.hydrated) {
+        return;
+      }
+      final String? name = hydrated.displayName?.trim();
+      setState(() {
+        _hydrationNotice = (name != null && name.isNotEmpty)
+            ? 'Loaded your Nostr profile ($name).'
+            : 'Loaded your existing Nostr profile.';
+      });
+    } on Object {
+      // Best-effort non-blocking hydration; stay calm if relays are offline.
+    }
+  }
+
   Future<void> _submitSpendPin() async {
     if (_isBusy) return;
     final String pin = _pinController.text.trim();
@@ -305,12 +324,17 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
       }
       if (mounted) {
         if (succeeded) {
+          final bool triggerImportHydration = _isImportFlow;
           setState(() {
             _isBusy = false;
             _pinError = null;
+            _hydrationNotice = null;
             _importedWalletAlreadyBackedUp = _isImportFlow && alreadyUnlocked;
             _step = 2;
           });
+          if (triggerImportHydration) {
+            _hydrateImportedProfileBestEffort().ignore();
+          }
         } else {
           setState(() {
             _isBusy = false;
@@ -1329,6 +1353,37 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
             color: KijijiTokens.inkSecondary,
           ),
         ),
+        if (_hydrationNotice != null) ...<Widget>[
+          const SizedBox(height: 12),
+          Container(
+            key: const Key('kijiji_onboard_profile_hydrated_banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: KijijiTokens.statusPositiveTint,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: <Widget>[
+                const KijijiStiftIcon(
+                  StiftIconId.checkCircle,
+                  size: 16,
+                  color: KijijiTokens.statusPositiveInk,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _hydrationNotice!,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.statusPositiveInk,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 16),
         if (widget.onScanQrUri != null) ...<Widget>[
           FilledButton.icon(

@@ -402,6 +402,8 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
             renderedImageUrls: renderedImageUrls,
           )
         : post.body;
+    final bool allowPublicAuthorAvatar =
+        !post.isInternational && post.authorSlot != ProfileSlot.shop;
     final String? resolvedAuthorPictureUrl =
         AppRuntimeFacade.resolveDisplayImageUrl(
       post.authorPictureUrl,
@@ -409,6 +411,7 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
       showInternationalImages: showIntlImages,
       allowedBlossomOriginUrl: _allowedBlossomOrigin,
       privateCommunityHosts: blockedHosts,
+      allowPublicHttps: allowPublicAuthorAvatar,
     );
     final List<String> hashtags =
         ExternalMediaLinkSanitizer.extractHashtags(post.body);
@@ -466,6 +469,7 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                                       privateCommunityHosts: blockedHosts,
                                       allowedBlossomOriginUrl:
                                           _allowedBlossomOrigin,
+                                      allowPublicHttps: allowPublicAuthorAvatar,
                                       width: 40,
                                       height: 40,
                                       fit: BoxFit.cover,
@@ -1129,6 +1133,12 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                 )
               else
                 ...replies.map((TownsquareReplyItem reply) {
+                  final bool replyIsShop = widget.facade
+                          .loadPublicProfile(reply.authorPubkey)
+                          ?.isShopProfile ??
+                      false;
+                  final bool allowPublicReplyAvatar =
+                      !post.isInternational && !replyIsShop;
                   final String? resolvedReplyPictureUrl =
                       AppRuntimeFacade.resolveDisplayImageUrl(
                     reply.authorPictureUrl,
@@ -1136,6 +1146,7 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                     showInternationalImages: showIntlImages,
                     allowedBlossomOriginUrl: _allowedBlossomOrigin,
                     privateCommunityHosts: blockedHosts,
+                    allowPublicHttps: allowPublicReplyAvatar,
                   );
                   final String replyBodyText = post.isInternational
                       ? ExternalMediaLinkSanitizer.formatReadablePostBody(
@@ -1170,6 +1181,7 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                                       privateCommunityHosts: blockedHosts,
                                       allowedBlossomOriginUrl:
                                           _allowedBlossomOrigin,
+                                      allowPublicHttps: allowPublicReplyAvatar,
                                       width: 30,
                                       height: 30,
                                       fit: BoxFit.cover,

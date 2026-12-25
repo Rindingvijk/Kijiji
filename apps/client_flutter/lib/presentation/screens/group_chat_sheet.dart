@@ -732,22 +732,30 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                         ),
                       ),
                       const SizedBox(width: 8),
-                      SizedBox(
-                        width: 44,
-                        height: 44,
-                        child: FilledButton(
-                          key: const Key('group_chat_send_btn'),
-                          onPressed: () => _sendMessage(group),
-                          style: FilledButton.styleFrom(
-                            backgroundColor: KijijiTokens.surfaceEspresso,
-                            foregroundColor: const Color(0xFFFFFFFF),
-                            padding: EdgeInsets.zero,
-                            shape: const CircleBorder(),
-                          ),
-                          child: const KijijiStiftIcon(
-                            StiftIconId.send,
-                            size: 18,
-                            color: Color(0xFFFFFFFF),
+                      Semantics(
+                        label: 'Send message',
+                        button: true,
+                        child: Tooltip(
+                          message: 'Send message',
+                          excludeFromSemantics: true,
+                          child: SizedBox(
+                            width: 44,
+                            height: 44,
+                            child: FilledButton(
+                              key: const Key('group_chat_send_btn'),
+                              onPressed: () => _sendMessage(group),
+                              style: FilledButton.styleFrom(
+                                backgroundColor: KijijiTokens.surfaceEspresso,
+                                foregroundColor: const Color(0xFFFFFFFF),
+                                padding: EdgeInsets.zero,
+                                shape: const CircleBorder(),
+                              ),
+                              child: const KijijiStiftIcon(
+                                StiftIconId.send,
+                                size: 18,
+                                color: Color(0xFFFFFFFF),
+                              ),
+                            ),
                           ),
                         ),
                       ),

@@ -2103,28 +2103,6 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                 ),
             ],
           ),
-          const SizedBox(height: 6),
-          const Row(
-            key: Key('market_photo_privacy_note'),
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              KijijiStiftIcon(
-                StiftIconId.shield,
-                size: 14,
-                color: KijijiTokens.statusPositive,
-              ),
-              SizedBox(width: 5),
-              Expanded(
-                child: Text(
-                  'Location info is automatically removed from photos (up to 4 photos).',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: KijijiTokens.inkSecondary,
-                  ),
-                ),
-              ),
-            ],
-          ),
           const SizedBox(height: 12),
 
           // Product Name (required, <= 80 chars)

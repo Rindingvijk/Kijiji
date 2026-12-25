@@ -15,7 +15,7 @@
 
 pub use adapter_relay_sync::http_client::{
     HandlePutWireResponse, MapBoundingBoxWire, MapMerchantPinWire, MapMerchantsWireResponse,
-    PublicBtcFiatRateQuote,
+    MemberSelfProfileWireResult, PublicBtcFiatRateQuote,
 };
 use adapter_relay_sync::http_client::{
     AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
@@ -171,6 +171,63 @@ const LIVE_WS_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 
 const PUBLIC_SYNC_NOTES_LIMIT: usize = 80;
 const PUBLIC_SYNC_MAX_META_AUTHORS: usize = 60;
+
+/// Fallback public profile indexer relay appended to targeted `kind:0` profile hydration queries
+/// (`A1`: auto-hydrates imported Nostr `nsec` profiles even before custom relays are configured).
+pub const PURPLEPAGES_FALLBACK_RELAY_URL: &str = "wss://purplepag.es";
+const MAX_PROFILE_HYDRATION_RELAYS: usize = 8;
+
+/// Builds a strictly bounded (`<= 8`), deduplicated list of validated public `wss://` relays for
+/// targeted `kind:0` profile hydration, always appending `wss://purplepag.es` as fallback while
+/// strictly excluding any host colliding with `known_private_origins` (`NEG-01`).
+#[must_use]
+pub fn build_profile_hydration_relay_list(
+    configured_relays: &[String],
+    known_private_origins: &[String],
+    trace_id: &str,
+) -> Vec<String> {
+    let private_hosts: Vec<String> = known_private_origins
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+            let authority = after_scheme.split(['/', '?', '#']).next()?;
+            let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+            let host = if host_port.starts_with('[') {
+                host_port
+            } else {
+                host_port.split_once(':').map_or(host_port, |(h, _)| h)
+            };
+            let lower = host.trim_end_matches('.').to_ascii_lowercase();
+            (!lower.is_empty()).then_some(lower)
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(configured_relays.len().saturating_add(1).min(MAX_PROFILE_HYDRATION_RELAYS));
+    for raw in configured_relays
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(PURPLEPAGES_FALLBACK_RELAY_URL))
+    {
+        if out.len() >= MAX_PROFILE_HYDRATION_RELAYS {
+            break;
+        }
+        let Ok((canonical, host, _port)) = adapter_relay_sync::validate_public_wss_url(raw, trace_id)
+        else {
+            continue;
+        };
+        if private_hosts.iter().any(|ph| ph == &host) {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&canonical)) {
+            out.push(canonical);
+        }
+    }
+    out
+}
 
 /// Executes a clean two-stage `PublicInternational` pull over a single already-open
 /// [`PublicInternationalRelayClient`] WebSocket connection:
@@ -570,6 +627,48 @@ pub trait LiveNetworkTransport: Send + Sync {
             )
         })
     }
+
+    /// Fetches the authenticated member's authoritative roles & standing via
+    /// `GET https://<relay_host>/api/v1/member/me` with NIP-98 `Authorization: Nostr <base64>`.
+    /// Defaults to fail-closed `RelayUnreachable` after strict relay origin validation.
+    fn fetch_member_self_profile<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        x_nostr_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, MemberSelfProfileWireResult> {
+        let _ = (x_nostr_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Fetches the caller's newest BIP-340-verified `kind:0` profile event across public relays
+    /// (`REQ ["sub-k0-hydrate", {"authors": [pubkey_hex64], "kinds": [0], "limit": 1}]`).
+    /// Defaults to fail-closed `RelayUnreachable` when live network is disabled.
+    fn fetch_public_profile_kind0<'a>(
+        &'a self,
+        relay_urls: &'a [String],
+        pubkey_hex64: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Option<NostrEventEnvelope>> {
+        let _ = (relay_urls, pubkey_hex64, cancel_rx);
+        Box::pin(async move {
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
 }
 
 /// Fail-closed default transport active whenever `live-network` is NOT compiled (`0` TLS crates!).
@@ -893,9 +992,11 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                 client.close().await;
                 match res {
                     Ok((accepted, message)) => {
+                        // #7B: Only true membership revocation (`RELAY_MEMBERSHIP_DENIED`) latches
+                        // `revoked_or_closed`. Per-event channel ACL rejections (`RELAY_CHANNEL_ACL_DENIED`)
+                        // drop ONLY that single outbox entry without wiping caches!
                         let revoked = !accepted
-                            && (message.contains(ErrorCode::RelayMembershipDenied.as_str())
-                                || message.contains(ErrorCode::RelayChannelAclDenied.as_str()));
+                            && message.contains(ErrorCode::RelayMembershipDenied.as_str());
                         Ok(RelayPublishResult {
                             accepted,
                             message,
@@ -1109,6 +1210,86 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                 trace_id,
                 self.https.fetch_public_btc_fiat_rates(trace_id),
             )
+            .await
+        })
+    }
+
+    fn fetch_member_self_profile<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        x_nostr_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, MemberSelfProfileWireResult> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https
+                    .fetch_member_self_profile(relay_wss_url, x_nostr_auth_json, trace_id),
+            )
+            .await
+        })
+    }
+
+    fn fetch_public_profile_kind0<'a>(
+        &'a self,
+        relay_urls: &'a [String],
+        pubkey_hex64: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Option<NostrEventEnvelope>> {
+        Box::pin(async move {
+            let clean_pk = pubkey_hex64.trim().to_ascii_lowercase();
+            if !is_canonical_hex64(&clean_pk) {
+                return Err(DomainError::new(
+                    ErrorCode::ProfileMetadataInvalid,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("pubkey must be canonical 64-char lowercase hex"));
+            }
+            let targets = build_profile_hydration_relay_list(relay_urls, &[], trace_id);
+            race_with_cancel(cancel_rx, trace_id, async move {
+                let mut newest: Option<NostrEventEnvelope> = None;
+                for relay_url in targets {
+                    let Ok(mut client) = PublicInternationalRelayClient::connect(
+                        &relay_url,
+                        LIVE_WS_META_SYNC_TIMEOUT,
+                        trace_id,
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let fetched = client
+                        .fetch_author_kind0_until_eose(
+                            &clean_pk,
+                            LIVE_WS_META_SYNC_TIMEOUT,
+                            trace_id,
+                        )
+                        .await;
+                    client.close().await;
+                    if let Ok(Some(ev)) = fetched {
+                        if ev.kind == 0
+                            && ev.pubkey == clean_pk
+                            && core_custody::verify_nostr_event_signature(&ev, trace_id).is_ok()
+                        {
+                            let replace = match &newest {
+                                None => true,
+                                Some(prev) => {
+                                    ev.created_at > prev.created_at
+                                        || (ev.created_at == prev.created_at && ev.id < prev.id)
+                                }
+                            };
+                            if replace {
+                                newest = Some(ev);
+                            }
+                        }
+                    }
+                }
+                Ok(newest)
+            })
             .await
         })
     }
@@ -1649,5 +1830,47 @@ fn enforce_media_cache_lru_caps(cache_root: &Path, protected_newest: &Path) {
             file_count = file_count.saturating_sub(1);
             total_bytes = total_bytes.saturating_sub(size);
         }
+    }
+}
+
+#[cfg(test)]
+mod network_unit_tests {
+    use super::*;
+
+    #[test]
+    fn build_profile_hydration_relay_list_strips_private_origins_and_appends_purplepages() {
+        let configured = vec![
+            "wss://relay.damus.io".to_string(),
+            "wss://relay.private-hub.org".to_string(),
+            "wss://relay.primal.net/".to_string(),
+            "ws://insecure.example".to_string(),
+        ];
+        let private = vec![
+            "wss://relay.private-hub.org".to_string(),
+            "https://media.private-hub.org".to_string(),
+        ];
+        let list = build_profile_hydration_relay_list(&configured, &private, "t-hyd-list");
+        assert_eq!(
+            list,
+            vec![
+                "wss://relay.damus.io".to_string(),
+                "wss://relay.primal.net".to_string(),
+                PURPLEPAGES_FALLBACK_RELAY_URL.to_string(),
+            ]
+        );
+
+        // Deduplicates purplepag.es if already configured
+        let with_pp = vec![
+            "wss://PURPLEPAG.ES/".to_string(),
+            "wss://nos.lol".to_string(),
+        ];
+        let deduped = build_profile_hydration_relay_list(&with_pp, &private, "t-hyd-dedup");
+        assert_eq!(
+            deduped,
+            vec![
+                PURPLEPAGES_FALLBACK_RELAY_URL.to_string(),
+                "wss://nos.lol".to_string(),
+            ]
+        );
     }
 }

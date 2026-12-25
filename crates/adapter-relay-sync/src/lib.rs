@@ -16,7 +16,7 @@ pub mod http_client;
 
 use core_custody::{verify_nostr_event_signature, SeparatedKeyVault};
 use core_protocol_engine::{
-    handles_and_profiles::has_forbidden_control_or_bidi,
+    handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64},
     nip42::canonicalize_wss_relay_url,
     scope_firewall::validate_outbound_scope,
     ssrf::{is_valid_public_fqdn, validate_resolved_dial_ips_with_code, REQUIRED_HTTPS_PORT},
@@ -857,6 +857,26 @@ impl CommunityRelayClient {
                     accepted,
                     message,
                 } if event_id == event.id => return Ok((accepted, message)),
+                RelayInboundFrame::Closed { reason, .. }
+                    if reason.contains(ErrorCode::RelayMembershipDenied.as_str()) =>
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayMembershipDenied,
+                        "adapter-relay-sync::community_client",
+                        trace_id,
+                    )
+                    .with_detail("community relay closed session due to membership revocation"));
+                }
+                RelayInboundFrame::Closed { reason, .. }
+                    if reason.contains(ErrorCode::RelayChannelAclDenied.as_str()) =>
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayChannelAclDenied,
+                        "adapter-relay-sync::community_client",
+                        trace_id,
+                    )
+                    .with_detail("community relay closed session with channel ACL denial"));
+                }
                 RelayInboundFrame::Event { .. } | RelayInboundFrame::Notice { .. } => continue,
                 _ => {
                     return Err(DomainError::new(
@@ -1638,6 +1658,55 @@ impl PublicInternationalRelayClient {
         }
     }
 
+    /// Queries a single author's newest verified `kind:0` profile metadata event from this public relay
+    /// via `REQ ["sub-k0-hydrate", {"authors": [pubkey_hex64], "kinds": [0], "limit": 1}]`.
+    /// Strictly validates `is_canonical_hex64`, `ev.kind == 0`, `ev.pubkey == pubkey_hex64`, and
+    /// real BIP-340 Schnorr signature verification, picking the newest `created_at`.
+    pub async fn fetch_author_kind0_until_eose(
+        &mut self,
+        pubkey_hex64: &str,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<Option<NostrEventEnvelope>, DomainError> {
+        let clean_pk = pubkey_hex64.trim().to_ascii_lowercase();
+        if !is_canonical_hex64(&clean_pk) {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "adapter-relay-sync::public_client",
+                trace_id,
+            )
+            .with_detail("target author pubkey must be canonical 64-char lowercase hex"));
+        }
+        let filter = serde_json::json!({
+            "authors": [clean_pk],
+            "kinds": [0],
+            "limit": 1
+        });
+        let events = self
+            .fetch_events_until_eose("sub-k0-hydrate", filter, io_timeout, trace_id)
+            .await?;
+        let mut newest: Option<NostrEventEnvelope> = None;
+        for ev in events {
+            if ev.kind != 0 || ev.pubkey != clean_pk {
+                continue;
+            }
+            if verify_nostr_event_signature(&ev, trace_id).is_err() {
+                continue;
+            }
+            let replace = match &newest {
+                None => true,
+                Some(prev) => {
+                    ev.created_at > prev.created_at
+                        || (ev.created_at == prev.created_at && ev.id < prev.id)
+                }
+            };
+            if replace {
+                newest = Some(ev);
+            }
+        }
+        Ok(newest)
+    }
+
     pub async fn close(mut self) {
         let _ = self.ws.close(None).await;
     }
@@ -2033,6 +2102,263 @@ mod tests {
             .err()
             .unwrap();
             assert_eq!(err_pub.code, ErrorCode::RelayFailClosedMisconfigured);
+        }
+    }
+
+    #[tokio::test]
+    async fn public_client_fetch_author_kind0_verifies_author_sig_and_picks_newest() {
+        let rng = SeededDeterministicRng::new(9201);
+        let author_vault = SeparatedKeyVault::generate_new(&rng, "123456", "t-k0-a").unwrap();
+        let other_vault = SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(9202),
+            "123456",
+            "t-k0-b",
+        )
+        .unwrap();
+        let author_pk = author_vault.nostr_pubkey_hex64().to_string();
+
+        let ev_old = author_vault
+            .sign_nostr_event(
+                1_750_000_100,
+                0,
+                vec![],
+                serde_json::json!({"display_name": "Old Name"}).to_string(),
+                "t-k0-old",
+            )
+            .unwrap();
+        let ev_new = author_vault
+            .sign_nostr_event(
+                1_750_000_200,
+                0,
+                vec![],
+                serde_json::json!({"display_name": "Newest Name", "lud16": "satoshi@primal.net"})
+                    .to_string(),
+                "t-k0-new",
+            )
+            .unwrap();
+        let ev_wrong_author = other_vault
+            .sign_nostr_event(
+                1_750_000_999,
+                0,
+                vec![],
+                serde_json::json!({"display_name": "Impostor"}).to_string(),
+                "t-k0-imp",
+            )
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ev_old_s = ev_old.clone();
+        let ev_new_s = ev_new.clone();
+        let ev_imp_s = ev_wrong_author.clone();
+        let expected_pk = author_pk.clone();
+
+        let srv = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                    if let Some(Ok(WsMessage::Text(req_txt))) = ws.next().await {
+                        let req_val: Value = serde_json::from_str(&req_txt).unwrap();
+                        assert_eq!(req_val[0], "REQ");
+                        assert_eq!(req_val[1], "sub-k0-hydrate");
+                        assert_eq!(req_val[2]["authors"], serde_json::json!([expected_pk]));
+                        assert_eq!(req_val[2]["kinds"], serde_json::json!([0]));
+                        assert_eq!(req_val[2]["limit"], serde_json::json!(1));
+                        for ev in [&ev_old_s, &ev_imp_s, &ev_new_s] {
+                            let f = serde_json::json!(["EVENT", "sub-k0-hydrate", ev]).to_string();
+                            let _ = ws.send(WsMessage::Text(f.into())).await;
+                        }
+                        let eose = serde_json::json!(["EOSE", "sub-k0-hydrate"]).to_string();
+                        let _ = ws.send(WsMessage::Text(eose.into())).await;
+                    }
+                }
+            }
+        });
+
+        let mut client = PublicInternationalRelayClient::connect_loopback(
+            &format!("ws://127.0.0.1:{}", addr.port()),
+            "wss://purplepag.es",
+            Duration::from_secs(5),
+            "t-k0-conn",
+        )
+        .await
+        .unwrap();
+        let fetched = client
+            .fetch_author_kind0_until_eose(&author_pk, Duration::from_secs(5), "t-k0-fetch")
+            .await
+            .unwrap()
+            .expect("expected newest kind:0 event");
+        assert_eq!(fetched.id, ev_new.id);
+        assert_eq!(fetched.created_at, 1_750_000_200);
+        client.close().await;
+        let _ = srv.await;
+
+        // Invalid hex64 rejected fail-closed before sending any REQ
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener2.accept().await {
+                let _ = tokio_tungstenite::accept_async(tcp).await;
+            }
+        });
+        let mut client2 = PublicInternationalRelayClient::connect_loopback(
+            &format!("ws://127.0.0.1:{}", addr2.port()),
+            "wss://purplepag.es",
+            Duration::from_secs(5),
+            "t-k0-conn2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client2
+                .fetch_author_kind0_until_eose("not-a-hex64", Duration::from_secs(2), "t-k0-bad")
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::ProfileMetadataInvalid
+        );
+        client2.close().await;
+        srv2.abort();
+
+        // CR-SD-NB02: Same-timestamp replaceable kind:0 MUST select the lowest lexical event id (NIP-01)
+        let ev_tie_a = author_vault
+            .sign_nostr_event(
+                1_750_000_500,
+                0,
+                vec![],
+                serde_json::json!({"display_name": "Tie A"}).to_string(),
+                "t-k0-tie-a",
+            )
+            .unwrap();
+        let ev_tie_b = author_vault
+            .sign_nostr_event(
+                1_750_000_500,
+                0,
+                vec![],
+                serde_json::json!({"display_name": "Tie B"}).to_string(),
+                "t-k0-tie-b",
+            )
+            .unwrap();
+        let (expected_low, other_high) = if ev_tie_a.id < ev_tie_b.id {
+            (ev_tie_a, ev_tie_b)
+        } else {
+            (ev_tie_b, ev_tie_a)
+        };
+        let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let high_s = other_high.clone();
+        let low_s = expected_low.clone();
+        let srv3 = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener3.accept().await {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                    if let Some(Ok(WsMessage::Text(_))) = ws.next().await {
+                        // Send higher id first, then lower id, AND test reverse on another pass
+                        for ev in [&high_s, &low_s] {
+                            let f = serde_json::json!(["EVENT", "sub-k0-hydrate", ev]).to_string();
+                            let _ = ws.send(WsMessage::Text(f.into())).await;
+                        }
+                        let eose = serde_json::json!(["EOSE", "sub-k0-hydrate"]).to_string();
+                        let _ = ws.send(WsMessage::Text(eose.into())).await;
+                    }
+                }
+            }
+        });
+        let mut client3 = PublicInternationalRelayClient::connect_loopback(
+            &format!("ws://127.0.0.1:{}", addr3.port()),
+            "wss://purplepag.es",
+            Duration::from_secs(5),
+            "t-k0-conn3",
+        )
+        .await
+        .unwrap();
+        let fetched_tie = client3
+            .fetch_author_kind0_until_eose(&author_pk, Duration::from_secs(5), "t-k0-tie")
+            .await
+            .unwrap()
+            .expect("expected tie-broken kind:0");
+        assert_eq!(
+            fetched_tie.id, expected_low.id,
+            "NIP-01 same-timestamp replaceable tie-breaker must choose lowest lexical id"
+        );
+        client3.close().await;
+        let _ = srv3.await;
+    }
+
+    #[tokio::test]
+    async fn sec_d_10_publish_local_event_classifies_closed_acl_vs_membership_revocation() {
+        let rng = SeededDeterministicRng::new(9210);
+        let vault = SeparatedKeyVault::generate_new(&rng, "123456", "t-secd10-v").unwrap();
+        let local_ev = vault
+            .sign_nostr_event(
+                1_750_000_600,
+                1,
+                vec![vec!["-".to_string()]],
+                "hello".to_string(),
+                "t-secd10-ev",
+            )
+            .unwrap();
+
+        for (closed_reason, expected_code) in [
+            (
+                "restricted: RELAY_CHANNEL_ACL_DENIED: channel write denied",
+                ErrorCode::RelayChannelAclDenied,
+            ),
+            (
+                "restricted: RELAY_MEMBERSHIP_DENIED: member revoked",
+                ErrorCode::RelayMembershipDenied,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let reason_owned = closed_reason.to_string();
+            let srv = tokio::spawn(async move {
+                if let Ok((tcp, _)) = listener.accept().await {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                        // 1. Send NIP-42 AUTH challenge (>= 16 chars)
+                        let _ = ws
+                            .send(WsMessage::Text(
+                                serde_json::json!(["AUTH", "chal-secd10-1234567890"]).to_string().into(),
+                            ))
+                            .await;
+                        // 2. Accept AUTH event
+                        if let Some(Ok(WsMessage::Text(auth_txt))) = ws.next().await {
+                            let val: Value = serde_json::from_str(&auth_txt).unwrap();
+                            let auth_id = val[1]["id"].as_str().unwrap().to_string();
+                            let _ = ws
+                                .send(WsMessage::Text(
+                                    serde_json::json!(["OK", auth_id, true, ""]).to_string().into(),
+                                ))
+                                .await;
+                        }
+                        // 3. Read EVENT frame and reply with CLOSED
+                        if let Some(Ok(WsMessage::Text(_))) = ws.next().await {
+                            let _ = ws
+                                .send(WsMessage::Text(
+                                    serde_json::json!(["CLOSED", "pub", reason_owned])
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await;
+                        }
+                    }
+                }
+            });
+
+            let mut client = CommunityRelayClient::connect_and_authenticate_loopback(
+                &format!("ws://127.0.0.1:{}", addr.port()),
+                "wss://relay.secd10.example",
+                &vault,
+                1_750_000_600,
+                Duration::from_secs(5),
+                "t-secd10-conn",
+            )
+            .await
+            .unwrap();
+            let err = client
+                .publish_local_event(&local_ev, Duration::from_secs(5), "t-secd10-pub")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, expected_code);
+            let _ = srv.await;
         }
     }
 

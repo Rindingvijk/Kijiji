@@ -146,6 +146,103 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
   String? get _effectiveBlossomOrigin =>
       widget.allowedBlossomOriginUrl ?? widget.facade?.activeBlossomOriginUrl;
 
+  static String _initialsForName(String name) {
+    final List<String> parts = name
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((String p) => p.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return 'NB';
+    if (parts.length == 1) {
+      final String word = parts.first;
+      return word.length >= 2
+          ? word.substring(0, 2).toUpperCase()
+          : word.toUpperCase();
+    }
+    return '${parts.first[0]}${parts[1][0]}'.toUpperCase();
+  }
+
+  Widget _buildSellerAvatar() {
+    final String? sellerPk = _currentItem.merchantPubkey?.trim();
+    UserProfileModel? sellerProfile;
+    if (sellerPk != null && sellerPk.isNotEmpty && widget.facade != null) {
+      try {
+        sellerProfile = widget.facade!.loadPublicProfile(sellerPk);
+      } on Object {
+        sellerProfile = null;
+      }
+    }
+    final String initials = (sellerProfile != null &&
+            sellerProfile.displayName.trim().isNotEmpty)
+        ? sellerProfile.initials
+        : _initialsForName(_currentItem.merchantName);
+    final Widget fallbackInitials = Center(
+      child: Text(
+        initials,
+        key: const Key('product_detail_seller_initials'),
+        style: TextStyle(
+          fontSize: 13.5,
+          fontWeight: FontWeight.w800,
+          color: _currentItem.isVerifiedShopListing
+              ? KijijiTokens.surfaceEspresso
+              : KijijiTokens.inkPrimary,
+        ),
+      ),
+    );
+    final String? resolvedAvatarUrl = sellerProfile?.pictureBytes == null
+        ? AppRuntimeFacade.resolveDisplayImageUrl(
+            sellerProfile?.pictureUrl,
+            isInternational: false,
+            showInternationalImages: false,
+            allowedBlossomOriginUrl: _effectiveBlossomOrigin,
+            privateCommunityHosts:
+                widget.facade?.privateCommunityHosts ?? const <String>{},
+            allowPublicHttps: true,
+          )
+        : null;
+    final Widget avatarContent;
+    if (sellerProfile?.pictureBytes != null &&
+        sellerProfile!.pictureBytes!.isNotEmpty) {
+      avatarContent = Image.memory(
+        sellerProfile.pictureBytes!,
+        key: const Key('product_detail_seller_avatar_memory'),
+        width: 40,
+        height: 40,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+      );
+    } else if (resolvedAvatarUrl != null) {
+      avatarContent = KijijiBlossomImage(
+        key: const Key('product_detail_seller_avatar_image'),
+        facade: widget.facade,
+        imageUrl: resolvedAvatarUrl,
+        allowedBlossomOriginUrl: _effectiveBlossomOrigin,
+        allowPublicHttps: true,
+        width: 40,
+        height: 40,
+        fit: BoxFit.cover,
+        fallbackBuilder: (_) => fallbackInitials,
+      );
+    } else {
+      avatarContent = fallbackInitials;
+    }
+
+    return CircleAvatar(
+      key: const Key('product_detail_seller_avatar'),
+      radius: 20,
+      backgroundColor: _currentItem.isVerifiedShopListing
+          ? KijijiTokens.surfaceSunGold
+          : KijijiTokens.surfaceCardWhite,
+      child: ClipOval(
+        child: SizedBox(
+          width: 40,
+          height: 40,
+          child: avatarContent,
+        ),
+      ),
+    );
+  }
+
   List<_GallerySlide> _buildGallerySlides() {
     final List<_GallerySlide> slides = <_GallerySlide>[];
     final List<Uint8List> memPhotos = _currentItem.effectivePhotoBytesList;
@@ -1099,25 +1196,7 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
                             padding: const EdgeInsets.all(12),
                             child: Row(
                               children: <Widget>[
-                                Container(
-                                  width: 40,
-                                  height: 40,
-                                  decoration: BoxDecoration(
-                                    color: _currentItem.isVerifiedShopListing
-                                        ? KijijiTokens.surfaceSunGold
-                                        : KijijiTokens.surfaceCardWhite,
-                                    shape: BoxShape.circle,
-                                  ),
-                                  child: KijijiStiftIcon(
-                                    _currentItem.isVerifiedShopListing
-                                        ? StiftIconId.verified
-                                        : StiftIconId.person,
-                                    size: 19,
-                                    color: _currentItem.isVerifiedShopListing
-                                        ? KijijiTokens.surfaceEspresso
-                                        : KijijiTokens.inkPrimary,
-                                  ),
-                                ),
+                                _buildSellerAvatar(),
                                 const SizedBox(width: 10),
                                 Expanded(
                                   child: Column(

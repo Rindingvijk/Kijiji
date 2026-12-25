@@ -14,10 +14,15 @@ core-redaction = { path = "../../crates/core-redaction" }
 core-custody = { path = "../../crates/core-custody" }
 adapter-blossom-security = { path = "../../crates/adapter-blossom-security" }
 axum = { version = "0.8", features = ["ws"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "signal", "time", "io-util"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "tls-rustls-ring-webpki"] }
 futures-util = "0.3"
 getrandom = "0.2"
+httparse = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -31,6 +36,7 @@ test-doubles = { path = "../../crates/test-doubles" }
 tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+ring = "0.17"
 
 [lints]
 workspace = true

@@ -1504,6 +1504,9 @@ class TownsquareTabBody extends StatelessWidget {
                     children: <Widget>[
                       Builder(
                         builder: (BuildContext ctx) {
+                          final bool allowPublicAuthorAvatar =
+                              !post.isInternational &&
+                                  post.authorSlot != ProfileSlot.shop;
                           final String? resolvedAuthorPictureUrl =
                               AppRuntimeFacade.resolveDisplayImageUrl(
                             post.authorPictureUrl,
@@ -1511,6 +1514,7 @@ class TownsquareTabBody extends StatelessWidget {
                             showInternationalImages: showInternationalImages,
                             allowedBlossomOriginUrl: _allowedBlossomOrigin,
                             privateCommunityHosts: privateCommunityHosts,
+                            allowPublicHttps: allowPublicAuthorAvatar,
                           );
                           return CircleAvatar(
                             radius: 19,
@@ -1527,6 +1531,7 @@ class TownsquareTabBody extends StatelessWidget {
                                       isInternational: post.isInternational,
                                       showInternationalImages:
                                           showInternationalImages,
+                                      allowPublicHttps: allowPublicAuthorAvatar,
                                       privateCommunityHosts:
                                           privateCommunityHosts,
                                       allowedBlossomOriginUrl:

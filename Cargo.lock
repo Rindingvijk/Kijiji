@@ -3131,6 +3131,10 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "http-body-util",
+ "httparse",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
@@ -3138,8 +3142,10 @@ dependencies = [
  "subtle",
  "test-doubles",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tower 0.5.3",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 

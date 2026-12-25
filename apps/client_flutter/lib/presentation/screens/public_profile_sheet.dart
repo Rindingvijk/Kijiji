@@ -611,6 +611,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
   String? _resolveProfileImageUrl(
     String? rawUrl, {
     required bool isInternational,
+    required bool allowPublicHttps,
   }) =>
       AppRuntimeFacade.resolveDisplayImageUrl(
         rawUrl,
@@ -618,6 +619,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         showInternationalImages: widget.facade.showInternationalImages,
         allowedBlossomOriginUrl: _allowedBlossomOrigin,
         privateCommunityHosts: widget.facade.privateCommunityHosts,
+        allowPublicHttps: allowPublicHttps,
       );
 
   @override
@@ -671,13 +673,16 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                 KijijiTokens.surfaceSunGold.toARGB32()
             ? KijijiTokens.surfaceEspresso
             : Color(profile.bannerColorHex));
+    final bool allowPublicProfileMedia = !profile.isShopProfile;
     final String? resolvedBannerUrl = _resolveProfileImageUrl(
       profile.bannerUrl,
       isInternational: isInternationalScope,
+      allowPublicHttps: allowPublicProfileMedia,
     );
     final String? resolvedAvatarUrl = _resolveProfileImageUrl(
       profile.pictureUrl,
       isInternational: isInternationalScope,
+      allowPublicHttps: allowPublicProfileMedia,
     );
     final bool hasCustomBannerImage = profile.bannerBytes != null ||
         resolvedBannerUrl != null ||
@@ -1168,6 +1173,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                                       widget.facade.privateCommunityHosts,
                                   allowedBlossomOriginUrl:
                                       _allowedBlossomOrigin,
+                                  allowPublicHttps: !profile.isShopProfile,
                                   fit: BoxFit.cover,
                                   fallbackBuilder: (_) =>
                                       const SizedBox.shrink(),
@@ -1252,6 +1258,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                               privateCommunityHosts:
                                   widget.facade.privateCommunityHosts,
                               allowedBlossomOriginUrl: _allowedBlossomOrigin,
+                              allowPublicHttps: !profile.isShopProfile,
                               fit: BoxFit.cover,
                               fallbackBuilder: (_) => Center(
                                 child: Text(

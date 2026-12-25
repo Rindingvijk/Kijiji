@@ -14,8 +14,8 @@
 pub use crate::db::init_sqlite_pool;
 use crate::{
     admission::{
-        hash_validated_invite_code, issue_invite_in_tx, parse_grantable_role_str,
-        redeem_invite_in_tx, revoke_invite_in_tx, steward_can_issue_role,
+        append_audit_log_in_tx, hash_validated_invite_code, issue_invite_in_tx,
+        parse_grantable_role_str, redeem_invite_in_tx, revoke_invite_in_tx, steward_can_issue_role,
         AdmissionClaimRateLimiter, IssuedInviteOutput, RedeemInviteError, RevokeInviteError,
         ADMISSION_MAX_AUTH_HEADER_BYTES, ADMISSION_MAX_BODY_BYTES,
         DEFAULT_ADMISSION_INVITE_MAX_USES, DEFAULT_ADMISSION_INVITE_TTL_SECONDS,
@@ -50,7 +50,8 @@ use core_protocol_engine::{
     channel_acl::{
         can_read_channel, can_read_event_for_pubkey, check_community_event_write,
         check_event_channel_writes, check_governance_kind_write, check_news_and_calendar_write,
-        extract_event_channel_scopes, ChannelAclPolicy, KIND_NIP59_GIFT_WRAP,
+        extract_event_channel_scopes, is_valid_member_group_slug, ChannelAclPolicy,
+        KIND_NIP59_GIFT_WRAP,
     },
     classroom::reject_raw_html_or_script,
     commerce::{validate_market_listing_30402, validate_nip99_marketplace_event},
@@ -78,13 +79,15 @@ use core_types::{
     DEFAULT_HANDLE_RESERVATION_TTL_SECONDS, HOMEWORK_AUDIO_MAX_BYTES,
     HOMEWORK_LEARNER_ACTIVE_CAP_BYTES, HOMEWORK_PHOTO_MAX_BYTES, HOMEWORK_UPLOAD_RATE_CAP_PER_24H,
     MAX_HANDLE_RENAMES_PER_30D, MEDIA_AUDIO_MAX_BYTES, MEDIA_IMAGE_MAX_BYTES, MEDIA_PDF_MAX_BYTES,
+    MEMBER_GROUP_CREATE_MAX_PER_24H, MEMBER_GROUP_CREATE_WINDOW_SECS,
     PRIVILEGED_HANDLE_COOLDOWN_SECONDS, SECONDS_PER_DAY,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::{Postgres, QueryBuilder, Sqlite};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{
@@ -133,6 +136,229 @@ const POS_DISPLAY_MAX_AMOUNT_SATS: u64 = 100_000_000;
 const POS_DISPLAY_MAX_FIAT_MAJOR: u64 = 100_000_000;
 const POS_DISPLAY_MAX_SHOP_NAME_CHARS: usize = 64;
 const POS_DISPLAY_MAX_INVOICE_BYTES: usize = 2_048;
+
+/// NIP-78 application-specific data event kind carrying member-created NIP-29 group metadata.
+const KIND_COMMUNITY_GROUP_META: u16 = 30078;
+/// Prefix for member-created NIP-29 group metadata `d`-tags (`kijiji/group/<slug>/<creator_pk>`).
+const COMMUNITY_GROUP_D_TAG_PREFIX: &str = "kijiji/group/";
+/// Bounded in-memory cap on tracked member-created NIP-29 community groups.
+const MAX_TRACKED_COMMUNITY_NIP29_GROUPS: usize = 4_096;
+/// Bounded member-list cap inside a single `invite_only` group metadata payload.
+const MAX_COMMUNITY_GROUP_MEMBER_PUBKEYS: usize = 512;
+
+/// Durable `moderation_audit_log.action` marker for Steward NIP-29 group archival (`SEC-D-03`).
+const AUDIT_ACTION_GROUP_ARCHIVED_BY_STEWARD: &str = "GROUP_ARCHIVED_BY_STEWARD";
+/// Durable `moderation_audit_log.reason_code` for Steward NIP-29 group archival (`SEC-D-03`).
+const AUDIT_REASON_STEWARD_GROUP_ARCHIVED: &str = "STEWARD_GROUP_ARCHIVED";
+
+/// Computes the 80-bit (20 lowercase hex char) cryptographic creator-binding suffix for
+/// non-steward `NIP-29` community group slugs (`SEC-SB-02A`, `SEC-D-02`):
+/// `hex(sha256("kijiji:group-owner:v1:" || creator_pubkey)[..10])`.
+#[must_use]
+fn community_group_creator_slug_tag(creator_pubkey: &str) -> String {
+    let digest = Sha256::digest(format!("kijiji:group-owner:v1:{creator_pubkey}").as_bytes());
+    hex::encode(&digest[..10])
+}
+
+#[must_use]
+fn is_community_group_meta_30078_event(ev: &NostrEventEnvelope) -> bool {
+    ev.kind == KIND_COMMUNITY_GROUP_META
+        && ev.tags.iter().any(|t| {
+            t.len() >= 2
+                && t[0] == "d"
+                && t[1].starts_with(COMMUNITY_GROUP_D_TAG_PREFIX)
+        })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommunityGroupAccessMode {
+    OpenCommunity,
+    InviteOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommunityNip29GroupState {
+    slug: String,
+    creator_pubkey: String,
+    access_mode: CommunityGroupAccessMode,
+    member_pubkeys: BTreeSet<String>,
+    archived: bool,
+    steward_archived_durable: bool,
+    first_created_at_unix: i64,
+}
+
+#[derive(Deserialize)]
+struct CommunityGroupMetaWire {
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    access_mode: Option<String>,
+    #[serde(default)]
+    visibility: Option<String>,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    creator_pubkey: Option<String>,
+    #[serde(default)]
+    member_pubkeys: Vec<String>,
+}
+
+struct ParsedCommunityGroupMeta {
+    slug: String,
+    bound_creator_pk: Option<String>,
+    effective_creator_pk: String,
+    access_mode: CommunityGroupAccessMode,
+    member_pubkeys: BTreeSet<String>,
+    archived: bool,
+}
+
+fn parse_community_group_meta_event(
+    ev_pubkey: &str,
+    tags: &[Vec<String>],
+    content: &str,
+    author_is_steward: bool,
+    strict_member_pubkeys: bool,
+) -> Option<ParsedCommunityGroupMeta> {
+    if !is_canonical_hex64(ev_pubkey) {
+        return None;
+    }
+    let has_nip70 = tags.iter().any(|t| t.len() == 1 && t[0] == "-");
+    if !has_nip70 {
+        return None;
+    }
+    // Reject any `h`-tag smuggling on group metadata events (`SEC-P4S0-01`)
+    if tags.iter().any(|t| t.first().map(String::as_str) == Some("h")) {
+        return None;
+    }
+    // SEC-D-02: Reject any NIP-40 `expiration` tag on `kind:30078` group metadata fail-closed so
+    // `invite_only` rosters and Steward archival events can NEVER expire and reopen access!
+    if tags.iter().any(|t| {
+        t.first()
+            .is_some_and(|k| k.eq_ignore_ascii_case("expiration"))
+    }) {
+        return None;
+    }
+    let d_tags: Vec<&str> = tags
+        .iter()
+        .filter(|t| t.len() >= 2 && t[0] == "d")
+        .map(|t| t[1].as_str())
+        .collect();
+    if d_tags.len() != 1 {
+        return None;
+    }
+    let remainder = d_tags[0].strip_prefix(COMMUNITY_GROUP_D_TAG_PREFIX)?;
+
+    let (slug, bound_creator_pk): (&str, Option<&str>) =
+        if let Some((slug_part, creator_part)) = remainder.split_once('/') {
+            // SEC-D-02: Explicitly reject leading `#` in d-tag slugs; only bare `group-...` permitted.
+            if creator_part.contains('/')
+                || slug_part.starts_with('#')
+                || !is_valid_member_group_slug(slug_part)
+                || !is_canonical_hex64(creator_part)
+            {
+                return None;
+            }
+            if ev_pubkey != creator_part && !author_is_steward {
+                return None;
+            }
+            // SEC-SB-02A / SEC-D-02: Non-steward group slugs MUST carry the 80-bit cryptographic
+            // creator-binding suffix (`-<20hex>`), while Stewards retain vanity `group-<slug>`.
+            if !author_is_steward {
+                let expected_suffix = format!("-{}", community_group_creator_slug_tag(creator_part));
+                if !slug_part.ends_with(&expected_suffix) {
+                    return None;
+                }
+            }
+            (slug_part, Some(creator_part))
+        } else {
+            if remainder.starts_with('#')
+                || !is_valid_member_group_slug(remainder)
+                || !author_is_steward
+            {
+                return None;
+            }
+            (remainder, None)
+        };
+
+    let wire: CommunityGroupMetaWire = serde_json::from_str(content).ok()?;
+    if let Some(ref wire_slug) = wire.slug {
+        let trimmed = wire_slug.trim();
+        if trimmed.starts_with('#') || trimmed != slug {
+            return None;
+        }
+    }
+    let mode_raw = wire
+        .access_mode
+        .as_deref()
+        .or(wire.visibility.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("open_community");
+    let access_mode = match mode_raw.to_ascii_lowercase().as_str() {
+        "open_community" => CommunityGroupAccessMode::OpenCommunity,
+        "invite_only" => CommunityGroupAccessMode::InviteOnly,
+        _ => return None,
+    };
+
+    if wire.member_pubkeys.len() > MAX_COMMUNITY_GROUP_MEMBER_PUBKEYS {
+        return None;
+    }
+    let effective_creator_pk = if let Some(bound) = bound_creator_pk {
+        bound.to_string()
+    } else {
+        wire.creator_pubkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|pk| is_canonical_hex64(pk))
+            .map(ToString::to_string)
+            .unwrap_or_else(|| ev_pubkey.to_string())
+    };
+
+    let mut member_pubkeys = BTreeSet::new();
+    member_pubkeys.insert(effective_creator_pk.clone());
+    for raw_pk in &wire.member_pubkeys {
+        let trimmed = raw_pk.trim();
+        if is_canonical_hex64(trimmed) {
+            member_pubkeys.insert(trimmed.to_string());
+        } else if strict_member_pubkeys {
+            return None;
+        }
+    }
+
+    Some(ParsedCommunityGroupMeta {
+        slug: slug.to_string(),
+        bound_creator_pk: bound_creator_pk.map(ToString::to_string),
+        effective_creator_pk,
+        access_mode,
+        member_pubkeys,
+        archived: wire.archived,
+    })
+}
+
+/// Canonical RBAC primary-role precedence (`Owner > BoardAdmin > Moderator > Educator >
+/// VerifiedMerchant > ShopManager > CashierPos > ProgramMember > Neighbor > ProbationMember > Tourist`).
+const fn community_role_precedence_rank(role: CommunityRole) -> u8 {
+    match role {
+        CommunityRole::Owner => 0,
+        CommunityRole::BoardAdmin => 1,
+        CommunityRole::Moderator => 2,
+        CommunityRole::Educator => 3,
+        CommunityRole::VerifiedMerchant => 4,
+        CommunityRole::ShopManager => 5,
+        CommunityRole::CashierPos => 6,
+        CommunityRole::ProgramMember => 7,
+        CommunityRole::Neighbor => 8,
+        CommunityRole::ProbationMember => 9,
+        CommunityRole::Tourist => 10,
+    }
+}
+
+fn primary_community_role(roles: &[CommunityRole]) -> Option<CommunityRole> {
+    roles
+        .iter()
+        .copied()
+        .min_by_key(|&role| community_role_precedence_rank(role))
+}
 
 fn zeroize_string(s: &mut String) {
     let mut bytes = std::mem::take(s).into_bytes();
@@ -534,6 +760,12 @@ pub struct RelayAppState {
     pub map_tile_proxy: Arc<MapTileProxy>,
     /// Active `Tourist` read-only pubkeys permitted on `GET /api/v1/map/merchants` (`ADR-0007` §4.4 #3).
     active_tourists: Mutex<HashSet<String>>,
+    /// Hydrated member-created NIP-29 `group-*` metadata (`kind:30078`, `d = kijiji/group/group-...`).
+    community_nip29_groups: Mutex<BTreeMap<String, CommunityNip29GroupState>>,
+    /// Atomic write mutex serializing `kind:30078` community group metadata validation, persistence,
+    /// durable Steward archival audit logging, and live ACL refresh (`SEC-D-02`, `SEC-D-03`).
+    /// Lock ordering invariant: ALWAYS acquired BEFORE `audit_log_write_lock`.
+    group_meta_write_lock: tokio::sync::Mutex<()>,
     /// In-process write serialization lock held across DB commit + `subscriptions.apply_member_acl_update`
     /// on admission redeem, invite issue/revoke, `upsert_member_full`, and `revoke_member_access_live` (`SEC-M22B-SPEC-03`).
     audit_log_write_lock: tokio::sync::Mutex<()>,
@@ -561,6 +793,9 @@ pub struct RelayAppState {
     /// ClockPort-driven rolling 24h counter of accepted `verified_merchant_discount` `#discounts`
     /// promo broadcasts per pubkey (`SEC-FT2-02`), defeating same-`d`-tag replacement spam bypasses.
     merchant_promo_broadcasts_24h: Mutex<HashMap<String, Vec<i64>>>,
+    /// ClockPort-driven rolling 24h counter of accepted non-steward NIP-29 community group
+    /// creations per pubkey (`SEC-D-02`, max `3` / `86_400 s`).
+    member_group_creates_24h: Mutex<HashMap<String, Vec<i64>>>,
 }
 
 impl RelayAppState {
@@ -702,6 +937,8 @@ impl RelayAppState {
             map_config,
             map_tile_proxy,
             active_tourists: Mutex::new(HashSet::new()),
+            community_nip29_groups: Mutex::new(BTreeMap::new()),
+            group_meta_write_lock: tokio::sync::Mutex::new(()),
             audit_log_write_lock: tokio::sync::Mutex::new(()),
             next_conn_id: AtomicU64::new(1),
             unauth_socket_count: AtomicUsize::new(0),
@@ -716,6 +953,7 @@ impl RelayAppState {
             pos_display_ip_limiter: Mutex::new(PosDisplayIpRateLimiter::default()),
             homework_quota_tracker: Mutex::new(HashMap::new()),
             merchant_promo_broadcasts_24h: Mutex::new(HashMap::new()),
+            member_group_creates_24h: Mutex::new(HashMap::new()),
         });
 
         // Bootstrap configured OWNER_PUBKEY when starting on an empty community_members table (`CR-P4S1-09`)
@@ -738,6 +976,9 @@ impl RelayAppState {
         } else {
             state.load_all_members_into_registry(trace_id).await?;
         }
+        state
+            .refresh_community_groups_and_member_acls(trace_id)
+            .await?;
         Ok(state)
     }
 
@@ -1046,6 +1287,40 @@ impl RelayAppState {
         guard.entry(pubkey.to_string()).or_default().push(now_unix);
     }
 
+    /// Returns pruned 24h count of accepted non-steward NIP-29 community group creations for
+    /// `pubkey` strictly via `ClockPort` (`SEC-D-02`). Fails closed to `usize::MAX` if poisoned.
+    fn member_group_creates_24h_count(&self, pubkey: &str, now_unix: i64) -> usize {
+        let Ok(mut guard) = self.member_group_creates_24h.lock() else {
+            return usize::MAX;
+        };
+        let cutoff = now_unix.saturating_sub(MEMBER_GROUP_CREATE_WINDOW_SECS);
+        let count = if let Some(timestamps) = guard.get_mut(pubkey) {
+            timestamps.retain(|&ts| ts >= cutoff);
+            timestamps.len()
+        } else {
+            return 0;
+        };
+        if count == 0 {
+            guard.remove(pubkey);
+        }
+        count
+    }
+
+    /// Records an accepted non-steward NIP-29 community group creation timestamp after atomic DB
+    /// commit (`SEC-D-02`), evicting expired keys so map memory remains bounded.
+    fn record_member_group_create(&self, pubkey: &str, now_unix: i64) {
+        let mut guard = self
+            .member_group_creates_24h
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cutoff = now_unix.saturating_sub(MEMBER_GROUP_CREATE_WINDOW_SECS);
+        guard.retain(|_, timestamps| {
+            timestamps.retain(|&ts| ts >= cutoff);
+            !timestamps.is_empty()
+        });
+        guard.entry(pubkey.to_string()).or_default().push(now_unix);
+    }
+
     /// Per-pubkey Blossom HTTP 60s rate limiter (`SEC-P4S2-08`, `ClockPort`-driven).
     fn try_consume_blossom_http_quota(&self, pubkey: &str, now_unix: i64) -> bool {
         let Ok(mut guard) = self.blossom_rate_window_per_pubkey.lock() else {
@@ -1329,11 +1604,11 @@ impl RelayAppState {
         } else {
             Some((
                 roles.to_vec(),
-                ChannelAclPolicy {
-                    allow_shop_manager_in_merchants: self.config.allow_shop_manager_in_merchants,
-                    enrolled_cohort_channels: enrolled_cohorts.to_vec(),
-                    ..ChannelAclPolicy::default()
-                },
+                self.build_member_channel_acl_policy(
+                    pubkey_hex64,
+                    roles,
+                    enrolled_cohorts.to_vec(),
+                ),
             ))
         };
         let _ = self.subscriptions.apply_member_acl_update(
@@ -1418,11 +1693,11 @@ impl RelayAppState {
         } else {
             Some((
                 new_roles.to_vec(),
-                ChannelAclPolicy {
-                    allow_shop_manager_in_merchants: self.config.allow_shop_manager_in_merchants,
-                    enrolled_cohort_channels: new_cohorts.to_vec(),
-                    ..ChannelAclPolicy::default()
-                },
+                self.build_member_channel_acl_policy(
+                    pubkey_hex64,
+                    new_roles,
+                    new_cohorts.to_vec(),
+                ),
             ))
         };
         let closed = self.subscriptions.apply_member_acl_update(
@@ -1527,16 +1802,8 @@ impl RelayAppState {
             let acl = if roles.is_empty() {
                 None
             } else {
-                Some((
-                    roles,
-                    ChannelAclPolicy {
-                        allow_shop_manager_in_merchants: self
-                            .config
-                            .allow_shop_manager_in_merchants,
-                        enrolled_cohort_channels: cohorts,
-                        ..ChannelAclPolicy::default()
-                    },
-                ))
+                let policy = self.build_member_channel_acl_policy(&pk, &roles, cohorts);
+                Some((roles, policy))
             };
             let _ = self.subscriptions.apply_member_acl_update(
                 &self.config.community_slug,
@@ -1544,6 +1811,462 @@ impl RelayAppState {
                 acl,
                 None,
             );
+        }
+        Ok(())
+    }
+
+    /// Builds a member's hydrated [`ChannelAclPolicy`] incorporating active non-archived NIP-29
+    /// `open_community` and `invite_only` community groups while keeping `Tourist` isolation intact.
+    fn build_member_channel_acl_policy(
+        &self,
+        pubkey_hex64: &str,
+        roles: &[CommunityRole],
+        enrolled_cohorts: Vec<String>,
+    ) -> ChannelAclPolicy {
+        let mut open_community_groups = Vec::new();
+        let mut joined_invite_groups = Vec::new();
+        let has_non_tourist = roles.iter().any(|r| *r != CommunityRole::Tourist);
+        let is_steward = roles.iter().any(|r| r.is_steward());
+        if has_non_tourist {
+            if let Ok(groups) = self.community_nip29_groups.lock() {
+                for group in groups.values() {
+                    if group.archived {
+                        continue;
+                    }
+                    match group.access_mode {
+                        CommunityGroupAccessMode::OpenCommunity => {
+                            open_community_groups.push(group.slug.clone());
+                        }
+                        CommunityGroupAccessMode::InviteOnly => {
+                            if is_steward
+                                || group.creator_pubkey == pubkey_hex64
+                                || group.member_pubkeys.contains(pubkey_hex64)
+                            {
+                                joined_invite_groups.push(group.slug.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ChannelAclPolicy {
+            allow_shop_manager_in_merchants: self.config.allow_shop_manager_in_merchants,
+            enrolled_cohort_channels: enrolled_cohorts,
+            tourist_can_post_general: false,
+            open_community_groups,
+            joined_invite_groups,
+        }
+    }
+
+    /// Returns `true` iff the tracked NIP-29 community group `slug` is currently archived.
+    fn is_community_group_archived(&self, slug: &str) -> bool {
+        self.community_nip29_groups
+            .lock()
+            .is_ok_and(|groups| groups.get(slug).is_some_and(|g| g.archived))
+    }
+
+    /// `SEC-D-04`: Strictly gates read visibility of `kind:30078` `d = kijiji/group/...` metadata
+    /// events during `REQ` backfill (complementing live WS fanout `channel_scope` gating):
+    /// - `Tourist` role is unconditionally DENIED reading any `kijiji/group/...` metadata.
+    /// - Stewards may read all community group metadata for moderation/auditing.
+    /// - For `invite_only` groups (either current hydrated state OR the event's own `access_mode`),
+    ///   ONLY Stewards, `creator_pubkey`, or listed `member_pubkeys` may read the event.
+    /// - Malformed or unhydrated `kijiji/group/...` events fail closed (`false`) for non-stewards.
+    fn can_read_community_group_meta_30078(
+        &self,
+        ev: &NostrEventEnvelope,
+        caller_pubkey: &str,
+        roles: &[CommunityRole],
+    ) -> bool {
+        if !is_community_group_meta_30078_event(ev) {
+            return true;
+        }
+        if !roles.iter().any(|r| *r != CommunityRole::Tourist) {
+            return false;
+        }
+        if roles.iter().any(|r| r.is_steward()) {
+            return true;
+        }
+        let d_tags: Vec<&str> = ev
+            .tags
+            .iter()
+            .filter(|t| t.len() >= 2 && t[0] == "d")
+            .map(|t| t[1].as_str())
+            .collect();
+        if d_tags.len() != 1 {
+            return false;
+        }
+        let Some(remainder) = d_tags[0].strip_prefix(COMMUNITY_GROUP_D_TAG_PREFIX) else {
+            return false;
+        };
+        let (slug, bound_creator) = if let Some((slug_part, creator_part)) = remainder.split_once('/') {
+            if creator_part.contains('/') || !is_canonical_hex64(creator_part) {
+                return false;
+            }
+            (slug_part, Some(creator_part))
+        } else {
+            (remainder, None)
+        };
+        if slug.starts_with('#') || !is_valid_member_group_slug(slug) {
+            return false;
+        }
+        let Ok(wire) = serde_json::from_str::<CommunityGroupMetaWire>(&ev.content) else {
+            return false;
+        };
+        let mode_raw = wire
+            .access_mode
+            .as_deref()
+            .or(wire.visibility.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("open_community");
+        let ev_access_mode = match mode_raw.to_ascii_lowercase().as_str() {
+            "open_community" => CommunityGroupAccessMode::OpenCommunity,
+            "invite_only" => CommunityGroupAccessMode::InviteOnly,
+            _ => return false,
+        };
+        let Ok(groups) = self.community_nip29_groups.lock() else {
+            return false;
+        };
+        let Some(hydrated) = groups.get(slug) else {
+            return false;
+        };
+        let is_invite_only = hydrated.access_mode == CommunityGroupAccessMode::InviteOnly
+            || ev_access_mode == CommunityGroupAccessMode::InviteOnly;
+        if !is_invite_only {
+            return true;
+        }
+        if hydrated.access_mode == CommunityGroupAccessMode::InviteOnly {
+            return hydrated.creator_pubkey == caller_pubkey
+                || hydrated.member_pubkeys.contains(caller_pubkey);
+        }
+        // Historical `invite_only` roster event on a group later toggled to `open_community`:
+        // still restrict that historical roster event to its creator or listed members.
+        let ev_creator = bound_creator
+            .or_else(|| {
+                wire.creator_pubkey
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|pk| is_canonical_hex64(pk))
+            })
+            .unwrap_or(ev.pubkey.as_str());
+        ev_creator == caller_pubkey
+            || wire
+                .member_pubkeys
+                .iter()
+                .any(|pk| pk.trim() == caller_pubkey)
+    }
+
+    /// Validates an incoming WebSocket `kind:30078` event carrying `d = kijiji/group/...` BEFORE
+    /// persisting it to `nostr_events`, enforcing `SEC-D-02` (`#`-prefix rejection, NIP-40
+    /// expiration rejection, 80-bit `SEC-SB-02A` creator-slug-tag binding, 3/24h per-member
+    /// creation rate limit) and `SEC-D-03` (permanent monotonic Steward archival).
+    /// Returns `(parsed_meta, is_new_group)` on success.
+    fn validate_incoming_community_group_event_30078(
+        &self,
+        ev: &NostrEventEnvelope,
+        roles: &[CommunityRole],
+        now_unix: i64,
+    ) -> Result<(ParsedCommunityGroupMeta, bool), ErrorCode> {
+        if !roles.iter().any(|r| *r != CommunityRole::Tourist) {
+            return Err(ErrorCode::RelayChannelAclDenied);
+        }
+        let is_steward = roles.iter().any(|r| r.is_steward());
+        let Some(parsed) =
+            parse_community_group_meta_event(&ev.pubkey, &ev.tags, &ev.content, is_steward, true)
+        else {
+            return Err(ErrorCode::RelayChannelAclDenied);
+        };
+        let Ok(groups) = self.community_nip29_groups.lock() else {
+            return Err(ErrorCode::RelayChannelAclDenied);
+        };
+        let is_new_group = if let Some(existing) = groups.get(&parsed.slug) {
+            // SEC-D-03: Durable Steward archival is permanently monotonic.
+            if existing.steward_archived_durable && !parsed.archived {
+                return Err(ErrorCode::RelayChannelAclDenied);
+            }
+            if existing.archived && !is_steward {
+                return Err(ErrorCode::RelayChannelAclDenied);
+            }
+            let owner_matches = parsed
+                .bound_creator_pk
+                .as_deref()
+                .is_none_or(|c| c == existing.creator_pubkey.as_str());
+            if !is_steward && (ev.pubkey != existing.creator_pubkey || !owner_matches) {
+                return Err(ErrorCode::RelayChannelAclDenied);
+            }
+            false
+        } else {
+            if groups.len() >= MAX_TRACKED_COMMUNITY_NIP29_GROUPS {
+                return Err(ErrorCode::RelayRateLimited);
+            }
+            // SEC-D-02: Relay-side per-member creation rate limit (`3` / `86_400 s` via `ClockPort`,
+            // non-stewards only, combining volatile + persisted 24h counters to defeat backdating
+            // and restart resets).
+            if !is_steward {
+                let cutoff = now_unix.saturating_sub(MEMBER_GROUP_CREATE_WINDOW_SECS);
+                let persisted_24h = groups
+                    .values()
+                    .filter(|g| {
+                        g.creator_pubkey == ev.pubkey && g.first_created_at_unix >= cutoff
+                    })
+                    .count();
+                let volatile_24h = self.member_group_creates_24h_count(&ev.pubkey, now_unix);
+                if persisted_24h.max(volatile_24h) >= MEMBER_GROUP_CREATE_MAX_PER_24H {
+                    return Err(ErrorCode::RelayRateLimited);
+                }
+            }
+            true
+        };
+        Ok((parsed, is_new_group))
+    }
+
+    /// Hydrates active/archived member-created NIP-29 `group-*` definitions from `nostr_events`
+    /// (`kind = 30078`, `d`-tag prefix `kijiji/group/group-`) + durable Steward archival records
+    /// from `moderation_audit_log` (`SEC-D-03`), and atomically refreshes every admitted member's
+    /// [`ChannelAclPolicy`] in `self.subscriptions` under `audit_log_write_lock` (synchronously
+    /// closing live WS subscriptions for any archived or revoked group!).
+    pub async fn refresh_community_groups_and_member_acls(
+        &self,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        let _write_guard = self.audit_log_write_lock.lock().await;
+        self.refresh_community_groups_and_member_acls_locked(trace_id)
+            .await
+    }
+
+    /// Caller MUST hold `self.audit_log_write_lock`.
+    async fn refresh_community_groups_and_member_acls_locked(
+        &self,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        let now = self.clock.now_unix();
+
+        let member_rows = self
+            .pool
+            .fetch_all(
+                "SELECT pubkey_hex64, roles_json, enrolled_cohorts_json, is_banned FROM community_members",
+                &[],
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "relay-server::ws_transport",
+                    trace_id,
+                )
+            })?;
+
+        let mut steward_pubkeys: HashSet<String> = HashSet::new();
+        let mut active_members: Vec<(String, Vec<CommunityRole>, Vec<String>)> = Vec::new();
+        for row in member_rows {
+            let Ok(is_banned) = row.try_get_i32("is_banned") else {
+                continue;
+            };
+            if is_banned != 0 {
+                continue;
+            }
+            let (Ok(pk), Ok(roles_json), Ok(cohorts_json)) = (
+                row.try_get_string("pubkey_hex64"),
+                row.try_get_string("roles_json"),
+                row.try_get_string("enrolled_cohorts_json"),
+            ) else {
+                continue;
+            };
+            let Ok(roles) = serde_json::from_str::<Vec<CommunityRole>>(&roles_json) else {
+                continue;
+            };
+            if roles.is_empty() {
+                continue;
+            }
+            if roles.iter().any(|r| r.is_steward()) {
+                steward_pubkeys.insert(pk.clone());
+            }
+            let cohorts: Vec<String> =
+                serde_json::from_str(&cohorts_json).unwrap_or_default();
+            active_members.push((pk, roles, cohorts));
+        }
+
+        // SEC-D-03: Query durable Steward archival rows from hash-chained `moderation_audit_log`
+        // so archived groups stay permanently, monotonically archived even if the archiving
+        // Steward is later demoted, banned, or rotated out.
+        let archived_audit_rows = self
+            .pool
+            .fetch_all(
+                "SELECT target_ref FROM moderation_audit_log WHERE action = 'GROUP_ARCHIVED_BY_STEWARD'",
+                &[],
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "relay-server::ws_transport",
+                    trace_id,
+                )
+            })?;
+        let mut steward_archived_slugs: HashSet<String> = HashSet::new();
+        for row in archived_audit_rows {
+            let Ok(target_ref) = row.try_get_string("target_ref") else {
+                continue;
+            };
+            if let Some(slug) = target_ref.strip_prefix("group:") {
+                if !slug.starts_with('#') && is_valid_member_group_slug(slug) {
+                    steward_archived_slugs.insert(slug.to_string());
+                }
+            }
+        }
+
+        let event_rows = self
+            .pool
+            .fetch_all(
+                "SELECT id, pubkey, created_at, tags_json, content \
+                 FROM nostr_events \
+                 WHERE kind = 30078 AND (expiration_unix IS NULL OR expiration_unix > ?1) \
+                 ORDER BY created_at ASC, id DESC",
+                &[BindParam::I64(now)],
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "relay-server::ws_transport",
+                    trace_id,
+                )
+            })?;
+
+        let mut hydrated_groups: BTreeMap<String, CommunityNip29GroupState> = BTreeMap::new();
+        for row in event_rows {
+            let (Ok(ev_pk), Ok(created_at), Ok(tags_json), Ok(content)) = (
+                row.try_get_string("pubkey"),
+                row.try_get_i64("created_at"),
+                row.try_get_string("tags_json"),
+                row.try_get_string("content"),
+            ) else {
+                continue;
+            };
+            let Ok(tags) = serde_json::from_str::<Vec<Vec<String>>>(&tags_json) else {
+                continue;
+            };
+            let is_group_d = tags.iter().any(|t| {
+                t.len() >= 2 && t[0] == "d" && t[1].starts_with("kijiji/group/group-")
+            });
+            if !is_group_d {
+                continue;
+            }
+            let author_is_steward = steward_pubkeys.contains(&ev_pk);
+            let Some(parsed) =
+                parse_community_group_meta_event(&ev_pk, &tags, &content, author_is_steward, false)
+            else {
+                continue;
+            };
+
+            if let Some(existing) = hydrated_groups.get_mut(&parsed.slug) {
+                // Monotonic archival: once archived, non-steward creator can NEVER unarchive!
+                if existing.archived && !author_is_steward {
+                    continue;
+                }
+                let owner_matches = parsed
+                    .bound_creator_pk
+                    .as_deref()
+                    .is_none_or(|c| c == existing.creator_pubkey.as_str());
+                if !author_is_steward && (ev_pk != existing.creator_pubkey || !owner_matches) {
+                    continue;
+                }
+                if author_is_steward {
+                    if let Some(bound_pk) = parsed.bound_creator_pk {
+                        existing.creator_pubkey = bound_pk;
+                    }
+                }
+                existing.access_mode = parsed.access_mode;
+                existing.member_pubkeys = parsed.member_pubkeys;
+                existing.member_pubkeys.insert(existing.creator_pubkey.clone());
+                existing.archived = parsed.archived;
+            } else if hydrated_groups.len() < MAX_TRACKED_COMMUNITY_NIP29_GROUPS {
+                hydrated_groups.insert(
+                    parsed.slug.clone(),
+                    CommunityNip29GroupState {
+                        slug: parsed.slug,
+                        creator_pubkey: parsed.effective_creator_pk,
+                        access_mode: parsed.access_mode,
+                        member_pubkeys: parsed.member_pubkeys,
+                        archived: parsed.archived,
+                        steward_archived_durable: false,
+                        first_created_at_unix: created_at,
+                    },
+                );
+            }
+        }
+
+        // SEC-D-03: Unconditionally enforce durable Steward archival from `moderation_audit_log`
+        // regardless of whether the archiving Steward was later demoted, banned, or rotated out!
+        for archived_slug in steward_archived_slugs {
+            if let Some(existing) = hydrated_groups.get_mut(&archived_slug) {
+                existing.archived = true;
+                existing.steward_archived_durable = true;
+            } else if hydrated_groups.len() < MAX_TRACKED_COMMUNITY_NIP29_GROUPS {
+                hydrated_groups.insert(
+                    archived_slug.clone(),
+                    CommunityNip29GroupState {
+                        slug: archived_slug,
+                        creator_pubkey: String::new(),
+                        access_mode: CommunityGroupAccessMode::InviteOnly,
+                        member_pubkeys: BTreeSet::new(),
+                        archived: true,
+                        steward_archived_durable: true,
+                        first_created_at_unix: 0,
+                    },
+                );
+            }
+        }
+
+        if let Ok(mut guard) = self.community_nip29_groups.lock() {
+            *guard = hydrated_groups;
+        } else {
+            return Err(DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "relay-server::ws_transport",
+                trace_id,
+            ));
+        }
+
+        for (pk, roles, cohorts) in active_members {
+            // Skip rows intentionally excluded from `subscriptions` (e.g. Tourist-only DB rows)
+            let Some((_, prev_policy)) = self.subscriptions.get_member_acl(&pk) else {
+                continue;
+            };
+            let next_policy = self.build_member_channel_acl_policy(&pk, &roles, cohorts);
+            let mut lost_scopes: Vec<String> = Vec::new();
+            for old_slug in prev_policy
+                .open_community_groups
+                .iter()
+                .chain(prev_policy.joined_invite_groups.iter())
+            {
+                let still_allowed = next_policy
+                    .open_community_groups
+                    .iter()
+                    .chain(next_policy.joined_invite_groups.iter())
+                    .any(|s| s == old_slug);
+                if !still_allowed && !lost_scopes.contains(old_slug) {
+                    lost_scopes.push(old_slug.clone());
+                }
+            }
+            if lost_scopes.is_empty() {
+                let _ = self.subscriptions.apply_member_acl_update(
+                    &self.config.community_slug,
+                    &pk,
+                    Some((roles, next_policy)),
+                    None,
+                );
+            } else {
+                for lost in &lost_scopes {
+                    let _ = self.subscriptions.apply_member_acl_update(
+                        &self.config.community_slug,
+                        &pk,
+                        Some((roles.clone(), next_policy.clone())),
+                        Some(lost.as_str()),
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -2203,6 +2926,7 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
             admission_revoke_route,
         )
         .route("/api/v1/handles/{slot}", handle_put_route)
+        .route("/api/v1/member/me", get(member_me_handler))
         .route(
             "/api/v1/map/merchants",
             get(crate::map_merchants::get_map_merchants_handler),
@@ -3157,24 +3881,54 @@ async fn handle_ws_connection(
                         content,
                         sig,
                     };
+                    let is_group_meta_30078 = is_community_group_meta_30078_event(&ev);
+                    if is_group_meta_30078
+                        && !state.can_read_community_group_meta_30078(&ev, pubkey, &roles)
+                    {
+                        continue;
+                    }
                     if !can_read_event_for_pubkey(&ev, pubkey, &roles, &policy) {
                         continue;
                     }
-                    if let Some(ref sc) = channel_scope {
-                        if !can_read_channel(sc, &roles, &policy) {
-                            continue;
+                    if !is_group_meta_30078 {
+                        if let Some(ref sc) = channel_scope {
+                            if !can_read_channel(sc, &roles, &policy) {
+                                continue;
+                            }
                         }
                     }
                     if !filter.matches_event(&ev, channel_scope.as_deref()) {
                         continue;
                     }
-                    matched.push((ev, channel_scope));
+                    let send_scope = if is_group_meta_30078 {
+                        // Active groups also re-verify live `can_read_channel` under the registry lock;
+                        // archived groups remain strictly gated by `can_read_community_group_meta_30078`.
+                        channel_scope
+                            .as_ref()
+                            .filter(|sc| !state.is_community_group_archived(sc))
+                            .cloned()
+                    } else {
+                        channel_scope
+                    };
+                    matched.push((ev, send_scope));
                 }
 
                 // Emit chronologically while verifying `sub_gen` is STILL alive under unified lock (`SEC-P4S1-05`, `SEC-P4S5-01`)!
                 matched.reverse();
                 let mut still_alive = true;
                 for (ev, eff_scope) in &matched {
+                    // SEC-D-04: Re-check live roles for `kijiji/group/...` metadata before emission.
+                    if is_community_group_meta_30078_event(ev) {
+                        let still_allowed = state
+                            .subscriptions
+                            .get_member_acl(pubkey)
+                            .is_some_and(|(live_roles, _)| {
+                                state.can_read_community_group_meta_30078(ev, pubkey, &live_roles)
+                            });
+                        if !still_allowed {
+                            continue;
+                        }
+                    }
                     let frame = serde_json::json!(["EVENT", sub_id, ev]).to_string();
                     if !state.subscriptions.send_backfill_frame_if_alive(
                         &state.config.community_slug,
@@ -3668,6 +4422,14 @@ async fn handle_ws_connection(
                     continue;
                 }
 
+                // Dynamic NIP-29 Community Group metadata gate (`kind:30078`, `d = kijiji/group/...`)
+                // Serialized atomically under `group_meta_write_lock` -> `audit_log_write_lock`
+                // with durable Steward archival (`SEC-D-02`, `SEC-D-03`, `SEC-D-04`, `CR-SD-NB05`)!
+                if is_community_group_meta_30078_event(&ev) {
+                    handle_community_group_meta_30078(&state, &ev, authed_pk, now, &tx).await;
+                    continue;
+                }
+
                 let Ok(tags_json) = serde_json::to_string(&ev.tags) else {
                     let _ = tx.try_send(
                         serde_json::json!([
@@ -3746,6 +4508,226 @@ async fn handle_ws_connection(
     {
         writer_task.abort();
     }
+}
+
+/// Atomically handles incoming `kind:30078` NIP-29 community group metadata events
+/// (`d = kijiji/group/...`) under `group_meta_write_lock` -> `audit_log_write_lock`
+/// (`SEC-D-02`, `SEC-D-03`, `SEC-D-04`, `CR-SD-NB05`):
+/// 1. Re-reads live member roles & validates slug/creator-tag/NIP-40/rate-limit/archival gates
+/// 2. Persists `nostr_events` (`channel_scope = Some(slug)`, `expiration_unix = NULL`) and, for
+///    Steward archival (`archived == true`), appends `GROUP_ARCHIVED_BY_STEWARD` to hash-chained
+///    `moderation_audit_log` inside the SAME `begin_write_tx()`
+/// 3. Fails closed if `refresh_community_groups_and_member_acls_locked` errors (never discarded)
+/// 4. Broadcasts with `effective_channel_scope = Some(slug)` so live WS fanout gates `Tourist`
+///    and non-invited `Neighbor` visibility automatically.
+async fn handle_community_group_meta_30078(
+    state: &Arc<RelayAppState>,
+    ev: &NostrEventEnvelope,
+    authed_pk: &str,
+    now: i64,
+    tx: &mpsc::Sender<String>,
+) {
+    let _group_guard = state.group_meta_write_lock.lock().await;
+    let _audit_guard = state.audit_log_write_lock.lock().await;
+
+    let Some((live_roles, _)) = state.subscriptions.get_member_acl(authed_pk) else {
+        state
+            .metrics
+            .record_error("relay-server::ws_transport", ErrorCode::RelayMembershipDenied);
+        let _ = tx.try_send(
+            serde_json::json!([
+                "OK",
+                ev.id,
+                false,
+                format!("restricted: {}", ErrorCode::RelayMembershipDenied.as_str())
+            ])
+            .to_string(),
+        );
+        return;
+    };
+
+    let (parsed, is_new_group) =
+        match state.validate_incoming_community_group_event_30078(ev, &live_roles, now) {
+            Ok(res) => res,
+            Err(code) => {
+                state
+                    .metrics
+                    .record_error("relay-server::ws_transport", code);
+                let prefix = if code == ErrorCode::RelayRateLimited {
+                    "rate-limited"
+                } else {
+                    "blocked"
+                };
+                let _ = tx.try_send(
+                    serde_json::json!([
+                        "OK",
+                        ev.id,
+                        false,
+                        format!("{prefix}: {}", code.as_str())
+                    ])
+                    .to_string(),
+                );
+                return;
+            }
+        };
+
+    let Ok(tags_json) = serde_json::to_string(&ev.tags) else {
+        state
+            .metrics
+            .record_error("relay-server::ws_transport", ErrorCode::RelayUnreachable);
+        let _ = tx.try_send(
+            serde_json::json!([
+                "OK",
+                ev.id,
+                false,
+                format!("error: {}", ErrorCode::RelayUnreachable.as_str())
+            ])
+            .to_string(),
+        );
+        return;
+    };
+
+    let is_steward = live_roles.iter().any(|r| r.is_steward());
+    let mut db_tx = match state.pool.begin_write_tx().await {
+        Ok(t) => t,
+        Err(_) => {
+            state
+                .metrics
+                .record_error("relay-server::ws_transport", ErrorCode::RelayUnreachable);
+            let _ = tx.try_send(
+                serde_json::json!([
+                    "OK",
+                    ev.id,
+                    false,
+                    format!("error: {}", ErrorCode::RelayUnreachable.as_str())
+                ])
+                .to_string(),
+            );
+            return;
+        }
+    };
+
+    let inserted_rows = match db_tx
+        .execute(
+            "INSERT INTO nostr_events \
+             (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL) \
+             ON CONFLICT (id) DO NOTHING",
+            &[
+                BindParam::Text(&ev.id),
+                BindParam::Text(&ev.pubkey),
+                BindParam::I64(ev.created_at),
+                BindParam::I32(i32::from(ev.kind)),
+                BindParam::Text(&tags_json),
+                BindParam::Text(&ev.content),
+                BindParam::Text(&ev.sig),
+                BindParam::OptText(Some(parsed.slug.as_str())),
+            ],
+        )
+        .await
+    {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = db_tx.rollback().await;
+            state
+                .metrics
+                .record_error("relay-server::ws_transport", ErrorCode::RelayUnreachable);
+            let _ = tx.try_send(
+                serde_json::json!([
+                    "OK",
+                    ev.id,
+                    false,
+                    format!("error: {}", ErrorCode::RelayUnreachable.as_str())
+                ])
+                .to_string(),
+            );
+            return;
+        }
+    };
+
+    if inserted_rows > 0 && is_steward && parsed.archived {
+        let target_ref = format!("group:{}", parsed.slug);
+        if let Err(err) = append_audit_log_in_tx(
+            &mut db_tx,
+            authed_pk,
+            AUDIT_ACTION_GROUP_ARCHIVED_BY_STEWARD,
+            &target_ref,
+            AUDIT_REASON_STEWARD_GROUP_ARCHIVED,
+            now,
+            "ws-group-archive",
+        )
+        .await
+        {
+            let _ = db_tx.rollback().await;
+            state
+                .metrics
+                .record_error("relay-server::ws_transport", err.code);
+            let _ = tx.try_send(
+                serde_json::json!([
+                    "OK",
+                    ev.id,
+                    false,
+                    format!("error: {}", err.code.as_str())
+                ])
+                .to_string(),
+            );
+            return;
+        }
+    }
+
+    if db_tx.commit().await.is_err() {
+        state
+            .metrics
+            .record_error("relay-server::ws_transport", ErrorCode::RelayUnreachable);
+        let _ = tx.try_send(
+            serde_json::json!([
+                "OK",
+                ev.id,
+                false,
+                format!("error: {}", ErrorCode::RelayUnreachable.as_str())
+            ])
+            .to_string(),
+        );
+        return;
+    }
+
+    // CR-SD-NB05: Fail closed if live ACL refresh fails (never discard result with `let _ =`)!
+    if let Err(err) = state
+        .refresh_community_groups_and_member_acls_locked("ws-group-meta")
+        .await
+    {
+        state
+            .metrics
+            .record_error("relay-server::ws_transport", err.code);
+        let _ = tx.try_send(
+            serde_json::json!([
+                "OK",
+                ev.id,
+                false,
+                format!("error: {}", err.code.as_str())
+            ])
+            .to_string(),
+        );
+        return;
+    }
+
+    if inserted_rows > 0 && is_new_group && !is_steward {
+        state.record_member_group_create(authed_pk, now);
+    }
+
+    drop(_audit_guard);
+    drop(_group_guard);
+
+    let _ = tx.try_send(serde_json::json!(["OK", ev.id, true, ""]).to_string());
+
+    // SEC-D-04: Broadcast with `effective_channel_scope = Some(&parsed.slug)` so live WS fanout
+    // strictly enforces `can_read_channel`: Tourist gets ZERO `kijiji/group/...` metadata, and
+    // `invite_only` metadata is delivered ONLY to Stewards, creator, and listed `member_pubkeys`.
+    state.subscriptions.broadcast_authorized_event(
+        &state.config.community_slug,
+        ev,
+        Some(parsed.slug.as_str()),
+    );
 }
 
 // =========================================================================
@@ -3854,9 +4836,103 @@ fn verify_blossom_host_header(
     Ok(())
 }
 
+/// Strict RFC 4648 standard Base64 decoder (`0` external crates) for standard NIP-98
+/// `Authorization: Nostr <base64>` headers. Rejects non-canonical padding, whitespace, or invalid chars.
+fn decode_base64_standard_strict(input: &str, max_decoded_bytes: usize) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let max_encoded = max_decoded_bytes.div_ceil(3).saturating_mul(4);
+    if bytes.len() > max_encoded {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let total_chunks = bytes.len() / 4;
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' || (b & 0x0F) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            let c = val(chunk[2])?;
+            if (c & 0x03) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+        if out.len() > max_decoded_bytes {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Extracts bounded NIP-98 raw JSON from either `X-Nostr-Auth: <json>` or standard NIP-98
+/// `Authorization: Nostr <base64(json)>`, rejecting duplicate or conflicting auth headers
+/// fail-closed (`SEC-D-07`).
+fn extract_nip98_raw_json_header(headers: &HeaderMap) -> Option<String> {
+    let mut x_iter = headers.get_all("x-nostr-auth").iter();
+    let x_hdr = match (x_iter.next(), x_iter.next()) {
+        (Some(_), Some(_)) => return None,
+        (Some(v), None) => {
+            let s = v.to_str().ok()?;
+            if s.len() > ADMISSION_MAX_AUTH_HEADER_BYTES {
+                return None;
+            }
+            Some(s.to_string())
+        }
+        (None, _) => None,
+    };
+    let mut auth_iter = headers.get_all(header::AUTHORIZATION).iter();
+    let auth_hdr = match (auth_iter.next(), auth_iter.next()) {
+        (Some(_), Some(_)) => return None,
+        (Some(v), None) => {
+            let s = v.to_str().ok()?;
+            let b64 = s.strip_prefix("Nostr ")?;
+            let decoded = decode_base64_standard_strict(b64, ADMISSION_MAX_AUTH_HEADER_BYTES)?;
+            let utf8 = String::from_utf8(decoded).ok()?;
+            Some(utf8)
+        }
+        (None, _) => None,
+    };
+    match (x_hdr, auth_hdr) {
+        (Some(x), Some(a)) if x == a => Some(x),
+        (Some(_), Some(_)) => None,
+        (Some(x), None) => Some(x),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
 /// Shared NIP-98 (`kind:27235`) / BUD-11 envelope & BIP-340 Schnorr signature verifier
 /// (`ARCH-M2S2B-001` §2.1, `SEC-M22B-SPEC-04`):
 /// 1. Pre-parse `raw_hdr.len() <= 4_096` cap before `serde_json::from_str`
+///    (accepts `X-Nostr-Auth: <json>` and/or standard NIP-98 `Authorization: Nostr <base64>`)
 /// 2. `kind == 27235` AND `content.is_empty()`
 /// 3. `±60 s` clock skew via injected `clock_now_unix`
 /// 4. Exact single `method` & single canonical `u` (`<expected_origin><expected_path>`)
@@ -3871,17 +4947,9 @@ fn verify_nip98_envelope_and_sig(
     expected_body_sha256: Option<&str>,
     payload_mismatch_code: ErrorCode,
 ) -> Result<NostrEventEnvelope, (StatusCode, Json<Value>)> {
-    let raw_hdr = headers
-        .get("x-nostr-auth")
-        .and_then(|v| v.to_str().ok())
+    let raw_hdr = extract_nip98_raw_json_header(headers)
         .ok_or_else(|| auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed))?;
-    if raw_hdr.len() > ADMISSION_MAX_AUTH_HEADER_BYTES {
-        return Err(auth_err(
-            StatusCode::UNAUTHORIZED,
-            ErrorCode::RelayAuthChallengeFailed,
-        ));
-    }
-    let auth_ev: NostrEventEnvelope = serde_json::from_str(raw_hdr)
+    let auth_ev: NostrEventEnvelope = serde_json::from_str(&raw_hdr)
         .map_err(|_| auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed))?;
 
     if auth_ev.kind != 27235 || !auth_ev.content.is_empty() {
@@ -7448,17 +8516,15 @@ async fn admission_redeem_handler(
     }
 
     // Still holding `_write_guard` so concurrent bans can NEVER be overwritten in RAM!
+    let next_policy = state.build_member_channel_acl_policy(
+        &auth_ev.pubkey,
+        &update.merged_roles,
+        update.enrolled_cohorts,
+    );
     let _ = state.subscriptions.apply_member_acl_update(
         &state.config.community_slug,
         &auth_ev.pubkey,
-        Some((
-            update.merged_roles,
-            ChannelAclPolicy {
-                allow_shop_manager_in_merchants: state.config.allow_shop_manager_in_merchants,
-                enrolled_cohort_channels: update.enrolled_cohorts,
-                ..ChannelAclPolicy::default()
-            },
-        )),
+        Some((update.merged_roles, next_policy)),
         None,
     );
     drop(_write_guard);
@@ -7737,6 +8803,151 @@ async fn admission_revoke_invite_handler(
         )
             .into_response(),
     )
+}
+
+// =========================================================================
+// Authenticated Member Role-Refresh Endpoint (`GET /api/v1/member/me`)
+// =========================================================================
+
+fn member_me_security_headers() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h
+}
+
+fn member_me_error_response(status: StatusCode, code: ErrorCode) -> Response {
+    (
+        status,
+        member_me_security_headers(),
+        Json(serde_json::json!({ "error_code": code.as_str() })),
+    )
+        .into_response()
+}
+
+/// Authenticated `GET /api/v1/member/me` role-refresh endpoint:
+/// - Authenticates strictly via `NIP-98` (`GET`, exact `/api/v1/member/me` URL, `relay` origin)
+/// - Queries authoritative `community_members` row for `caller_pk`
+/// - Uniform `403 FORBIDDEN` (`{"error_code":"RELAY_MEMBERSHIP_DENIED"}`) when missing or banned
+/// - Returns canonical `primary_role`, `roles`, `enrolled_cohorts`, and `is_banned: false` with
+///   `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`.
+async fn member_me_handler(
+    State(state): State<Arc<RelayAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let (caller_pk, _cached_roles) = match authenticate_nip98_for_origin(
+        &headers,
+        &state,
+        &state.relay_https_origin,
+        "GET",
+        "/api/v1/member/me",
+        None,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err((status, _)) => {
+            record_nip98_auth_err(&state, "relay-server::member_me", status);
+            let code = if status == StatusCode::FORBIDDEN {
+                ErrorCode::RelayMembershipDenied
+            } else if status == StatusCode::TOO_MANY_REQUESTS {
+                ErrorCode::RelayRateLimited
+            } else {
+                ErrorCode::RelayAuthChallengeFailed
+            };
+            return member_me_error_response(status, code);
+        }
+    };
+
+    let row_opt = match state
+        .pool
+        .fetch_optional(
+            "SELECT roles_json, enrolled_cohorts_json, is_banned \
+             FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
+            &[BindParam::Text(&caller_pk)],
+        )
+        .await
+    {
+        Ok(opt) => opt,
+        Err(_) => {
+            state
+                .metrics
+                .record_error("relay-server::member_me", ErrorCode::RelayUnreachable);
+            return member_me_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            );
+        }
+    };
+
+    let Some(row) = row_opt else {
+        state
+            .metrics
+            .record_error("relay-server::member_me", ErrorCode::RelayMembershipDenied);
+        return member_me_error_response(StatusCode::FORBIDDEN, ErrorCode::RelayMembershipDenied);
+    };
+
+    let is_banned = row.try_get_i32("is_banned").unwrap_or(1);
+    if is_banned != 0 {
+        state
+            .metrics
+            .record_error("relay-server::member_me", ErrorCode::RelayMembershipDenied);
+        return member_me_error_response(StatusCode::FORBIDDEN, ErrorCode::RelayMembershipDenied);
+    }
+
+    let (Ok(roles_json), Ok(cohorts_json)) = (
+        row.try_get_string("roles_json"),
+        row.try_get_string("enrolled_cohorts_json"),
+    ) else {
+        state
+            .metrics
+            .record_error("relay-server::member_me", ErrorCode::RelayUnreachable);
+        return member_me_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        );
+    };
+
+    let Ok(roles) = serde_json::from_str::<Vec<CommunityRole>>(&roles_json) else {
+        state
+            .metrics
+            .record_error("relay-server::member_me", ErrorCode::RelayMembershipDenied);
+        return member_me_error_response(StatusCode::FORBIDDEN, ErrorCode::RelayMembershipDenied);
+    };
+    let Some(primary_role) = primary_community_role(&roles) else {
+        state
+            .metrics
+            .record_error("relay-server::member_me", ErrorCode::RelayMembershipDenied);
+        return member_me_error_response(StatusCode::FORBIDDEN, ErrorCode::RelayMembershipDenied);
+    };
+    let Ok(enrolled_cohorts) = serde_json::from_str::<Vec<String>>(&cohorts_json) else {
+        state
+            .metrics
+            .record_error("relay-server::member_me", ErrorCode::RelayUnreachable);
+        return member_me_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        );
+    };
+
+    (
+        StatusCode::OK,
+        member_me_security_headers(),
+        Json(serde_json::json!({
+            "pubkey": caller_pk,
+            "roles": roles,
+            "primary_role": primary_role,
+            "enrolled_cohorts": enrolled_cohorts,
+            "is_banned": false,
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -8434,5 +9645,1632 @@ mod tests {
             r_denied.status(),
             StatusCode::FORBIDDEN | StatusCode::GONE
         ));
+    }
+
+    #[tokio::test]
+    async fn sprint_d1_dynamic_nip29_group_acls_event_req_monotonic_archive_and_tourist_isolation() {
+        use core_custody::SeparatedKeyVault;
+        use tokio_tungstenite::{connect_async, tungstenite::Message as TungsteniteMsg};
+
+        let clock = Arc::new(VirtualClock::new(1_700_960_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9201));
+        let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-d1-own").unwrap();
+        let alice = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-d1-ali").unwrap();
+        let bob = SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-d1-bob").unwrap();
+        let charlie = SeparatedKeyVault::generate_new(rng.as_ref(), "444444", "t-d1-chr").unwrap();
+        let tourist = SeparatedKeyVault::generate_new(rng.as_ref(), "555555", "t-d1-tur").unwrap();
+
+        let cfg = RelayServerConfig {
+            community_slug: "sprint-d1-groups".to_string(),
+            boot: RelayBootConfig {
+                require_relay_membership: true,
+                nip42_enforce_read: true,
+                nip42_enforce_write: true,
+                reject_legacy_nip04: true,
+                canonical_wss_url: "wss://relay.d1groups.example".to_string(),
+                rate_limiter_enabled: true,
+                owner_pubkey_hex64: owner.nostr_pubkey_hex64().to_string(),
+            },
+            blossom_url: "https://media.d1groups.example".to_string(),
+            max_connections_per_pubkey: 5,
+            events_per_minute_per_pubkey: 60,
+            pre_auth_timeout_secs: 15,
+            enforce_blossom_host_header: false,
+            allow_shop_manager_in_merchants: true,
+            directory_card: DirectoryCard7Fields {
+                name: "Sprint D1 Hub".to_string(),
+                welcome_summary: "Dynamic NIP-29 group ACL verification.".to_string(),
+                approx_member_count: 5,
+                verified_merchant_count: 1,
+                supported_languages: vec!["en".to_string()],
+                local_currency: "KES".to_string(),
+                public_classroom_preview_refs: vec![],
+            },
+            lnurl_profile: None,
+            lnurl_min_sendable_msats: DEFAULT_LNURL_MIN_SENDABLE_MSATS,
+            lnurl_max_sendable_msats: DEFAULT_LNURL_MAX_SENDABLE_MSATS,
+            platform_lnurl_nostr_pubkey: None,
+        };
+
+        let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+        let state = RelayAppState::try_new(pool.clone(), cfg.clone(), clock.clone(), rng.clone(), "t-d1-boot")
+            .await
+            .unwrap();
+        for (v, role) in [
+            (&alice, CommunityRole::Neighbor),
+            (&bob, CommunityRole::Neighbor),
+            (&charlie, CommunityRole::Neighbor),
+            (&tourist, CommunityRole::Tourist),
+        ] {
+            state
+                .upsert_member(v.nostr_pubkey_hex64(), &[role], &[], false, "t-d1-admit")
+                .await
+                .unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        type TestWsStream = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        async fn connect_and_auth(
+            url: &str,
+            vault: &SeparatedKeyVault,
+            now_ts: i64,
+        ) -> TestWsStream {
+            let (mut ws, _) = connect_async(url).await.unwrap();
+            let auth_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let parsed: Vec<Value> = serde_json::from_str(&auth_frame).unwrap();
+            assert_eq!(parsed[0], "AUTH");
+            let challenge = parsed[1].as_str().unwrap();
+            let auth_ev = vault
+                .sign_nostr_event(
+                    now_ts,
+                    22242,
+                    vec![
+                        vec![
+                            "relay".to_string(),
+                            "wss://relay.d1groups.example".to_string(),
+                        ],
+                        vec!["challenge".to_string(), challenge.to_string()],
+                    ],
+                    String::new(),
+                    "t-d1-nip42",
+                )
+                .unwrap();
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["AUTH", auth_ev]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let ok_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let ok: Vec<Value> = serde_json::from_str(&ok_frame).unwrap();
+            assert_eq!(ok[0], "OK");
+            assert_eq!(ok[2], true, "NIP-42 auth failed: {ok_frame}");
+            ws
+        }
+
+        async fn next_json(ws: &mut TestWsStream) -> Vec<Value> {
+            let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap();
+            serde_json::from_str::<Vec<Value>>(&frame).unwrap()
+        }
+
+        let ws_url = format!("ws://{addr}/ws");
+        let now = clock.now_unix();
+        let mut ws_owner = connect_and_auth(&ws_url, &owner, now).await;
+        let mut ws_alice = connect_and_auth(&ws_url, &alice, now).await;
+        let mut ws_bob = connect_and_auth(&ws_url, &bob, now).await;
+        let mut ws_charlie = connect_and_auth(&ws_url, &charlie, now).await;
+        let mut ws_tourist = connect_and_auth(&ws_url, &tourist, now).await;
+
+        // 1. Unregistered `group-unreg` rejects both kind:9 EVENT and REQ for Neighbor
+        let unreg_msg = alice
+            .sign_nostr_event(
+                now,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), "group-unreg".to_string()],
+                ],
+                "hello?".to_string(),
+                "t-unreg",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", unreg_msg]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let unreg_ok = next_json(&mut ws_alice).await;
+        assert_eq!(unreg_ok[2], false);
+        assert!(unreg_ok[3]
+            .as_str()
+            .unwrap()
+            .contains("RELAY_CHANNEL_ACL_DENIED"));
+
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["REQ", "s-unreg", { "kinds": [9], "#h": ["group-unreg"] }])
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let unreg_closed = next_json(&mut ws_alice).await;
+        assert_eq!(unreg_closed[0], "CLOSED");
+        assert!(unreg_closed[2]
+            .as_str()
+            .unwrap()
+            .contains("RELAY_CHANNEL_ACL_DENIED"));
+
+        // 2. Alice creates open_community group with SEC-SB-02A 80-bit creator-bound slug suffix via kind:30078
+        let alice_tag = community_group_creator_slug_tag(alice.nostr_pubkey_hex64());
+        let bakers_slug = format!("group-bakers-{alice_tag}");
+        let vip_slug = format!("group-vip-{alice_tag}");
+        let bakers_d = format!("kijiji/group/{bakers_slug}/{}", alice.nostr_pubkey_hex64());
+        let create_bakers = alice
+            .sign_nostr_event(
+                now,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), bakers_d.clone()]],
+                serde_json::json!({
+                    "slug": bakers_slug,
+                    "name": "Local Bakers",
+                    "access_mode": "open_community",
+                    "archived": false,
+                    "creator_pubkey": alice.nostr_pubkey_hex64(),
+                })
+                .to_string(),
+                "t-create-bakers",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", create_bakers]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let create_ok = next_json(&mut ws_alice).await;
+        assert_eq!(create_ok[2], true, "group-bakers create failed: {create_ok:?}");
+
+        // 3. Bob subscribes to `bakers_slug` -> receives EOSE, then live broadcast when Alice posts kind:9
+        ws_bob
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["REQ", "sub-bakers", { "kinds": [9], "#h": [&bakers_slug] }])
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let bob_eose = next_json(&mut ws_bob).await;
+        assert_eq!(bob_eose[0], "EOSE");
+        assert_eq!(bob_eose[1], "sub-bakers");
+
+        let bakers_msg = alice
+            .sign_nostr_event(
+                now + 1,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), bakers_slug.clone()],
+                ],
+                "Fresh sourdough ready!".to_string(),
+                "t-bakers-msg",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", bakers_msg]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let msg_ok = next_json(&mut ws_alice).await;
+        assert_eq!(msg_ok[2], true, "kind:9 in open_community group must succeed");
+
+        let bob_live = next_json(&mut ws_bob).await;
+        assert_eq!(bob_live[0], "EVENT");
+        assert_eq!(bob_live[1], "sub-bakers");
+        assert_eq!(bob_live[2]["content"], "Fresh sourdough ready!");
+
+        // 4. Tourist isolation: Tourist DENIED both REQ and EVENT on open_community `bakers_slug`!
+        ws_tourist
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["REQ", "t-bakers", { "kinds": [9], "#h": [&bakers_slug] }])
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let t_closed = next_json(&mut ws_tourist).await;
+        assert_eq!(t_closed[0], "CLOSED");
+        assert!(t_closed[2]
+            .as_str()
+            .unwrap()
+            .contains("RELAY_CHANNEL_ACL_DENIED"));
+
+        let t_msg = tourist
+            .sign_nostr_event(
+                now + 1,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), bakers_slug.clone()],
+                ],
+                "tourist probe".to_string(),
+                "t-tur-msg",
+            )
+            .unwrap();
+        ws_tourist
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", t_msg]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let t_ok = next_json(&mut ws_tourist).await;
+        assert_eq!(t_ok[2], false);
+        assert!(t_ok[3]
+            .as_str()
+            .unwrap()
+            .contains("RELAY_CHANNEL_ACL_DENIED"));
+
+        // 5. Alice creates invite_only group `vip_slug` with Bob in `member_pubkeys`
+        let vip_d = format!("kijiji/group/{vip_slug}/{}", alice.nostr_pubkey_hex64());
+        let create_vip = alice
+            .sign_nostr_event(
+                now + 2,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), vip_d.clone()]],
+                serde_json::json!({
+                    "slug": vip_slug,
+                    "name": "VIP Guild",
+                    "access_mode": "invite_only",
+                    "member_pubkeys": [bob.nostr_pubkey_hex64()],
+                    "archived": false,
+                    "creator_pubkey": alice.nostr_pubkey_hex64(),
+                })
+                .to_string(),
+                "t-create-vip",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", create_vip]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], true);
+
+        // Bob (invited) subscribes and writes; Charlie (not invited) DENIED both REQ & EVENT!
+        ws_bob
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["REQ", "sub-vip", { "kinds": [9], "#h": [&vip_slug] }])
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_bob).await[0], "EOSE");
+
+        let bob_vip_msg = bob
+            .sign_nostr_event(
+                now + 3,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), vip_slug.clone()],
+                ],
+                "Bob inside VIP!".to_string(),
+                "t-bob-vip",
+            )
+            .unwrap();
+        ws_bob
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", bob_vip_msg]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_bob).await[2], true);
+        // Drain Bob's own echoed EVENT on sub-vip
+        assert_eq!(next_json(&mut ws_bob).await[0], "EVENT");
+
+        ws_charlie
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["REQ", "c-vip", { "kinds": [9], "#h": [&vip_slug] }])
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_charlie).await[0], "CLOSED");
+
+        let charlie_vip_msg = charlie
+            .sign_nostr_event(
+                now + 3,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), vip_slug.clone()],
+                ],
+                "Charlie sneak".to_string(),
+                "t-chr-vip",
+            )
+            .unwrap();
+        ws_charlie
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", charlie_vip_msg]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_charlie).await[2], false);
+
+        // 6. Anti-hijack: Charlie cannot claim Alice's `vip_slug` with his own d-tag
+        let hijack_vip = charlie
+            .sign_nostr_event(
+                now + 4,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec![
+                        "d".to_string(),
+                        format!("kijiji/group/{vip_slug}/{}", charlie.nostr_pubkey_hex64()),
+                    ],
+                ],
+                serde_json::json!({
+                    "slug": vip_slug,
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-hijack",
+            )
+            .unwrap();
+        ws_charlie
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", hijack_vip]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_charlie).await[2], false);
+
+        // 7. SEC-P4S0-01 multi-tag spoofing (`vip_slug` + `board-private`) MUST still fail closed!
+        let spoof_multi = alice
+            .sign_nostr_event(
+                now + 4,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), vip_slug.clone()],
+                    vec!["h".to_string(), "board-private".to_string()],
+                ],
+                "multi-tag spoof".to_string(),
+                "t-spoof",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", spoof_multi]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], false);
+
+        // 8. Alice removes Bob from `vip_slug` -> Bob's active `sub-vip` IMMEDIATELY receives CLOSED!
+        let remove_bob = alice
+            .sign_nostr_event(
+                now + 5,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), vip_d.clone()]],
+                serde_json::json!({
+                    "slug": vip_slug,
+                    "access_mode": "invite_only",
+                    "member_pubkeys": [],
+                    "archived": false,
+                })
+                .to_string(),
+                "t-rm-bob",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", remove_bob]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], true);
+
+        let bob_vip_closed = next_json(&mut ws_bob).await;
+        assert_eq!(bob_vip_closed[0], "CLOSED");
+        assert_eq!(bob_vip_closed[1], "sub-vip");
+
+        // 9. Steward (Owner) monotonically archives `bakers_slug` -> Bob's `sub-bakers` receives CLOSED!
+        let archive_bakers = owner
+            .sign_nostr_event(
+                now + 6,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), bakers_d.clone()]],
+                serde_json::json!({
+                    "slug": bakers_slug,
+                    "access_mode": "open_community",
+                    "archived": true,
+                })
+                .to_string(),
+                "t-arch-bakers",
+            )
+            .unwrap();
+        ws_owner
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", archive_bakers]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_owner).await[2], true);
+
+        let bob_bakers_closed = next_json(&mut ws_bob).await;
+        assert_eq!(bob_bakers_closed[0], "CLOSED");
+        assert_eq!(bob_bakers_closed[1], "sub-bakers");
+
+        // 10. Creator Alice CANNOT unarchive Steward-archived `bakers_slug` (monotonic archival!)
+        let unarchive_attempt = alice
+            .sign_nostr_event(
+                now + 100,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), bakers_d]],
+                serde_json::json!({
+                    "slug": bakers_slug,
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-unarch",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", unarchive_attempt]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let unarch_ok = next_json(&mut ws_alice).await;
+        assert_eq!(unarch_ok[2], false);
+        assert!(unarch_ok[3]
+            .as_str()
+            .unwrap()
+            .contains("RELAY_CHANNEL_ACL_DENIED"));
+
+        // Alice still cannot post to archived `bakers_slug`
+        let post_archived = alice
+            .sign_nostr_event(
+                now + 101,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), bakers_slug.clone()],
+                ],
+                "still archived".to_string(),
+                "t-post-arch",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", post_archived]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], false);
+
+        // 11. Restart hydration: fresh RelayAppState over the same DB restores `vip_slug` active
+        //     for creator Alice (not Bob) and keeps `bakers_slug` archived!
+        let rebooted = RelayAppState::try_new(pool, cfg, clock, rng, "t-d1-reboot")
+            .await
+            .unwrap();
+        let (_, alice_pol) = rebooted
+            .subscriptions
+            .get_member_acl(alice.nostr_pubkey_hex64())
+            .unwrap();
+        assert!(alice_pol.open_community_groups.is_empty());
+        assert_eq!(alice_pol.joined_invite_groups, vec![vip_slug]);
+        let (_, bob_pol) = rebooted
+            .subscriptions
+            .get_member_acl(bob.nostr_pubkey_hex64())
+            .unwrap();
+        assert!(bob_pol.open_community_groups.is_empty());
+        assert!(bob_pol.joined_invite_groups.is_empty());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sprint_d1_member_me_endpoint_auth_role_precedence_refresh_ban_and_headers() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use core_custody::SeparatedKeyVault;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        // Exhaustive canonical 11-role precedence test
+        let ordered_roles = [
+            CommunityRole::Owner,
+            CommunityRole::BoardAdmin,
+            CommunityRole::Moderator,
+            CommunityRole::Educator,
+            CommunityRole::VerifiedMerchant,
+            CommunityRole::ShopManager,
+            CommunityRole::CashierPos,
+            CommunityRole::ProgramMember,
+            CommunityRole::Neighbor,
+            CommunityRole::ProbationMember,
+            CommunityRole::Tourist,
+        ];
+        for i in 0..ordered_roles.len() {
+            let mut slice = ordered_roles[i..].to_vec();
+            slice.reverse();
+            assert_eq!(
+                primary_community_role(&slice),
+                Some(ordered_roles[i]),
+                "expected {:?} to beat {:?}",
+                ordered_roles[i],
+                &ordered_roles[i + 1..]
+            );
+        }
+        assert_eq!(primary_community_role(&[]), None);
+
+        let clock = Arc::new(VirtualClock::new(1_700_970_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9202));
+        let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-me-own").unwrap();
+        let member = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-me-mem").unwrap();
+        let outsider = SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-me-out").unwrap();
+
+        let cfg = RelayServerConfig {
+            community_slug: "sprint-d1-me".to_string(),
+            boot: RelayBootConfig {
+                require_relay_membership: true,
+                nip42_enforce_read: true,
+                nip42_enforce_write: true,
+                reject_legacy_nip04: true,
+                canonical_wss_url: "wss://relay.memberme.example".to_string(),
+                rate_limiter_enabled: true,
+                owner_pubkey_hex64: owner.nostr_pubkey_hex64().to_string(),
+            },
+            blossom_url: "https://media.memberme.example".to_string(),
+            max_connections_per_pubkey: 5,
+            events_per_minute_per_pubkey: 60,
+            pre_auth_timeout_secs: 15,
+            enforce_blossom_host_header: false,
+            allow_shop_manager_in_merchants: true,
+            directory_card: DirectoryCard7Fields {
+                name: "MemberMe Hub".to_string(),
+                welcome_summary: "Role refresh verification.".to_string(),
+                approx_member_count: 3,
+                verified_merchant_count: 1,
+                supported_languages: vec!["en".to_string()],
+                local_currency: "KES".to_string(),
+                public_classroom_preview_refs: vec![],
+            },
+            lnurl_profile: None,
+            lnurl_min_sendable_msats: DEFAULT_LNURL_MIN_SENDABLE_MSATS,
+            lnurl_max_sendable_msats: DEFAULT_LNURL_MAX_SENDABLE_MSATS,
+            platform_lnurl_nostr_pubkey: None,
+        };
+
+        let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+        let state = RelayAppState::try_new(pool, cfg, clock.clone(), rng, "t-me-boot")
+            .await
+            .unwrap();
+        state
+            .upsert_member(
+                member.nostr_pubkey_hex64(),
+                &[
+                    CommunityRole::Neighbor,
+                    CommunityRole::VerifiedMerchant,
+                    CommunityRole::Educator,
+                ],
+                &["classroom-btc-101".to_string()],
+                false,
+                "t-me-admit",
+            )
+            .await
+            .unwrap();
+        let app = build_router(state.clone());
+
+        let sign_me = |vault: &SeparatedKeyVault, url: &str, method: &str, ts: i64, nonce: &str| {
+            let ev = vault
+                .sign_nostr_event(
+                    ts,
+                    27235,
+                    vec![
+                        vec!["method".to_string(), method.to_string()],
+                        vec!["u".to_string(), url.to_string()],
+                        vec!["nonce".to_string(), nonce.to_string()],
+                    ],
+                    String::new(),
+                    "t-me-nip98",
+                )
+                .unwrap();
+            serde_json::to_string(&ev).unwrap()
+        };
+
+        let assert_sec_headers = |headers: &HeaderMap| {
+            assert_eq!(
+                headers.get(header::CACHE_CONTROL).unwrap(),
+                "private, no-store"
+            );
+            assert_eq!(
+                headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff"
+            );
+        };
+
+        let me_url = "https://relay.memberme.example/api/v1/member/me";
+        let now = clock.now_unix();
+
+        // 1. Missing auth / wrong origin / wrong method -> 401 UNAUTHORIZED
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/member/me")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_sec_headers(r_unauth.headers());
+
+        let wrong_origin = sign_me(
+            &owner,
+            "https://media.memberme.example/api/v1/member/me",
+            "GET",
+            now,
+            "n-orig",
+        );
+        let r_orig = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/member/me")
+                    .header("x-nostr-auth", wrong_origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_orig.status(), StatusCode::UNAUTHORIZED);
+        assert_sec_headers(r_orig.headers());
+
+        // 2. Non-member valid NIP-98 -> uniform 403 {"error_code":"RELAY_MEMBERSHIP_DENIED"} & 0 replay pollution
+        let replay_before = state.blossom_auth_replay_len();
+        let out_hdr = sign_me(&outsider, me_url, "GET", now, "n-out");
+        let r_out = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/member/me")
+                    .header("x-nostr-auth", out_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_out.status(), StatusCode::FORBIDDEN);
+        assert_sec_headers(r_out.headers());
+        let out_json: Value =
+            serde_json::from_slice(&r_out.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(out_json, serde_json::json!({ "error_code": "RELAY_MEMBERSHIP_DENIED" }));
+        assert_eq!(state.blossom_auth_replay_len(), replay_before);
+
+        // 3. Owner -> 200 OK with exact canonical JSON & security headers; replay -> 401
+        let own_hdr = sign_me(&owner, me_url, "GET", now, "n-own-1");
+        let r_own = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/member/me")
+                    .header("x-nostr-auth", own_hdr.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_own.status(), StatusCode::OK);
+        assert_sec_headers(r_own.headers());
+        let own_json: Value =
+            serde_json::from_slice(&r_own.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            own_json,
+            serde_json::json!({
+                "pubkey": owner.nostr_pubkey_hex64(),
+                "roles": ["owner"],
+                "primary_role": "owner",
+                "enrolled_cohorts": [],
+                "is_banned": false,
+            })
+        );
+
+        let r_replay = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/member/me")
+                    .header("x-nostr-auth", own_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_replay.status(), StatusCode::UNAUTHORIZED);
+
+        // 3b. Standard NIP-98 `Authorization: Nostr <base64>` header (without X-Nostr-Auth) succeeds!
+        let b64_encode = |input: &[u8]| -> String {
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in input.chunks(3) {
+                let b0 = chunk[0];
+                let b1 = *chunk.get(1).unwrap_or(&0);
+                let b2 = *chunk.get(2).unwrap_or(&0);
+                let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+                out.push(TBL[((n >> 18) & 0x3f) as usize] as char);
+                out.push(TBL[((n >> 12) & 0x3f) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TBL[((n >> 6) & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TBL[(n & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+        let own_hdr_b64 = sign_me(&owner, me_url, "GET", now, "n-own-b64");
+        let r_own_b64 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/member/me")
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Nostr {}", b64_encode(own_hdr_b64.as_bytes())),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_own_b64.status(), StatusCode::OK);
+        assert_sec_headers(r_own_b64.headers());
+        let own_b64_json: Value =
+            serde_json::from_slice(&r_own_b64.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(own_b64_json["primary_role"], "owner");
+
+        // 4. Multi-role member -> primary_role resolves Educator > VerifiedMerchant > Neighbor
+        let mem_hdr1 = sign_me(&member, me_url, "GET", now, "n-mem-1");
+        let r_mem1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/member/me")
+                    .header("x-nostr-auth", mem_hdr1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_mem1.status(), StatusCode::OK);
+        assert_sec_headers(r_mem1.headers());
+        let mem_json1: Value =
+            serde_json::from_slice(&r_mem1.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            mem_json1,
+            serde_json::json!({
+                "pubkey": member.nostr_pubkey_hex64(),
+                "roles": ["neighbor", "verified_merchant", "educator"],
+                "primary_role": "educator",
+                "enrolled_cohorts": ["classroom-btc-101"],
+                "is_banned": false,
+            })
+        );
+
+        // 5. Live role promotion (Neighbor -> BoardAdmin) immediately reflected on next GET /api/v1/member/me
+        state
+            .upsert_member(
+                member.nostr_pubkey_hex64(),
+                &[CommunityRole::Neighbor, CommunityRole::BoardAdmin],
+                &["classroom-btc-101".to_string()],
+                false,
+                "t-me-promote",
+            )
+            .await
+            .unwrap();
+        let mem_hdr2 = sign_me(&member, me_url, "GET", now, "n-mem-2");
+        let r_mem2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/member/me")
+                    .header("x-nostr-auth", mem_hdr2)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_mem2.status(), StatusCode::OK);
+        let mem_json2: Value =
+            serde_json::from_slice(&r_mem2.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(mem_json2["primary_role"], "board_admin");
+        assert_eq!(mem_json2["roles"], serde_json::json!(["neighbor", "board_admin"]));
+
+        // 6. Banned member -> uniform 403 {"error_code":"RELAY_MEMBERSHIP_DENIED"}
+        state
+            .revoke_member_access_live(member.nostr_pubkey_hex64(), &[], &[], true, None, "t-me-ban")
+            .await
+            .unwrap();
+        let mem_hdr3 = sign_me(&member, me_url, "GET", now, "n-mem-3");
+        let r_ban = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/member/me")
+                    .header("x-nostr-auth", mem_hdr3)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ban.status(), StatusCode::FORBIDDEN);
+        assert_sec_headers(r_ban.headers());
+        let ban_json: Value =
+            serde_json::from_slice(&r_ban.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(ban_json, serde_json::json!({ "error_code": "RELAY_MEMBERSHIP_DENIED" }));
+
+        // 7. SEC-D-07: Duplicate `X-Nostr-Auth` or duplicate `Authorization` headers fail closed (401)
+        let dup_x1 = sign_me(&owner, me_url, "GET", now, "n-dup-x1");
+        let dup_x2 = sign_me(&owner, me_url, "GET", now, "n-dup-x2");
+        let r_dup_x = build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/member/me")
+                    .header("x-nostr-auth", dup_x1.clone())
+                    .header("x-nostr-auth", dup_x2)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dup_x.status(), StatusCode::UNAUTHORIZED);
+
+        let dup_a1 = format!("Nostr {}", b64_encode(sign_me(&owner, me_url, "GET", now, "n-dup-a1").as_bytes()));
+        let dup_a2 = format!("Nostr {}", b64_encode(sign_me(&owner, me_url, "GET", now, "n-dup-a2").as_bytes()));
+        let r_dup_a = build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/member/me")
+                    .header(header::AUTHORIZATION, dup_a1)
+                    .header(header::AUTHORIZATION, dup_a2)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dup_a.status(), StatusCode::UNAUTHORIZED);
+
+        let r_bad_auth_combo = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/member/me")
+                    .header("x-nostr-auth", dup_x1)
+                    .header(header::AUTHORIZATION, "Bearer unexpected")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_auth_combo.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn sprint_d1_remediation_sec_d02_d03_d04_group_meta_hardening() {
+        use core_custody::SeparatedKeyVault;
+        use tokio_tungstenite::{connect_async, tungstenite::Message as TungsteniteMsg};
+
+        let clock = Arc::new(VirtualClock::new(1_700_980_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9203));
+        let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-r-own").unwrap();
+        let mod_steward = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-r-mod").unwrap();
+        let alice = SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-r-ali").unwrap();
+        let bob = SeparatedKeyVault::generate_new(rng.as_ref(), "444444", "t-r-bob").unwrap();
+        let charlie = SeparatedKeyVault::generate_new(rng.as_ref(), "555555", "t-r-chr").unwrap();
+        let tourist = SeparatedKeyVault::generate_new(rng.as_ref(), "666666", "t-r-tur").unwrap();
+
+        let cfg = RelayServerConfig {
+            community_slug: "sprint-d1-sec-rem".to_string(),
+            boot: RelayBootConfig {
+                require_relay_membership: true,
+                nip42_enforce_read: true,
+                nip42_enforce_write: true,
+                reject_legacy_nip04: true,
+                canonical_wss_url: "wss://relay.d1rem.example".to_string(),
+                rate_limiter_enabled: true,
+                owner_pubkey_hex64: owner.nostr_pubkey_hex64().to_string(),
+            },
+            blossom_url: "https://media.d1rem.example".to_string(),
+            max_connections_per_pubkey: 5,
+            events_per_minute_per_pubkey: 120,
+            pre_auth_timeout_secs: 15,
+            enforce_blossom_host_header: false,
+            allow_shop_manager_in_merchants: true,
+            directory_card: DirectoryCard7Fields {
+                name: "Sprint D1 Rem Hub".to_string(),
+                welcome_summary: "Security remediation regression tests.".to_string(),
+                approx_member_count: 6,
+                verified_merchant_count: 1,
+                supported_languages: vec!["en".to_string()],
+                local_currency: "KES".to_string(),
+                public_classroom_preview_refs: vec![],
+            },
+            lnurl_profile: None,
+            lnurl_min_sendable_msats: DEFAULT_LNURL_MIN_SENDABLE_MSATS,
+            lnurl_max_sendable_msats: DEFAULT_LNURL_MAX_SENDABLE_MSATS,
+            platform_lnurl_nostr_pubkey: None,
+        };
+
+        let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+        let state = RelayAppState::try_new(pool.clone(), cfg.clone(), clock.clone(), rng.clone(), "t-r-boot")
+            .await
+            .unwrap();
+        for (v, role) in [
+            (&mod_steward, CommunityRole::Moderator),
+            (&alice, CommunityRole::Neighbor),
+            (&bob, CommunityRole::Neighbor),
+            (&charlie, CommunityRole::Neighbor),
+            (&tourist, CommunityRole::Tourist),
+        ] {
+            state
+                .upsert_member(v.nostr_pubkey_hex64(), &[role], &[], false, "t-r-admit")
+                .await
+                .unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        type TestWsStream = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        async fn connect_and_auth(
+            url: &str,
+            vault: &SeparatedKeyVault,
+            now_ts: i64,
+        ) -> TestWsStream {
+            let (mut ws, _) = connect_async(url).await.unwrap();
+            let auth_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let parsed: Vec<Value> = serde_json::from_str(&auth_frame).unwrap();
+            let challenge = parsed[1].as_str().unwrap();
+            let auth_ev = vault
+                .sign_nostr_event(
+                    now_ts,
+                    22242,
+                    vec![
+                        vec!["relay".to_string(), "wss://relay.d1rem.example".to_string()],
+                        vec!["challenge".to_string(), challenge.to_string()],
+                    ],
+                    String::new(),
+                    "t-r-auth",
+                )
+                .unwrap();
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["AUTH", auth_ev]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let ok_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let ok: Vec<Value> = serde_json::from_str(&ok_frame).unwrap();
+            assert_eq!(ok[2], true, "auth failed: {ok_frame}");
+            ws
+        }
+
+        async fn next_json(ws: &mut TestWsStream) -> Vec<Value> {
+            let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap();
+            serde_json::from_str::<Vec<Value>>(&frame).unwrap()
+        }
+
+        async fn expect_no_frame(ws: &mut TestWsStream) {
+            let res = tokio::time::timeout(Duration::from_millis(120), ws.next()).await;
+            assert!(res.is_err(), "unexpected WS frame delivered: {res:?}");
+        }
+
+        async fn collect_req_30078_slugs(ws: &mut TestWsStream, sub_id: &str) -> Vec<String> {
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["REQ", sub_id, { "kinds": [30078] }])
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let mut slugs = Vec::new();
+            loop {
+                let frame = next_json(ws).await;
+                if frame[0] == "EOSE" && frame[1] == sub_id {
+                    break;
+                }
+                if frame[0] == "EVENT" && frame[1] == sub_id {
+                    let content_str = frame[2]["content"].as_str().unwrap();
+                    let v: Value = serde_json::from_str(content_str).unwrap();
+                    if let Some(s) = v["slug"].as_str() {
+                        slugs.push(s.to_string());
+                    }
+                }
+            }
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["CLOSE", sub_id]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            slugs
+        }
+
+        let ws_url = format!("ws://{addr}/ws");
+        let now = clock.now_unix();
+        let mut ws_owner = connect_and_auth(&ws_url, &owner, now).await;
+        let mut ws_mod = connect_and_auth(&ws_url, &mod_steward, now).await;
+        let mut ws_alice = connect_and_auth(&ws_url, &alice, now).await;
+        let mut ws_bob = connect_and_auth(&ws_url, &bob, now).await;
+        let mut ws_charlie = connect_and_auth(&ws_url, &charlie, now).await;
+        let mut ws_tourist = connect_and_auth(&ws_url, &tourist, now).await;
+
+        let alice_pk = alice.nostr_pubkey_hex64();
+        let alice_tag = community_group_creator_slug_tag(alice_pk);
+        let bob_tag = community_group_creator_slug_tag(bob.nostr_pubkey_hex64());
+
+        // --- SEC-D-02A: Reject `#`-prefixed slug in d-tag and JSON `slug` ---
+        let hash_d_ev = alice
+            .sign_nostr_event(
+                now,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec![
+                        "d".to_string(),
+                        format!("kijiji/group/#group-hash-{alice_tag}/{alice_pk}"),
+                    ],
+                ],
+                serde_json::json!({
+                    "slug": format!("#group-hash-{alice_tag}"),
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-hash-d",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", hash_d_ev]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let res = next_json(&mut ws_alice).await;
+        assert_eq!(res[2], false, "#-prefix in d-tag MUST be rejected");
+        assert!(res[3].as_str().unwrap().contains("RELAY_CHANNEL_ACL_DENIED"));
+
+        let hash_json_ev = alice
+            .sign_nostr_event(
+                now,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec![
+                        "d".to_string(),
+                        format!("kijiji/group/group-hash-{alice_tag}/{alice_pk}"),
+                    ],
+                ],
+                serde_json::json!({
+                    "slug": format!("#group-hash-{alice_tag}"),
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-hash-json",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", hash_json_ev]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], false);
+
+        // --- SEC-D-02B: Reject NIP-40 `expiration` tag on kind:30078 group metadata ---
+        let expiring_ev = alice
+            .sign_nostr_event(
+                now,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec![
+                        "d".to_string(),
+                        format!("kijiji/group/group-exp-{alice_tag}/{alice_pk}"),
+                    ],
+                    vec!["expiration".to_string(), (now + 3600).to_string()],
+                ],
+                serde_json::json!({
+                    "slug": format!("group-exp-{alice_tag}"),
+                    "access_mode": "invite_only",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-exp-meta",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", expiring_ev]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let res = next_json(&mut ws_alice).await;
+        assert_eq!(res[2], false, "NIP-40 expiration on kind:30078 MUST be rejected");
+        assert!(res[3].as_str().unwrap().contains("RELAY_CHANNEL_ACL_DENIED"));
+
+        // --- SEC-D-02C: Enforce SEC-SB-02A 80-bit creator_slug_tag for non-stewards; Steward retains vanity ---
+        let bare_vanity_non_steward = alice
+            .sign_nostr_event(
+                now,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/group-vanity/{alice_pk}")],
+                ],
+                serde_json::json!({
+                    "slug": "group-vanity",
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-vanity-deny",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", bare_vanity_non_steward]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], false);
+
+        let wrong_tag_non_steward = alice
+            .sign_nostr_event(
+                now,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec![
+                        "d".to_string(),
+                        format!("kijiji/group/group-spoof-{bob_tag}/{alice_pk}"),
+                    ],
+                ],
+                serde_json::json!({
+                    "slug": format!("group-spoof-{bob_tag}"),
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-wrong-tag",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", wrong_tag_non_steward]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], false);
+
+        let steward_vanity = owner
+            .sign_nostr_event(
+                now,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "kijiji/group/group-steward-vanity".to_string()],
+                ],
+                serde_json::json!({
+                    "slug": "group-steward-vanity",
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-steward-vanity",
+            )
+            .unwrap();
+        ws_owner
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", steward_vanity]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_owner).await[2], true);
+
+        // --- SEC-D-04: Live WS fanout & REQ backfill gating for invite_only & Tourist ---
+        for (ws, sub) in [
+            (&mut ws_owner, "live-own"),
+            (&mut ws_alice, "live-ali"),
+            (&mut ws_bob, "live-bob"),
+            (&mut ws_charlie, "live-chr"),
+            (&mut ws_tourist, "live-tur"),
+        ] {
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["REQ", sub, { "kinds": [30078] }])
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            // Drain backfill (e.g. group-steward-vanity for non-Tourists) until EOSE
+            loop {
+                let f = next_json(ws).await;
+                if f[0] == "EOSE" {
+                    break;
+                }
+                if sub == "live-tur" {
+                    panic!("Tourist MUST NEVER receive kijiji/group kind:30078 backfill: {f:?}");
+                }
+            }
+        }
+
+        // Alice creates #1 (open_community) -> Owner, Alice, Bob, Charlie get live EVENT; Tourist gets NONE!
+        let open_slug = format!("group-open1-{alice_tag}");
+        let open_d = format!("kijiji/group/{open_slug}/{alice_pk}");
+        let ev_open = alice
+            .sign_nostr_event(
+                now + 1,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), open_d.clone()]],
+                serde_json::json!({
+                    "slug": open_slug,
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-open1",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", ev_open]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], true);
+        // Live fanout checks
+        assert_eq!(next_json(&mut ws_alice).await[0], "EVENT");
+        assert_eq!(next_json(&mut ws_owner).await[0], "EVENT");
+        assert_eq!(next_json(&mut ws_bob).await[0], "EVENT");
+        assert_eq!(next_json(&mut ws_charlie).await[0], "EVENT");
+        expect_no_frame(&mut ws_tourist).await;
+
+        // Alice creates #2 (invite_only with Bob) -> Owner, Alice, Bob get live EVENT; Charlie & Tourist get NONE!
+        let secret_slug = format!("group-sec2-{alice_tag}");
+        let secret_d = format!("kijiji/group/{secret_slug}/{alice_pk}");
+        let ev_secret = alice
+            .sign_nostr_event(
+                now + 2,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), secret_d]],
+                serde_json::json!({
+                    "slug": secret_slug,
+                    "access_mode": "invite_only",
+                    "member_pubkeys": [bob.nostr_pubkey_hex64()],
+                    "archived": false,
+                })
+                .to_string(),
+                "t-sec2",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", ev_secret]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], true);
+        assert_eq!(next_json(&mut ws_alice).await[0], "EVENT");
+        assert_eq!(next_json(&mut ws_owner).await[0], "EVENT");
+        assert_eq!(next_json(&mut ws_bob).await[0], "EVENT");
+        expect_no_frame(&mut ws_charlie).await;
+        expect_no_frame(&mut ws_tourist).await;
+
+        // Close live subs before testing fresh REQ backfill
+        for (ws, sub) in [
+            (&mut ws_owner, "live-own"),
+            (&mut ws_alice, "live-ali"),
+            (&mut ws_bob, "live-bob"),
+            (&mut ws_charlie, "live-chr"),
+            (&mut ws_tourist, "live-tur"),
+        ] {
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["CLOSE", sub]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        }
+
+        // Fresh REQ backfill checks (`SEC-D-04`)
+        let own_slugs = collect_req_30078_slugs(&mut ws_owner, "bf-own").await;
+        let ali_slugs = collect_req_30078_slugs(&mut ws_alice, "bf-ali").await;
+        let bob_slugs = collect_req_30078_slugs(&mut ws_bob, "bf-bob").await;
+        let chr_slugs = collect_req_30078_slugs(&mut ws_charlie, "bf-chr").await;
+        let tur_slugs = collect_req_30078_slugs(&mut ws_tourist, "bf-tur").await;
+
+        assert!(own_slugs.contains(&secret_slug) && own_slugs.contains(&open_slug));
+        assert!(ali_slugs.contains(&secret_slug) && ali_slugs.contains(&open_slug));
+        assert!(bob_slugs.contains(&secret_slug) && bob_slugs.contains(&open_slug));
+        assert!(chr_slugs.contains(&open_slug));
+        assert!(
+            !chr_slugs.contains(&secret_slug),
+            "non-invited Neighbor MUST NOT see invite_only kind:30078 metadata in REQ backfill"
+        );
+        assert!(
+            tur_slugs.is_empty(),
+            "Tourist MUST NEVER see any kijiji/group kind:30078 metadata in REQ backfill: {tur_slugs:?}"
+        );
+
+        // --- SEC-D-02D: Relay-side per-member 3/24h creation rate limit ---
+        // Alice has already created 2 groups (open1, sec2). Group #3 succeeds:
+        let third_slug = format!("group-thr3-{alice_tag}");
+        let ev_third = alice
+            .sign_nostr_event(
+                now + 3,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/{third_slug}/{alice_pk}")],
+                ],
+                serde_json::json!({
+                    "slug": third_slug,
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-thr3",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", ev_third]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], true);
+
+        // Updating existing group #1 does NOT consume new-group creation quota:
+        let ev_update_open = alice
+            .sign_nostr_event(
+                now + 4,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), open_d.clone()]],
+                serde_json::json!({
+                    "slug": open_slug,
+                    "name": "Updated Open 1",
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-upd1",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", ev_update_open]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], true);
+
+        // Group #4 within 24h MUST be rejected with RELAY_RATE_LIMITED!
+        let fourth_slug = format!("group-fth4-{alice_tag}");
+        let fourth_d = format!("kijiji/group/{fourth_slug}/{alice_pk}");
+        let ev_fourth_denied = alice
+            .sign_nostr_event(
+                now + 5,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), fourth_d.clone()]],
+                serde_json::json!({
+                    "slug": fourth_slug,
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-fth4-deny",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", ev_fourth_denied]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let rl_res = next_json(&mut ws_alice).await;
+        assert_eq!(rl_res[2], false, "4th group in 24h MUST be rate limited");
+        assert!(rl_res[3].as_str().unwrap().contains("RELAY_RATE_LIMITED"));
+
+        // Advancing ClockPort past 86_400s from the earliest creation (`now + 1`) allows Alice's 4th group!
+        clock.advance_seconds(86_405);
+        let now_next_day = clock.now_unix();
+        let ev_fourth_ok = alice
+            .sign_nostr_event(
+                now_next_day,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), fourth_d]],
+                serde_json::json!({
+                    "slug": fourth_slug,
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-fth4-ok",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", ev_fourth_ok]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let fourth_ok = next_json(&mut ws_alice).await;
+        assert_eq!(fourth_ok[2], true, "4th group after 24h window MUST succeed: {fourth_ok:?}");
+
+        // --- SEC-D-03: Durable Steward archival survives Steward demotion/ban & relay restart ---
+        let mod_archive = mod_steward
+            .sign_nostr_event(
+                now_next_day + 1,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), open_d.clone()]],
+                serde_json::json!({
+                    "slug": open_slug,
+                    "access_mode": "open_community",
+                    "archived": true,
+                })
+                .to_string(),
+                "t-mod-arch",
+            )
+            .unwrap();
+        ws_mod
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", mod_archive]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_mod).await[2], true);
+
+        // Verify durable `moderation_audit_log` entry exists!
+        let audit_count = state
+            .pool
+            .fetch_scalar_i64(
+                "SELECT COUNT(*) FROM moderation_audit_log \
+                 WHERE action = 'GROUP_ARCHIVED_BY_STEWARD' AND target_ref = ?1 AND reason_code = 'STEWARD_GROUP_ARCHIVED'",
+                &[BindParam::Text(&format!("group:{open_slug}"))],
+            )
+            .await
+            .unwrap();
+        assert_eq!(audit_count, 1);
+
+        // Demote & ban the archiving Moderator, then refresh live ACLs!
+        state
+            .revoke_member_access_live(
+                mod_steward.nostr_pubkey_hex64(),
+                &[],
+                &[],
+                true,
+                None,
+                "t-ban-mod",
+            )
+            .await
+            .unwrap();
+        state
+            .refresh_community_groups_and_member_acls("t-post-ban-refresh")
+            .await
+            .unwrap();
+
+        // Creator Alice STILL cannot unarchive or post to `open_slug` after archiving Steward was banned!
+        let post_demote_unarch = alice
+            .sign_nostr_event(
+                now_next_day + 10,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), open_d]],
+                serde_json::json!({
+                    "slug": open_slug,
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-post-demote-unarch",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", post_demote_unarch]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], false);
+
+        let post_demote_msg = alice
+            .sign_nostr_event(
+                now_next_day + 11,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), open_slug.clone()],
+                ],
+                "still locked after steward ban".to_string(),
+                "t-post-demote-msg",
+            )
+            .unwrap();
+        ws_alice
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", post_demote_msg]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws_alice).await[2], false);
+
+        // Full relay restart over the same DB MUST STILL keep `open_slug` permanently archived!
+        let rebooted = RelayAppState::try_new(pool, cfg, clock, rng, "t-r-reboot")
+            .await
+            .unwrap();
+        let (_, alice_pol_reboot) = rebooted
+            .subscriptions
+            .get_member_acl(alice_pk)
+            .unwrap();
+        assert!(
+            !alice_pol_reboot.open_community_groups.contains(&open_slug),
+            "Steward archival MUST survive Steward ban + full relay restart"
+        );
+        assert!(rebooted.is_community_group_archived(&open_slug));
+
+        srv.abort();
     }
 }

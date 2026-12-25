@@ -628,6 +628,17 @@ pub fn validate_profile_metadata(
         }
     }
 
+    if scope == RelayScope::PublicInternational
+        && (profile.linked_shop_pubkey.is_some() || profile.linked_owner_pubkey.is_some())
+    {
+        return Err(
+            DomainError::new(ErrorCode::RelayScopeLeakBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail(
+                    "linked_shop_pubkey and linked_owner_pubkey are forbidden on PublicInternational kind:0",
+                ),
+        );
+    }
+
     if let Some(ref shop_pk) = profile.linked_shop_pubkey {
         if !is_canonical_hex64(shop_pk) {
             return Err(
@@ -970,5 +981,58 @@ mod tests {
             None
         );
         assert_eq!(resolve_optional_community_alias_domain(&make_nip11(None)), None);
+    }
+
+    #[test]
+    fn sec_d_01_public_profile_metadata_rejects_linked_shop_and_owner_pubkeys() {
+        let base = NostrProfileMetadata {
+            name: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            about: "Builder".to_string(),
+            ..NostrProfileMetadata::default()
+        };
+        assert!(validate_profile_metadata(
+            &base,
+            RelayScope::PublicInternational,
+            None,
+            "t-secd01-prof-ok"
+        )
+        .is_ok());
+
+        let mut with_shop = base.clone();
+        with_shop.linked_shop_pubkey = Some("a".repeat(64));
+        assert_eq!(
+            validate_profile_metadata(
+                &with_shop,
+                RelayScope::PublicInternational,
+                None,
+                "t-secd01-prof-shop"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
+        // Same profile allowed on LocalCommunity
+        assert!(validate_profile_metadata(
+            &with_shop,
+            RelayScope::LocalCommunity,
+            Some("https://media.kijiji.example"),
+            "t-secd01-prof-shop-local"
+        )
+        .is_ok());
+
+        let mut with_owner = base;
+        with_owner.linked_owner_pubkey = Some("b".repeat(64));
+        assert_eq!(
+            validate_profile_metadata(
+                &with_owner,
+                RelayScope::PublicInternational,
+                None,
+                "t-secd01-prof-owner"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayScopeLeakBlocked
+        );
     }
 }

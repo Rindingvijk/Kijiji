@@ -993,6 +993,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   Future<Map<String, dynamic>> Function(Uint8List cmdUtf8, String traceId)?
       workerHookForTest;
 
+  /// Optional test hook allowing deterministic inspection/interception of synchronous
+  /// JSON commands (e.g., verifying `publish_profile_metadata` Dual-Upload wire fields).
+  /// Return `null` to fall through to native Rust dispatch.
+  @visibleForTesting
+  Map<String, dynamic>? Function(Map<String, dynamic> cmd, String traceId)?
+      syncDispatchHookForTest;
+
   @visibleForTesting
   int get inFlightFfiOpsForTest => _inFlightFfiOps;
 
@@ -1041,6 +1048,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   String _cachedPublicBlossomServerUrl =
       AppRuntimeFacade.defaultPublicBlossomServerUrl;
   bool _cachedShowInternationalImages = true;
+  bool? _cachedPersonalSyncProfileToPublicNostr;
+  bool? _localSyncProfileToPublicNostrOverride;
   final Map<String, int> _cachedEventRsvpCounts = <String, int>{};
   final Set<String> _cachedEventGoingIds = <String>{};
   final Map<String, List<TownsquareReplyItem>> _cachedRepliesByPost =
@@ -1143,6 +1152,16 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @visibleForTesting
   void setLiveNetworkEnabledForTest(bool? value) {
     _liveNetworkEnabledOverrideForTest = value;
+  }
+
+  @visibleForTesting
+  void setSyncProfileToPublicNostrForTest(bool? value) {
+    _localSyncProfileToPublicNostrOverride = value;
+    if (_cachedPersonalProfile != null && value != null) {
+      _cachedPersonalProfile = _cachedPersonalProfile!.copyWith(
+        syncProfileToPublicNostr: value,
+      );
+    }
   }
 
   @visibleForTesting
@@ -1491,6 +1510,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedPublicBlossomServerUrl =
         AppRuntimeFacade.defaultPublicBlossomServerUrl;
     _cachedShowInternationalImages = true;
+    _cachedPersonalSyncProfileToPublicNostr = null;
+    _localSyncProfileToPublicNostrOverride = null;
     _publicRelays.clear();
     _publicRelaysSyncedToRust = false;
     _followedHydratedFromRust = false;
@@ -4185,17 +4206,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       final Set<String> privateHosts = <String>{
         'relay.kijiji.example',
         'kilifi.circular.example',
+        ...privateCommunityHosts,
       };
-      for (final CommunitySummaryModel c in _cachedCommunities) {
-        final String? rh = _canonicalWssHost(c.relayUrl);
-        if (rh != null) privateHosts.add(rh);
-      }
-      final String? activeBlossomHost = _cachedActiveBlossomUrl != null
-          ? Uri.tryParse(_cachedActiveBlossomUrl!)?.host.toLowerCase()
-          : null;
-      if (activeBlossomHost != null && activeBlossomHost.isNotEmpty) {
-        privateHosts.add(activeBlossomHost);
-      }
       if (host != null && privateHosts.contains(host)) {
         return TownsquareActionResult(
           success: false,
@@ -6999,6 +7011,28 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
   }
 
+  /// Pure cache-only private community host collector (ZERO recursive FFI calls).
+  /// Safe to invoke inside `_parseProfileMap` and `_refreshProfileStateFromRust`.
+  Set<String> _cachedPrivateCommunityHostsSync() {
+    final Set<String> hosts = <String>{};
+    void addHostFromUrl(String? rawUrl) {
+      if (rawUrl == null || rawUrl.trim().isEmpty) return;
+      final Uri? u = Uri.tryParse(rawUrl.trim());
+      if (u != null && u.host.trim().isNotEmpty) {
+        hosts.add(u.host.trim().toLowerCase());
+      }
+    }
+
+    addHostFromUrl(_cachedActiveCommunity?.relayUrl);
+    addHostFromUrl(_cachedActiveCommunity?.blossomUrl);
+    addHostFromUrl(_cachedActiveBlossomUrl);
+    for (final CommunitySummaryModel c in _cachedCommunities) {
+      addHostFromUrl(c.relayUrl);
+      addHostFromUrl(c.blossomUrl);
+    }
+    return Set<String>.unmodifiable(hosts);
+  }
+
   UserProfileModel _parseProfileMap(
     Map<String, dynamic> map, {
     required bool isShopFallback,
@@ -7054,17 +7088,22 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String? rawBanner =
         _nonEmptyString(map['banner_url']) ?? _nonEmptyString(map['banner']);
     final String? allowedBlossomOrigin = _cachedActiveBlossomUrl?.trim();
-    final Set<String> blockedHosts =
-        effectiveInternational ? privateCommunityHosts : const <String>{};
+    final Set<String> blockedHosts = (rawPic != null || rawBanner != null)
+        ? _cachedPrivateCommunityHostsSync()
+        : const <String>{};
     final String? remotePicUrl = effectiveInternational
         ? ExternalMediaLinkSanitizer.sanitizeUrl(
             rawPic,
             forceImageKind: true,
             blockedHosts: blockedHosts,
           )?.url
-        : AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+        : AppRuntimeFacade.resolveDisplayImageUrl(
             rawPic,
+            isInternational: false,
+            showInternationalImages: false,
             allowedBlossomOriginUrl: allowedBlossomOrigin,
+            privateCommunityHosts: blockedHosts,
+            allowPublicHttps: !isShop,
           );
     final String? remoteBannerUrl = effectiveInternational
         ? ExternalMediaLinkSanitizer.sanitizeUrl(
@@ -7072,9 +7111,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             forceImageKind: true,
             blockedHosts: blockedHosts,
           )?.url
-        : AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+        : AppRuntimeFacade.resolveDisplayImageUrl(
             rawBanner,
+            isInternational: false,
+            showInternationalImages: false,
             allowedBlossomOriginUrl: allowedBlossomOrigin,
+            privateCommunityHosts: blockedHosts,
+            allowPublicHttps: !isShop,
           );
     final String? safeAssetPic =
         (rawPic != null && rawPic.startsWith('assets/')) ? rawPic : null;
@@ -7154,6 +7197,14 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       payoutTargetChangedRecently: payoutChanged,
       payoutTargetUpdatedAtUnix: payoutUpdatedAt,
       isFollowing: _followedPubkeys.contains(pubkey),
+      syncProfileToPublicNostr: isShop
+          ? false
+          : (isOwnProfile && _localSyncProfileToPublicNostrOverride != null
+              ? _localSyncProfileToPublicNostrOverride!
+              : ((map['sync_profile_to_public_nostr'] as bool?) ??
+                  (isOwnProfile
+                      ? (_cachedPersonalSyncProfileToPublicNostr ?? true)
+                      : true))),
     );
   }
 
@@ -7410,6 +7461,32 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           _nonEmptyString(personalMap['pubkey_hex64']);
       if (hydratedPersonalPk != null) {
         _provisionedPubkey = hydratedPersonalPk;
+      }
+      if (personalMap['sync_profile_to_public_nostr'] is bool) {
+        _cachedPersonalSyncProfileToPublicNostr =
+            personalMap['sync_profile_to_public_nostr'] as bool;
+      } else if (_cachedPersonalSyncProfileToPublicNostr == null &&
+          hydratedPersonalPk != null) {
+        try {
+          final Map<String, dynamic> ownResp = _lib.dispatch(
+            _handle,
+            const <String, dynamic>{
+              'command': 'query_own_profile',
+              'slot': 'personal',
+            },
+            'dart-ffi-qown-sync-${_cmdCounter++}',
+          );
+          if (ownResp['status'] == 'ok') {
+            final Map<String, dynamic>? ownDto =
+                _tryDecodeJsonMap(ownResp['message']);
+            if (ownDto?['sync_profile_to_public_nostr'] is bool) {
+              _cachedPersonalSyncProfileToPublicNostr =
+                  ownDto!['sync_profile_to_public_nostr'] as bool;
+            }
+          }
+        } on Object {
+          // Non-fatal fallback to Decision A1 default (true).
+        }
       }
       _cachedPersonalProfile =
           _parseProfileMap(personalMap, isShopFallback: false);
@@ -8058,6 +8135,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     required String about,
     String? pictureAssetPath,
     String? bannerAssetPath,
+    String? publicPictureUrl,
+    String? publicBannerUrl,
     bool clearPicture = false,
     bool clearBanner = false,
     String? website,
@@ -8073,6 +8152,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
     if (bannerAssetPath != null) {
       _guardNoNul(bannerAssetPath, 'bannerAssetPath');
+    }
+    if (publicPictureUrl != null) {
+      _guardNoNul(publicPictureUrl, 'publicPictureUrl');
+    }
+    if (publicBannerUrl != null) {
+      _guardNoNul(publicBannerUrl, 'publicBannerUrl');
     }
     if (website != null) {
       _guardNoNul(website, 'website');
@@ -8091,19 +8176,28 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final UserProfileModel? cachedOwn =
         isShop ? _cachedShopProfile : _cachedPersonalProfile;
     final String? activeOrigin = _activeBlossomOriginUrl();
-    // C3 #1/#5: Preserve existing pinned picture/banner URL when caller leaves
-    // pictureAssetPath/bannerAssetPath null and clearPicture/clearBanner is false.
+    // C3 #1/#5 + Sprint D A2: Preserve existing pinned (or Personal public HTTPS)
+    // picture/banner URL when caller leaves pictureAssetPath/bannerAssetPath null
+    // and clearPicture/clearBanner is false.
     final String? preservedExistingPic = (!clearPicture && pictureAssetPath == null)
-        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+        ? AppRuntimeFacade.resolveDisplayImageUrl(
             cachedOwn?.pictureUrl,
+            isInternational: false,
+            showInternationalImages: false,
             allowedBlossomOriginUrl: activeOrigin,
+            privateCommunityHosts: privateCommunityHosts,
+            allowPublicHttps: !isShop,
           )
         : null;
     final String? preservedExistingBanner =
         (!clearBanner && bannerAssetPath == null)
-            ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            ? AppRuntimeFacade.resolveDisplayImageUrl(
                 cachedOwn?.bannerUrl,
+                isInternational: false,
+                showInternationalImages: false,
                 allowedBlossomOriginUrl: activeOrigin,
+                privateCommunityHosts: privateCommunityHosts,
+                allowPublicHttps: !isShop,
               )
             : null;
     final String? wirePicture = clearPicture
@@ -8112,6 +8206,34 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String? wireBanner = clearBanner
         ? null
         : (_wireMediaUrlOrNull(bannerAssetPath) ?? preservedExistingBanner);
+    final String? wirePublicPicture;
+    final String? wirePublicBanner;
+    if (isShop) {
+      // Shop profiles NEVER publish to PublicInternational (`SEC-B1-02`, Decision A1/A2).
+      wirePublicPicture = null;
+      wirePublicBanner = null;
+    } else {
+      final Set<String> blockedPublicHosts = <String>{...privateCommunityHosts};
+      final String? activeOriginHost =
+          Uri.tryParse(activeOrigin ?? '')?.host.toLowerCase();
+      if (activeOriginHost != null && activeOriginHost.isNotEmpty) {
+        blockedPublicHosts.add(activeOriginHost);
+      }
+      wirePublicPicture = (!clearPicture && publicPictureUrl != null)
+          ? ExternalMediaLinkSanitizer.sanitizeUrl(
+              publicPictureUrl,
+              forceImageKind: true,
+              blockedHosts: blockedPublicHosts,
+            )?.url
+          : null;
+      wirePublicBanner = (!clearBanner && publicBannerUrl != null)
+          ? ExternalMediaLinkSanitizer.sanitizeUrl(
+              publicBannerUrl,
+              forceImageKind: true,
+              blockedHosts: blockedPublicHosts,
+            )?.url
+          : null;
+    }
     final String? wireWebsite =
         (website == null || website.trim().isEmpty) ? null : website.trim();
     final String? wireNeighborhood =
@@ -8119,26 +8241,27 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             ? null
             : neighborhoodLabel.trim();
 
-    final Map<String, dynamic> resp = _lib.dispatch(
-      _handle,
-      <String, dynamic>{
-        'command': 'publish_profile_metadata',
-        'slot': slot,
-        'display_name': displayName,
-        'about': about,
-        'picture_url': wirePicture,
-        'banner_url': wireBanner,
-        'clear_picture': clearPicture,
-        'clear_banner': clearBanner,
-        'website': wireWebsite,
-        'neighborhood_label': wireNeighborhood,
-        'linked_shop_pubkey': linkedShopPubkey ??
-            (isShop ? null : _cachedPersonalProfile?.linkedShopPubkey),
-        'linked_owner_pubkey': linkedOwnerPubkey ??
-            (isShop ? _cachedShopProfile?.linkedOwnerPubkey : null),
-      },
-      traceId,
-    );
+    final Map<String, dynamic> cmdPayload = <String, dynamic>{
+      'command': 'publish_profile_metadata',
+      'slot': slot,
+      'display_name': displayName,
+      'about': about,
+      'picture_url': wirePicture,
+      'banner_url': wireBanner,
+      if (wirePublicPicture != null) 'public_picture_url': wirePublicPicture,
+      if (wirePublicBanner != null) 'public_banner_url': wirePublicBanner,
+      'clear_picture': clearPicture,
+      'clear_banner': clearBanner,
+      'website': wireWebsite,
+      'neighborhood_label': wireNeighborhood,
+      'linked_shop_pubkey': linkedShopPubkey ??
+          (isShop ? null : _cachedPersonalProfile?.linkedShopPubkey),
+      'linked_owner_pubkey': linkedOwnerPubkey ??
+          (isShop ? _cachedShopProfile?.linkedOwnerPubkey : null),
+    };
+    final Map<String, dynamic> resp =
+        syncDispatchHookForTest?.call(cmdPayload, traceId) ??
+            _lib.dispatch(_handle, cmdPayload, traceId);
     if (resp['status'] == 'ok') {
       if (clearPicture) {
         _localProfilePictureAssets.remove(slot);
@@ -8314,40 +8437,128 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             image.bytes;
     final Directory stagingDir =
         Directory('$rootDir${Platform.pathSeparator}media_staging');
-    final String fileName =
-        'profile_${slot}_${isBanner ? 'banner' : 'avatar'}_${++_stagingFileCounter}.$ext';
-    final File stagedFile =
-        File('${stagingDir.path}${Platform.pathSeparator}$fileName');
+    final List<File> stagedFiles = <File>[];
+
+    final UserProfileModel currentBeforeUpload = loadOwnProfile(isShop: isShop);
+    final bool usePublicBlossom =
+        !isShop && currentBeforeUpload.syncProfileToPublicNostr && isLiveNetworkEnabled;
+    final String? activeOrigin = _activeBlossomOriginUrl();
+    final bool hasCommunityBlossom =
+        activeOrigin != null && activeOrigin.trim().isNotEmpty;
+
+    Future<File> writeStagedCopy(String suffix) async {
+      final String fileName =
+          'profile_${slot}_${isBanner ? 'banner' : 'avatar'}_${suffix}_${++_stagingFileCounter}.$ext';
+      final File file =
+          File('${stagingDir.path}${Platform.pathSeparator}$fileName');
+      stagedFiles.add(file);
+      await file.writeAsBytes(cleanBytes, flush: true);
+      return file;
+    }
 
     try {
       await stagingDir.create(recursive: true);
-      await stagedFile.writeAsBytes(cleanBytes, flush: true);
 
-      final BlossomUploadResultDto uploaded = await uploadBlossomImageFile(
-        stagedFilePath: stagedFile.path,
-        mime: image.mimeType,
-        storageClass: 'B-1',
-      );
-      final String? pinnedUploadedUrl =
-          AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
-        uploaded.fullUrl,
-        allowedBlossomOriginUrl: _activeBlossomOriginUrl(),
-      );
-      if (pinnedUploadedUrl == null) {
-        return ProfileOperationResult(
-          success: false,
-          profile: localRes.profile,
-          errorCode: 'MEDIA_UPLOAD_FAILED',
-          message:
-              'Photo saved locally, but the community media server returned an unverified URL.',
-          traceId: traceId,
+      final String uploadedUrl;
+      String? publicUrlForMetadata;
+      if (usePublicBlossom) {
+        // Human-approved Option 1 Dual-Upload (`CR-SD-B01`, `SEC-B1-02`):
+        // 1. Upload EXIF-stripped image to Public Blossom for global Nostr `kind:0`.
+        final File publicStagedFile = await writeStagedCopy('pub');
+        final BlossomUploadResultDto publicUploaded =
+            await uploadPublicBlossomImageFile(
+          stagedFilePath: publicStagedFile.path,
+          mime: image.mimeType,
         );
-      }
+        final Set<String> blockedHosts = <String>{...privateCommunityHosts};
+        final String? activeOriginHost =
+            Uri.tryParse(activeOrigin ?? '')?.host.toLowerCase();
+        if (activeOriginHost != null && activeOriginHost.isNotEmpty) {
+          blockedHosts.add(activeOriginHost);
+        }
+        final SanitizedExternalUrl? verifiedPublic =
+            ExternalMediaLinkSanitizer.sanitizeUrl(
+          publicUploaded.fullUrl,
+          blockedHosts: blockedHosts,
+          forceImageKind: true,
+        );
+        if (verifiedPublic == null) {
+          return ProfileOperationResult(
+            success: false,
+            profile: localRes.profile,
+            errorCode: 'MEDIA_UPLOAD_FAILED',
+            message:
+                'Photo saved locally, but the public media server returned an unverified URL.',
+            traceId: traceId,
+          );
+        }
+        publicUrlForMetadata = verifiedPublic.url;
 
-      // Seed authenticated Class B-1 RAM cache immediately under Rust's authoritative hash (`C2`).
-      final String uploadedDigest = uploaded.sha256.trim().toLowerCase();
-      if (RegExp(r'^[0-9a-f]{64}$').hasMatch(uploadedDigest)) {
-        _blossomImageCache.putOwnedCopy(uploadedDigest, cleanBytes);
+        // 2. If joined to a community with private `B-1` Blossom, ALSO upload the exact
+        //    same EXIF-stripped image to Community `B-1` Blossom so community neighbors
+        //    fetch it strictly via authenticated `media.<host>` with zero IP leakage!
+        if (hasCommunityBlossom) {
+          final File communityStagedFile = await writeStagedCopy('comm');
+          final BlossomUploadResultDto communityUploaded =
+              await uploadBlossomImageFile(
+            stagedFilePath: communityStagedFile.path,
+            mime: image.mimeType,
+            storageClass: 'B-1',
+          );
+          final String? pinnedCommunityUrl =
+              AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            communityUploaded.fullUrl,
+            allowedBlossomOriginUrl: activeOrigin,
+          );
+          if (pinnedCommunityUrl == null) {
+            return ProfileOperationResult(
+              success: false,
+              profile: localRes.profile,
+              errorCode: 'MEDIA_UPLOAD_FAILED',
+              message:
+                  'Photo saved locally, but the community media server returned an unverified URL.',
+              traceId: traceId,
+            );
+          }
+          final String commDigest =
+              communityUploaded.sha256.trim().toLowerCase();
+          if (RegExp(r'^[0-9a-f]{64}$').hasMatch(commDigest)) {
+            _blossomImageCache.putOwnedCopy(commDigest, cleanBytes);
+          }
+          uploadedUrl = pinnedCommunityUrl;
+        } else {
+          // Not yet joined to a community with Blossom -> use public URL for both.
+          uploadedUrl = verifiedPublic.url;
+        }
+      } else {
+        // Shop OR Personal opted out of Public Nostr sync: strictly Community `B-1` Blossom only!
+        final File communityStagedFile = await writeStagedCopy('comm');
+        final BlossomUploadResultDto uploaded = await uploadBlossomImageFile(
+          stagedFilePath: communityStagedFile.path,
+          mime: image.mimeType,
+          storageClass: 'B-1',
+        );
+        final String? pinnedUploadedUrl =
+            AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+          uploaded.fullUrl,
+          allowedBlossomOriginUrl: activeOrigin,
+        );
+        if (pinnedUploadedUrl == null) {
+          return ProfileOperationResult(
+            success: false,
+            profile: localRes.profile,
+            errorCode: 'MEDIA_UPLOAD_FAILED',
+            message:
+                'Photo saved locally, but the community media server returned an unverified URL.',
+            traceId: traceId,
+          );
+        }
+        // Seed authenticated Class B-1 RAM cache immediately under Rust's authoritative hash (`C2`).
+        final String uploadedDigest = uploaded.sha256.trim().toLowerCase();
+        if (RegExp(r'^[0-9a-f]{64}$').hasMatch(uploadedDigest)) {
+          _blossomImageCache.putOwnedCopy(uploadedDigest, cleanBytes);
+        }
+        uploadedUrl = pinnedUploadedUrl;
       }
 
       final UserProfileModel current = loadOwnProfile(isShop: isShop);
@@ -8361,9 +8572,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           neighborhoodLabel ?? current.neighborhoodLabel;
       final String? nextPicture = isBanner
           ? (current.pictureUrl ?? current.pictureAssetPath)
-          : pinnedUploadedUrl;
+          : uploadedUrl;
       final String? nextBanner = isBanner
-          ? pinnedUploadedUrl
+          ? uploadedUrl
           : (current.bannerUrl ?? current.bannerAssetPath);
       final ProfileOperationResult saveRes = updateOwnProfile(
         isShop: isShop,
@@ -8371,6 +8582,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         about: effectiveAbout,
         pictureAssetPath: nextPicture,
         bannerAssetPath: nextBanner,
+        publicPictureUrl: isBanner ? null : publicUrlForMetadata,
+        publicBannerUrl: isBanner ? publicUrlForMetadata : null,
         website: effectiveWebsite,
         neighborhoodLabel: effectiveNeighborhood,
         linkedShopPubkey: current.linkedShopPubkey,
@@ -8414,14 +8627,159 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId: traceId,
       );
     } finally {
-      try {
-        if (await stagedFile.exists()) {
-          await stagedFile.delete();
+      for (final File stagedFile in stagedFiles) {
+        try {
+          if (await stagedFile.exists()) {
+            await stagedFile.delete();
+          }
+        } on FileSystemException {
+          // Best-effort cleanup if Rust RAII guard already unlinked the file.
         }
-      } on FileSystemException {
-        // Best-effort cleanup if Rust RAII guard already unlinked the file.
       }
     }
+  }
+
+  @override
+  Future<ProfileHydrationResult> hydrateOwnProfileFromPublicRelays() async {
+    _ensureOpen();
+    if (!_publicRelaysSyncedToRust) {
+      try {
+        _hydrateOrSeedPublicRelaysFromRust();
+      } on Object {
+        // Proceed with hydration even if pre-sync public relay hydration fails.
+      }
+    }
+    final String traceId = 'dart-ffi-hydrate-profile-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'hydrate_own_profile_from_public_relays',
+        },
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final bool hydrated = (dto['hydrated'] as bool?) == true;
+      final String? displayName = _nonEmptyString(dto['display_name']);
+      final String? about = dto['about'] is String ? dto['about'] as String : null;
+      final String? rawPic = _nonEmptyString(dto['picture']);
+      final String? rawBanner = _nonEmptyString(dto['banner']);
+      final String? website = _nonEmptyString(dto['website']);
+      final String? lud16 = _nonEmptyString(dto['lud16']);
+      final String? nip05 = _nonEmptyString(dto['nip05']);
+      final bool appliedExternalLud16 =
+          (dto['applied_external_lud16'] as bool?) == true;
+      final String? safePic = AppRuntimeFacade.resolveDisplayImageUrl(
+        rawPic,
+        isInternational: false,
+        showInternationalImages: false,
+        allowedBlossomOriginUrl: _activeBlossomOriginUrl(),
+        privateCommunityHosts: privateCommunityHosts,
+        allowPublicHttps: true,
+      );
+      final String? safeBanner = AppRuntimeFacade.resolveDisplayImageUrl(
+        rawBanner,
+        isInternational: false,
+        showInternationalImages: false,
+        allowedBlossomOriginUrl: _activeBlossomOriginUrl(),
+        privateCommunityHosts: privateCommunityHosts,
+        allowPublicHttps: true,
+      );
+      if (!_disposing && !_disposed) {
+        try {
+          _refreshProfileStateFromRust();
+        } on StateError {
+          // Ignore if disposed concurrently.
+        }
+      }
+      final String message = hydrated
+          ? (displayName != null
+              ? 'Profile refreshed from Nostr for $displayName.'
+              : 'Profile refreshed from Nostr.')
+          : 'No public Nostr profile found on connected relays.';
+      return ProfileHydrationResult(
+        success: true,
+        hydrated: hydrated,
+        displayName: displayName,
+        about: about,
+        pictureUrl: safePic,
+        bannerUrl: safeBanner,
+        website: website,
+        lud16: lud16,
+        nip05: nip05,
+        appliedExternalLud16: appliedExternalLud16,
+        profile: _cachedPersonalProfile,
+        message: message,
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return ProfileHydrationResult(
+        success: false,
+        hydrated: false,
+        profile: _cachedPersonalProfile,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return ProfileHydrationResult(
+        success: false,
+        hydrated: false,
+        profile: _cachedPersonalProfile,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not reach public Nostr relays right now.',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
+  ProfileOperationResult setSyncProfileToPublicNostr(bool enabled) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-pub-profile-sync-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'set_sync_profile_to_public_nostr',
+        'enabled': enabled,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final bool persisted =
+          (dto?['sync_profile_to_public_nostr'] as bool?) ?? enabled;
+      _localSyncProfileToPublicNostrOverride = null;
+      _cachedPersonalSyncProfileToPublicNostr = persisted;
+      _refreshProfileStateFromRust();
+      final UserProfileModel? updated = _cachedPersonalProfile?.copyWith(
+        syncProfileToPublicNostr: persisted,
+      );
+      if (updated != null) {
+        _cachedPersonalProfile = updated;
+      }
+      return ProfileOperationResult(
+        success: true,
+        profile: updated,
+        lud16: updated?.lud16,
+        lud16State: updated?.lud16State,
+        message: persisted
+            ? 'Public Nostr profile sync turned on.'
+            : 'Public Nostr profile sync turned off. Your profile stays community-only.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return ProfileOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
   }
 
   @override
@@ -9833,7 +10191,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   static bool _isRevocationErrorCode(String code) =>
-      code == 'RELAY_MEMBERSHIP_DENIED' || code == 'RELAY_CHANNEL_ACL_DENIED';
+      code == 'RELAY_MEMBERSHIP_DENIED';
 
   void _teardownRevokedCommunityCaches() {
     _cachedSyncedProfiles.clear();
@@ -9873,6 +10231,22 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       }) err = _extractError(resp);
       if (_isRevocationErrorCode(err.code)) {
         _teardownRevokedCommunityCaches();
+      } else if (err.code == 'RELAY_CHANNEL_ACL_DENIED' &&
+          !_disposing &&
+          !_disposed) {
+        // CR-SD-DELTA-B01: Rust's `sync_active_community_with_epoch` may return
+        // `RELAY_CHANNEL_ACL_DENIED` while latching `revoked_or_closed: true` on a
+        // WebSocket CLOSED revocation. Query Rust's authoritative sync status so
+        // real WS CLOSED revocations immediately tear down community-scoped RAM caches
+        // (`NEG-13` / `SEC-SB-05`), while per-event channel ACL denials keep caches intact.
+        try {
+          final SyncStatusDto authoritative = await querySyncStatus();
+          if (authoritative.revokedOrClosed) {
+            _teardownRevokedCommunityCaches();
+          }
+        } on Object {
+          // Non-fatal; rethrow the original RuntimeCommandException below.
+        }
       }
     }
     final SyncActiveCommunityResultDto dto =
@@ -10620,15 +10994,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
-  @override
-  FiatRateRefreshResult refreshFiatRates() {
-    _ensureOpen();
-    final String traceId = 'dart-ffi-refresh-rates-${_cmdCounter++}';
-    final Map<String, dynamic> resp = _lib.dispatch(
-      _handle,
-      <String, dynamic>{'command': 'refresh_fiat_rates'},
-      traceId,
-    );
+  FiatRateRefreshResult _parseFiatRateRefreshResponse(
+    Map<String, dynamic> resp,
+    String traceId,
+  ) {
     if (resp['status'] == 'ok') {
       final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
       final List<RateHistoryPoint> pts = ((dto?['rate_history'] as List<dynamic>?) ??
@@ -10671,6 +11040,58 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       message: err.message,
       traceId: err.traceId ?? traceId,
     );
+  }
+
+  @override
+  FiatRateRefreshResult refreshFiatRates() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-refresh-rates-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{'command': 'refresh_fiat_rates'},
+      traceId,
+    );
+    return _parseFiatRateRefreshResponse(resp, traceId);
+  }
+
+  @override
+  Future<FiatRateRefreshResult> refreshFiatRatesAsync() async {
+    _ensureOpen();
+    if (!isLiveNetworkEnabled && workerHookForTest == null) {
+      return refreshFiatRates();
+    }
+    final String traceId = 'dart-ffi-refresh-rates-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{'command': 'refresh_fiat_rates'},
+        traceId,
+      );
+      return _parseFiatRateRefreshResponse(resp, traceId);
+    } on RuntimeCommandException catch (e) {
+      return FiatRateRefreshResult(
+        success: false,
+        currency: _cachedPreferredCurrencyOverride ?? 'KES',
+        satsPerFiatMajorX100: 0,
+        fetchedAtUnix: 0,
+        source: 'cache',
+        rateHistory: _cachedRateHistory,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return FiatRateRefreshResult(
+        success: false,
+        currency: _cachedPreferredCurrencyOverride ?? 'KES',
+        satsPerFiatMajorX100: 0,
+        fetchedAtUnix: 0,
+        source: 'cache',
+        rateHistory: _cachedRateHistory,
+        errorCode: 'EXCHANGE_RATE_UNAVAILABLE',
+        message: 'Live exchange rate refresh unavailable.',
+        traceId: traceId,
+      );
+    }
   }
 
   @override

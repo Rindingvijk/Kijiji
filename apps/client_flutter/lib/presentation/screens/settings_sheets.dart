@@ -795,16 +795,48 @@ class _SettingsPrivacySafetySheetState
   ];
 
   late SettingsPreferencesModel _prefs;
+  List<String> _mutedPubkeys = const <String>[];
+  Map<String, String> _mutedLabels = const <String, String>{};
+  bool _isResetting = false;
   String? _statusMessage;
   bool _statusIsError = false;
 
   @override
   void initState() {
     super.initState();
-    _prefs = widget.facade.loadSettingsPreferences();
+    try {
+      _prefs = widget.facade.loadSettingsPreferences();
+    } on StateError {
+      _prefs = SettingsPreferencesModel.defaults;
+    }
+    _refreshMutedUsers();
+  }
+
+  void _refreshMutedUsers() {
+    if (_isResetting) return;
+    try {
+      final List<String> sorted = widget.facade.loadMutedPubkeys().toList()
+        ..sort();
+      final Map<String, String> labels = <String, String>{};
+      for (final String pk in sorted) {
+        try {
+          final UserProfileModel? prof = widget.facade.loadPublicProfile(pk);
+          labels[pk] = (prof != null && prof.displayName.trim().isNotEmpty)
+              ? prof.displayName.trim()
+              : _shortPubkey(pk);
+        } on StateError {
+          labels[pk] = _shortPubkey(pk);
+        }
+      }
+      _mutedPubkeys = List<String>.unmodifiable(sorted);
+      _mutedLabels = Map<String, String>.unmodifiable(labels);
+    } on StateError {
+      // Facade has been disposed during Reset Device modal-close animation.
+    }
   }
 
   void _setAutoLock(int seconds) {
+    if (_isResetting) return;
     final SettingsPreferencesModel updated =
         widget.facade.updateSettingsPreferences(autoLockSeconds: seconds);
     setState(() {
@@ -816,8 +848,10 @@ class _SettingsPrivacySafetySheetState
   }
 
   void _unmutePubkey(String pubkey) {
+    if (_isResetting) return;
     widget.facade.toggleMutePubkey(pubkey: pubkey, muted: false);
     setState(() {
+      _refreshMutedUsers();
       _statusMessage = 'Account unmuted.';
       _statusIsError = false;
     });
@@ -905,6 +939,7 @@ class _SettingsPrivacySafetySheetState
   }
 
   Future<void> _confirmResetDevice() async {
+    if (_isResetting) return;
     final SimpleActionResult? res = await showDialog<SimpleActionResult>(
       context: context,
       builder: (BuildContext _) => _ResetDeviceDialog(facade: widget.facade),
@@ -919,9 +954,18 @@ class _SettingsPrivacySafetySheetState
       });
       return;
     }
-    Navigator.of(context).pop();
-    widget.onStateChanged?.call();
-    await widget.onResetToOnboarding?.call();
+    _isResetting = true;
+    final Future<void> Function()? resetCallback = widget.onResetToOnboarding;
+    final VoidCallback? onChanged = widget.onStateChanged;
+    final NavigatorState nav = Navigator.of(context);
+    if (nav.canPop()) {
+      nav.pop();
+    }
+    if (resetCallback != null) {
+      await resetCallback();
+    } else {
+      onChanged?.call();
+    }
   }
 
   String _shortPubkey(String pubkey) {
@@ -932,8 +976,7 @@ class _SettingsPrivacySafetySheetState
 
   @override
   Widget build(BuildContext context) {
-    final List<String> mutedPubkeys = widget.facade.loadMutedPubkeys().toList()
-      ..sort();
+    final List<String> mutedPubkeys = _mutedPubkeys;
 
     return _ExpandableSettingsSheetFrame(
       sheetKey: const Key('settings_privacy_safety_sheet'),
@@ -1006,12 +1049,7 @@ class _SettingsPrivacySafetySheetState
               else
                 Column(
                   children: mutedPubkeys.map((String pk) {
-                    final UserProfileModel? prof =
-                        widget.facade.loadPublicProfile(pk);
-                    final String label =
-                        (prof != null && prof.displayName.trim().isNotEmpty)
-                            ? prof.displayName.trim()
-                            : _shortPubkey(pk);
+                    final String label = _mutedLabels[pk] ?? _shortPubkey(pk);
                     return Padding(
                       padding: const EdgeInsets.only(top: 6),
                       child: Container(
@@ -3002,24 +3040,47 @@ class _InternationalMediaSettingsCard extends StatefulWidget {
 class _InternationalMediaSettingsCardState
     extends State<_InternationalMediaSettingsCard> {
   late bool _expanded = widget.initiallyExpanded;
+  bool _showImages = true;
+  String _blossomServer = AppRuntimeFacade.defaultPublicBlossomServerUrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncFromFacade();
+  }
+
+  @override
+  void didUpdateWidget(covariant _InternationalMediaSettingsCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncFromFacade();
+  }
+
+  void _syncFromFacade() {
+    try {
+      _showImages = widget.facade.showInternationalImages;
+      _blossomServer = widget.facade.publicBlossomServerUrl;
+    } on StateError {
+      // Preserve last cached values if facade was disposed during Reset Device close.
+    }
+  }
 
   Future<void> _openPublicBlossomDialog(BuildContext context) async {
     final bool? updated = await showDialog<bool>(
       context: context,
       builder: (BuildContext _) => _PublicBlossomServerDialog(
         facade: widget.facade,
-        initialUrl: widget.facade.publicBlossomServerUrl,
+        initialUrl: _blossomServer,
       ),
     );
     if (!mounted || updated != true) return;
-    setState(() {});
+    setState(_syncFromFacade);
     widget.onStateChanged?.call();
   }
 
   @override
   Widget build(BuildContext context) {
-    final bool showImages = widget.facade.showInternationalImages;
-    final String blossomServer = widget.facade.publicBlossomServerUrl;
+    final bool showImages = _showImages;
+    final String blossomServer = _blossomServer;
     final String hostShort =
         Uri.tryParse(blossomServer)?.host ?? blossomServer;
     return BorderlessCard(
@@ -3114,7 +3175,7 @@ class _InternationalMediaSettingsCardState
                 widget.facade.configureInternationalMedia(
                   showInternationalImages: next,
                 );
-                setState(() {});
+                setState(_syncFromFacade);
                 widget.onStateChanged?.call();
               },
             ),

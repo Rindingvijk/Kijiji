@@ -90,6 +90,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   SyncStatusDto? _syncStatus;
   bool _isSyncing = false;
   bool _syncPendingAgain = false;
+  bool _isRefreshingRates = false;
   bool _townsquareSearchOpen = false;
   String _townsquareQuery = '';
   final TextEditingController _townsquareSearchController =
@@ -128,6 +129,54 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   void _selectTab(AppTab tab) {
     setState(() => _activeTab = tab);
     _syncSensitiveTabSecurityLock();
+    if (tab == AppTab.wallet) {
+      _maybeRefreshWalletFiatRate();
+    }
+  }
+
+  bool _shouldAutoRefreshFiatRate() {
+    try {
+      final HomeSnapshot snap = widget.facade.loadHomeSnapshot();
+      return snap.rateFreshness != RateFreshnessBand.fresh ||
+          snap.rateFetchedAtUnix <= 0 ||
+          snap.rateHistory.isEmpty ||
+          (snap.nowUnix - snap.rateFetchedAtUnix) > 300;
+    } on Object {
+      return false;
+    }
+  }
+
+  void _maybeRefreshWalletFiatRate() {
+    if (!mounted ||
+        !widget.facade.isLiveNetworkEnabled ||
+        widget.initialConnectivity == ConnectivityState.offline) {
+      return;
+    }
+    if (_shouldAutoRefreshFiatRate()) {
+      _refreshFiatRatesSilently(onlyIfStale: true).ignore();
+    }
+  }
+
+  Future<void> _refreshFiatRatesSilently({
+    bool force = false,
+    bool onlyIfStale = false,
+  }) async {
+    if (!mounted || _isRefreshingRates) return;
+    if (widget.initialConnectivity == ConnectivityState.offline) return;
+    if (!force && !widget.facade.isLiveNetworkEnabled) return;
+    if (!force && onlyIfStale && !_shouldAutoRefreshFiatRate()) return;
+    _isRefreshingRates = true;
+    try {
+      final FiatRateRefreshResult res =
+          await widget.facade.refreshFiatRatesAsync();
+      if (mounted && res.success) {
+        setState(() {});
+      }
+    } on Object {
+      // Calmly preserve cached/fallback rate when offline, locked, or disposed.
+    } finally {
+      _isRefreshingRates = false;
+    }
   }
 
   void _selectTownsquareScope(TownsquareScope scope) {
@@ -200,6 +249,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     _hydratePreferencesFromFacade(allowInitialLanguageOverride: true);
     _syncSensitiveTabSecurityLock();
     _loadInitialSyncStatus().ignore();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _refreshFiatRatesSilently(onlyIfStale: true).ignore();
+      }
+    });
   }
 
   @override
@@ -208,6 +262,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     if (!identical(oldWidget.facade, widget.facade)) {
       _hydratePreferencesFromFacade(allowInitialLanguageOverride: true);
       _loadInitialSyncStatus().ignore();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _refreshFiatRatesSilently(onlyIfStale: true).ignore();
+        }
+      });
     }
     _syncSensitiveTabSecurityLock();
   }
@@ -237,7 +296,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       if (widget.facade.isLiveNetworkEnabled &&
           widget.initialConnectivity != ConnectivityState.offline &&
           _hasSyncableLiveRelay(status.activeRelayUrl)) {
-        _handleSyncRefresh().ignore();
+        _handleSyncRefresh(automatic: true).ignore();
       }
     } on Object {
       // Ignore if facade is locked, uninitialized, or disposed in a test double.
@@ -279,7 +338,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     return current;
   }
 
-  Future<void> _handleSyncRefresh() async {
+  Future<void> _handleSyncRefresh({bool automatic = false}) async {
     if (_isSyncing) {
       _syncPendingAgain = true;
       return;
@@ -296,9 +355,13 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         _syncStatus = res.status;
         _isSyncing = false;
       });
+      _refreshFiatRatesSilently(
+        force: !automatic,
+        onlyIfStale: automatic,
+      ).ignore();
     } on RuntimeCommandException catch (err) {
       if (!mounted) return;
-      final SyncStatusDto base = _syncStatus ??
+      SyncStatusDto base = _syncStatus ??
           const SyncStatusDto(
             connectivity: SyncConnectivityState.offline,
             activeRelayUrl: '',
@@ -307,10 +370,20 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             revokedOrClosed: false,
             isLiveNetworkEnabled: false,
           );
+      SyncStatusDto? authoritative;
+      try {
+        authoritative = await widget.facade.querySyncStatus();
+      } on Object {
+        // Fall back safely to cached base status if facade is locked/disposed.
+      }
+      if (!mounted) return;
+      if (authoritative != null) {
+        base = authoritative;
+      }
       final bool hasJoinedRelay = base.activeRelayUrl.trim().isNotEmpty;
       final bool revoked = hasJoinedRelay &&
-          (err.errorCode == 'RELAY_MEMBERSHIP_DENIED' ||
-              err.errorCode == 'RELAY_CHANNEL_ACL_DENIED');
+          ((authoritative?.revokedOrClosed ?? false) ||
+              err.errorCode == 'RELAY_MEMBERSHIP_DENIED');
       setState(() {
         _syncStatus = base.copyWith(
           connectivity: revoked
@@ -1676,10 +1749,14 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         ? ownPersonal.displayName
         : snapshot.memberDisplayName;
     final String initials = _initialsForName(displayName);
-    final String? pinnedOwnPictureUrl = ownPersonal.pictureBytes == null
-        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+    final String? resolvedOwnPictureUrl = ownPersonal.pictureBytes == null
+        ? AppRuntimeFacade.resolveDisplayImageUrl(
             ownPersonal.pictureUrl,
+            isInternational: false,
+            showInternationalImages: false,
             allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+            privateCommunityHosts: widget.facade.privateCommunityHosts,
+            allowPublicHttps: true,
           )
         : null;
     return Row(
@@ -1699,12 +1776,13 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                     gaplessPlayback: true,
                   ),
                 )
-              : (pinnedOwnPictureUrl != null
+              : (resolvedOwnPictureUrl != null
                   ? ClipOval(
                       child: KijijiBlossomImage(
                         key: const Key('settings_header_avatar_network_image'),
                         facade: widget.facade,
-                        imageUrl: pinnedOwnPictureUrl,
+                        imageUrl: resolvedOwnPictureUrl,
+                        allowPublicHttps: true,
                         allowedBlossomOriginUrl:
                             widget.facade.activeBlossomOriginUrl,
                         width: 40,
@@ -1922,6 +2000,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             facade: widget.facade,
             activeBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
             onOpenBackupKit: () => _openSovereignBackupSheet(context, snapshot),
+            onRefreshFiatRate: () =>
+                _refreshFiatRatesSilently(force: true).ignore(),
             onOpenDms: () {
               setState(() {
                 _activeTab = AppTab.townsquare;
@@ -2836,6 +2916,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           _townsquareSearchOpen = false;
         });
         _loadInitialSyncStatus().ignore();
+        _refreshFiatRatesSilently(force: true).ignore();
       },
       initialInviteCode: initialInviteCode,
       initialRelayUrl: initialRelayUrl,

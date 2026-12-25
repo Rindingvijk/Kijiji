@@ -1148,8 +1148,10 @@ void main() {
       expect(dms.first.timestampLabel, matches(RegExp(r'^\d{2}:\d{2}$')));
       expect(dms.first.timestampLabel, isNot(startsWith('Unix ')));
 
-      // 3. Live Blossom profile photo upload stages under media_staging, updates kind:0, and cleans up
+      // 3. Live Blossom profile photo upload (community-private B-1 when syncProfileToPublicNostr == false)
+      //    stages under media_staging, updates kind:0, and cleans up.
       facade.setLiveNetworkEnabledForTest(true);
+      facade.setSyncProfileToPublicNostrForTest(false);
       final PickedProfileImage picked = sanitizePickedImageBytes(
         buildMinimalValidPng(),
       );
@@ -1248,6 +1250,8 @@ void main() {
         equals('https://media.kijiji.example'),
       );
       facade.setLiveNetworkEnabledForTest(true);
+      // Test private community B-1 fail-closed pinning (`syncProfileToPublicNostr == false`)
+      facade.setSyncProfileToPublicNostrForTest(false);
 
       final PickedProfileImage picked = sanitizePickedImageBytes(
         buildMinimalValidPng(),
@@ -1268,6 +1272,7 @@ void main() {
             (Uint8List cmdUtf8, String traceId) async {
           final Map<String, dynamic> cmd =
               jsonDecode(utf8.decode(cmdUtf8)) as Map<String, dynamic>;
+          expect(cmd['command'], equals('upload_blossom_image_file'));
           stagedPathSeen = cmd['staged_file_path'] as String?;
           expect(stagedPathSeen, isNotNull);
           expect(File(stagedPathSeen!).existsSync(), isTrue);
@@ -1306,6 +1311,46 @@ void main() {
         if (stagingDir.existsSync()) {
           expect(stagingDir.listSync(), isEmpty);
         }
+      }
+
+      // Decision A2: When `syncProfileToPublicNostr == true` (default ON), Personal uploads route to
+      // `upload_public_blossom_image_file` and still fail closed on http://, non-443, and private hosts!
+      facade.setSyncProfileToPublicNostrForTest(true);
+      final List<String> badPublicResponses = <String>[
+        'http://blossom.primal.net/$digest.png',
+        'https://blossom.primal.net:8443/$digest.png',
+        'https://media.kijiji.example/blossom/$digest',
+      ];
+      for (final String badPubUrl in badPublicResponses) {
+        String? pubStagedPathSeen;
+        facade.workerHookForTest =
+            (Uint8List cmdUtf8, String traceId) async {
+          final Map<String, dynamic> cmd =
+              jsonDecode(utf8.decode(cmdUtf8)) as Map<String, dynamic>;
+          expect(cmd['command'], equals('upload_public_blossom_image_file'));
+          pubStagedPathSeen = cmd['staged_file_path'] as String?;
+          return <String, dynamic>{
+            'status': 'ok',
+            'message': jsonEncode(<String, dynamic>{
+              'sha256': digest,
+              'full_url': badPubUrl,
+              'mime': 'image/png',
+              'size_bytes': picked.bytes.length,
+              'storage_class': 'B-2',
+            }),
+            'trace_id': traceId,
+          };
+        };
+        final ProfileOperationResult negPubRes =
+            await facade.uploadAndSaveOwnProfilePhoto(
+          isShop: false,
+          image: picked,
+          isBanner: false,
+        );
+        expect(negPubRes.success, isFalse, reason: 'Expected rejection for $badPubUrl');
+        expect(negPubRes.errorCode, equals('MEDIA_UPLOAD_FAILED'));
+        expect(pubStagedPathSeen, isNotNull);
+        expect(File(pubStagedPathSeen!).existsSync(), isFalse);
       }
 
       // Switching community updates activeBlossomOriginUrl and wipes cached synced state cleanly on lock

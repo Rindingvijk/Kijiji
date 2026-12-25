@@ -20,7 +20,7 @@ use core_protocol_engine::{
         parse_and_validate_bare_https_origin, parse_and_validate_directory_card,
         validate_nip11_compliance_for_relay_host,
     },
-    handles_and_profiles::is_canonical_hex64,
+    handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64},
     ssrf::{is_valid_public_fqdn, validate_resolved_dial_ips_with_code, REQUIRED_HTTPS_PORT},
 };
 use core_types::{
@@ -51,6 +51,14 @@ pub const JSON_API_MAX_BODY_BYTES: usize = 16 * 1024;
 pub const MAP_MERCHANTS_MAX_BODY_BYTES: usize = 512 * 1024;
 /// Maximum HTTP response body size for public BTC fiat exchange rates (`64 KiB`, `H1`, `CR-SC-NB-02`).
 pub const FIAT_RATES_MAX_BODY_BYTES: usize = 64 * 1024;
+/// Maximum HTTP response body size for `GET /api/v1/member/me` (`64 KiB`).
+pub const MEMBER_SELF_PROFILE_MAX_BODY_BYTES: usize = 64 * 1024;
+/// Maximum number of roles accepted in `GET /api/v1/member/me`.
+const MAX_MEMBER_SELF_ROLES: usize = 32;
+/// Maximum number of enrolled cohorts accepted in `GET /api/v1/member/me`.
+const MAX_MEMBER_SELF_COHORTS: usize = 64;
+/// Maximum byte length of a single cohort identifier in `GET /api/v1/member/me`.
+const MAX_MEMBER_SELF_COHORT_LEN: usize = 128;
 /// Maximum merchant pins accepted in a single `GET /api/v1/map/merchants` response (`ADR-0007`).
 pub const MAP_MERCHANTS_MAX_PINS: usize = 600;
 /// Maximum HTTP/1.1 response header block byte ceiling (`16 KiB`).
@@ -71,6 +79,8 @@ pub const ADMISSION_REDEEM_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HANDLE_PUT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for `GET /api/v1/map/merchants` (`10 s`, `ADR-0007`).
 pub const MAP_MERCHANTS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Single end-to-end deadline for `GET /api/v1/member/me` (`10 s`).
+pub const MEMBER_SELF_PROFILE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for public BTC fiat exchange rates (`6 s`, `H1`).
 pub const FIAT_RATES_TIMEOUT: Duration = Duration::from_secs(6);
 /// Single end-to-end deadline for Blossom upload/download (`30 s`, `SEC-M22-04`).
@@ -226,6 +236,29 @@ pub struct PublicBtcFiatRateQuote {
     pub sats_per_major_unit_x100: u64,
 }
 
+/// Validated `GET /api/v1/member/me` wire response with canonical highest-role calculation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberSelfProfileWireResult {
+    pub pubkey: String,
+    pub roles: Vec<CommunityRole>,
+    pub primary_role: CommunityRole,
+    pub enrolled_cohorts: Vec<String>,
+    pub is_banned: bool,
+}
+
+#[derive(Deserialize)]
+struct MemberSelfProfileServerJson {
+    pubkey: String,
+    #[serde(default)]
+    roles: Vec<CommunityRole>,
+    #[serde(default)]
+    primary_role: Option<CommunityRole>,
+    #[serde(default)]
+    enrolled_cohorts: Vec<String>,
+    #[serde(default)]
+    is_banned: bool,
+}
+
 #[derive(Deserialize)]
 struct BlossomUploadServerJson {
     sha256: String,
@@ -256,6 +289,84 @@ struct AdmissionRedeemServerJson {
 #[must_use]
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
+}
+
+/// Zero-dependency RFC 4648 standard Base64 encoder for NIP-98 `Authorization: Nostr <base64>` headers.
+#[must_use]
+fn encode_base64_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Canonical precedence rank for `CommunityRole`:
+/// `Owner > BoardAdmin > Moderator > Educator > VerifiedMerchant > ShopManager > CashierPos > ProgramMember > Neighbor > ProbationMember > Tourist`.
+#[must_use]
+const fn community_role_precedence(role: CommunityRole) -> u8 {
+    match role {
+        CommunityRole::Owner => 11,
+        CommunityRole::BoardAdmin => 10,
+        CommunityRole::Moderator => 9,
+        CommunityRole::Educator => 8,
+        CommunityRole::VerifiedMerchant => 7,
+        CommunityRole::ShopManager => 6,
+        CommunityRole::CashierPos => 5,
+        CommunityRole::ProgramMember => 4,
+        CommunityRole::Neighbor => 3,
+        CommunityRole::ProbationMember => 2,
+        CommunityRole::Tourist => 1,
+    }
+}
+
+/// Selects the highest-precedence `CommunityRole` from `roles` using canonical precedence ordering.
+#[must_use]
+pub fn highest_community_role(roles: &[CommunityRole]) -> Option<CommunityRole> {
+    roles
+        .iter()
+        .copied()
+        .max_by_key(|&role| community_role_precedence(role))
+}
+
+/// Formats and strictly validates the NIP-98 `Authorization: Nostr <base64>` header value
+/// (and optional raw `X-Nostr-Auth` JSON header when raw JSON was supplied).
+fn build_nip98_authorization_headers<'a>(
+    x_nostr_auth_json: &'a str,
+    trace_id: &str,
+) -> Result<(String, Option<&'a str>), DomainError> {
+    validate_http_header_value_strict(
+        x_nostr_auth_json,
+        ErrorCode::RelayAuthChallengeFailed,
+        trace_id,
+    )?;
+    if x_nostr_auth_json.starts_with("Nostr ") {
+        Ok((x_nostr_auth_json.to_string(), None))
+    } else {
+        let encoded = format!("Nostr {}", encode_base64_standard(x_nostr_auth_json.as_bytes()));
+        validate_http_header_value_strict(
+            &encoded,
+            ErrorCode::RelayAuthChallengeFailed,
+            trace_id,
+        )?;
+        Ok((encoded, Some(x_nostr_auth_json)))
+    }
 }
 
 /// Fails closed if any outbound HTTP header value contains `\r`, `\n`, `\0`, ASCII control bytes,
@@ -1193,6 +1304,129 @@ pub fn parse_coinbase_btc_rates_json(
     Ok(quotes)
 }
 
+/// Maps HTTP status & strictly validates `GET /api/v1/member/me` response fail-closed:
+/// - Rejects `3xx` redirects (`max_redirects = 0` -> `RelayFailClosedMisconfigured`).
+/// - Rejects empty or `> 64 KiB` bodies, non-canonical `pubkey`, oversized `roles`/`enrolled_cohorts`,
+///   and control/BiDi characters in cohort identifiers.
+/// - Computes `primary_role` strictly using canonical role precedence
+///   (`Owner > BoardAdmin > Moderator > Educator > VerifiedMerchant > ShopManager > CashierPos > ProgramMember > Neighbor > ProbationMember > Tourist`).
+/// - Maps `401` -> `RelayAuthChallengeFailed`, `403` -> `RelayMembershipDenied`, `429` -> `RelayRateLimited`,
+///   `404`/other -> `RelayUnreachable`.
+pub fn parse_member_self_profile_http_response(
+    status: u16,
+    body: &[u8],
+    trace_id: &str,
+) -> Result<MemberSelfProfileWireResult, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 => {
+            if body.is_empty() || body.len() > MEMBER_SELF_PROFILE_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("member self-profile response empty or exceeded 64 KiB cap"));
+            }
+            let parsed: MemberSelfProfileServerJson = serde_json::from_slice(body).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("member self-profile response failed JSON schema validation")
+            })?;
+            let pubkey = parsed.pubkey.trim().to_ascii_lowercase();
+            if !is_canonical_hex64(&pubkey) {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("member self-profile pubkey must be canonical 64-char lowercase hex"));
+            }
+            if parsed.roles.len() > MAX_MEMBER_SELF_ROLES
+                || parsed.enrolled_cohorts.len() > MAX_MEMBER_SELF_COHORTS
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("member self-profile roles or enrolled_cohorts exceeded safety cap"));
+            }
+            let mut clean_cohorts = Vec::with_capacity(parsed.enrolled_cohorts.len());
+            for cohort in parsed.enrolled_cohorts {
+                let trimmed = cohort.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > MAX_MEMBER_SELF_COHORT_LEN
+                    || has_forbidden_control_or_bidi(trimmed, false)
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("member self-profile cohort identifier failed hygiene validation"));
+                }
+                clean_cohorts.push(trimmed.to_string());
+            }
+            let mut roles = parsed.roles;
+            let primary_role = if let Some(highest) = highest_community_role(&roles) {
+                highest
+            } else if let Some(server_primary) = parsed.primary_role {
+                roles.push(server_primary);
+                server_primary
+            } else if parsed.is_banned {
+                CommunityRole::Neighbor
+            } else {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("active member self-profile missing roles"));
+            };
+            Ok(MemberSelfProfileWireResult {
+                pubkey,
+                roles,
+                primary_role,
+                enrolled_cohorts: clean_cohorts,
+                is_banned: parsed.is_banned,
+            })
+        }
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("member self-profile NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            ErrorCode::RelayMembershipDenied,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("member self-profile access denied (membership revoked or banned)")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("member self-profile endpoint rate-limited")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("member self-profile endpoint unavailable or unsupported"),
+        ),
+    }
+}
+
 fn extract_server_error_code(body: &[u8]) -> Option<ErrorCode> {
     let val: Value = serde_json::from_slice(body).ok()?;
     let code_str = val.get("error")?.as_str()?;
@@ -1981,6 +2215,100 @@ impl PinnedRelayHttpsClient {
         }
     }
 
+    /// Fetches the authenticated member's authoritative roles, cohorts, and ban status via
+    /// `GET https://<relay_host>/api/v1/member/me` with `Authorization: Nostr <base64>`
+    /// (strict `max_redirects = 0`, `<= 64 KiB` body cap, canonical highest-role calculation).
+    pub async fn fetch_member_self_profile(
+        &self,
+        relay_url: &str,
+        x_nostr_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<MemberSelfProfileWireResult, DomainError> {
+        let (_canonical_wss, host) = validate_relay_origin_for_https(relay_url, trace_id)?;
+        let (authorization_header, raw_x_nostr_auth) =
+            build_nip98_authorization_headers(x_nostr_auth_json, trace_id)?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (&host, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.fetch_member_self_profile_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(MEMBER_SELF_PROFILE_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("member self-profile HTTPS fetch exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline SSRF / DNS-rebind tests
+    /// against `GET /api/v1/member/me`.
+    pub async fn fetch_member_self_profile_with_resolved_ips(
+        &self,
+        relay_url: &str,
+        resolved_ips: &[IpAddr],
+        x_nostr_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<MemberSelfProfileWireResult, DomainError> {
+        let (_canonical_wss, host) = validate_relay_origin_for_https(relay_url, trace_id)?;
+        let (authorization_header, raw_x_nostr_auth) =
+            build_nip98_authorization_headers(x_nostr_auth_json, trace_id)?;
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (pinned_addr, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                MEMBER_SELF_PROFILE_TIMEOUT,
+                self.fetch_member_self_profile_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("member self-profile HTTPS fetch exceeded 10s deadline")
+            })?
+        }
+    }
+
     #[cfg(feature = "live-relay-tls")]
     async fn connect_tls_pinned(
         &self,
@@ -2351,6 +2679,52 @@ impl PinnedRelayHttpsClient {
             .with_detail("public BTC fiat rates Content-Type must be application/json"));
         }
         parse_coinbase_btc_rates_json(&resp.body, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn fetch_member_self_profile_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        authorization_header: &str,
+        raw_x_nostr_auth: Option<&str>,
+        trace_id: &str,
+    ) -> Result<MemberSelfProfileWireResult, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(3);
+        headers.push(("Accept", "application/json"));
+        headers.push(("Authorization", authorization_header));
+        if let Some(raw_json) = raw_x_nostr_auth {
+            headers.push(("X-Nostr-Auth", raw_json));
+        }
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "GET",
+            host,
+            "/api/v1/member/me",
+            &headers,
+            &[],
+            MEMBER_SELF_PROFILE_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if resp.status == 200 {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("member self-profile 200 OK Content-Type must be application/json"));
+            }
+        }
+        parse_member_self_profile_http_response(resp.status, &resp.body, trace_id)
     }
 }
 
@@ -3721,6 +4095,124 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn member_self_profile_parser_role_precedence_and_ssrf_guards() {
+        let pk = "a".repeat(64);
+
+        // 1. Canonical highest-role precedence:
+        //    Owner > BoardAdmin > Moderator > Educator > VerifiedMerchant > ShopManager > CashierPos > ProgramMember > Neighbor > ProbationMember > Tourist
+        let ordered = [
+            CommunityRole::Owner,
+            CommunityRole::BoardAdmin,
+            CommunityRole::Moderator,
+            CommunityRole::Educator,
+            CommunityRole::VerifiedMerchant,
+            CommunityRole::ShopManager,
+            CommunityRole::CashierPos,
+            CommunityRole::ProgramMember,
+            CommunityRole::Neighbor,
+            CommunityRole::ProbationMember,
+            CommunityRole::Tourist,
+        ];
+        for i in 0..ordered.len() {
+            let subset = &ordered[i..];
+            let mut reversed = subset.to_vec();
+            reversed.reverse();
+            assert_eq!(highest_community_role(&reversed), Some(ordered[i]));
+        }
+
+        // 2. Valid 200 OK computes canonical primary_role even if server sends unordered roles or lower primary_role
+        let body = serde_json::json!({
+            "pubkey": pk,
+            "roles": ["neighbor", "moderator", "verified_merchant"],
+            "primary_role": "neighbor",
+            "enrolled_cohorts": ["cohort-2026-q1", "program-mothers"],
+            "is_banned": false,
+            "extra_future_field": "ignored_safely"
+        })
+        .to_string();
+        let parsed = parse_member_self_profile_http_response(200, body.as_bytes(), "t-me-ok").unwrap();
+        assert_eq!(parsed.pubkey, pk);
+        assert_eq!(parsed.primary_role, CommunityRole::Moderator);
+        assert_eq!(parsed.roles.len(), 3);
+        assert_eq!(
+            parsed.enrolled_cohorts,
+            vec!["cohort-2026-q1".to_string(), "program-mothers".to_string()]
+        );
+        assert!(!parsed.is_banned);
+
+        // 3. Redirects 3xx, >64 KiB cap, bad pubkey, empty roles on active user fail closed
+        for status in [301, 302, 307, 308] {
+            let err = parse_member_self_profile_http_response(status, b"{}", "t-me-redir").unwrap_err();
+            assert_eq!(err.code, ErrorCode::RelayFailClosedMisconfigured);
+        }
+        let oversized = vec![b' '; MEMBER_SELF_PROFILE_MAX_BODY_BYTES + 1];
+        assert_eq!(
+            parse_member_self_profile_http_response(200, &oversized, "t-me-big")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        assert_eq!(
+            parse_member_self_profile_http_response(
+                200,
+                br#"{"pubkey":"not-hex","roles":["neighbor"],"enrolled_cohorts":[],"is_banned":false}"#,
+                "t-me-badpk"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        assert_eq!(
+            parse_member_self_profile_http_response(401, b"{}", "t-me-401")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayAuthChallengeFailed
+        );
+        assert_eq!(
+            parse_member_self_profile_http_response(403, b"{}", "t-me-403")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayMembershipDenied
+        );
+        assert_eq!(
+            parse_member_self_profile_http_response(404, b"{}", "t-me-404")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayUnreachable
+        );
+        assert_eq!(
+            parse_member_self_profile_http_response(429, b"{}", "t-me-429")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayRateLimited
+        );
+
+        // 4. SSRF DNS-rebind IP pinning & CRLF header injection fail closed offline
+        let client = PinnedRelayHttpsClient::new().unwrap();
+        let err_ssrf = client
+            .fetch_member_self_profile_with_resolved_ips(
+                "wss://relay.me.example",
+                &["127.0.0.1".parse().unwrap()],
+                r#"{"kind":27235}"#,
+                "t-me-ssrf",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_ssrf.code, ErrorCode::RelayFailClosedMisconfigured);
+
+        let err_crlf = client
+            .fetch_member_self_profile_with_resolved_ips(
+                "wss://relay.me.example",
+                &["93.184.216.34".parse().unwrap()],
+                "{\"kind\":27235}\r\nX-Injected: 1",
+                "t-me-crlf",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_crlf.code, ErrorCode::RelayAuthChallengeFailed);
+    }
+
     #[cfg(feature = "live-relay-tls")]
     mod live_tls_http_tests {
         use super::*;
@@ -4807,6 +5299,103 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err_302.code, ErrorCode::ExchangeRateUnavailable);
+
+            srv_task.abort();
+            redir_task.abort();
+        }
+
+        #[tokio::test]
+        async fn tls13_member_self_profile_sends_nip98_authorization_nostr_base64_and_blocks_redirects() {
+            let (roots, acc) = make_ephemeral_pki("relay.member-me.example", 0x9B, 0x9C);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let captured = Arc::new(std::sync::Mutex::new(String::new()));
+            let captured_srv = Arc::clone(&captured);
+            let member_pk = "d".repeat(64);
+            let member_pk_srv = member_pk.clone();
+
+            let srv_task = tokio::spawn(async move {
+                if let Ok((tcp, _)) = listener.accept().await {
+                    if let Ok(mut tls) = acc.accept(tcp).await {
+                        let mut buf = [0u8; 4096];
+                        let n = tls.read(&mut buf).await.unwrap_or(0);
+                        if let Ok(mut g) = captured_srv.lock() {
+                            *g = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        }
+                        let body = serde_json::json!({
+                            "pubkey": member_pk_srv,
+                            "roles": ["neighbor", "board_admin"],
+                            "primary_role": "board_admin",
+                            "enrolled_cohorts": ["stewards"],
+                            "is_banned": false
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                        let _ = tls.shutdown().await;
+                    }
+                }
+            });
+
+            let raw_auth = r#"{"id":"1111","kind":27235,"tags":[["method","GET"],["u","https://relay.member-me.example/api/v1/member/me"]]}"#;
+            let (auth_hdr, raw_opt) = build_nip98_authorization_headers(raw_auth, "t-me-hdr").unwrap();
+            let expected_b64 = format!("Nostr {}", encode_base64_standard(raw_auth.as_bytes()));
+            assert_eq!(auth_hdr, expected_b64);
+
+            let client = PinnedRelayHttpsClient::with_root_store(roots).unwrap();
+            let me = client
+                .fetch_member_self_profile_pinned_addr(
+                    addr,
+                    "relay.member-me.example",
+                    &auth_hdr,
+                    raw_opt,
+                    "t-me-tls",
+                )
+                .await
+                .unwrap();
+            assert_eq!(me.pubkey, member_pk);
+            assert_eq!(me.primary_role, CommunityRole::BoardAdmin);
+            assert!(!me.is_banned);
+
+            let raw_req = captured.lock().unwrap().clone();
+            assert!(raw_req.starts_with("GET /api/v1/member/me HTTP/1.1\r\n"));
+            assert!(
+                raw_req.contains(&format!("Authorization: {expected_b64}\r\n")),
+                "GET /api/v1/member/me MUST send standard NIP-98 Authorization: Nostr <base64>"
+            );
+
+            // Live-TLS 302 Found redirect MUST fail closed (`max_redirects = 0`)
+            let (redir_roots, redir_acc) = make_ephemeral_pki("relay.member-me.example", 0x9D, 0x9E);
+            let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redir_addr = redir_listener.local_addr().unwrap();
+            let redir_task = tokio::spawn(async move {
+                if let Ok((tcp, _)) = redir_listener.accept().await {
+                    if let Ok(mut tls) = redir_acc.accept(tcp).await {
+                        let mut buf = [0u8; 4096];
+                        let _ = tls.read(&mut buf).await;
+                        let _ = tls
+                            .write_all(b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/steal-auth\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = tls.shutdown().await;
+                    }
+                }
+            });
+            let redir_client = PinnedRelayHttpsClient::with_root_store(redir_roots).unwrap();
+            let err_302 = redir_client
+                .fetch_member_self_profile_pinned_addr(
+                    redir_addr,
+                    "relay.member-me.example",
+                    &auth_hdr,
+                    raw_opt,
+                    "t-me-302",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err_302.code, ErrorCode::RelayFailClosedMisconfigured);
 
             srv_task.abort();
             redir_task.abort();

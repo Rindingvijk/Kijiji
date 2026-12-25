@@ -69,6 +69,9 @@ class WalletTabBody extends StatelessWidget {
     final bool showShopPos = snapshot.isMerchantOrStaff && onOpenShopPos != null;
     final String? activeLud16 = personalProfile?.lud16?.trim();
     final bool hasLud16 = activeLud16 != null && activeLud16.isNotEmpty;
+    final bool isExternalLud16 =
+        hasLud16 &&
+            personalProfile?.lud16State == Lud16States.activeByoOverride;
     final String normalizedBackendMode =
         snapshot.walletBackendMode.trim().toLowerCase();
     final String? backendModeLabel =
@@ -226,124 +229,180 @@ class WalletTabBody extends StatelessWidget {
         if (onOpenProfiles != null) ...<Widget>[
           BorderlessCard(
             padding: EdgeInsets.zero,
-            child: Row(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                Expanded(
-                  child: InkWell(
-                    key: const Key('wallet_lud16_card'),
-                    onTap: onOpenProfiles,
-                    borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
-                    child: Padding(
-                      padding: const EdgeInsetsDirectional.fromSTEB(14, 12, 6, 12),
-                      child: Row(
-                        children: <Widget>[
-                          Container(
-                            width: 36,
-                            height: 36,
-                            decoration: BoxDecoration(
-                              color: KijijiTokens.surfacePaper,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: const KijijiStiftIcon(
-                              StiftIconId.bolt,
-                              size: 19,
-                              color: KijijiTokens.accentBitcoin,
-                            ),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: InkWell(
+                        key: const Key('wallet_lud16_card'),
+                        onTap: onOpenProfiles,
+                        borderRadius:
+                            BorderRadius.circular(KijijiTokens.cardRadius),
+                        child: Padding(
+                          padding: const EdgeInsetsDirectional.fromSTEB(
+                            14,
+                            12,
+                            6,
+                            12,
                           ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: <Widget>[
-                                Directionality(
-                                  textDirection: TextDirection.ltr,
-                                  child: Text(
-                                    hasLud16
-                                        ? activeLud16
-                                        : 'Claim Lightning Address',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w800,
-                                      fontFamily: 'monospace',
-                                      color: KijijiTokens.inkPrimary,
+                          child: Row(
+                            children: <Widget>[
+                              Container(
+                                width: 36,
+                                height: 36,
+                                decoration: BoxDecoration(
+                                  color: KijijiTokens.surfacePaper,
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: const KijijiStiftIcon(
+                                  StiftIconId.bolt,
+                                  size: 19,
+                                  color: KijijiTokens.accentBitcoin,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Directionality(
+                                      textDirection: TextDirection.ltr,
+                                      child: Text(
+                                        hasLud16
+                                            ? activeLud16
+                                            : 'Claim Lightning Address',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w800,
+                                          fontFamily: 'monospace',
+                                          color: KijijiTokens.inkPrimary,
+                                        ),
+                                      ),
                                     ),
-                                  ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      personalProfile == null
+                                          ? 'Tap to set up your Lightning Address'
+                                          : (personalProfile!
+                                                  .isLud16ReservedPendingBackup
+                                              ? 'Reserved · Backup to activate'
+                                              : (isExternalLud16
+                                                  ? 'Active · External Address'
+                                                  : (personalProfile!
+                                                          .isLud16Active
+                                                      ? 'Active'
+                                                      : 'Tap to claim your Lightning Address'))),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: personalProfile
+                                                    ?.isLud16ReservedPendingBackup ==
+                                                true
+                                            ? KijijiTokens.statusCaution
+                                            : KijijiTokens.statusPositiveInk,
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  personalProfile == null
-                                      ? 'Tap to set up your Lightning Address'
-                                      : (personalProfile!
-                                              .isLud16ReservedPendingBackup
-                                          ? 'Reserved · Backup to activate'
-                                          : (personalProfile!.isLud16Active
-                                              ? 'Active'
-                                              : 'Tap to claim your Lightning Address')),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: personalProfile
-                                                ?.isLud16ReservedPendingBackup ==
-                                            true
-                                        ? KijijiTokens.statusCaution
-                                        : KijijiTokens.statusPositiveInk,
-                                  ),
+                              ),
+                              if (!hasLud16)
+                                const KijijiStiftIcon(
+                                  StiftIconId.chevronRight,
+                                  size: 18,
+                                  color: KijijiTokens.inkMuted,
                                 ),
-                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (hasLud16) ...<Widget>[
+                      IconButton(
+                        key: const Key('wallet_lud16_copy_btn'),
+                        tooltip: 'Copy Lightning Address',
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        padding: EdgeInsets.zero,
+                        icon: const KijijiStiftIcon(
+                          StiftIconId.copy,
+                          size: 18,
+                          color: KijijiTokens.surfaceEspresso,
+                        ),
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: activeLud16))
+                              .ignore();
+                          onCopyLud16?.call(activeLud16);
+                        },
+                      ),
+                      IconButton(
+                        key: const Key('wallet_lud16_qr_btn'),
+                        tooltip: 'Show Lightning QR',
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        padding: EdgeInsets.zero,
+                        icon: const KijijiStiftIcon(
+                          StiftIconId.qrCode,
+                          size: 18,
+                          color: KijijiTokens.surfaceEspresso,
+                        ),
+                        onPressed: onOpenReceive,
+                      ),
+                      const SizedBox(width: 4),
+                    ],
+                  ],
+                ),
+                if (isExternalLud16)
+                  Padding(
+                    padding: const EdgeInsetsDirectional.fromSTEB(
+                      14,
+                      0,
+                      14,
+                      11,
+                    ),
+                    child: Container(
+                      key: const Key('wallet_external_lud16_note'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.surfacePaper,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: const Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          KijijiStiftIcon(
+                            StiftIconId.externalLink,
+                            size: 14,
+                            color: KijijiTokens.inkSecondary,
+                          ),
+                          SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              'Zaps and payments to your external address arrive in your external wallet.',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                height: 1.32,
+                                fontWeight: FontWeight.w600,
+                                color: KijijiTokens.inkSecondary,
+                              ),
                             ),
                           ),
-                          if (!hasLud16)
-                            const KijijiStiftIcon(
-                              StiftIconId.chevronRight,
-                              size: 18,
-                              color: KijijiTokens.inkMuted,
-                            ),
                         ],
                       ),
                     ),
                   ),
-                ),
-                if (hasLud16) ...<Widget>[
-                  IconButton(
-                    key: const Key('wallet_lud16_copy_btn'),
-                    tooltip: 'Copy Lightning Address',
-                    constraints: const BoxConstraints(
-                      minWidth: 44,
-                      minHeight: 44,
-                    ),
-                    padding: EdgeInsets.zero,
-                    icon: const KijijiStiftIcon(
-                      StiftIconId.copy,
-                      size: 18,
-                      color: KijijiTokens.surfaceEspresso,
-                    ),
-                    onPressed: () {
-                      Clipboard.setData(ClipboardData(text: activeLud16))
-                          .ignore();
-                      onCopyLud16?.call(activeLud16);
-                    },
-                  ),
-                  IconButton(
-                    key: const Key('wallet_lud16_qr_btn'),
-                    tooltip: 'Show Lightning QR',
-                    constraints: const BoxConstraints(
-                      minWidth: 44,
-                      minHeight: 44,
-                    ),
-                    padding: EdgeInsets.zero,
-                    icon: const KijijiStiftIcon(
-                      StiftIconId.qrCode,
-                      size: 18,
-                      color: KijijiTokens.surfaceEspresso,
-                    ),
-                    onPressed: onOpenReceive,
-                  ),
-                  const SizedBox(width: 4),
-                ],
               ],
             ),
           ),

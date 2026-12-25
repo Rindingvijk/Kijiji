@@ -4317,6 +4317,8 @@ async fn public_international_kind0_isolated_cache_neg01_sec_b1_02_and_two_stage
                     about: "Kilifi local bio".to_string(),
                     picture_url: None,
                     banner_url: None,
+                    public_picture_url: None,
+                    public_banner_url: None,
                     clear_picture: false,
                     clear_banner: false,
                     website: None,

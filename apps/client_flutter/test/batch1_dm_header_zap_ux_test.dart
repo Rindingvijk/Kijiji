@@ -709,11 +709,11 @@ void main() {
             ),
             UserProfileModel(
               pubkey: offOriginPeerPubkey,
-              isShopProfile: false,
+              isShopProfile: true,
               displayName: 'External Tracker',
               lud16: 'tracker@example.org',
               lud16State: Lud16States.activeSparkBound,
-              about: 'Unpinned off-origin avatar test.',
+              about: 'Unpinned off-origin Shop avatar test.',
               pictureUrl: 'https://attacker.example/track.png',
               bannerUrl: 'https://attacker.example/banner.png',
             ),
@@ -770,7 +770,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(peerFacade.lastZapAmountSats, equals(500));
 
-        // Negative SEC-B1-02 test: off-origin URL NEVER mounts Image.network -> clean monogram fallback!
+        // Negative SEC-B1-02 test (`CR-SD-B02`): Shop off-origin URL NEVER mounts Image.network -> clean monogram fallback!
         activeProfilePubkey = offOriginPeerPubkey;
         activeProfileScope = 'LOCAL_COMMUNITY';
         await tester.tap(find.byKey(const Key('open_standalone_profile_btn')));

@@ -23,6 +23,7 @@ class KijijiBlossomImage extends StatefulWidget {
     this.localBytes,
     this.isInternational = false,
     this.showInternationalImages = false,
+    this.allowPublicHttps = false,
     this.privateCommunityHosts = const <String>{},
     this.allowedBlossomOriginUrl,
     this.width,
@@ -39,6 +40,12 @@ class KijijiBlossomImage extends StatefulWidget {
   final Uint8List? localBytes;
   final bool isInternational;
   final bool showInternationalImages;
+
+  /// Opt-in flag (default `false`) permitting validated external `https://`
+  /// avatars/banners (e.g., Public Blossom `blossom.primal.net` or imported Nostr
+  /// profile images) to render safely via `Image.network` with zero community
+  /// auth headers while keeping private community `B-1` hosts strictly pinned.
+  final bool allowPublicHttps;
   final Set<String> privateCommunityHosts;
   final String? allowedBlossomOriginUrl;
   final double? width;
@@ -222,6 +229,16 @@ class _KijijiBlossomImageState extends State<KijijiBlossomImage> {
     );
   }
 
+  Set<String> _effectiveBlockedHosts() {
+    final String? originHost =
+        Uri.tryParse(_effectiveOrigin ?? '')?.host.toLowerCase();
+    return <String>{
+      ...widget.privateCommunityHosts,
+      ...?widget.facade?.privateCommunityHosts,
+      if (originHost != null && originHost.isNotEmpty) originHost,
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final Uint8List? local = widget.localBytes;
@@ -232,26 +249,47 @@ class _KijijiBlossomImageState extends State<KijijiBlossomImage> {
     if (!widget.isInternational) {
       final String? blossomTarget = _computeBlossomTarget();
       final String? currentKey = _computeRequestKey(blossomTarget);
-      if (blossomTarget == null ||
-          currentKey == null ||
-          widget.facade == null) {
+      if (blossomTarget != null &&
+          currentKey != null &&
+          widget.facade != null) {
+        if (_settledSuccessKey == currentKey &&
+            _fetchedBytes != null &&
+            _fetchedBytes!.isNotEmpty) {
+          return _buildMemoryImage(context, _fetchedBytes!);
+        }
         return widget.fallbackBuilder(context);
       }
-      if (_settledSuccessKey == currentKey &&
-          _fetchedBytes != null &&
-          _fetchedBytes!.isNotEmpty) {
-        return _buildMemoryImage(context, _fetchedBytes!);
+      if (!widget.allowPublicHttps) {
+        return widget.fallbackBuilder(context);
       }
-      return widget.fallbackBuilder(context);
+      final Set<String> blockedHosts = _effectiveBlockedHosts();
+      final String? safePublicUrl = ExternalMediaLinkSanitizer.sanitizeUrl(
+        widget.imageUrl,
+        forceImageKind: true,
+        blockedHosts: blockedHosts,
+      )?.url;
+      if (safePublicUrl == null) {
+        return widget.fallbackBuilder(context);
+      }
+      return Image.network(
+        safePublicUrl,
+        width: widget.width,
+        height: widget.height,
+        fit: widget.fit,
+        alignment: widget.alignment,
+        gaplessPlayback: true,
+        semanticLabel: widget.semanticLabel,
+        excludeFromSemantics: widget.excludeFromSemantics,
+        errorBuilder: (BuildContext ctx, Object _, StackTrace? __) =>
+            widget.fallbackBuilder(ctx),
+      );
     }
 
     if (!widget.showInternationalImages) {
       return widget.fallbackBuilder(context);
     }
 
-    final Set<String> blockedHosts = widget.privateCommunityHosts.isNotEmpty
-        ? widget.privateCommunityHosts
-        : (widget.facade?.privateCommunityHosts ?? const <String>{});
+    final Set<String> blockedHosts = _effectiveBlockedHosts();
     final String? safePublicUrl = AppRuntimeFacade.resolveDisplayImageUrl(
       widget.imageUrl,
       isInternational: true,

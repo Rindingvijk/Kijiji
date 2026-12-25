@@ -344,6 +344,8 @@ pub struct ProfileSlotSnapshotDto {
     pub active_address_source: ActiveLightningAddressSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_notice: Option<String>,
+    #[serde(default)]
+    pub sync_profile_to_public_nostr: bool,
 }
 
 /// Read-only snapshot of a synced neighbor's `kind: 0` profile metadata (`NIP-01` replaceable).

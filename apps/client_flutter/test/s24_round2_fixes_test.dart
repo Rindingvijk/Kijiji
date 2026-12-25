@@ -18,6 +18,7 @@ import 'package:project_communty_app/presentation/screens/townsquare_thread_shee
 import 'package:project_communty_app/presentation/screens/workshop_drawers.dart';
 import 'package:project_communty_app/presentation/tabs/townsquare_tab.dart';
 import 'package:project_communty_app/presentation/theme.dart';
+import 'package:project_communty_app/presentation/widgets/blossom_image.dart';
 import 'package:project_communty_app/presentation/widgets/rounded_sheet.dart';
 
 class _RecordingScreenSecurityTransport implements ScreenSecurityTransport {
@@ -1122,7 +1123,9 @@ void main() {
         );
         expect(find.text('AN'), findsOneWidget);
 
-        // 6. LocalCommunity scope stays strictly Blossom-pinned (rejects external cdn.primal.net even when showInternationalImages == true!)
+        // 6. LocalCommunity scope: Shop avatars & private post attachments stay strictly Blossom-pinned
+        //    (rejecting external cdn.primal.net), while Personal author avatars render safe public HTTPS
+        //    per Sprint D Decision A1/A2 (and still reject insecure http:// and private community hosts!).
         facade.configureInternationalMedia(showInternationalImages: true);
         await tester.pumpWidget(
           MaterialApp(
@@ -1137,13 +1140,43 @@ void main() {
                 privateCommunityHosts: facade.privateCommunityHosts,
                 posts: const <TownsquarePostItem>[
                   TownsquarePostItem(
-                    id: 'local_unpinned_avatar',
+                    id: 'local_shop_unpinned_avatar',
                     kind: TownsquarePostKind.note,
+                    authorSlot: ProfileSlot.shop,
+                    authorName: 'Local Shop',
+                    authorInitials: 'LS',
+                    authorPictureUrl: publicAvatar,
+                    imageRefs: <String>[publicAvatar],
+                    timestampLabel: '1m ago',
+                    body: 'Shop avatar and private post attachment must stay Blossom-pinned.',
+                    repliesCount: 0,
+                    repostsCount: 0,
+                    zapsSats: 0,
+                    isInternational: false,
+                  ),
+                  TownsquarePostItem(
+                    id: 'local_personal_public_avatar',
+                    kind: TownsquarePostKind.note,
+                    authorSlot: ProfileSlot.personal,
                     authorName: 'Local Neighbor',
                     authorInitials: 'LN',
                     authorPictureUrl: publicAvatar,
                     timestampLabel: '1m ago',
-                    body: 'Local community note with off-origin avatar must stay blocked.',
+                    body: 'Personal neighbor with Public Blossom avatar renders safely.',
+                    repliesCount: 0,
+                    repostsCount: 0,
+                    zapsSats: 0,
+                    isInternational: false,
+                  ),
+                  TownsquarePostItem(
+                    id: 'local_personal_insecure_avatar',
+                    kind: TownsquarePostKind.note,
+                    authorSlot: ProfileSlot.personal,
+                    authorName: 'Insecure Peer',
+                    authorInitials: 'IP',
+                    authorPictureUrl: 'http://cdn.primal.net/alice.png',
+                    timestampLabel: '1m ago',
+                    body: 'Plaintext http avatar stays blocked.',
                     repliesCount: 0,
                     repostsCount: 0,
                     zapsSats: 0,
@@ -1162,11 +1195,31 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+        // Shop avatar & private post attachment stay strictly Blossom-pinned!
         expect(
-          find.byKey(const Key('post_author_avatar_local_unpinned_avatar')),
+          find.byKey(const Key('post_author_avatar_local_shop_unpinned_avatar')),
           findsNothing,
         );
-        expect(find.text('LN'), findsOneWidget);
+        expect(
+          find.byKey(const Key('post_photo_net_local_shop_unpinned_avatar_0')),
+          findsNothing,
+        );
+        expect(find.text('LS'), findsOneWidget);
+        // Plaintext http Personal avatar stays blocked!
+        expect(
+          find.byKey(const Key('post_author_avatar_local_personal_insecure_avatar')),
+          findsNothing,
+        );
+        expect(find.text('IP'), findsOneWidget);
+        // Valid public HTTPS Personal avatar renders safely via KijijiBlossomImage(allowPublicHttps: true)!
+        final Finder personalAvatarFinder = find.byKey(
+          const Key('post_author_avatar_local_personal_public_avatar'),
+        );
+        expect(personalAvatarFinder, findsOneWidget);
+        expect(
+          tester.widget<KijijiBlossomImage>(personalAvatarFinder).allowPublicHttps,
+          isTrue,
+        );
         expect(tester.takeException(), isNull);
       },
     );

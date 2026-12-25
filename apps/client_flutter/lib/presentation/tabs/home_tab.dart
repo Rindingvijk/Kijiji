@@ -39,6 +39,7 @@ class HomeTabBody extends StatefulWidget {
     this.onOpenBackupKit,
     this.onOpenDms,
     this.onOpenClassroomLesson,
+    this.onRefreshFiatRate,
   });
 
   final HomeSnapshot snapshot;
@@ -54,6 +55,7 @@ class HomeTabBody extends StatefulWidget {
   final VoidCallback? onOpenBackupKit;
   final VoidCallback? onOpenDms;
   final ValueChanged<String>? onOpenClassroomLesson;
+  final VoidCallback? onRefreshFiatRate;
 
   @override
   State<HomeTabBody> createState() => _HomeTabBodyState();
@@ -754,17 +756,29 @@ class _HomeTabBodyState extends State<HomeTabBody> {
       ],
     );
 
-    return BorderlessCard(
-      key: const Key('home_rate_bento_card'),
-      padding: isHalfWidth
-          ? EdgeInsets.all(isNarrow ? 11 : 13)
-          : const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+    final EdgeInsets cardPadding = isHalfWidth
+        ? EdgeInsets.all(isNarrow ? 11 : 13)
+        : const EdgeInsets.symmetric(horizontal: 14, vertical: 12);
+    final Widget paddedContent = Padding(
+      padding: cardPadding,
       child: isHalfWidth
           ? ConstrainedBox(
               constraints: const BoxConstraints(minHeight: 148),
               child: rateColumn,
             )
           : rateColumn,
+    );
+
+    return BorderlessCard(
+      key: const Key('home_rate_bento_card'),
+      padding: EdgeInsets.zero,
+      child: widget.onRefreshFiatRate != null
+          ? InkWell(
+              onTap: widget.onRefreshFiatRate,
+              borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+              child: paddedContent,
+            )
+          : paddedContent,
     );
   }
 

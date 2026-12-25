@@ -23,9 +23,9 @@ pub use workshop_settings::{
 pub use network::{
     FetchBlossomImageResponseDto, FlushOutboxResponseDto, HandlePutWireResponse,
     JoinCommunityLiveResponseDto, LiveNetworkTransport, MapBoundingBoxWire, MapMerchantPinWire,
-    MapMerchantsWireResponse, Nip11PreviewResponseDto, PublicBtcFiatRateQuote, RedactedInviteCode,
-    SyncActiveCommunityResponseDto, SyncConnectivity, SyncStatusDto,
-    UploadBlossomImageResponseDto,
+    MapMerchantsWireResponse, MemberSelfProfileWireResult, Nip11PreviewResponseDto,
+    PublicBtcFiatRateQuote, RedactedInviteCode, SyncActiveCommunityResponseDto, SyncConnectivity,
+    SyncStatusDto, UploadBlossomImageResponseDto,
 };
 use adapter_admission::AdmissionAdapter;
 use adapter_blossom_security::strip_image_metadata_strict;
@@ -108,9 +108,9 @@ use k256::schnorr::SigningKey;
 #[cfg(feature = "live-network")]
 use network::RustlsLiveNetworkTransport;
 use network::{
-    purge_private_media_b1_and_staging, read_bounded_staged_file, validate_staged_file_path,
-    write_cached_media_atomic, DisabledLiveNetworkTransport, Nip42SignerFn,
-    StagingFileCleanupGuard,
+    build_profile_hydration_relay_list, purge_private_media_b1_and_staging,
+    read_bounded_staged_file, validate_staged_file_path, write_cached_media_atomic,
+    DisabledLiveNetworkTransport, Nip42SignerFn, StagingFileCleanupGuard,
 };
 use outbox::{
     compute_clamped_next_cursor, is_readable_public_international_note,
@@ -806,6 +806,10 @@ pub enum RuntimeCommand {
         #[serde(default)]
         banner_url: Option<String>,
         #[serde(default)]
+        public_picture_url: Option<String>,
+        #[serde(default)]
+        public_banner_url: Option<String>,
+        #[serde(default)]
         clear_picture: bool,
         #[serde(default)]
         clear_banner: bool,
@@ -1132,6 +1136,21 @@ pub enum RuntimeCommand {
     /// to disk, never logged, unconditionally zeroized on lock/wipe/reset/drop — `H1`).
     ConfigureSparkApiKey {
         api_key: RedactedSecretString,
+    },
+    /// Fetches the caller's own newest BIP-340-verified public `kind:0` profile from configured public
+    /// relays + `wss://purplepag.es`, hydrating metadata + preserved extra JSON fields + external `lud16`
+    /// as `ActiveByoOverride` without forcing a Kijiji handle (`A1`, `0` new C-ABI exports!).
+    HydrateOwnProfileFromPublicRelays,
+    /// Toggles per-user dual-scope public `kind:0` profile syncing (`A1`, default `true` on Personal;
+    /// Shop always stays strictly `LocalCommunity`, `0` new C-ABI exports!).
+    SetSyncProfileToPublicNostr {
+        enabled: bool,
+    },
+    /// Queries the caller's own profile metadata for `slot`, including `sync_profile_to_public_nostr`
+    /// (always `false` when `slot == ProfileSlot::Shop`, `0` new C-ABI exports!).
+    QueryOwnProfile {
+        #[serde(default)]
+        slot: ProfileSlot,
     },
     LockAndWipeSession,
 }
@@ -1716,6 +1735,17 @@ impl fmt::Debug for RuntimeCommand {
                 .debug_struct("ConfigureSparkApiKey")
                 .field("api_key", &"<REDACTED_SECRET>")
                 .finish(),
+            Self::HydrateOwnProfileFromPublicRelays => {
+                f.write_str("HydrateOwnProfileFromPublicRelays")
+            }
+            Self::SetSyncProfileToPublicNostr { enabled } => f
+                .debug_struct("SetSyncProfileToPublicNostr")
+                .field("enabled", enabled)
+                .finish(),
+            Self::QueryOwnProfile { slot } => f
+                .debug_struct("QueryOwnProfile")
+                .field("slot", slot)
+                .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
     }
@@ -1950,13 +1980,209 @@ impl SyncedProfileRecord {
     }
 }
 
-#[derive(Default)]
+const MAX_PRESERVED_PUBLIC_EXTRA_KEYS: usize = 16;
+const MAX_PRESERVED_PUBLIC_EXTRA_BYTES: usize = 4 * 1024;
+const MAX_PRESERVED_PUBLIC_EXTRA_DEPTH: usize = 3;
+const MAX_PRESERVED_PUBLIC_EXTRA_STR_CHARS: usize = 512;
+
+const fn default_sync_profile_to_public_nostr() -> bool {
+    true
+}
+
 struct VolatileProfileStore {
     by_slot: BTreeMap<ProfileSlot, (NostrProfileMetadata, Option<NostrEventEnvelope>)>,
     synced_by_pubkey: BTreeMap<String, SyncedProfileRecord>,
     /// Strictly isolated `PublicInternational` `kind:0` profile cache (capped at `256` entries,
     /// NEVER writes into `LocalCommunity` `synced_by_pubkey` or own `by_slot`, `SEC-B1-02`).
     international_profiles: HashMap<String, SyncedProfileRecord>,
+    /// Human Decision `A1`: dual-scope Personal `kind:0` public sync toggle (default `true`;
+    /// Shop profiles NEVER sync to `PublicInternational`).
+    sync_profile_to_public_nostr: bool,
+    /// Bounded unknown benign JSON fields hydrated from the user's existing public `kind:0`
+    /// (`<= 16` keys / `<= 4 KiB`), merged back on public `kind:0` publishes so Primal/Damus fields
+    /// are never erased.
+    preserved_public_extra_json: BTreeMap<String, serde_json::Value>,
+    /// Separate `PublicInternational` avatar URL for `ProfileSlot::Personal` (`CR-SD-B01` Option 1 Dual-Upload).
+    public_picture: Option<String>,
+    /// Separate `PublicInternational` banner URL for `ProfileSlot::Personal` (`CR-SD-B01` Option 1 Dual-Upload).
+    public_banner: Option<String>,
+}
+
+impl Default for VolatileProfileStore {
+    fn default() -> Self {
+        Self {
+            by_slot: BTreeMap::new(),
+            synced_by_pubkey: BTreeMap::new(),
+            international_profiles: HashMap::new(),
+            sync_profile_to_public_nostr: default_sync_profile_to_public_nostr(),
+            preserved_public_extra_json: BTreeMap::new(),
+            public_picture: None,
+            public_banner: None,
+        }
+    }
+}
+
+fn is_managed_or_local_kind0_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "name"
+            | "display_name"
+            | "displayname"
+            | "about"
+            | "picture"
+            | "banner"
+            | "website"
+            | "lud16"
+            | "nip05"
+            | "neighborhood_label"
+            | "linked_shop_pubkey"
+            | "linked_owner_pubkey"
+            | "kijiji_slot"
+            | "is_shop_profile"
+            | "role_badge"
+    )
+}
+
+fn contains_private_origin_or_host(
+    raw: &str,
+    private_hosts: &[String],
+    private_origins: &[String],
+) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if private_origins.iter().any(|origin| {
+        let norm = origin.trim_end_matches('/').to_ascii_lowercase();
+        !norm.is_empty() && lower.contains(&norm)
+    }) {
+        return true;
+    }
+    private_hosts
+        .iter()
+        .any(|host| !host.is_empty() && lower.contains(host.as_str()))
+}
+
+fn is_safe_preserved_public_extra_str(
+    s: &str,
+    private_hosts: &[String],
+    private_origins: &[String],
+    trace_id: &str,
+) -> bool {
+    if s.chars().count() > MAX_PRESERVED_PUBLIC_EXTRA_STR_CHARS
+        || has_forbidden_control_or_bidi(s, true)
+        || reject_raw_html_or_script(s, trace_id).is_err()
+    {
+        return false;
+    }
+    let lower = s.trim().to_ascii_lowercase();
+    if contains_gps_pattern(&lower)
+        || lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("file:")
+        || lower.starts_with("http://")
+        || lower.starts_with("ws://")
+    {
+        return false;
+    }
+    !contains_private_origin_or_host(s, private_hosts, private_origins)
+}
+
+fn is_safe_preserved_public_extra_value(
+    val: &serde_json::Value,
+    private_hosts: &[String],
+    private_origins: &[String],
+    depth: usize,
+    trace_id: &str,
+) -> bool {
+    if depth > MAX_PRESERVED_PUBLIC_EXTRA_DEPTH {
+        return false;
+    }
+    match val {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => true,
+        serde_json::Value::String(s) => {
+            is_safe_preserved_public_extra_str(s, private_hosts, private_origins, trace_id)
+        }
+        serde_json::Value::Array(arr) => {
+            arr.len() <= MAX_PRESERVED_PUBLIC_EXTRA_KEYS
+                && arr.iter().all(|item| {
+                    is_safe_preserved_public_extra_value(
+                        item,
+                        private_hosts,
+                        private_origins,
+                        depth + 1,
+                        trace_id,
+                    )
+                })
+        }
+        serde_json::Value::Object(map) => {
+            map.len() <= MAX_PRESERVED_PUBLIC_EXTRA_KEYS
+                && map.iter().all(|(k, v)| {
+                    !k.is_empty()
+                        && k.len() <= 64
+                        && !has_forbidden_control_or_bidi(k, false)
+                        && reject_raw_html_or_script(k, trace_id).is_ok()
+                        && !contains_private_origin_or_host(k, private_hosts, private_origins)
+                        && is_safe_preserved_public_extra_value(
+                            v,
+                            private_hosts,
+                            private_origins,
+                            depth + 1,
+                            trace_id,
+                        )
+                })
+        }
+    }
+}
+
+fn sanitize_preserved_public_extra_map<'a, I>(
+    entries: I,
+    private_hosts: &[String],
+    private_origins: &[String],
+    trace_id: &str,
+) -> BTreeMap<String, serde_json::Value>
+where
+    I: IntoIterator<Item = (&'a String, &'a serde_json::Value)>,
+{
+    let mut out = BTreeMap::new();
+    for (k, v) in entries {
+        if out.len() >= MAX_PRESERVED_PUBLIC_EXTRA_KEYS {
+            break;
+        }
+        if k.is_empty()
+            || k.len() > 64
+            || is_managed_or_local_kind0_key(k)
+            || has_forbidden_control_or_bidi(k, false)
+            || reject_raw_html_or_script(k, trace_id).is_err()
+            || contains_private_origin_or_host(k, private_hosts, private_origins)
+            || !is_safe_preserved_public_extra_value(v, private_hosts, private_origins, 0, trace_id)
+        {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+        let within_bytes = serde_json::to_vec(&out)
+            .map(|bytes| bytes.len() <= MAX_PRESERVED_PUBLIC_EXTRA_BYTES)
+            .unwrap_or(false);
+        if !within_bytes {
+            out.remove(k);
+        }
+    }
+    out
+}
+
+fn lud16_collides_with_private(
+    addr: &str,
+    private_hosts: &[String],
+    private_origins: &[String],
+) -> bool {
+    if contains_private_origin_or_host(addr, private_hosts, private_origins) {
+        return true;
+    }
+    if let Some((_, domain)) = addr.split_once('@') {
+        let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if private_hosts.iter().any(|ph| ph == &norm) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extracts canonical lowercase host from a `wss://` or `https://` origin string.
@@ -2139,6 +2365,16 @@ struct PersistedCommunitiesState {
 #[serde(deny_unknown_fields)]
 struct PersistedProfilesState {
     by_slot: BTreeMap<ProfileSlot, (NostrProfileMetadata, Option<NostrEventEnvelope>)>,
+    #[serde(default = "default_sync_profile_to_public_nostr")]
+    sync_profile_to_public_nostr: bool,
+    #[serde(default)]
+    preserved_public_extra_json: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    personal_byo_lud16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_picture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_banner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -3291,7 +3527,7 @@ impl AppRuntime {
                 Some(existing) => {
                     ev.created_at > existing.updated_at_unix
                         || (ev.created_at == existing.updated_at_unix
-                            && ev.id > existing.event_id)
+                            && ev.id < existing.event_id)
                 }
                 None => true,
             };
@@ -3523,8 +3759,8 @@ impl AppRuntime {
                             display_name
                         },
                         about,
-                        picture,
-                        banner,
+                        picture: picture.or(prev_meta.picture),
+                        banner: banner.or(prev_meta.banner),
                         lud16: lud16.or(prev_meta.lud16),
                         nip05: nip05.or(prev_meta.nip05),
                         website: website.or(prev_meta.website),
@@ -4253,12 +4489,22 @@ impl AppRuntime {
         if !self.is_native_storage_configured() {
             return Ok(());
         }
+        let personal_byo_lud16 = self
+            .wallet_for_slot(ProfileSlot::Personal)
+            .bound_address(ProfileSlot::Personal)
+            .filter(|rec| rec.state == LightningAddressState::ActiveByoOverride)
+            .map(|rec| rec.lud16);
         let persisted = {
             let guard = self.profiles.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
             PersistedProfilesState {
                 by_slot: guard.by_slot.clone(),
+                sync_profile_to_public_nostr: guard.sync_profile_to_public_nostr,
+                preserved_public_extra_json: guard.preserved_public_extra_json.clone(),
+                personal_byo_lud16,
+                public_picture: guard.public_picture.clone(),
+                public_banner: guard.public_banner.clone(),
             }
         };
         let bytes = serde_json::to_vec(&persisted).map_err(|_| {
@@ -4705,10 +4951,52 @@ impl AppRuntime {
         }
 
         if let Some(prof_state) = hydrated_profiles {
-            let mut p_guard = self.profiles.lock().map_err(|_| {
-                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-            })?;
-            p_guard.by_slot = prof_state.by_slot;
+            let priv_origins = self.known_private_origins_snapshot();
+            let priv_hosts = self.known_private_hosts_snapshot();
+            let clean_extra = sanitize_preserved_public_extra_map(
+                &prof_state.preserved_public_extra_json,
+                &priv_hosts,
+                &priv_origins,
+                trace_id,
+            );
+            let clean_public_picture = prof_state
+                .public_picture
+                .as_deref()
+                .and_then(|u| validate_international_profile_media_url(u, &priv_hosts, trace_id));
+            let clean_public_banner = prof_state
+                .public_banner
+                .as_deref()
+                .and_then(|u| validate_international_profile_media_url(u, &priv_hosts, trace_id));
+            {
+                let mut p_guard = self.profiles.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                p_guard.by_slot = prof_state.by_slot;
+                p_guard.sync_profile_to_public_nostr = prof_state.sync_profile_to_public_nostr;
+                p_guard.preserved_public_extra_json = clean_extra;
+                p_guard.public_picture = clean_public_picture;
+                p_guard.public_banner = clean_public_banner;
+            }
+            if let Some(byo_lud16) = prof_state
+                .personal_byo_lud16
+                .as_deref()
+                .and_then(|raw| validate_lud16_format(raw, trace_id).ok())
+            {
+                let has_spark_bound = self
+                    .wallet_for_slot(ProfileSlot::Personal)
+                    .bound_address(ProfileSlot::Personal)
+                    .is_some_and(|rec| rec.state == LightningAddressState::ActiveSparkBound);
+                if !has_spark_bound {
+                    let now = self.security.now_unix().max(1);
+                    let _ = self.wallet_for_slot(ProfileSlot::Personal).set_byo_lightning_address(
+                        ProfileSlot::Personal,
+                        &byo_lud16,
+                        WalletBackupState::Active,
+                        now,
+                        trace_id,
+                    );
+                }
+            }
         }
 
         if let Some(ob_state) = hydrated_outbox {
@@ -5279,6 +5567,16 @@ impl AppRuntime {
             pk.zeroize();
             rec.zeroize_fields();
         }
+        p_guard.preserved_public_extra_json.clear();
+        p_guard.sync_profile_to_public_nostr = default_sync_profile_to_public_nostr();
+        if let Some(ref mut v) = p_guard.public_picture {
+            v.zeroize();
+        }
+        p_guard.public_picture = None;
+        if let Some(ref mut v) = p_guard.public_banner {
+            v.zeroize();
+        }
+        p_guard.public_banner = None;
         self.wipe_private_dms_only();
         let mut comm_guard = self
             .communities
@@ -6261,12 +6559,33 @@ impl AppRuntime {
         };
 
         let bound = self.wallet_for_slot(slot).bound_address(slot);
-        let (stored_meta, signed_event) = self
-            .profiles
-            .lock()
-            .ok()
-            .and_then(|g| g.by_slot.get(&slot).cloned())
-            .unwrap_or_default();
+        let (stored_meta, signed_event, sync_profile_to_public_nostr, public_picture, public_banner) =
+            self.profiles
+                .lock()
+                .ok()
+                .map(|g| {
+                    let (m, ev) = g.by_slot.get(&slot).cloned().unwrap_or_default();
+                    let sync_pub = if slot == ProfileSlot::Shop {
+                        false
+                    } else {
+                        g.sync_profile_to_public_nostr
+                    };
+                    let (pp, pb) = if slot == ProfileSlot::Personal {
+                        (g.public_picture.clone(), g.public_banner.clone())
+                    } else {
+                        (None, None)
+                    };
+                    (m, ev, sync_pub, pp, pb)
+                })
+                .unwrap_or_else(|| {
+                    (
+                        NostrProfileMetadata::default(),
+                        None,
+                        slot != ProfileSlot::Shop && default_sync_profile_to_public_nostr(),
+                        None,
+                        None,
+                    )
+                });
 
         let (
             handle,
@@ -6345,8 +6664,16 @@ impl AppRuntime {
             metadata.display_name.clone()
         };
         let about = metadata.about.clone();
-        let picture_url = metadata.picture.clone();
-        let banner_url = metadata.banner.clone();
+        let picture_url = if slot == ProfileSlot::Personal {
+            metadata.picture.clone().or(public_picture)
+        } else {
+            metadata.picture.clone()
+        };
+        let banner_url = if slot == ProfileSlot::Personal {
+            metadata.banner.clone().or(public_banner)
+        } else {
+            metadata.banner.clone()
+        };
         let website = metadata.website.clone();
         let neighborhood_label = metadata.neighborhood_label.clone();
         let nip05 = metadata.nip05.clone();
@@ -6383,6 +6710,7 @@ impl AppRuntime {
             community_alias_lud16,
             active_address_source,
             fallback_notice,
+            sync_profile_to_public_nostr,
         }
     }
 
@@ -7080,6 +7408,8 @@ impl AppRuntime {
                 mut about,
                 mut picture_url,
                 mut banner_url,
+                mut public_picture_url,
+                mut public_banner_url,
                 clear_picture,
                 clear_banner,
                 mut website,
@@ -7093,6 +7423,8 @@ impl AppRuntime {
                     &about,
                     picture_url.as_deref(),
                     banner_url.as_deref(),
+                    public_picture_url.as_deref(),
+                    public_banner_url.as_deref(),
                     clear_picture,
                     clear_banner,
                     website.as_deref(),
@@ -7107,6 +7439,12 @@ impl AppRuntime {
                     v.zeroize();
                 }
                 if let Some(ref mut v) = banner_url {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = public_picture_url {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = public_banner_url {
                     v.zeroize();
                 }
                 if let Some(ref mut v) = website {
@@ -7593,6 +7931,15 @@ impl AppRuntime {
             RuntimeCommand::ConfigureSparkApiKey { api_key } => {
                 self.configure_spark_api_key_inner(&api_key, trace_id)
             }
+            RuntimeCommand::HydrateOwnProfileFromPublicRelays => {
+                self.hydrate_own_profile_from_public_relays_inner(trace_id)
+            }
+            RuntimeCommand::SetSyncProfileToPublicNostr { enabled } => {
+                self.set_sync_profile_to_public_nostr_inner(enabled, trace_id)
+            }
+            RuntimeCommand::QueryOwnProfile { slot } => {
+                self.query_own_profile_inner(slot, trace_id)
+            }
             RuntimeCommand::LockAndWipeSession => {
                 self.wipe_all_volatile_state();
                 Ok("session-wiped".to_string())
@@ -7683,15 +8030,160 @@ impl AppRuntime {
         Ok(Some(wire_resp))
     }
 
+    /// Builds and enqueues a strictly sanitized `PublicInternational` `kind:0` profile event for
+    /// `ProfileSlot::Personal` when `sync_profile_to_public_nostr == true` (`A1`, `NEG-01`):
+    /// - Starts from bounded `preserved_public_extra_json` (re-filtered against current private origins).
+    /// - Sets `name`, `display_name`, `about`, optional `website`, `lud16`, `nip05`, and includes
+    ///   `picture` / `banner` ONLY if `validate_international_profile_media_url` passes (strictly
+    ///   omitting private community Blossom URLs like `media.<host>`!).
+    /// - Strictly OMITS `neighborhood_label`, `linked_shop_pubkey`, `linked_owner_pubkey`, and OMITS
+    ///   the NIP-70 `["-"]` tag!
+    /// - Signs through Tier-1 `sign_and_validate_egress_event_for_slot` so `scope_firewall` enforces
+    ///   ZERO private-origin leakage before enqueuing to every configured Public International relay.
+    fn enqueue_public_kind0_for_personal_if_enabled(
+        &self,
+        meta: &NostrProfileMetadata,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        let (sync_enabled, stored_extra, stored_public_picture, stored_public_banner) = {
+            let p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (
+                p_guard.sync_profile_to_public_nostr,
+                p_guard.preserved_public_extra_json.clone(),
+                p_guard.public_picture.clone(),
+                p_guard.public_banner.clone(),
+            )
+        };
+        if !sync_enabled {
+            return Ok(());
+        }
+        let configured_pub_relays = self.query_public_relays();
+        if configured_pub_relays.is_empty() {
+            return Ok(());
+        }
+        let known_priv = self.known_private_origins_snapshot();
+        let known_priv_hosts = self.known_private_hosts_snapshot();
+        let priv_refs: Vec<&str> = known_priv.iter().map(String::as_str).collect();
+        let Ok(clean_pub_relays) =
+            validate_public_relay_list(&configured_pub_relays, &priv_refs, trace_id)
+        else {
+            return Ok(());
+        };
+        if clean_pub_relays.is_empty() {
+            return Ok(());
+        }
+
+        let clean_extra = sanitize_preserved_public_extra_map(
+            &stored_extra,
+            &known_priv_hosts,
+            &known_priv,
+            trace_id,
+        );
+        let mut obj = serde_json::Map::new();
+        for (k, v) in clean_extra {
+            obj.insert(k, v);
+        }
+        obj.insert(
+            "name".to_string(),
+            serde_json::Value::String(meta.name.clone()),
+        );
+        obj.insert(
+            "display_name".to_string(),
+            serde_json::Value::String(meta.display_name.clone()),
+        );
+        obj.insert(
+            "about".to_string(),
+            serde_json::Value::String(meta.about.clone()),
+        );
+        if let Some(clean_pic) = stored_public_picture
+            .as_deref()
+            .and_then(|u| validate_international_profile_media_url(u, &known_priv_hosts, trace_id))
+            .or_else(|| {
+                meta.picture.as_deref().and_then(|u| {
+                    validate_international_profile_media_url(u, &known_priv_hosts, trace_id)
+                })
+            })
+        {
+            obj.insert("picture".to_string(), serde_json::Value::String(clean_pic));
+        }
+        if let Some(clean_ban) = stored_public_banner
+            .as_deref()
+            .and_then(|u| validate_international_profile_media_url(u, &known_priv_hosts, trace_id))
+            .or_else(|| {
+                meta.banner.as_deref().and_then(|u| {
+                    validate_international_profile_media_url(u, &known_priv_hosts, trace_id)
+                })
+            })
+        {
+            obj.insert("banner".to_string(), serde_json::Value::String(clean_ban));
+        }
+        if let Some(clean_site) = meta
+            .website
+            .as_deref()
+            .and_then(|u| validate_international_profile_media_url(u, &known_priv_hosts, trace_id))
+        {
+            obj.insert("website".to_string(), serde_json::Value::String(clean_site));
+        }
+        if let Some(clean_lud16) = meta
+            .lud16
+            .as_deref()
+            .and_then(|a| validate_lud16_format(a, trace_id).ok())
+            .filter(|a| !lud16_collides_with_private(a, &known_priv_hosts, &known_priv))
+        {
+            obj.insert("lud16".to_string(), serde_json::Value::String(clean_lud16));
+        }
+        if let Some(clean_nip05) = meta
+            .nip05
+            .as_deref()
+            .and_then(|a| validate_lud16_format(a, trace_id).ok())
+            .filter(|a| !lud16_collides_with_private(a, &known_priv_hosts, &known_priv))
+        {
+            obj.insert("nip05".to_string(), serde_json::Value::String(clean_nip05));
+        }
+
+        let public_json = serde_json::to_string(&serde_json::Value::Object(obj)).map_err(|_| {
+            DomainError::new(ErrorCode::ProfileMetadataInvalid, "app-runtime", trace_id)
+        })?;
+
+        let Ok(pub_envelope) = self.security.sign_and_validate_egress_event_for_slot(
+            ProfileSlot::Personal,
+            RelayScope::PublicInternational,
+            RelayScope::PublicInternational,
+            &priv_refs,
+            0,
+            vec![],
+            public_json,
+            self.entropy.as_ref(),
+            trace_id,
+        ) else {
+            // Fail-closed NEG-01: if bio/text references a private community origin, transmit ZERO
+            // public frames while leaving the local community save unaffected.
+            return Ok(());
+        };
+
+        for pub_url in clean_pub_relays {
+            let _ = self.enqueue_signed_event_to_outbox(
+                RelayScope::PublicInternational,
+                &pub_url,
+                pub_envelope.clone(),
+                trace_id,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Enqueues an updated signed `kind:0` profile metadata event carrying the newly active `lud16` /
-    /// `nip05` so peers on the active community relay immediately see the new Lightning Address.
+    /// `nip05` so peers on the active community relay (and configured Public International relays when
+    /// `slot == ProfileSlot::Personal && sync_profile_to_public_nostr == true`) immediately see updates.
     fn enqueue_updated_kind0_for_slot(
         &self,
         slot: ProfileSlot,
         active_comm: &CommunityStateDto,
         trace_id: &str,
     ) -> Result<(), DomainError> {
-        if active_comm.relay_url.is_empty() {
+        if slot == ProfileSlot::Shop && active_comm.relay_url.is_empty() {
             return Ok(());
         }
         let caller_pk = self.security.loaded_slot_vault_pubkey(slot, trace_id)?;
@@ -7704,7 +8196,9 @@ impl AppRuntime {
             .map(|(m, _)| m.clone())
             .unwrap_or_default();
 
-        if meta.name.trim().is_empty() {
+        if meta.name.trim().is_empty()
+            || normalize_and_validate_handle(&meta.name, trace_id).is_err()
+        {
             meta.name = format!("member_{}", &caller_pk[..8]);
         }
         if meta.display_name.trim().is_empty() {
@@ -7719,12 +8213,22 @@ impl AppRuntime {
             .flatten();
         let keep_compatible = |existing: Option<String>| -> Option<String> {
             let url = existing?;
-            match active_blossom_host.as_deref() {
-                Some(blossom_host) => validate_public_https_url(&url, trace_id)
+            if slot == ProfileSlot::Shop {
+                match active_blossom_host.as_deref() {
+                    Some(blossom_host) => validate_public_https_url(&url, trace_id)
+                        .ok()
+                        .filter(|(h, _)| h == blossom_host)
+                        .map(|(_, clean)| clean),
+                    None => validate_public_https_url(&url, trace_id)
+                        .ok()
+                        .map(|(_, clean)| clean),
+                }
+            } else {
+                // Decision A1/A2: Personal profiles preserve valid public HTTPS URLs
+                // (community Blossom, blossom.primal.net, or imported Primal/Damus URLs).
+                validate_public_https_url(&url, trace_id)
                     .ok()
-                    .filter(|(h, _)| h == blossom_host)
-                    .map(|_| url),
-                None => Some(url),
+                    .map(|(_, clean)| clean)
             }
         };
         meta.picture = keep_compatible(meta.picture);
@@ -7735,68 +8239,74 @@ impl AppRuntime {
             meta.linked_shop_pubkey = None;
         }
 
-        validate_profile_metadata(
-            &meta,
-            RelayScope::LocalCommunity,
-            (!active_comm.blossom_url.is_empty()).then_some(active_comm.blossom_url.as_str()),
-            trace_id,
-        )?;
+        let blossom_pin = if slot == ProfileSlot::Shop && !active_comm.blossom_url.is_empty() {
+            Some(active_comm.blossom_url.as_str())
+        } else {
+            None
+        };
+        validate_profile_metadata(&meta, RelayScope::LocalCommunity, blossom_pin, trace_id)?;
 
-        let mut content_val = serde_json::to_value(&meta).map_err(|_| {
-            DomainError::new(ErrorCode::ProfileMetadataInvalid, "app-runtime", trace_id)
-        })?;
-        let mut tags = vec![vec!["-".to_string()]];
-        if slot == ProfileSlot::Shop {
-            tags.push(vec!["kijiji_slot".to_string(), "shop".to_string()]);
-            if let Some(obj) = content_val.as_object_mut() {
-                obj.insert(
-                    "kijiji_slot".to_string(),
-                    serde_json::Value::String("shop".to_string()),
-                );
-                obj.insert("is_shop_profile".to_string(), serde_json::Value::Bool(true));
-                if !obj.contains_key("linked_owner_pubkey") {
-                    if let Ok(owner_pk) = self.security.loaded_vault_pubkey(trace_id) {
-                        if owner_pk != caller_pk {
-                            obj.insert(
-                                "linked_owner_pubkey".to_string(),
-                                serde_json::Value::String(owner_pk),
-                            );
+        if !active_comm.relay_url.is_empty() {
+            let mut content_val = serde_json::to_value(&meta).map_err(|_| {
+                DomainError::new(ErrorCode::ProfileMetadataInvalid, "app-runtime", trace_id)
+            })?;
+            let mut tags = vec![vec!["-".to_string()]];
+            if slot == ProfileSlot::Shop {
+                tags.push(vec!["kijiji_slot".to_string(), "shop".to_string()]);
+                if let Some(obj) = content_val.as_object_mut() {
+                    obj.insert(
+                        "kijiji_slot".to_string(),
+                        serde_json::Value::String("shop".to_string()),
+                    );
+                    obj.insert("is_shop_profile".to_string(), serde_json::Value::Bool(true));
+                    if !obj.contains_key("linked_owner_pubkey") {
+                        if let Ok(owner_pk) = self.security.loaded_vault_pubkey(trace_id) {
+                            if owner_pk != caller_pk {
+                                obj.insert(
+                                    "linked_owner_pubkey".to_string(),
+                                    serde_json::Value::String(owner_pk),
+                                );
+                            }
                         }
                     }
                 }
             }
-        }
-        let content_json = serde_json::to_string(&content_val).map_err(|_| {
-            DomainError::new(ErrorCode::ProfileMetadataInvalid, "app-runtime", trace_id)
-        })?;
-        let envelope = self.security.sign_and_validate_egress_event_for_slot(
-            slot,
-            RelayScope::LocalCommunity,
-            RelayScope::LocalCommunity,
-            &[],
-            0,
-            tags,
-            content_json,
-            self.entropy.as_ref(),
-            trace_id,
-        )?;
-
-        {
-            let mut p_guard = self.profiles.lock().map_err(|_| {
-                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            let content_json = serde_json::to_string(&content_val).map_err(|_| {
+                DomainError::new(ErrorCode::ProfileMetadataInvalid, "app-runtime", trace_id)
             })?;
-            p_guard
-                .by_slot
-                .insert(slot, (meta, Some(envelope.clone())));
+            let envelope = self.security.sign_and_validate_egress_event_for_slot(
+                slot,
+                RelayScope::LocalCommunity,
+                RelayScope::LocalCommunity,
+                &[],
+                0,
+                tags,
+                content_json,
+                self.entropy.as_ref(),
+                trace_id,
+            )?;
+
+            {
+                let mut p_guard = self.profiles.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                p_guard
+                    .by_slot
+                    .insert(slot, (meta.clone(), Some(envelope.clone())));
+            }
+            let _ = self.enqueue_signed_event_to_outbox(
+                RelayScope::LocalCommunity,
+                &active_comm.relay_url,
+                envelope.clone(),
+                trace_id,
+            )?;
+            self.record_and_persist_local_event_cache(&envelope, trace_id)?;
+            self.persist_profiles_state_if_configured(trace_id)?;
         }
-        let _ = self.enqueue_signed_event_to_outbox(
-            RelayScope::LocalCommunity,
-            &active_comm.relay_url,
-            envelope.clone(),
-            trace_id,
-        )?;
-        self.record_and_persist_local_event_cache(&envelope, trace_id)?;
-        self.persist_profiles_state_if_configured(trace_id)?;
+
+        if slot == ProfileSlot::Personal {
+            self.enqueue_public_kind0_for_personal_if_enabled(&meta, trace_id)?;
+        }
         Ok(())
     }
 
@@ -8011,6 +8521,7 @@ impl AppRuntime {
             let entry = p_guard.by_slot.entry(slot).or_default();
             entry.0.lud16 = Some(rec.lud16.clone());
         }
+        self.persist_profiles_state_if_configured(trace_id)?;
 
         let payload = serde_json::json!({
             "slot": rec.slot,
@@ -8082,6 +8593,7 @@ impl AppRuntime {
             entry.0.lud16 = lud16_opt.clone();
             entry.0.nip05 = lud16_opt.clone();
         }
+        self.persist_profiles_state_if_configured(trace_id)?;
 
         let payload = serde_json::json!({
             "slot": rec.slot,
@@ -8667,6 +9179,8 @@ impl AppRuntime {
         about: &str,
         picture_url: Option<&str>,
         banner_url: Option<&str>,
+        public_picture_url: Option<&str>,
+        public_banner_url: Option<&str>,
         clear_picture: bool,
         clear_banner: bool,
         website: Option<&str>,
@@ -8682,27 +9196,77 @@ impl AppRuntime {
             .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
             .active();
 
-        // C3 #2/#5: Preserve existing profile `picture` / `banner` on Name/Bio saves unless
-        // explicitly replaced with a new URL or explicitly cleared via `clear_picture`/`clear_banner`!
-        let (existing_picture, existing_banner) = self
-            .profiles
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .by_slot
-            .get(&slot)
-            .map(|(m, _)| (m.picture.clone(), m.banner.clone()))
-            .unwrap_or((None, None));
+        // Shop slot stays strictly LocalCommunity — reject public_picture_url/public_banner_url fail-closed
+        if slot == ProfileSlot::Shop
+            && (public_picture_url.is_some_and(|s| !s.trim().is_empty())
+                || public_banner_url.is_some_and(|s| !s.trim().is_empty()))
+        {
+            return Err(DomainError::new(
+                ErrorCode::RelayScopeLeakBlocked,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail(
+                "Shop profile stays strictly LocalCommunity and forbids public_picture_url / public_banner_url",
+            ));
+        }
+
+        // C3 #2/#5 + Decision A1/A2 + CR-SD-B01 Dual-Upload: Preserve existing profile `picture` / `banner` / `nip05`
+        // AND separate Personal `public_picture` / `public_banner` on Name/Bio saves unless replaced or cleared!
+        let (
+            existing_picture,
+            existing_banner,
+            existing_nip05,
+            existing_name,
+            existing_public_picture,
+            existing_public_banner,
+        ) = {
+            let p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let (pic, ban, nip, nm) = p_guard
+                .by_slot
+                .get(&slot)
+                .map(|(m, _)| {
+                    (
+                        m.picture.clone(),
+                        m.banner.clone(),
+                        m.nip05.clone(),
+                        m.name.clone(),
+                    )
+                })
+                .unwrap_or((None, None, None, String::new()));
+            (
+                pic,
+                ban,
+                nip,
+                nm,
+                p_guard.public_picture.clone(),
+                p_guard.public_banner.clone(),
+            )
+        };
+        let known_priv_hosts = self.known_private_hosts_snapshot();
         let active_blossom_host = (!active_comm.blossom_url.is_empty())
             .then(|| validate_public_https_url(&active_comm.blossom_url, trace_id).ok().map(|(h, _)| h))
             .flatten();
         let preserve_if_compatible = |existing: Option<String>| -> Option<String> {
             let url = existing?;
-            match active_blossom_host.as_deref() {
-                Some(blossom_host) => validate_public_https_url(&url, trace_id)
+            if slot == ProfileSlot::Shop {
+                match active_blossom_host.as_deref() {
+                    Some(blossom_host) => validate_public_https_url(&url, trace_id)
+                        .ok()
+                        .filter(|(h, _)| h == blossom_host)
+                        .map(|(_, clean)| clean),
+                    None => validate_public_https_url(&url, trace_id)
+                        .ok()
+                        .map(|(_, clean)| clean),
+                }
+            } else {
+                // Decision A1/A2: Allow preserving any valid public HTTPS picture/banner URL
+                // (community Blossom, blossom.primal.net, or imported Primal/Damus media)!
+                validate_public_https_url(&url, trace_id)
                     .ok()
-                    .filter(|(h, _)| h == blossom_host)
-                    .map(|_| url),
-                None => Some(url),
+                    .map(|(_, clean)| clean)
             }
         };
         let resolved_picture = if clear_picture {
@@ -8724,6 +9288,74 @@ impl AppRuntime {
                 .or_else(|| preserve_if_compatible(existing_banner))
         };
 
+        // CR-SD-B01 Option 1 Dual-Upload: resolve separate Personal `public_picture` / `public_banner`
+        let resolve_public_media_field = |explicit_public: Option<&str>,
+                                          explicit_local: Option<&str>,
+                                          existing_public: Option<String>,
+                                          cleared: bool,
+                                          field_name: &str|
+         -> Result<Option<String>, DomainError> {
+            if slot != ProfileSlot::Personal {
+                return Ok(None);
+            }
+            if cleared {
+                return Ok(None);
+            }
+            if let Some(raw_pub) = explicit_public.map(str::trim).filter(|s| !s.is_empty()) {
+                let (host_lower, clean_url) = validate_public_https_url(raw_pub, trace_id)
+                    .map_err(|_| {
+                        DomainError::new(
+                            ErrorCode::ProfileMetadataInvalid,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail(format!("{field_name} must be a valid public https:// URL"))
+                    })?;
+                let norm_host = host_lower.trim_end_matches('.');
+                if known_priv_hosts.iter().any(|ph| ph == norm_host) {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayScopeLeakBlocked,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail(format!(
+                        "{field_name} cannot reference a private community origin"
+                    )));
+                }
+                return Ok(Some(clean_url));
+            }
+            if let Some(raw_local) = explicit_local.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(clean_pub) =
+                    validate_international_profile_media_url(raw_local, &known_priv_hosts, trace_id)
+                {
+                    return Ok(Some(clean_pub));
+                }
+            }
+            Ok(existing_public.and_then(|u| {
+                validate_international_profile_media_url(&u, &known_priv_hosts, trace_id)
+            }))
+        };
+        let resolved_public_picture = resolve_public_media_field(
+            public_picture_url,
+            picture_url,
+            existing_public_picture,
+            clear_picture,
+            "public_picture_url",
+        )?;
+        let resolved_public_banner = resolve_public_media_field(
+            public_banner_url,
+            banner_url,
+            existing_public_banner,
+            clear_banner,
+            "public_banner_url",
+        )?;
+
+        let existing_valid_nip05 = existing_nip05
+            .as_deref()
+            .and_then(|n| validate_lud16_format(n, trace_id).ok());
+        let existing_valid_name = (!existing_name.trim().is_empty())
+            .then(|| normalize_and_validate_handle(&existing_name, trace_id).ok())
+            .flatten();
         let bound = self.wallet_for_slot(slot).bound_address(slot);
         let (name, lud16, nip05) = match bound {
             Some(rec) => {
@@ -8735,17 +9367,31 @@ impl AppRuntime {
                 let active_lud16 = if is_active { Some(rec.lud16.clone()) } else { None };
                 let active_nip05 = if rec.state == LightningAddressState::ActiveSparkBound {
                     Some(rec.lud16)
+                } else if rec.state == LightningAddressState::ActiveByoOverride {
+                    existing_valid_nip05
                 } else {
                     None
                 };
-                let resolved_name = if rec.handle.trim().is_empty() {
+                let resolved_name = if rec.state == LightningAddressState::ActiveByoOverride {
+                    existing_valid_name
+                        .or_else(|| {
+                            (!rec.handle.trim().is_empty())
+                                .then(|| normalize_and_validate_handle(&rec.handle, trace_id).ok())
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| format!("member_{}", &caller_pk[..8]))
+                } else if rec.handle.trim().is_empty() {
                     format!("member_{}", &caller_pk[..8])
                 } else {
                     rec.handle
                 };
                 (resolved_name, active_lud16, active_nip05)
             }
-            None => (format!("member_{}", &caller_pk[..8]), None, None),
+            None => (
+                existing_valid_name.unwrap_or_else(|| format!("member_{}", &caller_pk[..8])),
+                None,
+                existing_valid_nip05,
+            ),
         };
 
         let meta = NostrProfileMetadata {
@@ -8787,12 +9433,12 @@ impl AppRuntime {
             ));
         }
 
-        validate_profile_metadata(
-            &meta,
-            RelayScope::LocalCommunity,
-            (!active_comm.blossom_url.is_empty()).then_some(active_comm.blossom_url.as_str()),
-            trace_id,
-        )?;
+        let blossom_pin = if slot == ProfileSlot::Shop && !active_comm.blossom_url.is_empty() {
+            Some(active_comm.blossom_url.as_str())
+        } else {
+            None
+        };
+        validate_profile_metadata(&meta, RelayScope::LocalCommunity, blossom_pin, trace_id)?;
 
         let mut content_val = serde_json::to_value(&meta).map_err(|_| {
             DomainError::new(ErrorCode::ProfileMetadataInvalid, "app-runtime", trace_id)
@@ -8839,7 +9485,11 @@ impl AppRuntime {
             })?;
             p_guard
                 .by_slot
-                .insert(slot, (meta, Some(envelope.clone())));
+                .insert(slot, (meta.clone(), Some(envelope.clone())));
+            if slot == ProfileSlot::Personal {
+                p_guard.public_picture = resolved_public_picture;
+                p_guard.public_banner = resolved_public_banner;
+            }
         }
         if !active_comm.relay_url.is_empty() {
             let _ = self.enqueue_signed_event_to_outbox(
@@ -8850,9 +9500,317 @@ impl AppRuntime {
             )?;
             self.record_and_persist_local_event_cache(&envelope, trace_id)?;
         }
+        if slot == ProfileSlot::Personal {
+            self.enqueue_public_kind0_for_personal_if_enabled(&meta, trace_id)?;
+        }
         self.persist_profiles_state_if_configured(trace_id)?;
 
         serde_json::to_string(&envelope).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    /// Queries the caller's own newest verified public `kind:0` across configured public relays +
+    /// `wss://purplepag.es`, hydrating sanitized metadata, bounded preserved extra JSON fields, and
+    /// automatically binding any valid external `lud16` as `ActiveByoOverride` (never forcing a Kijiji handle!).
+    fn hydrate_own_profile_from_public_relays_inner(
+        &self,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+
+        let configured_pub = self.query_public_relays();
+        let known_priv = self.known_private_origins_snapshot();
+        let priv_hosts = self.known_private_hosts_snapshot();
+        let target_relays = build_profile_hydration_relay_list(&configured_pub, &known_priv, trace_id);
+
+        let not_hydrated_json = || {
+            serde_json::to_string(&serde_json::json!({
+                "hydrated": false,
+                "display_name": serde_json::Value::Null,
+                "about": serde_json::Value::Null,
+                "picture": serde_json::Value::Null,
+                "banner": serde_json::Value::Null,
+                "website": serde_json::Value::Null,
+                "lud16": serde_json::Value::Null,
+                "nip05": serde_json::Value::Null,
+                "applied_external_lud16": false,
+            }))
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+        };
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let pk_owned = caller_pk.clone();
+        let tid = trace_id.to_string();
+        let fetch_res = self.run_async(trace_id, async move {
+            net.fetch_public_profile_kind0(&target_relays, &pk_owned, cancel_rx, &tid)
+                .await
+        });
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        let ev = match fetch_res {
+            Ok(Some(ev)) => ev,
+            Ok(None) => return not_hydrated_json(),
+            Err(err) if err.code == ErrorCode::KeystoreUnavailable => return Err(err),
+            Err(_) => return not_hydrated_json(),
+        };
+
+        if ev.kind != 0
+            || ev.pubkey != caller_pk
+            || ev.content.len() > 64 * 1024
+            || verify_nostr_event_signature(&ev, trace_id).is_err()
+        {
+            return not_hydrated_json();
+        }
+
+        let Ok(serde_json::Value::Object(obj)) =
+            serde_json::from_str::<serde_json::Value>(&ev.content)
+        else {
+            return not_hydrated_json();
+        };
+
+        let clean_text = |raw: Option<&str>, max_chars: usize, allow_newline: bool| -> String {
+            let Some(s) = raw else {
+                return String::new();
+            };
+            let clean = sanitize_inbound_profile_text(s, max_chars, allow_newline, trace_id);
+            if clean.is_empty() || contains_gps_pattern(&clean.to_ascii_lowercase()) {
+                String::new()
+            } else {
+                clean
+            }
+        };
+
+        let raw_name = clean_text(
+            obj.get("name").and_then(serde_json::Value::as_str),
+            64,
+            false,
+        );
+        let raw_display_name = clean_text(
+            obj.get("display_name")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| obj.get("displayName").and_then(serde_json::Value::as_str)),
+            64,
+            false,
+        );
+        let hydrated_display_name = if !raw_display_name.is_empty() {
+            raw_display_name
+        } else {
+            raw_name.clone()
+        };
+        let hydrated_about = clean_text(
+            obj.get("about").and_then(serde_json::Value::as_str),
+            500,
+            true,
+        );
+        let hydrated_picture = obj
+            .get("picture")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|u| validate_international_profile_media_url(u, &priv_hosts, trace_id));
+        let hydrated_banner = obj
+            .get("banner")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|u| validate_international_profile_media_url(u, &priv_hosts, trace_id));
+        let hydrated_website = obj
+            .get("website")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|u| validate_international_profile_media_url(u, &priv_hosts, trace_id))
+            .filter(|u| u.len() <= 256);
+        let hydrated_nip05 = obj
+            .get("nip05")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| validate_lud16_format(s, trace_id).ok())
+            .filter(|addr| !lud16_collides_with_private(addr, &priv_hosts, &known_priv));
+        let hydrated_lud16 = obj
+            .get("lud16")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| validate_lud16_format(s, trace_id).ok())
+            .filter(|addr| !lud16_collides_with_private(addr, &priv_hosts, &known_priv));
+        let preserved_extra =
+            sanitize_preserved_public_extra_map(&obj, &priv_hosts, &known_priv, trace_id);
+
+        let bound_existing = self
+            .wallet_for_slot(ProfileSlot::Personal)
+            .bound_address(ProfileSlot::Personal);
+        let has_active_spark_bound = bound_existing
+            .as_ref()
+            .is_some_and(|r| r.state == LightningAddressState::ActiveSparkBound);
+
+        let mut applied_external_lud16 = false;
+        let effective_lud16 = if has_active_spark_bound {
+            bound_existing.as_ref().map(|r| r.lud16.clone())
+        } else if let Some(ref ext_lud16) = hydrated_lud16 {
+            let now = self.security.now_unix().max(1);
+            match self
+                .wallet_for_slot(ProfileSlot::Personal)
+                .set_byo_lightning_address(
+                    ProfileSlot::Personal,
+                    ext_lud16,
+                    WalletBackupState::Active,
+                    now,
+                    trace_id,
+                ) {
+                Ok(rec) => {
+                    applied_external_lud16 = true;
+                    Some(rec.lud16)
+                }
+                Err(_) => None,
+            }
+        } else {
+            bound_existing
+                .as_ref()
+                .filter(|r| r.state == LightningAddressState::ActiveByoOverride)
+                .map(|r| r.lud16.clone())
+        };
+
+        let resolved_meta = {
+            let mut p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let (prev_meta, prev_ev) = p_guard
+                .by_slot
+                .get(&ProfileSlot::Personal)
+                .cloned()
+                .unwrap_or_default();
+
+            let next_name = if has_active_spark_bound {
+                bound_existing
+                    .as_ref()
+                    .map(|r| r.handle.clone())
+                    .filter(|h| !h.trim().is_empty())
+                    .unwrap_or_else(|| format!("member_{}", &caller_pk[..8]))
+            } else if let Ok(norm) = normalize_and_validate_handle(&raw_name, trace_id) {
+                norm
+            } else if !prev_meta.name.trim().is_empty()
+                && normalize_and_validate_handle(&prev_meta.name, trace_id).is_ok()
+            {
+                prev_meta.name
+            } else {
+                format!("member_{}", &caller_pk[..8])
+            };
+
+            let next_display_name = if !hydrated_display_name.is_empty() {
+                hydrated_display_name.clone()
+            } else {
+                prev_meta.display_name
+            };
+            let next_about = if !hydrated_about.is_empty() {
+                hydrated_about.clone()
+            } else {
+                prev_meta.about
+            };
+            let next_picture = prev_meta.picture.or_else(|| hydrated_picture.clone());
+            let next_banner = prev_meta.banner.or_else(|| hydrated_banner.clone());
+            let next_website = hydrated_website.clone().or(prev_meta.website);
+            let next_nip05 = if has_active_spark_bound {
+                bound_existing.as_ref().map(|r| r.lud16.clone())
+            } else {
+                hydrated_nip05.clone().or(prev_meta.nip05)
+            };
+
+            let next_meta = NostrProfileMetadata {
+                name: next_name,
+                display_name: next_display_name,
+                about: next_about,
+                picture: next_picture,
+                banner: next_banner,
+                lud16: effective_lud16.clone(),
+                nip05: next_nip05,
+                website: next_website,
+                neighborhood_label: prev_meta.neighborhood_label,
+                linked_shop_pubkey: prev_meta.linked_shop_pubkey,
+                linked_owner_pubkey: None,
+            };
+            p_guard
+                .by_slot
+                .insert(ProfileSlot::Personal, (next_meta.clone(), prev_ev));
+            if hydrated_picture.is_some() {
+                p_guard.public_picture = hydrated_picture.clone();
+            }
+            if hydrated_banner.is_some() {
+                p_guard.public_banner = hydrated_banner.clone();
+            }
+            p_guard.preserved_public_extra_json = preserved_extra;
+            next_meta
+        };
+        self.persist_profiles_state_if_configured(trace_id)?;
+
+        let response_picture = hydrated_picture.or_else(|| resolved_meta.picture.clone());
+        let response_banner = hydrated_banner.or_else(|| resolved_meta.banner.clone());
+        let payload = serde_json::json!({
+            "hydrated": true,
+            "display_name": (!resolved_meta.display_name.is_empty()).then_some(resolved_meta.display_name.as_str()),
+            "about": (!resolved_meta.about.is_empty()).then_some(resolved_meta.about.as_str()),
+            "picture": response_picture,
+            "banner": response_banner,
+            "website": resolved_meta.website,
+            "lud16": resolved_meta.lud16,
+            "nip05": resolved_meta.nip05,
+            "applied_external_lud16": applied_external_lud16,
+        });
+        serde_json::to_string(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    fn set_sync_profile_to_public_nostr_inner(
+        &self,
+        enabled: bool,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        {
+            let mut p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            p_guard.sync_profile_to_public_nostr = enabled;
+        }
+        self.persist_profiles_state_if_configured(trace_id)?;
+        serde_json::to_string(&serde_json::json!({
+            "sync_profile_to_public_nostr": enabled,
+        }))
+        .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+    }
+
+    fn query_own_profile_inner(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        let now = self.security.now_unix();
+        let snap = self.build_profile_slot_snapshot(slot, &active_comm, now);
+        let payload = serde_json::json!({
+            "slot": snap.slot,
+            "is_shop_profile": snap.is_shop_profile,
+            "pubkey": snap.pubkey,
+            "pubkey_hex64": snap.pubkey_hex64,
+            "handle": snap.handle,
+            "name": snap.metadata.name,
+            "display_name": snap.display_name,
+            "about": snap.about,
+            "picture": snap.picture_url,
+            "picture_url": snap.picture_url,
+            "banner": snap.banner_url,
+            "banner_url": snap.banner_url,
+            "website": snap.website,
+            "lud16": snap.lud16,
+            "nip05": snap.nip05,
+            "neighborhood_label": snap.neighborhood_label,
+            "linked_shop_pubkey": snap.linked_shop_pubkey,
+            "linked_owner_pubkey": snap.linked_owner_pubkey,
+            "state": snap.state,
+            "address_state": snap.address_state,
+            "sync_profile_to_public_nostr": snap.sync_profile_to_public_nostr,
+        });
+        serde_json::to_string(&payload).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
         })
     }
@@ -9422,6 +10380,118 @@ impl AppRuntime {
                         *cache = Some(response);
                     }
                 }
+            }
+        }
+    }
+
+    /// Best-effort refresh of the authenticated caller's authoritative community role via
+    /// `GET https://<relay_host>/api/v1/member/me` (`#6`, `CR-SD-NB07`, `SEC-D-09`).
+    /// - Silently ignores `404` or transient errors on older relays without disrupting sync.
+    /// - `SEC-D-09` (`NEG-13`): If the server returns `Err(RelayMembershipDenied)` (`403`) OR
+    ///   `Ok(me)` with `me.is_banned == true`, IMMEDIATELY purges private media & persisted
+    ///   community caches, persists cleared `townsquare_chat_v1`, latches `revoked_or_closed = true`
+    ///   + `SyncConnectivity::Disconnected`, and returns `Err(RelayMembershipDenied)`.
+    fn refresh_member_self_profile_best_effort(
+        &self,
+        active_relay_url: &str,
+        epoch: u64,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        if !self.network.is_live_enabled() || active_relay_url.is_empty() {
+            return Ok(());
+        }
+        let Ok(own_pk) = self.security.loaded_vault_pubkey(trace_id) else {
+            return Ok(());
+        };
+        let Ok((canonical_wss, relay_host)) =
+            validate_relay_origin_for_https(active_relay_url, trace_id)
+        else {
+            return Ok(());
+        };
+        let me_url = format!("https://{relay_host}/api/v1/member/me");
+        let Ok(auth_json) = self.sign_nip98_http_auth_json("GET", &me_url, None, false, trace_id)
+        else {
+            return Ok(());
+        };
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let tid = trace_id.to_string();
+        match self.run_async(trace_id, async move {
+            net.fetch_member_self_profile(&wss_owned, &auth_json, cancel_rx, &tid)
+                .await
+        }) {
+            Ok(me) => {
+                if self.session_epoch.load(Ordering::SeqCst) != epoch || me.pubkey != own_pk {
+                    return Ok(());
+                }
+                if me.is_banned {
+                    // SEC-D-09 / NEG-13: Immediate purge + disconnect latch when /api/v1/member/me reports ban!
+                    self.purge_private_media_if_configured();
+                    self.purge_persisted_community_caches_if_configured();
+                    let _ = self.persist_townsquare_chat_state_if_configured(trace_id);
+                    if let Ok(mut tr) = self.sync_tracker.lock() {
+                        tr.revoked_or_closed = true;
+                        tr.connectivity = SyncConnectivity::Disconnected;
+                        tr.last_error_code =
+                            Some(ErrorCode::RelayMembershipDenied.as_str().to_string());
+                    }
+                    return Err(DomainError::new(
+                        ErrorCode::RelayMembershipDenied,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail(
+                        "member banned per /api/v1/member/me; community caches purged and session disconnected",
+                    ));
+                }
+                let role_updated = {
+                    if let Ok(mut c_guard) = self.communities.lock() {
+                        let active_id = c_guard.active_community_id.clone();
+                        let mut changed = false;
+                        for comm in &mut c_guard.joined {
+                            if comm.community_id == active_id
+                                && comm.relay_url == active_relay_url
+                                && comm.role != me.primary_role
+                            {
+                                comm.role = me.primary_role;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            if let Some(cat) = c_guard.catalog_by_relay.get_mut(active_relay_url) {
+                                cat.role = me.primary_role;
+                            }
+                        }
+                        changed
+                    } else {
+                        false
+                    }
+                };
+                if role_updated {
+                    let _ = self.persist_communities_state_if_configured(trace_id);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if self.session_epoch.load(Ordering::SeqCst) != epoch {
+                    return Ok(());
+                }
+                if err.code == ErrorCode::RelayMembershipDenied {
+                    // SEC-D-09 / NEG-13: Immediate purge + disconnect latch on 403 RelayMembershipDenied!
+                    self.purge_private_media_if_configured();
+                    self.purge_persisted_community_caches_if_configured();
+                    let _ = self.persist_townsquare_chat_state_if_configured(trace_id);
+                    if let Ok(mut tr) = self.sync_tracker.lock() {
+                        tr.revoked_or_closed = true;
+                        tr.connectivity = SyncConnectivity::Disconnected;
+                        tr.last_error_code =
+                            Some(ErrorCode::RelayMembershipDenied.as_str().to_string());
+                    }
+                    return Err(err);
+                }
+                // Transient / 404 errors on older relays are silently ignored (best-effort).
+                Ok(())
             }
         }
     }
@@ -10192,6 +11262,17 @@ impl AppRuntime {
         self.purge_persisted_community_caches_if_configured();
         self.apply_automatic_safe_fallback_for_active_community(trace_id);
 
+        // CR-SD-NB07: Immediately refresh returning Steward/Merchant role via GET /api/v1/member/me
+        // before ingesting initial events (and fail closed with NEG-13 purge per SEC-D-09 if banned/revoked).
+        self.refresh_member_self_profile_best_effort(&comm_dto.relay_url, epoch, trace_id)?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+        let effective_role = self
+            .communities
+            .lock()
+            .ok()
+            .map(|g| g.active().role)
+            .unwrap_or(comm_dto.role);
+
         // SEC-SB-02: Sort inbound community batch deterministically (`kind:0 -> 30078 -> normal -> kind:5`,
         // tie-breaking `(created_at ASC, id ASC)`) before ingestion!
         sort_local_community_events_deterministic(&mut valid_events);
@@ -10250,7 +11331,7 @@ impl AppRuntime {
             blossom_url: comm_dto.blossom_url,
             admitted_live: true,
             synced_event_count,
-            role: comm_dto.role,
+            role: effective_role,
             directory_card: card,
         };
         serde_json::to_string(&resp).map_err(|_| {
@@ -10390,17 +11471,36 @@ impl AppRuntime {
                             }
                             flushed_count = flushed_count.saturating_add(1);
                         }
-                        Ok(_) => {
+                        Ok(res) => {
+                            // #7B: Single-event `OK false` (e.g. restricted channel ACL rejection) drops ONLY
+                            // this rejected outbox entry and records `last_error_code` WITHOUT purging local
+                            // caches or latching `revoked_or_closed = true`!
                             if let Ok(mut ob) = self.outbox.lock() {
                                 ob.remove_by_event_id_and_relay(&entry.event.id, &entry.origin_relay_url);
+                            }
+                            let recorded_code = if res.message.contains(ErrorCode::RelayRateLimited.as_str()) {
+                                ErrorCode::RelayRateLimited
+                            } else {
+                                ErrorCode::RelayChannelAclDenied
+                            };
+                            if let Ok(mut tr) = self.sync_tracker.lock() {
+                                tr.last_error_code = Some(recorded_code.as_str().to_string());
+                            }
+                            dropped_rejected_count = dropped_rejected_count.saturating_add(1);
+                        }
+                        Err(err) if err.code == ErrorCode::RelayChannelAclDenied => {
+                            // #7B: Single-event channel ACL rejection drops ONLY that rejected outbox entry
+                            // and continues flushing remaining valid entries without purging caches or revoking!
+                            if let Ok(mut ob) = self.outbox.lock() {
+                                ob.remove_by_event_id_and_relay(&entry.event.id, &entry.origin_relay_url);
+                            }
+                            if let Ok(mut tr) = self.sync_tracker.lock() {
+                                tr.last_error_code = Some(err.code.as_str().to_string());
                             }
                             dropped_rejected_count = dropped_rejected_count.saturating_add(1);
                         }
                         Err(err) => {
-                            if matches!(
-                                err.code,
-                                ErrorCode::RelayMembershipDenied | ErrorCode::RelayChannelAclDenied
-                            ) {
+                            if err.code == ErrorCode::RelayMembershipDenied {
                                 self.purge_private_media_if_configured();
                                 self.purge_persisted_community_caches_if_configured();
                                 let _ = self.persist_townsquare_chat_state_if_configured(trace_id);
@@ -10550,8 +11650,18 @@ impl AppRuntime {
         flush_outbox_first: bool,
         trace_id: &str,
     ) -> Result<String, DomainError> {
+        let was_revoked_or_closed = self
+            .sync_tracker
+            .lock()
+            .map(|g| g.revoked_or_closed)
+            .unwrap_or(false);
+        // #8 Reconnect recovery: when `revoked_or_closed == true` AND `flush_outbox_first == true`,
+        // probe `sync_community_relay` (NIP-42 AUTH + REQ) FIRST instead of aborting before reconnect!
+        // Only if the relay accepts NIP-42 AUTH (`!revoked_or_closed`) do we clear `revoked_or_closed`
+        // and run the deferred outbox flush.
+        let defer_flush_until_after_probe = flush_outbox_first && was_revoked_or_closed;
         let mut flushed_outbox_count: u32 = 0;
-        if flush_outbox_first {
+        if flush_outbox_first && !defer_flush_until_after_probe {
             match self.flush_outbox_with_epoch(epoch, trace_id) {
                 Ok(flush_res) => {
                     flushed_outbox_count = flush_res.flushed_count;
@@ -10561,9 +11671,7 @@ impl AppRuntime {
                     if !include_public_international
                         || matches!(
                             err.code,
-                            ErrorCode::RelayMembershipDenied
-                                | ErrorCode::RelayChannelAclDenied
-                                | ErrorCode::KeystoreUnavailable
+                            ErrorCode::RelayMembershipDenied | ErrorCode::KeystoreUnavailable
                         )
                     {
                         return Err(err);
@@ -10829,8 +11937,32 @@ impl AppRuntime {
                     tr.last_error_code = None;
                 }
                 self.persist_sync_cursors_if_configured(trace_id)?;
+                // #8 Reconnect recovery: now that NIP-42 AUTH + REQ succeeded and `revoked_or_closed`
+                // has been cleared, flush any deferred outbox entries!
+                if defer_flush_until_after_probe {
+                    match self.flush_outbox_with_epoch(epoch, trace_id) {
+                        Ok(flush_res) => {
+                            flushed_outbox_count = flush_res.flushed_count;
+                        }
+                        Err(err) => {
+                            self.ensure_epoch_unchanged(epoch, trace_id)?;
+                            if !include_public_international
+                                || matches!(
+                                    err.code,
+                                    ErrorCode::RelayMembershipDenied
+                                        | ErrorCode::KeystoreUnavailable
+                                )
+                            {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
                 // C7b / ADR-0007: Best-effort refresh of community map merchant pins after WS sync succeeds
                 self.refresh_map_merchants_best_effort(&active_comm.relay_url, epoch, trace_id);
+                // #6 + SEC-D-09: Best-effort refresh of caller's authoritative community role via GET /api/v1/member/me
+                // (propagates Err(RelayMembershipDenied) with immediate NEG-13 purge if banned or 403 revoked).
+                self.refresh_member_self_profile_best_effort(&active_comm.relay_url, epoch, trace_id)?;
             }
             Some(err) => {
                 let effective_err = if active_comm.relay_url.is_empty()
@@ -14890,6 +16022,8 @@ mod tests {
                 about: "Local neighbor".to_string(),
                 picture_url: None,
                 banner_url: None,
+                public_picture_url: None,
+                public_banner_url: None,
                 clear_picture: false,
                 clear_banner: false,
                 website: None,
@@ -14967,6 +16101,8 @@ mod tests {
                 about: "Fresh produce".to_string(),
                 picture_url: None,
                 banner_url: None,
+                public_picture_url: None,
+                public_banner_url: None,
                 clear_picture: false,
                 clear_banner: false,
                 website: None,
@@ -15301,6 +16437,8 @@ mod tests {
                     about: "Onboarding before joining a community".to_string(),
                     picture_url: None,
                     banner_url: None,
+                    public_picture_url: None,
+                    public_banner_url: None,
                     clear_picture: false,
                     clear_banner: false,
                     website: None,
@@ -16057,6 +17195,8 @@ mod tests {
                     about: "Local bio".to_string(),
                     picture_url: Some(own_blossom_pic.clone()),
                     banner_url: None,
+                    public_picture_url: None,
+                    public_banner_url: None,
                     clear_picture: false,
                     clear_banner: false,
                     website: None,
@@ -23390,5 +24530,1757 @@ mod tests {
                     && (1..=MAX_FIAT_RATE_SATS_PER_MAJOR_X100).contains(&s.sats_per_major_unit_x100)
             }));
         }
+    }
+
+    #[test]
+    fn sprint_d2_per_event_acl_rejection_preserves_caches_and_reconnect_recovers_after_revocation() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let now = 1_805_000_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(98_101));
+        let sandbox = CleanStartSandbox::new("sprint_d2_acl_reconnect");
+        let msk = "e1".repeat(32);
+
+        struct SprintD2AclReconnectTransport {
+            sync_revoked: AtomicBool,
+            reject_channel_h: String,
+            publish_attempts: AtomicUsize,
+            sync_attempts: AtomicUsize,
+        }
+
+        impl LiveNetworkTransport for SprintD2AclReconnectTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _r: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument>
+            {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _r: &'a str,
+                _i: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::AdmissionRedeemWireResult,
+            > {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _r: &'a str,
+                _s: Option<i64>,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                _t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+                self.sync_attempts.fetch_add(1, Ordering::SeqCst);
+                let revoked = self.sync_revoked.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(network::RelaySyncBatchResult {
+                        events: Vec::new(),
+                        revoked_or_closed: revoked,
+                    })
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _r: &'a str,
+                event: &'a NostrEventEnvelope,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+                self.publish_attempts.fetch_add(1, Ordering::SeqCst);
+                let is_restricted = event.first_tag_value("h") == Some(self.reject_channel_h.as_str());
+                let is_err_acl = event.content.contains("err-acl-mode");
+                Box::pin(async move {
+                    if is_restricted && is_err_acl {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayChannelAclDenied,
+                            "mock",
+                            t,
+                        ));
+                    }
+                    if is_restricted {
+                        return Ok(network::RelayPublishResult {
+                            accepted: false,
+                            message: format!(
+                                "restricted: {} channel write forbidden",
+                                ErrorCode::RelayChannelAclDenied.as_str()
+                            ),
+                            revoked_or_closed: false,
+                        });
+                    }
+                    Ok(network::RelayPublishResult {
+                        accepted: true,
+                        message: String::new(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _p: &'a str,
+                _s: Option<i64>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _p: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _kp: &'a [String],
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, (bool, String)> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sc: MediaClass,
+                _m: &'a str,
+                _b: &'a [u8],
+                _sha: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::BlossomUploadWireResult,
+            > {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sha: &'a str,
+                _sc: MediaClass,
+                _a: Option<&'a str>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult>
+            {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+        }
+
+        let transport = Arc::new(SprintD2AclReconnectTransport {
+            sync_revoked: AtomicBool::new(false),
+            reject_channel_h: "announcements".to_string(),
+            publish_attempts: AtomicUsize::new(0),
+            sync_attempts: AtomicUsize::new(0),
+        });
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                    db_path: sandbox.db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-d2-cfg1",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let _pk = rt.provision_native_account(rng.as_ref(), "123456", "t-d2-prov").unwrap();
+        seed_test_community(&rt);
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            let aid = cg.active_community_id.clone();
+            for c in &mut cg.joined {
+                if c.community_id == aid {
+                    c.relay_url = "wss://relay.d2hub.org".to_string();
+                    c.blossom_url = "https://media.d2hub.org".to_string();
+                    c.role = CommunityRole::Owner;
+                }
+            }
+        }
+        rt.persist_communities_state_if_configured("t-d2-pc").unwrap();
+
+        // Create a chat group so we can verify `st.groups` is NOT wiped by single-event ACL rejection!
+        assert!(matches!(
+            rt.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "create_chat_group",
+                    "name": "Builders Circle",
+                    "kind": "community_nip29",
+                    "slug": "group-builders"
+                }))
+                .unwrap(),
+                "t-d2-grp"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(!rt.townsquare_chat.lock().unwrap().groups.is_empty());
+
+        // Queue 3 events: (1) OK false restricted on #announcements, (2) Err(RelayChannelAclDenied) on #announcements, (3) valid #general post!
+        for (ch, txt, tid) in [
+            ("announcements", "rejected ok-false announcement", "t-d2-p1"),
+            ("announcements", "rejected err-acl-mode announcement", "t-d2-p2"),
+            ("general", "valid neighbor post", "t-d2-p3"),
+        ] {
+            assert!(matches!(
+                rt.execute_command(
+                    serde_json::from_value(serde_json::json!({
+                        "command": "publish_townsquare_post",
+                        "scope": "local_community",
+                        "channel_h": ch,
+                        "content": txt
+                    }))
+                    .unwrap(),
+                    tid
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+        }
+
+        // FlushOutbox MUST drop ONLY the 2 ACL-rejected events, flush the valid post (plus group metadata),
+        // record `last_error_code = RELAY_CHANNEL_ACL_DENIED`, keep `revoked_or_closed = false`,
+        // AND keep `st.groups` 100% intact!
+        let flush_res: FlushOutboxResponseDto = match rt.execute_command(RuntimeCommand::FlushOutbox, "t-d2-fl1") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected FlushOutbox Ok after single-event ACL rejections, got {other:?}"),
+        };
+        assert_eq!(flush_res.dropped_rejected_count, 2);
+        assert!(flush_res.flushed_count >= 1);
+        assert_eq!(flush_res.remaining_count, 0);
+
+        let st_after_acl: SyncStatusDto = match rt.execute_command(RuntimeCommand::QuerySyncStatus, "t-d2-st1") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected QuerySyncStatus Ok, got {other:?}"),
+        };
+        assert!(
+            !st_after_acl.revoked_or_closed,
+            "#7B: per-event RelayChannelAclDenied MUST NOT latch revoked_or_closed"
+        );
+        assert_eq!(
+            st_after_acl.last_error_code.as_deref(),
+            Some(ErrorCode::RelayChannelAclDenied.as_str())
+        );
+        assert!(
+            !rt.townsquare_chat.lock().unwrap().groups.is_empty(),
+            "#7B: per-event RelayChannelAclDenied MUST NOT wipe st.groups"
+        );
+
+        // Now trigger TRUE revocation (CLOSED on sync) -> MUST wipe caches & latch `revoked_or_closed = true` (`NEG-13`)!
+        transport.sync_revoked.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: false,
+                    flush_outbox_first: false,
+                },
+                "t-d2-rev"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayChannelAclDenied
+        ));
+        assert!(rt.sync_tracker.lock().unwrap().revoked_or_closed);
+        assert!(rt.townsquare_chat.lock().unwrap().groups.is_empty());
+
+        // Queue a post while revoked
+        assert!(matches!(
+            rt.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "publish_townsquare_post",
+                    "scope": "local_community",
+                    "channel_h": "general",
+                    "content": "Queued while temporarily revoked"
+                }))
+                .unwrap(),
+                "t-d2-q-rev"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let pub_before_probe = transport.publish_attempts.load(Ordering::SeqCst);
+        let sync_before_probe = transport.sync_attempts.load(Ordering::SeqCst);
+
+        // #8: Calling SyncActiveCommunity { flush_outbox_first: true } while STILL revoked probes
+        // `sync_community_relay` FIRST, still sees CLOSED -> keeps NEG-13 purge & sends 0 publish frames!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: false,
+                    flush_outbox_first: true,
+                },
+                "t-d2-still-rev"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayChannelAclDenied
+        ));
+        assert_eq!(
+            transport.sync_attempts.load(Ordering::SeqCst),
+            sync_before_probe + 1,
+            "#8: sync_active_community MUST probe sync_community_relay even when revoked_or_closed"
+        );
+        assert_eq!(
+            transport.publish_attempts.load(Ordering::SeqCst),
+            pub_before_probe,
+            "NEG-13: MUST NOT flush outbox while relay still rejects"
+        );
+        assert!(rt.sync_tracker.lock().unwrap().revoked_or_closed);
+
+        // #8: Re-admit member (relay accepts NIP-42 AUTH + REQ) -> SyncActiveCommunity { flush_outbox_first: true }
+        // MUST clear `revoked_or_closed = false`, complete sync, AND flush the queued post!
+        transport.sync_revoked.store(false, Ordering::SeqCst);
+        let recovered: SyncActiveCommunityResponseDto = match rt.execute_command(
+            RuntimeCommand::SyncActiveCommunity {
+                include_public_international: false,
+                flush_outbox_first: true,
+            },
+            "t-d2-recover",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected reconnect recovery Ok, got {other:?}"),
+        };
+        assert!(!recovered.status.revoked_or_closed);
+        assert_eq!(recovered.status.connectivity, SyncConnectivity::Online);
+        assert_eq!(recovered.flushed_outbox_count, 1);
+        assert_eq!(recovered.status.pending_outbox_count, 0);
+    }
+
+    #[test]
+    fn sprint_d2_member_self_profile_refreshes_role_on_sync_and_ignores_404_best_effort() {
+        let now = 1_805_100_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(98_201));
+        let sandbox = CleanStartSandbox::new("sprint_d2_role_refresh");
+        let msk = "e2".repeat(32);
+
+        struct RoleRefreshTransport {
+            response: Mutex<Result<MemberSelfProfileWireResult, ErrorCode>>,
+        }
+
+        impl LiveNetworkTransport for RoleRefreshTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _r: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument>
+            {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _r: &'a str,
+                _i: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::AdmissionRedeemWireResult,
+            > {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _r: &'a str,
+                _s: Option<i64>,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                _t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+                Box::pin(async move {
+                    Ok(network::RelaySyncBatchResult {
+                        events: Vec::new(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _r: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                _t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+                Box::pin(async move {
+                    Ok(network::RelayPublishResult {
+                        accepted: true,
+                        message: String::new(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _p: &'a str,
+                _s: Option<i64>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _p: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _kp: &'a [String],
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, (bool, String)> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sc: MediaClass,
+                _m: &'a str,
+                _b: &'a [u8],
+                _sha: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::BlossomUploadWireResult,
+            > {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sha: &'a str,
+                _sc: MediaClass,
+                _a: Option<&'a str>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult>
+            {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn fetch_member_self_profile<'a>(
+                &'a self,
+                _r: &'a str,
+                _auth: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, MemberSelfProfileWireResult> {
+                let res = self.response.lock().unwrap().clone();
+                Box::pin(async move { res.map_err(|code| DomainError::new(code, "mock", t)) })
+            }
+        }
+
+        let transport = Arc::new(RoleRefreshTransport {
+            response: Mutex::new(Err(ErrorCode::RelayUnreachable)),
+        });
+
+        {
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(transport.clone());
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                        db_path: sandbox.db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-d2-r-cfg1",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let own_pk = rt
+                .provision_native_account(rng.as_ref(), "123456", "t-d2-r-prov")
+                .unwrap();
+            seed_test_community(&rt);
+            {
+                let mut cg = rt.communities.lock().unwrap();
+                let aid = cg.active_community_id.clone();
+                for c in &mut cg.joined {
+                    if c.community_id == aid {
+                        c.relay_url = "wss://relay.rolehub.org".to_string();
+                        c.blossom_url = "https://media.rolehub.org".to_string();
+                        c.role = CommunityRole::Neighbor;
+                    }
+                }
+            }
+            rt.persist_communities_state_if_configured("t-d2-r-pc").unwrap();
+
+            // 1. Older relay returning 404/RelayUnreachable MUST NOT break sync
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::SyncActiveCommunity {
+                        include_public_international: false,
+                        flush_outbox_first: false,
+                    },
+                    "t-d2-r-404"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert_eq!(rt.query_profile_state().active_community.role, CommunityRole::Neighbor);
+
+            // 2. Upgraded relay returns promoted role `Educator` -> updates RAM + SQLite!
+            *transport.response.lock().unwrap() = Ok(MemberSelfProfileWireResult {
+                pubkey: own_pk.clone(),
+                roles: vec![CommunityRole::Neighbor, CommunityRole::Educator],
+                primary_role: CommunityRole::Educator,
+                enrolled_cohorts: vec!["cohort-1".to_string()],
+                is_banned: false,
+            });
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::SyncActiveCommunity {
+                        include_public_international: false,
+                        flush_outbox_first: false,
+                    },
+                    "t-d2-r-promo"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert_eq!(rt.query_profile_state().active_community.role, CommunityRole::Educator);
+
+            // 3. Mismatched pubkey or is_banned=true MUST NOT alter active role
+            *transport.response.lock().unwrap() = Ok(MemberSelfProfileWireResult {
+                pubkey: "f".repeat(64),
+                roles: vec![CommunityRole::Owner],
+                primary_role: CommunityRole::Owner,
+                enrolled_cohorts: vec![],
+                is_banned: false,
+            });
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::SyncActiveCommunity {
+                        include_public_international: false,
+                        flush_outbox_first: false,
+                    },
+                    "t-d2-r-mismatch"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert_eq!(rt.query_profile_state().active_community.role, CommunityRole::Educator);
+
+            rt.wal_checkpoint_full_if_configured("t-d2-r-ck").unwrap();
+        }
+
+        // 4. Cold restart confirms promoted role `Educator` persisted in encrypted SQLite!
+        {
+            let rt2 = AppRuntime::new_with_entropy(false, clock, rng)
+                .with_network_transport(Arc::new(MockLiveEnabledTransport {
+                    allow_live_join_for_host: None,
+                }));
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                        db_path: sandbox.db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-d2-r-cfg2",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert_eq!(rt2.query_profile_state().active_community.role, CommunityRole::Educator);
+        }
+    }
+
+    #[test]
+    fn sprint_d2_public_kind0_hydration_byo_lud16_preservation_and_dual_scope_neg01() {
+        let now = 1_805_200_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(98_301));
+        let sandbox = CleanStartSandbox::new("sprint_d2_hydrate_sync");
+        let msk = "e3".repeat(32);
+
+        struct PublicKind0MockTransport {
+            kind0_event: Mutex<Option<NostrEventEnvelope>>,
+            observed_relays: Mutex<Vec<String>>,
+        }
+
+        impl LiveNetworkTransport for PublicKind0MockTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _r: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument>
+            {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _r: &'a str,
+                _i: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::AdmissionRedeemWireResult,
+            > {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _r: &'a str,
+                _s: Option<i64>,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                _t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+                Box::pin(async move {
+                    Ok(network::RelaySyncBatchResult {
+                        events: Vec::new(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _r: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                _t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+                Box::pin(async move {
+                    Ok(network::RelayPublishResult {
+                        accepted: true,
+                        message: String::new(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _p: &'a str,
+                _s: Option<i64>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _p: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _kp: &'a [String],
+                _c: tokio::sync::watch::Receiver<u64>,
+                _t: &'a str,
+            ) -> network::TransportFuture<'a, (bool, String)> {
+                Box::pin(async move { Ok((true, String::new())) })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sc: MediaClass,
+                _m: &'a str,
+                _b: &'a [u8],
+                _sha: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::BlossomUploadWireResult,
+            > {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sha: &'a str,
+                _sc: MediaClass,
+                _a: Option<&'a str>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult>
+            {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn fetch_public_profile_kind0<'a>(
+                &'a self,
+                relay_urls: &'a [String],
+                _pubkey_hex64: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                _t: &'a str,
+            ) -> network::TransportFuture<'a, Option<NostrEventEnvelope>> {
+                *self.observed_relays.lock().unwrap() = relay_urls.to_vec();
+                let ev = self.kind0_event.lock().unwrap().clone();
+                Box::pin(async move { Ok(ev) })
+            }
+        }
+
+        let transport = Arc::new(PublicKind0MockTransport {
+            kind0_event: Mutex::new(None),
+            observed_relays: Mutex::new(Vec::new()),
+        });
+
+        {
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(transport.clone());
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                        db_path: sandbox.db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-d2-h-cfg1",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            // Import an existing sovereign Nostr `nsec1...` (standard NIP-19 test vector, no Kijiji handle!)
+            const TEST_NIP19_NSEC: &str =
+                "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5";
+            let external_signer_vault = SeparatedKeyVault::from_imported_keys(
+                rng.as_ref(),
+                "123456",
+                TEST_NIP19_NSEC,
+                None,
+                None,
+                "t-d2-ext-vault",
+            )
+            .unwrap();
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ImportSovereignAccount {
+                        spend_pin: RedactedPin::from("123456"),
+                        nostr_key: RedactedSecretString::new(TEST_NIP19_NSEC),
+                        nostr_passphrase: None,
+                        wallet_mnemonic: None,
+                    },
+                    "t-d2-h-import"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            seed_test_community(&rt);
+            {
+                let mut cg = rt.communities.lock().unwrap();
+                let aid = cg.active_community_id.clone();
+                for c in &mut cg.joined {
+                    if c.community_id == aid {
+                        c.relay_url = "wss://relay.privatehub.org".to_string();
+                        c.blossom_url = "https://media.privatehub.org".to_string();
+                    }
+                }
+            }
+            rt.persist_communities_state_if_configured("t-d2-h-pc").unwrap();
+            rt.configure_public_relays(
+                vec![
+                    "wss://relay.damus.io".to_string(),
+                    "wss://relay.primal.net".to_string(),
+                ],
+                "t-d2-h-pub",
+            )
+            .unwrap();
+
+            // 1. No public kind:0 found -> cleanly returns hydrated: false (never fails onboarding!)
+            let empty_res: serde_json::Value = match rt.execute_command(
+                RuntimeCommand::HydrateOwnProfileFromPublicRelays,
+                "t-d2-h-empty",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok(hydrated: false), got {other:?}"),
+            };
+            assert_eq!(empty_res["hydrated"], false);
+            assert_eq!(empty_res["applied_external_lud16"], false);
+            // Verify purplepag.es fallback was appended automatically
+            assert!(transport
+                .observed_relays
+                .lock()
+                .unwrap()
+                .contains(&network::PURPLEPAGES_FALLBACK_RELAY_URL.to_string()));
+
+            // 2. Sign a real public kind:0 from external client (Primal/Damus) with benign extra fields
+            //    + external lud16 + adversarial XSS/private-origin/GPS/neighborhood_label fields
+            let public_kind0_content = serde_json::json!({
+                "name": "satoshi_dev",
+                "display_name": "Satoshi Dev",
+                "about": "Building local circular economies",
+                "picture": "https://blossom.primal.net/avatar123.jpg",
+                "banner": "https://cdn.primal.net/banner456.jpg",
+                "website": "https://satoshi.org",
+                "nip05": "satoshi@primal.net",
+                "lud16": "satoshi@getalby.com",
+                "bot": false,
+                "primal_badge": "og",
+                "damus_donation_v2": 21,
+                "evil_xss": "<script>alert(1)</script>",
+                "leak_origin": "https://media.privatehub.org/secret.jpg",
+                "gps_leak": "37.7749, -122.4194",
+                "neighborhood_label": "Injected Area"
+            })
+            .to_string();
+            let signed_pub_k0 = external_signer_vault
+                .sign_nostr_event(now, 0, vec![], public_kind0_content, "t-d2-h-sign")
+                .unwrap();
+            *transport.kind0_event.lock().unwrap() = Some(signed_pub_k0);
+
+            let hyd: serde_json::Value = match rt.execute_command(
+                RuntimeCommand::HydrateOwnProfileFromPublicRelays,
+                "t-d2-h-ok",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected HydrateOwnProfileFromPublicRelays Ok, got {other:?}"),
+            };
+            assert_eq!(hyd["hydrated"], true);
+            assert_eq!(hyd["display_name"], "Satoshi Dev");
+            assert_eq!(hyd["about"], "Building local circular economies");
+            assert_eq!(hyd["picture"], "https://blossom.primal.net/avatar123.jpg");
+            assert_eq!(hyd["banner"], "https://cdn.primal.net/banner456.jpg");
+            assert_eq!(hyd["website"], "https://satoshi.org");
+            assert_eq!(hyd["lud16"], "satoshi@getalby.com");
+            assert_eq!(hyd["nip05"], "satoshi@primal.net");
+            assert_eq!(hyd["applied_external_lud16"], true);
+
+            // External lud16 automatically bound as ActiveByoOverride (NO forced Kijiji handle!)
+            let bound = rt
+                .wallet_for_slot(ProfileSlot::Personal)
+                .bound_address(ProfileSlot::Personal)
+                .expect("expected ActiveByoOverride bound address");
+            assert_eq!(bound.state, LightningAddressState::ActiveByoOverride);
+            assert_eq!(bound.lud16, "satoshi@getalby.com");
+
+            // QueryOwnProfile: Personal defaults sync_profile_to_public_nostr = true; Shop is ALWAYS false!
+            let q_pers: serde_json::Value = match rt.execute_command(
+                RuntimeCommand::QueryOwnProfile {
+                    slot: ProfileSlot::Personal,
+                },
+                "t-d2-qp",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryOwnProfile Personal Ok, got {other:?}"),
+            };
+            assert_eq!(q_pers["sync_profile_to_public_nostr"], true);
+            assert_eq!(q_pers["lud16"], "satoshi@getalby.com");
+            assert_eq!(q_pers["nip05"], "satoshi@primal.net");
+
+            let q_shop: serde_json::Value = match rt.execute_command(
+                RuntimeCommand::QueryOwnProfile {
+                    slot: ProfileSlot::Shop,
+                },
+                "t-d2-qs",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryOwnProfile Shop Ok, got {other:?}"),
+            };
+            assert_eq!(q_shop["sync_profile_to_public_nostr"], false);
+
+            // CR-SD-NB03: ProfileSlotSnapshotDto also surfaces sync_profile_to_public_nostr
+            // (Personal defaults true; Shop is ALWAYS false!)
+            let prof_snap_init = rt.query_profile_state();
+            assert!(prof_snap_init.personal_profile.sync_profile_to_public_nostr);
+            assert!(!prof_snap_init.shop_profile.sync_profile_to_public_nostr);
+            assert_eq!(
+                prof_snap_init.personal_profile.picture_url.as_deref(),
+                Some("https://blossom.primal.net/avatar123.jpg")
+            );
+            assert_eq!(
+                prof_snap_init.personal_profile.banner_url.as_deref(),
+                Some("https://cdn.primal.net/banner456.jpg")
+            );
+
+            // CR-SD-B01: Syncing an own LocalCommunity kind:0 with empty/non-pinned picture/banner
+            // MUST NOT wipe the hydrated public avatar/banner, while neighbor non-pinned URLs remain
+            // strictly stripped under SEC-B1-02!
+            let own_local_empty_pic = external_signer_vault
+                .sign_nostr_event(
+                    now + 5,
+                    0,
+                    vec![vec!["-".to_string()]],
+                    serde_json::json!({
+                        "name": "satoshi_dev",
+                        "display_name": "Satoshi Dev",
+                        "about": "Local sync",
+                        "picture": "https://evil-third-party.example/track.png"
+                    })
+                    .to_string(),
+                    "t-d2-own-sync",
+                )
+                .unwrap();
+            assert!(rt
+                .ingest_synced_profile_metadata_kind0(
+                    RelayScope::LocalCommunity,
+                    &own_local_empty_pic,
+                    "t-d2-own-sync-in"
+                )
+                .unwrap());
+            let after_own_sync = rt.query_profile_state();
+            assert_eq!(
+                after_own_sync.personal_profile.picture_url.as_deref(),
+                Some("https://blossom.primal.net/avatar123.jpg"),
+                "syncing own LocalCommunity kind:0 without valid pinned picture MUST preserve hydrated avatar"
+            );
+            assert_eq!(
+                after_own_sync.personal_profile.banner_url.as_deref(),
+                Some("https://cdn.primal.net/banner456.jpg")
+            );
+            // SEC-B1-02: synced_by_pubkey entry for that event still stripped the non-pinned URL!
+            let own_pk = rt.security.loaded_vault_pubkey("t-d2-own-pk").unwrap();
+            assert!(
+                rt.profiles
+                    .lock()
+                    .unwrap()
+                    .synced_by_pubkey
+                    .get(&own_pk)
+                    .unwrap()
+                    .picture
+                    .is_none(),
+                "SEC-B1-02 MUST remain strictly enforced on LocalCommunity synced_by_pubkey"
+            );
+
+            // 3. PublishProfileMetadata omitting picture/banner MUST preserve blossom.primal.net + nip05,
+            //    publish local kind:0 (with ['-'] + neighborhood_label), AND enqueue sanitized public kind:0
+            //    (ZERO ['-'], ZERO neighborhood_label, PRESERVING benign Primal/Damus extra fields, STRIPPING evil/private fields)!
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::PublishProfileMetadata {
+                        slot: ProfileSlot::Personal,
+                        display_name: "Satoshi Updated".to_string(),
+                        about: "Updated sovereign bio".to_string(),
+                        picture_url: None,
+                        banner_url: None,
+                        public_picture_url: None,
+                        public_banner_url: None,
+                        clear_picture: false,
+                        clear_banner: false,
+                        website: Some("https://satoshi.org".to_string()),
+                        neighborhood_label: Some("Kilifi Market".to_string()),
+                        linked_shop_pubkey: None,
+                        linked_owner_pubkey: None,
+                    },
+                    "t-d2-save1"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            let outbox_snap = rt.query_outbox_snapshot();
+            let local_k0 = outbox_snap
+                .entries
+                .iter()
+                .find(|e| e.origin_scope == RelayScope::LocalCommunity && e.event.kind == 0)
+                .expect("expected LocalCommunity kind:0 in outbox");
+            assert!(local_k0.event.has_nip70_protected_tag());
+            let local_json: serde_json::Value =
+                serde_json::from_str(&local_k0.event.content).unwrap();
+            assert_eq!(local_json["picture"], "https://blossom.primal.net/avatar123.jpg");
+            assert_eq!(local_json["banner"], "https://cdn.primal.net/banner456.jpg");
+            assert_eq!(local_json["nip05"], "satoshi@primal.net");
+            assert_eq!(local_json["lud16"], "satoshi@getalby.com");
+            assert_eq!(local_json["neighborhood_label"], "Kilifi Market");
+
+            let pub_k0s: Vec<_> = outbox_snap
+                .entries
+                .iter()
+                .filter(|e| e.origin_scope == RelayScope::PublicInternational && e.event.kind == 0)
+                .collect();
+            assert_eq!(
+                pub_k0s.len(),
+                2,
+                "PublicInternational kind:0 MUST enqueue to every configured public relay"
+            );
+            for pub_entry in &pub_k0s {
+                assert!(
+                    !pub_entry.event.has_nip70_protected_tag(),
+                    "NEG-01: PublicInternational kind:0 MUST omit ['-'] NIP-70 tag"
+                );
+                let pub_json: serde_json::Value =
+                    serde_json::from_str(&pub_entry.event.content).unwrap();
+                assert_eq!(pub_json["display_name"], "Satoshi Updated");
+                assert_eq!(pub_json["picture"], "https://blossom.primal.net/avatar123.jpg");
+                assert_eq!(pub_json["banner"], "https://cdn.primal.net/banner456.jpg");
+                assert_eq!(pub_json["lud16"], "satoshi@getalby.com");
+                assert_eq!(pub_json["nip05"], "satoshi@primal.net");
+                assert!(pub_json.get("neighborhood_label").is_none());
+                assert!(pub_json.get("linked_shop_pubkey").is_none());
+                assert!(pub_json.get("linked_owner_pubkey").is_none());
+                // Benign extra fields preserved!
+                assert_eq!(pub_json["bot"], false);
+                assert_eq!(pub_json["primal_badge"], "og");
+                assert_eq!(pub_json["damus_donation_v2"], 21);
+                // Adversarial/private extra fields stripped!
+                assert!(pub_json.get("evil_xss").is_none());
+                assert!(pub_json.get("leak_origin").is_none());
+                assert!(pub_json.get("gps_leak").is_none());
+            }
+
+            // 4a. CR-SD-B01 Option 1 Dual-Upload: uploading community B-1 `picture_url` AND public
+            //     Blossom `public_picture_url` routes each strictly to its respective scope!
+            let priv_pic = format!("https://media.privatehub.org/blossom/{}", "c".repeat(64));
+            let pub_dual_pic = "https://blossom.primal.net/dual_avatar_999.jpg".to_string();
+            let priv_ban = format!("https://media.privatehub.org/blossom/{}", "d".repeat(64));
+            let pub_dual_ban = "https://blossom.primal.net/dual_banner_999.jpg".to_string();
+
+            // Negative: passing private community host in `public_picture_url` fails closed!
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::PublishProfileMetadata {
+                        slot: ProfileSlot::Personal,
+                        display_name: "Leak Attempt".to_string(),
+                        about: "Should fail".to_string(),
+                        picture_url: None,
+                        banner_url: None,
+                        public_picture_url: Some(priv_pic.clone()),
+                        public_banner_url: None,
+                        clear_picture: false,
+                        clear_banner: false,
+                        website: None,
+                        neighborhood_label: None,
+                        linked_shop_pubkey: None,
+                        linked_owner_pubkey: None,
+                    },
+                    "t-d2-pub-pic-leak"
+                ),
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayScopeLeakBlocked
+            ));
+
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::PublishProfileMetadata {
+                        slot: ProfileSlot::Personal,
+                        display_name: "Satoshi Dual Upload".to_string(),
+                        about: "Separate community B-1 and public Blossom URLs".to_string(),
+                        picture_url: Some(priv_pic.clone()),
+                        banner_url: Some(priv_ban.clone()),
+                        public_picture_url: Some(pub_dual_pic.clone()),
+                        public_banner_url: Some(pub_dual_ban.clone()),
+                        clear_picture: false,
+                        clear_banner: false,
+                        website: None,
+                        neighborhood_label: Some("Kilifi Market".to_string()),
+                        linked_shop_pubkey: None,
+                        linked_owner_pubkey: None,
+                    },
+                    "t-d2-save-dual"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let snap_dual = rt.query_outbox_snapshot();
+            let newest_local_dual = snap_dual
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.origin_scope == RelayScope::LocalCommunity && e.event.kind == 0)
+                .expect("expected newest local kind:0");
+            let newest_local_json: serde_json::Value =
+                serde_json::from_str(&newest_local_dual.event.content).unwrap();
+            assert_eq!(newest_local_json["picture"], priv_pic);
+            assert_eq!(newest_local_json["banner"], priv_ban);
+
+            let newest_pub_dual = snap_dual
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.origin_scope == RelayScope::PublicInternational && e.event.kind == 0)
+                .expect("expected newest public kind:0");
+            assert!(
+                !newest_pub_dual.event.content.contains("media.privatehub.org"),
+                "NEG-01 BREACH: private community Blossom URL leaked into PublicInternational kind:0!"
+            );
+            let newest_pub_dual_json: serde_json::Value =
+                serde_json::from_str(&newest_pub_dual.event.content).unwrap();
+            assert_eq!(newest_pub_dual_json["picture"], pub_dual_pic);
+            assert_eq!(newest_pub_dual_json["banner"], pub_dual_ban);
+
+            // 4b. Subsequent bio-only save MUST preserve BOTH community B-1 AND public Blossom URLs!
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::PublishProfileMetadata {
+                        slot: ProfileSlot::Personal,
+                        display_name: "Satoshi Bio Edit".to_string(),
+                        about: "Preserves both dual-uploaded URLs".to_string(),
+                        picture_url: None,
+                        banner_url: None,
+                        public_picture_url: None,
+                        public_banner_url: None,
+                        clear_picture: false,
+                        clear_banner: false,
+                        website: None,
+                        neighborhood_label: Some("Kilifi Market".to_string()),
+                        linked_shop_pubkey: None,
+                        linked_owner_pubkey: None,
+                    },
+                    "t-d2-save-dual-keep"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let snap_keep = rt.query_outbox_snapshot();
+            let keep_local: serde_json::Value = serde_json::from_str(
+                &snap_keep
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.origin_scope == RelayScope::LocalCommunity && e.event.kind == 0)
+                    .unwrap()
+                    .event
+                    .content,
+            )
+            .unwrap();
+            let keep_pub: serde_json::Value = serde_json::from_str(
+                &snap_keep
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.origin_scope == RelayScope::PublicInternational && e.event.kind == 0)
+                    .unwrap()
+                    .event
+                    .content,
+            )
+            .unwrap();
+            assert_eq!(keep_local["picture"], priv_pic);
+            assert_eq!(keep_pub["picture"], pub_dual_pic);
+
+            // 4c. `clear_picture: true` clears BOTH community AND public picture; subsequent
+            //     private-only `picture_url` upload stays strictly in LocalCommunity and omits
+            //     `picture` completely on PublicInternational (`NEG-01`)!
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::PublishProfileMetadata {
+                        slot: ProfileSlot::Personal,
+                        display_name: "Satoshi Cleared".to_string(),
+                        about: "Cleared avatar".to_string(),
+                        picture_url: None,
+                        banner_url: None,
+                        public_picture_url: None,
+                        public_banner_url: None,
+                        clear_picture: true,
+                        clear_banner: false,
+                        website: None,
+                        neighborhood_label: None,
+                        linked_shop_pubkey: None,
+                        linked_owner_pubkey: None,
+                    },
+                    "t-d2-clear-pic"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let snap_clr = rt.query_outbox_snapshot();
+            let clr_local: serde_json::Value = serde_json::from_str(
+                &snap_clr
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.origin_scope == RelayScope::LocalCommunity && e.event.kind == 0)
+                    .unwrap()
+                    .event
+                    .content,
+            )
+            .unwrap();
+            let clr_pub: serde_json::Value = serde_json::from_str(
+                &snap_clr
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.origin_scope == RelayScope::PublicInternational && e.event.kind == 0)
+                    .unwrap()
+                    .event
+                    .content,
+            )
+            .unwrap();
+            assert!(clr_local.get("picture").is_none());
+            assert!(clr_pub.get("picture").is_none());
+
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::PublishProfileMetadata {
+                        slot: ProfileSlot::Personal,
+                        display_name: "Satoshi Private Only Pic".to_string(),
+                        about: "With private community avatar only".to_string(),
+                        picture_url: Some(priv_pic.clone()),
+                        banner_url: None,
+                        public_picture_url: None,
+                        public_banner_url: None,
+                        clear_picture: false,
+                        clear_banner: false,
+                        website: None,
+                        neighborhood_label: Some("Kilifi Market".to_string()),
+                        linked_shop_pubkey: None,
+                        linked_owner_pubkey: None,
+                    },
+                    "t-d2-save-priv-pic"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let snap2 = rt.query_outbox_snapshot();
+            let newest_pub = snap2
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.origin_scope == RelayScope::PublicInternational && e.event.kind == 0)
+                .expect("expected newest public kind:0");
+            assert!(
+                !newest_pub.event.content.contains("media.privatehub.org"),
+                "NEG-01 BREACH: private community Blossom URL leaked into PublicInternational kind:0!"
+            );
+            let newest_pub_json: serde_json::Value =
+                serde_json::from_str(&newest_pub.event.content).unwrap();
+            assert!(newest_pub_json.get("picture").is_none());
+            assert_eq!(newest_pub_json["banner"], pub_dual_ban);
+
+            // 5. Toggle `SetSyncProfileToPublicNostr { enabled: false }` -> persists across cold restart
+            //    and stops emitting PublicInternational kind:0 events!
+            let toggle_off: serde_json::Value = match rt.execute_command(
+                RuntimeCommand::SetSyncProfileToPublicNostr { enabled: false },
+                "t-d2-toggle-off",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected SetSyncProfileToPublicNostr Ok, got {other:?}"),
+            };
+            assert_eq!(toggle_off["sync_profile_to_public_nostr"], false);
+
+            let pub_count_before = rt
+                .query_outbox_snapshot()
+                .entries
+                .iter()
+                .filter(|e| e.origin_scope == RelayScope::PublicInternational)
+                .count();
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::PublishProfileMetadata {
+                        slot: ProfileSlot::Personal,
+                        display_name: "Local Only Save".to_string(),
+                        about: "Should not emit public kind:0".to_string(),
+                        picture_url: None,
+                        banner_url: None,
+                        public_picture_url: None,
+                        public_banner_url: None,
+                        clear_picture: false,
+                        clear_banner: false,
+                        website: None,
+                        neighborhood_label: None,
+                        linked_shop_pubkey: None,
+                        linked_owner_pubkey: None,
+                    },
+                    "t-d2-save-local-only"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let pub_count_after = rt
+                .query_outbox_snapshot()
+                .entries
+                .iter()
+                .filter(|e| e.origin_scope == RelayScope::PublicInternational)
+                .count();
+            assert_eq!(
+                pub_count_after, pub_count_before,
+                "sync_profile_to_public_nostr=false MUST emit 0 PublicInternational kind:0 events"
+            );
+            rt.wal_checkpoint_full_if_configured("t-d2-h-ck").unwrap();
+        }
+
+        // 6. Cold restart: verify `sync_profile_to_public_nostr = false` AND `ActiveByoOverride`
+        //    (`satoshi@getalby.com`) BOTH persisted cleanly across restarts!
+        {
+            let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                        db_path: sandbox.db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-d2-h-cfg2",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let q2: serde_json::Value = match rt2.execute_command(
+                RuntimeCommand::QueryOwnProfile {
+                    slot: ProfileSlot::Personal,
+                },
+                "t-d2-q2",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryOwnProfile after restart Ok, got {other:?}"),
+            };
+            assert_eq!(q2["sync_profile_to_public_nostr"], false);
+            assert_eq!(q2["lud16"], "satoshi@getalby.com");
+            let snap2_restarted = rt2.query_profile_state();
+            assert!(!snap2_restarted.personal_profile.sync_profile_to_public_nostr);
+            assert!(!snap2_restarted.shop_profile.sync_profile_to_public_nostr);
+            // Persisted public_banner survived cold restart!
+            assert_eq!(
+                rt2.profiles.lock().unwrap().public_banner.as_deref(),
+                Some("https://blossom.primal.net/dual_banner_999.jpg")
+            );
+            assert!(rt2.profiles.lock().unwrap().public_picture.is_none());
+            let bound2 = rt2
+                .wallet_for_slot(ProfileSlot::Personal)
+                .bound_address(ProfileSlot::Personal)
+                .expect("ActiveByoOverride MUST survive cold restart");
+            assert_eq!(bound2.state, LightningAddressState::ActiveByoOverride);
+            assert_eq!(bound2.lud16, "satoshi@getalby.com");
+        }
+
+        // 7. Existing ActiveSparkBound Kijiji handle MUST NOT be overwritten by external public lud16!
+        {
+            let rt3 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(transport.clone());
+            const TEST_NIP19_NSEC2: &str =
+                "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5";
+            assert!(matches!(
+                rt3.execute_command(
+                    RuntimeCommand::ImportSovereignAccount {
+                        spend_pin: RedactedPin::from("123456"),
+                        nostr_key: RedactedSecretString::new(TEST_NIP19_NSEC2),
+                        nostr_passphrase: None,
+                        wallet_mnemonic: Some(RedactedSecretString::new(
+                            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+                        )),
+                    },
+                    "t-d2-h-imp3"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            // Reserve an active Kijiji Spark-bound handle first (wallet_backup_state is Active from mnemonic restore!)
+            let _ = rt3
+                .wallet_for_slot(ProfileSlot::Personal)
+                .reserve_lightning_handle(
+                    ProfileSlot::Personal,
+                    "grace_kijiji",
+                    DEFAULT_PLATFORM_LNURL_DOMAIN,
+                    CommunityLnurlMode::SharedFallbackDomain,
+                    now,
+                    WalletBackupState::Active,
+                    "t-d2-h-spark",
+                )
+                .unwrap();
+            let hyd3: serde_json::Value = match rt3.execute_command(
+                RuntimeCommand::HydrateOwnProfileFromPublicRelays,
+                "t-d2-h-spark-keep",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected HydrateOwnProfileFromPublicRelays Ok, got {other:?}"),
+            };
+            assert_eq!(hyd3["hydrated"], true);
+            assert_eq!(hyd3["applied_external_lud16"], false);
+            let kept = rt3
+                .wallet_for_slot(ProfileSlot::Personal)
+                .bound_address(ProfileSlot::Personal)
+                .unwrap();
+            assert_eq!(kept.state, LightningAddressState::ActiveSparkBound);
+            assert_eq!(kept.lud16, format!("grace_kijiji@{DEFAULT_PLATFORM_LNURL_DOMAIN}"));
+        }
+    }
+
+    #[test]
+    fn sprint_d2_remediation_sec_d09_cr_sd_nb02_and_nb07() {
+        let clock = Arc::new(VirtualClock::new(1_760_020_000));
+        let now = clock.now_unix();
+        let rng = Arc::new(SeededDeterministicRng::new(9879));
+        let sandbox = CleanStartSandbox::new("sprint_d2_remediation");
+        let msk = "e9".repeat(32);
+
+        enum MockMemberMeResponse {
+            Ok(adapter_relay_sync::http_client::MemberSelfProfileWireResult),
+            Err(ErrorCode),
+        }
+
+        struct RemediationMockTransport {
+            member_me: Mutex<MockMemberMeResponse>,
+            nip11_doc: Mutex<Option<adapter_relay_sync::http_client::Nip11FetchedDocument>>,
+            sync_events: Mutex<Vec<NostrEventEnvelope>>,
+        }
+
+        impl LiveNetworkTransport for RemediationMockTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _r: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument>
+            {
+                let doc = self.nip11_doc.lock().unwrap().clone();
+                Box::pin(async move {
+                    doc.ok_or_else(|| DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _r: &'a str,
+                _i: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::AdmissionRedeemWireResult,
+            > {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _r: &'a str,
+                _s: Option<i64>,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                _t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+                let evs = self.sync_events.lock().unwrap().clone();
+                Box::pin(async move {
+                    Ok(network::RelaySyncBatchResult {
+                        events: evs,
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _r: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                _t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+                Box::pin(async move {
+                    Ok(network::RelayPublishResult {
+                        accepted: true,
+                        message: String::new(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _p: &'a str,
+                _s: Option<i64>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _p: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _kp: &'a [String],
+                _c: tokio::sync::watch::Receiver<u64>,
+                _t: &'a str,
+            ) -> network::TransportFuture<'a, (bool, String)> {
+                Box::pin(async move { Ok((true, String::new())) })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sc: MediaClass,
+                _m: &'a str,
+                _b: &'a [u8],
+                _sha: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::BlossomUploadWireResult,
+            > {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sha: &'a str,
+                _sc: MediaClass,
+                _a: Option<&'a str>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult>
+            {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn fetch_member_self_profile<'a>(
+                &'a self,
+                _r: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::MemberSelfProfileWireResult,
+            > {
+                let res = match &*self.member_me.lock().unwrap() {
+                    MockMemberMeResponse::Ok(v) => Ok(v.clone()),
+                    MockMemberMeResponse::Err(code) => Err(DomainError::new(*code, "mock", t)),
+                };
+                Box::pin(async move { res })
+            }
+        }
+
+        let nip11_doc = adapter_relay_sync::http_client::Nip11FetchedDocument {
+            canonical_wss_url: "wss://relay.rejoin.example".to_string(),
+            relay_host: "relay.rejoin.example".to_string(),
+            canonical_blossom_url: "https://media.rejoin.example".to_string(),
+            pubkey: Some("b".repeat(64)),
+            p2p_listing_expiry_days: 30,
+            market_categories: vec![],
+            doc: core_types::CircularEconomyNip11V1 {
+                supported_nips: vec![1, 11, 42, 70],
+                limitation: core_types::Nip11Limitation {
+                    auth_required: true,
+                    restricted_writes: true,
+                },
+                circular_economy_profile: core_types::CircularEconomyProfileV1 {
+                    version: "1.0".to_string(),
+                    relay_auth_mode: "nip42_required".to_string(),
+                    nip42_max_skew_seconds: 60,
+                    admission_modes: vec!["invite_code".to_string()],
+                    blossom_url: "https://media.rejoin.example".to_string(),
+                    blossom_private_class: "class_b1".to_string(),
+                    steward_report_delivery: "nip17_gift_wrap".to_string(),
+                    directory_card: core_types::DirectoryCard7Fields {
+                        name: "Rejoin Hub".to_string(),
+                        welcome_summary: "Welcome back".to_string(),
+                        approx_member_count: 12,
+                        verified_merchant_count: 2,
+                        supported_languages: vec!["en".to_string()],
+                        local_currency: "KES".to_string(),
+                        public_classroom_preview_refs: vec![],
+                    },
+                    board_policy_summary: core_types::BoardPolicySummary {
+                        merchant_max_active_discounts: 2,
+                        merchant_broadcast_max_per_24h: 1,
+                        merchant_discount_max_expiry_seconds: 604_800,
+                    },
+                    lnurl_profile: None,
+                },
+            },
+        };
+
+        let transport = Arc::new(RemediationMockTransport {
+            member_me: Mutex::new(MockMemberMeResponse::Err(ErrorCode::RelayUnreachable)),
+            nip11_doc: Mutex::new(Some(nip11_doc)),
+            sync_events: Mutex::new(Vec::new()),
+        });
+
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                    db_path: sandbox.db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-rem-cfg",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let own_pk = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-rem-prov")
+            .unwrap();
+
+        // 1. CR-SD-NB02: PublicInternational kind:0 same-timestamp tie-breaker picks lowest lexical event ID!
+        let peer_vault = SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(9880),
+            "123456",
+            "t-rem-peer",
+        )
+        .unwrap();
+        let ev_a = peer_vault
+            .sign_nostr_event(
+                now,
+                0,
+                vec![],
+                serde_json::json!({"display_name": "Candidate A"}).to_string(),
+                "t-rem-tie-a",
+            )
+            .unwrap();
+        let ev_b = peer_vault
+            .sign_nostr_event(
+                now,
+                0,
+                vec![],
+                serde_json::json!({"display_name": "Candidate B"}).to_string(),
+                "t-rem-tie-b",
+            )
+            .unwrap();
+        let (low_ev, high_ev) = if ev_a.id < ev_b.id {
+            (ev_a, ev_b)
+        } else {
+            (ev_b, ev_a)
+        };
+        assert!(rt
+            .ingest_synced_profile_metadata_kind0(
+                RelayScope::PublicInternational,
+                &high_ev,
+                "t-rem-tie-1"
+            )
+            .unwrap());
+        assert!(rt
+            .ingest_synced_profile_metadata_kind0(
+                RelayScope::PublicInternational,
+                &low_ev,
+                "t-rem-tie-2"
+            )
+            .unwrap());
+        assert_eq!(
+            rt.profiles
+                .lock()
+                .unwrap()
+                .international_profiles
+                .get(peer_vault.nostr_pubkey_hex64())
+                .unwrap()
+                .event_id,
+            low_ev.id
+        );
+        // Re-ingesting higher id at same created_at MUST NOT displace lowest lexical id!
+        assert!(!rt
+            .ingest_synced_profile_metadata_kind0(
+                RelayScope::PublicInternational,
+                &high_ev,
+                "t-rem-tie-3"
+            )
+            .unwrap());
+
+        // 2. CR-SD-NB07: JoinCommunityLive immediately refreshes returning Steward's role via /api/v1/member/me!
+        let local_note = rt
+            .security
+            .sign_and_validate_egress_event(
+                RelayScope::LocalCommunity,
+                RelayScope::LocalCommunity,
+                &[],
+                1,
+                vec![vec!["-".to_string()]],
+                "Community post for cache purge test".to_string(),
+                rt.entropy.as_ref(),
+                "t-rem-note",
+            )
+            .unwrap();
+        *transport.sync_events.lock().unwrap() = vec![local_note];
+        *transport.member_me.lock().unwrap() = MockMemberMeResponse::Ok(
+            adapter_relay_sync::http_client::MemberSelfProfileWireResult {
+                pubkey: own_pk.clone(),
+                roles: vec![CommunityRole::Neighbor, CommunityRole::Owner],
+                primary_role: CommunityRole::Owner,
+                enrolled_cohorts: vec![],
+                is_banned: false,
+            },
+        );
+        let join_msg = match rt.execute_command(
+            RuntimeCommand::JoinCommunityLive {
+                relay_url: "wss://relay.rejoin.example".to_string(),
+                invite_code: None,
+                expected_blossom_url: Some("https://media.rejoin.example".to_string()),
+            },
+            "t-rem-join",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected JoinCommunityLive Ok, got {other:?}"),
+        };
+        let join_dto: JoinCommunityLiveResponseDto = serde_json::from_str(&join_msg).unwrap();
+        assert_eq!(
+            join_dto.role,
+            CommunityRole::Owner,
+            "CR-SD-NB07: returning Steward MUST get authoritative Owner role immediately on JoinCommunityLive"
+        );
+        assert_eq!(rt.query_profile_state().active_community.role, CommunityRole::Owner);
+        assert!(
+            !rt.cached_local_events.lock().unwrap().is_empty(),
+            "local event cache should be populated after join"
+        );
+        assert!(
+            rt.persistence_port()
+                .get(NS_APP_STATE, APP_STATE_KEY_SYNCED_LOCAL_EVENTS)
+                .unwrap()
+                .is_some(),
+            "persisted synced_local_events_v1 should exist before SEC-D-09 ban purge"
+        );
+
+        // 3a. SEC-D-09 (is_banned: true): SyncActiveCommunity MUST immediately purge RAM + persisted caches
+        //     and latch revoked_or_closed = true + Disconnected!
+        *transport.member_me.lock().unwrap() = MockMemberMeResponse::Ok(
+            adapter_relay_sync::http_client::MemberSelfProfileWireResult {
+                pubkey: own_pk.clone(),
+                roles: vec![CommunityRole::Neighbor],
+                primary_role: CommunityRole::Neighbor,
+                enrolled_cohorts: vec![],
+                is_banned: true,
+            },
+        );
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: false,
+                    flush_outbox_first: false,
+                },
+                "t-rem-secd09-ban",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayMembershipDenied
+        ));
+        assert!(rt.sync_tracker.lock().unwrap().revoked_or_closed);
+        assert_eq!(
+            rt.sync_tracker.lock().unwrap().connectivity,
+            SyncConnectivity::Disconnected
+        );
+        assert!(rt.cached_local_events.lock().unwrap().is_empty());
+        assert!(
+            rt.persistence_port()
+                .get(NS_APP_STATE, APP_STATE_KEY_SYNCED_LOCAL_EVENTS)
+                .unwrap()
+                .is_none(),
+            "SEC-D-09 MUST delete persisted community caches on is_banned=true"
+        );
+
+        // 3b. SEC-D-09 (HTTP 403 RelayMembershipDenied): re-populate cache, recover, then verify 403 purges!
+        *transport.member_me.lock().unwrap() = MockMemberMeResponse::Ok(
+            adapter_relay_sync::http_client::MemberSelfProfileWireResult {
+                pubkey: own_pk,
+                roles: vec![CommunityRole::BoardAdmin],
+                primary_role: CommunityRole::BoardAdmin,
+                enrolled_cohorts: vec![],
+                is_banned: false,
+            },
+        );
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: false,
+                    flush_outbox_first: false,
+                },
+                "t-rem-recover",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(!rt.cached_local_events.lock().unwrap().is_empty());
+
+        *transport.member_me.lock().unwrap() =
+            MockMemberMeResponse::Err(ErrorCode::RelayMembershipDenied);
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: false,
+                    flush_outbox_first: false,
+                },
+                "t-rem-secd09-403",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayMembershipDenied
+        ));
+        assert!(rt.sync_tracker.lock().unwrap().revoked_or_closed);
+        assert_eq!(
+            rt.sync_tracker.lock().unwrap().connectivity,
+            SyncConnectivity::Disconnected
+        );
+        assert!(rt.cached_local_events.lock().unwrap().is_empty());
+        assert!(
+            rt.persistence_port()
+                .get(NS_APP_STATE, APP_STATE_KEY_SYNCED_LOCAL_EVENTS)
+                .unwrap()
+                .is_none(),
+            "SEC-D-09 MUST delete persisted community caches on HTTP 403 RelayMembershipDenied"
+        );
     }
 }
