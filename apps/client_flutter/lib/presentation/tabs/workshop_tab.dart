@@ -117,7 +117,7 @@ class WorkshopTabBody extends StatelessWidget {
                 .clamp(158.0, 240.0);
         return GridView.builder(
           key: const Key('workshop_tools_grid'),
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 116),
+          padding: const EdgeInsetsDirectional.fromSTEB(16, 16, 16, 116),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: crossAxisCount,
             crossAxisSpacing: 12,
@@ -158,77 +158,80 @@ class _WorkshopToolTile extends StatelessWidget {
         key: Key('workshop_tool_tile_${tool.id}'),
         onTap: onTap,
         borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: isExternal
-                          ? KijijiTokens.surfacePaper
-                          : KijijiTokens.surfaceSunGold,
-                      borderRadius: BorderRadius.circular(13),
-                    ),
-                    child: Center(
-                      child: KijijiStiftIcon(
-                        icon,
-                        size: 20,
-                        color: KijijiTokens.surfaceEspresso,
-                      ),
-                    ),
-                  ),
-                  const Spacer(),
-                  if (isExternal)
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
                     Container(
-                      key: Key('workshop_tool_external_badge_${tool.id}'),
-                      width: 24,
-                      height: 24,
+                      width: 40,
+                      height: 40,
                       decoration: BoxDecoration(
-                        color: KijijiTokens.surfacePaper,
-                        borderRadius: BorderRadius.circular(8),
+                        color: isExternal
+                            ? KijijiTokens.surfacePaper
+                            : KijijiTokens.surfaceSunGold,
+                        borderRadius: BorderRadius.circular(13),
                       ),
-                      child: const Center(
+                      child: Center(
                         child: KijijiStiftIcon(
-                          StiftIconId.externalLink,
-                          size: 13,
-                          color: KijijiTokens.inkMuted,
+                          icon,
+                          size: 20,
+                          color: KijijiTokens.surfaceEspresso,
                         ),
                       ),
                     ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              Text(
-                tool.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w800,
-                  height: 1.2,
-                  color: KijijiTokens.inkPrimary,
+                    const Spacer(),
+                    if (isExternal)
+                      Container(
+                        key: Key('workshop_tool_external_badge_${tool.id}'),
+                        width: 24,
+                        height: 24,
+                        decoration: BoxDecoration(
+                          color: KijijiTokens.surfacePaper,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: const Center(
+                          child: KijijiStiftIcon(
+                            StiftIconId.externalLink,
+                            size: 13,
+                            color: KijijiTokens.inkMuted,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
-              ),
-              const SizedBox(height: 4),
-              Flexible(
-                child: Text(
-                  tool.subtitle,
+                const SizedBox(height: 14),
+                Text(
+                  tool.title,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                    fontSize: 11.5,
-                    height: 1.3,
-                    color: KijijiTokens.inkSecondary,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    height: 1.2,
+                    color: KijijiTokens.inkPrimary,
                   ),
                 ),
-              ),
-            ],
+                const SizedBox(height: 4),
+                Flexible(
+                  child: Text(
+                    tool.subtitle,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      height: 1.3,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

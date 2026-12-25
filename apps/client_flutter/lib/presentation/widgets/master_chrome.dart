@@ -325,7 +325,7 @@ class EspressoMasterHeader extends StatelessWidget {
       child: SafeArea(
         bottom: false,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 6, 12, 14),
+          padding: const EdgeInsetsDirectional.fromSTEB(16, 6, 12, 14),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
@@ -382,9 +382,9 @@ class EspressoMasterHeader extends StatelessWidget {
                               color: headerFg,
                             ),
                             if (unreadNotificationsCount > 0)
-                              Positioned(
+                              PositionedDirectional(
                                 top: -1,
-                                right: -1,
+                                end: -1,
                                 child: Container(
                                   key: const Key(
                                     'header_notifications_unread_dot',
@@ -447,9 +447,9 @@ class FloatingCappuccinoDock extends StatelessWidget {
       child: LayoutBuilder(
         builder: (BuildContext context, BoxConstraints constraints) {
           final bool isNarrow = constraints.maxWidth < 356;
-          final EdgeInsets outerMargin = isNarrow
-              ? const EdgeInsets.fromLTRB(4, 12, 4, 6)
-              : const EdgeInsets.fromLTRB(12, 14, 12, 14);
+          final EdgeInsetsGeometry outerMargin = isNarrow
+              ? const EdgeInsetsDirectional.fromSTEB(4, 12, 4, 6)
+              : const EdgeInsetsDirectional.fromSTEB(12, 14, 12, 14);
           final EdgeInsets innerPadding = isNarrow
               ? EdgeInsets.zero
               : const EdgeInsets.symmetric(horizontal: 6);
@@ -603,7 +603,7 @@ class DesktopMasterSidebar extends StatelessWidget {
           children: <Widget>[
             Container(
               width: double.infinity,
-              padding: const EdgeInsets.fromLTRB(18, 22, 18, 18),
+              padding: const EdgeInsetsDirectional.fromSTEB(18, 22, 18, 18),
               color: KijijiTokens.surfaceEspresso,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,

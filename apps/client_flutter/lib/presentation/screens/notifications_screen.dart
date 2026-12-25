@@ -207,12 +207,12 @@ class NotificationsScreen extends StatelessWidget {
               SafeArea(
                 bottom: false,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 8, 16, 16),
+                  padding: const EdgeInsetsDirectional.fromSTEB(8, 8, 16, 16),
                   child: Row(
                     children: <Widget>[
                       IconButton(
                         key: const Key('notifications_back_btn'),
-                        tooltip: 'Back',
+                        tooltip: AppStrings.t(language, 'back'),
                         constraints: const BoxConstraints(
                           minWidth: 44,
                           minHeight: 44,
@@ -266,7 +266,7 @@ class NotificationsScreen extends StatelessWidget {
                     child: notifications.isEmpty
                         ? Center(
                             child: SingleChildScrollView(
-                              padding: EdgeInsets.fromLTRB(
+                              padding: EdgeInsetsDirectional.fromSTEB(
                                 0,
                                 24,
                                 0,
@@ -278,10 +278,13 @@ class NotificationsScreen extends StatelessWidget {
                                 ),
                                 assetPath:
                                     'assets/stickers/notifications_empty.png',
-                                title: 'All caught up',
+                                title: AppStrings.t(language, 'all_caught_up'),
                                 subtitle:
                                     'Private alerts for Bitcoin payments, local deals, and community events appear here — no message text ever leaves your community.',
-                                ctaLabel: 'Explore Townsquare',
+                                ctaLabel: AppStrings.t(
+                                  language,
+                                  'explore_townsquare',
+                                ),
                                 ctaKey: const Key(
                                   'notifications_explore_townsquare_btn',
                                 ),
@@ -294,7 +297,7 @@ class NotificationsScreen extends StatelessWidget {
                           )
                         : ListView.separated(
                             key: const Key('notifications_list'),
-                            padding: EdgeInsets.fromLTRB(
+                            padding: EdgeInsetsDirectional.fromSTEB(
                               16,
                               16,
                               16,

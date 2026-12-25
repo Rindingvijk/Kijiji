@@ -182,7 +182,8 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
     if (widget.lesson.hasAudio && !widget.lesson.isDripLocked) {
       _audioPlayer = LessonAudioPlayer(
         audioUrl: widget.lesson.audioUrl,
-        allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+        allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl ??
+            widget.facade?.activeBlossomOriginUrl,
         durationLabel:
             widget.lesson.audioDurationLabel ?? widget.lesson.durationLabel,
       );
@@ -361,7 +362,8 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
 
     final ParsedLessonMarkdown parsed = parseLessonMarkdown(
       lesson.markdownBody.isNotEmpty ? lesson.markdownBody : lesson.summary,
-      allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+      allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl ??
+          widget.facade?.activeBlossomOriginUrl,
     );
     final ClassroomLessonModel? nextLesson = _findNextUnlockedLesson();
 
@@ -525,8 +527,12 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                   if (lesson.hasBlossomVideo) ...<Widget>[
                     ClassroomBlossomVideoCard(
                       blossomVideoUrl: lesson.blossomVideoUrl!,
-                      allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+                      allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl ??
+                          widget.facade?.activeBlossomOriginUrl,
                       title: lesson.title,
+                      onOpenExternalUrl: widget.facade != null
+                          ? widget.facade!.openExternalHttpsUrl
+                          : null,
                     ),
                     const SizedBox(height: 14),
                   ],
@@ -764,8 +770,12 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
       case LessonYoutubeVideoBlock():
         return ClassroomVideoCard(
           videoId: block.videoId,
-          allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
+          allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl ??
+              widget.facade?.activeBlossomOriginUrl,
           title: widget.lesson.title,
+          onOpenExternalUrl: widget.facade != null
+              ? widget.facade!.openExternalHttpsUrl
+              : null,
         );
       case LessonBlossomImageBlock():
         return ClipRRect(
@@ -1096,16 +1106,36 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                   minimumSize: const Size(44, 44),
                 ),
                 onPressed: () {
+                  final String? pinnedPdfUrl =
+                      sanitizePinnedBlossomAttachmentUrl(
+                    lesson.pdfUrl,
+                    allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl ??
+                        widget.facade?.activeBlossomOriginUrl,
+                  );
                   setState(() {
-                    _pdfNotice = 'Sanitized PDF "$title" verified & ready offline.';
+                    _pdfNotice = pinnedPdfUrl != null && widget.facade != null
+                        ? 'Opening "$title"…'
+                        : 'Sanitized PDF "$title" verified & ready offline.';
                   });
+                  if (pinnedPdfUrl != null && widget.facade != null) {
+                    widget.facade!
+                        .openExternalHttpsUrl(pinnedPdfUrl)
+                        .then((bool opened) {
+                      if (!mounted) return;
+                      setState(() {
+                        _pdfNotice = opened
+                            ? 'Opened "$title" in your browser.'
+                            : 'Sanitized PDF "$title" verified & ready offline.';
+                      });
+                    }).ignore();
+                  }
                 },
                 icon: const KijijiStiftIcon(
                   StiftIconId.download,
                   size: 15,
                   color: KijijiTokens.surfaceEspresso,
                 ),
-                label: const Text('Open'),
+                label: const Text('Open PDF'),
               ),
             ],
           ),
@@ -1475,7 +1505,7 @@ class _ClassroomHomeworkSheetState extends State<_ClassroomHomeworkSheet> {
                 SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'End-to-end encrypted (NIP-17) · Delivered privately to your local community educators only.',
+                    'Private messages · End-to-end encrypted and delivered only to your local community educators.',
                     style: TextStyle(
                       fontSize: 12,
                       color: KijijiTokens.inkSecondary,

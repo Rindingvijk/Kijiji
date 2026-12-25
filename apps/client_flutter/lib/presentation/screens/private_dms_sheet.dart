@@ -571,7 +571,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
       children: <Widget>[
         _buildDragHandle(topSafePadding),
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 4, 8, 8),
+          padding: const EdgeInsetsDirectional.fromSTEB(16, 4, 8, 8),
           child: Row(
             children: <Widget>[
               const Expanded(
@@ -606,7 +606,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
         ),
         if (widget.facade.isActiveMemberTourist)
           const Padding(
-            padding: EdgeInsets.fromLTRB(16, 0, 16, 10),
+            padding: EdgeInsetsDirectional.fromSTEB(16, 0, 16, 10),
             child: Text(
               'As a guest, you can message verified merchants and community stewards',
               key: Key('dm_tourist_picker_notice'),
@@ -618,7 +618,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
             ),
           ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          padding: const EdgeInsetsDirectional.fromSTEB(16, 0, 16, 12),
           child: TextField(
             key: const Key('dm_contact_search_input'),
             controller: _contactSearchController,
@@ -648,7 +648,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
           child: filteredPeers.isEmpty
               ? ListView(
                   controller: scrollController,
-                  padding: EdgeInsets.fromLTRB(
+                  padding: EdgeInsetsDirectional.fromSTEB(
                     16,
                     24,
                     16,
@@ -666,7 +666,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                 )
               : ListView.separated(
                   controller: scrollController,
-                  padding: EdgeInsets.fromLTRB(
+                  padding: EdgeInsetsDirectional.fromSTEB(
                     12,
                     8,
                     12,
@@ -814,7 +814,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
 
         // Clean single compact peer header row (NO "Private Messages", NO encryption subtitle!)
         Padding(
-          padding: EdgeInsets.fromLTRB(_openedViaPicker ? 4 : 14, 2, 8, 8),
+          padding: EdgeInsetsDirectional.fromSTEB(_openedViaPicker ? 4 : 14, 2, 8, 8),
           child: Row(
             children: <Widget>[
               if (_openedViaPicker)
@@ -928,7 +928,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
           child: messages.isEmpty
               ? ListView(
                   controller: scrollController,
-                  padding: const EdgeInsets.fromLTRB(16, 28, 16, 24),
+                  padding: const EdgeInsetsDirectional.fromSTEB(16, 28, 16, 24),
                   children: <Widget>[
                     EmptyStateStickerView(
                       assetPath: 'assets/stickers/direct_messages_empty.png',
@@ -941,7 +941,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                 )
               : ListView(
                   controller: scrollController,
-                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                  padding: const EdgeInsetsDirectional.fromSTEB(14, 12, 14, 12),
                   children: threadChildren,
                 ),
         ),
@@ -950,7 +950,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
         if (_errorMessage != null)
           Container(
             key: const Key('dm_error_banner'),
-            margin: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+            margin: const EdgeInsetsDirectional.fromSTEB(14, 0, 14, 8),
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
               color: KijijiTokens.statusDangerTint,
@@ -993,7 +993,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
               top: BorderSide(color: KijijiTokens.surfacePaper, width: 1),
             ),
           ),
-          padding: EdgeInsets.fromLTRB(
+          padding: EdgeInsetsDirectional.fromSTEB(
             12,
             8,
             12,
@@ -1120,7 +1120,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
 
     return Container(
       key: const Key('dm_product_context_card'),
-      margin: const EdgeInsets.fromLTRB(14, 10, 14, 2),
+      margin: const EdgeInsetsDirectional.fromSTEB(14, 10, 14, 2),
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: KijijiTokens.surfacePaper,
@@ -1234,11 +1234,11 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
           color: msg.isOutgoing
               ? KijijiTokens.surfaceEspresso
               : KijijiTokens.surfacePaper,
-          borderRadius: BorderRadius.only(
-            topLeft: const Radius.circular(16),
-            topRight: const Radius.circular(16),
-            bottomLeft: Radius.circular(msg.isOutgoing ? 16 : 5),
-            bottomRight: Radius.circular(msg.isOutgoing ? 5 : 16),
+          borderRadius: BorderRadiusDirectional.only(
+            topStart: const Radius.circular(16),
+            topEnd: const Radius.circular(16),
+            bottomStart: Radius.circular(msg.isOutgoing ? 16 : 5),
+            bottomEnd: Radius.circular(msg.isOutgoing ? 5 : 16),
           ),
         ),
         child: Text(
@@ -1256,7 +1256,9 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
     return Padding(
       padding: EdgeInsets.only(bottom: bottomMargin),
       child: Align(
-        alignment: msg.isOutgoing ? Alignment.centerRight : Alignment.centerLeft,
+        alignment: msg.isOutgoing
+            ? AlignmentDirectional.centerEnd
+            : AlignmentDirectional.centerStart,
         child: Row(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.end,
@@ -1291,7 +1293,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
 
     if (msg.isOutgoing) {
       return Align(
-        alignment: Alignment.centerRight,
+        alignment: AlignmentDirectional.centerEnd,
         child: Container(
           key: Key('dm_payment_request_card_${msg.id}'),
           margin: const EdgeInsets.only(bottom: 10),
@@ -1403,7 +1405,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
 
     // Incoming Payment Request Card (SEC-FT2-01 verified sats + mismatch warning + locked Pay Now)
     return Align(
-      alignment: Alignment.centerLeft,
+      alignment: AlignmentDirectional.centerStart,
       child: Container(
         key: Key('dm_payment_request_card_${msg.id}'),
         margin: const EdgeInsets.only(bottom: 10),

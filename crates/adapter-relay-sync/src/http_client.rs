@@ -49,6 +49,8 @@ pub const NIP11_MAX_BODY_BYTES: usize = 64 * 1024;
 pub const JSON_API_MAX_BODY_BYTES: usize = 16 * 1024;
 /// Maximum HTTP response body size for `GET /api/v1/map/merchants` (`512 KiB`, `ADR-0007`).
 pub const MAP_MERCHANTS_MAX_BODY_BYTES: usize = 512 * 1024;
+/// Maximum HTTP response body size for public BTC fiat exchange rates (`64 KiB`, `H1`, `CR-SC-NB-02`).
+pub const FIAT_RATES_MAX_BODY_BYTES: usize = 64 * 1024;
 /// Maximum merchant pins accepted in a single `GET /api/v1/map/merchants` response (`ADR-0007`).
 pub const MAP_MERCHANTS_MAX_PINS: usize = 600;
 /// Maximum HTTP/1.1 response header block byte ceiling (`16 KiB`).
@@ -65,10 +67,23 @@ const MAX_OUTBOUND_HEADER_VALUE_BYTES: usize = 16 * 1024;
 pub const NIP11_TIMEOUT: Duration = Duration::from_secs(5);
 /// Single end-to-end deadline for `/api/v1/admission/redeem` (`10 s`).
 pub const ADMISSION_REDEEM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Single end-to-end deadline for `PUT /api/v1/handles/{slot}` (`10 s`).
+pub const HANDLE_PUT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for `GET /api/v1/map/merchants` (`10 s`, `ADR-0007`).
 pub const MAP_MERCHANTS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Single end-to-end deadline for public BTC fiat exchange rates (`6 s`, `H1`).
+pub const FIAT_RATES_TIMEOUT: Duration = Duration::from_secs(6);
 /// Single end-to-end deadline for Blossom upload/download (`30 s`, `SEC-M22-04`).
 pub const BLOSSOM_TIMEOUT: Duration = Duration::from_secs(30);
+
+const COINBASE_RATES_HOST: &str = "api.coinbase.com";
+#[cfg(feature = "live-relay-tls")]
+const COINBASE_RATES_PATH: &str = "/v2/exchange-rates?currency=BTC";
+const PUBLIC_FIAT_RATES_ALLOWLIST: &[&str] = &[
+    "USD", "EUR", "KES", "TZS", "UGX", "ZAR", "NGN", "GHS", "XOF", "PKR", "GBP", "CAD", "BRL",
+    "MXN",
+];
+const MAX_SATS_PER_MAJOR_UNIT_X100: u64 = 100_000_000_000;
 
 /// Validated NIP-11 fetch result including optional top-level `pubkey`, canonical bare `blossom_url`,
 /// community `p2p_listing_expiry_days` (`1..=365`, default `30`), and community `market_categories`
@@ -187,6 +202,28 @@ pub struct MapMerchantsWireResponse {
     pub tile_proxy_enabled: bool,
     pub bbox: Option<MapBoundingBoxWire>,
     pub merchants: Vec<MapMerchantPinWire>,
+}
+
+/// Strictly typed `PUT /api/v1/handles/{slot}` wire response matching
+/// `services/relay-server/src/ws_transport/mod.rs` (`SEC-P4S5-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandlePutWireResponse {
+    pub handle_normalized: String,
+    pub handle_skeleton: String,
+    pub confusable_skeleton: String,
+    pub profile_slot: String,
+    pub status: String,
+    pub lnurl_domain: String,
+    pub lud16: Option<String>,
+    pub reserved_until_unix: Option<i64>,
+}
+
+/// Privacy-safe BTC fiat exchange rate quote parsed from a zero-auth public feed (`H1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicBtcFiatRateQuote {
+    pub currency_code: String,
+    pub sats_per_major_unit_x100: u64,
 }
 
 #[derive(Deserialize)]
@@ -953,6 +990,209 @@ pub fn parse_map_merchants_http_response(
     }
 }
 
+/// Builds the canonical compact JSON body for `PUT /api/v1/handles/{slot}` so NIP-98 `payload`
+/// SHA-256 hashes computed by callers match outbound wire bytes identically.
+#[must_use]
+pub fn build_handle_put_request_body(handle: &str, status: &str) -> String {
+    serde_json::json!({
+        "handle": handle,
+        "status": status,
+    })
+    .to_string()
+}
+
+/// Maps HTTP status & validates `PUT /api/v1/handles/{slot}` response fail-closed:
+/// - `3xx` -> `RelayFailClosedMisconfigured` (`max_redirects = 0`)
+/// - `200 | 201` -> strict `HandlePutWireResponse` (`deny_unknown_fields`)
+/// - `401` -> `RelayAuthChallengeFailed`
+/// - `403` -> `RelayChannelAclDenied`
+/// - `409` -> `HandleReservedOrImpersonation`
+/// - `429` -> `RelayRateLimited`
+/// - `400` -> `HandleFormatInvalid`
+pub fn parse_handle_put_http_response(
+    status: u16,
+    body: &[u8],
+    expected_slot: &str,
+    trace_id: &str,
+) -> Result<HandlePutWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 | 201 => {
+            if body.is_empty() || body.len() > JSON_API_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("handle PUT response empty or exceeded 16 KiB cap"));
+            }
+            let parsed: HandlePutWireResponse = serde_json::from_slice(body).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("handle PUT 2xx response failed strict HandlePutWireResponse schema")
+            })?;
+            if parsed.profile_slot != expected_slot
+                || !matches!(parsed.status.as_str(), "reserved_pending_backup" | "active")
+                || parsed.handle_normalized.trim().is_empty()
+                || !is_valid_public_fqdn(&parsed.lnurl_domain.to_ascii_lowercase())
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("handle PUT response contained invalid slot, status, handle, or domain"));
+            }
+            Ok(parsed)
+        }
+        400 => Err(DomainError::new(
+            ErrorCode::HandleFormatInvalid,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("handle PUT rejected as invalid handle format or slot")),
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("handle PUT NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            ErrorCode::RelayChannelAclDenied,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("handle PUT forbidden by community relay ACL")),
+        409 => Err(DomainError::new(
+            ErrorCode::HandleReservedOrImpersonation,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("handle PUT rejected due to reservation, collision, or impersonation conflict")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("handle PUT rate-limited by community relay")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("handle PUT endpoint returned unexpected HTTP status"),
+        ),
+    }
+}
+
+/// Pure parser for Coinbase zero-auth public `GET /v2/exchange-rates?currency=BTC` JSON (`H1`).
+/// Converts fiat-per-BTC prices strictly for allowlisted currencies into bounded integer
+/// `sats_per_major_unit_x100` (`1..=100_000_000_000`), failing closed on malformed/empty/oversized
+/// payloads or when zero valid allowlisted quotes can be extracted.
+pub fn parse_coinbase_btc_rates_json(
+    body: &[u8],
+    trace_id: &str,
+) -> Result<Vec<PublicBtcFiatRateQuote>, DomainError> {
+    if body.is_empty() || body.len() > FIAT_RATES_MAX_BODY_BYTES {
+        return Err(DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("public BTC fiat rates body empty or exceeded 64 KiB cap"));
+    }
+    let val: Value = serde_json::from_slice(body).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("public BTC fiat rates body is not valid JSON")
+    })?;
+    let data = val.get("data").and_then(Value::as_object).ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("public BTC fiat rates JSON missing data object")
+    })?;
+    if let Some(base_val) = data.get("currency") {
+        let base_ok = base_val
+            .as_str()
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("BTC"));
+        if !base_ok {
+            return Err(DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("public BTC fiat rates base currency must be BTC"));
+        }
+    }
+    let rates = data
+        .get("rates")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("public BTC fiat rates JSON missing data.rates object")
+        })?;
+
+    let mut quotes = Vec::with_capacity(PUBLIC_FIAT_RATES_ALLOWLIST.len());
+    for &ccy in PUBLIC_FIAT_RATES_ALLOWLIST {
+        let Some(raw_val) = rates.get(ccy) else {
+            continue;
+        };
+        let parsed_price = match raw_val {
+            Value::String(s) => s.trim().parse::<f64>().ok(),
+            Value::Number(n) => n.as_f64(),
+            _ => None,
+        };
+        let Some(btc_price_in_ccy) = parsed_price else {
+            continue;
+        };
+        if !btc_price_in_ccy.is_finite() || btc_price_in_ccy <= 0.0 {
+            continue;
+        }
+        let raw_x100 = (100_000_000.0_f64 / btc_price_in_ccy) * 100.0_f64;
+        if !raw_x100.is_finite()
+            || raw_x100 <= 0.0
+            || raw_x100 > (MAX_SATS_PER_MAJOR_UNIT_X100 as f64)
+        {
+            continue;
+        }
+        let rounded = raw_x100.round() as u64;
+        if rounded == 0 || rounded > MAX_SATS_PER_MAJOR_UNIT_X100 {
+            continue;
+        }
+        quotes.push(PublicBtcFiatRateQuote {
+            currency_code: ccy.to_string(),
+            sats_per_major_unit_x100: rounded,
+        });
+    }
+
+    if quotes.is_empty() {
+        return Err(DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("public BTC fiat rates payload yielded zero valid allowlisted quotes"));
+    }
+    Ok(quotes)
+}
+
 fn extract_server_error_code(body: &[u8]) -> Option<ErrorCode> {
     let val: Value = serde_json::from_slice(body).ok()?;
     let code_str = val.get("error")?.as_str()?;
@@ -1528,6 +1768,219 @@ impl PinnedRelayHttpsClient {
         }
     }
 
+    /// Registers or updates a community handle via `PUT https://<relay_host>/api/v1/handles/{slot}`
+    /// (`slot` strictly `"personal" | "shop"`) with NIP-98 `X-Nostr-Auth` (`kind:27235`),
+    /// `max_redirects = 0`, bounded response `<= 16 KiB`, and `10 s` deadline.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_community_handle(
+        &self,
+        relay_wss_url: &str,
+        slot: &str,
+        handle: &str,
+        status: &str,
+        nip98_auth_header: &str,
+        trace_id: &str,
+    ) -> Result<HandlePutWireResponse, DomainError> {
+        let (host, trimmed_handle) = validate_handle_put_args(
+            relay_wss_url,
+            slot,
+            handle,
+            status,
+            nip98_auth_header,
+            trace_id,
+        )?;
+        let body = Zeroizing::new(build_handle_put_request_body(trimmed_handle, status));
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (&host, &body);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.put_community_handle_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    slot,
+                    body.as_bytes(),
+                    nip98_auth_header,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(HANDLE_PUT_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("community handle PUT HTTPS request exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline SSRF / DNS-rebind tests
+    /// against `PUT /api/v1/handles/{slot}`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_community_handle_with_resolved_ips(
+        &self,
+        relay_wss_url: &str,
+        resolved_ips: &[IpAddr],
+        slot: &str,
+        handle: &str,
+        status: &str,
+        nip98_auth_header: &str,
+        trace_id: &str,
+    ) -> Result<HandlePutWireResponse, DomainError> {
+        let (host, trimmed_handle) = validate_handle_put_args(
+            relay_wss_url,
+            slot,
+            handle,
+            status,
+            nip98_auth_header,
+            trace_id,
+        )?;
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )?;
+        let body = Zeroizing::new(build_handle_put_request_body(trimmed_handle, status));
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (pinned_addr, &body);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                HANDLE_PUT_TIMEOUT,
+                self.put_community_handle_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    slot,
+                    body.as_bytes(),
+                    nip98_auth_header,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("community handle PUT HTTPS request exceeded 10s deadline")
+            })?
+        }
+    }
+
+    /// Fetches zero-auth privacy-safe BTC fiat exchange rates from
+    /// `GET https://api.coinbase.com/v2/exchange-rates?currency=BTC` (`H1`):
+    /// SSRF-pinned post-DNS, `max_redirects = 0`, `<= 64 KiB` body, `6 s` deadline,
+    /// `User-Agent: Kijiji/0.5`, ZERO cookies, ZERO user/pubkey/community headers.
+    pub async fn fetch_public_btc_fiat_rates(
+        &self,
+        trace_id: &str,
+    ) -> Result<Vec<PublicBtcFiatRateQuote>, DomainError> {
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(COINBASE_RATES_HOST, REQUIRED_HTTPS_PORT, trace_id)
+                    .await
+                    .map_err(|_| {
+                        DomainError::new(
+                            ErrorCode::ExchangeRateUnavailable,
+                            MODULE_BOUNDARY,
+                            trace_id,
+                        )
+                        .with_detail("DNS resolution failed for public BTC fiat rates host")
+                    })?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    COINBASE_RATES_HOST,
+                    &ips,
+                    ErrorCode::ExchangeRateUnavailable,
+                    trace_id,
+                )?;
+                self.fetch_public_btc_fiat_rates_pinned_addr(
+                    pinned_addr,
+                    COINBASE_RATES_HOST,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(FIAT_RATES_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::ExchangeRateUnavailable,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("public BTC fiat rates HTTPS fetch exceeded 6s deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline SSRF / DNS-rebind tests
+    /// against `GET https://api.coinbase.com/v2/exchange-rates?currency=BTC` (`H1`).
+    pub async fn fetch_public_btc_fiat_rates_with_resolved_ips(
+        &self,
+        resolved_ips: &[IpAddr],
+        trace_id: &str,
+    ) -> Result<Vec<PublicBtcFiatRateQuote>, DomainError> {
+        let pinned_addr = select_pinned_https_dial_addr(
+            COINBASE_RATES_HOST,
+            resolved_ips,
+            ErrorCode::ExchangeRateUnavailable,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = pinned_addr;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                FIAT_RATES_TIMEOUT,
+                self.fetch_public_btc_fiat_rates_pinned_addr(
+                    pinned_addr,
+                    COINBASE_RATES_HOST,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::ExchangeRateUnavailable,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("public BTC fiat rates HTTPS fetch exceeded 6s deadline")
+            })?
+        }
+    }
+
     #[cfg(feature = "live-relay-tls")]
     async fn connect_tls_pinned(
         &self,
@@ -1787,6 +2240,160 @@ impl PinnedRelayHttpsClient {
         }
         parse_map_merchants_http_response(resp.status, &resp.body, trace_id)
     }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn put_community_handle_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        slot: &str,
+        body: &[u8],
+        nip98_auth_header: &str,
+        trace_id: &str,
+    ) -> Result<HandlePutWireResponse, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let path = format!("/api/v1/handles/{slot}");
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "PUT",
+            host,
+            &path,
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json"),
+                ("X-Nostr-Auth", nip98_auth_header),
+            ],
+            body,
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if matches!(resp.status, 200 | 201) {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("handle PUT 2xx Content-Type must be application/json"));
+            }
+        }
+        parse_handle_put_http_response(resp.status, &resp.body, slot, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn fetch_public_btc_fiat_rates_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        trace_id: &str,
+    ) -> Result<Vec<PublicBtcFiatRateQuote>, DomainError> {
+        let mut tls = self
+            .connect_tls_pinned(pinned_addr, host, trace_id)
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::ExchangeRateUnavailable,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("public BTC fiat rates TLS connect failed")
+            })?;
+        // Privacy-safe zero-auth GET: ONLY Accept + static User-Agent (ZERO cookies, ZERO pubkey/community headers!).
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "GET",
+            host,
+            COINBASE_RATES_PATH,
+            &[
+                ("Accept", "application/json"),
+                ("User-Agent", "Kijiji/0.5"),
+            ],
+            &[],
+            FIAT_RATES_MAX_BODY_BYTES,
+            ErrorCode::ExchangeRateUnavailable,
+            ErrorCode::ExchangeRateUnavailable,
+            trace_id,
+        )
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("public BTC fiat rates HTTP request failed")
+        })?;
+        if resp.status != 200 {
+            return Err(DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("public BTC fiat rates endpoint returned non-200 HTTP status"));
+        }
+        let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+            let media = ct.split(';').next().unwrap_or("").trim();
+            media.eq_ignore_ascii_case("application/json")
+        });
+        if !ct_ok {
+            return Err(DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("public BTC fiat rates Content-Type must be application/json"));
+        }
+        parse_coinbase_btc_rates_json(&resp.body, trace_id)
+    }
+}
+
+fn validate_handle_put_args<'a>(
+    relay_wss_url: &str,
+    slot: &str,
+    handle: &'a str,
+    status: &str,
+    nip98_auth_header: &str,
+    trace_id: &str,
+) -> Result<(String, &'a str), DomainError> {
+    let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+    if !matches!(slot, "personal" | "shop") {
+        return Err(
+            DomainError::new(ErrorCode::HandleFormatInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("handle PUT slot must be strictly 'personal' or 'shop'"),
+        );
+    }
+    if !matches!(status, "reserved_pending_backup" | "active") {
+        return Err(
+            DomainError::new(ErrorCode::HandleFormatInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("handle PUT status must be 'reserved_pending_backup' or 'active'"),
+        );
+    }
+    if handle.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+        return Err(
+            DomainError::new(ErrorCode::HandleFormatInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("handle contains forbidden control characters"),
+        );
+    }
+    let trimmed_handle = handle.trim();
+    if trimmed_handle.is_empty() || trimmed_handle.len() > 64 {
+        return Err(
+            DomainError::new(ErrorCode::HandleFormatInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("handle must be 1..=64 printable characters"),
+        );
+    }
+    validate_http_header_value_strict(
+        nip98_auth_header,
+        ErrorCode::RelayAuthChallengeFailed,
+        trace_id,
+    )?;
+    Ok((host, trimmed_handle))
 }
 
 fn validate_blossom_fetch_args(
@@ -2789,6 +3396,331 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn handle_put_ssrf_validation_and_http_status_mapping_fail_closed() {
+        let client = PinnedRelayHttpsClient::new().unwrap();
+        let valid_auth = r#"{"id":"abc","kind":27235}"#;
+        let pub_ip = ["93.184.216.34".parse::<IpAddr>().unwrap()];
+
+        // 1. Pre-dial URL SSRF rejection
+        for bad_url in [
+            "http://relay.handle.example",
+            "https://relay.handle.example:8443",
+            "https://127.0.0.1",
+            "https://169.254.169.254",
+            "https://relay.localhost",
+            "https://relay.onion",
+            "https://user@relay.handle.example",
+            "https://relay.handle.example/api/v1/handles/personal",
+        ] {
+            let err = client
+                .put_community_handle_with_resolved_ips(
+                    bad_url,
+                    &pub_ip,
+                    "personal",
+                    "alice",
+                    "active",
+                    valid_auth,
+                    "t-h-url",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RelayFailClosedMisconfigured);
+        }
+
+        // 2. Strict slot, status, handle, and header validation
+        for bad_slot in ["", "admin", "PERSONAL", "../shop", "shop/extra"] {
+            let err = client
+                .put_community_handle_with_resolved_ips(
+                    "wss://relay.handle.example",
+                    &pub_ip,
+                    bad_slot,
+                    "alice",
+                    "active",
+                    valid_auth,
+                    "t-h-slot",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::HandleFormatInvalid);
+        }
+        for bad_status in ["", "ACTIVE", "deleted", "revoked"] {
+            let err = client
+                .put_community_handle_with_resolved_ips(
+                    "wss://relay.handle.example",
+                    &pub_ip,
+                    "personal",
+                    "alice",
+                    bad_status,
+                    valid_auth,
+                    "t-h-status",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::HandleFormatInvalid);
+        }
+        for bad_handle in ["", "   ", "alice\r\n", &"a".repeat(65)] {
+            let err = client
+                .put_community_handle_with_resolved_ips(
+                    "wss://relay.handle.example",
+                    &pub_ip,
+                    "personal",
+                    bad_handle,
+                    "active",
+                    valid_auth,
+                    "t-h-handle",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::HandleFormatInvalid);
+        }
+        let err_crlf = client
+            .put_community_handle_with_resolved_ips(
+                "wss://relay.handle.example",
+                &pub_ip,
+                "personal",
+                "alice",
+                "active",
+                "abc\r\nX-Evil: 1",
+                "t-h-crlf",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_crlf.code, ErrorCode::RelayAuthChallengeFailed);
+
+        // 3. DNS rebinding / private IP rejection
+        for bad_ip_set in [
+            vec!["127.0.0.1".parse::<IpAddr>().unwrap()],
+            vec!["169.254.169.254".parse::<IpAddr>().unwrap()],
+            vec!["10.0.0.1".parse::<IpAddr>().unwrap()],
+            vec!["fc00::1".parse::<IpAddr>().unwrap()],
+            vec![
+                "93.184.216.34".parse::<IpAddr>().unwrap(),
+                "192.168.1.5".parse::<IpAddr>().unwrap(),
+            ],
+            vec![],
+        ] {
+            let err = client
+                .put_community_handle_with_resolved_ips(
+                    "wss://relay.handle.example",
+                    &bad_ip_set,
+                    "personal",
+                    "alice",
+                    "active",
+                    valid_auth,
+                    "t-h-rebind",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RelayFailClosedMisconfigured);
+        }
+
+        // 4. Canonical request body helper matches exact wire format
+        assert_eq!(
+            build_handle_put_request_body("alice", "active"),
+            r#"{"handle":"alice","status":"active"}"#
+        );
+
+        // 5. Strict 200 OK response parsing & deny_unknown_fields
+        let ok_body = serde_json::json!({
+            "handle_normalized": "alice",
+            "handle_skeleton": "alice",
+            "confusable_skeleton": "alice",
+            "profile_slot": "personal",
+            "status": "active",
+            "lnurl_domain": "relay.handle.example",
+            "lud16": "alice@relay.handle.example",
+            "reserved_until_unix": null
+        });
+        let parsed = parse_handle_put_http_response(
+            200,
+            &serde_json::to_vec(&ok_body).unwrap(),
+            "personal",
+            "t-h-ok",
+        )
+        .unwrap();
+        assert_eq!(parsed.handle_normalized, "alice");
+        assert_eq!(parsed.profile_slot, "personal");
+        assert_eq!(parsed.status, "active");
+        assert_eq!(parsed.lud16.as_deref(), Some("alice@relay.handle.example"));
+        assert_eq!(parsed.reserved_until_unix, None);
+
+        // Unknown extra field rejected fail-closed (`deny_unknown_fields`)
+        let bad_extra = serde_json::json!({
+            "handle_normalized": "alice",
+            "handle_skeleton": "alice",
+            "confusable_skeleton": "alice",
+            "profile_slot": "personal",
+            "status": "active",
+            "lnurl_domain": "relay.handle.example",
+            "lud16": "alice@relay.handle.example",
+            "reserved_until_unix": null,
+            "injected_field": true
+        });
+        assert_eq!(
+            parse_handle_put_http_response(
+                200,
+                &serde_json::to_vec(&bad_extra).unwrap(),
+                "personal",
+                "t-h-extra",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // Slot mismatch in 200 OK fails closed
+        assert_eq!(
+            parse_handle_put_http_response(
+                200,
+                &serde_json::to_vec(&ok_body).unwrap(),
+                "shop",
+                "t-h-slot-mismatch",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // 6. Authoritative HTTP status mappings
+        assert_eq!(
+            parse_handle_put_http_response(302, b"", "personal", "t-302")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        assert_eq!(
+            parse_handle_put_http_response(400, b"{}", "personal", "t-400")
+                .unwrap_err()
+                .code,
+            ErrorCode::HandleFormatInvalid
+        );
+        assert_eq!(
+            parse_handle_put_http_response(401, b"{}", "personal", "t-401")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayAuthChallengeFailed
+        );
+        assert_eq!(
+            parse_handle_put_http_response(403, b"{}", "personal", "t-403")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+        assert_eq!(
+            parse_handle_put_http_response(409, b"{}", "personal", "t-409")
+                .unwrap_err()
+                .code,
+            ErrorCode::HandleReservedOrImpersonation
+        );
+        assert_eq!(
+            parse_handle_put_http_response(429, b"{}", "personal", "t-429")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayRateLimited
+        );
+        assert_eq!(
+            parse_handle_put_http_response(503, b"{}", "personal", "t-503")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayUnreachable
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_coinbase_btc_rates_json_validation_and_ssrf_fail_closed() {
+        // 1. Valid payload parses allowlisted currencies with exact fixed-point rounding & ignores non-allowlisted
+        let valid_json = br#"{
+            "data": {
+                "currency": "BTC",
+                "rates": {
+                    "USD": "100000.00",
+                    "EUR": "80000.00",
+                    "KES": "10000000.00",
+                    "TZS": "250000000.0",
+                    "UGX": "370000000.0",
+                    "ZAR": "1800000.0",
+                    "NGN": "150000000.0",
+                    "GHS": "1500000.0",
+                    "XOF": "60000000.0",
+                    "PKR": "28000000.0",
+                    "GBP": "75000.0",
+                    "CAD": "140000.0",
+                    "BRL": "550000.0",
+                    "MXN": "2000000.0",
+                    "DOGE": "420000.0",
+                    "ETH": "30.0"
+                }
+            }
+        }"#;
+        let quotes = parse_coinbase_btc_rates_json(valid_json, "t-cb-ok").unwrap();
+        assert_eq!(quotes.len(), 14);
+        assert!(quotes.iter().all(|q| q.currency_code != "DOGE" && q.currency_code != "ETH"));
+        let by_ccy: std::collections::BTreeMap<&str, u64> = quotes
+            .iter()
+            .map(|q| (q.currency_code.as_str(), q.sats_per_major_unit_x100))
+            .collect();
+        assert_eq!(by_ccy.get("USD"), Some(&100_000));
+        assert_eq!(by_ccy.get("EUR"), Some(&125_000));
+        assert_eq!(by_ccy.get("KES"), Some(&1_000));
+        assert_eq!(by_ccy.get("MXN"), Some(&5_000));
+
+        // 2. Malformed / empty / oversize / wrong base / zero / negative / NaN / inf / overflow fail closed
+        let oversized = vec![b' '; FIAT_RATES_MAX_BODY_BYTES + 1];
+        for bad_body in [
+            b"".as_slice(),
+            b"not-json".as_slice(),
+            oversized.as_slice(),
+            br#"{"data":{"currency":"ETH","rates":{"USD":"3000"}}}"#.as_slice(),
+            br#"{"data":{"currency":"BTC"}}"#.as_slice(),
+            br#"{"data":{"currency":"BTC","rates":{}}}"#.as_slice(),
+            br#"{"data":{"currency":"BTC","rates":{"USD":"0"}}}"#.as_slice(),
+            br#"{"data":{"currency":"BTC","rates":{"USD":"-100000"}}}"#.as_slice(),
+            br#"{"data":{"currency":"BTC","rates":{"USD":"NaN"}}}"#.as_slice(),
+            br#"{"data":{"currency":"BTC","rates":{"USD":"inf"}}}"#.as_slice(),
+            br#"{"data":{"currency":"BTC","rates":{"USD":"-inf"}}}"#.as_slice(),
+            br#"{"data":{"currency":"BTC","rates":{"USD":"abc"}}}"#.as_slice(),
+            // Overflow: > 100_000_000_000 sats_per_major_unit_x100 (btc_price < 0.1)
+            br#"{"data":{"currency":"BTC","rates":{"USD":"0.05"}}}"#.as_slice(),
+            // Underflow: rounds to 0 sats_per_major_unit_x100
+            br#"{"data":{"currency":"BTC","rates":{"USD":"1e20"}}}"#.as_slice(),
+        ] {
+            let err = parse_coinbase_btc_rates_json(bad_body, "t-cb-bad").unwrap_err();
+            assert_eq!(err.code, ErrorCode::ExchangeRateUnavailable);
+        }
+
+        // Mixed payload skips invalid entries and preserves valid allowlisted quotes
+        let mixed = br#"{"data":{"currency":"BTC","rates":{"USD":"100000","EUR":"NaN","KES":"0","GBP":"0.01"}}}"#;
+        let mixed_quotes = parse_coinbase_btc_rates_json(mixed, "t-cb-mix").unwrap();
+        assert_eq!(
+            mixed_quotes,
+            vec![PublicBtcFiatRateQuote {
+                currency_code: "USD".to_string(),
+                sats_per_major_unit_x100: 100_000,
+            }]
+        );
+
+        // 3. Post-DNS SSRF IP-pinning fails closed on private/loopback/metadata/ULA/mixed/empty RRsets
+        let client = PinnedRelayHttpsClient::new().unwrap();
+        for bad_ip_set in [
+            vec!["127.0.0.1".parse::<IpAddr>().unwrap()],
+            vec!["169.254.169.254".parse::<IpAddr>().unwrap()],
+            vec!["10.0.0.1".parse::<IpAddr>().unwrap()],
+            vec!["fc00::1".parse::<IpAddr>().unwrap()],
+            vec![
+                "104.18.35.15".parse::<IpAddr>().unwrap(),
+                "172.16.0.1".parse::<IpAddr>().unwrap(),
+            ],
+            vec![],
+        ] {
+            let err = client
+                .fetch_public_btc_fiat_rates_with_resolved_ips(&bad_ip_set, "t-cb-ssrf")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ExchangeRateUnavailable);
+        }
+    }
+
     #[cfg(feature = "live-relay-tls")]
     mod live_tls_http_tests {
         use super::*;
@@ -3557,6 +4489,327 @@ mod tests {
             adv_task.abort();
             proxy_task.abort();
             backend_task.abort();
+        }
+
+        #[tokio::test]
+        async fn tls13_community_handle_put_end_to_end_against_relay_server() {
+            let rng = Arc::new(SeededDeterministicRng::new(8888));
+            let clock = Arc::new(VirtualClock::new(1_700_900_000));
+            let owner =
+                SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-hdl-own").unwrap();
+            let neighbor =
+                SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-hdl-nb").unwrap();
+            let rival =
+                SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-hdl-riv").unwrap();
+            let merchant =
+                SeparatedKeyVault::generate_new(rng.as_ref(), "444444", "t-hdl-mer").unwrap();
+
+            let cfg = RelayServerConfig {
+                community_slug: "tls-handles-hub".to_string(),
+                boot: RelayBootConfig {
+                    require_relay_membership: true,
+                    nip42_enforce_read: true,
+                    nip42_enforce_write: true,
+                    reject_legacy_nip04: true,
+                    canonical_wss_url: "wss://relay.handles.example".to_string(),
+                    rate_limiter_enabled: true,
+                    owner_pubkey_hex64: owner.nostr_pubkey_hex64().to_string(),
+                },
+                blossom_url: "https://media.handles.example".to_string(),
+                max_connections_per_pubkey: 5,
+                events_per_minute_per_pubkey: 60,
+                pre_auth_timeout_secs: 15,
+                enforce_blossom_host_header: true,
+                allow_shop_manager_in_merchants: true,
+                directory_card: DirectoryCard7Fields {
+                    name: "Handles TLS Community".to_string(),
+                    welcome_summary: "Verified handle registration over TLS 1.3.".to_string(),
+                    approx_member_count: 60,
+                    verified_merchant_count: 6,
+                    supported_languages: vec!["en".to_string()],
+                    local_currency: "KES".to_string(),
+                    public_classroom_preview_refs: vec![],
+                },
+                lnurl_profile: None,
+                lnurl_min_sendable_msats: 1_000,
+                lnurl_max_sendable_msats: 10_000_000_000,
+                platform_lnurl_nostr_pubkey: None,
+            };
+
+            let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+            let state = RelayAppState::try_new(pool, cfg, clock.clone(), rng.clone(), "t-hdl-boot")
+                .await
+                .unwrap();
+            state
+                .upsert_member(
+                    neighbor.nostr_pubkey_hex64(),
+                    &[CommunityRole::Neighbor],
+                    &[],
+                    false,
+                    "t-hdl-admit-nb",
+                )
+                .await
+                .unwrap();
+            state
+                .upsert_member(
+                    rival.nostr_pubkey_hex64(),
+                    &[CommunityRole::Neighbor],
+                    &[],
+                    false,
+                    "t-hdl-admit-riv",
+                )
+                .await
+                .unwrap();
+            state
+                .upsert_member(
+                    merchant.nostr_pubkey_hex64(),
+                    &[CommunityRole::VerifiedMerchant],
+                    &[],
+                    false,
+                    "t-hdl-admit-mer",
+                )
+                .await
+                .unwrap();
+
+            let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend_addr = backend_listener.local_addr().unwrap();
+            let app = build_router(state.clone());
+            let backend_task = tokio::spawn(async move {
+                let _ = axum::serve(backend_listener, app).await;
+            });
+
+            let (roots, acc) = make_ephemeral_pki("relay.handles.example", 0x95, 0x96);
+            let (tls_addr, proxy_task) = spawn_tls_proxy(acc, backend_addr).await;
+            let client = PinnedRelayHttpsClient::with_root_store(roots).unwrap();
+
+            let sign_put = |vault: &SeparatedKeyVault,
+                            slot: &str,
+                            handle: &str,
+                            status: &str,
+                            ts: i64|
+             -> (Vec<u8>, String) {
+                let body = build_handle_put_request_body(handle, status);
+                let sha = sha256_hex(body.as_bytes());
+                let ev = vault
+                    .sign_nostr_event(
+                        ts,
+                        27235,
+                        vec![
+                            vec!["method".to_string(), "PUT".to_string()],
+                            vec![
+                                "u".to_string(),
+                                format!("https://relay.handles.example/api/v1/handles/{slot}"),
+                            ],
+                            vec!["payload".to_string(), sha],
+                        ],
+                        String::new(),
+                        "t-hdl-nip98",
+                    )
+                    .unwrap();
+                (body.into_bytes(), serde_json::to_string(&ev).unwrap())
+            };
+
+            // 1. Reserve pending backup -> 200 OK with reserved_until_unix & lud16=None
+            let (body_res, auth_res) = sign_put(
+                &neighbor,
+                "personal",
+                "alice",
+                "reserved_pending_backup",
+                clock.now_unix(),
+            );
+            let reserved = client
+                .put_community_handle_pinned_addr(
+                    tls_addr,
+                    "relay.handles.example",
+                    "personal",
+                    &body_res,
+                    &auth_res,
+                    "t-hdl-1",
+                )
+                .await
+                .unwrap();
+            assert_eq!(reserved.handle_normalized, "alice");
+            assert_eq!(reserved.profile_slot, "personal");
+            assert_eq!(reserved.status, "reserved_pending_backup");
+            assert_eq!(reserved.lud16, None);
+            assert!(reserved.reserved_until_unix.is_some());
+
+            // 2. Promote to active -> 200 OK with active lud16 & reserved_until_unix=None
+            clock.advance_seconds(1);
+            let (body_act, auth_act) =
+                sign_put(&neighbor, "personal", "alice", "active", clock.now_unix());
+            let activated = client
+                .put_community_handle_pinned_addr(
+                    tls_addr,
+                    "relay.handles.example",
+                    "personal",
+                    &body_act,
+                    &auth_act,
+                    "t-hdl-2",
+                )
+                .await
+                .unwrap();
+            assert_eq!(activated.handle_normalized, "alice");
+            assert_eq!(activated.status, "active");
+            assert_eq!(
+                activated.lud16.as_deref(),
+                Some(format!("alice@{}", activated.lnurl_domain).as_str())
+            );
+            assert_eq!(activated.reserved_until_unix, None);
+
+            // 3. Rival claiming duplicate handle -> 409 -> HandleReservedOrImpersonation
+            clock.advance_seconds(1);
+            let (body_dup, auth_dup) =
+                sign_put(&rival, "personal", "alice", "active", clock.now_unix());
+            let err_409 = client
+                .put_community_handle_pinned_addr(
+                    tls_addr,
+                    "relay.handles.example",
+                    "personal",
+                    &body_dup,
+                    &auth_dup,
+                    "t-hdl-409",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err_409.code, ErrorCode::HandleReservedOrImpersonation);
+
+            // 4. Non-VerifiedMerchant attempting shop slot -> 403 -> RelayChannelAclDenied
+            clock.advance_seconds(1);
+            let (body_shop_deny, auth_shop_deny) =
+                sign_put(&neighbor, "shop", "myshop", "active", clock.now_unix());
+            let err_403 = client
+                .put_community_handle_pinned_addr(
+                    tls_addr,
+                    "relay.handles.example",
+                    "shop",
+                    &body_shop_deny,
+                    &auth_shop_deny,
+                    "t-hdl-403",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err_403.code, ErrorCode::RelayChannelAclDenied);
+
+            // 5. VerifiedMerchant registering shop handle -> 200 OK
+            clock.advance_seconds(1);
+            let (body_shop_ok, auth_shop_ok) =
+                sign_put(&merchant, "shop", "amina.coffee", "active", clock.now_unix());
+            let shop_res = client
+                .put_community_handle_pinned_addr(
+                    tls_addr,
+                    "relay.handles.example",
+                    "shop",
+                    &body_shop_ok,
+                    &auth_shop_ok,
+                    "t-hdl-shop",
+                )
+                .await
+                .unwrap();
+            assert_eq!(shop_res.handle_normalized, "amina.coffee");
+            assert_eq!(shop_res.profile_slot, "shop");
+            assert_eq!(shop_res.status, "active");
+            assert!(shop_res.lud16.is_some());
+
+            // 6. Malformed NIP-98 auth -> 401 -> RelayAuthChallengeFailed
+            let err_401 = client
+                .put_community_handle_pinned_addr(
+                    tls_addr,
+                    "relay.handles.example",
+                    "personal",
+                    &body_act,
+                    "{invalid-nip98}",
+                    "t-hdl-401",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err_401.code, ErrorCode::RelayAuthChallengeFailed);
+
+            proxy_task.abort();
+            backend_task.abort();
+        }
+
+        #[tokio::test]
+        async fn tls13_public_btc_fiat_rates_privacy_headers_and_redirect_fail_closed() {
+            let (roots, acc) = make_ephemeral_pki("api.coinbase.com", 0x97, 0x98);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let captured = Arc::new(std::sync::Mutex::new(String::new()));
+            let captured_srv = Arc::clone(&captured);
+
+            let srv_task = tokio::spawn(async move {
+                if let Ok((tcp, _)) = listener.accept().await {
+                    if let Ok(mut tls) = acc.accept(tcp).await {
+                        let mut buf = [0u8; 2048];
+                        let n = tls.read(&mut buf).await.unwrap_or(0);
+                        if let Ok(mut g) = captured_srv.lock() {
+                            *g = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        }
+                        let body = r#"{"data":{"currency":"BTC","rates":{"USD":"100000.0","KES":"12500000.0","DOGE":"500000.0"}}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                        let _ = tls.shutdown().await;
+                    }
+                }
+            });
+
+            let client = PinnedRelayHttpsClient::with_root_store(roots).unwrap();
+            let quotes = client
+                .fetch_public_btc_fiat_rates_pinned_addr(addr, "api.coinbase.com", "t-cb-tls")
+                .await
+                .unwrap();
+            assert_eq!(
+                quotes,
+                vec![
+                    PublicBtcFiatRateQuote {
+                        currency_code: "USD".to_string(),
+                        sats_per_major_unit_x100: 100_000,
+                    },
+                    PublicBtcFiatRateQuote {
+                        currency_code: "KES".to_string(),
+                        sats_per_major_unit_x100: 800,
+                    },
+                ]
+            );
+
+            // Privacy audit: static User-Agent only; ZERO Cookie/Authorization/X-Nostr-Auth headers!
+            let raw_req = captured.lock().unwrap().clone();
+            assert!(raw_req.starts_with("GET /v2/exchange-rates?currency=BTC HTTP/1.1\r\n"));
+            assert!(raw_req.contains("User-Agent: Kijiji/0.5\r\n"));
+            let lower_req = raw_req.to_ascii_lowercase();
+            assert!(!lower_req.contains("cookie:"));
+            assert!(!lower_req.contains("x-nostr-auth:"));
+            assert!(!lower_req.contains("authorization:"));
+
+            // Redirect 302 fails closed with ExchangeRateUnavailable
+            let (redir_roots, redir_acc) = make_ephemeral_pki("api.coinbase.com", 0x99, 0x9A);
+            let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redir_addr = redir_listener.local_addr().unwrap();
+            let redir_task = tokio::spawn(async move {
+                if let Ok((tcp, _)) = redir_listener.accept().await {
+                    if let Ok(mut tls) = redir_acc.accept(tcp).await {
+                        let mut buf = [0u8; 1024];
+                        let _ = tls.read(&mut buf).await;
+                        let _ = tls
+                            .write_all(b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = tls.shutdown().await;
+                    }
+                }
+            });
+            let redir_client = PinnedRelayHttpsClient::with_root_store(redir_roots).unwrap();
+            let err_302 = redir_client
+                .fetch_public_btc_fiat_rates_pinned_addr(redir_addr, "api.coinbase.com", "t-cb-302")
+                .await
+                .unwrap_err();
+            assert_eq!(err_302.code, ErrorCode::ExchangeRateUnavailable);
+
+            srv_task.abort();
+            redir_task.abort();
         }
     }
 }

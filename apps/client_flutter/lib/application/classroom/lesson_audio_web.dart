@@ -199,6 +199,7 @@ class _WebLessonAudioBackend implements LessonAudioPlatformBackend {
 
 LessonAudioPlatformBackend createLessonAudioBackend({
   required String? pinnedAudioUrl,
+  String? allowedBlossomOriginUrl,
   required Duration initialDuration,
   required void Function(Duration position) onPositionChanged,
   required void Function(Duration duration) onDurationChanged,

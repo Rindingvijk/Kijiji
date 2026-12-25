@@ -286,9 +286,9 @@ class TownsquareTabBody extends StatelessWidget {
                   child: Center(child: imageWidget),
                 ),
               ),
-              Positioned(
+              PositionedDirectional(
                 top: 8,
-                right: 8,
+                end: 8,
                 child: IconButton(
                   key: const Key('townsquare_lightbox_close_btn'),
                   tooltip: 'Close',
@@ -377,7 +377,7 @@ class TownsquareTabBody extends StatelessWidget {
   Widget _buildChatsSectionTitle(String title, Key key) {
     return Padding(
       key: key,
-      padding: const EdgeInsets.fromLTRB(4, 8, 4, 8),
+      padding: const EdgeInsetsDirectional.fromSTEB(4, 8, 4, 8),
       child: Text(
         title,
         style: const TextStyle(
@@ -630,7 +630,7 @@ class TownsquareTabBody extends StatelessWidget {
 
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 116),
+      padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 16, 116),
       children: <Widget>[
         if (officialGroups.isNotEmpty) ...<Widget>[
           _buildChatsSectionTitle(
@@ -921,7 +921,7 @@ class TownsquareTabBody extends StatelessWidget {
 
     return ListView.separated(
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 116),
+      padding: const EdgeInsetsDirectional.fromSTEB(16, 14, 16, 116),
       itemCount: visible.length,
       separatorBuilder: (BuildContext context, int index) =>
           const SizedBox(height: 12),
@@ -1323,7 +1323,7 @@ class TownsquareTabBody extends StatelessWidget {
                   onTap:
                       onOpenThread != null ? () => onOpenThread!(post) : null,
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+                    padding: const EdgeInsetsDirectional.fromSTEB(12, 10, 8, 10),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[

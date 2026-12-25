@@ -115,7 +115,7 @@ class SettingsTabBody extends StatelessWidget {
 
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 124),
+      padding: const EdgeInsetsDirectional.fromSTEB(16, 10, 16, 124),
       children: <Widget>[
         // Compact Sovereign Backup Kit Card (kept lean so toggle_dock_labels stays visible at 320x640!)
         BorderlessCard(
@@ -123,7 +123,7 @@ class SettingsTabBody extends StatelessWidget {
           color: unlocked
               ? KijijiTokens.statusPositiveTint
               : KijijiTokens.surfaceSunGold,
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.all(10),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
@@ -172,7 +172,7 @@ class SettingsTabBody extends StatelessWidget {
                   ),
                 ],
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 6),
               Row(
                 children: <Widget>[
                   Expanded(
@@ -180,10 +180,10 @@ class SettingsTabBody extends StatelessWidget {
                       key: const Key('open_backup_quiz_btn'),
                       onPressed: onOpenBackupQuiz,
                       style: FilledButton.styleFrom(
-                        minimumSize: const Size(44, 36),
+                        minimumSize: const Size(44, 44),
                         padding: const EdgeInsets.symmetric(
                           horizontal: 10,
-                          vertical: 6,
+                          vertical: 8,
                         ),
                       ),
                       child: Text(
@@ -204,12 +204,12 @@ class SettingsTabBody extends StatelessWidget {
                       key: const Key('settings_complete_backup_btn'),
                       onPressed: onCompleteBackupUnlock,
                       style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(44, 36),
+                        minimumSize: const Size(44, 44),
                         backgroundColor: KijijiTokens.surfaceCardWhite,
                         side: BorderSide.none,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
-                          vertical: 6,
+                          vertical: 8,
                         ),
                       ),
                       child: const Text(
@@ -228,16 +228,16 @@ class SettingsTabBody extends StatelessWidget {
             ],
           ),
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 8),
 
         // Quick Dock Label Preference (guaranteed visible above the fold at 320x640!)
         BorderlessCard(
           padding: const EdgeInsets.symmetric(vertical: 2),
           child: SwitchListTile(
             key: const Key('toggle_dock_labels'),
-            title: const Text(
-              'Show Dock Labels',
-              style: TextStyle(
+            title: Text(
+              AppStrings.t(language, 'show_dock_labels'),
+              style: const TextStyle(
                 fontWeight: FontWeight.w700,
                 color: KijijiTokens.inkPrimary,
               ),
@@ -264,10 +264,8 @@ class SettingsTabBody extends StatelessWidget {
                 _SettingsSectionRow(
                   tileKey: const Key('settings_profiles_tile'),
                   icon: StiftIconId.idCard,
-                  title: 'Profile',
-                  subtitle: snapshot.isMerchantOrStaff
-                      ? 'Personal & Shop profiles, Lightning Address'
-                      : 'Name, photo & Lightning Address',
+                  title: AppStrings.t(language, 'profile'),
+                  subtitle: 'Name, bio, photo & shop profile',
                   onTap: onOpenProfiles!,
                 ),
                 const Divider(height: 1, indent: 16, endIndent: 16),
@@ -276,7 +274,7 @@ class SettingsTabBody extends StatelessWidget {
                 _SettingsSectionRow(
                   tileKey: const Key('settings_communities_relays_tile'),
                   icon: StiftIconId.relay,
-                  title: 'Connections',
+                  title: AppStrings.t(language, 'connections'),
                   subtitle: activeCommunity != null &&
                           activeCommunity!.id.trim().isNotEmpty
                       ? '${activeCommunity!.shortName.trim().isNotEmpty ? activeCommunity!.shortName : 'No Community'} · ${activeCommunity!.isMockupFallbackDomain ? 'Demo domain' : activeCommunity!.lnurlDomain}'
@@ -302,7 +300,7 @@ class SettingsTabBody extends StatelessWidget {
                 _SettingsSectionRow(
                   tileKey: const Key('settings_wallet_tile'),
                   icon: StiftIconId.wallet,
-                  title: 'Wallet',
+                  title: AppStrings.t(language, 'wallet'),
                   subtitle: '$displayCurrency · Quick-Zap $quickZap sats',
                   onTap: () => showSettingsWalletSheet(
                     context: context,
@@ -327,7 +325,7 @@ class SettingsTabBody extends StatelessWidget {
                 _SettingsSectionRow(
                   tileKey: const Key('settings_notifications_tile'),
                   icon: StiftIconId.bell,
-                  title: 'Notifications',
+                  title: AppStrings.t(language, 'notifications'),
                   subtitle: notificationsSubtitle,
                   onTap: () => showSettingsNotificationsSheet(
                     context: context,
@@ -339,7 +337,7 @@ class SettingsTabBody extends StatelessWidget {
                 _SettingsSectionRow(
                   tileKey: const Key('settings_privacy_safety_tile'),
                   icon: StiftIconId.shield,
-                  title: 'Privacy & Safety',
+                  title: AppStrings.t(language, 'privacy'),
                   subtitle: privacySubtitle,
                   onTap: () => showSettingsPrivacySafetySheet(
                     context: context,
@@ -358,7 +356,7 @@ class SettingsTabBody extends StatelessWidget {
                 _SettingsSectionRow(
                   tileKey: const Key('settings_app_about_tile'),
                   icon: StiftIconId.info,
-                  title: 'App & About',
+                  title: AppStrings.t(language, 'app_about'),
                   subtitle:
                       '${language.code.toUpperCase()} · Kijiji v0.5.0-beta · Diagnostics',
                   onTap: () => showSettingsAppAboutSheet(

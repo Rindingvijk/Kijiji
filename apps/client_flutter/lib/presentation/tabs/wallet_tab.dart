@@ -69,10 +69,57 @@ class WalletTabBody extends StatelessWidget {
     final bool showShopPos = snapshot.isMerchantOrStaff && onOpenShopPos != null;
     final String? activeLud16 = personalProfile?.lud16?.trim();
     final bool hasLud16 = activeLud16 != null && activeLud16.isNotEmpty;
+    final String normalizedBackendMode =
+        snapshot.walletBackendMode.trim().toLowerCase();
+    final String? backendModeLabel =
+        normalizedBackendMode == 'offline_pilot_preview'
+            ? AppStrings.t(language, 'preview_wallet_badge')
+            : (normalizedBackendMode == 'live_spark_regtest'
+                ? AppStrings.t(language, 'testnet_wallet_badge')
+                : null);
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 116),
+      padding: const EdgeInsetsDirectional.fromSTEB(16, 16, 16, 116),
       children: <Widget>[
+        // Honest Wallet Backend Mode Badge (hidden on live_spark_mainnet)
+        if (backendModeLabel != null) ...<Widget>[
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: Container(
+              key: const Key('wallet_backend_mode_pill'),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusCautionTint,
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  const KijijiStiftIcon(
+                    StiftIconId.info,
+                    size: 15,
+                    color: KijijiTokens.statusCaution,
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      backendModeLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.statusCaution,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
+
         // Friendly Wallet Backup Banner (when lockedUnbacked)
         if (lockCode != null) ...<Widget>[
           BorderlessCard(
@@ -115,7 +162,7 @@ class WalletTabBody extends StatelessWidget {
                   key: const Key('wallet_unlock_go_settings_btn'),
                   onPressed: onGoToBackupKit,
                   style: FilledButton.styleFrom(
-                    minimumSize: const Size(44, 40),
+                    minimumSize: const Size(44, 44),
                   ),
                   child: const Text(
                     'Start Backup Check',
@@ -187,7 +234,7 @@ class WalletTabBody extends StatelessWidget {
                     onTap: onOpenProfiles,
                     borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
                     child: Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
+                      padding: const EdgeInsetsDirectional.fromSTEB(14, 12, 6, 12),
                       child: Row(
                         children: <Widget>[
                           Container(
@@ -314,34 +361,40 @@ class WalletTabBody extends StatelessWidget {
                     child: InkWell(
                       key: const Key('wallet_open_contacts_btn'),
                       onTap: onOpenContacts,
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 13,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
                         ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: <Widget>[
-                            KijijiStiftIcon(
-                              StiftIconId.contacts,
-                              size: 18,
-                              color: KijijiTokens.surfaceEspresso,
-                            ),
-                            SizedBox(width: 7),
-                            Flexible(
-                              child: Text(
-                                'Contacts',
-                                maxLines: 1,
-                                softWrap: false,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w800,
-                                  color: KijijiTokens.inkPrimary,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 12,
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: <Widget>[
+                              const KijijiStiftIcon(
+                                StiftIconId.contacts,
+                                size: 18,
+                                color: KijijiTokens.surfaceEspresso,
+                              ),
+                              const SizedBox(width: 7),
+                              Flexible(
+                                child: Text(
+                                  AppStrings.t(language, 'wallet_contacts'),
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.inkPrimary,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -357,34 +410,40 @@ class WalletTabBody extends StatelessWidget {
                     child: InkWell(
                       key: const Key('wallet_open_shop_pos_btn'),
                       onTap: onOpenShopPos,
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 13,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
                         ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: <Widget>[
-                            KijijiStiftIcon(
-                              StiftIconId.pos,
-                              size: 18,
-                              color: KijijiTokens.surfaceEspresso,
-                            ),
-                            SizedBox(width: 7),
-                            Flexible(
-                              child: Text(
-                                'Shop POS',
-                                maxLines: 1,
-                                softWrap: false,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w800,
-                                  color: KijijiTokens.inkPrimary,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 12,
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: <Widget>[
+                              const KijijiStiftIcon(
+                                StiftIconId.pos,
+                                size: 18,
+                                color: KijijiTokens.surfaceEspresso,
+                              ),
+                              const SizedBox(width: 7),
+                              Flexible(
+                                child: Text(
+                                  AppStrings.t(language, 'shop_pos'),
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.inkPrimary,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -395,9 +454,9 @@ class WalletTabBody extends StatelessWidget {
           const SizedBox(height: 14),
         ],
 
-        const Text(
-          'RECENT ACTIVITY',
-          style: TextStyle(
+        Text(
+          AppStrings.t(language, 'recent_activity'),
+          style: const TextStyle(
             fontSize: 11,
             fontWeight: FontWeight.w800,
             letterSpacing: 0.7,

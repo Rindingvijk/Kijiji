@@ -3315,6 +3315,8 @@ class HomeTilesSnapshot {
   const HomeTilesSnapshot({
     required this.nowUnix,
     required this.tiles,
+    this.completedLessonsCount,
+    this.totalLessonsCount,
   });
 
   factory HomeTilesSnapshot.fromJson(
@@ -3338,11 +3340,15 @@ class HomeTilesSnapshot {
     return HomeTilesSnapshot(
       nowUnix: (json['now_unix'] as num?)?.toInt() ?? 0,
       tiles: List<HomeTileModel>.unmodifiable(parsed),
+      completedLessonsCount: (json['completed_lessons_count'] as num?)?.toInt(),
+      totalLessonsCount: (json['total_lessons_count'] as num?)?.toInt(),
     );
   }
 
   final int nowUnix;
   final List<HomeTileModel> tiles;
+  final int? completedLessonsCount;
+  final int? totalLessonsCount;
 }
 
 /// Strictly non-secret paper & ESC/POS receipt model (`ARCH-M2S3-001` §4.3).

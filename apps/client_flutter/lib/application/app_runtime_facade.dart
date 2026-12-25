@@ -13,6 +13,7 @@ import '../core/security/native_security_channels.dart'
 import '../core/security/security_guards.dart';
 import 'community_models.dart';
 import 'dm_payment_request_parser.dart';
+import 'external_link_launcher.dart';
 import 'external_media_link_sanitizer.dart';
 import 'image_picker_service.dart';
 import 'pos_display_session_client.dart';
@@ -21,6 +22,7 @@ export '../core/security/security_guards.dart'
     show RateFreshnessBand, WalletBackupState, WebAuthMode;
 export 'community_models.dart';
 export 'dm_payment_request_parser.dart';
+export 'external_link_launcher.dart';
 export 'external_media_link_sanitizer.dart';
 export 'image_picker_service.dart';
 export 'pos_display_session_client.dart';
@@ -96,6 +98,8 @@ class HomeSnapshot {
     this.bitcoinNetwork = 'mainnet',
     this.liveSparkEnabled = false,
     this.liveSparkConnected = false,
+    this.walletBackendMode = 'offline_pilot_preview',
+    this.liveLnurlEnabled = false,
     this.fiatDisplaySuppressedByUser = false,
     this.preferredCurrencyOverride,
     this.quickZapDefaultSats = defaultQuickZapSats,
@@ -136,6 +140,8 @@ class HomeSnapshot {
   final String bitcoinNetwork;
   final bool liveSparkEnabled;
   final bool liveSparkConnected;
+  final String walletBackendMode;
+  final bool liveLnurlEnabled;
   final bool fiatDisplaySuppressedByUser;
   final String? preferredCurrencyOverride;
   final int quickZapDefaultSats;
@@ -1005,6 +1011,12 @@ abstract class AppRuntimeFacade {
 
   List<ClassroomTrackItem> loadClassroomTracks();
   void markClassroomLessonCompleted(String lessonId);
+
+  /// Fail-closed safe external HTTPS browser launcher (`ExternalLinkLauncher`).
+  Future<bool> openExternalHttpsUrl(
+    String url, {
+    Set<String> blockedHosts = const <String>{},
+  });
 
   /// Redesigned Classroom (`ADR-0006` §9): per-course role access, offline save,
   /// multi-question `quiz_schema_v1`, automatic E2EE `NIP-17` progress receipts,
@@ -2270,6 +2282,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     String? preferredCurrencyOverride,
     int quickZapDefaultSats = defaultQuickZapSats,
     String bitcoinNetwork = 'mainnet',
+    String walletBackendMode = 'offline_pilot_preview',
+    bool liveLnurlEnabled = false,
     List<String>? initialMarketCategories,
     CommunityMapConfig? mapConfigOverride,
     List<MarketMerchantItem>? initialLiveCommunityMapMerchants,
@@ -2285,6 +2299,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         _platformLnurlDomain = platformLnurlDomain,
         _hasShopVault = hasShopVault ?? isMerchantOrStaff,
         _bitcoinNetwork = bitcoinNetwork,
+        _walletBackendMode = walletBackendMode,
+        _liveLnurlEnabled = liveLnurlEnabled,
         _preferredCurrencyOverride = preferredCurrencyOverride,
         _quickZapDefaultSats = quickZapDefaultSats,
         _mapConfigOverride = mapConfigOverride,
@@ -2612,6 +2628,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final String _platformLnurlDomain;
   bool _hasShopVault;
   final String _bitcoinNetwork;
+  final String _walletBackendMode;
+  final bool _liveLnurlEnabled;
   CommunityMapConfig? _mapConfigOverride;
   final List<MarketMerchantItem> _liveCommunityMapMerchants;
   final List<MarketMerchantItem> _liveRegionalMapMerchants;
@@ -4413,8 +4431,12 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         shopBalanceSats: shopBalanceSats,
         platformLnurlDomain: _platformLnurlDomain,
         bitcoinNetwork: _bitcoinNetwork,
-        liveSparkEnabled: false,
-        liveSparkConnected: false,
+        liveSparkEnabled: _walletBackendMode == 'live_spark_mainnet' ||
+            _walletBackendMode == 'live_spark_regtest',
+        liveSparkConnected: _walletBackendMode == 'live_spark_mainnet' ||
+            _walletBackendMode == 'live_spark_regtest',
+        walletBackendMode: _walletBackendMode,
+        liveLnurlEnabled: _liveLnurlEnabled,
         fiatDisplaySuppressedByUser: fiatDisplaySuppressedByUser,
         preferredCurrencyOverride: _preferredCurrencyOverride,
         quickZapDefaultSats: _quickZapDefaultSats,
@@ -4449,8 +4471,12 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       shopBalanceSats: shopBalanceSats,
       platformLnurlDomain: _platformLnurlDomain,
       bitcoinNetwork: _bitcoinNetwork,
-      liveSparkEnabled: false,
-      liveSparkConnected: false,
+      liveSparkEnabled: _walletBackendMode == 'live_spark_mainnet' ||
+          _walletBackendMode == 'live_spark_regtest',
+      liveSparkConnected: _walletBackendMode == 'live_spark_mainnet' ||
+          _walletBackendMode == 'live_spark_regtest',
+      walletBackendMode: _walletBackendMode,
+      liveLnurlEnabled: _liveLnurlEnabled,
       fiatDisplaySuppressedByUser: fiatDisplaySuppressedByUser,
       preferredCurrencyOverride: _preferredCurrencyOverride,
       quickZapDefaultSats: _quickZapDefaultSats,
@@ -9642,6 +9668,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       _memberGroupCreationTimestamps.clear();
       _privateDms.clear();
       _readChatMessageIds.clear();
+      _classroomCourses.clear();
     }
     // Update community-managed handles to active community domain (preserving BYO override!)
     if (_personalProfile.lud16State != Lud16States.activeByoOverride &&
@@ -11333,6 +11360,19 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     return HomeTilesSnapshot(
       nowUnix: nowUnix,
       tiles: List<HomeTileModel>.unmodifiable(tiles),
+      completedLessonsCount: snap.completedLessons,
+      totalLessonsCount: snap.totalLessons,
+    );
+  }
+
+  @override
+  Future<bool> openExternalHttpsUrl(
+    String url, {
+    Set<String> blockedHosts = const <String>{},
+  }) {
+    return ExternalLinkLauncher.openHttpsUrl(
+      url,
+      blockedHosts: blockedHosts,
     );
   }
 

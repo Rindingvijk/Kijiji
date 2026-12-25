@@ -44,6 +44,25 @@ fn default_market_categories() -> Vec<String> {
     default_market_listing_categories()
 }
 
+/// Resolves the honest wallet backend mode string (`H1`, `GC5-10` mainnet gate intact):
+/// - `"live_spark_mainnet"` ONLY when `is_live_spark_mainnet_enabled()` AND connected
+/// - `"live_spark_regtest"` when `is_live_spark_sdk_enabled()` and not mainnet
+/// - `"offline_pilot_preview"` when compiled without `live-spark-sdk`
+#[must_use]
+pub fn resolve_wallet_backend_mode(live_spark_connected: bool) -> String {
+    if adapter_wallet_spark::is_live_spark_mainnet_enabled() && live_spark_connected {
+        "live_spark_mainnet".to_string()
+    } else if adapter_wallet_spark::is_live_spark_sdk_enabled() {
+        "live_spark_regtest".to_string()
+    } else {
+        "offline_pilot_preview".to_string()
+    }
+}
+
+fn default_wallet_backend_mode() -> String {
+    resolve_wallet_backend_mode(false)
+}
+
 /// Persisted wallet display & Quick-Zap preferences (`NS_APP_STATE` / `"wallet_prefs_v1"`, `ARCH-M2S3-001` §2.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedWalletPrefsDto {
@@ -146,6 +165,10 @@ pub struct WalletSnapshotDto {
     pub has_shop_vault: bool,
     #[serde(default)]
     pub active_wallet_slot: ProfileSlot,
+    #[serde(default = "default_wallet_backend_mode")]
+    pub wallet_backend_mode: String,
+    #[serde(default)]
+    pub live_lnurl_enabled: bool,
 }
 
 /// Projects a read-only `WalletSnapshotDto` with strictly Zero-GPS city-level weather metadata
@@ -187,6 +210,8 @@ pub fn build_wallet_snapshot(
         rate_delta_bps: None,
         has_shop_vault: false,
         active_wallet_slot: ProfileSlot::Personal,
+        wallet_backend_mode: resolve_wallet_backend_mode(false),
+        live_lnurl_enabled: cfg!(feature = "live-network"),
     }
 }
 
@@ -450,6 +475,10 @@ pub struct HomeTilesSnapshotDto {
     pub community_id: String,
     pub community_name: String,
     pub is_live_community_mode: bool,
+    #[serde(default)]
+    pub completed_lessons_count: u32,
+    #[serde(default)]
+    pub total_lessons_count: u32,
     pub tiles: Vec<HomeTileDto>,
 }
 

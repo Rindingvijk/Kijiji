@@ -3160,7 +3160,9 @@ void main() {
         equals('ZERO_GPS_VIOLATION'),
       );
 
-      // 4. ToggleCertificateOnProfile dispatches cleanly over pca_runtime_dispatch_json
+      // 4. CR-SC-NB-04 / QA-SC-01: ToggleCertificateOnProfile fails closed over
+      //    pca_runtime_dispatch_json when certificate_id is absent from the active
+      //    community's classroom.certificates cache.
       final Map<String, dynamic> certToggleOn =
           facade.dispatchRuntimeCommandJson(
         <String, dynamic>{
@@ -3170,7 +3172,11 @@ void main() {
         },
         traceId: 'ffi-classroom-cert-toggle-on',
       );
-      expect(certToggleOn['status'], equals('ok'));
+      expect(certToggleOn['status'], equals('err'));
+      expect(
+        (certToggleOn['error'] as Map<String, dynamic>)['code'],
+        equals('CLASSROOM_CURRICULUM_MISSING_LESSON'),
+      );
       final Map<String, dynamic> certToggleOff =
           facade.dispatchRuntimeCommandJson(
         <String, dynamic>{
@@ -3180,15 +3186,60 @@ void main() {
         },
         traceId: 'ffi-classroom-cert-toggle-off',
       );
-      expect(certToggleOff['status'], equals('ok'));
+      expect(certToggleOff['status'], equals('err'));
+      expect(
+        (certToggleOff['error'] as Map<String, dynamic>)['code'],
+        equals('CLASSROOM_CURRICULUM_MISSING_LESSON'),
+      );
 
-      // 5. CR-TAB3-NB-03: Demo fallback symmetry when !isLiveCommunityMode vs strict fail-closed in Live Mode
+      // 5. CR-TAB3-NB-03 & QA-SC-02: Demo fallback symmetry when !isLiveCommunityMode
+      //    vs strict fail-closed in Live Mode (for both lesson completion & certificate toggle).
+      expect(
+        facade
+            .completeClassroomLesson(
+              courseId: 'course_community_tour',
+              lessonId: 'tour_lesson_1',
+              quizAnswers: const <String, String>{'q1': 'a', 'q2': 'a'},
+            )
+            .completed,
+        isTrue,
+      );
+      expect(
+        facade
+            .completeClassroomLesson(
+              courseId: 'course_community_tour',
+              lessonId: 'tour_lesson_2',
+              quizAnswers: const <String, String>{'q1': 'a'},
+            )
+            .completed,
+        isTrue,
+      );
       final ClassroomLessonCompletionResult demoComplete =
           facade.completeClassroomLesson(
         courseId: 'course_community_tour',
         lessonId: 'tour_lesson_3',
       );
       expect(demoComplete.completed, isTrue);
+      expect(demoComplete.certificate, isNotNull);
+      final String demoCertId = demoComplete.certificate!.certificateId;
+      expect(
+        facade.toggleCertificateOnProfile(
+          certificateId: demoCertId,
+          showOnProfile: true,
+        ),
+        isTrue,
+      );
+      expect(
+        facade.loadClassroomCertificates().first.showOnProfile,
+        isTrue,
+      );
+      expect(
+        facade.toggleCertificateOnProfile(
+          certificateId: 'cert-tour-001',
+          showOnProfile: true,
+        ),
+        isFalse,
+      );
 
       facade.setLiveNetworkEnabledForTest(true);
       final ClassroomLessonCompletionResult liveFailClosed =
@@ -3198,6 +3249,13 @@ void main() {
       );
       expect(liveFailClosed.completed, isFalse);
       expect(liveFailClosed.errorCode, uncachedCourseErrCode);
+      expect(
+        facade.toggleCertificateOnProfile(
+          certificateId: demoCertId,
+          showOnProfile: false,
+        ),
+        isFalse,
+      );
     } finally {
       facade.dispose();
     }

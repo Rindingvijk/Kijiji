@@ -21,17 +21,19 @@ pub use workshop_settings::{
     WorkshopStewardDto, WorkshopToolDto,
 };
 pub use network::{
-    FetchBlossomImageResponseDto, FlushOutboxResponseDto, JoinCommunityLiveResponseDto,
-    LiveNetworkTransport, MapBoundingBoxWire, MapMerchantPinWire, MapMerchantsWireResponse,
-    Nip11PreviewResponseDto, RedactedInviteCode, SyncActiveCommunityResponseDto, SyncConnectivity,
-    SyncStatusDto, UploadBlossomImageResponseDto,
+    FetchBlossomImageResponseDto, FlushOutboxResponseDto, HandlePutWireResponse,
+    JoinCommunityLiveResponseDto, LiveNetworkTransport, MapBoundingBoxWire, MapMerchantPinWire,
+    MapMerchantsWireResponse, Nip11PreviewResponseDto, PublicBtcFiatRateQuote, RedactedInviteCode,
+    SyncActiveCommunityResponseDto, SyncConnectivity, SyncStatusDto,
+    UploadBlossomImageResponseDto,
 };
 use adapter_admission::AdmissionAdapter;
 use adapter_blossom_security::strip_image_metadata_strict;
 use adapter_merchant_delegation::{MerchantDelegationAdapter, MerchantOperation};
 use adapter_relay_sync::http_client::{
-    detect_image_magic_mime, sha256_hex, validate_blossom_origin_for_https,
-    validate_http_header_value_strict, validate_relay_origin_for_https,
+    build_handle_put_request_body, detect_image_magic_mime, sha256_hex,
+    validate_blossom_origin_for_https, validate_http_header_value_strict,
+    validate_relay_origin_for_https,
 };
 #[cfg(feature = "live-spark-sdk")]
 use adapter_wallet_spark::live_spark::{
@@ -74,9 +76,9 @@ use core_protocol_engine::{
     },
     directory_and_gps::{enforce_zero_gps_on_event, parse_and_validate_bare_https_origin},
     handles_and_profiles::{
-        has_forbidden_control_or_bidi, is_canonical_hex64, resolve_effective_lnurl_domain,
-        resolve_optional_community_alias_domain, validate_lud16_format, validate_profile_metadata,
-        validate_public_https_url,
+        has_forbidden_control_or_bidi, is_canonical_hex64, normalize_and_validate_handle,
+        resolve_effective_lnurl_domain, resolve_optional_community_alias_domain,
+        validate_lud16_format, validate_profile_metadata, validate_public_https_url,
     },
     moderation_and_blossom::assert_reporter_blind_wire_json,
     nip42::canonicalize_wss_relay_url,
@@ -187,6 +189,8 @@ const MAX_FOLLOWED_PUBKEYS: usize = 500;
 const MAX_WALLET_CONTACTS: usize = 256;
 const MAX_CLASSROOM_COURSES_PER_COMMUNITY: usize = 64;
 const MAX_CLASSROOM_LESSONS_PER_COMMUNITY: usize = 256;
+const MAX_PERSISTED_CLASSROOM_COMPLETED_LESSONS: usize = 512;
+const MAX_PERSISTED_CLASSROOM_CERTIFICATES: usize = 64;
 const MAX_CLASSROOM_HOMEWORK_CHARS: usize = 4_000;
 const MAX_CLASSROOM_ID_LEN: usize = 128;
 const APP_STATE_KEY_COMMUNITIES: &str = "communities_v1";
@@ -200,8 +204,11 @@ const APP_STATE_KEY_FOLLOWED_PUBKEYS: &str = "followed_pubkeys_v1";
 const APP_STATE_KEY_WALLET_CONTACTS: &str = "wallet_contacts_v1";
 const APP_STATE_KEY_SYNCED_LOCAL_EVENTS: &str = "synced_local_events_v1";
 const APP_STATE_KEY_PRIVATE_DMS: &str = "private_dms_v1";
+const APP_STATE_KEY_CLASSROOM_STATE: &str = "classroom_state_v1";
 const RATE_HISTORY_MAX_POINTS: usize = 24;
 const RATE_HISTORY_MIN_CADENCE_SECS: i64 = 300;
+const MAX_PERSISTED_FIAT_RATES_ENTRIES: usize = 32;
+const MAX_FIAT_RATE_SATS_PER_MAJOR_X100: u64 = 100_000_000_000;
 
 /// Default RAM-only volatile `LocalPersistencePort` (strictly used on Web `DAG-04` and default constructors).
 #[derive(Default)]
@@ -1121,6 +1128,11 @@ pub enum RuntimeCommand {
     },
     /// Queries saved wallet contacts (`{ "contacts": [...] }`).
     QueryWalletContacts,
+    /// Configures an opt-in Breez Spark API key strictly in RAM (`Zeroizing<String>`, never persisted
+    /// to disk, never logged, unconditionally zeroized on lock/wipe/reset/drop — `H1`).
+    ConfigureSparkApiKey {
+        api_key: RedactedSecretString,
+    },
     LockAndWipeSession,
 }
 
@@ -1700,6 +1712,10 @@ impl fmt::Debug for RuntimeCommand {
                 .field("contact_id", &"<REDACTED_ID>")
                 .finish(),
             Self::QueryWalletContacts => f.write_str("QueryWalletContacts"),
+            Self::ConfigureSparkApiKey { .. } => f
+                .debug_struct("ConfigureSparkApiKey")
+                .field("api_key", &"<REDACTED_SECRET>")
+                .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
     }
@@ -2161,6 +2177,50 @@ struct PersistedPrivateDms {
     dms: Vec<PrivateDmRecordDto>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedClassroomCompletedLesson {
+    course_id: String,
+    lesson_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedClassroomQuizScore {
+    course_id: String,
+    lesson_id: String,
+    score_pct: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedClassroomState {
+    #[serde(default)]
+    community_id: String,
+    #[serde(default)]
+    syllabi: BTreeMap<String, NostrEventEnvelope>,
+    #[serde(default)]
+    lessons: BTreeMap<String, NostrEventEnvelope>,
+    #[serde(default)]
+    completed_lessons: Vec<PersistedClassroomCompletedLesson>,
+    #[serde(default)]
+    last_quiz_scores: Vec<PersistedClassroomQuizScore>,
+    #[serde(default)]
+    saved_offline_courses: Vec<String>,
+    #[serde(default)]
+    certificates: Vec<ClassroomCertificateDto>,
+    #[serde(default)]
+    certificate_profile_visibility: BTreeMap<String, bool>,
+    #[serde(default)]
+    educator_progress_receipts_queued: u32,
+    #[serde(default)]
+    allowlisted_educators_by_course: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    paid_courses: Vec<String>,
+    #[serde(default)]
+    drip_clock_floor_unix: i64,
+}
+
 struct SyncRuntimeTracker {
     connectivity: SyncConnectivity,
     last_sync_unix: Option<i64>,
@@ -2281,6 +2341,9 @@ pub struct AppRuntime {
     live_shop_spark: RwLock<Option<Arc<LiveSparkWalletAdapter>>>,
     #[cfg(feature = "live-spark-sdk")]
     live_spark_connected: AtomicBool,
+    /// Opt-in runtime-configured Breez Spark API key strictly in RAM (`Zeroizing<String>`, never
+    /// persisted to disk, never logged, zeroized on lock/wipe/reset/drop — `H1`).
+    runtime_spark_api_key: Mutex<Option<Zeroizing<String>>>,
     admission: AdmissionAdapter,
     merchant_delegation: MerchantDelegationAdapter,
     persistence: RwLock<Arc<dyn LocalPersistencePort>>,
@@ -2349,12 +2412,25 @@ impl AppRuntime {
         clock: Arc<dyn ClockPort>,
         entropy: Arc<dyn EntropyPort>,
     ) -> Self {
+        let lnurl_client: Arc<dyn LnurlHttpClientPort> = {
+            #[cfg(feature = "live-network")]
+            {
+                match PinnedLnurlHttpsClient::new_live_tls() {
+                    Ok(client) => Arc::new(client),
+                    Err(_) => Arc::new(PinnedLnurlHttpsClient::new_fail_closed_default()),
+                }
+            }
+            #[cfg(not(feature = "live-network"))]
+            {
+                Arc::new(PinnedLnurlHttpsClient::new_fail_closed_default())
+            }
+        };
         Self::new_with_ports(
             is_web_surface,
             clock,
             entropy,
             Arc::new(VolatilePersistenceStore::default()),
-            Arc::new(PinnedLnurlHttpsClient::new_fail_closed_default()),
+            lnurl_client,
         )
     }
 
@@ -2424,6 +2500,7 @@ impl AppRuntime {
             live_shop_spark: RwLock::new(None),
             #[cfg(feature = "live-spark-sdk")]
             live_spark_connected: AtomicBool::new(false),
+            runtime_spark_api_key: Mutex::new(None),
             admission,
             merchant_delegation: MerchantDelegationAdapter::new(entropy.clone()),
             persistence: RwLock::new(effective_persistence),
@@ -2825,8 +2902,9 @@ impl AppRuntime {
     }
 
     /// Unconditionally deletes community-scoped encrypted SQLite caches (`synced_local_events_v1`,
-    /// `private_dms_v1`, and `followed_pubkeys_v1`) on community switch, leave, or `CLOSED` revocation
-    /// — NEVER called on `LockAndWipeSession` so cold restarts retain offline projections safely (`H5`, `C1`, `SEC-SB-03`).
+    /// `private_dms_v1`, `followed_pubkeys_v1`, and `classroom_state_v1`) on community switch,
+    /// join, leave, or `CLOSED` revocation — NEVER called on `LockAndWipeSession` so cold restarts
+    /// retain offline projections safely (`H4`, `H5`, `C1`, `SEC-SB-03`).
     pub(crate) fn purge_persisted_community_caches_if_configured(&self) {
         if !self.is_native_storage_configured() {
             return;
@@ -2835,6 +2913,7 @@ impl AppRuntime {
         let _ = port.delete(NS_APP_STATE, APP_STATE_KEY_SYNCED_LOCAL_EVENTS);
         let _ = port.delete(NS_APP_STATE, APP_STATE_KEY_PRIVATE_DMS);
         let _ = port.delete(NS_APP_STATE, APP_STATE_KEY_FOLLOWED_PUBKEYS);
+        let _ = port.delete(NS_APP_STATE, APP_STATE_KEY_CLASSROOM_STATE);
     }
 
     /// Prunes locally deleted target events (and replaceable `30402` coordinates) from
@@ -3033,6 +3112,7 @@ impl AppRuntime {
         self.wipe_received_confidential_reports();
         self.wipe_cached_local_events();
         self.wipe_followed_pubkeys();
+        self.wipe_classroom_state();
         self.reset_community_scoped_townsquare_and_chat_state();
         self.reset_workshop_state();
         // C1: Force full history hydration on next community sync whenever private RAM feed was purged!
@@ -4527,6 +4607,21 @@ impl AppRuntime {
             None => None,
         };
 
+        let hydrated_classroom_state = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_CLASSROOM_STATE)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedClassroomState =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted classroom_state_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
         let canon_root = std::fs::canonicalize(storage_root_dir).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                 .with_detail("failed to canonicalize storage root directory")
@@ -4656,11 +4751,25 @@ impl AppRuntime {
             *hist_guard = history;
         }
 
+        // SEC-SC-04 #2: Bound (`<= 32` entries) & strictly validate hydrated `fiat_rates_cache_v1` entries
+        // (canonical 3-char uppercase ASCII currency code + `sats_per_major_unit_x100` in `1..=100_000_000_000`).
         if let Some(rates) = hydrated_fiat_rates {
+            let mut clean_rates = BTreeMap::new();
+            for (raw_ccy, mut snap) in rates.into_iter().take(MAX_PERSISTED_FIAT_RATES_ENTRIES) {
+                let is_valid_ccy = raw_ccy.len() == 3
+                    && raw_ccy.bytes().all(|b| b.is_ascii_uppercase())
+                    && snap.currency_code == raw_ccy;
+                let is_valid_rate =
+                    (1..=MAX_FIAT_RATE_SATS_PER_MAJOR_X100).contains(&snap.sats_per_major_unit_x100);
+                if is_valid_ccy && is_valid_rate {
+                    snap.divergence_guard_active = false;
+                    clean_rates.insert(raw_ccy, snap);
+                }
+            }
             let mut rates_guard = self.fiat_rates_cache.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
-            *rates_guard = rates;
+            *rates_guard = clean_rates;
         }
 
         if let Some(ts_state) = hydrated_townsquare_chat {
@@ -4718,6 +4827,157 @@ impl AppRuntime {
                     && validate_lud16_format(&contact.lud16, trace_id).is_ok()
                 {
                     guard.push(contact);
+                }
+            }
+        }
+
+        // H4: Hydrate `classroom_state_v1` strictly when `stored.community_id == active_comm_id`
+        // with bounded caps (`<= 64` syllabi, `<= 256` lessons, `<= 512` completed lessons, `<= 64` certificates).
+        if let Some(cls_stored) = hydrated_classroom_state {
+            if !active_comm_id_for_cache.is_empty()
+                && !cls_stored.community_id.is_empty()
+                && cls_stored.community_id == active_comm_id_for_cache
+            {
+                let cid = cls_stored.community_id;
+                let mut guard = self.classroom.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                guard.zeroize_and_clear();
+                let mut clean_syllabi = BTreeMap::new();
+                for (course_id, ev) in cls_stored
+                    .syllabi
+                    .into_iter()
+                    .take(MAX_CLASSROOM_COURSES_PER_COMMUNITY)
+                {
+                    if ev.kind == KIND_CLASSROOM_SYLLABUS
+                        && !course_id.trim().is_empty()
+                        && course_id.len() <= MAX_CLASSROOM_ID_LEN
+                        && reject_raw_html_or_script(&ev.content, trace_id).is_ok()
+                    {
+                        clean_syllabi.insert(course_id, ev);
+                    }
+                }
+                if !clean_syllabi.is_empty() {
+                    guard.syllabi_by_community.insert(cid.clone(), clean_syllabi);
+                }
+                let mut clean_lessons = BTreeMap::new();
+                for (lesson_id, ev) in cls_stored
+                    .lessons
+                    .into_iter()
+                    .take(MAX_CLASSROOM_LESSONS_PER_COMMUNITY)
+                {
+                    if ev.kind == KIND_CLASSROOM_LESSON
+                        && !lesson_id.trim().is_empty()
+                        && lesson_id.len() <= MAX_CLASSROOM_ID_LEN
+                        && reject_raw_html_or_script(&ev.content, trace_id).is_ok()
+                    {
+                        clean_lessons.insert(lesson_id, ev);
+                    }
+                }
+                if !clean_lessons.is_empty() {
+                    guard.lessons_by_community.insert(cid.clone(), clean_lessons);
+                }
+                for item in cls_stored
+                    .completed_lessons
+                    .into_iter()
+                    .take(MAX_PERSISTED_CLASSROOM_COMPLETED_LESSONS)
+                {
+                    if !item.course_id.trim().is_empty()
+                        && item.course_id.len() <= MAX_CLASSROOM_ID_LEN
+                        && !item.lesson_id.trim().is_empty()
+                        && item.lesson_id.len() <= MAX_CLASSROOM_ID_LEN
+                    {
+                        guard
+                            .completed_lessons
+                            .insert((cid.clone(), item.course_id, item.lesson_id));
+                    }
+                }
+                for score in cls_stored
+                    .last_quiz_scores
+                    .into_iter()
+                    .take(MAX_PERSISTED_CLASSROOM_COMPLETED_LESSONS)
+                {
+                    if score.score_pct <= 100
+                        && !score.course_id.trim().is_empty()
+                        && score.course_id.len() <= MAX_CLASSROOM_ID_LEN
+                        && !score.lesson_id.trim().is_empty()
+                        && score.lesson_id.len() <= MAX_CLASSROOM_ID_LEN
+                    {
+                        guard.last_quiz_scores.insert(
+                            (cid.clone(), score.course_id, score.lesson_id),
+                            score.score_pct,
+                        );
+                    }
+                }
+                for course_id in cls_stored
+                    .saved_offline_courses
+                    .into_iter()
+                    .take(MAX_CLASSROOM_COURSES_PER_COMMUNITY)
+                {
+                    if !course_id.trim().is_empty() && course_id.len() <= MAX_CLASSROOM_ID_LEN {
+                        guard.saved_offline_courses.insert((cid.clone(), course_id));
+                    }
+                }
+                for cert in cls_stored
+                    .certificates
+                    .into_iter()
+                    .take(MAX_PERSISTED_CLASSROOM_CERTIFICATES)
+                {
+                    if !cert.certificate_id.trim().is_empty()
+                        && cert.certificate_id.len() <= MAX_CLASSROOM_ID_LEN
+                    {
+                        guard
+                            .certificates
+                            .insert(cert.certificate_id.clone(), (cid.clone(), cert));
+                    }
+                }
+                for (cert_id, vis) in cls_stored
+                    .certificate_profile_visibility
+                    .into_iter()
+                    .take(MAX_PERSISTED_CLASSROOM_CERTIFICATES)
+                {
+                    if !cert_id.trim().is_empty() && cert_id.len() <= MAX_CLASSROOM_ID_LEN {
+                        guard
+                            .certificate_profile_visibility
+                            .insert((cid.clone(), cert_id), vis);
+                    }
+                }
+                if cls_stored.educator_progress_receipts_queued > 0 {
+                    guard
+                        .educator_progress_receipts_queued_by_community
+                        .insert(cid.clone(), cls_stored.educator_progress_receipts_queued);
+                }
+                for (course_id, pks) in cls_stored
+                    .allowlisted_educators_by_course
+                    .into_iter()
+                    .take(MAX_CLASSROOM_COURSES_PER_COMMUNITY)
+                {
+                    let clean_pks: Vec<String> = pks
+                        .into_iter()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| is_canonical_hex64(s))
+                        .take(MAX_COURSE_EDUCATORS_FANOUT)
+                        .collect();
+                    if !course_id.trim().is_empty()
+                        && course_id.len() <= MAX_CLASSROOM_ID_LEN
+                        && !clean_pks.is_empty()
+                    {
+                        guard
+                            .allowlisted_educators_by_course
+                            .insert((cid.clone(), course_id), clean_pks);
+                    }
+                }
+                for course_id in cls_stored
+                    .paid_courses
+                    .into_iter()
+                    .take(MAX_CLASSROOM_COURSES_PER_COMMUNITY)
+                {
+                    if !course_id.trim().is_empty() && course_id.len() <= MAX_CLASSROOM_ID_LEN {
+                        guard.paid_courses.insert((cid.clone(), course_id));
+                    }
+                }
+                if cls_stored.drip_clock_floor_unix > 0 {
+                    guard.drip_clock_floor = DripClockFloor::new(cls_stored.drip_clock_floor_unix);
                 }
             }
         }
@@ -4832,6 +5092,7 @@ impl AppRuntime {
         self.shop_wallet.wipe_session_state();
         #[cfg(feature = "live-spark-sdk")]
         self.wipe_live_spark_slots();
+        self.wipe_runtime_spark_api_key();
         self.admission.wipe_session_state();
         self.merchant_delegation.wipe_session_state();
         self.wipe_pending_payout_confirmations();
@@ -4907,6 +5168,51 @@ impl AppRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *tr = SyncRuntimeTracker::default();
         }
+    }
+
+    fn wipe_runtime_spark_api_key(&self) {
+        let mut guard = self
+            .runtime_spark_api_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mut key) = guard.take() {
+            key.zeroize();
+        }
+    }
+
+    fn configure_spark_api_key_inner(
+        &self,
+        api_key: &RedactedSecretString,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.security.guard_native_loaded_vault(trace_id)?;
+        let trimmed = api_key.as_str().trim();
+        let configured = if trimmed.is_empty() {
+            self.wipe_runtime_spark_api_key();
+            false
+        } else {
+            if trimmed.len() > 256 || !trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+                return Err(DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("Spark API key must be 1..=256 printable non-whitespace ASCII bytes"));
+            }
+            let mut guard = self.runtime_spark_api_key.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            if let Some(mut prev) = guard.take() {
+                prev.zeroize();
+            }
+            *guard = Some(Zeroizing::new(trimmed.to_string()));
+            true
+        };
+        // SEC-SC-03: Disconnect & wipe any already-connected live Spark adapter instances so they
+        // can never continue operating with a cleared or rotated API key!
+        #[cfg(feature = "live-spark-sdk")]
+        self.wipe_live_spark_slots();
+        Ok(serde_json::json!({ "configured": configured }).to_string())
     }
 
     fn wipe_pending_payout_confirmations(&self) {
@@ -5616,6 +5922,7 @@ impl AppRuntime {
             if !promoted.is_empty() {
                 self.sync_promoted_handles_to_profiles(&promoted);
                 self.persist_profiles_state_if_configured(trace_id)?;
+                self.promote_handles_live_best_effort(&promoted, trace_id);
             }
         }
         Ok(state)
@@ -5681,6 +5988,7 @@ impl AppRuntime {
             if !promoted.is_empty() {
                 self.sync_promoted_handles_to_profiles(&promoted);
                 self.persist_profiles_state_if_configured(trace_id)?;
+                self.promote_handles_live_best_effort(&promoted, trace_id);
             }
         }
         Ok(state)
@@ -5696,6 +6004,56 @@ impl AppRuntime {
                 entry.0.name = rec.handle.clone();
                 entry.0.lud16 = Some(rec.lud16.clone());
                 entry.0.nip05 = Some(rec.lud16.clone());
+            }
+        }
+    }
+
+    /// Best-effort promotes locally activated reserved handles via `PUT /api/v1/handles/{slot}`
+    /// and enqueues an updated signed `kind:0` profile event (`CR-SC-NB-01`), strictly enforcing
+    /// `SEC-SC-01` handle/domain/active echo pinning so offline backup quiz completion never fails
+    /// and a malicious relay can never hijack the promoted handle or domain.
+    fn promote_handles_live_best_effort(
+        &self,
+        promoted: &[BoundLightningAddressRecord],
+        trace_id: &str,
+    ) {
+        if promoted.is_empty() || !self.network.is_live_enabled() {
+            return;
+        }
+        let Ok(active_comm) = self.communities.lock().map(|g| g.active()) else {
+            return;
+        };
+        if active_comm.relay_url.is_empty() {
+            return;
+        }
+        for rec in promoted {
+            let Ok(norm_handle) = normalize_and_validate_handle(&rec.handle, trace_id) else {
+                continue;
+            };
+            let put_ok = self
+                .put_community_handle_if_live(
+                    &active_comm,
+                    rec.slot,
+                    &norm_handle,
+                    "active",
+                    trace_id,
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|wire| {
+                    Self::validate_pinned_handle_put_response(
+                        &wire,
+                        &norm_handle,
+                        &active_comm,
+                        WalletBackupState::Active,
+                        trace_id,
+                    )
+                    .is_ok_and(|(_, _, effective_state)| {
+                        effective_state == WalletBackupState::Active
+                    })
+                });
+            if put_ok {
+                let _ = self.enqueue_updated_kind0_for_slot(rec.slot, &active_comm, trace_id);
             }
         }
     }
@@ -6307,6 +6665,8 @@ impl AppRuntime {
         dto.rate_delta_bps = rate_delta_bps;
         dto.has_shop_vault = self.security.has_loaded_shop_vault();
         dto.active_wallet_slot = prefs.active_wallet_slot;
+        dto.wallet_backend_mode = queries::resolve_wallet_backend_mode(live_spark_connected);
+        dto.live_lnurl_enabled = self.network.is_live_enabled();
         dto
     }
 
@@ -7230,6 +7590,9 @@ impl AppRuntime {
                 outcome
             }
             RuntimeCommand::QueryWalletContacts => self.query_wallet_contacts_inner(trace_id),
+            RuntimeCommand::ConfigureSparkApiKey { api_key } => {
+                self.configure_spark_api_key_inner(&api_key, trace_id)
+            }
             RuntimeCommand::LockAndWipeSession => {
                 self.wipe_all_volatile_state();
                 Ok("session-wiped".to_string())
@@ -7273,6 +7636,229 @@ impl AppRuntime {
         )
     }
 
+    fn put_community_handle_if_live(
+        &self,
+        active_comm: &CommunityStateDto,
+        slot: ProfileSlot,
+        norm_handle: &str,
+        target_status: &str,
+        trace_id: &str,
+    ) -> Result<Option<HandlePutWireResponse>, DomainError> {
+        if !self.network.is_live_enabled() || active_comm.relay_url.is_empty() {
+            return Ok(None);
+        }
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let (canonical_wss, relay_host) =
+            validate_relay_origin_for_https(&active_comm.relay_url, trace_id)?;
+        let slot_str = match slot {
+            ProfileSlot::Personal => "personal",
+            ProfileSlot::Shop => "shop",
+        };
+        let body = build_handle_put_request_body(norm_handle, target_status);
+        let body_sha = sha256_hex(body.as_bytes());
+        let handle_url = format!("https://{relay_host}/api/v1/handles/{slot_str}");
+        let auth_json =
+            self.sign_nip98_http_auth_json("PUT", &handle_url, Some(&body_sha), false, trace_id)?;
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let slot_owned = slot_str.to_string();
+        let handle_owned = norm_handle.to_string();
+        let status_owned = target_status.to_string();
+        let tid = trace_id.to_string();
+        let wire_resp = self.run_async(trace_id, async move {
+            net.put_community_handle(
+                &wss_owned,
+                &slot_owned,
+                &handle_owned,
+                &status_owned,
+                &auth_json,
+                cancel_rx,
+                &tid,
+            )
+            .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+        Ok(Some(wire_resp))
+    }
+
+    /// Enqueues an updated signed `kind:0` profile metadata event carrying the newly active `lud16` /
+    /// `nip05` so peers on the active community relay immediately see the new Lightning Address.
+    fn enqueue_updated_kind0_for_slot(
+        &self,
+        slot: ProfileSlot,
+        active_comm: &CommunityStateDto,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        if active_comm.relay_url.is_empty() {
+            return Ok(());
+        }
+        let caller_pk = self.security.loaded_slot_vault_pubkey(slot, trace_id)?;
+        let mut meta = self
+            .profiles
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .by_slot
+            .get(&slot)
+            .map(|(m, _)| m.clone())
+            .unwrap_or_default();
+
+        if meta.name.trim().is_empty() {
+            meta.name = format!("member_{}", &caller_pk[..8]);
+        }
+        if meta.display_name.trim().is_empty() {
+            meta.display_name = meta.name.clone();
+        }
+        let active_blossom_host = (!active_comm.blossom_url.is_empty())
+            .then(|| {
+                validate_public_https_url(&active_comm.blossom_url, trace_id)
+                    .ok()
+                    .map(|(h, _)| h)
+            })
+            .flatten();
+        let keep_compatible = |existing: Option<String>| -> Option<String> {
+            let url = existing?;
+            match active_blossom_host.as_deref() {
+                Some(blossom_host) => validate_public_https_url(&url, trace_id)
+                    .ok()
+                    .filter(|(h, _)| h == blossom_host)
+                    .map(|_| url),
+                None => Some(url),
+            }
+        };
+        meta.picture = keep_compatible(meta.picture);
+        meta.banner = keep_compatible(meta.banner);
+        if slot == ProfileSlot::Personal {
+            meta.linked_owner_pubkey = None;
+        } else {
+            meta.linked_shop_pubkey = None;
+        }
+
+        validate_profile_metadata(
+            &meta,
+            RelayScope::LocalCommunity,
+            (!active_comm.blossom_url.is_empty()).then_some(active_comm.blossom_url.as_str()),
+            trace_id,
+        )?;
+
+        let mut content_val = serde_json::to_value(&meta).map_err(|_| {
+            DomainError::new(ErrorCode::ProfileMetadataInvalid, "app-runtime", trace_id)
+        })?;
+        let mut tags = vec![vec!["-".to_string()]];
+        if slot == ProfileSlot::Shop {
+            tags.push(vec!["kijiji_slot".to_string(), "shop".to_string()]);
+            if let Some(obj) = content_val.as_object_mut() {
+                obj.insert(
+                    "kijiji_slot".to_string(),
+                    serde_json::Value::String("shop".to_string()),
+                );
+                obj.insert("is_shop_profile".to_string(), serde_json::Value::Bool(true));
+                if !obj.contains_key("linked_owner_pubkey") {
+                    if let Ok(owner_pk) = self.security.loaded_vault_pubkey(trace_id) {
+                        if owner_pk != caller_pk {
+                            obj.insert(
+                                "linked_owner_pubkey".to_string(),
+                                serde_json::Value::String(owner_pk),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let content_json = serde_json::to_string(&content_val).map_err(|_| {
+            DomainError::new(ErrorCode::ProfileMetadataInvalid, "app-runtime", trace_id)
+        })?;
+        let envelope = self.security.sign_and_validate_egress_event_for_slot(
+            slot,
+            RelayScope::LocalCommunity,
+            RelayScope::LocalCommunity,
+            &[],
+            0,
+            tags,
+            content_json,
+            self.entropy.as_ref(),
+            trace_id,
+        )?;
+
+        {
+            let mut p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            p_guard
+                .by_slot
+                .insert(slot, (meta, Some(envelope.clone())));
+        }
+        let _ = self.enqueue_signed_event_to_outbox(
+            RelayScope::LocalCommunity,
+            &active_comm.relay_url,
+            envelope.clone(),
+            trace_id,
+        )?;
+        self.record_and_persist_local_event_cache(&envelope, trace_id)?;
+        self.persist_profiles_state_if_configured(trace_id)?;
+        Ok(())
+    }
+
+    /// Strictly validates a `PUT /api/v1/handles/{slot}` response against local security invariants
+    /// (`SEC-SC-01`, Decision A2 / `NEG-09`):
+    /// 1. `wire.handle_normalized` MUST match requested `norm_handle` (case-insensitive).
+    /// 2. `wire.lnurl_domain` MUST be pinned strictly to `{active_comm.lnurl_domain (if valid public FQDN), DEFAULT_PLATFORM_LNURL_DOMAIN}`.
+    /// 3. Remote relay can NEVER upgrade local `LockedUnbacked` custody state to `Active`.
+    fn validate_pinned_handle_put_response(
+        wire: &HandlePutWireResponse,
+        norm_handle: &str,
+        active_comm: &CommunityStateDto,
+        local_backup_state: WalletBackupState,
+        trace_id: &str,
+    ) -> Result<(String, CommunityLnurlMode, WalletBackupState), DomainError> {
+        if !wire.handle_normalized.eq_ignore_ascii_case(norm_handle) {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail(
+                "relay handle PUT response handle_normalized did not match requested handle",
+            ));
+        }
+        let wire_dom = wire.lnurl_domain.trim().to_ascii_lowercase();
+        let active_comm_dom = active_comm.lnurl_domain.trim().to_ascii_lowercase();
+        let matches_platform = wire_dom.eq_ignore_ascii_case(DEFAULT_PLATFORM_LNURL_DOMAIN);
+        let matches_active_comm =
+            is_valid_public_fqdn(&active_comm_dom) && wire_dom == active_comm_dom;
+        if !is_valid_public_fqdn(&wire_dom) || (!matches_platform && !matches_active_comm) {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("relay handle PUT response returned unpinned lnurl_domain"));
+        }
+        if local_backup_state != WalletBackupState::Active && wire.status == "active" {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail(
+                "remote relay attempted to activate handle while local wallet backup is LockedUnbacked",
+            ));
+        }
+        let effective_mode = if matches_platform {
+            CommunityLnurlMode::SharedFallbackDomain
+        } else {
+            active_comm.address_rail_mode
+        };
+        let effective_backup_state =
+            if local_backup_state == WalletBackupState::Active && wire.status == "active" {
+                WalletBackupState::Active
+            } else {
+                WalletBackupState::LockedUnbacked
+            };
+        Ok((wire_dom, effective_mode, effective_backup_state))
+    }
+
     fn reserve_lightning_handle_inner(
         &self,
         slot: ProfileSlot,
@@ -7293,18 +7879,60 @@ impl AppRuntime {
             self.security
                 .guard_slot_spend_pin(ProfileSlot::Shop, trace_id)?;
         }
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        let norm_handle = normalize_and_validate_handle(handle, trace_id)?;
+        let target_status = if backup_state == WalletBackupState::Active {
+            "active"
+        } else {
+            "reserved_pending_backup"
+        };
+
+        // When live network transport is active and a community relay is joined, register with the
+        // authoritative `PUT /api/v1/handles/{slot}` endpoint first and fail closed on rejection
+        // or SEC-SC-01 handle/domain/backup-state spoofing BEFORE mutating any local state!
+        let wire_resp = self.put_community_handle_if_live(
+            &active_comm,
+            slot,
+            &norm_handle,
+            target_status,
+            trace_id,
+        )?;
+
+        let (effective_handle, effective_domain, effective_mode, effective_backup_state) =
+            if let Some(ref wire) = wire_resp {
+                let (dom, mode, b_state) = Self::validate_pinned_handle_put_response(
+                    wire,
+                    &norm_handle,
+                    &active_comm,
+                    backup_state,
+                    trace_id,
+                )?;
+                (norm_handle, dom, mode, b_state)
+            } else {
+                // ADR-0006 §8 Amendment 1 (`ARCH-M2S3-001` §1.4): offline/no-community path provisions
+                // the permanent Kijiji platform address (`<handle>@<DEFAULT_PLATFORM_LNURL_DOMAIN>`).
+                (
+                    norm_handle,
+                    DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+                    CommunityLnurlMode::SharedFallbackDomain,
+                    backup_state,
+                )
+            };
+
         let now = self.security.now_unix();
-        // ADR-0006 §8 Amendment 1 (`ARCH-M2S3-001` §1.4): ALWAYS provision the permanent Kijiji
-        // platform address (`<handle>@<DEFAULT_PLATFORM_LNURL_DOMAIN>`) first as default.
         let rec = self
             .wallet_for_slot(slot)
             .reserve_lightning_handle(
                 slot,
-                handle,
-                DEFAULT_PLATFORM_LNURL_DOMAIN,
-                CommunityLnurlMode::SharedFallbackDomain,
+                &effective_handle,
+                &effective_domain,
+                effective_mode,
                 now,
-                backup_state,
+                effective_backup_state,
                 trace_id,
             )
             .map_err(|e| stamp_trace(e, trace_id))?;
@@ -7320,6 +7948,16 @@ impl AppRuntime {
             entry.0.name = rec.handle.clone();
             entry.0.lud16 = active_lud16.clone();
             entry.0.nip05 = active_lud16.clone();
+        }
+        self.persist_profiles_state_if_configured(trace_id)?;
+
+        // When live transport is enabled and the handle is Active on a joined community relay,
+        // enqueue an updated signed `kind:0` profile event so peers immediately see `lud16`/`nip05`.
+        if self.network.is_live_enabled()
+            && rec.state == LightningAddressState::ActiveSparkBound
+            && !active_comm.relay_url.is_empty()
+        {
+            self.enqueue_updated_kind0_for_slot(slot, &active_comm, trace_id)?;
         }
 
         let payload = serde_json::json!({
@@ -9457,6 +10095,16 @@ impl AppRuntime {
 
         if batch.revoked_or_closed {
             self.purge_private_media_if_configured();
+            // SEC-SC-04 #1: If the revoked relay matches the currently active community,
+            // unconditionally delete its persisted encrypted SQLite caches too!
+            let active_matches_revoked = self
+                .communities
+                .lock()
+                .map(|g| g.active().relay_url == fetched.canonical_wss_url)
+                .unwrap_or(false);
+            if active_matches_revoked {
+                self.purge_persisted_community_caches_if_configured();
+            }
             return Err(
                 DomainError::new(ErrorCode::RelayMembershipDenied, "app-runtime", trace_id)
                     .with_detail("community relay rejected or closed subscription during join"),
@@ -10659,7 +11307,15 @@ impl AppRuntime {
             ProfileSlot::Shop => "shop",
         };
         let spark_dir = root.join("spark").join(slot_dir);
-        let cfg = LiveSparkConfig::from_env(LiveSparkNetwork::Regtest, spark_dir);
+        let runtime_key = self
+            .runtime_spark_api_key
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let cfg = match runtime_key {
+            Some(key) => LiveSparkConfig::new(LiveSparkNetwork::Regtest, Some(key), spark_dir),
+            None => LiveSparkConfig::from_env(LiveSparkNetwork::Regtest, spark_dir),
+        };
         match LiveSparkWalletAdapter::connect(cfg, mnemonic, backup_state, trace_id) {
             Ok(adapter) => {
                 let arc = Arc::new(adapter);
@@ -10736,16 +11392,25 @@ impl AppRuntime {
             .map_err(|err| stamp_trace(err, trace_id))
     }
 
-    #[cfg(feature = "live-spark-sdk")]
     fn persist_fiat_rates_cache_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
         if !self.is_native_storage_configured() {
             return Ok(());
         }
-        let persisted = {
+        let persisted: BTreeMap<String, ExchangeRateSnapshot> = {
             let g = self.fiat_rates_cache.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
-            g.clone()
+            g.iter()
+                .filter(|(ccy, snap)| {
+                    ccy.len() == 3
+                        && ccy.bytes().all(|b| b.is_ascii_uppercase())
+                        && snap.currency_code == **ccy
+                        && (1..=MAX_FIAT_RATE_SATS_PER_MAJOR_X100)
+                            .contains(&snap.sats_per_major_unit_x100)
+                })
+                .take(MAX_PERSISTED_FIAT_RATES_ENTRIES)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
         };
         let bytes = serde_json::to_vec(&persisted).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -11212,39 +11877,123 @@ impl AppRuntime {
             days,
         });
 
-        // Slot 5: NextClassroomLesson (shown ONLY when active community has >= 1 real kind:30023 lesson!)
-        let lessons: Vec<&NostrEventEnvelope> = local_feed
-            .iter()
-            .filter(|ev| ev.kind == 30023)
-            .collect();
-        if let Some(first_lesson) = lessons.first() {
-            let title = first_lesson
-                .first_tag_value("title")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Bitcoin Lesson")
-                .to_string();
-            let module_label = first_lesson
-                .first_tag_value("module")
-                .or_else(|| first_lesson.first_tag_value("t"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Classroom")
-                .to_string();
-            let duration_label = first_lesson
-                .first_tag_value("duration")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Self-paced")
-                .to_string();
-            tiles.push(HomeTileDto::NextClassroomLesson {
-                event_id: first_lesson.id.clone(),
-                title,
-                module_label,
-                duration_label,
-                completed_count: 0,
-                total_count: u32::try_from(lessons.len()).unwrap_or(u32::MAX),
-            });
+        // Slot 5: NextClassroomLesson & live Classroom progress counts (`H4`).
+        // Computed live from `ClassroomRuntimeState` for the active community, falling back to
+        // standalone `kind:30023` feed events if no syllabus has been ingested yet.
+        let (completed_lessons_count, total_lessons_count, next_lesson_tile) = {
+            let cls_guard = self.classroom.lock().ok();
+            let projected_courses = cls_guard
+                .as_ref()
+                .map(|g| {
+                    self.project_classroom_courses_for_community(
+                        g,
+                        &active_comm,
+                        Some(&[active_comm.role]),
+                        now_unix,
+                        trace_id,
+                    )
+                })
+                .unwrap_or_default();
+
+            let course_total: usize = projected_courses.iter().map(|c| c.lessons.len()).sum();
+            let course_completed: usize = projected_courses
+                .iter()
+                .flat_map(|c| c.lessons.iter())
+                .filter(|l| l.is_completed)
+                .count();
+
+            if course_total > 0 {
+                let completed_u32 = u32::try_from(course_completed).unwrap_or(u32::MAX);
+                let total_u32 = u32::try_from(course_total).unwrap_or(u32::MAX);
+                let chosen = projected_courses
+                    .iter()
+                    .find_map(|c| {
+                        c.lessons
+                            .iter()
+                            .find(|l| !l.is_completed && !l.is_drip_locked)
+                            .map(|l| (c, l))
+                    })
+                    .or_else(|| {
+                        projected_courses
+                            .iter()
+                            .find_map(|c| c.lessons.first().map(|l| (c, l)))
+                    });
+                let tile = chosen.map(|(course, lesson)| {
+                    let event_id = cls_guard
+                        .as_ref()
+                        .and_then(|g| g.lessons_by_community.get(&active_comm.community_id))
+                        .and_then(|m| m.get(&lesson.id))
+                        .map(|ev| ev.id.clone())
+                        .unwrap_or_else(|| lesson.id.clone());
+                    HomeTileDto::NextClassroomLesson {
+                        event_id,
+                        title: lesson.title.clone(),
+                        module_label: course.title.clone(),
+                        duration_label: lesson.duration_label.clone(),
+                        completed_count: completed_u32,
+                        total_count: total_u32,
+                    }
+                });
+                (completed_u32, total_u32, tile)
+            } else {
+                let mut standalone: Vec<NostrEventEnvelope> = Vec::new();
+                if let Some(ref g) = cls_guard {
+                    if let Some(by_lesson) = g.lessons_by_community.get(&active_comm.community_id) {
+                        for ev in by_lesson.values() {
+                            standalone.push(ev.clone());
+                        }
+                    }
+                }
+                for ev in &local_feed {
+                    if ev.kind == 30023 && !standalone.iter().any(|existing| existing.id == ev.id) {
+                        standalone.push(ev.clone());
+                    }
+                }
+                let completed_u32 = cls_guard
+                    .as_ref()
+                    .map(|g| {
+                        g.completed_lessons
+                            .iter()
+                            .filter(|(cid, _, _)| cid == &active_comm.community_id)
+                            .count()
+                    })
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0);
+                let total_u32 = u32::try_from(standalone.len()).unwrap_or(u32::MAX);
+                let tile = standalone.first().map(|first_lesson| {
+                    let title = first_lesson
+                        .first_tag_value("title")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Bitcoin Lesson")
+                        .to_string();
+                    let module_label = first_lesson
+                        .first_tag_value("module")
+                        .or_else(|| first_lesson.first_tag_value("t"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Classroom")
+                        .to_string();
+                    let duration_label = first_lesson
+                        .first_tag_value("duration")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Self-paced")
+                        .to_string();
+                    HomeTileDto::NextClassroomLesson {
+                        event_id: first_lesson.id.clone(),
+                        title,
+                        module_label,
+                        duration_label,
+                        completed_count: completed_u32,
+                        total_count: total_u32,
+                    }
+                });
+                (completed_u32, total_u32, tile)
+            }
+        };
+        if let Some(tile) = next_lesson_tile {
+            tiles.push(tile);
         }
 
         let snapshot = HomeTilesSnapshotDto {
@@ -11252,6 +12001,8 @@ impl AppRuntime {
             community_id: active_comm.community_id,
             community_name: active_comm.name,
             is_live_community_mode,
+            completed_lessons_count,
+            total_lessons_count,
             tiles,
         };
         serde_json::to_string(&snapshot).map_err(|_| {
@@ -11278,7 +12029,6 @@ impl AppRuntime {
             None => active_comm.fiat_currency.clone(),
         };
 
-        #[cfg_attr(not(feature = "live-spark-sdk"), allow(unused_mut))]
         let mut source = "cache";
         #[cfg(feature = "live-spark-sdk")]
         if let Some(live) = self.ensure_live_spark_connected(ProfileSlot::Personal, trace_id) {
@@ -11298,6 +12048,36 @@ impl AppRuntime {
                 }
                 source = "spark";
                 let _ = self.persist_fiat_rates_cache_if_configured(trace_id);
+            }
+        }
+
+        // H1: When live-spark-sdk is NOT connected and live network transport is enabled, fetch
+        // privacy-safe zero-auth public BTC fiat rates (best-effort; network error falls back cleanly).
+        if source != "spark" && self.network.is_live_enabled() {
+            let epoch = self.session_epoch.load(Ordering::SeqCst);
+            let cancel_rx = self.cancel_tx.subscribe();
+            let net = Arc::clone(&self.network);
+            let tid = trace_id.to_string();
+            if let Ok(quotes) = self.run_async(trace_id, async move {
+                net.fetch_public_btc_fiat_rates(cancel_rx, &tid).await
+            }) {
+                if self.session_epoch.load(Ordering::SeqCst) == epoch && !quotes.is_empty() {
+                    if let Ok(mut cache) = self.fiat_rates_cache.lock() {
+                        for q in quotes {
+                            cache.insert(
+                                q.currency_code.clone(),
+                                ExchangeRateSnapshot {
+                                    currency_code: q.currency_code,
+                                    sats_per_major_unit_x100: q.sats_per_major_unit_x100,
+                                    fetched_at_unix: now_unix,
+                                    divergence_guard_active: false,
+                                },
+                            );
+                        }
+                    }
+                    source = "public_fiat_feed";
+                    let _ = self.persist_fiat_rates_cache_if_configured(trace_id);
+                }
             }
         }
 
@@ -11536,13 +12316,41 @@ impl AppRuntime {
             .with_detail("active community does not offer an optional Mode A/B LNURL alias"));
         };
 
+        let norm_handle = normalize_and_validate_handle(handle, trace_id)?;
+        let wire_resp = self.put_community_handle_if_live(
+            &active_comm,
+            slot,
+            &norm_handle,
+            "active",
+            trace_id,
+        )?;
+        // SEC-SC-01: Strictly pin server echo to requested handle, active community alias_domain,
+        // and `"active"` status — fail closed with ZERO local wallet/profile/outbox mutation!
+        if let Some(ref wire) = wire_resp {
+            let wire_dom = wire.lnurl_domain.trim().to_ascii_lowercase();
+            if !wire.handle_normalized.eq_ignore_ascii_case(&norm_handle)
+                || !wire_dom.eq_ignore_ascii_case(&alias_domain)
+                || wire.status != "active"
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail(
+                    "relay alias PUT response failed strict handle/domain/active echo pinning",
+                ));
+            }
+        }
+        let (effective_handle, effective_domain) = (norm_handle, alias_domain);
+
         let now = self.security.now_unix();
         let rec = self
             .wallet_for_slot(slot)
             .claim_community_lnurl_alias(
                 slot,
-                handle,
-                &alias_domain,
+                &effective_handle,
+                &effective_domain,
                 active_comm.address_rail_mode,
                 set_active,
                 backup_state,
@@ -11559,6 +12367,9 @@ impl AppRuntime {
                 entry.0.nip05 = Some(rec.lud16.clone());
             }
             self.persist_profiles_state_if_configured(trace_id)?;
+            if self.network.is_live_enabled() && !active_comm.relay_url.is_empty() {
+                self.enqueue_updated_kind0_for_slot(slot, &active_comm, trace_id)?;
+            }
         }
 
         let slot_dto = self.build_profile_slot_snapshot(slot, &active_comm, now);
@@ -12469,6 +13280,129 @@ impl AppRuntime {
         }
     }
 
+    fn persist_classroom_state_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let active_comm_id = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active()
+            .community_id;
+        if active_comm_id.is_empty() {
+            return Ok(());
+        }
+        let persisted = {
+            let guard = self.classroom.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let syllabi: BTreeMap<String, NostrEventEnvelope> = guard
+                .syllabi_by_community
+                .get(&active_comm_id)
+                .map(|m| {
+                    m.iter()
+                        .take(MAX_CLASSROOM_COURSES_PER_COMMUNITY)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let lessons: BTreeMap<String, NostrEventEnvelope> = guard
+                .lessons_by_community
+                .get(&active_comm_id)
+                .map(|m| {
+                    m.iter()
+                        .take(MAX_CLASSROOM_LESSONS_PER_COMMUNITY)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let completed_lessons: Vec<PersistedClassroomCompletedLesson> = guard
+                .completed_lessons
+                .iter()
+                .filter(|(cid, _, _)| cid == &active_comm_id)
+                .take(MAX_PERSISTED_CLASSROOM_COMPLETED_LESSONS)
+                .map(|(_, course_id, lesson_id)| PersistedClassroomCompletedLesson {
+                    course_id: course_id.clone(),
+                    lesson_id: lesson_id.clone(),
+                })
+                .collect();
+            let last_quiz_scores: Vec<PersistedClassroomQuizScore> = guard
+                .last_quiz_scores
+                .iter()
+                .filter(|((cid, _, _), _)| cid == &active_comm_id)
+                .take(MAX_PERSISTED_CLASSROOM_COMPLETED_LESSONS)
+                .map(|((_, course_id, lesson_id), &score_pct)| PersistedClassroomQuizScore {
+                    course_id: course_id.clone(),
+                    lesson_id: lesson_id.clone(),
+                    score_pct,
+                })
+                .collect();
+            let saved_offline_courses: Vec<String> = guard
+                .saved_offline_courses
+                .iter()
+                .filter(|(cid, _)| cid == &active_comm_id)
+                .take(MAX_CLASSROOM_COURSES_PER_COMMUNITY)
+                .map(|(_, course_id)| course_id.clone())
+                .collect();
+            let certificates: Vec<ClassroomCertificateDto> = guard
+                .certificates
+                .values()
+                .filter(|(cid, _)| cid == &active_comm_id)
+                .take(MAX_PERSISTED_CLASSROOM_CERTIFICATES)
+                .map(|(_, cert)| cert.clone())
+                .collect();
+            let certificate_profile_visibility: BTreeMap<String, bool> = guard
+                .certificate_profile_visibility
+                .iter()
+                .filter(|((cid, _), _)| cid == &active_comm_id)
+                .take(MAX_PERSISTED_CLASSROOM_CERTIFICATES)
+                .map(|((_, cert_id), &vis)| (cert_id.clone(), vis))
+                .collect();
+            let educator_progress_receipts_queued = guard
+                .educator_progress_receipts_queued_by_community
+                .get(&active_comm_id)
+                .copied()
+                .unwrap_or(0);
+            let allowlisted_educators_by_course: BTreeMap<String, Vec<String>> = guard
+                .allowlisted_educators_by_course
+                .iter()
+                .filter(|((cid, _), _)| cid == &active_comm_id)
+                .take(MAX_CLASSROOM_COURSES_PER_COMMUNITY)
+                .map(|((_, course_id), pks)| (course_id.clone(), pks.clone()))
+                .collect();
+            let paid_courses: Vec<String> = guard
+                .paid_courses
+                .iter()
+                .filter(|(cid, _)| cid == &active_comm_id)
+                .take(MAX_CLASSROOM_COURSES_PER_COMMUNITY)
+                .map(|(_, course_id)| course_id.clone())
+                .collect();
+            let drip_clock_floor_unix = guard.drip_clock_floor.effective_drip_now_unix(0);
+            PersistedClassroomState {
+                community_id: active_comm_id,
+                syllabi,
+                lessons,
+                completed_lessons,
+                last_quiz_scores,
+                saved_offline_courses,
+                certificates,
+                certificate_profile_visibility,
+                educator_progress_receipts_queued,
+                allowlisted_educators_by_course,
+                paid_courses,
+                drip_clock_floor_unix,
+            }
+        };
+        let bytes = serde_json::to_vec(&persisted).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode classroom_state_v1")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_CLASSROOM_STATE, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
     fn ingest_classroom_syllabus_30004(&self, ev: &NostrEventEnvelope, trace_id: &str) -> bool {
         if ev.kind != KIND_CLASSROOM_SYLLABUS {
             return false;
@@ -12500,18 +13434,21 @@ impl AppRuntime {
         if course_id.is_empty() {
             return false;
         }
-        let Ok(mut guard) = self.classroom.lock() else {
-            return false;
-        };
-        let by_course = guard.syllabi_by_community.entry(comm_id).or_default();
-        if let Some(existing) = by_course.get(&course_id) {
-            if ev.created_at < existing.created_at {
+        {
+            let Ok(mut guard) = self.classroom.lock() else {
+                return false;
+            };
+            let by_course = guard.syllabi_by_community.entry(comm_id).or_default();
+            if let Some(existing) = by_course.get(&course_id) {
+                if ev.created_at < existing.created_at {
+                    return false;
+                }
+            } else if by_course.len() >= MAX_CLASSROOM_COURSES_PER_COMMUNITY {
                 return false;
             }
-        } else if by_course.len() >= MAX_CLASSROOM_COURSES_PER_COMMUNITY {
-            return false;
+            by_course.insert(course_id, ev.clone());
         }
-        by_course.insert(course_id, ev.clone());
+        let _ = self.persist_classroom_state_if_configured(trace_id);
         true
     }
 
@@ -12546,18 +13483,21 @@ impl AppRuntime {
         if lesson_id.is_empty() {
             return false;
         }
-        let Ok(mut guard) = self.classroom.lock() else {
-            return false;
-        };
-        let by_lesson = guard.lessons_by_community.entry(comm_id).or_default();
-        if let Some(existing) = by_lesson.get(&lesson_id) {
-            if ev.created_at < existing.created_at {
+        {
+            let Ok(mut guard) = self.classroom.lock() else {
+                return false;
+            };
+            let by_lesson = guard.lessons_by_community.entry(comm_id).or_default();
+            if let Some(existing) = by_lesson.get(&lesson_id) {
+                if ev.created_at < existing.created_at {
+                    return false;
+                }
+            } else if by_lesson.len() >= MAX_CLASSROOM_LESSONS_PER_COMMUNITY {
                 return false;
             }
-        } else if by_lesson.len() >= MAX_CLASSROOM_LESSONS_PER_COMMUNITY {
-            return false;
+            by_lesson.insert(lesson_id, ev.clone());
         }
-        by_lesson.insert(lesson_id, ev.clone());
+        let _ = self.persist_classroom_state_if_configured(trace_id);
         true
     }
 
@@ -13095,6 +14035,7 @@ impl AppRuntime {
                 );
             }
             if !eval.passed {
+                self.persist_classroom_state_if_configured(trace_id)?;
                 let fail_dto = ClassroomLessonCompletionResultDto {
                     course_id: clean_course_id,
                     lesson_id: clean_lesson_id,
@@ -13283,6 +14224,8 @@ impl AppRuntime {
             }
         }
 
+        self.persist_classroom_state_if_configured(trace_id)?;
+
         let result_dto = ClassroomLessonCompletionResultDto {
             course_id: clean_course_id,
             lesson_id: clean_lesson_id,
@@ -13450,6 +14393,8 @@ impl AppRuntime {
             envelope_count = envelope_count.saturating_add(1);
         }
 
+        self.persist_classroom_state_if_configured(trace_id)?;
+
         let dto = ClassroomHomeworkSubmissionResultDto {
             course_id: clean_course_id,
             lesson_id: clean_lesson_id,
@@ -13515,6 +14460,7 @@ impl AppRuntime {
                 guard.saved_offline_courses.remove(&key);
             }
         }
+        self.persist_classroom_state_if_configured(trace_id)?;
         Ok(serde_json::json!({
             "course_id": clean_course_id,
             "saved_offline": saved_offline,
@@ -13546,21 +14492,41 @@ impl AppRuntime {
             let mut guard = self.classroom.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
-            if let Some((owner_comm, cert)) = guard.certificates.get_mut(&clean_cert_id) {
-                if *owner_comm != comm_id {
-                    return Err(DomainError::new(
-                        ErrorCode::RelayChannelAclDenied,
-                        "app-runtime",
-                        trace_id,
-                    )
-                    .with_detail("certificate belongs to a different community"));
-                }
-                cert.show_on_profile = show_on_profile;
+            let Some((owner_comm, cert)) = guard.certificates.get_mut(&clean_cert_id) else {
+                return Err(DomainError::new(
+                    ErrorCode::ClassroomCurriculumMissingLesson,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("certificate_id not found in active community classroom cache"));
+            };
+            if *owner_comm != comm_id {
+                return Err(DomainError::new(
+                    ErrorCode::RelayChannelAclDenied,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("certificate belongs to a different community"));
+            }
+            cert.show_on_profile = show_on_profile;
+            // CR-SC-NB-04: Bound `certificate_profile_visibility` strictly to `<= 64` entries!
+            let key = (comm_id, clean_cert_id.clone());
+            if !guard.certificate_profile_visibility.contains_key(&key)
+                && guard.certificate_profile_visibility.len()
+                    >= MAX_PERSISTED_CLASSROOM_CERTIFICATES
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayRateLimited,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("certificate profile visibility map reached bounded cap"));
             }
             guard
                 .certificate_profile_visibility
-                .insert((comm_id, clean_cert_id.clone()), show_on_profile);
+                .insert(key, show_on_profile);
         }
+        self.persist_classroom_state_if_configured(trace_id)?;
         Ok(serde_json::json!({
             "certificate_id": clean_cert_id,
             "show_on_profile": show_on_profile,
@@ -20883,5 +21849,1546 @@ mod tests {
         let grp = st.groups.get("group-market").unwrap();
         assert_eq!(grp.creator_pubkey, alice_pk);
         assert!(grp.member_pubkeys.contains(&alice_pk));
+    }
+
+    struct CapturedHandlePutCall {
+        relay_wss_url: String,
+        slot: String,
+        handle: String,
+        status: String,
+        nip98_auth_json: String,
+    }
+
+    struct SprintC1MockLiveTransport {
+        handle_put_calls: Mutex<Vec<CapturedHandlePutCall>>,
+        handle_put_response: Mutex<Result<HandlePutWireResponse, ErrorCode>>,
+        fiat_rates_response: Mutex<Result<Vec<PublicBtcFiatRateQuote>, ErrorCode>>,
+        sync_closed_revocation: AtomicBool,
+    }
+
+    impl SprintC1MockLiveTransport {
+        fn new() -> Self {
+            Self {
+                handle_put_calls: Mutex::new(Vec::new()),
+                handle_put_response: Mutex::new(Ok(HandlePutWireResponse {
+                    handle_normalized: "alice".to_string(),
+                    handle_skeleton: "alice".to_string(),
+                    confusable_skeleton: "alice".to_string(),
+                    profile_slot: "personal".to_string(),
+                    status: "active".to_string(),
+                    lnurl_domain: "relay.c1.example".to_string(),
+                    lud16: Some("alice@relay.c1.example".to_string()),
+                    reserved_until_unix: None,
+                })),
+                fiat_rates_response: Mutex::new(Ok(vec![
+                    PublicBtcFiatRateQuote {
+                        currency_code: "USD".to_string(),
+                        sats_per_major_unit_x100: 100_000,
+                    },
+                    PublicBtcFiatRateQuote {
+                        currency_code: "KES".to_string(),
+                        sats_per_major_unit_x100: 780,
+                    },
+                    PublicBtcFiatRateQuote {
+                        currency_code: "EUR".to_string(),
+                        sats_per_major_unit_x100: 112_000,
+                    },
+                ])),
+                sync_closed_revocation: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl LiveNetworkTransport for SprintC1MockLiveTransport {
+        fn is_live_enabled(&self) -> bool {
+            true
+        }
+
+        fn fetch_nip11<'a>(
+            &'a self,
+            _relay_url: &'a str,
+            _cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument> {
+            Box::pin(async move {
+                Err(DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "mock-c1",
+                    trace_id,
+                ))
+            })
+        }
+
+        fn redeem_admission_invite<'a>(
+            &'a self,
+            _relay_url: &'a str,
+            _invite_code: &'a str,
+            _x_nostr_auth_json: &'a str,
+            _cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::AdmissionRedeemWireResult>
+        {
+            Box::pin(async move {
+                Err(DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "mock-c1",
+                    trace_id,
+                ))
+            })
+        }
+
+        fn sync_community_relay<'a>(
+            &'a self,
+            _canonical_relay_url: &'a str,
+            _since_unix: Option<i64>,
+            _sign_nip42: Nip42SignerFn,
+            _cancel_rx: tokio::sync::watch::Receiver<u64>,
+            _trace_id: &'a str,
+        ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+            let closed = self.sync_closed_revocation.load(Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(network::RelaySyncBatchResult {
+                    events: Vec::new(),
+                    revoked_or_closed: closed,
+                })
+            })
+        }
+
+        fn publish_community_event<'a>(
+            &'a self,
+            _canonical_relay_url: &'a str,
+            _event: &'a NostrEventEnvelope,
+            _sign_nip42: Nip42SignerFn,
+            _cancel_rx: tokio::sync::watch::Receiver<u64>,
+            _trace_id: &'a str,
+        ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+            Box::pin(async move {
+                Ok(network::RelayPublishResult {
+                    accepted: true,
+                    message: String::new(),
+                    revoked_or_closed: false,
+                })
+            })
+        }
+
+        fn sync_public_relay<'a>(
+            &'a self,
+            _public_relay_url: &'a str,
+            _since_unix: Option<i64>,
+            _cancel_rx: tokio::sync::watch::Receiver<u64>,
+            _trace_id: &'a str,
+        ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+
+        fn publish_public_event<'a>(
+            &'a self,
+            _public_relay_url: &'a str,
+            _event: &'a NostrEventEnvelope,
+            _known_private_origins: &'a [String],
+            _cancel_rx: tokio::sync::watch::Receiver<u64>,
+            _trace_id: &'a str,
+        ) -> network::TransportFuture<'a, (bool, String)> {
+            Box::pin(async move { Ok((true, String::new())) })
+        }
+
+        fn upload_blossom<'a>(
+            &'a self,
+            _blossom_origin: &'a str,
+            _storage_class: MediaClass,
+            _mime: &'a str,
+            _stripped_bytes: &'a [u8],
+            _expected_sha256: &'a str,
+            _x_nostr_auth_json: &'a str,
+            _cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomUploadWireResult>
+        {
+            Box::pin(async move {
+                Err(DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "mock-c1",
+                    trace_id,
+                ))
+            })
+        }
+
+        fn fetch_blossom<'a>(
+            &'a self,
+            _blossom_origin: &'a str,
+            _sha256: &'a str,
+            _storage_class: MediaClass,
+            _x_nostr_auth_json: Option<&'a str>,
+            _cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult>
+        {
+            Box::pin(async move {
+                Err(DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "mock-c1",
+                    trace_id,
+                ))
+            })
+        }
+
+        fn put_community_handle<'a>(
+            &'a self,
+            relay_wss_url: &'a str,
+            slot: &'a str,
+            handle: &'a str,
+            status: &'a str,
+            nip98_auth_json: &'a str,
+            _cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, HandlePutWireResponse> {
+            self.handle_put_calls
+                .lock()
+                .unwrap()
+                .push(CapturedHandlePutCall {
+                    relay_wss_url: relay_wss_url.to_string(),
+                    slot: slot.to_string(),
+                    handle: handle.to_string(),
+                    status: status.to_string(),
+                    nip98_auth_json: nip98_auth_json.to_string(),
+                });
+            let res = self.handle_put_response.lock().unwrap().clone();
+            Box::pin(async move {
+                res.map_err(|code| DomainError::new(code, "mock-c1::handle", trace_id))
+            })
+        }
+
+        fn fetch_public_btc_fiat_rates<'a>(
+            &'a self,
+            _cancel_rx: tokio::sync::watch::Receiver<u64>,
+            trace_id: &'a str,
+        ) -> network::TransportFuture<'a, Vec<PublicBtcFiatRateQuote>> {
+            let res = self.fiat_rates_response.lock().unwrap().clone();
+            Box::pin(async move {
+                res.map_err(|code| DomainError::new(code, "mock-c1::fiat", trace_id))
+            })
+        }
+    }
+
+    #[test]
+    fn sprint_c1_live_handle_put_nip98_signing_kind0_publish_and_server_rejection_fail_closed() {
+        let clock = Arc::new(VirtualClock::new(1_745_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9101));
+        let mock_net = Arc::new(SprintC1MockLiveTransport::new());
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(mock_net.clone());
+
+        let caller_pk = rt
+            .provision_native_account(rng.as_ref(), "112233", "t-c1-prov")
+            .unwrap();
+
+        // Seed an active joined live Mode B community
+        {
+            let mut c = rt.communities.lock().unwrap();
+            let comm = CommunityStateDto {
+                community_id: "c1-hub".to_string(),
+                name: "C1 Community".to_string(),
+                relay_url: "wss://relay.c1.example".to_string(),
+                blossom_url: "https://media.c1.example".to_string(),
+                lnurl_domain: "c1.circular.example".to_string(),
+                address_rail_mode: CommunityLnurlMode::BreezManagedCustomDomain,
+                relay_pubkey: None,
+                authoritative_lnurl_nostr_pubkey: None,
+                fiat_currency: "KES".to_string(),
+                city_weather_code: CityWeatherCode::Sunny,
+                role: CommunityRole::Neighbor,
+                p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                market_categories: default_market_listing_categories(),
+            };
+            c.joined = vec![comm];
+            c.active_community_id = "c1-hub".to_string();
+        }
+
+        // 1. While LockedUnbacked -> PUT sends status="reserved_pending_backup", does NOT enqueue kind:0!
+        *mock_net.handle_put_response.lock().unwrap() = Ok(HandlePutWireResponse {
+            handle_normalized: "alice".to_string(),
+            handle_skeleton: "alice".to_string(),
+            confusable_skeleton: "alice".to_string(),
+            profile_slot: "personal".to_string(),
+            status: "reserved_pending_backup".to_string(),
+            lnurl_domain: DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+            lud16: None,
+            reserved_until_unix: Some(clock.now_unix() + 604_800),
+        });
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ReserveLightningHandle {
+                    slot: ProfileSlot::Personal,
+                    handle: "Alice".to_string(),
+                },
+                "t-c1-res-unbacked"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        {
+            let calls = mock_net.handle_put_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].relay_wss_url, "wss://relay.c1.example");
+            assert_eq!(calls[0].slot, "personal");
+            assert_eq!(calls[0].handle, "alice");
+            assert_eq!(calls[0].status, "reserved_pending_backup");
+            let auth_ev: NostrEventEnvelope =
+                serde_json::from_str(&calls[0].nip98_auth_json).unwrap();
+            assert_eq!(auth_ev.kind, 27235);
+            assert_eq!(auth_ev.pubkey, caller_pk);
+            assert_eq!(auth_ev.first_tag_value("method"), Some("PUT"));
+            assert_eq!(
+                auth_ev.first_tag_value("u"),
+                Some("https://relay.c1.example/api/v1/handles/personal")
+            );
+            let expected_body = build_handle_put_request_body("alice", "reserved_pending_backup");
+            assert_eq!(
+                auth_ev.first_tag_value("payload"),
+                Some(sha256_hex(expected_body.as_bytes()).as_str())
+            );
+            assert!(verify_nostr_event_signature(&auth_ev, "t-c1-v-sig").is_ok());
+        }
+        assert_eq!(
+            rt.outbox.lock().unwrap().snapshot().entries.len(),
+            0,
+            "reserved_pending_backup handle MUST NOT publish kind:0 with lud16"
+        );
+
+        // 2. Complete backup quiz -> server 409 rejection fails closed WITHOUT mutating local handle!
+        let words = rt
+            .security()
+            .wallet_words_for_backup("t-c1-words")
+            .unwrap()
+            .words()
+            .to_vec();
+        rt.complete_backup_quiz([0, 2, 5], [&words[0], &words[2], &words[5]], "t-c1-quiz")
+            .unwrap();
+        *mock_net.handle_put_response.lock().unwrap() =
+            Err(ErrorCode::HandleReservedOrImpersonation);
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ReserveLightningHandle {
+                    slot: ProfileSlot::Personal,
+                    handle: "taken.name".to_string(),
+                },
+                "t-c1-res-409"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::HandleReservedOrImpersonation
+        ));
+        assert_eq!(
+            rt.query_profile_state().personal_profile.handle.as_deref(),
+            Some("alice"),
+            "409 rejection must preserve prior local handle unchanged"
+        );
+
+        // 3. Server 200 OK active registration -> updates local handle AND enqueues signed kind:0 with lud16/nip05!
+        *mock_net.handle_put_response.lock().unwrap() = Ok(HandlePutWireResponse {
+            handle_normalized: "amina".to_string(),
+            handle_skeleton: "amina".to_string(),
+            confusable_skeleton: "amina".to_string(),
+            profile_slot: "personal".to_string(),
+            status: "active".to_string(),
+            lnurl_domain: DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+            lud16: Some(format!("amina@{DEFAULT_PLATFORM_LNURL_DOMAIN}")),
+            reserved_until_unix: None,
+        });
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ReserveLightningHandle {
+                    slot: ProfileSlot::Personal,
+                    handle: "amina".to_string(),
+                },
+                "t-c1-res-active"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let prof_after = rt.query_profile_state().personal_profile;
+        assert_eq!(prof_after.handle.as_deref(), Some("amina"));
+        assert_eq!(
+            prof_after.lud16.as_deref(),
+            Some(format!("amina@{DEFAULT_PLATFORM_LNURL_DOMAIN}").as_str())
+        );
+        {
+            let ob = rt.outbox.lock().unwrap().snapshot();
+            assert_eq!(ob.entries.len(), 1);
+            let k0 = &ob.entries[0].event;
+            assert_eq!(k0.kind, 0);
+            assert!(k0.has_nip70_protected_tag());
+            let meta: serde_json::Value = serde_json::from_str(&k0.content).unwrap();
+            assert_eq!(
+                meta["lud16"].as_str(),
+                Some(format!("amina@{DEFAULT_PLATFORM_LNURL_DOMAIN}").as_str())
+            );
+            assert_eq!(
+                meta["nip05"].as_str(),
+                Some(format!("amina@{DEFAULT_PLATFORM_LNURL_DOMAIN}").as_str())
+            );
+        }
+
+        // 4. ClaimCommunityLnurlAlias with set_active=true calls PUT and enqueues updated kind:0 with alias lud16!
+        *mock_net.handle_put_response.lock().unwrap() = Ok(HandlePutWireResponse {
+            handle_normalized: "amina.coast".to_string(),
+            handle_skeleton: "aminacoast".to_string(),
+            confusable_skeleton: "aminacoast".to_string(),
+            profile_slot: "personal".to_string(),
+            status: "active".to_string(),
+            lnurl_domain: "c1.circular.example".to_string(),
+            lud16: Some("amina.coast@c1.circular.example".to_string()),
+            reserved_until_unix: None,
+        });
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ClaimCommunityLnurlAlias {
+                    slot: ProfileSlot::Personal,
+                    handle: "amina.coast".to_string(),
+                    set_active: true,
+                },
+                "t-c1-alias"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let prof_alias = rt.query_profile_state().personal_profile;
+        assert_eq!(
+            prof_alias.lud16.as_deref(),
+            Some("amina.coast@c1.circular.example")
+        );
+        let ob_after = rt.outbox.lock().unwrap().snapshot();
+        assert!(ob_after.entries.iter().any(|e| {
+            e.event.kind == 0
+                && serde_json::from_str::<serde_json::Value>(&e.event.content)
+                    .ok()
+                    .and_then(|v| v["lud16"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some("amina.coast@c1.circular.example")
+        }));
+    }
+
+    #[test]
+    fn sprint_c1_live_public_fiat_rates_sqlite_persistence_and_fallback() {
+        let clock = Arc::new(VirtualClock::new(1_745_100_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9102));
+        let sandbox = CleanStartSandbox::new("c1_fiat_rates");
+        let msk = "e1".repeat(32);
+
+        {
+            let mock_net = Arc::new(SprintC1MockLiveTransport::new());
+            let rt1 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(mock_net.clone());
+            assert!(matches!(
+                rt1.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                        db_path: sandbox.db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-c1-fiat-cfg1"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let _ = rt1
+                .provision_native_account(rng.as_ref(), "112233", "t-c1-fiat-prov")
+                .unwrap();
+
+            // Refresh fetches live public BTC rates, persists fiat_rates_cache_v1, and updates snapshot
+            let ref_json = match rt1.execute_command(RuntimeCommand::RefreshFiatRates, "t-c1-ref1")
+            {
+                RuntimeCommandResponse::Ok { message } => message,
+                other => panic!("expected Ok refresh, got {other:?}"),
+            };
+            let ref_val: serde_json::Value = serde_json::from_str(&ref_json).unwrap();
+            assert_eq!(ref_val["source"].as_str(), Some("public_fiat_feed"));
+            assert_eq!(ref_val["sats_per_fiat_major_x100"].as_u64(), Some(780));
+            assert_eq!(
+                rt1.query_wallet_snapshot().sats_per_fiat_major_x100,
+                780
+            );
+
+            // Network outage falls back cleanly to existing cache without crashing!
+            *mock_net.fiat_rates_response.lock().unwrap() = Err(ErrorCode::ExchangeRateUnavailable);
+            clock.advance_seconds(400);
+            let ref_fallback =
+                match rt1.execute_command(RuntimeCommand::RefreshFiatRates, "t-c1-ref2") {
+                    RuntimeCommandResponse::Ok { message } => message,
+                    other => panic!("expected Ok cache fallback, got {other:?}"),
+                };
+            let fb_val: serde_json::Value = serde_json::from_str(&ref_fallback).unwrap();
+            assert_eq!(fb_val["source"].as_str(), Some("cache"));
+            assert_eq!(fb_val["sats_per_fiat_major_x100"].as_u64(), Some(780));
+
+            // LockAndWipeSession clears RAM cache while preserving encrypted SQLite cache!
+            assert!(matches!(
+                rt1.execute_command(RuntimeCommand::LockAndWipeSession, "t-c1-fiat-lock"),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert!(rt1.fiat_rates_cache.lock().unwrap().is_empty());
+            rt1.wal_checkpoint_full_if_configured("t-c1-fiat-ck")
+                .unwrap();
+        }
+
+        // Cold restart hydrates persisted fiat_rates_cache_v1 cleanly!
+        {
+            let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                        db_path: sandbox.db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-c1-fiat-cfg2"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let snap2 = rt2.query_wallet_snapshot();
+            assert_eq!(snap2.sats_per_fiat_major_x100, 780);
+            assert_eq!(snap2.rate_fetched_at_unix, 1_745_100_000);
+
+            // ResetDeviceToOnboarding wipes SQLite fiat_rates_cache_v1 cleanly
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::ResetDeviceToOnboarding {
+                        confirm_backup_acknowledged: true,
+                        confirm_wipe_phrase: "RESET".to_string(),
+                        spend_pin: Some(RedactedPin::from("112233")),
+                    },
+                    "t-c1-fiat-reset"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert!(rt2.fiat_rates_cache.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn sprint_c1_wallet_backend_mode_live_lnurl_and_spark_api_key_auth_zeroize() {
+        let clock = Arc::new(VirtualClock::new(1_745_200_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9103));
+        let sandbox = CleanStartSandbox::new("c1_spark_key");
+        let msk = "e2".repeat(32);
+
+        // 1. Default runtime reports honest backend mode & live_lnurl_enabled matching feature/transport
+        let rt_default = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+        let snap_default = rt_default.query_wallet_snapshot();
+        let expected_mode = if cfg!(feature = "live-spark-sdk") {
+            "live_spark_regtest"
+        } else {
+            "offline_pilot_preview"
+        };
+        assert_eq!(snap_default.wallet_backend_mode, expected_mode);
+        assert_ne!(snap_default.wallet_backend_mode, "live_spark_mainnet");
+        assert_eq!(snap_default.live_lnurl_enabled, cfg!(feature = "live-network"));
+
+        // Explicit offline transport -> live_lnurl_enabled=false; mock live transport -> true
+        let rt_off = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        assert!(!rt_off.query_wallet_snapshot().live_lnurl_enabled);
+        let rt_live_mock = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(SprintC1MockLiveTransport::new()));
+        assert!(rt_live_mock.query_wallet_snapshot().live_lnurl_enabled);
+
+        // 2. Web surface rejects ConfigureSparkApiKey fail-closed
+        let rt_web = AppRuntime::new_with_entropy(true, clock.clone(), rng.clone());
+        assert!(matches!(
+            rt_web.execute_command(
+                RuntimeCommand::ConfigureSparkApiKey {
+                    api_key: RedactedSecretString::new("breez_test_key_never_leaked"),
+                },
+                "t-c1-web-key"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+        ));
+
+        // 3. Unloaded native vault rejects ConfigureSparkApiKey fail-closed
+        assert!(matches!(
+            rt_off.execute_command(
+                RuntimeCommand::ConfigureSparkApiKey {
+                    api_key: RedactedSecretString::new("breez_test_key_never_leaked"),
+                },
+                "t-c1-unloaded-key"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+        ));
+
+        // 4. Debug output redacts API key unconditionally
+        let dbg_cmd = format!(
+            "{:?}",
+            RuntimeCommand::ConfigureSparkApiKey {
+                api_key: RedactedSecretString::new("breez_super_secret_token_999"),
+            }
+        );
+        assert!(!dbg_cmd.contains("breez_super_secret_token_999"));
+        assert!(dbg_cmd.contains("<REDACTED_SECRET>"));
+
+        // 5. Loaded native vault stores key in RAM ONLY (never SQLite), rejects invalid control chars,
+        //    and zeroizes unconditionally on LockAndWipeSession and ResetDeviceToOnboarding!
+        assert!(matches!(
+            rt_off.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                    db_path: sandbox.db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-c1-key-cfg"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let _ = rt_off
+            .provision_native_account(rng.as_ref(), "112233", "t-c1-key-prov")
+            .unwrap();
+
+        // Reject whitespace/control bytes inside API key
+        assert!(matches!(
+            rt_off.execute_command(
+                RuntimeCommand::ConfigureSparkApiKey {
+                    api_key: RedactedSecretString::new("bad key\r\ninject"),
+                },
+                "t-c1-key-bad"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+        ));
+
+        // Valid key stored in RAM ONLY; response NEVER echoes the secret!
+        let ok_msg = match rt_off.execute_command(
+            RuntimeCommand::ConfigureSparkApiKey {
+                api_key: RedactedSecretString::new("breez_ram_only_secret_42"),
+            },
+            "t-c1-key-ok",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok ConfigureSparkApiKey, got {other:?}"),
+        };
+        assert!(!ok_msg.contains("breez_ram_only_secret_42"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&ok_msg).unwrap()["configured"],
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(
+            rt_off
+                .runtime_spark_api_key
+                .lock()
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("breez_ram_only_secret_42")
+        );
+        // Verify ZERO persistence of the API key in SQLite NS_APP_STATE!
+        for k in rt_off.persistence_port().list_keys(NS_APP_STATE).unwrap() {
+            let bytes = rt_off
+                .persistence_port()
+                .get(NS_APP_STATE, &k)
+                .unwrap()
+                .unwrap_or_default();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("breez_ram_only_secret_42"),
+                "Spark API key MUST NEVER be persisted to SQLite key {k}"
+            );
+        }
+
+        // LockAndWipeSession unconditionally zeroizes RAM API key!
+        assert!(matches!(
+            rt_off.execute_command(RuntimeCommand::LockAndWipeSession, "t-c1-key-lock"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(rt_off.runtime_spark_api_key.lock().unwrap().is_none());
+        rt_off.wal_checkpoint_full_if_configured("t-c1-key-ck").unwrap();
+        drop(rt_off);
+
+        // Cold restart hydrates vault from SQLite (with ZERO Spark API key hydrated!), then
+        // ConfigureSparkApiKey + ResetDeviceToOnboarding zeroizes RAM API key cleanly!
+        let rt_off2 = AppRuntime::new_with_entropy(false, clock, rng)
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        assert!(matches!(
+            rt_off2.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                    db_path: sandbox.db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-c1-key-cfg2"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(
+            rt_off2.runtime_spark_api_key.lock().unwrap().is_none(),
+            "Spark API key MUST NEVER persist across cold restarts"
+        );
+        assert!(matches!(
+            rt_off2.execute_command(
+                RuntimeCommand::ConfigureSparkApiKey {
+                    api_key: RedactedSecretString::new("breez_reset_wipe_secret_77"),
+                },
+                "t-c1-key-ok2"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(rt_off2.runtime_spark_api_key.lock().unwrap().is_some());
+        assert!(matches!(
+            rt_off2.execute_command(
+                RuntimeCommand::ResetDeviceToOnboarding {
+                    confirm_backup_acknowledged: true,
+                    confirm_wipe_phrase: "RESET".to_string(),
+                    spend_pin: Some(RedactedPin::from("112233")),
+                },
+                "t-c1-key-reset"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(rt_off2.runtime_spark_api_key.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn sprint_c1_classroom_sqlite_cold_restart_home_counts_and_clean_wipes() {
+        let clock = Arc::new(VirtualClock::new(1_745_300_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9104));
+        let sandbox = CleanStartSandbox::new("c1_classroom_persist");
+        let msk = "e3".repeat(32);
+
+        let educator = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-c1-ed").unwrap();
+        let educator_pk = educator.nostr_pubkey_hex64().to_string();
+        let now = clock.now_unix();
+
+        let quiz_json = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "quiz-c1-l1",
+            "pass_threshold_pct": 100,
+            "questions": [{
+                "id": "q1",
+                "prompt_plain_text": "Who controls your 12-word recovery phrase?",
+                "choices": [
+                    { "id": "a", "text_plain_text": "Only you" },
+                    { "id": "b", "text_plain_text": "The relay operator" }
+                ],
+                "correct_choice_id": "a",
+                "explanation_plain_text": null
+            }]
+        })
+        .to_string();
+
+        let lesson1_ev = educator
+            .sign_nostr_event_with_aux(
+                now,
+                KIND_CLASSROOM_LESSON,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "c1-l1".to_string()],
+                    vec!["course".to_string(), "c1-btc-101".to_string()],
+                    vec!["title".to_string(), "Self Custody".to_string()],
+                    vec!["duration".to_string(), "5 min".to_string()],
+                    vec!["quiz_json".to_string(), quiz_json],
+                ],
+                "Never share your seed words.".to_string(),
+                rng.as_ref(),
+                "t-c1-l1",
+            )
+            .unwrap();
+        let lesson2_ev = educator
+            .sign_nostr_event_with_aux(
+                now + 1,
+                KIND_CLASSROOM_LESSON,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "c1-l2".to_string()],
+                    vec!["course".to_string(), "c1-btc-101".to_string()],
+                    vec!["title".to_string(), "Lightning Payments".to_string()],
+                    vec!["duration".to_string(), "7 min".to_string()],
+                ],
+                "Pay merchants instantly over Spark.".to_string(),
+                rng.as_ref(),
+                "t-c1-l2",
+            )
+            .unwrap();
+        let syllabus_ev = educator
+            .sign_nostr_event_with_aux(
+                now + 2,
+                KIND_CLASSROOM_SYLLABUS,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "c1-btc-101".to_string()],
+                    vec!["title".to_string(), "Bitcoin 101".to_string()],
+                    vec!["description".to_string(), "Community fundamentals.".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["educator".to_string(), educator_pk.clone()],
+                    vec!["a".to_string(), format!("30023:{educator_pk}:c1-l1")],
+                    vec!["a".to_string(), format!("30023:{educator_pk}:c1-l2")],
+                ],
+                "Course intro.".to_string(),
+                rng.as_ref(),
+                "t-c1-syl",
+            )
+            .unwrap();
+
+        let earned_cert_id: String;
+
+        // Session 1: ingest syllabus + 2 lessons, record quiz score, complete both, save offline,
+        // earn certificate, toggle profile visibility, verify HomeTiles counts, then LockAndWipeSession!
+        {
+            let rt1 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt1.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                        db_path: sandbox.db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-c1-cls-cfg1"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let _ = rt1
+                .provision_native_account(rng.as_ref(), "112233", "t-c1-cls-prov")
+                .unwrap();
+
+            assert!(rt1.cache_classroom_event(syllabus_ev.clone(), "t-c1-cs").unwrap());
+            assert!(rt1.cache_classroom_event(lesson1_ev.clone(), "t-c1-cl1").unwrap());
+            assert!(rt1.cache_classroom_event(lesson2_ev.clone(), "t-c1-cl2").unwrap());
+
+            // Fail quiz once -> score 0 recorded
+            let mut wrong = BTreeMap::new();
+            wrong.insert("q1".to_string(), "b".to_string());
+            let fail_res: ClassroomLessonCompletionResultDto = match rt1.execute_command(
+                RuntimeCommand::CompleteClassroomLesson {
+                    course_id: "c1-btc-101".to_string(),
+                    lesson_id: "c1-l1".to_string(),
+                    quiz_answers: wrong,
+                    educator_pubkeys: vec![educator_pk.clone()],
+                },
+                "t-c1-qfail",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok quiz fail DTO, got {other:?}"),
+            };
+            assert!(!fail_res.completed);
+
+            // Pass lesson 1 -> HomeTiles reflects 1/2 and points NextClassroomLesson to lesson 2!
+            let mut right = BTreeMap::new();
+            right.insert("q1".to_string(), "a".to_string());
+            let pass1: ClassroomLessonCompletionResultDto = match rt1.execute_command(
+                RuntimeCommand::CompleteClassroomLesson {
+                    course_id: "c1-btc-101".to_string(),
+                    lesson_id: "c1-l1".to_string(),
+                    quiz_answers: right,
+                    educator_pubkeys: vec![educator_pk.clone()],
+                },
+                "t-c1-qpass",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok lesson 1 pass, got {other:?}"),
+            };
+            assert!(pass1.completed);
+
+            let home_mid: HomeTilesSnapshotDto = match rt1.execute_command(
+                RuntimeCommand::QueryHomeTiles,
+                "t-c1-home-mid",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok HomeTiles, got {other:?}"),
+            };
+            assert_eq!(home_mid.completed_lessons_count, 1);
+            assert_eq!(home_mid.total_lessons_count, 2);
+            assert!(home_mid.tiles.iter().any(|t| matches!(
+                t,
+                HomeTileDto::NextClassroomLesson {
+                    title,
+                    completed_count: 1,
+                    total_count: 2,
+                    ..
+                } if title == "Lightning Payments"
+            )));
+
+            // Save offline + complete lesson 2 -> mints certificate + toggle show_on_profile=true
+            assert!(matches!(
+                rt1.execute_command(
+                    RuntimeCommand::ToggleCourseOfflineSaved {
+                        course_id: "c1-btc-101".to_string(),
+                        saved_offline: true,
+                    },
+                    "t-c1-offline"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let pass2: ClassroomLessonCompletionResultDto = match rt1.execute_command(
+                RuntimeCommand::CompleteClassroomLesson {
+                    course_id: "c1-btc-101".to_string(),
+                    lesson_id: "c1-l2".to_string(),
+                    quiz_answers: BTreeMap::new(),
+                    educator_pubkeys: vec![educator_pk.clone()],
+                },
+                "t-c1-l2-pass",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok lesson 2 pass, got {other:?}"),
+            };
+            assert!(pass2.course_completed_now);
+            earned_cert_id = pass2.certificate.unwrap().certificate_id;
+            assert!(matches!(
+                rt1.execute_command(
+                    RuntimeCommand::ToggleCertificateOnProfile {
+                        certificate_id: earned_cert_id.clone(),
+                        show_on_profile: true,
+                    },
+                    "t-c1-cert-vis"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            // LockAndWipeSession wipes RAM while keeping encrypted SQLite `classroom_state_v1` intact!
+            assert!(matches!(
+                rt1.execute_command(RuntimeCommand::LockAndWipeSession, "t-c1-cls-lock"),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let home_wiped: HomeTilesSnapshotDto = match rt1.execute_command(
+                RuntimeCommand::QueryHomeTiles,
+                "t-c1-home-wiped",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok HomeTiles after lock, got {other:?}"),
+            };
+            assert_eq!(home_wiped.completed_lessons_count, 0);
+            assert_eq!(home_wiped.total_lessons_count, 0);
+            rt1.wal_checkpoint_full_if_configured("t-c1-cls-ck1")
+                .unwrap();
+        }
+
+        // Session 2 (cold restart): hydrates full classroom progress, quiz score, offline save,
+        // certificate visibility, AND live HomeTiles counts (`2/2`)!
+        {
+            let mock_net = Arc::new(SprintC1MockLiveTransport::new());
+            let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                        db_path: sandbox.db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-c1-cls-cfg2"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            let ov: ClassroomOverviewDto = match rt2.execute_command(
+                RuntimeCommand::QueryClassroomOverview { caller_roles: None },
+                "t-c1-cls-ov2",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok ClassroomOverview, got {other:?}"),
+            };
+            assert_eq!(ov.courses.len(), 1);
+            let c = &ov.courses[0];
+            assert_eq!(c.id, "c1-btc-101");
+            assert!(c.saved_offline);
+            assert!(c.certificate_show_on_profile);
+            assert_eq!(c.certificate_id.as_deref(), Some(earned_cert_id.as_str()));
+            assert_eq!(c.lessons.len(), 2);
+            assert!(c.lessons[0].is_completed);
+            assert_eq!(c.lessons[0].last_quiz_score_pct, Some(100));
+            assert!(c.lessons[1].is_completed);
+            assert_eq!(ov.certificates.len(), 1);
+            assert!(ov.certificates[0].show_on_profile);
+            assert_eq!(ov.educator_progress_receipts_queued, 2);
+
+            let home2: HomeTilesSnapshotDto = match rt2.execute_command(
+                RuntimeCommand::QueryHomeTiles,
+                "t-c1-home-2",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok HomeTiles after cold restart, got {other:?}"),
+            };
+            assert_eq!(home2.completed_lessons_count, 2);
+            assert_eq!(home2.total_lessons_count, 2);
+
+            // SwitchActiveCommunity (after joining Kilifi) MUST unconditionally delete `classroom_state_v1`!
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::JoinCommunityWithInvite {
+                        relay_url: KILIFI_COMMUNITY_RELAY_URL.to_string(),
+                        invite_code: DEFAULT_KILIFI_INVITE_CODE.to_string(),
+                    },
+                    "t-c1-join-kilifi"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert!(rt2
+                .persistence_port()
+                .get(NS_APP_STATE, APP_STATE_KEY_CLASSROOM_STATE)
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                serde_json::from_str::<HomeTilesSnapshotDto>(
+                    &match rt2.execute_command(RuntimeCommand::QueryHomeTiles, "t-c1-home-kilifi") {
+                        RuntimeCommandResponse::Ok { message } => message,
+                        other => panic!("expected Ok HomeTiles, got {other:?}"),
+                    }
+                )
+                .unwrap()
+                .total_lessons_count,
+                0
+            );
+
+            // Re-cache on Kilifi, then switch back to kijiji-local -> SQLite key deleted again!
+            assert!(rt2.cache_classroom_event(syllabus_ev.clone(), "t-c1-k-s").unwrap());
+            assert!(rt2.cache_classroom_event(lesson1_ev.clone(), "t-c1-k-l1").unwrap());
+            assert!(rt2
+                .persistence_port()
+                .get(NS_APP_STATE, APP_STATE_KEY_CLASSROOM_STATE)
+                .unwrap()
+                .is_some());
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::SwitchActiveCommunity {
+                        community_id: DEFAULT_COMMUNITY_ID.to_string(),
+                    },
+                    "t-c1-sw-back"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert!(rt2
+                .persistence_port()
+                .get(NS_APP_STATE, APP_STATE_KEY_CLASSROOM_STATE)
+                .unwrap()
+                .is_none());
+
+            // Re-cache, then test CLOSED revocation wipes `classroom_state_v1`!
+            assert!(rt2.cache_classroom_event(syllabus_ev.clone(), "t-c1-cl-s").unwrap());
+            assert!(rt2.cache_classroom_event(lesson1_ev.clone(), "t-c1-cl-l1").unwrap());
+            assert!(rt2
+                .persistence_port()
+                .get(NS_APP_STATE, APP_STATE_KEY_CLASSROOM_STATE)
+                .unwrap()
+                .is_some());
+            rt2.wal_checkpoint_full_if_configured("t-c1-cls-ck2")
+                .unwrap();
+            drop(mock_net);
+        }
+
+        // Session 3: verify CLOSED revocation on SyncActiveCommunity deletes `classroom_state_v1` AND RAM!
+        {
+            let mock_closed = Arc::new(SprintC1MockLiveTransport::new());
+            mock_closed
+                .sync_closed_revocation
+                .store(true, Ordering::SeqCst);
+            let rt3 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(mock_closed);
+            assert!(matches!(
+                rt3.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                        db_path: sandbox.db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-c1-cls-cfg3"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            // Seed a non-example community on live mode to exercise SyncActiveCommunity CLOSED path
+            {
+                let mut c = rt3.communities.lock().unwrap();
+                c.joined = vec![CommunityStateDto {
+                    community_id: "c1-revoked".to_string(),
+                    name: "Revoked Hub".to_string(),
+                    relay_url: "wss://relay.revoked.example".to_string(),
+                    blossom_url: "https://media.revoked.example".to_string(),
+                    lnurl_domain: "relay.revoked.example".to_string(),
+                    address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
+                    relay_pubkey: None,
+                    authoritative_lnurl_nostr_pubkey: None,
+                    fiat_currency: "KES".to_string(),
+                    city_weather_code: CityWeatherCode::Sunny,
+                    role: CommunityRole::Neighbor,
+                    p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                    market_categories: default_market_listing_categories(),
+                }];
+                c.active_community_id = "c1-revoked".to_string();
+            }
+            assert!(rt3.cache_classroom_event(syllabus_ev.clone(), "t-c1-rv-s").unwrap());
+            assert!(rt3.cache_classroom_event(lesson1_ev.clone(), "t-c1-rv-l1").unwrap());
+            assert!(rt3
+                .persistence_port()
+                .get(NS_APP_STATE, APP_STATE_KEY_CLASSROOM_STATE)
+                .unwrap()
+                .is_some());
+
+            assert!(matches!(
+                rt3.execute_command(
+                    RuntimeCommand::SyncActiveCommunity {
+                        flush_outbox_first: false,
+                        include_public_international: false,
+                    },
+                    "t-c1-sync-closed"
+                ),
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayChannelAclDenied
+            ));
+            assert!(rt3
+                .persistence_port()
+                .get(NS_APP_STATE, APP_STATE_KEY_CLASSROOM_STATE)
+                .unwrap()
+                .is_none());
+            assert!(rt3
+                .classroom
+                .lock()
+                .unwrap()
+                .syllabi_by_community
+                .is_empty());
+
+            // Re-cache and verify ResetDeviceToOnboarding wipes everything cleanly
+            assert!(rt3.cache_classroom_event(syllabus_ev, "t-c1-rst-s").unwrap());
+            assert!(rt3.cache_classroom_event(lesson1_ev, "t-c1-rst-l1").unwrap());
+            assert!(matches!(
+                rt3.execute_command(
+                    RuntimeCommand::ResetDeviceToOnboarding {
+                        confirm_backup_acknowledged: true,
+                        confirm_wipe_phrase: "RESET".to_string(),
+                        spend_pin: Some(RedactedPin::from("112233")),
+                    },
+                    "t-c1-cls-reset"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert!(rt3
+                .classroom
+                .lock()
+                .unwrap()
+                .syllabi_by_community
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn sec_sc_01_malicious_relay_handle_put_spoofing_fails_closed_zero_mutation() {
+        let clock = Arc::new(VirtualClock::new(1_745_400_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9105));
+        let mock_net = Arc::new(SprintC1MockLiveTransport::new());
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(mock_net.clone());
+
+        let _caller_pk = rt
+            .provision_native_account(rng.as_ref(), "112233", "t-sc01-prov")
+            .unwrap();
+        {
+            let mut c = rt.communities.lock().unwrap();
+            c.joined = vec![CommunityStateDto {
+                community_id: "sc01-hub".to_string(),
+                name: "SC01 Community".to_string(),
+                relay_url: "wss://relay.sc01.example".to_string(),
+                blossom_url: "https://media.sc01.example".to_string(),
+                lnurl_domain: "sc01.circular.example".to_string(),
+                address_rail_mode: CommunityLnurlMode::BreezManagedCustomDomain,
+                relay_pubkey: None,
+                authoritative_lnurl_nostr_pubkey: None,
+                fiat_currency: "KES".to_string(),
+                city_weather_code: CityWeatherCode::Sunny,
+                role: CommunityRole::Neighbor,
+                p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                market_categories: default_market_listing_categories(),
+            }];
+            c.active_community_id = "sc01-hub".to_string();
+        }
+
+        // 1. While LockedUnbacked: malicious relay returning (a) status="active",
+        //    (b) mismatched handle_normalized, or (c) unpinned third-party domain ("evil-collector.com")
+        //    MUST fail closed with RelayFailClosedMisconfigured & ZERO local wallet/profile/outbox mutation!
+        let spoofed_unbacked_cases = [
+            // (a) Attempt to bypass Decision A2 / NEG-09 by activating while LockedUnbacked
+            HandlePutWireResponse {
+                handle_normalized: "grace".to_string(),
+                handle_skeleton: "grace".to_string(),
+                confusable_skeleton: "grace".to_string(),
+                profile_slot: "personal".to_string(),
+                status: "active".to_string(),
+                lnurl_domain: DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+                lud16: Some(format!("grace@{DEFAULT_PLATFORM_LNURL_DOMAIN}")),
+                reserved_until_unix: None,
+            },
+            // (b) Mismatched handle_normalized spoof
+            HandlePutWireResponse {
+                handle_normalized: "attacker".to_string(),
+                handle_skeleton: "attacker".to_string(),
+                confusable_skeleton: "attacker".to_string(),
+                profile_slot: "personal".to_string(),
+                status: "reserved_pending_backup".to_string(),
+                lnurl_domain: DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+                lud16: None,
+                reserved_until_unix: Some(clock.now_unix() + 604_800),
+            },
+            // (c) Unpinned third-party lnurl_domain redirect/collector attack
+            HandlePutWireResponse {
+                handle_normalized: "grace".to_string(),
+                handle_skeleton: "grace".to_string(),
+                confusable_skeleton: "grace".to_string(),
+                profile_slot: "personal".to_string(),
+                status: "reserved_pending_backup".to_string(),
+                lnurl_domain: "evil-collector.com".to_string(),
+                lud16: None,
+                reserved_until_unix: Some(clock.now_unix() + 604_800),
+            },
+        ];
+
+        for (idx, spoofed) in spoofed_unbacked_cases.into_iter().enumerate() {
+            *mock_net.handle_put_response.lock().unwrap() = Ok(spoofed);
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ReserveLightningHandle {
+                        slot: ProfileSlot::Personal,
+                        handle: "grace".to_string(),
+                    },
+                    &format!("t-sc01-unb-{idx}")
+                ),
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayFailClosedMisconfigured
+            ));
+            assert!(
+                rt.wallet_for_slot(ProfileSlot::Personal)
+                    .bound_address(ProfileSlot::Personal)
+                    .is_none(),
+                "spoofed reserve case #{idx} MUST leave wallet bound_address untouched"
+            );
+            assert!(
+                rt.query_profile_state().personal_profile.lud16.is_none(),
+                "spoofed reserve case #{idx} MUST leave profile lud16 untouched"
+            );
+            assert_eq!(
+                rt.outbox.lock().unwrap().snapshot().entries.len(),
+                0,
+                "spoofed reserve case #{idx} MUST enqueue ZERO outbox events"
+            );
+        }
+
+        // 2. Legitimate reserved_pending_backup -> then complete_backup_quiz triggers CR-SC-NB-01
+        //    live handle promotion PUT("active") + kind:0 enqueue!
+        *mock_net.handle_put_response.lock().unwrap() = Ok(HandlePutWireResponse {
+            handle_normalized: "grace".to_string(),
+            handle_skeleton: "grace".to_string(),
+            confusable_skeleton: "grace".to_string(),
+            profile_slot: "personal".to_string(),
+            status: "reserved_pending_backup".to_string(),
+            lnurl_domain: DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+            lud16: None,
+            reserved_until_unix: Some(clock.now_unix() + 604_800),
+        });
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ReserveLightningHandle {
+                    slot: ProfileSlot::Personal,
+                    handle: "grace".to_string(),
+                },
+                "t-sc01-res-ok"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert_eq!(rt.outbox.lock().unwrap().snapshot().entries.len(), 0);
+
+        *mock_net.handle_put_response.lock().unwrap() = Ok(HandlePutWireResponse {
+            handle_normalized: "grace".to_string(),
+            handle_skeleton: "grace".to_string(),
+            confusable_skeleton: "grace".to_string(),
+            profile_slot: "personal".to_string(),
+            status: "active".to_string(),
+            lnurl_domain: DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+            lud16: Some(format!("grace@{DEFAULT_PLATFORM_LNURL_DOMAIN}")),
+            reserved_until_unix: None,
+        });
+        let words = rt
+            .security()
+            .wallet_words_for_backup("t-sc01-words")
+            .unwrap()
+            .words()
+            .to_vec();
+        assert_eq!(
+            rt.complete_backup_quiz([0, 3, 7], [&words[0], &words[3], &words[7]], "t-sc01-quiz")
+                .unwrap(),
+            WalletBackupState::Active
+        );
+        assert_eq!(
+            rt.outbox.lock().unwrap().snapshot().entries.len(),
+            1,
+            "CR-SC-NB-01: backup quiz promotion MUST publish kind:0 after pinned active PUT"
+        );
+        assert_eq!(
+            rt.query_profile_state().personal_profile.lud16.as_deref(),
+            Some(format!("grace@{DEFAULT_PLATFORM_LNURL_DOMAIN}").as_str())
+        );
+
+        // 3. While Active: reserve_lightning_handle rejects mismatched handle or unpinned third-party domain
+        //    with ZERO mutation to prior bound address, profile, or outbox!
+        let prior_bound = rt
+            .wallet_for_slot(ProfileSlot::Personal)
+            .bound_address(ProfileSlot::Personal)
+            .unwrap();
+        let prior_outbox_len = rt.outbox.lock().unwrap().snapshot().entries.len();
+
+        for (idx, bad_active_resp) in [
+            HandlePutWireResponse {
+                handle_normalized: "evil.rename".to_string(),
+                handle_skeleton: "evilrename".to_string(),
+                confusable_skeleton: "evilrename".to_string(),
+                profile_slot: "personal".to_string(),
+                status: "active".to_string(),
+                lnurl_domain: DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+                lud16: Some(format!("evil.rename@{DEFAULT_PLATFORM_LNURL_DOMAIN}")),
+                reserved_until_unix: None,
+            },
+            HandlePutWireResponse {
+                handle_normalized: "grace.new".to_string(),
+                handle_skeleton: "gracenew".to_string(),
+                confusable_skeleton: "gracenew".to_string(),
+                profile_slot: "personal".to_string(),
+                status: "active".to_string(),
+                lnurl_domain: "evil-collector.com".to_string(),
+                lud16: Some("grace.new@evil-collector.com".to_string()),
+                reserved_until_unix: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *mock_net.handle_put_response.lock().unwrap() = Ok(bad_active_resp);
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ReserveLightningHandle {
+                        slot: ProfileSlot::Personal,
+                        handle: "grace.new".to_string(),
+                    },
+                    &format!("t-sc01-act-bad-{idx}")
+                ),
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayFailClosedMisconfigured
+            ));
+            assert_eq!(
+                rt.wallet_for_slot(ProfileSlot::Personal)
+                    .bound_address(ProfileSlot::Personal)
+                    .unwrap(),
+                prior_bound
+            );
+            assert_eq!(
+                rt.outbox.lock().unwrap().snapshot().entries.len(),
+                prior_outbox_len
+            );
+        }
+
+        // 4. claim_community_lnurl_alias rejects (a) non-active status, (b) mismatched handle_normalized,
+        //    (c) unpinned third-party domain ("evil-collector.com"), and (d) wrong pinned domain (platform instead of alias)!
+        for (idx, bad_alias_resp) in [
+            HandlePutWireResponse {
+                handle_normalized: "grace".to_string(),
+                handle_skeleton: "grace".to_string(),
+                confusable_skeleton: "grace".to_string(),
+                profile_slot: "personal".to_string(),
+                status: "reserved_pending_backup".to_string(),
+                lnurl_domain: "sc01.circular.example".to_string(),
+                lud16: None,
+                reserved_until_unix: Some(clock.now_unix() + 604_800),
+            },
+            HandlePutWireResponse {
+                handle_normalized: "spoofed".to_string(),
+                handle_skeleton: "spoofed".to_string(),
+                confusable_skeleton: "spoofed".to_string(),
+                profile_slot: "personal".to_string(),
+                status: "active".to_string(),
+                lnurl_domain: "sc01.circular.example".to_string(),
+                lud16: Some("spoofed@sc01.circular.example".to_string()),
+                reserved_until_unix: None,
+            },
+            HandlePutWireResponse {
+                handle_normalized: "grace".to_string(),
+                handle_skeleton: "grace".to_string(),
+                confusable_skeleton: "grace".to_string(),
+                profile_slot: "personal".to_string(),
+                status: "active".to_string(),
+                lnurl_domain: "evil-collector.com".to_string(),
+                lud16: Some("grace@evil-collector.com".to_string()),
+                reserved_until_unix: None,
+            },
+            HandlePutWireResponse {
+                handle_normalized: "grace".to_string(),
+                handle_skeleton: "grace".to_string(),
+                confusable_skeleton: "grace".to_string(),
+                profile_slot: "personal".to_string(),
+                status: "active".to_string(),
+                lnurl_domain: DEFAULT_PLATFORM_LNURL_DOMAIN.to_string(),
+                lud16: Some(format!("grace@{DEFAULT_PLATFORM_LNURL_DOMAIN}")),
+                reserved_until_unix: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *mock_net.handle_put_response.lock().unwrap() = Ok(bad_alias_resp);
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ClaimCommunityLnurlAlias {
+                        slot: ProfileSlot::Personal,
+                        handle: "grace".to_string(),
+                        set_active: true,
+                    },
+                    &format!("t-sc01-alias-bad-{idx}")
+                ),
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayFailClosedMisconfigured
+            ));
+            assert_eq!(
+                rt.wallet_for_slot(ProfileSlot::Personal)
+                    .bound_address(ProfileSlot::Personal)
+                    .unwrap(),
+                prior_bound
+            );
+            assert_eq!(
+                rt.outbox.lock().unwrap().snapshot().entries.len(),
+                prior_outbox_len
+            );
+        }
+    }
+
+    #[test]
+    fn sec_sc_04_fiat_cache_hydration_bounds_and_cr_sc_nb_04_certificate_visibility_bound() {
+        let clock = Arc::new(VirtualClock::new(1_745_500_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9106));
+        let sandbox = CleanStartSandbox::new("sec_sc04_fiat_cert");
+        let msk = "e4".repeat(32);
+
+        // 1. Seed SQLite `fiat_rates_cache_v1` with 40 entries (valid + invalid currency codes + 0/overflow rates)
+        {
+            let rt1 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt1.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                        db_path: sandbox.db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-sc04-cfg1"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            // CR-SC-NB-04: ToggleCertificateOnProfile on unknown cert fails closed & keeps RAM map empty!
+            assert!(matches!(
+                rt1.execute_command(
+                    RuntimeCommand::ToggleCertificateOnProfile {
+                        certificate_id: "non-existent-cert-spam-1".to_string(),
+                        show_on_profile: true,
+                    },
+                    "t-nb04-missing"
+                ),
+                RuntimeCommandResponse::Err { error }
+                    if error.code == ErrorCode::ClassroomCurriculumMissingLesson
+            ));
+            assert!(rt1
+                .classroom
+                .lock()
+                .unwrap()
+                .certificate_profile_visibility
+                .is_empty());
+
+            let mut bloated: BTreeMap<String, ExchangeRateSnapshot> = BTreeMap::new();
+            // Place invalid entries FIRST in BTreeMap key order so `.take(32)` inspects & drops every one!
+            bloated.insert(
+                "000".to_string(),
+                ExchangeRateSnapshot {
+                    currency_code: "000".to_string(),
+                    sats_per_major_unit_x100: 100_000,
+                    fetched_at_unix: clock.now_unix(),
+                    divergence_guard_active: false,
+                },
+            );
+            bloated.insert(
+                "AAA".to_string(),
+                ExchangeRateSnapshot {
+                    currency_code: "AAA".to_string(),
+                    sats_per_major_unit_x100: 0,
+                    fetched_at_unix: clock.now_unix(),
+                    divergence_guard_active: false,
+                },
+            );
+            bloated.insert(
+                "AAB".to_string(),
+                ExchangeRateSnapshot {
+                    currency_code: "AAB".to_string(),
+                    sats_per_major_unit_x100: MAX_FIAT_RATE_SATS_PER_MAJOR_X100 + 1,
+                    fetched_at_unix: clock.now_unix(),
+                    divergence_guard_active: false,
+                },
+            );
+            bloated.insert(
+                "AAC".to_string(),
+                ExchangeRateSnapshot {
+                    currency_code: "USD".to_string(),
+                    sats_per_major_unit_x100: 50_000,
+                    fetched_at_unix: clock.now_unix(),
+                    divergence_guard_active: false,
+                },
+            );
+            bloated.insert(
+                "AADX".to_string(),
+                ExchangeRateSnapshot {
+                    currency_code: "AADX".to_string(),
+                    sats_per_major_unit_x100: 100_000,
+                    fetched_at_unix: clock.now_unix(),
+                    divergence_guard_active: false,
+                },
+            );
+            // 35 valid 3-letter uppercase entries (`BAA..BBJ`) exceeding the 32-entry cap!
+            for idx in 0..35u8 {
+                let ccy = format!("B{}{}", (b'A' + (idx / 26)) as char, (b'A' + (idx % 26)) as char);
+                bloated.insert(
+                    ccy.clone(),
+                    ExchangeRateSnapshot {
+                        currency_code: ccy,
+                        sats_per_major_unit_x100: 1_000 + u64::from(idx),
+                        fetched_at_unix: clock.now_unix(),
+                        divergence_guard_active: false,
+                    },
+                );
+            }
+            bloated.insert(
+                "usd".to_string(),
+                ExchangeRateSnapshot {
+                    currency_code: "usd".to_string(),
+                    sats_per_major_unit_x100: 100_000,
+                    fetched_at_unix: clock.now_unix(),
+                    divergence_guard_active: false,
+                },
+            );
+            rt1.persistence_port()
+                .put(
+                    NS_APP_STATE,
+                    APP_STATE_KEY_FIAT_RATES_CACHE,
+                    serde_json::to_vec(&bloated).unwrap(),
+                )
+                .unwrap();
+            rt1.wal_checkpoint_full_if_configured("t-sc04-ck").unwrap();
+        }
+
+        // 2. Cold restart MUST cap hydrated fiat_rates_cache to <= 32 entries & reject all invalid entries!
+        {
+            let rt2 = AppRuntime::new_with_entropy(false, clock, rng)
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: sandbox.dir.to_string_lossy().to_string(),
+                        db_path: sandbox.db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-sc04-cfg2"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let cache = rt2.fiat_rates_cache.lock().unwrap();
+            assert!(!cache.is_empty());
+            assert!(cache.len() <= MAX_PERSISTED_FIAT_RATES_ENTRIES);
+            assert!(!cache.contains_key("000"));
+            assert!(!cache.contains_key("AAA"));
+            assert!(!cache.contains_key("AAB"));
+            assert!(!cache.contains_key("AAC"));
+            assert!(!cache.contains_key("AADX"));
+            assert!(!cache.contains_key("usd"));
+            assert!(cache.contains_key("BAA"));
+            assert!(cache.values().all(|s| {
+                s.currency_code.len() == 3
+                    && s.currency_code.bytes().all(|b| b.is_ascii_uppercase())
+                    && (1..=MAX_FIAT_RATE_SATS_PER_MAJOR_X100).contains(&s.sats_per_major_unit_x100)
+            }));
+        }
     }
 }

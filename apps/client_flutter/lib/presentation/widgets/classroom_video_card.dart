@@ -13,9 +13,9 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/classroom/lesson_markdown_parser.dart'
-    show sanitizePinnedBlossomAttachmentUrl;
+    show canonicalYoutubeNoCookieEmbedUrl, sanitizePinnedBlossomAttachmentUrl;
 import '../../application/classroom/youtube_iframe_registry.dart'
-    show buildInlineYoutubeEmbedWidget;
+    show buildInlineYoutubeEmbedWidget, isWebInlineYoutubeEmbedAvailable;
 import '../theme.dart';
 import 'stift_icon.dart';
 
@@ -26,12 +26,14 @@ class ClassroomVideoCard extends StatefulWidget {
     this.posterUrl,
     this.allowedBlossomOriginUrl,
     this.title,
+    this.onOpenExternalUrl,
   });
 
   final String videoId;
   final String? posterUrl;
   final String? allowedBlossomOriginUrl;
   final String? title;
+  final Future<bool> Function(String url)? onOpenExternalUrl;
 
   @override
   State<ClassroomVideoCard> createState() => _ClassroomVideoCardState();
@@ -197,7 +199,19 @@ class _ClassroomVideoCardState extends State<ClassroomVideoCard> {
           color: KijijiTokens.surfaceEspresso,
           child: InkWell(
             key: Key('classroom_video_preview_${widget.videoId}'),
-            onTap: () => setState(() => _isPlaying = true),
+            onTap: () {
+              setState(() => _isPlaying = true);
+              if (!isWebInlineYoutubeEmbedAvailable &&
+                  widget.onOpenExternalUrl != null) {
+                try {
+                  final String validatedUrl =
+                      canonicalYoutubeNoCookieEmbedUrl(widget.videoId);
+                  widget.onOpenExternalUrl!(validatedUrl).ignore();
+                } on ArgumentError {
+                  // Fail closed on invalid YouTube IDs.
+                }
+              }
+            },
             child: AspectRatio(
               aspectRatio: 16 / 9,
               child: Stack(
@@ -344,6 +358,31 @@ class _ClassroomVideoCardState extends State<ClassroomVideoCard> {
                     ),
                   ),
                 ),
+                if (widget.onOpenExternalUrl != null)
+                  IconButton(
+                    key: Key(
+                      'classroom_video_open_external_btn_${widget.videoId}',
+                    ),
+                    tooltip: 'Open video in browser',
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
+                    ),
+                    onPressed: () {
+                      try {
+                        final String validatedUrl =
+                            canonicalYoutubeNoCookieEmbedUrl(widget.videoId);
+                        widget.onOpenExternalUrl!(validatedUrl).ignore();
+                      } on ArgumentError {
+                        // Fail closed on invalid YouTube IDs.
+                      }
+                    },
+                    icon: const KijijiStiftIcon(
+                      StiftIconId.externalLink,
+                      size: 16,
+                      color: KijijiTokens.surfaceSunGold,
+                    ),
+                  ),
                 TextButton.icon(
                   key: Key('classroom_video_fullscreen_btn_${widget.videoId}'),
                   style: TextButton.styleFrom(
@@ -430,11 +469,13 @@ class ClassroomBlossomVideoCard extends StatefulWidget {
     required this.blossomVideoUrl,
     this.allowedBlossomOriginUrl,
     this.title,
+    this.onOpenExternalUrl,
   });
 
   final String blossomVideoUrl;
   final String? allowedBlossomOriginUrl;
   final String? title;
+  final Future<bool> Function(String url)? onOpenExternalUrl;
 
   @override
   State<ClassroomBlossomVideoCard> createState() =>
@@ -472,7 +513,15 @@ class _ClassroomBlossomVideoCardState extends State<ClassroomBlossomVideoCard> {
           AspectRatio(
             aspectRatio: 16 / 9,
             child: InkWell(
-              onTap: () => setState(() => _isPlaying = !_isPlaying),
+              onTap: () {
+                final bool nextPlaying = !_isPlaying;
+                setState(() => _isPlaying = nextPlaying);
+                if (nextPlaying &&
+                    pinnedUrl != null &&
+                    widget.onOpenExternalUrl != null) {
+                  widget.onOpenExternalUrl!(pinnedUrl).ignore();
+                }
+              },
               child: Container(
                 color: KijijiTokens.surfaceEspressoElevated,
                 padding: const EdgeInsets.all(14),

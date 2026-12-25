@@ -1392,20 +1392,20 @@ class _SettingsAppAboutSheetState extends State<SettingsAppAboutSheet> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              const Row(
+              Row(
                 children: <Widget>[
-                  KijijiStiftIcon(
+                  const KijijiStiftIcon(
                     StiftIconId.translate,
                     size: 18,
                     color: KijijiTokens.surfaceEspresso,
                   ),
-                  SizedBox(width: 8),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Language',
+                      AppStrings.t(_language, 'language'),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
+                      style: const TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.w800,
                         color: KijijiTokens.inkPrimary,
@@ -1423,7 +1423,7 @@ class _SettingsAppAboutSheetState extends State<SettingsAppAboutSheet> {
                   final bool selected = lang == _language;
                   return ChoiceChip(
                     key: Key('lang_chip_${lang.code}'),
-                    label: Text(lang.code.toUpperCase()),
+                    label: Text(AppStrings.languagePickerLabel(lang)),
                     selected: selected,
                     selectedColor: KijijiTokens.surfaceSunGold,
                     backgroundColor: KijijiTokens.surfacePaper,

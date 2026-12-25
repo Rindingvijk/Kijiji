@@ -118,7 +118,7 @@ class _HomeTabBodyState extends State<HomeTabBody> {
         final bool isNarrow = constraints.maxWidth < 360;
 
         return ListView(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 116),
+          padding: const EdgeInsetsDirectional.fromSTEB(16, 16, 16, 116),
           children: <Widget>[
             if (widget.connectivity != ConnectivityState.online)
               Padding(
@@ -789,7 +789,7 @@ class _HomeTabBodyState extends State<HomeTabBody> {
 
     return BorderlessCard(
       key: const Key('home_agenda_strip_card'),
-      padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
+      padding: const EdgeInsetsDirectional.fromSTEB(12, 12, 12, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[

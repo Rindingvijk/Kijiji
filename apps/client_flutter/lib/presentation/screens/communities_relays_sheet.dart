@@ -576,12 +576,21 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
         children: <Widget>[
           Row(
             children: <Widget>[
-              Image.asset(
-                'assets/stickers/welcome_village.png',
+              Container(
+                key: const Key('connections_community_emblem'),
                 width: 48,
                 height: 48,
-                fit: BoxFit.contain,
-                semanticLabel: 'My Community',
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfaceSunGold,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                alignment: Alignment.center,
+                child: const KijijiStiftIcon(
+                  StiftIconId.globe,
+                  size: 24,
+                  color: KijijiTokens.surfaceEspresso,
+                  semanticLabel: 'My Community',
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(

@@ -14,7 +14,8 @@
 //!   on `LockAndWipeSession`, community switch, `CLOSED` revocation, and cold start (`SEC-M22-SPEC-03`).
 
 pub use adapter_relay_sync::http_client::{
-    MapBoundingBoxWire, MapMerchantPinWire, MapMerchantsWireResponse,
+    HandlePutWireResponse, MapBoundingBoxWire, MapMerchantPinWire, MapMerchantsWireResponse,
+    PublicBtcFiatRateQuote,
 };
 use adapter_relay_sync::http_client::{
     AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
@@ -526,6 +527,49 @@ pub trait LiveNetworkTransport: Send + Sync {
             )
         })
     }
+
+    /// Registers or updates a community handle (`PUT https://<relay_host>/api/v1/handles/{slot}`)
+    /// with NIP-98 `X-Nostr-Auth` (`kind:27235` bound to `PUT`, URL, and `payload` SHA-256).
+    /// Defaults to fail-closed `RelayUnreachable` after strict relay origin validation when live network is disabled.
+    #[allow(clippy::too_many_arguments)]
+    fn put_community_handle<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        slot: &'a str,
+        handle: &'a str,
+        status: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, HandlePutWireResponse> {
+        let _ = (slot, handle, status, nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Fetches privacy-safe zero-auth public BTC fiat exchange rates (`H1`).
+    /// Defaults to fail-closed `RelayUnreachable` when live network is disabled.
+    fn fetch_public_btc_fiat_rates<'a>(
+        &'a self,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<PublicBtcFiatRateQuote>> {
+        let _ = cancel_rx;
+        Box::pin(async move {
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
 }
 
 /// Fail-closed default transport active whenever `live-network` is NOT compiled (`0` TLS crates!).
@@ -1022,6 +1066,48 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                 trace_id,
                 self.https
                     .fetch_map_merchants(relay_wss_url, nip98_auth_json, trace_id),
+            )
+            .await
+        })
+    }
+
+    fn put_community_handle<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        slot: &'a str,
+        handle: &'a str,
+        status: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, HandlePutWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.put_community_handle(
+                    relay_wss_url,
+                    slot,
+                    handle,
+                    status,
+                    nip98_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+
+    fn fetch_public_btc_fiat_rates<'a>(
+        &'a self,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<PublicBtcFiatRateQuote>> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.fetch_public_btc_fiat_rates(trace_id),
             )
             .await
         })

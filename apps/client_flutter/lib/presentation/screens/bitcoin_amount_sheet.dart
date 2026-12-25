@@ -2740,8 +2740,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               _reclassifySmartSendTarget(val);
             }),
             decoration: InputDecoration(
-              labelText: 'Address, Invoice, LNURL, or Spark',
-              hintText: 'Lightning Address, Invoice, Spark, or bc1…',
+              labelText: 'Lightning address, invoice, or Bitcoin address',
+              hintText: 'name@domain, lnbc…, or bc1…',
               filled: true,
               fillColor: KijijiTokens.surfacePaper,
               isDense: true,

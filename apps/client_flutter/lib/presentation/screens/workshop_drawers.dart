@@ -814,7 +814,7 @@ class _WorkshopCommunityInfoSheetState
                                 widget.onMessageSteward(steward.pubkey);
                               },
                               style: FilledButton.styleFrom(
-                                minimumSize: const Size(44, 36),
+                                minimumSize: const Size(44, 44),
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 12,
                                 ),
@@ -965,6 +965,7 @@ Future<void> showWorkshopExternalLinkConfirmSheet({
   required WorkshopToolItem tool,
   required Set<String> blockedHosts,
   ValueChanged<String>? onOpenValidatedUrl,
+  Future<bool> Function(String url)? onOpenExternalHttpsUrl,
 }) {
   final SanitizedExternalUrl? sanitized =
       ExternalMediaLinkSanitizer.sanitizeUrl(
@@ -978,7 +979,7 @@ Future<void> showWorkshopExternalLinkConfirmSheet({
         key: const Key('workshop_external_link_sheet'),
         closeButtonKey: const Key('workshop_external_link_close_btn'),
         title: tool.title,
-        maxHeightFraction: 0.56,
+        maxHeightFraction: 0.60,
         child: sanitized == null
             ? Container(
                 key: const Key('workshop_external_link_blocked'),
@@ -1000,6 +1001,16 @@ Future<void> showWorkshopExternalLinkConfirmSheet({
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
+                  Text(
+                    'Open ${sanitized.host} in your browser?',
+                    key: const Key('workshop_external_link_confirm_prompt'),
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
                   Container(
                     padding: const EdgeInsets.all(14),
                     decoration: BoxDecoration(
@@ -1108,21 +1119,35 @@ Future<void> showWorkshopExternalLinkConfirmSheet({
                       Expanded(
                         child: FilledButton.icon(
                           key: const Key('workshop_external_open_btn'),
-                          onPressed: () {
-                            Clipboard.setData(ClipboardData(text: sanitized.url))
-                                .ignore();
+                          onPressed: () async {
+                            bool opened = false;
+                            if (onOpenExternalHttpsUrl != null) {
+                              opened =
+                                  await onOpenExternalHttpsUrl(sanitized.url);
+                            }
                             onOpenValidatedUrl?.call(sanitized.url);
-                            Navigator.of(sheetCtx).maybePop();
-                            ScaffoldMessenger.maybeOf(context)
-                              ?..hideCurrentSnackBar()
-                              ..showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    'Verified link ready for ${sanitized.host}',
+                            if (!opened) {
+                              Clipboard.setData(
+                                ClipboardData(text: sanitized.url),
+                              ).ignore();
+                            }
+                            if (sheetCtx.mounted) {
+                              Navigator.of(sheetCtx).maybePop();
+                            }
+                            if (context.mounted) {
+                              ScaffoldMessenger.maybeOf(context)
+                                ?..hideCurrentSnackBar()
+                                ..showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      opened
+                                          ? 'Opened ${sanitized.host} in your browser'
+                                          : 'Copied link for ${sanitized.host} — paste in your browser',
+                                    ),
+                                    behavior: SnackBarBehavior.floating,
                                   ),
-                                  behavior: SnackBarBehavior.floating,
-                                ),
-                              );
+                                );
+                            }
                           },
                           icon: const KijijiStiftIcon(
                             StiftIconId.externalLink,

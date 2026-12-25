@@ -8,7 +8,8 @@
 import 'package:flutter/foundation.dart' show ValueNotifier;
 
 import 'lesson_audio_stub.dart'
-    if (dart.library.js_interop) 'lesson_audio_web.dart' as platform_audio;
+    if (dart.library.js_interop) 'lesson_audio_web.dart'
+    if (dart.library.io) 'lesson_audio_io.dart' as platform_audio;
 import 'lesson_markdown_parser.dart' show sanitizePinnedBlossomAttachmentUrl;
 
 /// Internal platform audio transport contract implemented by `lesson_audio_stub.dart`
@@ -59,7 +60,8 @@ class LessonAudioPlayer {
     String? audioUrl,
     String? allowedBlossomOriginUrl,
     String? durationLabel,
-  }) : _pinnedAudioUrl = sanitizePinnedBlossomAttachmentUrl(
+  })  : _allowedBlossomOriginUrl = _normalizeOriginUrl(allowedBlossomOriginUrl),
+        _pinnedAudioUrl = sanitizePinnedBlossomAttachmentUrl(
           audioUrl,
           allowedBlossomOriginUrl: allowedBlossomOriginUrl,
         ) {
@@ -76,6 +78,7 @@ class LessonAudioPlayer {
     );
     _backend = platform_audio.createLessonAudioBackend(
       pinnedAudioUrl: _pinnedAudioUrl,
+      allowedBlossomOriginUrl: _allowedBlossomOriginUrl,
       initialDuration: initialDuration,
       onPositionChanged: (Duration nextPos) {
         if (_disposed) return;
@@ -98,6 +101,13 @@ class LessonAudioPlayer {
     );
   }
 
+  static String? _normalizeOriginUrl(String? raw) {
+    if (raw == null) return null;
+    final String trimmed = raw.trim().replaceAll(RegExp(r'/+$'), '');
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  final String? _allowedBlossomOriginUrl;
   final String? _pinnedAudioUrl;
   late final LessonAudioPlatformBackend _backend;
 
@@ -111,21 +121,33 @@ class LessonAudioPlayer {
 
   String? get pinnedAudioUrl => _pinnedAudioUrl;
 
+  String? get allowedBlossomOriginUrl => _allowedBlossomOriginUrl;
+
   String get playbackSpeedLabel =>
       playbackRate.value > 1.1 ? '1.25x' : '1.0x';
+
+  Future<void> play() async {
+    if (_disposed) return;
+    if (position.value >= duration.value && duration.value > Duration.zero) {
+      await seekTo(Duration.zero);
+    }
+    await _backend.play();
+  }
+
+  Future<void> pause() async {
+    if (_disposed) return;
+    await _backend.pause();
+    if (!_disposed) {
+      isPlaying.value = false;
+    }
+  }
 
   Future<void> togglePlayPause() async {
     if (_disposed) return;
     if (isPlaying.value) {
-      await _backend.pause();
-      if (!_disposed) {
-        isPlaying.value = false;
-      }
+      await pause();
     } else {
-      if (position.value >= duration.value && duration.value > Duration.zero) {
-        await seekTo(Duration.zero);
-      }
-      await _backend.play();
+      await play();
     }
   }
 

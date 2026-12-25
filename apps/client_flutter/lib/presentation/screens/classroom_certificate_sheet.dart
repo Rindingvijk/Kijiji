@@ -228,7 +228,7 @@ class _ClassroomCompletionCelebrationSheetState
                   ),
                 ),
                 subtitle: const Text(
-                  'Displays your NIP-58 course badge on your community profile',
+                  'Displays your verified course badge on your community profile',
                   style: TextStyle(
                     fontSize: 11.5,
                     color: KijijiTokens.inkSecondary,
@@ -348,7 +348,7 @@ class _ClassroomCertificatesGallerySheetState
       key: const Key('classroom_certificates_sheet'),
       title: 'My Certificates',
       subtitle: certificates.isEmpty
-          ? 'Complete a course to unlock your first NIP-58 badge'
+          ? 'Complete a course to unlock your first verified badge'
           : '${certificates.length} earned ${certificates.length == 1 ? 'certificate' : 'certificates'}',
       leading: Container(
         width: 36,
@@ -371,7 +371,7 @@ class _ClassroomCertificatesGallerySheetState
                 assetPath: 'assets/stickers/classroom_empty.png',
                 title: 'No certificates yet',
                 subtitle:
-                    'Finish all lessons in any community course to earn your digital NIP-58 certificate.',
+                    'Finish all lessons in any community course to earn your verified digital certificate.',
                 imageSize: 132,
               ),
             )

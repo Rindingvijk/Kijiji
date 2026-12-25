@@ -1733,33 +1733,39 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         ),
         const SizedBox(width: 10),
         Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Text(
-                displayName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 14.5,
-                  fontWeight: FontWeight.w800,
-                  color: Color(0xFFFFFFFF),
-                ),
-              ),
-              Directionality(
-                textDirection: TextDirection.ltr,
-                child: Text(
-                  snapshot.memberNpubShort,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontFamily: 'monospace',
-                    color: KijijiTokens.inkOnEspressoMuted,
+          child: InkWell(
+            key: const Key('settings_header_profile_tap'),
+            onTap: () => _openProfilesSettingsSheet(context),
+            borderRadius: BorderRadius.circular(10),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    displayName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFFFFFFFF),
+                    ),
                   ),
-                ),
+                  Text(
+                    AppStrings.t(_language, 'tap_to_view_id'),
+                    key: const Key('settings_header_id_hint'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: KijijiTokens.inkOnEspressoMuted,
+                    ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
         const SizedBox(width: 6),
@@ -1859,8 +1865,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             child: EmptyStateStickerView(
               assetPath: 'assets/stickers/nostr_relay_sync.png',
               title: 'Relay sync interrupted',
-              subtitle:
-                  'Something went wrong — please retry (trace_id attached).',
+              subtitle: 'Something went wrong — please try again.',
               ctaLabel: 'Retry Sync',
               onCtaPressed: () => _handleSyncRefresh().ignore(),
             ),
@@ -2391,6 +2396,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         context: context,
         tool: tool,
         blockedHosts: widget.facade.privateCommunityHosts,
+        onOpenExternalHttpsUrl: (String url) => widget.facade
+            .openExternalHttpsUrl(
+              url,
+              blockedHosts: widget.facade.privateCommunityHosts,
+            ),
       ).ignore();
       return;
     }

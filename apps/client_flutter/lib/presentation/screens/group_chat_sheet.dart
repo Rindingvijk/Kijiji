@@ -342,7 +342,7 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                   ),
                 ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 2, 8, 8),
+                  padding: const EdgeInsetsDirectional.fromSTEB(16, 2, 8, 8),
                   child: Row(
                     children: <Widget>[
                       Container(
@@ -470,7 +470,8 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                         )
                       : ListView.builder(
                           controller: scrollController,
-                          padding: const EdgeInsets.fromLTRB(12, 12, 12, 14),
+                          padding:
+                              const EdgeInsetsDirectional.fromSTEB(12, 12, 12, 14),
                           itemCount: messages.length,
                           itemBuilder: (_, int i) {
                             final GroupChatMessageModel msg = messages[i];
@@ -518,12 +519,12 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                                   color: outgoing
                                       ? KijijiTokens.surfaceEspresso
                                       : KijijiTokens.surfacePaper,
-                                  borderRadius: BorderRadius.only(
-                                    topLeft: const Radius.circular(16),
-                                    topRight: const Radius.circular(16),
-                                    bottomLeft:
+                                  borderRadius: BorderRadiusDirectional.only(
+                                    topStart: const Radius.circular(16),
+                                    topEnd: const Radius.circular(16),
+                                    bottomStart:
                                         Radius.circular(outgoing ? 16 : 5),
-                                    bottomRight:
+                                    bottomEnd:
                                         Radius.circular(outgoing ? 5 : 16),
                                   ),
                                 ),
@@ -662,7 +663,8 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
 
                 if (_errorMessage != null)
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+                    padding:
+                        const EdgeInsetsDirectional.fromSTEB(16, 4, 16, 4),
                     child: Container(
                       key: const Key('group_chat_error_banner'),
                       padding: const EdgeInsets.all(10),
@@ -697,7 +699,7 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
 
                 const Divider(height: 1, color: KijijiTokens.surfacePaper),
                 Padding(
-                  padding: EdgeInsets.fromLTRB(
+                  padding: EdgeInsetsDirectional.fromSTEB(
                     12,
                     8,
                     12,

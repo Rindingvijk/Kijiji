@@ -140,6 +140,58 @@ ThemeData buildKijijiTheme() {
       error: KijijiTokens.statusDanger,
       onError: Color(0xFFFFFFFF),
     ),
+    textTheme: const TextTheme(
+      headlineMedium: TextStyle(
+        fontSize: 22,
+        fontWeight: FontWeight.w800,
+        height: 1.25,
+        letterSpacing: -0.2,
+        color: KijijiTokens.inkPrimary,
+      ),
+      titleLarge: TextStyle(
+        fontSize: 18,
+        fontWeight: FontWeight.w800,
+        height: 1.25,
+        color: KijijiTokens.inkPrimary,
+      ),
+      titleMedium: TextStyle(
+        fontSize: 15,
+        fontWeight: FontWeight.w800,
+        height: 1.3,
+        color: KijijiTokens.inkPrimary,
+      ),
+      bodyLarge: TextStyle(
+        fontSize: 15,
+        fontWeight: FontWeight.w500,
+        height: 1.45,
+        color: KijijiTokens.inkPrimary,
+      ),
+      bodyMedium: TextStyle(
+        fontSize: 13.5,
+        fontWeight: FontWeight.w500,
+        height: 1.42,
+        color: KijijiTokens.inkSecondary,
+      ),
+      bodySmall: TextStyle(
+        fontSize: 12,
+        fontWeight: FontWeight.w500,
+        height: 1.35,
+        color: KijijiTokens.inkMuted,
+      ),
+      labelLarge: TextStyle(
+        fontSize: 13.5,
+        fontWeight: FontWeight.w700,
+        height: 1.25,
+        color: KijijiTokens.inkPrimary,
+      ),
+      labelSmall: TextStyle(
+        fontSize: 11,
+        fontWeight: FontWeight.w700,
+        height: 1.25,
+        letterSpacing: 0.4,
+        color: KijijiTokens.inkMuted,
+      ),
+    ),
     cardTheme: CardThemeData(
       color: KijijiTokens.surfaceCardWhite,
       elevation: 0,

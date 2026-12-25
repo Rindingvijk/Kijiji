@@ -1104,6 +1104,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   String _cachedBitcoinNetwork = 'mainnet';
   bool _cachedLiveSparkEnabled = false;
   bool _cachedLiveSparkConnected = false;
+  String _cachedWalletBackendMode = 'offline_pilot_preview';
+  bool _cachedLiveLnurlEnabled = false;
+  int? _cachedHomeCompletedLessons;
+  int? _cachedHomeTotalLessons;
   bool _cachedFiatDisplaySuppressedByUser = false;
   String? _cachedPreferredCurrencyOverride;
   int _cachedQuickZapDefaultSats = defaultQuickZapSats;
@@ -1409,7 +1413,31 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _liveMapHydratedFromRust = false;
     _followedPubkeys.clear();
     _followedHydratedFromRust = false;
+    _cachedHomeCompletedLessons = null;
+    _cachedHomeTotalLessons = null;
   }
+
+  /// Test seam exposing community-scoped cache reset (`CR-SC-02`).
+  @visibleForTesting
+  void clearCommunityScopedCachesForTest() =>
+      _clearCommunityScopedTownsquareAndChatCaches();
+
+  /// Test seam seeding cached home classroom progress counts (`CR-SC-02`).
+  @visibleForTesting
+  void seedCachedHomeLessonCountsForTest({
+    required int? completed,
+    required int? total,
+  }) {
+    _cachedHomeCompletedLessons = completed;
+    _cachedHomeTotalLessons = total;
+  }
+
+  /// Test seam reading cached home classroom progress counts (`CR-SC-02`).
+  @visibleForTesting
+  ({int? completed, int? total}) get cachedHomeLessonCountsForTest => (
+        completed: _cachedHomeCompletedLessons,
+        total: _cachedHomeTotalLessons,
+      );
 
   void _clearSlice5Caches() {
     for (final Uint8List b in _localProfilePictureBytes.values) {
@@ -1443,6 +1471,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedBitcoinNetwork = 'mainnet';
     _cachedLiveSparkEnabled = false;
     _cachedLiveSparkConnected = false;
+    _cachedWalletBackendMode = 'offline_pilot_preview';
+    _cachedLiveLnurlEnabled = false;
+    _cachedHomeCompletedLessons = null;
+    _cachedHomeTotalLessons = null;
     _cachedFiatDisplaySuppressedByUser = false;
     _cachedPreferredCurrencyOverride = null;
     _cachedQuickZapDefaultSats = defaultQuickZapSats;
@@ -1992,6 +2024,18 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (w.containsKey('live_spark_connected')) {
       _cachedLiveSparkConnected = w['live_spark_connected'] == true;
     }
+    final String? backendMode = _nonEmptyString(w['wallet_backend_mode']);
+    if (backendMode != null) {
+      _cachedWalletBackendMode = backendMode.toLowerCase();
+    } else {
+      // SEC-SC-04 #4: Fail closed — never infer 'live_spark_mainnet' when field is absent.
+      _cachedWalletBackendMode = _cachedBitcoinNetwork == 'regtest'
+          ? 'live_spark_regtest'
+          : 'offline_pilot_preview';
+    }
+    if (w.containsKey('live_lnurl_enabled')) {
+      _cachedLiveLnurlEnabled = w['live_lnurl_enabled'] == true;
+    }
     if (w.containsKey('fiat_display_suppressed_by_user')) {
       _cachedFiatDisplaySuppressedByUser =
           w['fiat_display_suppressed_by_user'] == true;
@@ -2141,6 +2185,45 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           ? CommunitySummaryModel.parseMarketCategories(w['market_categories'])
           : (activeComm?.effectiveMarketCategories ?? marketListingCategories);
 
+      int liveCompletedLessons = 0;
+      int liveTotalLessons = 0;
+      String liveLatestLessonTitle = 'No community lessons published yet';
+      try {
+        final List<ClassroomCourseModel> liveCourses =
+            _queryClassroomOverviewFromRust().courses;
+        if (liveCourses.isEmpty) {
+          // CR-SC-02: Explicit zero when active community has 0 courses (never leak prior community).
+          liveCompletedLessons = 0;
+          liveTotalLessons = 0;
+        } else {
+          int doneCount = 0;
+          int allCount = 0;
+          String? nextTitle;
+          String? fallbackTitle;
+          for (final ClassroomCourseModel course in liveCourses) {
+            doneCount += course.completedLessonsCount;
+            allCount += course.totalLessonsCount;
+            for (final ClassroomLessonModel lesson in course.lessons) {
+              fallbackTitle ??= lesson.title;
+              if (!lesson.isCompleted && !lesson.isDripLocked) {
+                nextTitle ??= lesson.title;
+              }
+            }
+          }
+          liveCompletedLessons = doneCount;
+          liveTotalLessons = allCount;
+          if (nextTitle != null && nextTitle.trim().isNotEmpty) {
+            liveLatestLessonTitle = nextTitle.trim();
+          } else if (fallbackTitle != null && fallbackTitle.trim().isNotEmpty) {
+            liveLatestLessonTitle = fallbackTitle.trim();
+          }
+        }
+      } on Object {
+        // Keep cached home-tiles counts strictly when classroom overview throws.
+        liveCompletedLessons = _cachedHomeCompletedLessons ?? 0;
+        liveTotalLessons = _cachedHomeTotalLessons ?? 0;
+      }
+
       return HomeSnapshot(
         communityName: communityName,
         communityShortName: communityShortName,
@@ -2158,9 +2241,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         shopName: shopDisplayName,
         shopPubkey: _provisionedShopPubkey ?? _provisionedPubkey ?? '',
         nextEventTitle: nextEventTitle,
-        latestNewsTitle: 'No community lessons published yet',
-        completedLessons: 0,
-        totalLessons: 0,
+        latestNewsTitle: liveLatestLessonTitle,
+        completedLessons: liveCompletedLessons,
+        totalLessons: liveTotalLessons,
         activeWalletSlot: activeWalletSlot,
         hasShopVault: _cachedHasShopVault,
         shopBalanceSats: _cachedShopBalanceSats,
@@ -2168,6 +2251,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         bitcoinNetwork: _cachedBitcoinNetwork,
         liveSparkEnabled: _cachedLiveSparkEnabled,
         liveSparkConnected: _cachedLiveSparkConnected,
+        walletBackendMode: _cachedWalletBackendMode,
+        liveLnurlEnabled: _cachedLiveLnurlEnabled,
         fiatDisplaySuppressedByUser: _cachedFiatDisplaySuppressedByUser,
         preferredCurrencyOverride: _cachedPreferredCurrencyOverride,
         quickZapDefaultSats: _cachedQuickZapDefaultSats,
@@ -2195,6 +2280,27 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         ? CommunitySummaryModel.parseMarketCategories(w['market_categories'])
         : (_cachedActiveCommunity?.effectiveMarketCategories ??
             contentSnap.effectiveMarketCategories);
+    int resolvedCompletedLessons = contentSnap.completedLessons;
+    int resolvedTotalLessons = contentSnap.totalLessons;
+    try {
+      final List<ClassroomCourseModel> rustCourses =
+          _queryClassroomOverviewFromRust().courses;
+      if (rustCourses.isNotEmpty) {
+        int doneCount = 0;
+        int allCount = 0;
+        for (final ClassroomCourseModel c in rustCourses) {
+          doneCount += c.completedLessonsCount;
+          allCount += c.totalLessonsCount;
+        }
+        resolvedCompletedLessons = doneCount;
+        resolvedTotalLessons = allCount;
+      }
+    } on Object {
+      if (_cachedHomeTotalLessons != null && _cachedHomeTotalLessons! > 0) {
+        resolvedCompletedLessons = _cachedHomeCompletedLessons ?? 0;
+        resolvedTotalLessons = _cachedHomeTotalLessons!;
+      }
+    }
     return HomeSnapshot(
       communityName: communityName,
       communityShortName: communityShortName,
@@ -2218,8 +2324,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       shopPubkey: activeShopPubkey,
       nextEventTitle: '10:00 · Saturday Market · Town Square',
       latestNewsTitle: 'Weekly Sats Savings',
-      completedLessons: contentSnap.completedLessons,
-      totalLessons: contentSnap.totalLessons,
+      completedLessons: resolvedCompletedLessons,
+      totalLessons: resolvedTotalLessons,
       activeWalletSlot: activeWalletSlot,
       hasShopVault: _cachedHasShopVault,
       shopBalanceSats: _cachedShopBalanceSats,
@@ -2227,6 +2333,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       bitcoinNetwork: _cachedBitcoinNetwork,
       liveSparkEnabled: _cachedLiveSparkEnabled,
       liveSparkConnected: _cachedLiveSparkConnected,
+      walletBackendMode: _cachedWalletBackendMode,
+      liveLnurlEnabled: _cachedLiveLnurlEnabled,
       fiatDisplaySuppressedByUser: _cachedFiatDisplaySuppressedByUser,
       preferredCurrencyOverride: _cachedPreferredCurrencyOverride,
       quickZapDefaultSats: _cachedQuickZapDefaultSats,
@@ -6404,6 +6512,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }) {
     _ensureOpen();
     _guardNoNul(certificateId, 'certificateId');
+    if (!isLiveCommunityMode &&
+        _queryClassroomOverviewFromRust().certificates.isEmpty) {
+      return _contentDelegate.toggleCertificateOnProfile(
+        certificateId: certificateId,
+        showOnProfile: showOnProfile,
+      );
+    }
     final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
       <String, dynamic>{
         'command': 'toggle_certificate_on_profile',
@@ -6412,12 +6527,6 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       },
       traceId: 'dart-ffi-classroom-cert-profile-${_cmdCounter++}',
     );
-    if (!isLiveCommunityMode) {
-      _contentDelegate.toggleCertificateOnProfile(
-        certificateId: certificateId,
-        showOnProfile: showOnProfile,
-      );
-    }
     return resp['status'] == 'ok';
   }
 
@@ -6435,8 +6544,47 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
   @override
   void markClassroomLessonCompleted(String lessonId) {
-    if (isLiveCommunityMode) return;
-    _contentDelegate.markClassroomLessonCompleted(lessonId);
+    final String cleanLessonId = lessonId.trim();
+    if (cleanLessonId.isEmpty) return;
+    _ensureOpen();
+    final List<ClassroomCourseModel> courses =
+        _queryClassroomOverviewFromRust().courses;
+    String? owningCourseId;
+    for (final ClassroomCourseModel course in courses) {
+      for (final ClassroomLessonModel lesson in course.lessons) {
+        if (lesson.id == cleanLessonId) {
+          owningCourseId = course.id;
+          break;
+        }
+      }
+      if (owningCourseId != null) break;
+    }
+    if (owningCourseId != null) {
+      completeClassroomLesson(
+        courseId: owningCourseId,
+        lessonId: cleanLessonId,
+      );
+      return;
+    }
+    if (isLiveCommunityMode) {
+      completeClassroomLesson(
+        courseId: '',
+        lessonId: cleanLessonId,
+      );
+      return;
+    }
+    _contentDelegate.markClassroomLessonCompleted(cleanLessonId);
+  }
+
+  @override
+  Future<bool> openExternalHttpsUrl(
+    String url, {
+    Set<String> blockedHosts = const <String>{},
+  }) {
+    return ExternalLinkLauncher.openHttpsUrl(
+      url,
+      blockedHosts: blockedHosts,
+    );
   }
 
   @override
@@ -9689,6 +9837,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
   void _teardownRevokedCommunityCaches() {
     _cachedSyncedProfiles.clear();
+    _cachedHomeCompletedLessons = null;
+    _cachedHomeTotalLessons = null;
     _clearCommunityScopedTownsquareAndChatCaches();
   }
 
@@ -9815,6 +9965,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       if (status.activeBlossomUrl.trim().isNotEmpty) {
         _cachedActiveBlossomUrl = status.activeBlossomUrl.trim();
       }
+      if (status.revokedOrClosed) {
+        _teardownRevokedCommunityCaches();
+      }
       return status;
     }
     // Pure in-memory read (zero network/disk I/O); guarded by `_GuardedSyncLibrary`
@@ -9829,6 +9982,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedLiveNetworkEnabled = status.isLiveNetworkEnabled;
     if (status.activeBlossomUrl.trim().isNotEmpty) {
       _cachedActiveBlossomUrl = status.activeBlossomUrl.trim();
+    }
+    if (status.revokedOrClosed) {
+      _teardownRevokedCommunityCaches();
     }
     return status;
   }
@@ -10796,6 +10952,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             allowedBlossomOriginUrl: blossomOrigin,
           ),
         );
+        if (parsed.completedLessonsCount != null) {
+          _cachedHomeCompletedLessons = parsed.completedLessonsCount;
+        }
+        if (parsed.totalLessonsCount != null) {
+          _cachedHomeTotalLessons = parsed.totalLessonsCount;
+        }
         if (!isLiveCommunityMode && isMerchantOrStaff) {
           final List<HomeTileModel> adjusted = parsed.tiles.map((HomeTileModel t) {
             if (t is BentoRowHomeTile && !t.showShopPos) {
@@ -10816,6 +10978,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           return HomeTilesSnapshot(
             nowUnix: parsed.nowUnix,
             tiles: List<HomeTileModel>.unmodifiable(adjusted),
+            completedLessonsCount: parsed.completedLessonsCount,
+            totalLessonsCount: parsed.totalLessonsCount,
           );
         }
         return parsed;
@@ -10896,6 +11060,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     return HomeTilesSnapshot(
       nowUnix: snap.nowUnix,
       tiles: List<HomeTileModel>.unmodifiable(tiles),
+      completedLessonsCount: snap.completedLessons,
+      totalLessonsCount: snap.totalLessons,
     );
   }
 

@@ -204,11 +204,11 @@ class _MarketTabBodyState extends State<MarketTabBody> {
         slivers: <Widget>[
           SliverToBoxAdapter(
             child: SizedBox(
-              height: 52,
+              height: 56,
               child: ListView.separated(
                 key: const Key('market_filter_chips'),
                 scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 16, 4),
                 itemCount: filterChips.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 8),
                 itemBuilder: (BuildContext ctx, int idx) {
@@ -218,6 +218,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                   return ChoiceChip(
                     key: Key('market_filter_${chip.keySuffix}'),
                     label: Text(chip.label),
+                    materialTapTargetSize: MaterialTapTargetSize.padded,
                     showCheckmark: false,
                     selected: selected,
                     selectedColor: KijijiTokens.surfaceEspresso,
@@ -702,7 +703,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
               ? () => widget.onOpenProfile!(m.merchantPubkey!)
               : null,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(14, 14, 10, 14),
+            padding: const EdgeInsetsDirectional.fromSTEB(14, 14, 10, 14),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: <Widget>[

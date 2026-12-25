@@ -147,8 +147,10 @@ class ClassroomTabBody extends StatelessWidget {
       child: InkWell(
         onTap: () => onContinueLesson(course, nextLesson),
         borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
-        child: Padding(
-          padding: const EdgeInsets.all(14),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
           child: Row(
             children: <Widget>[
               Container(
@@ -223,6 +225,7 @@ class ClassroomTabBody extends StatelessWidget {
               ),
             ],
           ),
+          ),
         ),
       ),
     );
@@ -235,81 +238,84 @@ class ClassroomTabBody extends StatelessWidget {
         key: const Key('classroom_certificates_entry'),
         borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
         onTap: onOpenCertificates,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-          child: Row(
-            children: <Widget>[
-              Container(
-                width: 36,
-                height: 36,
-                decoration: BoxDecoration(
-                  color: KijijiTokens.surfaceSunGold,
-                  borderRadius: BorderRadius.circular(11),
-                ),
-                alignment: Alignment.center,
-                child: const KijijiStiftIcon(
-                  StiftIconId.certificate,
-                  size: 19,
-                  color: KijijiTokens.surfaceEspresso,
-                ),
-              ),
-              const SizedBox(width: 11),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    const Text(
-                      'My Certificates',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w800,
-                        color: KijijiTokens.inkPrimary,
-                      ),
-                    ),
-                    Text(
-                      certificatesCount == 0
-                          ? 'Earn NIP-58 badges as you finish courses'
-                          : '$certificatesCount earned · Manage profile badges',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        color: KijijiTokens.inkSecondary,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (certificatesCount > 0) ...<Widget>[
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            child: Row(
+              children: <Widget>[
                 Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 3,
-                  ),
+                  width: 36,
+                  height: 36,
                   decoration: BoxDecoration(
-                    color: KijijiTokens.surfaceEspresso,
-                    borderRadius: BorderRadius.circular(999),
+                    color: KijijiTokens.surfaceSunGold,
+                    borderRadius: BorderRadius.circular(11),
                   ),
-                  child: Text(
-                    '$certificatesCount',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                      color: KijijiTokens.surfaceSunGold,
-                      fontFeatures: KijijiTokens.tabularFigures,
-                    ),
+                  alignment: Alignment.center,
+                  child: const KijijiStiftIcon(
+                    StiftIconId.certificate,
+                    size: 19,
+                    color: KijijiTokens.surfaceEspresso,
                   ),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 11),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      const Text(
+                        'My Certificates',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                      Text(
+                        certificatesCount == 0
+                            ? 'Earn verified badges as you finish courses'
+                            : '$certificatesCount earned · Manage profile badges',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (certificatesCount > 0) ...<Widget>[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: KijijiTokens.surfaceEspresso,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      '$certificatesCount',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.surfaceSunGold,
+                        fontFeatures: KijijiTokens.tabularFigures,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                const KijijiStiftIcon(
+                  StiftIconId.chevronRight,
+                  size: 17,
+                  color: KijijiTokens.inkMuted,
+                ),
               ],
-              const KijijiStiftIcon(
-                StiftIconId.chevronRight,
-                size: 17,
-                color: KijijiTokens.inkMuted,
-              ),
-            ],
+            ),
           ),
         ),
       ),
