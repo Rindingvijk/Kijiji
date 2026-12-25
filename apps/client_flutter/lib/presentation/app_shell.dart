@@ -144,9 +144,60 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     }
   }
 
+  static AppLanguage _languageFromCode(String code) {
+    switch (code.trim().toLowerCase()) {
+      case 'fr':
+        return AppLanguage.fr;
+      case 'sw':
+        return AppLanguage.sw;
+      case 'ur':
+        return AppLanguage.ur;
+      case 'en':
+      default:
+        return AppLanguage.en;
+    }
+  }
+
+  void _hydratePreferencesFromFacade({bool allowInitialLanguageOverride = false}) {
+    try {
+      final SettingsPreferencesModel prefs =
+          widget.facade.loadSettingsPreferences();
+      _showDockLabels = prefs.showDockLabels;
+      final AppLanguage persistedLang = _languageFromCode(prefs.languageCode);
+      if (allowInitialLanguageOverride &&
+          widget.initialLanguage != AppLanguage.en &&
+          persistedLang == AppLanguage.en) {
+        _language = widget.initialLanguage;
+      } else {
+        _language = persistedLang;
+      }
+    } on Object {
+      // Keep safe defaults if facade is locked or disposed in a test double.
+    }
+  }
+
+  void _persistDockLabels(bool value) {
+    setState(() => _showDockLabels = value);
+    try {
+      widget.facade.updateSettingsPreferences(showDockLabels: value);
+    } on Object {
+      // Non-fatal if vault is locked in a test double.
+    }
+  }
+
+  void _persistLanguage(AppLanguage lang) {
+    setState(() => _language = lang);
+    try {
+      widget.facade.updateSettingsPreferences(languageCode: lang.code);
+    } on Object {
+      // Non-fatal if vault is locked in a test double.
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    _hydratePreferencesFromFacade(allowInitialLanguageOverride: true);
     _syncSensitiveTabSecurityLock();
     _loadInitialSyncStatus().ignore();
   }
@@ -155,6 +206,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   void didUpdateWidget(covariant SovereignCommunityApp oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.facade, widget.facade)) {
+      _hydratePreferencesFromFacade(allowInitialLanguageOverride: true);
       _loadInitialSyncStatus().ignore();
     }
     _syncSensitiveTabSecurityLock();
@@ -357,6 +409,16 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             snapshot.activeWalletSlot == ProfileSlot.shop;
         final double systemNavBarBottom =
             isDesktop ? 0.0 : effectiveBottomSafeInset(context);
+        int unreadNotificationsCount = 0;
+        try {
+          unreadNotificationsCount = widget.facade
+              .loadNotifications()
+              .where((AppNotificationItem n) => n.unread)
+              .length;
+        } on Object {
+          unreadNotificationsCount = 0;
+        }
+
         final Widget mainColumn = ColoredBox(
           color: isShopWalletHeader
               ? KijijiTokens.surfaceSunGold
@@ -368,6 +430,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 snapshot: snapshot,
                 language: _language,
                 isShopWalletTheme: isShopWalletHeader,
+                unreadNotificationsCount: unreadNotificationsCount,
                 syncStatus: _effectiveSyncStatus(),
                 onTapSyncStatus: () {
                   _handleSyncRefresh().ignore();
@@ -457,16 +520,73 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   }
 
   void _openNotificationsScreen(BuildContext context, HomeSnapshot snapshot) {
+    List<AppNotificationItem> items = const <AppNotificationItem>[];
+    try {
+      items = widget.facade.loadNotifications();
+    } on Object {
+      items = const <AppNotificationItem>[];
+    }
     final Future<void> navFuture = Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
         builder: (BuildContext routeContext) => NotificationsScreen(
           language: _language,
           communityShortName: snapshot.communityShortName,
+          notifications: items,
+          nowUnix: snapshot.nowUnix,
           onExploreTownsquare: () => _selectTab(AppTab.townsquare),
+          onSelectNotification: (AppNotificationItem item) =>
+              _handleNotificationSelected(context, item),
         ),
       ),
     );
-    navFuture.ignore();
+    navFuture.whenComplete(() {
+      if (mounted) {
+        setState(() {});
+      }
+    });
+  }
+
+  void _handleNotificationSelected(
+    BuildContext context,
+    AppNotificationItem item,
+  ) {
+    switch (item.kind) {
+      case AppNotificationKind.dm:
+        setState(() {
+          _activeTab = AppTab.townsquare;
+          _townsquareScope = TownsquareScope.dms;
+        });
+        _syncSensitiveTabSecurityLock();
+        if (item.peerPubkey != null && item.peerPubkey!.trim().isNotEmpty) {
+          _openPrivateDmsSheet(context, initialPeerPubkey: item.peerPubkey);
+        }
+      case AppNotificationKind.groupMessage:
+        setState(() {
+          _activeTab = AppTab.townsquare;
+          _townsquareScope = TownsquareScope.dms;
+        });
+        _syncSensitiveTabSecurityLock();
+        final String? gid = item.groupId?.trim();
+        if (gid != null && gid.isNotEmpty) {
+          for (final ChatGroupModel grp in widget.facade.loadChatGroups()) {
+            if (grp.id == gid) {
+              _openGroupChatSheet(context, grp);
+              break;
+            }
+          }
+        }
+      case AppNotificationKind.eventRsvp:
+        setState(() {
+          _activeTab = AppTab.townsquare;
+          _townsquareScope = TownsquareScope.community;
+          _townsquareFilter = TownsquareFilter.events;
+        });
+        _syncSensitiveTabSecurityLock();
+      case AppNotificationKind.walletPayment:
+        _selectTab(AppTab.wallet);
+      case AppNotificationKind.moderationReport:
+        _selectTab(AppTab.workshop);
+    }
   }
 
   /// Builds the exact adaptive Deep Espresso (`#1E1512`) header body per tab (`DESIGN.md` v2 §1.A).
@@ -1879,30 +1999,6 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             ),
           );
         }
-        if (widget.facade.isLiveCommunityMode &&
-            _marketSection == MarketSection.merchants &&
-            marketMerchants.isEmpty) {
-          return RefreshIndicator(
-            key: const Key('kijiji_pull_to_refresh'),
-            color: KijijiTokens.accentBitcoin,
-            onRefresh: _handleSyncRefresh,
-            child: ListView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(16, 24, 16, 116),
-              children: <Widget>[
-                EmptyStateStickerView(
-                  key: const Key('market_merchants_live_empty_state'),
-                  assetPath: 'assets/stickers/discounts_empty.png',
-                  title: 'No verified merchants yet',
-                  subtitle:
-                      'Verified community shops accepting instant Bitcoin will appear here once added.',
-                  ctaLabel: 'Refresh',
-                  onCtaPressed: () => _handleSyncRefresh().ignore(),
-                ),
-              ],
-            ),
-          );
-        }
         return RefreshIndicator(
           key: const Key('kijiji_pull_to_refresh'),
           color: KijijiTokens.accentBitcoin,
@@ -1921,6 +2017,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
             isLiveCommunityMode: widget.facade.isLiveCommunityMode,
             isLiveNetworkEnabled: widget.facade.isLiveNetworkEnabled,
+            onRefreshMerchants: () => _handleSyncRefresh().ignore(),
             onSelectProduct: (MarketProductItem item) =>
                 _openMarketProductDetailSheet(context, item, snapshot),
             onPayProduct: (MarketProductItem item) =>
@@ -2255,7 +2352,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               _syncSensitiveTabSecurityLock();
             }
           },
-          onToggleDockLabels: (bool v) => setState(() => _showDockLabels = v),
+          onToggleDockLabels: _persistDockLabels,
           onOpenBackupQuiz: () => _openSovereignBackupSheet(context, snapshot),
           onOpenMerchantPos: () => _openShopManagementSheet(context, snapshot),
           onOpenProfiles: () => _openProfilesSettingsSheet(context),
@@ -2279,8 +2376,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 ),
               );
           },
-          onSelectLanguage: (AppLanguage lang) =>
-              setState(() => _language = lang),
+          onSelectLanguage: _persistLanguage,
         );
     }
   }
@@ -2609,6 +2705,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     HomeSnapshot snapshot, {
     MarketMerchantItem? focusedMerchant,
   }) {
+    final bool isLive = widget.facade.isLiveCommunityMode;
     showLocalMerchantMapSheet(
       context: context,
       communityShortName: snapshot.communityShortName,
@@ -2620,6 +2717,17 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       platformLnurlDomain: widget.facade.platformLnurlDomain,
       allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
       isLiveNetworkEnabled: widget.facade.isLiveNetworkEnabled,
+      autoRefreshOnOpen: isLive,
+      onRefreshMap: isLive
+          ? () async {
+              final bool ok =
+                  await widget.facade.refreshCommunityMapMerchants();
+              if (mounted) {
+                setState(() {});
+              }
+              return ok;
+            }
+          : null,
       onOpenMerchantProfile: (String pubkey) => _openPublicProfileSheet(
         context,
         pubkey,
@@ -3816,8 +3924,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   PopupMenuButton<AppLanguage>(
                     key: const Key('language_switcher'),
                     tooltip: 'Language',
-                    onSelected: (AppLanguage lang) =>
-                        setState(() => _language = lang),
+                    onSelected: _persistLanguage,
                     itemBuilder: (BuildContext context) => AppLanguage.values
                         .map(
                           (AppLanguage lang) => PopupMenuItem<AppLanguage>(

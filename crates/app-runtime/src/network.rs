@@ -13,13 +13,16 @@
 //!   with global LRU ceiling `<= 64 MiB` AND `<= 64` files, and unconditional `b1/` + `media_staging/` purge
 //!   on `LockAndWipeSession`, community switch, `CLOSED` revocation, and cold start (`SEC-M22-SPEC-03`).
 
+pub use adapter_relay_sync::http_client::{
+    MapBoundingBoxWire, MapMerchantPinWire, MapMerchantsWireResponse,
+};
 use adapter_relay_sync::http_client::{
     AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
     Nip11FetchedDocument, PublicBlossomUploadWireResult,
 };
-use adapter_relay_sync::PublicInternationalRelayClient;
+use adapter_relay_sync::{CommunityRelayClient, PublicInternationalRelayClient};
 #[cfg(feature = "live-network")]
-use adapter_relay_sync::{http_client::PinnedRelayHttpsClient, CommunityRelayClient};
+use adapter_relay_sync::http_client::PinnedRelayHttpsClient;
 use core_protocol_engine::handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64};
 use core_types::{
     CommunityLnurlMode, CommunityRole, DirectoryCard7Fields, DomainError, ErrorCode, MediaClass,
@@ -37,12 +40,101 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 const MODULE_BOUNDARY: &str = "app-runtime::network";
 
 /// Canonical Nostr event kinds subscribed on private Community Relay sync (`C5`).
-/// Includes profiles (`0`), Townsquare notes/replies (`1`), deletions (`5`), reposts (`6`),
-/// reactions (`7`), NIP-29 group chat (`9`), NIP-17 DMs (`1059`), zaps (`9735`),
-/// Classroom/Workshop/Marketplace/Events (`30004`, `30023`, `30078`, `30402`, `31922`, `31923`, `31925`).
+/// Includes profiles (`0`), Townsquare notes/replies (`1`), follow lists (`3`), deletions (`5`),
+/// reposts (`6`), reactions (`7`), NIP-29 group chat (`9`), NIP-17/NIP-59 gift wraps (`1059`),
+/// zaps (`9735`), Classroom/Workshop/Marketplace/Events (`30004`, `30023`, `30078`, `30402`, `31922`, `31923`, `31925`).
 pub const COMMUNITY_SYNC_KINDS: &[u16] = &[
-    0, 1, 5, 6, 7, 9, 1059, 9735, 30004, 30023, 30078, 30402, 31922, 31923, 31925,
+    0, 1, 3, 5, 6, 7, 9, 1059, 9735, 30004, 30023, 30078, 30402, 31922, 31923, 31925,
 ];
+
+/// Non-gift-wrap community sync kinds queried with the exact `since` cursor.
+pub const COMMUNITY_SYNC_NON_GIFTWRAP_KINDS: &[u16] = &[
+    0, 1, 3, 5, 6, 7, 9, 9735, 30004, 30023, 30078, 30402, 31922, 31923, 31925,
+];
+
+/// Past-timestamp lookback window (`48 h + 600 s` = `173_400 s`) applied to `kind:1059` gift wrap
+/// `REQ` filters so `NIP-59` randomized past timestamps are NEVER skipped by `sync_cursors_v1`.
+pub const NIP59_GIFTWRAP_LOOKBACK_SECS: i64 = 173_400;
+
+/// Builds `(primary_filter, giftwrap_filter)` for `sync_community_relay`:
+/// - `primary_filter` pulls `COMMUNITY_SYNC_NON_GIFTWRAP_KINDS` with exact `since_unix`.
+/// - `giftwrap_filter` pulls `{"kinds": [1059], "#p": [authed_pubkey], "since": since - 173_400, "limit": 100}`
+///   so NIP-59 randomized past-jitter timestamps are never dropped during incremental syncs.
+#[must_use]
+pub fn build_community_sync_filters(
+    since_unix: Option<i64>,
+    authed_pubkey: Option<&str>,
+) -> (serde_json::Value, serde_json::Value) {
+    let mut primary = serde_json::Map::new();
+    primary.insert(
+        "kinds".to_string(),
+        serde_json::json!(COMMUNITY_SYNC_NON_GIFTWRAP_KINDS),
+    );
+    primary.insert(
+        "limit".to_string(),
+        serde_json::json!(adapter_relay_sync::MAX_REQ_LIMIT),
+    );
+    if let Some(since) = since_unix {
+        primary.insert("since".to_string(), serde_json::json!(since));
+    }
+
+    let mut gw = serde_json::Map::new();
+    gw.insert("kinds".to_string(), serde_json::json!([1059]));
+    if let Some(pk) = authed_pubkey.filter(|s| is_canonical_hex64(s)) {
+        gw.insert("#p".to_string(), serde_json::json!([pk]));
+    }
+    if let Some(since) = since_unix {
+        let lookback_since = since.saturating_sub(NIP59_GIFTWRAP_LOOKBACK_SECS).max(1);
+        gw.insert("since".to_string(), serde_json::json!(lookback_since));
+    }
+    gw.insert("limit".to_string(), serde_json::json!(100));
+
+    (
+        serde_json::Value::Object(primary),
+        serde_json::Value::Object(gw),
+    )
+}
+
+/// Executes a two-stage authenticated `LocalCommunity` pull on a single open [`CommunityRelayClient`]:
+/// 1. `sub-m22-sync`: non-gift-wrap community kinds (`COMMUNITY_SYNC_NON_GIFTWRAP_KINDS`) with exact `since_unix`.
+/// 2. `sub-m22-giftwraps`: `kind:1059` addressed to `authed_pubkey` with `since - 173_400` past-jitter lookback.
+pub async fn fetch_community_relay_two_stage(
+    client: &mut CommunityRelayClient,
+    since_unix: Option<i64>,
+    authed_pubkey: Option<&str>,
+    timeout: Duration,
+    trace_id: &str,
+) -> Result<Vec<NostrEventEnvelope>, DomainError> {
+    let (primary_filter, giftwrap_filter) = build_community_sync_filters(since_unix, authed_pubkey);
+    let mut events = client
+        .fetch_events_until_eose("sub-m22-sync", primary_filter, timeout, trace_id)
+        .await?;
+    match client
+        .fetch_events_until_eose("sub-m22-giftwraps", giftwrap_filter, timeout, trace_id)
+        .await
+    {
+        Ok(giftwraps) => {
+            for gw in giftwraps.into_iter().take(100) {
+                if !events.iter().any(|existing| existing.id == gw.id) {
+                    events.push(gw);
+                }
+            }
+        }
+        Err(err)
+            if matches!(
+                err.code,
+                ErrorCode::RelayChannelAclDenied | ErrorCode::RelayMembershipDenied
+            ) =>
+        {
+            return Err(err);
+        }
+        // If Stage 1 already saturated the `MAX_EVENTS_PER_SYNC` DoS pull ceiling and a minimal
+        // or flooding relay closed the connection after the first REQ, keep Stage 1's bounded batch.
+        Err(_) if events.len() >= adapter_relay_sync::MAX_EVENTS_PER_SYNC => {}
+        Err(err) => return Err(err),
+    }
+    Ok(events)
+}
 
 /// Staging subdirectory directly beneath canonicalized `storage_root_dir`.
 pub const MEDIA_STAGING_DIR_NAME: &str = "media_staging";
@@ -411,6 +503,29 @@ pub trait LiveNetworkTransport: Send + Sync {
             )
         })
     }
+
+    /// Fetches community map bounding box and merchant pins (`GET https://<relay_host>/api/v1/map/merchants`,
+    /// `ADR-0007` §§4.2–4.4, `SEC-ADR07-01`) with NIP-98 `X-Nostr-Auth` (`kind:27235`).
+    /// Defaults to fail-closed `RelayUnreachable` after strict relay origin validation when live network is disabled.
+    fn fetch_map_merchants<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, MapMerchantsWireResponse> {
+        let _ = (nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
 }
 
 /// Fail-closed default transport active whenever `live-network` is NOT compiled (`0` TLS crates!).
@@ -662,33 +777,31 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
     ) -> TransportFuture<'a, RelaySyncBatchResult> {
         Box::pin(async move {
             race_with_cancel(cancel_rx, trace_id, async {
+                let authed_pk_slot: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+                    std::sync::Arc::new(std::sync::Mutex::new(None));
+                let authed_pk_capture = std::sync::Arc::clone(&authed_pk_slot);
                 let mut client = CommunityRelayClient::connect_and_authenticate_with_signer(
                     canonical_relay_url,
-                    move |conn, decl, chal| sign_nip42(conn, decl, chal),
+                    move |conn, decl, chal| {
+                        let ev = sign_nip42(conn, decl, chal)?;
+                        if let Ok(mut guard) = authed_pk_capture.lock() {
+                            *guard = Some(ev.pubkey.clone());
+                        }
+                        Ok(ev)
+                    },
                     LIVE_WS_SYNC_TIMEOUT,
                     trace_id,
                 )
                 .await?;
-                let mut filter = serde_json::Map::new();
-                filter.insert(
-                    "kinds".to_string(),
-                    serde_json::json!(COMMUNITY_SYNC_KINDS),
-                );
-                filter.insert(
-                    "limit".to_string(),
-                    serde_json::json!(adapter_relay_sync::MAX_REQ_LIMIT),
-                );
-                if let Some(since) = since_unix {
-                    filter.insert("since".to_string(), serde_json::json!(since));
-                }
-                let res = client
-                    .fetch_events_until_eose(
-                        "sub-m22-sync",
-                        serde_json::Value::Object(filter),
-                        LIVE_WS_SYNC_TIMEOUT,
-                        trace_id,
-                    )
-                    .await;
+                let authed_pk = authed_pk_slot.lock().ok().and_then(|g| g.clone());
+                let res = fetch_community_relay_two_stage(
+                    &mut client,
+                    since_unix,
+                    authed_pk.as_deref(),
+                    LIVE_WS_SYNC_TIMEOUT,
+                    trace_id,
+                )
+                .await;
                 client.close().await;
                 match res {
                     Ok(events) => Ok(RelaySyncBatchResult {
@@ -891,6 +1004,24 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                     authorization_header,
                     trace_id,
                 ),
+            )
+            .await
+        })
+    }
+
+    fn fetch_map_merchants<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, MapMerchantsWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https
+                    .fetch_map_merchants(relay_wss_url, nip98_auth_json, trace_id),
             )
             .await
         })

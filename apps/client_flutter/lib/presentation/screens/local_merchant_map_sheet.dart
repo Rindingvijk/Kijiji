@@ -42,9 +42,11 @@ Future<void> showLocalMerchantMapSheet({
   String? allowedBlossomOriginUrl,
   bool isLiveNetworkEnabled = false,
   bool allowPlatformFallback = false,
+  bool autoRefreshOnOpen = false,
   MapLoadState initialLoadState = MapLoadState.defaultReady,
   String? initialErrorMessage,
   VoidCallback? onRetry,
+  Future<bool> Function()? onRefreshMap,
   ValueChanged<String>? onOpenMerchantProfile,
   ValueChanged<MarketMerchantItem>? onPayMerchant,
   TileProvider? tileProviderOverride,
@@ -66,9 +68,11 @@ Future<void> showLocalMerchantMapSheet({
         allowedBlossomOriginUrl: allowedBlossomOriginUrl,
         isLiveNetworkEnabled: isLiveNetworkEnabled,
         allowPlatformFallback: allowPlatformFallback,
+        autoRefreshOnOpen: autoRefreshOnOpen,
         initialLoadState: initialLoadState,
         initialErrorMessage: initialErrorMessage,
         onRetry: onRetry,
+        onRefreshMap: onRefreshMap,
         onOpenMerchantProfile: onOpenMerchantProfile,
         onPayMerchant: onPayMerchant,
         tileProviderOverride: tileProviderOverride,
@@ -92,9 +96,11 @@ class LocalMerchantMapSheet extends StatefulWidget {
     this.allowedBlossomOriginUrl,
     this.isLiveNetworkEnabled = false,
     this.allowPlatformFallback = false,
+    this.autoRefreshOnOpen = false,
     this.initialLoadState = MapLoadState.defaultReady,
     this.initialErrorMessage,
     this.onRetry,
+    this.onRefreshMap,
     this.onOpenMerchantProfile,
     this.onPayMerchant,
     this.tileProviderOverride,
@@ -112,9 +118,11 @@ class LocalMerchantMapSheet extends StatefulWidget {
   final String? allowedBlossomOriginUrl;
   final bool isLiveNetworkEnabled;
   final bool allowPlatformFallback;
+  final bool autoRefreshOnOpen;
   final MapLoadState initialLoadState;
   final String? initialErrorMessage;
   final VoidCallback? onRetry;
+  final Future<bool> Function()? onRefreshMap;
   final ValueChanged<String>? onOpenMerchantProfile;
   final ValueChanged<MarketMerchantItem>? onPayMerchant;
   final TileProvider? tileProviderOverride;
@@ -141,6 +149,9 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   late bool _usesOfflineTransparentTiles;
 
   late MapLoadState _loadState;
+  late List<MarketMerchantItem> _merchants;
+  CommunityMapConfig? _mapConfig;
+  bool _isRefreshing = false;
   String? _selectedMerchantId;
   double _sheetExtent = _initialExtent;
   double _currentZoom = 14.5;
@@ -150,7 +161,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
 
   List<MerchantMapPinModel> _buildPins() {
     final List<MerchantMapPinModel> pins = <MerchantMapPinModel>[];
-    for (final MarketMerchantItem item in widget.merchants) {
+    for (final MarketMerchantItem item in _merchants) {
       final MerchantMapPinModel? pin = MerchantMapPinModel.fromMarketMerchant(
         item,
         allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl,
@@ -164,14 +175,14 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
 
   MarketMerchantItem? _findMerchantById(String? id) {
     if (id == null) return null;
-    for (final MarketMerchantItem item in widget.merchants) {
+    for (final MarketMerchantItem item in _merchants) {
       if (item.id == id) return item;
     }
     return null;
   }
 
   double get _minZoom {
-    final CommunityMapConfig? cfg = widget.mapConfig;
+    final CommunityMapConfig? cfg = _mapConfig;
     if (cfg != null && cfg.hasValidBounds) {
       return cfg.minZoom.clamp(10.0, 17.0);
     }
@@ -179,7 +190,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   }
 
   double get _maxZoom {
-    final CommunityMapConfig? cfg = widget.mapConfig;
+    final CommunityMapConfig? cfg = _mapConfig;
     if (cfg != null && cfg.hasValidBounds) {
       return cfg.maxZoom.clamp(_minZoom, 17.0);
     }
@@ -187,13 +198,13 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   }
 
   double get _defaultZoom {
-    final CommunityMapConfig? cfg = widget.mapConfig;
+    final CommunityMapConfig? cfg = _mapConfig;
     final double raw = cfg?.defaultZoom ?? 14.5;
     return raw.clamp(_minZoom, _maxZoom);
   }
 
   LatLng _communityCenter(List<MerchantMapPinModel> pins) {
-    final CommunityMapConfig? cfg = widget.mapConfig;
+    final CommunityMapConfig? cfg = _mapConfig;
     if (cfg != null && cfg.hasValidBounds) {
       return LatLng(cfg.centerLat, cfg.centerLon);
     }
@@ -204,7 +215,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   }
 
   LatLngBounds? _communityBounds() {
-    final CommunityMapConfig? cfg = widget.mapConfig;
+    final CommunityMapConfig? cfg = _mapConfig;
     if (cfg != null && cfg.hasValidBounds) {
       return LatLngBounds(
         LatLng(cfg.southLat, cfg.westLon),
@@ -217,7 +228,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   String? get _resolvedTileTemplate {
     final String? fromService = _tileService.tileUrlTemplate;
     if (fromService != null) return fromService;
-    if (widget.mapConfig == null && widget.tileProviderOverride != null) {
+    if (_mapConfig == null && widget.tileProviderOverride != null) {
       return kMapTileRelativeTemplate;
     }
     return null;
@@ -228,7 +239,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
       _tileService = widget.mapTileServiceOverride!;
       _ownsTileService = false;
     } else {
-      final bool proxyEnabled = widget.mapConfig?.tileProxyEnabled ?? false;
+      final bool proxyEnabled = _mapConfig?.tileProxyEnabled ?? false;
       _tileService = MapTileService(
         tileProxyEnabled: proxyEnabled,
         isWeb: _effectiveIsWeb,
@@ -252,15 +263,19 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
     }
   }
 
-  @override
-  void initState() {
-    super.initState();
-    _loadState = widget.initialLoadState;
-    _currentZoom = _defaultZoom;
+  void _reinitializeTileService() {
+    if (_ownsTileService) {
+      _tileService.dispose();
+    }
     _initTileService();
-    _sheetController.addListener(_onSheetControllerChanged);
+  }
 
+  void _syncSelectedPinFromCurrentPins() {
     final List<MerchantMapPinModel> pins = _buildPins();
+    if (_selectedMerchantId != null &&
+        pins.any((MerchantMapPinModel p) => p.id == _selectedMerchantId)) {
+      return;
+    }
     final MarketMerchantItem? focused = widget.focusedMerchant;
     if (focused != null) {
       for (final MerchantMapPinModel p in pins) {
@@ -268,12 +283,75 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
             (focused.merchantPubkey != null &&
                 p.merchantPubkey == focused.merchantPubkey)) {
           _selectedMerchantId = p.id;
-          break;
+          return;
         }
       }
     }
-    if (_selectedMerchantId == null && pins.isNotEmpty) {
-      _selectedMerchantId = pins.first.id;
+    _selectedMerchantId = pins.isNotEmpty ? pins.first.id : null;
+  }
+
+  bool get _canRunLiveRefresh =>
+      widget.onRefreshMap != null || widget.facade != null;
+
+  Future<void> _runLiveRefresh({required bool showLoadingWhenEmpty}) async {
+    if (_isRefreshing || !_canRunLiveRefresh) return;
+    _isRefreshing = true;
+    if (showLoadingWhenEmpty &&
+        _mapConfig == null &&
+        _merchants.isEmpty &&
+        mounted) {
+      setState(() => _loadState = MapLoadState.loading);
+    }
+    bool ok = false;
+    try {
+      if (widget.onRefreshMap != null) {
+        ok = await widget.onRefreshMap!();
+      } else if (widget.facade != null) {
+        ok = await widget.facade!.refreshCommunityMapMerchants();
+      }
+    } on Object {
+      ok = false;
+    } finally {
+      _isRefreshing = false;
+    }
+    if (!mounted) return;
+    final AppRuntimeFacade? facade = widget.facade;
+    final List<MarketMerchantItem> refreshedMerchants =
+        facade != null ? facade.loadAllMapMerchants() : _merchants;
+    final CommunityMapConfig? refreshedConfig =
+        facade != null ? facade.loadCommunityMapConfig() : _mapConfig;
+    setState(() {
+      _merchants = refreshedMerchants;
+      _mapConfig = refreshedConfig;
+      _reinitializeTileService();
+      _currentZoom = _defaultZoom;
+      _syncSelectedPinFromCurrentPins();
+      if (!ok && _mapConfig == null && _merchants.isEmpty) {
+        _loadState = MapLoadState.error;
+      } else {
+        _loadState = MapLoadState.defaultReady;
+      }
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _merchants = List<MarketMerchantItem>.of(widget.merchants);
+    _mapConfig = widget.mapConfig;
+    _loadState = widget.initialLoadState;
+    _currentZoom = _defaultZoom;
+    _initTileService();
+    _sheetController.addListener(_onSheetControllerChanged);
+    _syncSelectedPinFromCurrentPins();
+
+    if (widget.autoRefreshOnOpen &&
+        widget.initialLoadState == MapLoadState.defaultReady &&
+        _canRunLiveRefresh) {
+      if (_mapConfig == null && _merchants.isEmpty) {
+        _loadState = MapLoadState.loading;
+      }
+      _runLiveRefresh(showLoadingWhenEmpty: true).ignore();
     }
   }
 
@@ -283,6 +361,13 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
     if (oldWidget.initialLoadState != widget.initialLoadState) {
       _loadState = widget.initialLoadState;
     }
+    if (oldWidget.merchants != widget.merchants) {
+      _merchants = List<MarketMerchantItem>.of(widget.merchants);
+      _syncSelectedPinFromCurrentPins();
+    }
+    if (oldWidget.mapConfig != widget.mapConfig) {
+      _mapConfig = widget.mapConfig;
+    }
     if (oldWidget.mapConfig != widget.mapConfig ||
         oldWidget.activeRelayHost != widget.activeRelayHost ||
         oldWidget.platformLnurlDomain != widget.platformLnurlDomain ||
@@ -291,10 +376,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
         oldWidget.mapTileServiceOverride != widget.mapTileServiceOverride ||
         oldWidget.isLiveNetworkEnabled != widget.isLiveNetworkEnabled ||
         oldWidget.isWebOverride != widget.isWebOverride) {
-      if (_ownsTileService) {
-        _tileService.dispose();
-      }
-      _initTileService();
+      _reinitializeTileService();
     }
   }
 
@@ -356,9 +438,14 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   }
 
   void _handleRetry() {
-    if (widget.onRetry != null) {
-      widget.onRetry!();
-    } else {
+    widget.onRetry?.call();
+    if (widget.onRefreshMap != null ||
+        (widget.autoRefreshOnOpen && widget.facade != null)) {
+      setState(() => _loadState = MapLoadState.loading);
+      _runLiveRefresh(showLoadingWhenEmpty: false).ignore();
+      return;
+    }
+    if (widget.onRetry == null) {
       setState(() => _loadState = MapLoadState.defaultReady);
     }
   }
@@ -781,7 +868,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
     required List<MerchantMapPinModel> pins,
     required double bottomSafe,
   }) {
-    final List<MarketMerchantItem> directoryItems = widget.merchants;
+    final List<MarketMerchantItem> directoryItems = _merchants;
     return Container(
       key: const Key('map_tiles_disabled_fallback'),
       color: KijijiTokens.surfacePaper,
@@ -834,11 +921,17 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
           ),
           const SizedBox(height: 14),
           if (directoryItems.isEmpty)
-            const EmptyStateStickerView(
+            EmptyStateStickerView(
               assetPath: 'assets/stickers/discounts_empty.png',
               title: 'No mapped shops yet',
               subtitle:
                   'Verified shops in this community will appear here once published.',
+              ctaLabel: widget.isLiveNetworkEnabled && _canRunLiveRefresh
+                  ? 'Refresh Map'
+                  : null,
+              onCtaPressed: widget.isLiveNetworkEnabled && _canRunLiveRefresh
+                  ? _handleRetry
+                  : null,
               imageSize: 112,
             )
           else

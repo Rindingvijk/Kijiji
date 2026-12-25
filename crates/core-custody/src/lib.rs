@@ -19,6 +19,18 @@
 //!    Unicode NFKC passphrase normalization, AEAD `aad = &[key_security]`, production `log_n` in
 //!    `16..=18`, and decrypt DoS cap `log_n <= 18` (`<= 256 MiB`).
 
+pub mod nip44;
+
+pub use nip44::{
+    build_unsigned_nip59_rumor, calc_padded_len, compute_nostr_event_id,
+    create_double_ephemeral_confidential_report_gift_wrap, nip44_v2_conversation_key,
+    nip44_v2_decrypt, nip44_v2_encrypt, nip44_v2_message_keys, pad_nip44_v2,
+    random_past_nip59_timestamp, unpad_nip44_v2, Nip44MessageKeys, UnwrappedNip59Rumor,
+    NIP44_MAX_B64_LEN, NIP44_MAX_PLAINTEXT_LEN, NIP44_MAX_RAW_PAYLOAD_LEN, NIP44_MIN_B64_LEN,
+    NIP44_MIN_PLAINTEXT_LEN, NIP44_MIN_RAW_PAYLOAD_LEN, NIP44_V2_VERSION,
+    NIP59_MAX_PAST_JITTER_SECONDS,
+};
+
 use bech32::{Bech32, Hrp};
 use bip39::{Language, Mnemonic};
 use chacha20poly1305::{
@@ -1226,6 +1238,14 @@ pub fn encode_nostr_npub_bech32(
         DomainError::new(ErrorCode::KeystoreUnavailable, "core-custody", trace_id)
             .with_detail("failed to encode NIP-19 npub Bech32")
     })
+}
+
+/// Encodes a 64-char hex x-only Nostr public key (any ASCII hex case) into lowercase NIP-19
+/// Bech32 `npub1...` for blind-report / redaction verification (`SEC-SB-06`).
+#[must_use]
+pub fn encode_pubkey_hex_to_npub(pubkey_hex: &str) -> Option<String> {
+    let lower = pubkey_hex.trim().to_ascii_lowercase();
+    encode_nostr_npub_bech32(&lower, "npub-encode").ok()
 }
 
 /// Pure, zeroizing NIP-19 Bech32 `nsec1...` decoder:

@@ -135,10 +135,27 @@ pub struct SettingsPreferencesDto {
     pub quiet_end_hour: u8,
     #[serde(default = "default_auto_lock_seconds")]
     pub auto_lock_seconds: u64,
+    #[serde(default = "default_language_code")]
+    pub language_code: String,
+    #[serde(default = "default_show_dock_labels")]
+    pub show_dock_labels: bool,
 }
 
 const fn default_true() -> bool {
     true
+}
+
+fn default_language_code() -> String {
+    "en".to_string()
+}
+
+const fn default_show_dock_labels() -> bool {
+    false
+}
+
+#[must_use]
+fn is_allowed_language_code(code: &str) -> bool {
+    matches!(code, "en" | "fr" | "sw" | "ur")
 }
 
 const fn default_quiet_start_hour() -> u8 {
@@ -167,6 +184,8 @@ impl Default for SettingsPreferencesDto {
             quiet_start_hour: default_quiet_start_hour(),
             quiet_end_hour: default_quiet_end_hour(),
             auto_lock_seconds: SPEND_PIN_AUTOLOCK_SECONDS,
+            language_code: default_language_code(),
+            show_dock_labels: default_show_dock_labels(),
         }
     }
 }
@@ -185,6 +204,8 @@ pub(crate) struct UpdateSettingsPreferencesParams {
     pub quiet_start_hour: Option<u8>,
     pub quiet_end_hour: Option<u8>,
     pub auto_lock_seconds: Option<u64>,
+    pub language_code: Option<String>,
+    pub show_dock_labels: Option<bool>,
 }
 
 // =========================================================================
@@ -499,6 +520,12 @@ impl AppRuntime {
         }
         if validate_auto_lock_seconds(persisted.auto_lock_seconds, trace_id).is_err() {
             persisted.auto_lock_seconds = SPEND_PIN_AUTOLOCK_SECONDS;
+        }
+        let norm_lang = persisted.language_code.trim().to_ascii_lowercase();
+        if is_allowed_language_code(&norm_lang) {
+            persisted.language_code = norm_lang;
+        } else {
+            persisted.language_code = default_language_code();
         }
         let auto_lock = persisted.auto_lock_seconds;
         {
@@ -1060,6 +1087,21 @@ impl AppRuntime {
         } else {
             None
         };
+        let validated_language = if let Some(raw_lang) = params.language_code {
+            let norm = raw_lang.trim().to_ascii_lowercase();
+            if is_allowed_language_code(&norm) {
+                Some(norm)
+            } else {
+                return Err(DomainError::new(
+                    ErrorCode::ProfileMetadataInvalid,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("language_code must be one of: en, fr, sw, ur"));
+            }
+        } else {
+            None
+        };
 
         let updated = {
             let mut prefs = self.settings_prefs.lock().map_err(|_| {
@@ -1097,6 +1139,12 @@ impl AppRuntime {
             }
             if let Some(secs) = validated_auto_lock {
                 prefs.auto_lock_seconds = secs;
+            }
+            if let Some(lang) = validated_language {
+                prefs.language_code = lang;
+            }
+            if let Some(v) = params.show_dock_labels {
+                prefs.show_dock_labels = v;
             }
             prefs.clone()
         };
@@ -1210,6 +1258,7 @@ impl AppRuntime {
         // Wipes community-scoped local feed, DMs, market listings, townsquare_chat, workshop projection,
         // and private media_cache/b1 + media_staging while preserving wallets, vaults, LN addresses & public feed/relays!
         self.purge_private_media_if_configured();
+        self.purge_persisted_community_caches_if_configured();
         self.apply_automatic_safe_fallback_for_active_community(trace_id);
         self.persist_communities_state_if_configured(trace_id)?;
         self.persist_townsquare_chat_state_if_configured(trace_id)?;

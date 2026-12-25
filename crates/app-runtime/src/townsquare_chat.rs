@@ -10,16 +10,17 @@
 
 use super::{
     network::{read_bounded_staged_file, validate_staged_file_path, StagingFileCleanupGuard},
-    outbox::MAX_FEED_EVENTS_IN_RAM,
+    outbox::{MAX_FEED_EVENTS_IN_RAM, MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS},
     security::NS_APP_STATE,
-    sign_ephemeral_nostr_event, stamp_trace, validate_pinned_community_blossom_url,
-    zeroize_envelope, AppRuntime, APP_STATE_KEY_TOWNSQUARE_CHAT, MAX_CHANNEL_H_LEN,
-    MAX_PRIVATE_DM_BYTES, MAX_TOWNSQUARE_POST_BYTES,
+    stamp_trace, validate_pinned_community_blossom_url, zeroize_envelope, AppRuntime,
+    APP_STATE_KEY_TOWNSQUARE_CHAT, MAX_CHANNEL_H_LEN, MAX_PRIVATE_DM_BYTES,
+    MAX_TOWNSQUARE_POST_BYTES,
 };
 use adapter_blossom_security::strip_image_metadata_strict;
 use adapter_relay_sync::http_client::{
     validate_http_header_value_strict, PUBLIC_BLOSSOM_IMAGE_MAX_BYTES,
 };
+use core_custody::build_unsigned_nip59_rumor;
 use core_protocol_engine::{
     channel_acl::{
         can_read_channel, can_read_event, can_write_channel, check_channel_read,
@@ -63,6 +64,13 @@ const MAX_GROUP_DESCRIPTION_CHARS: usize = 280;
 const MAX_ENTITY_ID_CHARS: usize = 128;
 const MAX_PREVIEW_CHARS: usize = 80;
 const MAX_PUBLIC_IMAGE_URL_LEN: usize = 2_048;
+
+/// NIP-78 application-specific data event kind used for NIP-29 group metadata & Townsquare moderation (`C6`).
+pub(crate) const KIND_APP_SPECIFIC_DATA: u16 = 30078;
+/// Prefix for NIP-29 member group metadata `d`-tags (`kijiji/group/<slug>`).
+pub(crate) const GROUP_METADATA_D_TAG_PREFIX: &str = "kijiji/group/";
+/// Exact `d`-tag for Steward Townsquare pin/hide moderation broadcasts (`C6`).
+pub(crate) const TOWNSQUARE_MODERATION_D_TAG: &str = "kijiji/townsquare-moderation";
 
 /// Default user-configurable `BUD-03` Public Blossom Server for `PublicInternational` media uploads (`ADR-0006` §10.6 #5).
 pub const DEFAULT_PUBLIC_BLOSSOM_SERVER_URL: &str = "https://blossom.primal.net";
@@ -314,6 +322,14 @@ pub(crate) struct PersistedTownsquareChatState {
     #[serde(default)]
     pub like_counts: BTreeMap<String, u64>,
     #[serde(default)]
+    pub reposted_post_ids: Vec<String>,
+    #[serde(default)]
+    pub repost_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub own_reaction_event_ids: BTreeMap<String, String>,
+    #[serde(default)]
+    pub own_repost_event_ids: BTreeMap<String, String>,
+    #[serde(default)]
     pub chat_last_read_unix: BTreeMap<String, i64>,
     #[serde(default)]
     pub groups: Vec<StoredChatGroup>,
@@ -333,6 +349,10 @@ impl Default for PersistedTownsquareChatState {
             hidden_post_ids: Vec::new(),
             liked_post_ids: Vec::new(),
             like_counts: BTreeMap::new(),
+            reposted_post_ids: Vec::new(),
+            repost_counts: BTreeMap::new(),
+            own_reaction_event_ids: BTreeMap::new(),
+            own_repost_event_ids: BTreeMap::new(),
             chat_last_read_unix: BTreeMap::new(),
             groups: Vec::new(),
             public_blossom_server_url: default_public_blossom_server_url(),
@@ -357,6 +377,14 @@ pub(crate) struct TownsquareAndChatState {
     pub like_actors: BTreeMap<String, BTreeSet<String>>,
     /// Aggregate like counts per target `post_id`.
     pub like_counts: BTreeMap<String, u64>,
+    /// Own `kind:7` reaction event IDs indexed by target `post_id` for NIP-09 `kind:5` unlike deletion (`M3`).
+    pub own_reaction_event_ids: BTreeMap<String, String>,
+    /// Own `kind:6` repost event IDs indexed by target `post_id` for NIP-09 `kind:5` un-repost deletion (`M3`).
+    pub own_repost_event_ids: BTreeMap<String, String>,
+    /// Replaceable `(created_at, event_id)` tiebreak watermarks per NIP-29 group slug (`C6`).
+    pub group_meta_timestamps: BTreeMap<String, (i64, String)>,
+    /// Replaceable `(created_at, event_id)` tiebreak watermark for Townsquare Steward moderation (`C6`).
+    pub moderation_state_timestamp: (i64, String),
     /// `event_post_id -> (attendee_pubkey -> status)`
     pub event_rsvps: BTreeMap<String, BTreeMap<String, String>>,
     /// `parent_post_id -> Vec<(RelayScope, NostrEventEnvelope)>`
@@ -386,6 +414,10 @@ impl Default for TownsquareAndChatState {
             liked_post_ids: BTreeSet::new(),
             like_actors: BTreeMap::new(),
             like_counts: BTreeMap::new(),
+            own_reaction_event_ids: BTreeMap::new(),
+            own_repost_event_ids: BTreeMap::new(),
+            group_meta_timestamps: BTreeMap::new(),
+            moderation_state_timestamp: (0, String::new()),
             event_rsvps: BTreeMap::new(),
             townsquare_replies: BTreeMap::new(),
             moderation_audit_entries: Vec::new(),
@@ -417,6 +449,17 @@ impl TownsquareAndChatState {
         self.liked_post_ids.clear();
         self.like_actors.clear();
         self.like_counts.clear();
+        for ev_id in self.own_reaction_event_ids.values_mut() {
+            ev_id.zeroize();
+        }
+        self.own_reaction_event_ids.clear();
+        for ev_id in self.own_repost_event_ids.values_mut() {
+            ev_id.zeroize();
+        }
+        self.own_repost_event_ids.clear();
+        self.group_meta_timestamps.clear();
+        self.moderation_state_timestamp.0 = 0;
+        self.moderation_state_timestamp.1.zeroize();
         self.event_rsvps.clear();
         for replies in self.townsquare_replies.values_mut() {
             for (_, ev) in replies.iter_mut() {
@@ -783,6 +826,40 @@ fn validate_public_international_image_url(
     Ok(format!("https://{host_lower}{path_and_query}"))
 }
 
+/// Computes the 80-bit (20 lowercase hex char) cryptographic creator-binding suffix for
+/// non-steward `NIP-29` community group slugs (`SEC-SB-02A`):
+/// `hex(sha256("kijiji:group-owner:v1:" || creator_pubkey)[..10])`.
+#[must_use]
+pub(crate) fn creator_slug_tag(creator_pubkey: &str) -> String {
+    let digest = Sha256::digest(format!("kijiji:group-owner:v1:{creator_pubkey}").as_bytes());
+    hex::encode(&digest[..10])
+}
+
+fn normalize_non_steward_group_slug_prefix(raw: &str) -> String {
+    let mut prefix = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            prefix.push(ch);
+            prev_dash = false;
+        } else if !prefix.is_empty() && !prev_dash {
+            prefix.push('-');
+            prev_dash = true;
+        }
+        if prefix.len() >= 11 {
+            break;
+        }
+    }
+    while prefix.ends_with('-') {
+        prefix.pop();
+    }
+    if prefix.is_empty() {
+        "c".to_string()
+    } else {
+        prefix
+    }
+}
+
 fn derive_member_group_slug_from_name(name: &str) -> String {
     let mut suffix = String::new();
     let mut prev_dash = false;
@@ -962,6 +1039,10 @@ impl AppRuntime {
                 hidden_post_ids: st.hidden_post_ids.iter().cloned().collect(),
                 liked_post_ids: st.liked_post_ids.iter().cloned().collect(),
                 like_counts: st.like_counts.clone(),
+                reposted_post_ids: st.reposted_post_ids.iter().cloned().collect(),
+                repost_counts: st.repost_counts.clone(),
+                own_reaction_event_ids: st.own_reaction_event_ids.clone(),
+                own_repost_event_ids: st.own_repost_event_ids.clone(),
                 chat_last_read_unix: st.chat_last_read_unix.clone(),
                 groups: st.groups.values().cloned().collect(),
                 public_blossom_server_url: st.public_blossom_server_url.clone(),
@@ -1055,6 +1136,54 @@ impl AppRuntime {
                     st.like_counts.insert(lid, cnt);
                 }
             }
+            for rid in persisted
+                .reposted_post_ids
+                .into_iter()
+                .take(MAX_FEED_EVENTS_IN_RAM)
+            {
+                if !rid.trim().is_empty() && rid.len() <= MAX_ENTITY_ID_CHARS {
+                    if let Some(ref pk) = own_pk {
+                        st.repost_actors
+                            .entry(rid.clone())
+                            .or_default()
+                            .insert(pk.clone());
+                    }
+                    st.reposted_post_ids.insert(rid);
+                }
+            }
+            for (rid, cnt) in persisted
+                .repost_counts
+                .into_iter()
+                .take(MAX_FEED_EVENTS_IN_RAM)
+            {
+                if !rid.trim().is_empty() && rid.len() <= MAX_ENTITY_ID_CHARS && cnt > 0 {
+                    st.repost_counts.insert(rid, cnt);
+                }
+            }
+            for (post_id, ev_id) in persisted
+                .own_reaction_event_ids
+                .into_iter()
+                .take(MAX_FEED_EVENTS_IN_RAM)
+            {
+                if !post_id.trim().is_empty()
+                    && post_id.len() <= MAX_ENTITY_ID_CHARS
+                    && is_canonical_hex64(ev_id.trim())
+                {
+                    st.own_reaction_event_ids.insert(post_id, ev_id);
+                }
+            }
+            for (post_id, ev_id) in persisted
+                .own_repost_event_ids
+                .into_iter()
+                .take(MAX_FEED_EVENTS_IN_RAM)
+            {
+                if !post_id.trim().is_empty()
+                    && post_id.len() <= MAX_ENTITY_ID_CHARS
+                    && is_canonical_hex64(ev_id.trim())
+                {
+                    st.own_repost_event_ids.insert(post_id, ev_id);
+                }
+            }
             st.chat_last_read_unix = persisted.chat_last_read_unix;
             for grp in persisted.groups.into_iter().take(MAX_CHAT_GROUPS_IN_RAM) {
                 if !grp.group_id.trim().is_empty()
@@ -1124,7 +1253,19 @@ impl AppRuntime {
                 return true;
             }
         }
-        // 5. Own provisioned Shop vault pubkey
+        // 5. Authoritative community-verified merchant pins from `map_merchants_cache` (`ADR-0007`, `H2`)
+        //    (NEVER trusts unverified self-asserted `kind:0` `role_badge`!)
+        if let Ok(map_guard) = self.map_merchants_cache.lock() {
+            if let Some(ref cached) = *map_guard {
+                if cached.merchants.iter().any(|pin| {
+                    pin.verified_by_community
+                        && pin.merchant_pubkey.as_deref() == Some(recipient_pubkey)
+                }) {
+                    return true;
+                }
+            }
+        }
+        // 6. Own provisioned Shop vault pubkey
         self.security.loaded_shop_vault_pubkey().as_deref() == Some(recipient_pubkey)
     }
 
@@ -1709,7 +1850,8 @@ impl AppRuntime {
         let new_count = actors.len() as u64;
         st.repost_counts.insert(target_id.clone(), new_count);
         if own_pk.as_deref() == Some(ev.pubkey.as_str()) {
-            st.reposted_post_ids.insert(target_id);
+            st.reposted_post_ids.insert(target_id.clone());
+            st.own_repost_event_ids.insert(target_id, ev.id.clone());
         }
         inserted
     }
@@ -1780,7 +1922,8 @@ impl AppRuntime {
         let new_count = actors.len() as u64;
         st.like_counts.insert(target_id.clone(), new_count);
         if own_pk.as_deref() == Some(ev.pubkey.as_str()) {
-            st.liked_post_ids.insert(target_id);
+            st.liked_post_ids.insert(target_id.clone());
+            st.own_reaction_event_ids.insert(target_id, ev.id.clone());
         }
         inserted
     }
@@ -1882,14 +2025,72 @@ impl AppRuntime {
                 st.reposted_post_ids.remove(post_id);
                 st.repost_counts.remove(post_id);
                 st.repost_actors.remove(post_id);
+                st.own_repost_event_ids.remove(post_id);
                 st.liked_post_ids.remove(post_id);
                 st.like_counts.remove(post_id);
                 st.like_actors.remove(post_id);
+                st.own_reaction_event_ids.remove(post_id);
                 st.event_rsvps.remove(post_id);
                 if let Some(mut child_replies) = st.townsquare_replies.remove(post_id) {
                     for (_, r_ev) in &mut child_replies {
                         zeroize_envelope(r_ev);
                     }
+                }
+            }
+            // M3: If author deleted their own kind:7 reaction or kind:6 repost, reconcile local state!
+            let own_pk = self.security.loaded_vault_pubkey(trace_id).ok();
+            if own_pk.as_deref() == Some(ev.pubkey.as_str()) {
+                let unliked_posts: Vec<String> = st
+                    .own_reaction_event_ids
+                    .iter()
+                    .filter(|(_, react_id)| targets.contains(&react_id.as_str()))
+                    .map(|(pid, _)| pid.clone())
+                    .collect();
+                for pid in unliked_posts {
+                    st.own_reaction_event_ids.remove(&pid);
+                    st.liked_post_ids.remove(&pid);
+                    if let Some(actors) = st.like_actors.get_mut(&pid) {
+                        actors.remove(&ev.pubkey);
+                    }
+                    let next_cnt = st
+                        .like_counts
+                        .get(&pid)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(1);
+                    if next_cnt == 0 {
+                        st.like_counts.remove(&pid);
+                        st.like_actors.remove(&pid);
+                    } else {
+                        st.like_counts.insert(pid, next_cnt);
+                    }
+                    removed_any = true;
+                }
+                let unreposted_posts: Vec<String> = st
+                    .own_repost_event_ids
+                    .iter()
+                    .filter(|(_, rep_id)| targets.contains(&rep_id.as_str()))
+                    .map(|(pid, _)| pid.clone())
+                    .collect();
+                for pid in unreposted_posts {
+                    st.own_repost_event_ids.remove(&pid);
+                    st.reposted_post_ids.remove(&pid);
+                    if let Some(actors) = st.repost_actors.get_mut(&pid) {
+                        actors.remove(&ev.pubkey);
+                    }
+                    let next_cnt = st
+                        .repost_counts
+                        .get(&pid)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(1);
+                    if next_cnt == 0 {
+                        st.repost_counts.remove(&pid);
+                        st.repost_actors.remove(&pid);
+                    } else {
+                        st.repost_counts.insert(pid, next_cnt);
+                    }
+                    removed_any = true;
                 }
             }
             for list in st.townsquare_replies.values_mut() {
@@ -1974,6 +2175,497 @@ impl AppRuntime {
             zeroize_envelope(&mut evicted);
         }
         true
+    }
+
+    /// Ingests an authenticated, unwrapped `NIP-17` `kind:14` rumor carrying an `h` group tag into
+    /// a `private_e2ee` group (`CRIT-02`):
+    /// - Creates the group locally from `h`, `subject`, and `p` tags if absent (strictly `3..=25` unique participants).
+    /// - Respects `muted_pubkeys` and rejects collisions with official role channels or `community_nip29` groups.
+    /// - Deduplicates by `gift_wrap.id` AND `(rumor.pubkey, rumor.created_at, trimmed_content)`.
+    pub(crate) fn ingest_unwrapped_e2ee_group_rumor_14(
+        &self,
+        gift_wrap: &NostrEventEnvelope,
+        rumor: &NostrEventEnvelope,
+        self_pk: &str,
+        raw_h: &str,
+        trace_id: &str,
+    ) -> Result<bool, DomainError> {
+        let Ok(group_id) =
+            validate_entity_id(raw_h.trim().trim_start_matches('#'), "e2ee group h-tag", trace_id)
+        else {
+            return Ok(false);
+        };
+        if is_official_role_channel_slug(&group_id) || !is_canonical_hex64(&rumor.pubkey) {
+            return Ok(false);
+        }
+        let trimmed = rumor.content.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_PRIVATE_DM_BYTES
+            || reject_raw_html_or_script(trimmed, trace_id).is_err()
+            || has_forbidden_body_control_or_bidi(trimmed)
+            || contains_gps_pattern(&trimmed.to_ascii_lowercase())
+        {
+            return Ok(false);
+        }
+        let active_comm = self
+            .communities
+            .lock()
+            .map(|g| g.active())
+            .unwrap_or_else(|_| self.default_communities_state().active());
+        if active_comm.community_id.is_empty() || active_comm.role == CommunityRole::Tourist {
+            return Ok(false);
+        }
+
+        let mut participants_set = BTreeSet::new();
+        for p in rumor.tag_values("p") {
+            let clean = p.trim();
+            if !is_canonical_hex64(clean) {
+                return Ok(false);
+            }
+            participants_set.insert(clean.to_string());
+        }
+        participants_set.insert(rumor.pubkey.clone());
+        participants_set.insert(self_pk.to_string());
+        if participants_set.len() < 2 || participants_set.len() > NIP17_MAX_GROUP_PARTICIPANTS {
+            return Ok(false);
+        }
+        let participants: Vec<String> = participants_set.into_iter().collect();
+
+        let subject_name = match rumor
+            .first_tag_value("subject")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_subj) => match validate_clean_text_field(
+                raw_subj,
+                1,
+                MAX_GROUP_NAME_CHARS,
+                "group subject",
+                trace_id,
+            ) {
+                Ok(clean) => clean,
+                Err(_) => return Ok(false),
+            },
+            None => "Private Group".to_string(),
+        };
+
+        let (ingested, group_created) = {
+            let mut st = self.townsquare_chat.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            if st.muted_pubkeys.contains(&rumor.pubkey) {
+                return Ok(false);
+            }
+            let mut created_now = false;
+            if let Some(existing) = st.groups.get(&group_id) {
+                if existing.kind != "private_e2ee"
+                    || existing.is_archived
+                    || !existing.member_pubkeys.iter().any(|m| m == &rumor.pubkey)
+                    || !existing.member_pubkeys.iter().any(|m| m == self_pk)
+                {
+                    return Ok(false);
+                }
+            } else {
+                // Creating a new Private E2EE group from inbound rumor strictly requires 3..=25 unique participants!
+                if participants.len() < 3 || st.groups.len() >= MAX_CHAT_GROUPS_IN_RAM {
+                    return Ok(false);
+                }
+                st.groups.insert(
+                    group_id.clone(),
+                    StoredChatGroup {
+                        group_id: group_id.clone(),
+                        slug: None,
+                        name: subject_name,
+                        kind: "private_e2ee".to_string(),
+                        visibility: "invite_only".to_string(),
+                        description: None,
+                        creator_pubkey: rumor.pubkey.clone(),
+                        member_pubkeys: participants,
+                        is_archived: false,
+                        archive_reason: None,
+                        created_at_unix: rumor.created_at,
+                    },
+                );
+                created_now = true;
+            }
+
+            if !st.group_messages.contains_key(&group_id)
+                && st.group_messages.len() >= MAX_FEED_EVENTS_IN_RAM
+            {
+                return Ok(false);
+            }
+            let list = st.group_messages.entry(group_id.clone()).or_default();
+            let duplicate = list.iter().any(|m| {
+                m.id == gift_wrap.id
+                    || m.gift_wraps.iter().any(|w| w.id == gift_wrap.id)
+                    || (m.sender_pubkey == rumor.pubkey
+                        && m.created_at_unix == rumor.created_at
+                        && m.content == trimmed)
+            });
+            if duplicate {
+                return Ok(false);
+            }
+            list.push(GroupChatMessageDto {
+                id: gift_wrap.id.clone(),
+                group_id: group_id.clone(),
+                sender_pubkey: rumor.pubkey.clone(),
+                content: trimmed.to_string(),
+                created_at_unix: rumor.created_at,
+                protocol: "nip17".to_string(),
+                protocol_label: "Private Group · E2EE".to_string(),
+                event: gift_wrap.clone(),
+                gift_wraps: vec![gift_wrap.clone()],
+            });
+            while list.len() > MAX_GROUP_MESSAGES_PER_GROUP {
+                let mut evicted = list.remove(0);
+                evicted.zeroize_fields();
+            }
+            (true, created_now)
+        };
+        if group_created {
+            self.persist_townsquare_chat_state_if_configured(trace_id)?;
+        }
+        Ok(ingested)
+    }
+
+    /// Returns `true` iff `pubkey` is an authoritative Steward / Relay key for `active_comm` (`C6`):
+    /// strictly `active_comm.relay_pubkey`, `active_comm.authoritative_lnurl_nostr_pubkey`, or
+    /// `(own_pk == Some(pubkey) && active_comm.role.is_steward())`.
+    fn is_authoritative_moderation_pubkey(
+        pubkey: &str,
+        active_comm: &crate::queries::CommunityStateDto,
+        own_pk: Option<&str>,
+    ) -> bool {
+        if !is_canonical_hex64(pubkey) {
+            return false;
+        }
+        active_comm.relay_pubkey.as_deref() == Some(pubkey)
+            || active_comm.authoritative_lnurl_nostr_pubkey.as_deref() == Some(pubkey)
+            || (own_pk == Some(pubkey) && active_comm.role.is_steward())
+    }
+
+    /// Ingests a `LocalCommunity` `kind:30078` event with `d = "kijiji/group/<slug>/<owner_hex64>"`
+    /// (or legacy steward-only `"kijiji/group/<slug>"`) (`C6`, `SEC-SB-02`).
+    /// Enforces cryptographic creator binding on BOTH create and update:
+    /// - Bound `<slug>/<owner_hex64>`: requires `ev.pubkey == owner_hex64 || is_auth_steward`
+    ///   and binds `creator_pubkey = owner_hex64` (never overwritten by steward `ev.pubkey`).
+    /// - Legacy unbound `<slug>`: accepted ONLY when `is_auth_steward` (blocks Neighbor/Tourist hijack).
+    pub(crate) fn ingest_synced_nip29_group_metadata_30078(
+        &self,
+        ev: &NostrEventEnvelope,
+        trace_id: &str,
+    ) -> bool {
+        if ev.kind != KIND_APP_SPECIFIC_DATA
+            || !ev.has_nip70_protected_tag()
+            || !is_canonical_hex64(&ev.pubkey)
+        {
+            return false;
+        }
+        let Some(d_tag) = ev.first_tag_value("d") else {
+            return false;
+        };
+        let Some(remainder) = d_tag.strip_prefix(GROUP_METADATA_D_TAG_PREFIX) else {
+            return false;
+        };
+        let active_comm = match self.communities.lock() {
+            Ok(g) => g.active(),
+            Err(_) => return false,
+        };
+        if active_comm.community_id.is_empty() {
+            return false;
+        }
+        let own_pk = self.security.loaded_vault_pubkey(trace_id).ok();
+        let is_auth_steward =
+            Self::is_authoritative_moderation_pubkey(&ev.pubkey, &active_comm, own_pk.as_deref());
+
+        let (slug, bound_owner_pk): (&str, Option<&str>) =
+            if let Some((slug_part, owner_part)) = remainder.split_once('/') {
+                if owner_part.contains('/')
+                    || !is_valid_member_group_slug(slug_part)
+                    || !is_canonical_hex64(owner_part)
+                {
+                    return false;
+                }
+                // SEC-SB-02 CRITICAL AUTH CHECK on BOTH create and update!
+                if ev.pubkey != owner_part && !is_auth_steward {
+                    return false;
+                }
+                // SEC-SB-02A: Non-steward events MUST carry the 80-bit cryptographic creator-bound
+                // slug suffix (`-<20hex>`), preventing both backdated/newest-first cross-owner
+                // slug hijacks and squatting of Steward vanity slugs!
+                if !is_auth_steward {
+                    let expected_suffix = format!("-{}", creator_slug_tag(owner_part));
+                    if !slug_part.ends_with(&expected_suffix) {
+                        return false;
+                    }
+                }
+                (slug_part, Some(owner_part))
+            } else {
+                if !is_valid_member_group_slug(remainder) || !is_auth_steward {
+                    return false;
+                }
+                (remainder, None)
+            };
+
+        #[derive(Deserialize)]
+        struct GroupMetaWire {
+            #[serde(default)]
+            slug: Option<String>,
+            name: String,
+            #[serde(default)]
+            description: Option<String>,
+            #[serde(default)]
+            access_mode: Option<String>,
+            #[serde(default)]
+            archived: bool,
+            #[serde(default)]
+            archive_reason: Option<String>,
+            #[serde(default)]
+            creator_pubkey: Option<String>,
+        }
+
+        let Ok(wire) = serde_json::from_str::<GroupMetaWire>(&ev.content) else {
+            return false;
+        };
+        if let Some(ref wire_slug) = wire.slug {
+            if wire_slug.trim() != slug {
+                return false;
+            }
+        }
+        let Ok(clean_name) =
+            validate_clean_text_field(&wire.name, 1, MAX_GROUP_NAME_CHARS, "group name", trace_id)
+        else {
+            return false;
+        };
+        let clean_desc = match wire.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_d) => match validate_clean_text_field(
+                raw_d,
+                1,
+                MAX_GROUP_DESCRIPTION_CHARS,
+                "group description",
+                trace_id,
+            ) {
+                Ok(d) => Some(d),
+                Err(_) => return false,
+            },
+            None => None,
+        };
+        let clean_archive_reason = match wire
+            .archive_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_r) => match validate_clean_text_field(
+                raw_r,
+                1,
+                MAX_MODERATION_REASON_CHARS,
+                "archive reason",
+                trace_id,
+            ) {
+                Ok(r) => Some(r),
+                Err(_) => return false,
+            },
+            None => None,
+        };
+        let visibility = match wire
+            .access_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("open_community")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "open_community" => "open_community",
+            "invite_only" => "invite_only",
+            _ => return false,
+        };
+
+        let updated = {
+            let Ok(mut st) = self.townsquare_chat.lock() else {
+                return false;
+            };
+            // Deterministic replaceable-event tiebreak `(created_at DESC, id ASC)`
+            if let Some((prev_ts, prev_id)) = st.group_meta_timestamps.get(slug) {
+                let is_newer = ev.created_at > *prev_ts
+                    || (ev.created_at == *prev_ts && ev.id < *prev_id);
+                if !is_newer {
+                    return false;
+                }
+            }
+            if let Some(existing) = st.groups.get_mut(slug) {
+                if existing.kind != "community_nip29" {
+                    return false;
+                }
+                // SEC-SB-02B: Monotonic archival — once archived, a non-steward creator can NEVER
+                // un-archive or modify the group!
+                if existing.is_archived && !is_auth_steward {
+                    return false;
+                }
+                let owner_matches =
+                    bound_owner_pk.is_none_or(|o| o == existing.creator_pubkey.as_str());
+                let is_creator = existing.creator_pubkey == ev.pubkey && owner_matches;
+                if !(is_creator || is_auth_steward) {
+                    return false;
+                }
+                // SEC-SB-02A: Authoritative Steward corrective update repairs `creator_pubkey`
+                // and ensures the bound owner is present in `member_pubkeys`.
+                if is_auth_steward {
+                    if let Some(owner_hex64) = bound_owner_pk {
+                        existing.creator_pubkey = owner_hex64.to_string();
+                        if !existing.member_pubkeys.iter().any(|m| m == owner_hex64) {
+                            existing.member_pubkeys.push(owner_hex64.to_string());
+                            existing.member_pubkeys.sort();
+                            existing.member_pubkeys.dedup();
+                        }
+                    }
+                }
+                existing.name = clean_name;
+                existing.description = clean_desc;
+                existing.visibility = visibility.to_string();
+                if wire.archived {
+                    existing.is_archived = true;
+                    existing.archive_reason = clean_archive_reason;
+                } else {
+                    existing.is_archived = false;
+                    existing.archive_reason = None;
+                }
+            } else {
+                if st.groups.len() >= MAX_CHAT_GROUPS_IN_RAM {
+                    return false;
+                }
+                let creator_pk = if let Some(owner_hex64) = bound_owner_pk {
+                    owner_hex64.to_string()
+                } else {
+                    wire.creator_pubkey
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|pk| is_canonical_hex64(pk))
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| ev.pubkey.clone())
+                };
+                st.groups.insert(
+                    slug.to_string(),
+                    StoredChatGroup {
+                        group_id: slug.to_string(),
+                        slug: Some(slug.to_string()),
+                        name: clean_name,
+                        kind: "community_nip29".to_string(),
+                        visibility: visibility.to_string(),
+                        description: clean_desc,
+                        creator_pubkey: creator_pk.clone(),
+                        member_pubkeys: vec![creator_pk],
+                        is_archived: wire.archived,
+                        archive_reason: if wire.archived {
+                            clean_archive_reason
+                        } else {
+                            None
+                        },
+                        created_at_unix: ev.created_at,
+                    },
+                );
+            }
+            st.group_meta_timestamps
+                .insert(slug.to_string(), (ev.created_at, ev.id.clone()));
+            true
+        };
+        if updated {
+            let _ = self.persist_townsquare_chat_state_if_configured(trace_id);
+        }
+        updated
+    }
+
+    /// Ingests a `LocalCommunity` `kind:30078` event with `d = "kijiji/townsquare-moderation"` (`C6`).
+    /// STRICT AUTHORIZATION GUARD: ONLY accepts events authored by `active_comm.relay_pubkey`,
+    /// `active_comm.authoritative_lnurl_nostr_pubkey`, OR `(self_pk && active_comm.role.is_steward())`;
+    /// rejects/ignores all other authors silently!
+    pub(crate) fn ingest_synced_townsquare_moderation_30078(
+        &self,
+        ev: &NostrEventEnvelope,
+        trace_id: &str,
+    ) -> bool {
+        if ev.kind != KIND_APP_SPECIFIC_DATA
+            || !ev.has_nip70_protected_tag()
+            || !is_canonical_hex64(&ev.pubkey)
+            || ev.first_tag_value("d") != Some(TOWNSQUARE_MODERATION_D_TAG)
+        {
+            return false;
+        }
+        let active_comm = match self.communities.lock() {
+            Ok(g) => g.active(),
+            Err(_) => return false,
+        };
+        if active_comm.community_id.is_empty() {
+            return false;
+        }
+        let own_pk = self.security.loaded_vault_pubkey(trace_id).ok();
+        if !Self::is_authoritative_moderation_pubkey(&ev.pubkey, &active_comm, own_pk.as_deref()) {
+            return false;
+        }
+
+        #[derive(Deserialize)]
+        struct ModerationStateWire {
+            #[serde(default)]
+            pinned_post_ids: Vec<String>,
+            #[serde(default)]
+            hidden_post_ids: Vec<String>,
+        }
+
+        let Ok(wire) = serde_json::from_str::<ModerationStateWire>(&ev.content) else {
+            return false;
+        };
+
+        let mut clean_hidden = Vec::new();
+        for raw_h in wire.hidden_post_ids.into_iter().take(MAX_FEED_EVENTS_IN_RAM) {
+            if let Ok(id) = validate_entity_id(&raw_h, "hidden post_id", trace_id) {
+                if !clean_hidden.contains(&id) {
+                    clean_hidden.push(id);
+                }
+            }
+        }
+        let mut clean_pinned = Vec::new();
+        for raw_p in wire.pinned_post_ids {
+            if clean_pinned.len() >= MAX_PINNED_TOWNSQUARE_POSTS {
+                break;
+            }
+            if let Ok(id) = validate_entity_id(&raw_p, "pinned post_id", trace_id) {
+                if !clean_hidden.contains(&id) && !clean_pinned.contains(&id) {
+                    clean_pinned.push(id);
+                }
+            }
+        }
+
+        let applied = {
+            let Ok(mut st) = self.townsquare_chat.lock() else {
+                return false;
+            };
+            let (prev_ts, ref prev_id) = st.moderation_state_timestamp;
+            let is_newer = ev.created_at > prev_ts
+                || (ev.created_at == prev_ts && (prev_id.is_empty() || ev.id < *prev_id));
+            if !is_newer {
+                return false;
+            }
+            for hid in clean_hidden {
+                if st.hidden_post_ids.len() >= MAX_FEED_EVENTS_IN_RAM
+                    && !st.hidden_post_ids.contains(&hid)
+                {
+                    break;
+                }
+                st.hidden_post_ids.insert(hid);
+            }
+            st.pinned_post_ids = clean_pinned
+                .into_iter()
+                .filter(|id| !st.hidden_post_ids.contains(id))
+                .take(MAX_PINNED_TOWNSQUARE_POSTS)
+                .collect();
+            st.moderation_state_timestamp = (ev.created_at, ev.id.clone());
+            true
+        };
+        if applied {
+            let _ = self.persist_townsquare_chat_state_if_configured(trace_id);
+        }
+        applied
     }
 
     // =========================================================================
@@ -2573,17 +3265,10 @@ impl AppRuntime {
                     envelope.clone(),
                     trace_id,
                 )?;
+                self.record_and_persist_local_event_cache(&envelope, trace_id)?;
             }
             RelayScope::PublicInternational => {
-                let pub_relays = self.query_public_relays();
-                if let Some(first_pub) = pub_relays.first() {
-                    let _ = self.enqueue_signed_event_to_outbox(
-                        RelayScope::PublicInternational,
-                        first_pub,
-                        envelope.clone(),
-                        trace_id,
-                    )?;
-                }
+                let _ = self.enqueue_public_international_fanout(&envelope, trace_id)?;
             }
         }
 
@@ -2721,13 +3406,68 @@ impl AppRuntime {
             }
         }
 
-        // CR Minor #16 & CR Minor #6: Toggle off cleanly on repeat tap without emitting duplicate kind:6 outbox event,
-        // and persist updated state in encrypted SQLite!
-        let toggled_off_count: Option<u64> = {
-            let mut st = self.townsquare_chat.lock().map_err(|_| {
+        // M3: Toggle off cleanly on repeat tap, emit signed NIP-09 kind:5 deletion for the prior
+        // kind:6 repost event ID, and persist updated state in encrypted SQLite!
+        // CR-SB-08 + CR-SB-03: Peek toggle-off state first, sign & enqueue `kind:5` BEFORE mutating
+        // RAM sets (so an outbox cap failure never corrupts RAM tracking), and prune/persist deletion!
+        let toggle_off_preview: Option<Option<String>> = {
+            let st = self.townsquare_chat.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
-            if st.reposted_post_ids.remove(&post_id) {
+            if st.reposted_post_ids.contains(&post_id) {
+                Some(st.own_repost_event_ids.get(&post_id).cloned())
+            } else {
+                None
+            }
+        };
+        if let Some(prior_ev_id) = toggle_off_preview {
+            let mut deletion_event_opt: Option<NostrEventEnvelope> = None;
+            if let Some(ref ev_id) = prior_ev_id {
+                let del_tags = match scope {
+                    RelayScope::LocalCommunity => vec![
+                        vec!["-".to_string()],
+                        vec!["e".to_string(), ev_id.clone()],
+                        vec!["k".to_string(), KIND_REPOST.to_string()],
+                    ],
+                    RelayScope::PublicInternational => vec![
+                        vec!["e".to_string(), ev_id.clone()],
+                        vec!["k".to_string(), KIND_REPOST.to_string()],
+                    ],
+                };
+                let del_ev = self.security.sign_and_validate_egress_event_for_slot(
+                    ProfileSlot::Personal,
+                    authoritative_scope,
+                    scope,
+                    &priv_refs,
+                    KIND_DELETION,
+                    del_tags,
+                    "unrepost".to_string(),
+                    self.entropy.as_ref(),
+                    trace_id,
+                )?;
+                match scope {
+                    RelayScope::LocalCommunity => {
+                        if !active_comm.relay_url.is_empty() {
+                            let _ = self.enqueue_signed_event_to_outbox(
+                                RelayScope::LocalCommunity,
+                                &active_comm.relay_url,
+                                del_ev.clone(),
+                                trace_id,
+                            )?;
+                        }
+                    }
+                    RelayScope::PublicInternational => {
+                        let _ = self.enqueue_public_international_fanout(&del_ev, trace_id)?;
+                    }
+                }
+                deletion_event_opt = Some(del_ev);
+            }
+            let next_count = {
+                let mut st = self.townsquare_chat.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                st.reposted_post_ids.remove(&post_id);
+                st.own_repost_event_ids.remove(&post_id);
                 if let Some(actors) = st.repost_actors.get_mut(&post_id) {
                     actors.remove(&caller_pk);
                 }
@@ -2740,12 +3480,18 @@ impl AppRuntime {
                     st.repost_counts.remove(&post_id);
                     st.repost_actors.remove(&post_id);
                 }
-                Some(next_count)
-            } else {
-                None
+                next_count
+            };
+            if scope == RelayScope::LocalCommunity {
+                if let (Some(ref del_ev), Some(ref ev_id)) = (&deletion_event_opt, &prior_ev_id) {
+                    self.record_local_deletion_and_prune_cache(
+                        del_ev,
+                        &[ev_id.as_str()],
+                        &[],
+                        trace_id,
+                    )?;
+                }
             }
-        };
-        if let Some(next_count) = toggled_off_count {
             self.persist_townsquare_chat_state_if_configured(trace_id)?;
             return serde_json::to_string(&serde_json::json!({
                 "post_id": post_id,
@@ -2755,6 +3501,7 @@ impl AppRuntime {
                 "reposted": false,
                 "active": false,
                 "repost_event": serde_json::Value::Null,
+                "deletion_event": deletion_event_opt,
             }))
             .map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -2811,15 +3558,7 @@ impl AppRuntime {
                 )?;
             }
             RelayScope::PublicInternational => {
-                let pub_relays = self.query_public_relays();
-                if let Some(first_pub) = pub_relays.first() {
-                    let _ = self.enqueue_signed_event_to_outbox(
-                        RelayScope::PublicInternational,
-                        first_pub,
-                        repost_event.clone(),
-                        trace_id,
-                    )?;
-                }
+                let _ = self.enqueue_public_international_fanout(&repost_event, trace_id)?;
             }
         }
 
@@ -2828,12 +3567,15 @@ impl AppRuntime {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
             st.reposted_post_ids.insert(post_id.clone());
+            st.own_repost_event_ids
+                .insert(post_id.clone(), repost_event.id.clone());
             let actors = st.repost_actors.entry(post_id.clone()).or_default();
             actors.insert(caller_pk);
             let count = actors.len() as u64;
             st.repost_counts.insert(post_id.clone(), count);
             count
         };
+        self.persist_townsquare_chat_state_if_configured(trace_id)?;
 
         serde_json::to_string(&serde_json::json!({
             "post_id": post_id,
@@ -2936,12 +3678,66 @@ impl AppRuntime {
             }
         }
 
-        // Toggle OFF cleanly on repeat tap without emitting duplicate kind:7 outbox event!
-        let toggled_off_count: Option<u64> = {
-            let mut st = self.townsquare_chat.lock().map_err(|_| {
+        // M3 + CR-SB-08 + CR-SB-03: Peek toggle-off state first, sign & enqueue `kind:5` BEFORE
+        // mutating RAM sets (so an outbox cap failure never corrupts RAM), and prune/persist deletion!
+        let toggle_off_preview: Option<Option<String>> = {
+            let st = self.townsquare_chat.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
-            if st.liked_post_ids.remove(&post_id) {
+            if st.liked_post_ids.contains(&post_id) {
+                Some(st.own_reaction_event_ids.get(&post_id).cloned())
+            } else {
+                None
+            }
+        };
+        if let Some(prior_ev_id) = toggle_off_preview {
+            let mut deletion_event_opt: Option<NostrEventEnvelope> = None;
+            if let Some(ref ev_id) = prior_ev_id {
+                let del_tags = match scope {
+                    RelayScope::LocalCommunity => vec![
+                        vec!["-".to_string()],
+                        vec!["e".to_string(), ev_id.clone()],
+                        vec!["k".to_string(), KIND_REACTION.to_string()],
+                    ],
+                    RelayScope::PublicInternational => vec![
+                        vec!["e".to_string(), ev_id.clone()],
+                        vec!["k".to_string(), KIND_REACTION.to_string()],
+                    ],
+                };
+                let del_ev = self.security.sign_and_validate_egress_event_for_slot(
+                    ProfileSlot::Personal,
+                    authoritative_scope,
+                    scope,
+                    &priv_refs,
+                    KIND_DELETION,
+                    del_tags,
+                    "unlike".to_string(),
+                    self.entropy.as_ref(),
+                    trace_id,
+                )?;
+                match scope {
+                    RelayScope::LocalCommunity => {
+                        if !active_comm.relay_url.is_empty() {
+                            let _ = self.enqueue_signed_event_to_outbox(
+                                RelayScope::LocalCommunity,
+                                &active_comm.relay_url,
+                                del_ev.clone(),
+                                trace_id,
+                            )?;
+                        }
+                    }
+                    RelayScope::PublicInternational => {
+                        let _ = self.enqueue_public_international_fanout(&del_ev, trace_id)?;
+                    }
+                }
+                deletion_event_opt = Some(del_ev);
+            }
+            let next_count = {
+                let mut st = self.townsquare_chat.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                st.liked_post_ids.remove(&post_id);
+                st.own_reaction_event_ids.remove(&post_id);
                 if let Some(actors) = st.like_actors.get_mut(&post_id) {
                     actors.remove(&caller_pk);
                 }
@@ -2954,12 +3750,18 @@ impl AppRuntime {
                     st.like_counts.remove(&post_id);
                     st.like_actors.remove(&post_id);
                 }
-                Some(next_count)
-            } else {
-                None
+                next_count
+            };
+            if scope == RelayScope::LocalCommunity {
+                if let (Some(ref del_ev), Some(ref ev_id)) = (&deletion_event_opt, &prior_ev_id) {
+                    self.record_local_deletion_and_prune_cache(
+                        del_ev,
+                        &[ev_id.as_str()],
+                        &[],
+                        trace_id,
+                    )?;
+                }
             }
-        };
-        if let Some(next_count) = toggled_off_count {
             self.persist_townsquare_chat_state_if_configured(trace_id)?;
             return serde_json::to_string(&serde_json::json!({
                 "post_id": post_id,
@@ -2969,6 +3771,7 @@ impl AppRuntime {
                 "liked": false,
                 "active": false,
                 "reaction_event": serde_json::Value::Null,
+                "deletion_event": deletion_event_opt,
             }))
             .map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -3032,15 +3835,7 @@ impl AppRuntime {
                 )?;
             }
             RelayScope::PublicInternational => {
-                let pub_relays = self.query_public_relays();
-                if let Some(first_pub) = pub_relays.first() {
-                    let _ = self.enqueue_signed_event_to_outbox(
-                        RelayScope::PublicInternational,
-                        first_pub,
-                        reaction_event.clone(),
-                        trace_id,
-                    )?;
-                }
+                let _ = self.enqueue_public_international_fanout(&reaction_event, trace_id)?;
             }
         }
 
@@ -3056,6 +3851,8 @@ impl AppRuntime {
                 }
             }
             st.liked_post_ids.insert(post_id.clone());
+            st.own_reaction_event_ids
+                .insert(post_id.clone(), reaction_event.id.clone());
             if st.like_actors.len() >= MAX_FEED_EVENTS_IN_RAM && !st.like_actors.contains_key(&post_id) {
                 if let Some(oldest) = st.like_actors.keys().next().cloned() {
                     st.like_actors.remove(&oldest);
@@ -3582,15 +4379,7 @@ impl AppRuntime {
                 }
             }
             RelayScope::PublicInternational => {
-                let pub_relays = self.query_public_relays();
-                if let Some(first_pub) = pub_relays.first() {
-                    let _ = self.enqueue_signed_event_to_outbox(
-                        RelayScope::PublicInternational,
-                        first_pub,
-                        deletion_event.clone(),
-                        trace_id,
-                    )?;
-                }
+                let _ = self.enqueue_public_international_fanout(&deletion_event, trace_id)?;
             }
         }
 
@@ -3618,9 +4407,11 @@ impl AppRuntime {
             st.reposted_post_ids.remove(&post_id);
             st.repost_counts.remove(&post_id);
             st.repost_actors.remove(&post_id);
+            st.own_repost_event_ids.remove(&post_id);
             st.liked_post_ids.remove(&post_id);
             st.like_counts.remove(&post_id);
             st.like_actors.remove(&post_id);
+            st.own_reaction_event_ids.remove(&post_id);
             st.event_rsvps.remove(&post_id);
             if let Some(mut child_replies) = st.townsquare_replies.remove(&post_id) {
                 for (_, ev) in &mut child_replies {
@@ -3640,6 +4431,14 @@ impl AppRuntime {
             }
         }
         self.persist_townsquare_chat_state_if_configured(trace_id)?;
+        if scope == RelayScope::LocalCommunity {
+            self.record_local_deletion_and_prune_cache(
+                &deletion_event,
+                &[post_id.as_str()],
+                &[],
+                trace_id,
+            )?;
+        }
 
         serde_json::to_string(&serde_json::json!({
             "post_id": post_id,
@@ -3777,6 +4576,37 @@ impl AppRuntime {
                 entry,
             )
         };
+        // C6: Broadcast Steward Townsquare moderation state as LocalCommunity kind:30078 (`d = kijiji/townsquare-moderation`).
+        if !active_comm.relay_url.is_empty() {
+            let known_priv = self.known_private_origins_snapshot();
+            let priv_refs: Vec<&str> = known_priv.iter().map(String::as_str).collect();
+            let mod_payload = serde_json::json!({
+                "pinned_post_ids": pinned_post_ids,
+                "hidden_post_ids": hidden_post_ids,
+                "updated_at_unix": now,
+            })
+            .to_string();
+            let mod_ev = self.security.sign_and_validate_egress_event_for_slot(
+                ProfileSlot::Personal,
+                RelayScope::LocalCommunity,
+                RelayScope::LocalCommunity,
+                &priv_refs,
+                KIND_APP_SPECIFIC_DATA,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), TOWNSQUARE_MODERATION_D_TAG.to_string()],
+                ],
+                mod_payload,
+                self.entropy.as_ref(),
+                trace_id,
+            )?;
+            let _ = self.enqueue_signed_event_to_outbox(
+                RelayScope::LocalCommunity,
+                &active_comm.relay_url,
+                mod_ev,
+                trace_id,
+            )?;
+        }
         self.persist_townsquare_chat_state_if_configured(trace_id)?;
 
         serde_json::to_string(&serde_json::json!({
@@ -4039,20 +4869,59 @@ impl AppRuntime {
                     created_at_unix: now,
                 }
             } else {
-                let candidate_slug = match slug_opt.map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(raw) => raw.strip_prefix('#').unwrap_or(raw).to_string(),
-                    None => derive_member_group_slug_from_name(&clean_name),
+                let candidate_slug = if active_comm.role.is_steward() {
+                    let vanity = match slug_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(raw) => raw.strip_prefix('#').unwrap_or(raw).to_string(),
+                        None => derive_member_group_slug_from_name(&clean_name),
+                    };
+                    if !is_valid_member_group_slug(&vanity) {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayChannelAclDenied,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail(
+                            "member community group slug must match ^group-[a-z0-9][a-z0-9-]{1,31}$ without reserved collision",
+                        ));
+                    }
+                    vanity
+                } else {
+                    // SEC-SB-02A: Non-steward groups ALWAYS receive an 80-bit cryptographic
+                    // creator-bound suffix `group-{prefix}-{creator_slug_tag}` (`28..=38` chars).
+                    let human_source = match slug_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(raw) => {
+                            let clean_raw = raw.strip_prefix('#').unwrap_or(raw);
+                            if !is_valid_member_group_slug(clean_raw) {
+                                return Err(DomainError::new(
+                                    ErrorCode::RelayChannelAclDenied,
+                                    "app-runtime",
+                                    trace_id,
+                                )
+                                .with_detail(
+                                    "member community group slug must match ^group-[a-z0-9][a-z0-9-]{1,31}$ without reserved collision",
+                                ));
+                            }
+                            clean_raw.strip_prefix("group-").unwrap_or(clean_raw)
+                        }
+                        None => clean_name.as_str(),
+                    };
+                    let tag = creator_slug_tag(&creator_pk);
+                    let suffix_tag = format!("-{tag}");
+                    let human_trimmed = human_source.strip_suffix(&suffix_tag).unwrap_or(human_source);
+                    let prefix = normalize_non_steward_group_slug_prefix(human_trimmed);
+                    let bound_slug = format!("group-{prefix}-{tag}");
+                    if !is_valid_member_group_slug(&bound_slug) {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayChannelAclDenied,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail(
+                            "member community group slug must match ^group-[a-z0-9][a-z0-9-]{1,31}$ without reserved collision",
+                        ));
+                    }
+                    bound_slug
                 };
-                if !is_valid_member_group_slug(&candidate_slug) {
-                    return Err(DomainError::new(
-                        ErrorCode::RelayChannelAclDenied,
-                        "app-runtime",
-                        trace_id,
-                    )
-                    .with_detail(
-                        "member community group slug must match ^group-[a-z0-9][a-z0-9-]{1,31}$ without reserved collision",
-                    ));
-                }
                 if st.groups.contains_key(&candidate_slug) {
                     return Err(DomainError::new(
                         ErrorCode::RelayChannelAclDenied,
@@ -4142,6 +5011,47 @@ impl AppRuntime {
                 &st,
             )
         };
+        // C6 / SEC-SB-02: Broadcast NIP-29 Community Group metadata via LocalCommunity kind:30078
+        // cryptographically bound to creator (`d = kijiji/group/<slug>/<creator_pubkey>`).
+        if dto.kind == "community_nip29" && !active_comm.relay_url.is_empty() {
+            if let Some(ref slug) = dto.slug {
+                let known_priv = self.known_private_origins_snapshot();
+                let priv_refs: Vec<&str> = known_priv.iter().map(String::as_str).collect();
+                let meta_payload = serde_json::json!({
+                    "slug": slug,
+                    "name": dto.name,
+                    "description": dto.description,
+                    "access_mode": dto.visibility,
+                    "archived": false,
+                    "creator_pubkey": creator_pk,
+                    "updated_at_unix": now,
+                })
+                .to_string();
+                let meta_ev = self.security.sign_and_validate_egress_event_for_slot(
+                    ProfileSlot::Personal,
+                    RelayScope::LocalCommunity,
+                    RelayScope::LocalCommunity,
+                    &priv_refs,
+                    KIND_APP_SPECIFIC_DATA,
+                    vec![
+                        vec!["-".to_string()],
+                        vec![
+                            "d".to_string(),
+                            format!("{GROUP_METADATA_D_TAG_PREFIX}{slug}/{creator_pk}"),
+                        ],
+                    ],
+                    meta_payload,
+                    self.entropy.as_ref(),
+                    trace_id,
+                )?;
+                let _ = self.enqueue_signed_event_to_outbox(
+                    RelayScope::LocalCommunity,
+                    &active_comm.relay_url,
+                    meta_ev,
+                    trace_id,
+                )?;
+            }
+        }
         self.persist_townsquare_chat_state_if_configured(trace_id)?;
 
         serde_json::to_string(&dto)
@@ -4356,38 +5266,32 @@ impl AppRuntime {
                 }
                 let participants: Vec<String> = unique.into_iter().collect();
 
-                // Validate Zero-GPS on plaintext inner NIP-17 kind:14 rumor
-                let mut rumor_tags: Vec<Vec<String>> = participants
-                    .iter()
-                    .map(|pk| vec!["p".to_string(), pk.clone()])
-                    .collect();
-                rumor_tags.push(vec!["subject".to_string(), group.name.clone()]);
-                let rumor = NostrEventEnvelope {
-                    id: String::new(),
-                    pubkey: sender_pk.clone(),
-                    created_at: now,
-                    kind: 14,
-                    tags: rumor_tags,
-                    content: trimmed.to_string(),
-                    sig: String::new(),
-                };
+                // Build canonical unsigned NIP-17 kind:14 rumor carrying group `h`, `subject`, and all `p` tags
+                let mut rumor_tags: Vec<Vec<String>> = vec![
+                    vec!["h".to_string(), group.group_id.clone()],
+                    vec!["subject".to_string(), group.name.clone()],
+                ];
+                for pk in &participants {
+                    rumor_tags.push(vec!["p".to_string(), pk.clone()]);
+                }
+                let rumor = build_unsigned_nip59_rumor(
+                    &sender_pk,
+                    now,
+                    14,
+                    rumor_tags,
+                    trimmed.to_string(),
+                );
                 enforce_zero_gps_on_event(&rumor, trace_id)?;
 
-                // Emit individual single-`p`-tag `kind:1059` gift wrap per participant (`SEC-P4S1-04`!)
+                // Emit individual real NIP-44 v2 / NIP-59 single-`p`-tag `kind:1059` gift wrap per participant
+                // (including self for cross-restart self-copy sync — `CRIT-02`, `SEC-P4S1-04`!)
                 let mut gift_wraps = Vec::with_capacity(participants.len());
                 for rcpt_pk in &participants {
-                    let wrap_nonce = hex::encode(self.entropy.random_32_bytes());
-                    let wrapped_cipher_stub = format!("nip44v2:sealed_group:{wrap_nonce}");
-                    let wrap = sign_ephemeral_nostr_event(
-                        self.entropy.as_ref(),
-                        &sender_pk,
+                    let wrap = self.security.create_nip59_gift_wrap(
+                        &rumor,
+                        rcpt_pk,
                         now,
-                        1059,
-                        vec![
-                            vec!["-".to_string()],
-                            vec!["p".to_string(), rcpt_pk.clone()],
-                        ],
-                        wrapped_cipher_stub,
+                        self.entropy.as_ref(),
                         trace_id,
                     )?;
                     validate_outbound_scope(
@@ -4453,6 +5357,7 @@ impl AppRuntime {
                     signed.clone(),
                     trace_id,
                 )?;
+                self.record_and_persist_local_event_cache(&signed, trace_id)?;
                 GroupChatMessageDto {
                     id: signed.id.clone(),
                     group_id: group.group_id.clone(),
@@ -4498,6 +5403,7 @@ impl AppRuntime {
                 signed.clone(),
                 trace_id,
             )?;
+            self.record_and_persist_local_event_cache(&signed, trace_id)?;
             GroupChatMessageDto {
                 id: signed.id.clone(),
                 group_id: group_id.clone(),
@@ -4710,6 +5616,53 @@ impl AppRuntime {
                 &st,
             )
         };
+        // C6 / SEC-SB-02: Broadcast archived NIP-29 Community Group metadata bound to creator
+        // (`d = kijiji/group/<slug>/<creator_pubkey>`).
+        if dto.kind == "community_nip29" && !active_comm.relay_url.is_empty() {
+            if let Some(ref slug) = dto.slug {
+                let bound_creator_pk = dto
+                    .creator_pubkey
+                    .as_deref()
+                    .filter(|pk| is_canonical_hex64(pk))
+                    .unwrap_or(actor_pk.as_str());
+                let known_priv = self.known_private_origins_snapshot();
+                let priv_refs: Vec<&str> = known_priv.iter().map(String::as_str).collect();
+                let meta_payload = serde_json::json!({
+                    "slug": slug,
+                    "name": dto.name,
+                    "description": dto.description,
+                    "access_mode": dto.visibility,
+                    "archived": true,
+                    "archive_reason": dto.archive_reason,
+                    "creator_pubkey": bound_creator_pk,
+                    "updated_at_unix": now,
+                })
+                .to_string();
+                let meta_ev = self.security.sign_and_validate_egress_event_for_slot(
+                    ProfileSlot::Personal,
+                    RelayScope::LocalCommunity,
+                    RelayScope::LocalCommunity,
+                    &priv_refs,
+                    KIND_APP_SPECIFIC_DATA,
+                    vec![
+                        vec!["-".to_string()],
+                        vec![
+                            "d".to_string(),
+                            format!("{GROUP_METADATA_D_TAG_PREFIX}{slug}/{bound_creator_pk}"),
+                        ],
+                    ],
+                    meta_payload,
+                    self.entropy.as_ref(),
+                    trace_id,
+                )?;
+                let _ = self.enqueue_signed_event_to_outbox(
+                    RelayScope::LocalCommunity,
+                    &active_comm.relay_url,
+                    meta_ev,
+                    trace_id,
+                )?;
+            }
+        }
         self.persist_townsquare_chat_state_if_configured(trace_id)?;
 
         serde_json::to_string(&dto)
@@ -4760,9 +5713,11 @@ impl AppRuntime {
                 .get(&thread_id)
                 .and_then(|msgs| msgs.iter().map(|m| m.created_at_unix).max())
                 .unwrap_or(0);
-            let max_msg_ts = max_dm_ts.max(max_group_ts);
+            // SEC-SB-04: Clamp read cursor to `<= now + 600s` so no future-skewed timestamp can ever lock unread counts!
+            let max_allowed_cursor = now.saturating_add(MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS);
+            let max_msg_ts = max_dm_ts.max(max_group_ts).min(max_allowed_cursor);
             let entry = st.chat_last_read_unix.entry(thread_id.clone()).or_insert(0);
-            *entry = (*entry).max(now).max(max_msg_ts);
+            *entry = (*entry).min(max_allowed_cursor).max(now).max(max_msg_ts);
 
             let policy = self.build_channel_acl_policy(
                 &active_comm.community_id,
@@ -5219,7 +6174,11 @@ mod tests {
         assert_eq!(repost_ok["reposted"], true);
         assert_eq!(repost_ok["repost_event"]["kind"], KIND_REPOST);
 
-        // Repeat tap toggles repost off cleanly without emitting duplicate kind:6!
+        // M3: Repeat tap toggles repost off cleanly and emits a signed NIP-09 kind:5 deletion for the prior kind:6!
+        let prior_repost_id = repost_ok["repost_event"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let outbox_before_toggle = rt.query_outbox_snapshot().entries.len();
         let repost_off = expect_ok_json(dispatch_json(
             &rt,
@@ -5232,7 +6191,12 @@ mod tests {
         assert_eq!(repost_off["reposts_count"], 0);
         assert_eq!(repost_off["reposted"], false);
         assert!(repost_off["repost_event"].is_null());
-        assert_eq!(rt.query_outbox_snapshot().entries.len(), outbox_before_toggle);
+        let ob_after = rt.query_outbox_snapshot().entries;
+        assert_eq!(ob_after.len(), outbox_before_toggle + 1);
+        let del_ev = &ob_after.last().unwrap().event;
+        assert_eq!(del_ev.kind, KIND_DELETION);
+        assert_eq!(del_ev.first_tag_value("e"), Some(prior_repost_id.as_str()));
+        assert_eq!(del_ev.first_tag_value("k"), Some("6"));
 
         // Re-repost once more to verify state snapshot
         let _repost_again = expect_ok_json(dispatch_json(
@@ -5474,9 +6438,30 @@ mod tests {
     fn hybrid_group_chats_acl_rate_limit_nip17_wraps_steward_archive_unread_and_reset() {
         let now = 1_700_600_000i64;
         let (rt, clock, _rng, creator_pk) = mk_runtime(now, 2002);
-        let peer_a = "1".repeat(64);
-        let peer_b = "2".repeat(64);
-        let peer_c = "3".repeat(64);
+        let peer_a = core_custody::SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(2011),
+            "111111",
+            "t-pa",
+        )
+        .unwrap()
+        .nostr_pubkey_hex64()
+        .to_string();
+        let peer_b = core_custody::SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(2012),
+            "111111",
+            "t-pb",
+        )
+        .unwrap()
+        .nostr_pubkey_hex64()
+        .to_string();
+        let peer_c = core_custody::SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(2013),
+            "111111",
+            "t-pc",
+        )
+        .unwrap()
+        .nostr_pubkey_hex64()
+        .to_string();
 
         // 1. Tourist sees ZERO role groups, ZERO community groups, and CANNOT create groups!
         set_active_role(&rt, CommunityRole::Tourist);
@@ -5655,7 +6640,7 @@ mod tests {
                 "slug": "group-bakers"
             }),
         ));
-        let _g2 = expect_ok_json(dispatch_json(
+        let g2 = expect_ok_json(dispatch_json(
             &rt,
             serde_json::json!({
                 "command": "create_chat_group",
@@ -5687,13 +6672,19 @@ mod tests {
             ),
             ErrorCode::RelayRateLimited,
         );
-        assert_eq!(g1["group_id"], "group-bakers");
+        let creator_tag = creator_slug_tag(&creator_pk);
+        let bakers_id = g1["group_id"].as_str().unwrap().to_string();
+        let solar_id = g2["group_id"].as_str().unwrap().to_string();
+        assert!(bakers_id.starts_with("group-bakers-"));
+        assert!(bakers_id.ends_with(&creator_tag));
+        assert!(solar_id.starts_with("group-solar-"));
+        assert!(solar_id.ends_with(&creator_tag));
 
         let nip29_msg = expect_ok_json(dispatch_json(
             &rt,
             serde_json::json!({
                 "command": "send_group_chat_message",
-                "group_id": "group-bakers",
+                "group_id": bakers_id,
                 "content": "Sourdough loaves ready!"
             }),
         ));
@@ -5705,7 +6696,7 @@ mod tests {
             &rt,
             serde_json::json!({
                 "command": "join_or_leave_chat_group",
-                "group_id": "group-solar",
+                "group_id": solar_id,
                 "join": false
             }),
         ));
@@ -5714,11 +6705,11 @@ mod tests {
         {
             let mut st = rt.townsquare_chat.lock().unwrap();
             st.group_messages
-                .entry("group-bakers".to_string())
+                .entry(bakers_id.clone())
                 .or_default()
                 .push(GroupChatMessageDto {
                     id: "c".repeat(64),
-                    group_id: "group-bakers".to_string(),
+                    group_id: bakers_id.clone(),
                     sender_pubkey: peer_c.clone(),
                     content: "Save two loaves for me please! ".repeat(4),
                     created_at_unix: skewed_future_ts,
@@ -5727,13 +6718,13 @@ mod tests {
                     event: serde_json::from_value(nip29_msg["event"].clone()).unwrap(),
                     gift_wraps: Vec::new(),
                 });
-            // Message in unjoined group-solar MUST NOT inflate unread counts!
+            // Message in unjoined solar group MUST NOT inflate unread counts!
             st.group_messages
-                .entry("group-solar".to_string())
+                .entry(solar_id.clone())
                 .or_default()
                 .push(GroupChatMessageDto {
                     id: "e".repeat(64),
-                    group_id: "group-solar".to_string(),
+                    group_id: solar_id.clone(),
                     sender_pubkey: peer_c.clone(),
                     content: "Unjoined solar chat".to_string(),
                     created_at_unix: clock.now_unix(),
@@ -5766,25 +6757,25 @@ mod tests {
             serde_json::json!({ "command": "load_chat_groups" }),
         ));
         assert_eq!(loaded["total_unread"], 2);
-        assert_eq!(loaded["unread_counts"]["group-bakers"], 1);
-        assert!(loaded["unread_counts"].get("group-solar").is_none());
+        assert_eq!(loaded["unread_counts"][&bakers_id], 1);
+        assert!(loaded["unread_counts"].get(&solar_id).is_none());
         assert_eq!(loaded["unread_counts"][&peer_a], 1);
         let bakers_dto = loaded["groups"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|g| g["id"] == "group-bakers")
+            .find(|g| g["id"] == bakers_id)
             .unwrap();
         let preview = bakers_dto["last_message_preview"].as_str().unwrap();
         assert!(preview.chars().count() <= MAX_PREVIEW_CHARS);
         assert!(preview.ends_with('…'));
 
-        // Future-skewed message in group-bakers clears immediately via MarkChatRead!
+        // Future-skewed message in bakers group clears immediately via MarkChatRead!
         let after_read_group = expect_ok_json(dispatch_json(
             &rt,
             serde_json::json!({
                 "command": "mark_chat_read",
-                "thread_id": "group-bakers"
+                "thread_id": bakers_id
             }),
         ));
         assert_eq!(after_read_group["total_unread"], 1);
@@ -5805,7 +6796,7 @@ mod tests {
                 &rt,
                 serde_json::json!({
                     "command": "archive_chat_group",
-                    "group_id": "group-bakers",
+                    "group_id": bakers_id,
                     "reason": "Tourist cannot archive"
                 }),
             ),
@@ -5828,7 +6819,7 @@ mod tests {
             &rt,
             serde_json::json!({
                 "command": "archive_chat_group",
-                "group_id": "group-bakers",
+                "group_id": bakers_id,
                 "reason": "Spam cleanup by Steward"
             }),
         ));
@@ -5838,7 +6829,7 @@ mod tests {
                 &rt,
                 serde_json::json!({
                     "command": "send_group_chat_message",
-                    "group_id": "group-bakers",
+                    "group_id": bakers_id,
                     "content": "Cannot post after archive"
                 }),
             ),
@@ -5852,7 +6843,7 @@ mod tests {
                 &rt,
                 serde_json::json!({
                     "command": "load_group_chat_messages",
-                    "group_id": "group-solar"
+                    "group_id": solar_id
                 }),
             ),
             ErrorCode::RelayChannelAclDenied,

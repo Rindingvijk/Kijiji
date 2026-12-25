@@ -767,14 +767,17 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 name = "core-custody"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bech32",
  "bip39",
+ "chacha20 0.9.1",
  "chacha20poly1305",
  "core-custody",
  "core-ports",
  "core-protocol-engine",
  "core-types",
  "hex",
+ "hkdf",
  "hmac",
  "k256",
  "scrypt",
@@ -1124,6 +1127,7 @@ dependencies = [
  "ff",
  "generic-array",
  "group",
+ "hkdf",
  "pkcs8",
  "rand_core 0.6.4",
  "sec1",

@@ -527,26 +527,31 @@ impl LiveNetworkTransport for LoopbackLiveTransport {
 
             let addr = self.lookup_ws(&host, trace_id)?;
             let ws_url = format!("ws://{addr}/ws");
+            let authed_pk_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let authed_pk_cap = Arc::clone(&authed_pk_slot);
             let mut client = CommunityRelayClient::connect_and_authenticate_loopback_with_signer(
                 &ws_url,
                 &wss,
-                move |c, d, ch| sign_nip42(c, d, ch),
+                move |c, d, ch| {
+                    let ev = sign_nip42(c, d, ch)?;
+                    if let Ok(mut g) = authed_pk_cap.lock() {
+                        *g = Some(ev.pubkey.clone());
+                    }
+                    Ok(ev)
+                },
                 IO_TIMEOUT,
                 trace_id,
             )
             .await?;
-            let mut filter = serde_json::Map::new();
-            filter.insert(
-                "kinds".to_string(),
-                serde_json::json!(COMMUNITY_SYNC_KINDS),
-            );
-            filter.insert("limit".to_string(), serde_json::json!(200));
-            if let Some(since) = since_unix {
-                filter.insert("since".to_string(), serde_json::json!(since));
-            }
-            let res = client
-                .fetch_events_until_eose("sub-m22", Value::Object(filter), IO_TIMEOUT, trace_id)
-                .await;
+            let authed_pk = authed_pk_slot.lock().ok().and_then(|g| g.clone());
+            let res = app_runtime::network::fetch_community_relay_two_stage(
+                &mut client,
+                since_unix,
+                authed_pk.as_deref(),
+                IO_TIMEOUT,
+                trace_id,
+            )
+            .await;
             client.close().await;
             match res {
                 Ok(events) => Ok(RelaySyncBatchResult {
@@ -4770,10 +4775,10 @@ async fn opt_in_live_smoke_drill_env_driven() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c1_and_c5_cold_restart_hydrates_historical_events_with_since_none_and_includes_all_community_kinds() {
-    // C5: Verify canonical community sync kinds list contains all 15 required kinds!
+    // C5: Verify canonical community sync kinds list contains all 16 required kinds (including kind:3 follows)!
     assert_eq!(
         COMMUNITY_SYNC_KINDS,
-        &[0, 1, 5, 6, 7, 9, 1059, 9735, 30004, 30023, 30078, 30402, 31922, 31923, 31925]
+        &[0, 1, 3, 5, 6, 7, 9, 1059, 9735, 30004, 30023, 30078, 30402, 31922, 31923, 31925]
     );
 
     let clock = Arc::new(VirtualClock::new(1_701_200_000));
@@ -4959,11 +4964,18 @@ async fn c1_and_c5_cold_restart_hydrates_historical_events_with_since_none_and_i
             ),
             RuntimeCommandResponse::Ok { .. }
         ));
-        // Persisted cursors & joined community survived cold restart, while volatile RAM feeds start empty
+        // Persisted cursors, joined community, AND offline synced_local_events_v1 survived cold restart,
+        // while PublicInternational starts empty and `hydrated_relays_this_session` stays fresh so
+        // the first online sync STILL passes `since == None`!
         assert_eq!(rt2.query_profile_state().active_community.relay_url, comm_wss);
         assert!(rt2.query_sync_cursors().contains_key(comm_wss));
         assert!(rt2.query_sync_cursors().contains_key(public_relay_url));
-        assert!(rt2.query_townsquare_feed(RelayScope::LocalCommunity).is_empty());
+        assert!(
+            rt2.query_townsquare_feed(RelayScope::LocalCommunity)
+                .iter()
+                .any(|e| e.id == comm_post_id),
+            "offline encrypted synced_local_events_v1 MUST immediately hydrate LocalCommunity feed on cold restart!"
+        );
         assert!(rt2.query_townsquare_feed(RelayScope::PublicInternational).is_empty());
 
         let _ = transport.take_observed_comm_since();
@@ -5016,4 +5028,174 @@ async fn c1_and_c5_cold_restart_hydrates_historical_events_with_since_none_and_i
 
     relay_srv.abort();
     pub_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sprint_b2_nip59_past_jitter_incremental_sync_delivers_dm_across_relay_server() {
+    let clock = Arc::new(VirtualClock::new(1_701_500_000));
+    let rng_alice = Arc::new(SeededDeterministicRng::new(22_951));
+    let rng_bob = Arc::new(SeededDeterministicRng::new(22_952));
+    let rng_relay = Arc::new(SeededDeterministicRng::new(22_953));
+
+    let owner = SeparatedKeyVault::generate_new(rng_relay.as_ref(), "111111", "t-gw-own").unwrap();
+    let comm_wss = "wss://relay.gwhub.org";
+    let cfg = build_test_relay_cfg(
+        "kijiji-gw",
+        comm_wss,
+        "https://media.gwhub.org",
+        owner.nostr_pubkey_hex64(),
+        "NIP-59 Past-Jitter Hub",
+    );
+    let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+    let relay_state = RelayAppState::try_new(pool, cfg, clock.clone(), rng_relay.clone(), "t-gw-boot")
+        .await
+        .unwrap();
+
+    let app = build_router(relay_state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = listener.local_addr().unwrap();
+    let relay_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let transport = Arc::new(LoopbackLiveTransport::new());
+    transport.bind_http_host("relay.gwhub.org", relay_addr);
+    transport.bind_ws_host("relay.gwhub.org", relay_addr);
+
+    let (alice, alice_pk, bob, bob_pk) = run_outside_tokio({
+        let clock = clock.clone();
+        let rng_alice = rng_alice.clone();
+        let rng_bob = rng_bob.clone();
+        let transport = transport.clone();
+        move || {
+            let alice = AppRuntime::new_with_entropy(false, clock.clone(), rng_alice.clone())
+                .with_network_transport(transport.clone());
+            let alice_pk = alice
+                .provision_native_account(rng_alice.as_ref(), "123456", "t-gw-a")
+                .unwrap();
+            let bob = AppRuntime::new_with_entropy(false, clock, rng_bob.clone())
+                .with_network_transport(transport);
+            let bob_pk = bob
+                .provision_native_account(rng_bob.as_ref(), "654321", "t-gw-b")
+                .unwrap();
+            (alice, alice_pk, bob, bob_pk)
+        }
+    });
+
+    relay_state
+        .upsert_member(&alice_pk, &[CommunityRole::Neighbor], &[], false, "t-gw-adm-a")
+        .await
+        .unwrap();
+    relay_state
+        .upsert_member(&bob_pk, &[CommunityRole::Neighbor], &[], false, "t-gw-adm-b")
+        .await
+        .unwrap();
+
+    run_outside_tokio(move || {
+        for (rt, tag) in [(&alice, "a"), (&bob, "b")] {
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::JoinCommunityLive {
+                        relay_url: comm_wss.to_string(),
+                        invite_code: None,
+                        expected_blossom_url: None,
+                    },
+                    &format!("t-gw-join-{tag}")
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+        }
+
+        // Alice publishes one baseline Townsquare note so Bob's first sync advances `sync_cursors_v1` to `now`!
+        assert!(matches!(
+            alice.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "publish_townsquare_post",
+                    "scope": "local_community",
+                    "channel_h": "general",
+                    "content": "Baseline community post before DM"
+                }))
+                .unwrap(),
+                "t-gw-alice-note"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            alice.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: false,
+                    flush_outbox_first: true,
+                },
+                "t-gw-alice-note-flush"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // Bob runs an initial sync so his `sync_cursors_v1` advances to `now` (and `hydrated_relays_this_session` is marked)!
+        assert!(matches!(
+            bob.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: false,
+                    flush_outbox_first: false,
+                },
+                "t-gw-bob-s1"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(bob.query_sync_cursors().get(comm_wss).copied().is_some());
+        let _ = transport.take_observed_comm_since();
+
+        // Alice sends a real NIP-44 v2 / NIP-59 DM to Bob (outer kind:1059 `created_at` is randomized up to 48h in the past!)
+        assert!(matches!(
+            alice.execute_command(
+                RuntimeCommand::SendPrivateDm {
+                    recipient_pubkey: bob_pk.clone(),
+                    content: "Meet at Kilifi pier at 5pm!".to_string(),
+                    protocol: "nip17".to_string(),
+                },
+                "t-gw-dm"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        // Flush Alice's outbox (2 wraps: Bob + self-copy) to real `relay-server`!
+        assert!(matches!(
+            alice.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: false,
+                    flush_outbox_first: true,
+                },
+                "t-gw-alice-flush"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let _ = transport.take_observed_comm_since();
+
+        // Bob runs an INCREMENTAL sync (`since == Some(cursor)`): the dedicated NIP-59 lookback filter
+        // (`since - 173_400`, `#p: [bob_pk]`) MUST pull Alice's past-jittered kind:1059 wrap and decrypt it!
+        assert!(matches!(
+            bob.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: false,
+                    flush_outbox_first: false,
+                },
+                "t-gw-bob-s2"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let bob_since = transport.take_observed_comm_since();
+        assert_eq!(bob_since.len(), 1);
+        assert!(
+            bob_since[0].1.is_some(),
+            "Bob's second sync MUST be incremental (since == Some(cursor))"
+        );
+
+        let bob_dms = bob.query_private_dms();
+        assert_eq!(bob_dms.len(), 1);
+        assert_eq!(bob_dms[0].sender_pubkey, alice_pk);
+        assert_eq!(bob_dms[0].peer_pubkey, alice_pk);
+        assert!(!bob_dms[0].is_outgoing);
+        assert_eq!(bob_dms[0].content, "Meet at Kilifi pier at 5pm!");
+    });
+
+    relay_srv.abort();
 }

@@ -8,7 +8,7 @@
 //!
 //! Enforces `SEC-M22-05`, `SEC-M22-SPEC-05`, and `NEG-01`:
 //! - Hard cap `MAX_OUTBOX_EVENTS = 128` (`ErrorCode::RelayRateLimited`).
-//! - Idempotent dedup by `event.id`.
+//! - Idempotent dedup by `(event.id, origin_scope, origin_relay_url)`.
 //! - Strict publishable kind allowlist (unconditionally bans `22242`, `27235`, `24242`, `4`, and all secret/auth kinds).
 //! - Pre-flush re-verification of `origin_scope == target_scope`, `origin_relay_url == target_relay_url`,
 //!   `validate_outbound_scope`, `PublicRelayGuard`, Zero-GPS, and BIP-340 signature.
@@ -56,6 +56,7 @@ pub const fn is_allowed_sync_or_outbox_kind(scope: RelayScope, kind: u16) -> boo
         RelayScope::LocalCommunity => matches!(
             kind,
             0 | 1
+                | 3
                 | 5
                 | 6
                 | 7
@@ -488,7 +489,7 @@ impl OutboxStore {
     /// Enqueues a signed publishable event partitioned by `(origin_scope, origin_relay_url)`:
     /// - Rejects `kind:4` (`RelayNip04Forbidden`), auth kinds `22242`/`27235`/`24242` and non-allowlisted kinds (`RelayKindUnsupported`).
     /// - Enforces scope firewall, Zero-GPS, and BIP-340 Schnorr signature.
-    /// - Deduplicates idempotently by `event.id` (`Ok(false)` when already queued).
+    /// - Deduplicates idempotently by `(event.id, origin_scope, origin_relay_url)` (`Ok(false)` when already queued).
     /// - Enforces hard cap `MAX_OUTBOX_EVENTS = 128` (`ErrorCode::RelayRateLimited`).
     pub fn enqueue(
         &mut self,
@@ -504,7 +505,11 @@ impl OutboxStore {
             trace_id,
         )?;
 
-        if self.entries.iter().any(|e| e.event.id == entry.event.id) {
+        if self.entries.iter().any(|e| {
+            e.event.id == entry.event.id
+                && e.origin_scope == entry.origin_scope
+                && e.origin_relay_url == entry.origin_relay_url
+        }) {
             return Ok(false);
         }
         if self.entries.len() >= MAX_OUTBOX_EVENTS {
@@ -575,6 +580,22 @@ impl OutboxStore {
     /// Removes a flushed or rejected event from RAM outbox by `event_id` (zeroizing its memory).
     pub fn remove_by_event_id(&mut self, event_id: &str) -> bool {
         if let Some(pos) = self.entries.iter().position(|e| e.event.id == event_id) {
+            let mut removed = self.entries.remove(pos);
+            removed.zeroize_fields();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes a flushed or rejected event from RAM outbox matching BOTH `event_id` and `origin_relay_url`
+    /// so multi-relay International fan-out (`M2`) removes only the specific relay entry flushed.
+    pub fn remove_by_event_id_and_relay(&mut self, event_id: &str, origin_relay_url: &str) -> bool {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.event.id == event_id && e.origin_relay_url == origin_relay_url)
+        {
             let mut removed = self.entries.remove(pos);
             removed.zeroize_fields();
             true
@@ -725,6 +746,11 @@ mod tests {
         assert!(!is_allowed_sync_or_outbox_kind(
             RelayScope::PublicInternational,
             30078
+        ));
+        assert!(is_allowed_sync_or_outbox_kind(RelayScope::LocalCommunity, 3));
+        assert!(!is_allowed_sync_or_outbox_kind(
+            RelayScope::PublicInternational,
+            3
         ));
     }
 

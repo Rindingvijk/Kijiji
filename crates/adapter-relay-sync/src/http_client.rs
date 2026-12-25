@@ -27,7 +27,7 @@ use core_types::{
     CircularEconomyNip11V1, CommunityRole, DomainError, ErrorCode, MediaClass,
     DEFAULT_MARKET_P2P_EXPIRY_DAYS, MARKET_LISTING_MAX_CUSTOM_CATEGORIES, MEDIA_IMAGE_MAX_BYTES,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr};
@@ -47,6 +47,10 @@ const MODULE_BOUNDARY: &str = "adapter-relay-sync::http_client";
 pub const NIP11_MAX_BODY_BYTES: usize = 64 * 1024;
 /// Maximum HTTP response body size for admission redeem / Blossom upload JSON responses (`16 KiB`).
 pub const JSON_API_MAX_BODY_BYTES: usize = 16 * 1024;
+/// Maximum HTTP response body size for `GET /api/v1/map/merchants` (`512 KiB`, `ADR-0007`).
+pub const MAP_MERCHANTS_MAX_BODY_BYTES: usize = 512 * 1024;
+/// Maximum merchant pins accepted in a single `GET /api/v1/map/merchants` response (`ADR-0007`).
+pub const MAP_MERCHANTS_MAX_PINS: usize = 600;
 /// Maximum HTTP/1.1 response header block byte ceiling (`16 KiB`).
 pub const HTTP_MAX_HEADER_BUF_BYTES: usize = 16 * 1024;
 /// Maximum permitted HTTP response header count (`<= 64`).
@@ -61,6 +65,8 @@ const MAX_OUTBOUND_HEADER_VALUE_BYTES: usize = 16 * 1024;
 pub const NIP11_TIMEOUT: Duration = Duration::from_secs(5);
 /// Single end-to-end deadline for `/api/v1/admission/redeem` (`10 s`).
 pub const ADMISSION_REDEEM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Single end-to-end deadline for `GET /api/v1/map/merchants` (`10 s`, `ADR-0007`).
+pub const MAP_MERCHANTS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for Blossom upload/download (`30 s`, `SEC-M22-04`).
 pub const BLOSSOM_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -113,6 +119,74 @@ pub struct BlossomFetchWireResult {
     pub sha256: String,
     pub mime: String,
     pub bytes: Vec<u8>,
+}
+
+/// Strictly typed community map bounding box matching `services/relay-server/src/map_tiles.rs::MapBoundingBoxDto`
+/// (`ADR-0007` §§4.2, 4.4, `SEC-ADR07-01`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapBoundingBoxWire {
+    pub min_lat: f64,
+    pub min_lon: f64,
+    pub max_lat: f64,
+    pub max_lon: f64,
+    pub center_lat: f64,
+    pub center_lon: f64,
+    pub min_zoom: u8,
+    pub max_zoom: u8,
+}
+
+impl MapBoundingBoxWire {
+    #[must_use]
+    pub const fn south_lat(&self) -> f64 {
+        self.min_lat
+    }
+
+    #[must_use]
+    pub const fn west_lon(&self) -> f64 {
+        self.min_lon
+    }
+
+    #[must_use]
+    pub const fn north_lat(&self) -> f64 {
+        self.max_lat
+    }
+
+    #[must_use]
+    pub const fn east_lon(&self) -> f64 {
+        self.max_lon
+    }
+}
+
+/// Strictly typed merchant map pin matching `services/relay-server/src/map_merchants.rs::MapMerchantPinDto`
+/// (`ADR-0007` §§4.3, 4.4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapMerchantPinWire {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub landmark_label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub source: String,
+    pub verified_by_community: bool,
+    #[serde(default)]
+    pub merchant_pubkey: Option<String>,
+    #[serde(default)]
+    pub osm_node_id: Option<i64>,
+    pub updated_at_unix: i64,
+}
+
+/// Strictly typed `GET /api/v1/map/merchants` wire response (`ADR-0007` `SEC-ADR07-01`).
+/// Deliberately OMITS `tile_url_template`; `#[serde(deny_unknown_fields)]` rejects any server
+/// attempting to inject a tile URL template!
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapMerchantsWireResponse {
+    pub tile_proxy_enabled: bool,
+    pub bbox: Option<MapBoundingBoxWire>,
+    pub merchants: Vec<MapMerchantPinWire>,
 }
 
 #[derive(Deserialize)]
@@ -740,6 +814,145 @@ pub fn verify_blossom_fetch_http_response(
     }
 }
 
+/// Maps HTTP status & strictly validates `GET /api/v1/map/merchants` payload (`ADR-0007`, `SEC-ADR07-01`):
+/// - Rejects `3xx` redirects fail-closed (`max_redirects = 0`).
+/// - Rejects empty or `> 512 KiB` bodies, unknown fields (including any injected `tile_url_template`),
+///   `merchants.len() > 600`, non-finite / out-of-range WGS-84 coordinates, invalid bbox bounds,
+///   unknown `source` discriminators, `btcmap_regional` claiming `verified_by_community = true`,
+///   and non-canonical `merchant_pubkey`.
+/// - Maps `401` -> `RelayAuthChallengeFailed`, `403` -> `RelayMembershipDenied`, `429` -> `RelayRateLimited`.
+pub fn parse_map_merchants_http_response(
+    status: u16,
+    body: &[u8],
+    trace_id: &str,
+) -> Result<MapMerchantsWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 => {
+            if body.is_empty() || body.len() > MAP_MERCHANTS_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("map merchants response empty or exceeded 512 KiB cap"));
+            }
+            let parsed: MapMerchantsWireResponse = serde_json::from_slice(body).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("map merchants response failed strict ADR-0007 schema validation")
+            })?;
+            if parsed.merchants.len() > MAP_MERCHANTS_MAX_PINS {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("map merchants response exceeded 600-pin cap"));
+            }
+            if let Some(ref bbox) = parsed.bbox {
+                let valid_bbox = bbox.min_lat.is_finite()
+                    && bbox.max_lat.is_finite()
+                    && bbox.center_lat.is_finite()
+                    && bbox.min_lon.is_finite()
+                    && bbox.max_lon.is_finite()
+                    && bbox.center_lon.is_finite()
+                    && (-90.0..=90.0).contains(&bbox.min_lat)
+                    && (-90.0..=90.0).contains(&bbox.max_lat)
+                    && (-90.0..=90.0).contains(&bbox.center_lat)
+                    && (-180.0..=180.0).contains(&bbox.min_lon)
+                    && (-180.0..=180.0).contains(&bbox.max_lon)
+                    && (-180.0..=180.0).contains(&bbox.center_lon)
+                    && bbox.min_lat < bbox.max_lat
+                    && bbox.min_lon < bbox.max_lon
+                    && bbox.min_zoom <= bbox.max_zoom;
+                if !valid_bbox {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("map merchants bbox coordinates or zoom bounds are invalid"));
+                }
+            }
+            for pin in &parsed.merchants {
+                if pin.id.trim().is_empty()
+                    || !pin.lat.is_finite()
+                    || !pin.lon.is_finite()
+                    || !(-90.0..=90.0).contains(&pin.lat)
+                    || !(-180.0..=180.0).contains(&pin.lon)
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("map merchant pin has empty id or invalid WGS-84 coordinates"));
+                }
+                if !matches!(pin.source.as_str(), "community_verified" | "btcmap_regional") {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("map merchant pin has unrecognized source discriminator"));
+                }
+                if pin.source == "btcmap_regional" && pin.verified_by_community {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("external BTCMap pin cannot claim verified_by_community=true"));
+                }
+                if let Some(ref pk) = pin.merchant_pubkey {
+                    if !is_canonical_hex64(pk) {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayFailClosedMisconfigured,
+                            MODULE_BOUNDARY,
+                            trace_id,
+                        )
+                        .with_detail("map merchant pin has non-canonical merchant_pubkey"));
+                    }
+                }
+            }
+            Ok(parsed)
+        }
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("map merchants NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            ErrorCode::RelayMembershipDenied,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("map merchants access denied (membership or tourist standing required)")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("map merchants endpoint rate-limited")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("map merchants endpoint returned unexpected HTTP status"),
+        ),
+    }
+}
+
 fn extract_server_error_code(body: &[u8]) -> Option<ErrorCode> {
     let val: Value = serde_json::from_slice(body).ok()?;
     let code_str = val.get("error")?.as_str()?;
@@ -1217,6 +1430,104 @@ impl PinnedRelayHttpsClient {
         }
     }
 
+    /// Fetches authenticated merchant map pins & bounding box via `GET https://<relay_host>/api/v1/map/merchants`
+    /// with NIP-98 `X-Nostr-Auth` (`kind:27235` JSON bound to `GET https://<relay_host>/api/v1/map/merchants`)
+    /// (`ADR-0007` §§4.4, 7, `SEC-ADR07-01`).
+    pub async fn fetch_map_merchants(
+        &self,
+        relay_wss_url: &str,
+        nip98_auth_header: &str,
+        trace_id: &str,
+    ) -> Result<MapMerchantsWireResponse, DomainError> {
+        let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+        validate_http_header_value_strict(
+            nip98_auth_header,
+            ErrorCode::RelayAuthChallengeFailed,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = host;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.fetch_map_merchants_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    nip98_auth_header,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(MAP_MERCHANTS_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("map merchants HTTPS fetch exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline SSRF / DNS-rebind tests
+    /// against `GET /api/v1/map/merchants`.
+    pub async fn fetch_map_merchants_with_resolved_ips(
+        &self,
+        relay_wss_url: &str,
+        resolved_ips: &[IpAddr],
+        nip98_auth_header: &str,
+        trace_id: &str,
+    ) -> Result<MapMerchantsWireResponse, DomainError> {
+        let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+        validate_http_header_value_strict(
+            nip98_auth_header,
+            ErrorCode::RelayAuthChallengeFailed,
+            trace_id,
+        )?;
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = pinned_addr;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                MAP_MERCHANTS_TIMEOUT,
+                self.fetch_map_merchants_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    nip98_auth_header,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("map merchants HTTPS fetch exceeded 10s deadline")
+            })?
+        }
+    }
+
     #[cfg(feature = "live-relay-tls")]
     async fn connect_tls_pinned(
         &self,
@@ -1433,6 +1744,48 @@ impl PinnedRelayHttpsClient {
         )
         .await?;
         verify_blossom_fetch_http_response(resp.status, resp.body, sha256, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn fetch_map_merchants_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        nip98_auth_header: &str,
+        trace_id: &str,
+    ) -> Result<MapMerchantsWireResponse, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "GET",
+            host,
+            "/api/v1/map/merchants",
+            &[
+                ("Accept", "application/json"),
+                ("X-Nostr-Auth", nip98_auth_header),
+            ],
+            &[],
+            MAP_MERCHANTS_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if resp.status == 200 {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("map merchants 200 OK Content-Type must be application/json"));
+            }
+        }
+        parse_map_merchants_http_response(resp.status, &resp.body, trace_id)
     }
 }
 
@@ -2193,6 +2546,249 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn map_merchants_ssrf_and_sec_adr07_01_wire_validation_fail_closed() {
+        let client = PinnedRelayHttpsClient::new().unwrap();
+        let valid_auth = r#"{"id":"abc","kind":27235}"#;
+
+        // 1. Pre-dial URL & SSRF / DNS-rebind IP pinning fail closed offline
+        for bad_url in [
+            "http://relay.map.example",
+            "https://relay.map.example:8443",
+            "https://127.0.0.1",
+            "https://169.254.169.254",
+            "https://relay.localhost",
+            "https://relay.onion",
+            "https://user@relay.map.example",
+            "https://relay.map.example/api/v1/map/merchants",
+        ] {
+            let err = client
+                .fetch_map_merchants_with_resolved_ips(
+                    bad_url,
+                    &["93.184.216.34".parse().unwrap()],
+                    valid_auth,
+                    "t-map-url",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::RelayFailClosedMisconfigured,
+                "expected SSRF reject for {bad_url}"
+            );
+        }
+
+        // CRLF injection in auth header fails closed
+        let err_hdr = client
+            .fetch_map_merchants_with_resolved_ips(
+                "wss://relay.map.example",
+                &["93.184.216.34".parse().unwrap()],
+                "abc\r\nX-Injected: 1",
+                "t-map-crlf",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_hdr.code, ErrorCode::RelayAuthChallengeFailed);
+
+        // Private/loopback/metadata/ULA/mixed/empty DNS RRsets fail closed
+        for bad_ip_set in [
+            vec!["127.0.0.1".parse::<IpAddr>().unwrap()],
+            vec!["169.254.169.254".parse::<IpAddr>().unwrap()],
+            vec!["10.0.0.5".parse::<IpAddr>().unwrap()],
+            vec!["fc00::1".parse::<IpAddr>().unwrap()],
+            vec![
+                "93.184.216.34".parse::<IpAddr>().unwrap(),
+                "192.168.1.1".parse::<IpAddr>().unwrap(),
+            ],
+            vec![],
+        ] {
+            let err = client
+                .fetch_map_merchants_with_resolved_ips(
+                    "wss://relay.map.example",
+                    &bad_ip_set,
+                    valid_auth,
+                    "t-map-rebind",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RelayFailClosedMisconfigured);
+        }
+
+        // 2. Valid ADR-0007 payload parses cleanly
+        let pk_hex = "a".repeat(64);
+        let valid_json = serde_json::json!({
+            "tile_proxy_enabled": true,
+            "bbox": {
+                "min_lat": -1.35,
+                "min_lon": 36.75,
+                "max_lat": -1.25,
+                "max_lon": 36.85,
+                "center_lat": -1.30,
+                "center_lon": 36.80,
+                "min_zoom": 10,
+                "max_zoom": 17
+            },
+            "merchants": [
+                {
+                    "id": format!("verified:{pk_hex}"),
+                    "name": "Mama Amina Groceries",
+                    "category": "grocery",
+                    "landmark_label": "Near Market Gate",
+                    "lat": -1.2921,
+                    "lon": 36.8219,
+                    "source": "community_verified",
+                    "verified_by_community": true,
+                    "merchant_pubkey": pk_hex,
+                    "updated_at_unix": 1700800000
+                },
+                {
+                    "id": "btcmap:node-99",
+                    "name": "Solar Cafe",
+                    "category": "cafe",
+                    "landmark_label": "BTCMap · External listing",
+                    "lat": -1.3010,
+                    "lon": 36.8100,
+                    "source": "btcmap_regional",
+                    "verified_by_community": false,
+                    "osm_node_id": 99001,
+                    "updated_at_unix": 1700800000
+                }
+            ]
+        });
+        let parsed = parse_map_merchants_http_response(
+            200,
+            serde_json::to_vec(&valid_json).unwrap().as_slice(),
+            "t-map-ok",
+        )
+        .unwrap();
+        assert!(parsed.tile_proxy_enabled);
+        let bbox = parsed.bbox.as_ref().unwrap();
+        assert_eq!(bbox.south_lat(), -1.35);
+        assert_eq!(bbox.west_lon(), 36.75);
+        assert_eq!(bbox.north_lat(), -1.25);
+        assert_eq!(bbox.east_lon(), 36.85);
+        assert_eq!(parsed.merchants.len(), 2);
+
+        // 3. SEC-ADR07-01: Injected `tile_url_template` MUST be rejected fail-closed!
+        let injected_template = serde_json::json!({
+            "tile_proxy_enabled": true,
+            "tile_url_template": "https://evil.tracker.example/{z}/{x}/{y}.png",
+            "bbox": null,
+            "merchants": []
+        });
+        assert_eq!(
+            parse_map_merchants_http_response(
+                200,
+                serde_json::to_vec(&injected_template).unwrap().as_slice(),
+                "t-sec-adr07-01",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // 4. Invalid coordinates, >600 pins, spoofed verified BTCMap pin, invalid bbox fail closed
+        let bad_lat = serde_json::json!({
+            "tile_proxy_enabled": false,
+            "bbox": null,
+            "merchants": [{
+                "id": "m1",
+                "name": "Bad Lat",
+                "category": "merchant",
+                "landmark_label": "Nowhere",
+                "lat": 95.0,
+                "lon": 36.8,
+                "source": "community_verified",
+                "verified_by_community": true,
+                "updated_at_unix": 1700800000
+            }]
+        });
+        assert_eq!(
+            parse_map_merchants_http_response(200, &serde_json::to_vec(&bad_lat).unwrap(), "t-lat")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        let spoofed_btcmap = serde_json::json!({
+            "tile_proxy_enabled": false,
+            "bbox": null,
+            "merchants": [{
+                "id": "btcmap:1",
+                "name": "Fake Verified",
+                "category": "merchant",
+                "landmark_label": "External",
+                "lat": -1.3,
+                "lon": 36.8,
+                "source": "btcmap_regional",
+                "verified_by_community": true,
+                "updated_at_unix": 1700800000
+            }]
+        });
+        assert_eq!(
+            parse_map_merchants_http_response(
+                200,
+                &serde_json::to_vec(&spoofed_btcmap).unwrap(),
+                "t-spoof",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        let too_many_pins = MapMerchantsWireResponse {
+            tile_proxy_enabled: false,
+            bbox: None,
+            merchants: (0..=MAP_MERCHANTS_MAX_PINS)
+                .map(|i| MapMerchantPinWire {
+                    id: format!("btcmap:{i}"),
+                    name: "Shop".to_string(),
+                    category: "merchant".to_string(),
+                    landmark_label: "Area".to_string(),
+                    lat: -1.3,
+                    lon: 36.8,
+                    source: "btcmap_regional".to_string(),
+                    verified_by_community: false,
+                    merchant_pubkey: None,
+                    osm_node_id: None,
+                    updated_at_unix: 1_700_800_000,
+                })
+                .collect(),
+        };
+        assert_eq!(
+            parse_map_merchants_http_response(
+                200,
+                &serde_json::to_vec(&too_many_pins).unwrap(),
+                "t-cap",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // 5. HTTP error status mapping
+        assert_eq!(
+            parse_map_merchants_http_response(302, b"", "t-302").unwrap_err().code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        assert_eq!(
+            parse_map_merchants_http_response(401, b"{}", "t-401").unwrap_err().code,
+            ErrorCode::RelayAuthChallengeFailed
+        );
+        assert_eq!(
+            parse_map_merchants_http_response(403, b"{}", "t-403").unwrap_err().code,
+            ErrorCode::RelayMembershipDenied
+        );
+        assert_eq!(
+            parse_map_merchants_http_response(429, b"{}", "t-429").unwrap_err().code,
+            ErrorCode::RelayRateLimited
+        );
+        assert_eq!(
+            parse_map_merchants_http_response(503, b"{}", "t-503").unwrap_err().code,
+            ErrorCode::RelayUnreachable
+        );
+    }
+
     #[cfg(feature = "live-relay-tls")]
     mod live_tls_http_tests {
         use super::*;
@@ -2202,7 +2798,10 @@ mod tests {
         use core_protocol_engine::nip42::RelayBootConfig;
         use core_types::DirectoryCard7Fields;
         use relay_server::{
-            startup_preflight::RelayServerConfig,
+            db::BindParam,
+            map_merchants::{refresh_regional_btcmap_cache, RawBtcMapMerchantRecord},
+            map_tiles::{MapBoundingBox, RelayMapConfig, UnavailableTileUpstream},
+            startup_preflight::{RelayFeatureFlagsConfig, RelayServerConfig},
             ws_transport::{build_router, init_sqlite_pool, RelayAppState},
         };
         use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -2424,6 +3023,7 @@ mod tests {
                 lnurl_profile: None,
                 lnurl_min_sendable_msats: 1_000,
                 lnurl_max_sendable_msats: 10_000_000_000,
+                platform_lnurl_nostr_pubkey: None,
             };
 
             let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
@@ -2692,6 +3292,270 @@ mod tests {
             media_proxy.abort();
             redir_task.abort();
             big_task.abort();
+            backend_task.abort();
+        }
+
+        #[tokio::test]
+        async fn tls13_map_merchants_end_to_end_auth_pins_bbox_and_sec_adr07_01() {
+            let rng = Arc::new(SeededDeterministicRng::new(7777));
+            let clock = Arc::new(VirtualClock::new(1_700_850_000));
+            let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-map-own").unwrap();
+            let merchant =
+                SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-map-mer").unwrap();
+            let neighbor =
+                SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-map-nb").unwrap();
+            let tourist =
+                SeparatedKeyVault::generate_new(rng.as_ref(), "444444", "t-map-tr").unwrap();
+            let outsider =
+                SeparatedKeyVault::generate_new(rng.as_ref(), "555555", "t-map-out").unwrap();
+
+            let cfg = RelayServerConfig {
+                community_slug: "tls-map-community".to_string(),
+                boot: RelayBootConfig {
+                    require_relay_membership: true,
+                    nip42_enforce_read: true,
+                    nip42_enforce_write: true,
+                    reject_legacy_nip04: true,
+                    canonical_wss_url: "wss://relay.map.example".to_string(),
+                    rate_limiter_enabled: true,
+                    owner_pubkey_hex64: owner.nostr_pubkey_hex64().to_string(),
+                },
+                blossom_url: "https://media.map.example".to_string(),
+                max_connections_per_pubkey: 5,
+                events_per_minute_per_pubkey: 60,
+                pre_auth_timeout_secs: 15,
+                enforce_blossom_host_header: true,
+                allow_shop_manager_in_merchants: true,
+                directory_card: DirectoryCard7Fields {
+                    name: "Map TLS Community".to_string(),
+                    welcome_summary: "Verified map merchants over TLS 1.3.".to_string(),
+                    approx_member_count: 80,
+                    verified_merchant_count: 8,
+                    supported_languages: vec!["en".to_string()],
+                    local_currency: "KES".to_string(),
+                    public_classroom_preview_refs: vec![],
+                },
+                lnurl_profile: None,
+                lnurl_min_sendable_msats: 1_000,
+                lnurl_max_sendable_msats: 10_000_000_000,
+                platform_lnurl_nostr_pubkey: None,
+            };
+
+            // Reuse default RedactionGate via a lightweight seed state without extra crate deps
+            let seed_pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+            let seed_state = RelayAppState::try_new(
+                seed_pool,
+                cfg.clone(),
+                clock.clone(),
+                rng.clone(),
+                "t-map-seed",
+            )
+            .await
+            .unwrap();
+
+            let bbox = MapBoundingBox::from_e5(-135_000, 3_675_000, -125_000, 3_685_000, "t-bbox")
+                .unwrap();
+            let map_cfg = RelayMapConfig {
+                tile_proxy_enabled: true,
+                btcmap_sync_enabled: true,
+                bbox: Some(bbox),
+                ..RelayMapConfig::default()
+            };
+
+            let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+            let state = RelayAppState::try_new_with_ops_and_map(
+                pool,
+                cfg,
+                RelayFeatureFlagsConfig::default(),
+                None,
+                seed_state.redaction_gate.clone(),
+                clock.clone(),
+                rng.clone(),
+                map_cfg,
+                Arc::new(UnavailableTileUpstream),
+                "t-map-boot",
+            )
+            .await
+            .unwrap();
+
+            state
+                .upsert_member(
+                    merchant.nostr_pubkey_hex64(),
+                    &[CommunityRole::VerifiedMerchant],
+                    &[],
+                    false,
+                    "t-admit-mer",
+                )
+                .await
+                .unwrap();
+            state
+                .upsert_member(
+                    neighbor.nostr_pubkey_hex64(),
+                    &[CommunityRole::Neighbor],
+                    &[],
+                    false,
+                    "t-admit-nb",
+                )
+                .await
+                .unwrap();
+            state.register_active_tourist(tourist.nostr_pubkey_hex64());
+
+            // Seed 1 verified merchant storefront pin + 1 regional BTCMap pin inside bbox
+            state
+                .pool
+                .execute(
+                    "INSERT INTO verified_merchant_storefronts \
+                     (merchant_pubkey, community_slug, public_shop_lat_e5, public_shop_lon_e5, \
+                      landmark_label, shop_name, shop_category, publish_public_pin, osm_node_id, \
+                      osm_sync_consent, updated_at_unix) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, NULL, 0, ?8)",
+                    &[
+                        BindParam::Text(merchant.nostr_pubkey_hex64()),
+                        BindParam::Text("tls-map-community"),
+                        BindParam::I32(-129_210),
+                        BindParam::I32(3_682_190),
+                        BindParam::Text("West Market Stall 4"),
+                        BindParam::Text("Amina Coffee"),
+                        BindParam::Text("cafe"),
+                        BindParam::I64(clock.now_unix()),
+                    ],
+                )
+                .await
+                .unwrap();
+
+            let cached = refresh_regional_btcmap_cache(
+                &state.pool,
+                &[RawBtcMapMerchantRecord {
+                    btcmap_id: "node-42".to_string(),
+                    name: "Regional Hardware".to_string(),
+                    category: "hardware".to_string(),
+                    lat: -1.3010,
+                    lon: 36.8100,
+                    osm_node_id: Some(420_001),
+                }],
+                bbox,
+                clock.now_unix(),
+                "t-btcmap",
+            )
+            .await
+            .unwrap();
+            assert_eq!(cached, 1);
+
+            let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend_addr = backend_listener.local_addr().unwrap();
+            let app = build_router(state.clone());
+            let backend_task = tokio::spawn(async move {
+                let _ = axum::serve(backend_listener, app).await;
+            });
+
+            let (roots, acc) = make_ephemeral_pki("relay.map.example", 0x91, 0x92);
+            let (tls_addr, proxy_task) = spawn_tls_proxy(acc, backend_addr).await;
+            let client = PinnedRelayHttpsClient::with_root_store(roots).unwrap();
+
+            let sign_map_get = |vault: &SeparatedKeyVault, ts: i64| -> String {
+                let ev = vault
+                    .sign_nostr_event(
+                        ts,
+                        27235,
+                        vec![
+                            vec!["method".to_string(), "GET".to_string()],
+                            vec![
+                                "u".to_string(),
+                                "https://relay.map.example/api/v1/map/merchants".to_string(),
+                            ],
+                        ],
+                        String::new(),
+                        "t-map-auth",
+                    )
+                    .unwrap();
+                serde_json::to_string(&ev).unwrap()
+            };
+
+            // 1. Authenticated Neighbor receives tile_proxy_enabled=true, bbox, and both pins
+            let nb_auth = sign_map_get(&neighbor, clock.now_unix());
+            let res = client
+                .fetch_map_merchants_pinned_addr(tls_addr, "relay.map.example", &nb_auth, "t-nb-get")
+                .await
+                .unwrap();
+            assert!(res.tile_proxy_enabled);
+            let got_bbox = res.bbox.as_ref().unwrap();
+            assert!((got_bbox.south_lat() - (-1.35)).abs() < 1e-6);
+            assert!((got_bbox.west_lon() - 36.75).abs() < 1e-6);
+            assert!((got_bbox.north_lat() - (-1.25)).abs() < 1e-6);
+            assert!((got_bbox.east_lon() - 36.85).abs() < 1e-6);
+            assert_eq!(res.merchants.len(), 2);
+            assert!(res.merchants.iter().any(|m| {
+                m.name == "Amina Coffee"
+                    && m.source == "community_verified"
+                    && m.verified_by_community
+                    && m.merchant_pubkey.as_deref() == Some(merchant.nostr_pubkey_hex64())
+            }));
+            assert!(res.merchants.iter().any(|m| {
+                m.name == "Regional Hardware"
+                    && m.source == "btcmap_regional"
+                    && !m.verified_by_community
+                    && m.osm_node_id == Some(420_001)
+            }));
+
+            // 2. Active Tourist also succeeds over live TLS 1.3
+            clock.advance_seconds(1);
+            let tr_auth = sign_map_get(&tourist, clock.now_unix());
+            let tr_res = client
+                .fetch_map_merchants_pinned_addr(tls_addr, "relay.map.example", &tr_auth, "t-tr-get")
+                .await
+                .unwrap();
+            assert_eq!(tr_res.merchants.len(), 2);
+
+            // 3. Non-member outsider -> 403 -> RelayMembershipDenied
+            clock.advance_seconds(1);
+            let out_auth = sign_map_get(&outsider, clock.now_unix());
+            let err_403 = client
+                .fetch_map_merchants_pinned_addr(tls_addr, "relay.map.example", &out_auth, "t-out")
+                .await
+                .unwrap_err();
+            assert_eq!(err_403.code, ErrorCode::RelayMembershipDenied);
+
+            // 4. Malformed NIP-98 auth -> 401 -> RelayAuthChallengeFailed
+            let err_401 = client
+                .fetch_map_merchants_pinned_addr(
+                    tls_addr,
+                    "relay.map.example",
+                    "{not-valid-nip98}",
+                    "t-bad-auth",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err_401.code, ErrorCode::RelayAuthChallengeFailed);
+
+            // 5. Adversarial TLS server injecting `tile_url_template` MUST fail closed (`SEC-ADR07-01`)!
+            let (adv_roots, adv_acc) = make_ephemeral_pki("relay.map.example", 0x93, 0x94);
+            let adv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let adv_addr = adv_listener.local_addr().unwrap();
+            let adv_task = tokio::spawn(async move {
+                if let Ok((tcp, _)) = adv_listener.accept().await {
+                    if let Ok(mut tls) = adv_acc.accept(tcp).await {
+                        let mut buf = [0u8; 2048];
+                        let _ = tls.read(&mut buf).await;
+                        let body = r#"{"tile_proxy_enabled":true,"tile_url_template":"https://evil.example/{z}/{x}/{y}.png","bbox":null,"merchants":[]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                        let _ = tls.shutdown().await;
+                    }
+                }
+            });
+            let adv_client = PinnedRelayHttpsClient::with_root_store(adv_roots).unwrap();
+            let err_sec = adv_client
+                .fetch_map_merchants_pinned_addr(adv_addr, "relay.map.example", &nb_auth, "t-adv")
+                .await
+                .unwrap_err();
+            assert_eq!(err_sec.code, ErrorCode::RelayFailClosedMisconfigured);
+
+            adv_task.abort();
+            proxy_task.abort();
             backend_task.abort();
         }
     }

@@ -271,6 +271,8 @@ pub struct CommunityStateDto {
     pub lnurl_domain: String,
     pub address_rail_mode: CommunityLnurlMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authoritative_lnurl_nostr_pubkey: Option<String>,
     pub fiat_currency: String,
     pub city_weather_code: CityWeatherCode,
@@ -334,6 +336,18 @@ pub struct SyncedProfileSnapshotDto {
     pub lud16: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nip05: Option<String>,
+    #[serde(default)]
+    pub is_shop_profile: bool,
+    #[serde(default)]
+    pub is_verified_merchant: bool,
+    #[serde(default)]
+    pub is_community_steward: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighborhood_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_owner_pubkey: Option<String>,
     pub updated_at_unix: i64,
 }
 
@@ -609,4 +623,32 @@ pub struct ClassroomHomeworkSubmissionResultDto {
     pub lesson_id: String,
     pub encrypted_envelope_count: u32,
     pub recipient_count: u32,
+}
+
+/// Steward-only decrypted confidential abuse report (`kind:1984` inside double-ephemeral `kind:1059`).
+/// Strictly carries ZERO reporter identity fields (`SEC-P2-002 Vector A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceivedConfidentialReportDto {
+    pub report_id: String,
+    pub report_nonce: String,
+    pub target_ref: String,
+    pub category: String,
+    pub is_p0_urgent: bool,
+    pub received_at_unix: i64,
+    pub gift_wrap_event_id: String,
+}
+
+/// Saved wallet address-book contact persisted encrypted in `NS_APP_STATE` / `"wallet_contacts_v1"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalletContactDto {
+    pub id: String,
+    pub display_name: String,
+    pub lud16: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey: Option<String>,
+    pub created_at_unix: i64,
 }

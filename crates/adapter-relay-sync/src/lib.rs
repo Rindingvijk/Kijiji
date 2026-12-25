@@ -2172,6 +2172,7 @@ mod tests {
                 lnurl_profile: None,
                 lnurl_min_sendable_msats: 1_000,
                 lnurl_max_sendable_msats: 10_000_000_000,
+                platform_lnurl_nostr_pubkey: None,
             };
 
             let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
@@ -2266,6 +2267,7 @@ mod tests {
                 lnurl_profile: None,
                 lnurl_min_sendable_msats: 1_000,
                 lnurl_max_sendable_msats: 10_000_000_000,
+                platform_lnurl_nostr_pubkey: None,
             };
             let pool2 = init_sqlite_pool("sqlite::memory:").await.unwrap();
             let state2 =

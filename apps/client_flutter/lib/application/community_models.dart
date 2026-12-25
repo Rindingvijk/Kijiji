@@ -3,8 +3,10 @@
 /// Pure Dart data models shared between `AppRuntimeFacade` and Tier-3 Presentation.
 /// Zero Flutter UI imports and zero Tier-1 crypto/FFI imports.
 
-import 'dart:convert' show utf8;
+import 'dart:convert' show jsonDecode, utf8;
 import 'dart:typed_data';
+
+enum AppTab { home, market, classroom, townsquare, workshop, wallet, settings }
 
 enum TownsquarePostKind { note, discount, event, article, announcement }
 
@@ -853,6 +855,229 @@ class MarketMerchantItem {
       lat! <= 85.0511 &&
       lon! >= -180.0 &&
       lon! <= 180.0;
+
+  MarketMerchantItem copyWith({
+    String? id,
+    String? name,
+    String? specialty,
+    String? neighborhood,
+    bool? acceptsSpark,
+    bool? verified,
+    String? merchantPubkey,
+    String? avatarUrl,
+    String? activeDiscountBadge,
+    double? lat,
+    double? lon,
+    bool? verifiedByCommunity,
+    bool? hasPublicMapPin,
+    int? productCount,
+  }) {
+    return MarketMerchantItem(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      specialty: specialty ?? this.specialty,
+      neighborhood: neighborhood ?? this.neighborhood,
+      acceptsSpark: acceptsSpark ?? this.acceptsSpark,
+      verified: verified ?? this.verified,
+      merchantPubkey: merchantPubkey ?? this.merchantPubkey,
+      avatarUrl: avatarUrl ?? this.avatarUrl,
+      activeDiscountBadge: activeDiscountBadge ?? this.activeDiscountBadge,
+      lat: lat ?? this.lat,
+      lon: lon ?? this.lon,
+      verifiedByCommunity: verifiedByCommunity ?? this.verifiedByCommunity,
+      hasPublicMapPin: hasPublicMapPin ?? this.hasPublicMapPin,
+      productCount: productCount ?? this.productCount,
+    );
+  }
+}
+
+/// Pure-Dart cache & parser for Sprint B2 live community + regional BTCMap
+/// payloads (`fetch_map_merchants` / `query_cached_map_merchants`).
+///
+/// Strictly enforces `ADR-0007` `SEC-ADR07-01` (NEVER parses or accepts any
+/// server-supplied `tile_url_template`) and `SEC-SB-05` (`"null"` / empty
+/// payloads clear all previously cached config & pins fail-closed).
+class LiveMapMerchantsCache {
+  static final RegExp _canonicalHex64 = RegExp(r'^[0-9a-f]{64}$');
+
+  CommunityMapConfig? _config;
+  final List<MarketMerchantItem> _communityMerchants = <MarketMerchantItem>[];
+  final List<MarketMerchantItem> _regionalMerchants = <MarketMerchantItem>[];
+
+  CommunityMapConfig? get config => _config;
+  List<MarketMerchantItem> get communityMerchants =>
+      List<MarketMerchantItem>.unmodifiable(_communityMerchants);
+  List<MarketMerchantItem> get regionalMerchants =>
+      List<MarketMerchantItem>.unmodifiable(_regionalMerchants);
+
+  int get entryCount =>
+      (_config != null ? 1 : 0) +
+      _communityMerchants.length +
+      _regionalMerchants.length;
+
+  void clear() {
+    _config = null;
+    _communityMerchants.clear();
+    _regionalMerchants.clear();
+  }
+
+  static String? _nonEmptyString(Object? raw) {
+    if (raw == null) return null;
+    final String s = raw.toString().trim();
+    return s.isEmpty ? null : s;
+  }
+
+  static Map<String, dynamic>? _tryDecodeMap(Object? raw) {
+    if (raw is Map<String, dynamic>) return raw;
+    if (raw is Map<dynamic, dynamic>) return Map<String, dynamic>.from(raw);
+    if (raw is String && raw.trim().startsWith('{')) {
+      try {
+        final dynamic decoded = jsonDecode(raw);
+        if (decoded is Map<dynamic, dynamic>) {
+          return Map<String, dynamic>.from(decoded);
+        }
+      } on FormatException {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /// Parses [rawPayload] and updates this cache.
+  ///
+  /// When [rawPayload] is `null`, empty, or `"null"`, explicitly clears all
+  /// cached config & pins (`SEC-SB-05`) and returns `false`.
+  bool applyPayload(
+    Object? rawPayload, {
+    String fallbackNeighborhood = 'Local Area',
+  }) {
+    if (rawPayload == null ||
+        (rawPayload is String &&
+            (rawPayload.trim().isEmpty || rawPayload.trim() == 'null'))) {
+      clear();
+      return false;
+    }
+    final Map<String, dynamic>? dto = _tryDecodeMap(rawPayload);
+    if (dto == null) return false;
+
+    // SEC-ADR07-01: Explicitly ignore any `tile_url_template` key if present.
+    final bool tileProxyEnabled = (dto['tile_proxy_enabled'] as bool?) ?? false;
+
+    CommunityMapConfig? parsedConfig;
+    final Map<String, dynamic>? bbox = _tryDecodeMap(dto['bbox']);
+    if (bbox != null) {
+      final double? minLat = (bbox['min_lat'] as num?)?.toDouble();
+      final double? minLon = (bbox['min_lon'] as num?)?.toDouble();
+      final double? maxLat = (bbox['max_lat'] as num?)?.toDouble();
+      final double? maxLon = (bbox['max_lon'] as num?)?.toDouble();
+      if (minLat != null &&
+          minLon != null &&
+          maxLat != null &&
+          maxLon != null) {
+        final double centerLat =
+            (bbox['center_lat'] as num?)?.toDouble() ?? ((minLat + maxLat) / 2);
+        final double centerLon =
+            (bbox['center_lon'] as num?)?.toDouble() ?? ((minLon + maxLon) / 2);
+        final double rawMinZoom =
+            ((bbox['min_zoom'] as num?)?.toDouble() ?? 10.0).clamp(10.0, 17.0);
+        final double rawMaxZoom =
+            ((bbox['max_zoom'] as num?)?.toDouble() ?? 17.0)
+                .clamp(rawMinZoom, 17.0);
+        final double defaultZoom = 14.5.clamp(rawMinZoom, rawMaxZoom);
+        final CommunityMapConfig candidate = CommunityMapConfig(
+          tileProxyEnabled: tileProxyEnabled,
+          centerLat: centerLat,
+          centerLon: centerLon,
+          defaultZoom: defaultZoom,
+          minZoom: rawMinZoom,
+          maxZoom: rawMaxZoom,
+          southLat: minLat,
+          westLon: minLon,
+          northLat: maxLat,
+          eastLon: maxLon,
+        );
+        if (candidate.hasValidBounds) {
+          parsedConfig = candidate;
+        }
+      }
+    }
+
+    final List<MarketMerchantItem> communityPins = <MarketMerchantItem>[];
+    final List<MarketMerchantItem> regionalPins = <MarketMerchantItem>[];
+    final Set<String> seenCommunityIds = <String>{};
+    final Set<String> seenRegionalIds = <String>{};
+    final dynamic rawMerchants = dto['merchants'];
+    if (rawMerchants is List<dynamic>) {
+      for (int i = 0; i < rawMerchants.length; i++) {
+        final Map<String, dynamic>? m = _tryDecodeMap(rawMerchants[i]);
+        if (m == null) continue;
+        final String source =
+            (m['source'] ?? '').toString().trim().toLowerCase();
+        final bool isCommunityVerified = source == 'community_verified' &&
+            (m['verified_by_community'] as bool?) == true;
+        final String? rawPubkey =
+            _nonEmptyString(m['merchant_pubkey'])?.toLowerCase();
+        final String? canonicalPubkey =
+            (rawPubkey != null && _canonicalHex64.hasMatch(rawPubkey))
+                ? rawPubkey
+                : null;
+        final double? rawLat = (m['lat'] as num?)?.toDouble();
+        final double? rawLon = (m['lon'] as num?)?.toDouble();
+        final bool hasCoords = rawLat != null &&
+            rawLon != null &&
+            rawLat.isFinite &&
+            rawLon.isFinite &&
+            rawLat >= -85.0511 &&
+            rawLat <= 85.0511 &&
+            rawLon >= -180.0 &&
+            rawLon <= 180.0;
+        final String cleanName =
+            _nonEmptyString(m['name']) ?? 'Bitcoin Merchant';
+        final String cleanCategory = _nonEmptyString(m['category']) ??
+            (isCommunityVerified
+                ? 'Verified Community Merchant'
+                : 'Regional Bitcoin Merchant');
+        final String cleanLandmark =
+            _nonEmptyString(m['landmark_label']) ?? fallbackNeighborhood;
+        final int? osmNodeId = (m['osm_node_id'] as num?)?.toInt();
+        final String cleanId = _nonEmptyString(m['id']) ??
+            (osmNodeId != null ? 'osm_$osmNodeId' : 'map_pin_$i');
+
+        final MarketMerchantItem item = MarketMerchantItem(
+          id: cleanId,
+          name: cleanName,
+          merchantPubkey: isCommunityVerified ? canonicalPubkey : null,
+          specialty: cleanCategory,
+          neighborhood: cleanLandmark,
+          acceptsSpark: isCommunityVerified,
+          verified: isCommunityVerified,
+          verifiedByCommunity: isCommunityVerified,
+          lat: hasCoords ? rawLat : null,
+          lon: hasCoords ? rawLon : null,
+          hasPublicMapPin: hasCoords,
+          productCount: 0,
+        );
+        if (isCommunityVerified) {
+          if (seenCommunityIds.add(cleanId)) {
+            communityPins.add(item);
+          }
+        } else {
+          if (seenRegionalIds.add(cleanId)) {
+            regionalPins.add(item);
+          }
+        }
+      }
+    }
+
+    _config = parsedConfig;
+    _communityMerchants
+      ..clear()
+      ..addAll(communityPins);
+    _regionalMerchants
+      ..clear()
+      ..addAll(regionalPins);
+    return true;
+  }
 }
 
 /// Course provenance mode matching Rust `ADR-0006` §9 wire names.
@@ -3760,9 +3985,23 @@ class SettingsPreferencesModel {
     this.quietStartHour = 22,
     this.quietEndHour = 7,
     this.autoLockSeconds = 300,
+    this.languageCode = 'en',
+    this.showDockLabels = false,
   });
 
   static const SettingsPreferencesModel defaults = SettingsPreferencesModel();
+
+  static const Set<String> supportedLanguageCodes = <String>{
+    'en',
+    'fr',
+    'sw',
+    'ur',
+  };
+
+  static String normalizeLanguageCode(Object? raw) {
+    final String code = (raw ?? '').toString().trim().toLowerCase();
+    return supportedLanguageCodes.contains(code) ? code : 'en';
+  }
 
   factory SettingsPreferencesModel.fromJson(Map<String, dynamic> json) {
     final int rawStart = (json['quiet_start_hour'] as num?)?.toInt() ?? 22;
@@ -3783,6 +4022,8 @@ class SettingsPreferencesModel {
           (rawAutoLock == 60 || rawAutoLock == 300 || rawAutoLock == 900)
               ? rawAutoLock
               : 300,
+      languageCode: normalizeLanguageCode(json['language_code']),
+      showDockLabels: (json['show_dock_labels'] as bool?) ?? false,
     );
   }
 
@@ -3797,6 +4038,8 @@ class SettingsPreferencesModel {
   final int quietStartHour;
   final int quietEndHour;
   final int autoLockSeconds;
+  final String languageCode;
+  final bool showDockLabels;
 
   SettingsPreferencesModel copyWith({
     bool? notificationsEnabled,
@@ -3810,6 +4053,8 @@ class SettingsPreferencesModel {
     int? quietStartHour,
     int? quietEndHour,
     int? autoLockSeconds,
+    String? languageCode,
+    bool? showDockLabels,
   }) {
     return SettingsPreferencesModel(
       notificationsEnabled: notificationsEnabled ?? this.notificationsEnabled,
@@ -3824,6 +4069,10 @@ class SettingsPreferencesModel {
       quietStartHour: (quietStartHour ?? this.quietStartHour).clamp(0, 23),
       quietEndHour: (quietEndHour ?? this.quietEndHour).clamp(0, 23),
       autoLockSeconds: autoLockSeconds ?? this.autoLockSeconds,
+      languageCode: languageCode != null
+          ? normalizeLanguageCode(languageCode)
+          : this.languageCode,
+      showDockLabels: showDockLabels ?? this.showDockLabels,
     );
   }
 }
@@ -3858,4 +4107,59 @@ class SafeDiagnosticsResult {
   final bool redactionVerified;
   final String? errorCode;
   final String? traceId;
+}
+
+/// Semantic category for an in-app Notification Center item (Sprint B3).
+enum AppNotificationKind {
+  dm,
+  groupMessage,
+  eventRsvp,
+  walletPayment,
+  moderationReport,
+}
+
+/// Immutable in-app notification row derived locally from `AppRuntimeFacade`
+/// state (strictly zero private-message plaintext, zero secrets, zero PII).
+class AppNotificationItem {
+  const AppNotificationItem({
+    required this.id,
+    required this.kind,
+    required this.title,
+    required this.subtitle,
+    required this.timestampUnix,
+    required this.unread,
+    required this.targetTab,
+    this.peerPubkey,
+    this.groupId,
+    this.eventId,
+  });
+
+  final String id;
+  final AppNotificationKind kind;
+  final String title;
+  final String subtitle;
+  final int timestampUnix;
+  final bool unread;
+  final AppTab targetTab;
+  final String? peerPubkey;
+  final String? groupId;
+  final String? eventId;
+}
+
+/// Lightweight Steward-only confidential moderation report summary
+/// (`query_received_confidential_reports`, zero reporter identity).
+class ConfidentialReportSummary {
+  const ConfidentialReportSummary({
+    required this.reportId,
+    required this.category,
+    required this.targetRef,
+    this.isP0Urgent = false,
+    required this.createdAtUnix,
+  });
+
+  final String reportId;
+  final String category;
+  final String targetRef;
+  final bool isP0Urgent;
+  final int createdAtUnix;
 }

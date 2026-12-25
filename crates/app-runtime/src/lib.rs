@@ -22,9 +22,9 @@ pub use workshop_settings::{
 };
 pub use network::{
     FetchBlossomImageResponseDto, FlushOutboxResponseDto, JoinCommunityLiveResponseDto,
-    LiveNetworkTransport, Nip11PreviewResponseDto, RedactedInviteCode,
-    SyncActiveCommunityResponseDto, SyncConnectivity, SyncStatusDto,
-    UploadBlossomImageResponseDto,
+    LiveNetworkTransport, MapBoundingBoxWire, MapMerchantPinWire, MapMerchantsWireResponse,
+    Nip11PreviewResponseDto, RedactedInviteCode, SyncActiveCommunityResponseDto, SyncConnectivity,
+    SyncStatusDto, UploadBlossomImageResponseDto,
 };
 use adapter_admission::AdmissionAdapter;
 use adapter_blossom_security::strip_image_metadata_strict;
@@ -46,6 +46,7 @@ use adapter_wallet_spark::{
     validate_bitcoin_payment_target, BoundLightningAddressRecord, SparkWalletAdapter,
 };
 use core_custody::{
+    build_unsigned_nip59_rumor, create_double_ephemeral_confidential_report_gift_wrap,
     encode_nostr_npub_bech32, is_canonical_lower_hex, verify_nostr_event_signature,
     PersistedVaultRecord, SeparatedKeyVault, NIP49_MIN_EXPORT_LOG_N,
 };
@@ -121,9 +122,10 @@ use queries::{
     ClassroomHomeworkSubmissionResultDto, ClassroomLessonCompletionResultDto, ClassroomLessonDto,
     ClassroomOverviewDto, CommunityStateDto, HomeSnapshotDto, HomeTileDto, HomeTilesSnapshotDto,
     MarketListingDto, PersistedWalletPrefsDto, PrivateDmRecordDto, ProfileSlotSnapshotDto,
-    ProfileStateSnapshotDto, RateHistoryPointDto, SyncedProfileSnapshotDto,
-    UnreadDmSenderSummaryDto, WalletSnapshotDto,
+    ProfileStateSnapshotDto, RateHistoryPointDto, ReceivedConfidentialReportDto,
+    SyncedProfileSnapshotDto, UnreadDmSenderSummaryDto, WalletContactDto, WalletSnapshotDto,
 };
+pub use queries::{ReceivedConfidentialReportDto as ReceivedConfidentialReport, WalletContactDto as WalletContact};
 use security::{
     RuntimeSecurityBoundary, RuntimeWebAuthMode, SqlitePersistenceStore, NS_APP_STATE,
     NS_VAULT_PERSONAL, NS_VAULT_SHOP,
@@ -170,11 +172,19 @@ const MAX_PENDING_PAYOUT_CONFIRMATIONS: usize = 64;
 const PENDING_PAYOUT_CONFIRMATION_TTL_SECONDS: i64 = 120;
 const MAX_RECENT_ZAP_ATTEMPTS: usize = 256;
 const KIND_METADATA: u16 = 0;
+const KIND_FOLLOW_LIST: u16 = 3;
 const KIND_GIFT_WRAP: u16 = 1059;
+const KIND_CONFIDENTIAL_REPORT_RUMOR: u16 = 1984;
 const MAX_SYNCED_PROFILES_IN_RAM: usize = 512;
 const MAX_INTERNATIONAL_PROFILES_IN_RAM: usize = 256;
 const MAX_SYNCED_PROFILE_JSON_BYTES: usize = 16_384;
 const MAX_MARKET_LISTINGS_CACHE: usize = 256;
+const MAX_PRIVATE_DMS_IN_RAM: usize = 500;
+const MAX_PERSISTED_PRIVATE_DMS: usize = 100;
+const MAX_PERSISTED_LOCAL_EVENTS: usize = 120;
+const MAX_RECEIVED_CONFIDENTIAL_REPORTS: usize = 128;
+const MAX_FOLLOWED_PUBKEYS: usize = 500;
+const MAX_WALLET_CONTACTS: usize = 256;
 const MAX_CLASSROOM_COURSES_PER_COMMUNITY: usize = 64;
 const MAX_CLASSROOM_LESSONS_PER_COMMUNITY: usize = 256;
 const MAX_CLASSROOM_HOMEWORK_CHARS: usize = 4_000;
@@ -186,6 +196,10 @@ const APP_STATE_KEY_RATE_HISTORY: &str = "rate_history_v1";
 const APP_STATE_KEY_FIAT_RATES_CACHE: &str = "fiat_rates_cache_v1";
 pub(crate) const APP_STATE_KEY_TOWNSQUARE_CHAT: &str = "townsquare_chat_v1";
 pub(crate) const APP_STATE_KEY_SETTINGS_PREFS: &str = "settings_prefs_v1";
+const APP_STATE_KEY_FOLLOWED_PUBKEYS: &str = "followed_pubkeys_v1";
+const APP_STATE_KEY_WALLET_CONTACTS: &str = "wallet_contacts_v1";
+const APP_STATE_KEY_SYNCED_LOCAL_EVENTS: &str = "synced_local_events_v1";
+const APP_STATE_KEY_PRIVATE_DMS: &str = "private_dms_v1";
 const RATE_HISTORY_MAX_POINTS: usize = 24;
 const RATE_HISTORY_MIN_CADENCE_SECS: i64 = 300;
 
@@ -564,6 +578,10 @@ pub struct ProfileByPubkeyDto {
     pub website: Option<String>,
     pub updated_at_unix: i64,
     pub is_international: bool,
+    #[serde(default)]
+    pub is_verified_merchant: bool,
+    #[serde(default)]
+    pub is_community_steward: bool,
 }
 
 /// Read-only response payload serialized inside `RuntimeCommandResponse::Ok { message }`
@@ -1026,6 +1044,10 @@ pub enum RuntimeCommand {
         quiet_end_hour: Option<u8>,
         #[serde(default)]
         auto_lock_seconds: Option<u64>,
+        #[serde(default)]
+        language_code: Option<String>,
+        #[serde(default)]
+        show_dock_labels: Option<bool>,
     },
     ChangeSpendPin {
         current_pin: RedactedPin,
@@ -1072,6 +1094,33 @@ pub enum RuntimeCommand {
         #[serde(default, deserialize_with = "deserialize_opt_relay_scope_compat")]
         scope: Option<RelayScope>,
     },
+    /// Steward-only query for decrypted `kind:1984` confidential abuse reports (`CRIT-02`, `0` new C-ABI exports).
+    QueryReceivedConfidentialReports,
+    /// Fetches community map bounding box & verified merchant pins via NIP-98 (`C7b`, `ADR-0007`).
+    FetchMapMerchants,
+    /// Returns the community-scoped cached `MapMerchantsWireResponse` JSON (or `"null"`).
+    QueryCachedMapMerchants,
+    /// Toggles following a member pubkey, persists encrypted `followed_pubkeys_v1`, and emits `LocalCommunity` `kind:3` (`H5`).
+    ToggleFollowPubkey {
+        pubkey: String,
+    },
+    /// Returns persisted `followed_pubkeys_v1` JSON (`{ "pubkeys": [...] }`).
+    QueryFollowedPubkeys,
+    /// Adds a validated wallet address-book contact into encrypted `wallet_contacts_v1` (`H5`).
+    AddWalletContact {
+        display_name: String,
+        lud16: String,
+        #[serde(default)]
+        role_badge: Option<String>,
+        #[serde(default)]
+        pubkey: Option<String>,
+    },
+    /// Removes a saved wallet contact by `contact_id` from encrypted `wallet_contacts_v1`.
+    RemoveWalletContact {
+        contact_id: String,
+    },
+    /// Queries saved wallet contacts (`{ "contacts": [...] }`).
+    QueryWalletContacts,
     LockAndWipeSession,
 }
 
@@ -1627,6 +1676,30 @@ impl fmt::Debug for RuntimeCommand {
                 .field("pubkey", &"<REDACTED_PUBKEY>")
                 .field("scope", scope)
                 .finish(),
+            Self::QueryReceivedConfidentialReports => {
+                f.write_str("QueryReceivedConfidentialReports")
+            }
+            Self::FetchMapMerchants => f.write_str("FetchMapMerchants"),
+            Self::QueryCachedMapMerchants => f.write_str("QueryCachedMapMerchants"),
+            Self::ToggleFollowPubkey { .. } => f
+                .debug_struct("ToggleFollowPubkey")
+                .field("pubkey", &"<REDACTED_PUBKEY>")
+                .finish(),
+            Self::QueryFollowedPubkeys => f.write_str("QueryFollowedPubkeys"),
+            Self::AddWalletContact {
+                role_badge, pubkey, ..
+            } => f
+                .debug_struct("AddWalletContact")
+                .field("display_name", &"<REDACTED_NAME>")
+                .field("lud16", &"<REDACTED_LUD16>")
+                .field("has_role_badge", &role_badge.is_some())
+                .field("has_pubkey", &pubkey.is_some())
+                .finish(),
+            Self::RemoveWalletContact { .. } => f
+                .debug_struct("RemoveWalletContact")
+                .field("contact_id", &"<REDACTED_ID>")
+                .finish(),
+            Self::QueryWalletContacts => f.write_str("QueryWalletContacts"),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
     }
@@ -1701,6 +1774,7 @@ impl CommunityRegistryState {
             blossom_url: String::new(),
             lnurl_domain: DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(),
             address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
+            relay_pubkey: None,
             authoritative_lnurl_nostr_pubkey: None,
             fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
             city_weather_code: CityWeatherCode::Rainy,
@@ -1718,6 +1792,7 @@ impl CommunityRegistryState {
             blossom_url: DEFAULT_COMMUNITY_BLOSSOM_URL.to_string(),
             lnurl_domain: DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(),
             address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
+            relay_pubkey: None,
             authoritative_lnurl_nostr_pubkey: None,
             fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
             city_weather_code: CityWeatherCode::Rainy,
@@ -1732,6 +1807,7 @@ impl CommunityRegistryState {
             blossom_url: KILIFI_COMMUNITY_BLOSSOM_URL.to_string(),
             lnurl_domain: KILIFI_COMMUNITY_LNURL_DOMAIN.to_string(),
             address_rail_mode: CommunityLnurlMode::BreezManagedCustomDomain,
+            relay_pubkey: None,
             authoritative_lnurl_nostr_pubkey: None,
             fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
             city_weather_code: CityWeatherCode::Sunny,
@@ -1815,6 +1891,10 @@ struct SyncedProfileRecord {
     lud16: Option<String>,
     nip05: Option<String>,
     website: Option<String>,
+    is_shop_profile: bool,
+    role_badge: Option<String>,
+    neighborhood_label: Option<String>,
+    linked_owner_pubkey: Option<String>,
     event_id: String,
     updated_at_unix: i64,
 }
@@ -1837,6 +1917,16 @@ impl SyncedProfileRecord {
             v.zeroize();
         }
         if let Some(ref mut v) = self.website {
+            v.zeroize();
+        }
+        self.is_shop_profile = false;
+        if let Some(ref mut v) = self.role_badge {
+            v.zeroize();
+        }
+        if let Some(ref mut v) = self.neighborhood_label {
+            v.zeroize();
+        }
+        if let Some(ref mut v) = self.linked_owner_pubkey {
             v.zeroize();
         }
         self.event_id.zeroize();
@@ -2035,6 +2125,42 @@ struct PersistedProfilesState {
     by_slot: BTreeMap<ProfileSlot, (NostrProfileMetadata, Option<NostrEventEnvelope>)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedFollowedPubkeys {
+    #[serde(default)]
+    community_id: String,
+    #[serde(default)]
+    pubkeys: Vec<String>,
+    #[serde(default)]
+    updated_at_unix: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedWalletContacts {
+    #[serde(default)]
+    contacts: Vec<WalletContactDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedSyncedLocalEvents {
+    #[serde(default)]
+    community_id: String,
+    #[serde(default)]
+    events: Vec<NostrEventEnvelope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedPrivateDms {
+    #[serde(default)]
+    community_id: String,
+    #[serde(default)]
+    dms: Vec<PrivateDmRecordDto>,
+}
+
 struct SyncRuntimeTracker {
     connectivity: SyncConnectivity,
     last_sync_unix: Option<i64>,
@@ -2182,6 +2308,11 @@ pub struct AppRuntime {
     communities: Mutex<CommunityRegistryState>,
     profiles: Mutex<VolatileProfileStore>,
     private_dms: Mutex<Vec<PrivateDmRecordDto>>,
+    received_confidential_reports: Mutex<Vec<ReceivedConfidentialReportDto>>,
+    map_merchants_cache: Mutex<Option<MapMerchantsWireResponse>>,
+    followed_pubkeys: Mutex<PersistedFollowedPubkeys>,
+    wallet_contacts: Mutex<Vec<WalletContactDto>>,
+    cached_local_events: Mutex<Vec<NostrEventEnvelope>>,
     wallet_prefs: Mutex<PersistedWalletPrefsDto>,
     fiat_rates_cache: Mutex<BTreeMap<String, ExchangeRateSnapshot>>,
     rate_history: Mutex<BTreeMap<String, Vec<RateHistoryPointDto>>>,
@@ -2318,6 +2449,11 @@ impl AppRuntime {
             communities: Mutex::new(initial_communities),
             profiles: Mutex::new(VolatileProfileStore::default()),
             private_dms: Mutex::new(Vec::new()),
+            received_confidential_reports: Mutex::new(Vec::new()),
+            map_merchants_cache: Mutex::new(None),
+            followed_pubkeys: Mutex::new(PersistedFollowedPubkeys::default()),
+            wallet_contacts: Mutex::new(Vec::new()),
+            cached_local_events: Mutex::new(Vec::new()),
             wallet_prefs: Mutex::new(PersistedWalletPrefsDto::default()),
             fiat_rates_cache: Mutex::new(BTreeMap::new()),
             rate_history: Mutex::new(BTreeMap::new()),
@@ -2510,6 +2646,28 @@ impl AppRuntime {
         Ok(inserted)
     }
 
+    /// Fans out a signed `RelayScope::PublicInternational` event into the encrypted offline outbox
+    /// across ALL configured International `NIP-65` public relays (up to `MAX_PUBLIC_RELAYS = 8`, `M2`).
+    pub(crate) fn enqueue_public_international_fanout(
+        &self,
+        event: &NostrEventEnvelope,
+        trace_id: &str,
+    ) -> Result<usize, DomainError> {
+        let pub_relays = self.query_public_relays();
+        let mut enqueued = 0usize;
+        for pub_url in pub_relays.iter().take(outbox::MAX_PUBLIC_RELAYS) {
+            if self.enqueue_signed_event_to_outbox(
+                RelayScope::PublicInternational,
+                pub_url,
+                event.clone(),
+                trace_id,
+            )? {
+                enqueued = enqueued.saturating_add(1);
+            }
+        }
+        Ok(enqueued)
+    }
+
     fn known_private_origins_snapshot(&self) -> Vec<String> {
         self.communities
             .lock()
@@ -2585,17 +2743,296 @@ impl AppRuntime {
         dm_guard.clear();
     }
 
+    fn wipe_map_merchants_cache(&self) {
+        let mut guard = self
+            .map_merchants_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref mut cached) = *guard {
+            for pin in &mut cached.merchants {
+                pin.id.zeroize();
+                pin.name.zeroize();
+                pin.category.zeroize();
+                pin.landmark_label.zeroize();
+                pin.source.zeroize();
+                if let Some(ref mut pk) = pin.merchant_pubkey {
+                    pk.zeroize();
+                }
+            }
+            cached.merchants.clear();
+        }
+        *guard = None;
+    }
+
+    fn wipe_received_confidential_reports(&self) {
+        let mut guard = self
+            .received_confidential_reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for rep in guard.iter_mut() {
+            rep.report_id.zeroize();
+            rep.report_nonce.zeroize();
+            rep.target_ref.zeroize();
+            rep.category.zeroize();
+            rep.gift_wrap_event_id.zeroize();
+            rep.received_at_unix = 0;
+        }
+        guard.clear();
+    }
+
+    fn wipe_cached_local_events(&self) {
+        let mut guard = self
+            .cached_local_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for ev in guard.iter_mut() {
+            zeroize_envelope(ev);
+        }
+        guard.clear();
+    }
+
+    fn wipe_followed_pubkeys(&self) {
+        let mut guard = self
+            .followed_pubkeys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.community_id.zeroize();
+        for pk in &mut guard.pubkeys {
+            pk.zeroize();
+        }
+        guard.pubkeys.clear();
+        guard.updated_at_unix = 0;
+    }
+
+    fn wipe_wallet_contacts(&self) {
+        let mut guard = self
+            .wallet_contacts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for c in guard.iter_mut() {
+            c.id.zeroize();
+            c.display_name.zeroize();
+            c.lud16.zeroize();
+            if let Some(ref mut rb) = c.role_badge {
+                rb.zeroize();
+            }
+            if let Some(ref mut pk) = c.pubkey {
+                pk.zeroize();
+            }
+            c.created_at_unix = 0;
+        }
+        guard.clear();
+    }
+
+    /// Unconditionally deletes community-scoped encrypted SQLite caches (`synced_local_events_v1`,
+    /// `private_dms_v1`, and `followed_pubkeys_v1`) on community switch, leave, or `CLOSED` revocation
+    /// — NEVER called on `LockAndWipeSession` so cold restarts retain offline projections safely (`H5`, `C1`, `SEC-SB-03`).
+    pub(crate) fn purge_persisted_community_caches_if_configured(&self) {
+        if !self.is_native_storage_configured() {
+            return;
+        }
+        let port = self.persistence_port();
+        let _ = port.delete(NS_APP_STATE, APP_STATE_KEY_SYNCED_LOCAL_EVENTS);
+        let _ = port.delete(NS_APP_STATE, APP_STATE_KEY_PRIVATE_DMS);
+        let _ = port.delete(NS_APP_STATE, APP_STATE_KEY_FOLLOWED_PUBKEYS);
+    }
+
+    /// Prunes locally deleted target events (and replaceable `30402` coordinates) from
+    /// `cached_local_events` AND records+persists the signed `kind:5` deletion event into
+    /// `synced_local_events_v1` so deleted posts, listings, and unliked/un-reposted interactions
+    /// NEVER resurrect on offline cold restart (`CR-SB-03`).
+    pub(crate) fn record_local_deletion_and_prune_cache(
+        &self,
+        del_ev: &NostrEventEnvelope,
+        target_event_ids: &[&str],
+        target_a_coords: &[&str],
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        if let Ok(mut cache) = self.cached_local_events.lock() {
+            let mut idx = 0;
+            while idx < cache.len() {
+                let matches_id = target_event_ids.contains(&cache[idx].id.as_str());
+                let matches_coord = !target_a_coords.is_empty()
+                    && cache[idx].kind == 30402
+                    && cache[idx].first_tag_value("d").is_some_and(|d| {
+                        let coord = format!("30402:{}:{d}", cache[idx].pubkey);
+                        target_a_coords.contains(&coord.as_str())
+                    });
+                if matches_id || matches_coord {
+                    let mut removed = cache.remove(idx);
+                    zeroize_envelope(&mut removed);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        self.record_and_persist_local_event_cache(del_ev, trace_id)
+    }
+
+    fn record_local_event_in_ram_cache(&self, ev: &NostrEventEnvelope) {
+        if ev.kind == KIND_GIFT_WRAP {
+            return;
+        }
+        let Ok(mut cache) = self.cached_local_events.lock() else {
+            return;
+        };
+        if cache.iter().any(|existing| existing.id == ev.id) {
+            return;
+        }
+        cache.push(ev.clone());
+        if cache.len() > MAX_PERSISTED_LOCAL_EVENTS {
+            cache.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            while cache.len() > MAX_PERSISTED_LOCAL_EVENTS {
+                let mut evicted = cache.remove(0);
+                zeroize_envelope(&mut evicted);
+            }
+        }
+    }
+
+    pub(crate) fn record_and_persist_local_event_cache(
+        &self,
+        ev: &NostrEventEnvelope,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        self.record_local_event_in_ram_cache(ev);
+        self.persist_synced_local_events_if_configured(trace_id)
+    }
+
+    fn persist_synced_local_events_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let active_comm_id = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active()
+            .community_id;
+        if active_comm_id.is_empty() {
+            return Ok(());
+        }
+        let events = {
+            let guard = self.cached_local_events.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let skip = guard.len().saturating_sub(MAX_PERSISTED_LOCAL_EVENTS);
+            guard[skip..].to_vec()
+        };
+        let payload = PersistedSyncedLocalEvents {
+            community_id: active_comm_id,
+            events,
+        };
+        let bytes = serde_json::to_vec(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode synced_local_events_v1")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_SYNCED_LOCAL_EVENTS, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    fn persist_private_dms_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let active_comm_id = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active()
+            .community_id;
+        if active_comm_id.is_empty() {
+            return Ok(());
+        }
+        let dms = {
+            let guard = self.private_dms.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let skip = guard.len().saturating_sub(MAX_PERSISTED_PRIVATE_DMS);
+            guard[skip..].to_vec()
+        };
+        let payload = PersistedPrivateDms {
+            community_id: active_comm_id,
+            dms,
+        };
+        let bytes = serde_json::to_vec(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode private_dms_v1")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_PRIVATE_DMS, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    fn persist_followed_pubkeys_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let active_comm_id = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active()
+            .community_id;
+        if active_comm_id.is_empty() {
+            return Ok(());
+        }
+        let payload = {
+            let mut guard = self.followed_pubkeys.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            guard.community_id = active_comm_id;
+            guard.clone()
+        };
+        let bytes = serde_json::to_vec(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode followed_pubkeys_v1")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_FOLLOWED_PUBKEYS, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    fn persist_wallet_contacts_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let contacts = {
+            let guard = self.wallet_contacts.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            guard.clone()
+        };
+        let payload = PersistedWalletContacts { contacts };
+        let bytes = serde_json::to_vec(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode wallet_contacts_v1")
+        })?;
+        self.persistence_port()
+            .put(NS_APP_STATE, APP_STATE_KEY_WALLET_CONTACTS, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
     fn purge_private_media_if_configured(&self) {
         if let Some(root) = self.storage_root_dir_opt() {
             purge_private_media_b1_and_staging(&root);
         }
         // SEC-T4-01 / COND-01: Never retain prior community's synced neighbor profiles, local
-        // Townsquare feed, private DMs, market listings, or community-scoped pins/hides/groups
-        // across switch/join/revocation/wipe! (PublicInternational Townsquare feed is preserved.)
+        // Townsquare feed, private DMs, market listings, cached local events, map pins, confidential
+        // reports, or community-scoped pins/hides/groups across switch/join/revocation/wipe!
+        // (PublicInternational Townsquare feed is preserved.)
         self.clear_synced_profiles_in_ram();
         self.wipe_local_townsquare_feed();
         self.wipe_private_dms_only();
         self.wipe_market_listings();
+        self.wipe_map_merchants_cache();
+        self.wipe_received_confidential_reports();
+        self.wipe_cached_local_events();
+        self.wipe_followed_pubkeys();
         self.reset_community_scoped_townsquare_and_chat_state();
         self.reset_workshop_state();
         // C1: Force full history hydration on next community sync whenever private RAM feed was purged!
@@ -2810,6 +3247,10 @@ impl AppRuntime {
                     lud16,
                     nip05,
                     website,
+                    is_shop_profile: false,
+                    role_badge: None,
+                    neighborhood_label: None,
+                    linked_owner_pubkey: None,
                     event_id: ev.id.clone(),
                     updated_at_unix: ev.created_at,
                 },
@@ -2852,8 +3293,40 @@ impl AppRuntime {
         let neighborhood_label = if scope == RelayScope::LocalCommunity {
             raw_str("neighborhood_label")
                 .or_else(|| raw_str("neighborhood"))
-                .map(|s| sanitize_inbound_profile_text(s, 64, false, trace_id))
-                .filter(|s| !s.is_empty())
+                .and_then(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.chars().count() > 80
+                        || has_forbidden_control_or_bidi(trimmed, false)
+                        || reject_raw_html_or_script(trimmed, trace_id).is_err()
+                        || contains_gps_pattern(&trimmed.to_ascii_lowercase())
+                    {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                })
+        } else {
+            None
+        };
+        // SEC-SB-01 / CR-SB-01: Display-only role_badge on LocalCommunity kind:0 — strip any
+        // reserved trust titles (owner/board admin/moderator/steward/verified merchant/shop profile/etc.)
+        // fail-closed so untrusted remote kind:0 metadata can NEVER spoof official community badges!
+        let role_badge = if scope == RelayScope::LocalCommunity {
+            raw_str("role_badge").and_then(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > 40
+                    || has_forbidden_control_or_bidi(trimmed, false)
+                    || reject_raw_html_or_script(trimmed, trace_id).is_err()
+                    || contains_gps_pattern(&trimmed.to_ascii_lowercase())
+                    || is_reserved_trust_role_badge(trimmed)
+                {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
         } else {
             None
         };
@@ -2861,10 +3334,27 @@ impl AppRuntime {
             .map(str::trim)
             .filter(|s| is_canonical_hex64(s))
             .map(ToString::to_string);
-        let linked_owner_pubkey = raw_str("linked_owner_pubkey")
-            .map(str::trim)
-            .filter(|s| is_canonical_hex64(s))
-            .map(ToString::to_string);
+        let linked_owner_pubkey = if scope == RelayScope::LocalCommunity {
+            raw_str("linked_owner_pubkey")
+                .map(str::trim)
+                .filter(|s| is_canonical_hex64(s))
+                .map(ToString::to_string)
+        } else {
+            None
+        };
+        let is_shop_profile = scope == RelayScope::LocalCommunity
+            && (raw_str("kijiji_slot")
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("shop"))
+                || obj
+                    .get("is_shop_profile")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                || linked_owner_pubkey.is_some()
+                || ev.tags.iter().any(|t| {
+                    t.len() >= 2
+                        && t[0] == "kijiji_slot"
+                        && t[1].trim().eq_ignore_ascii_case("shop")
+                }));
 
         let own_personal_pk = self.security.loaded_vault_pubkey(trace_id).ok();
         let own_shop_pk = self.security.loaded_shop_vault_pubkey();
@@ -2914,6 +3404,10 @@ impl AppRuntime {
                         lud16: lud16.clone(),
                         nip05: nip05.clone(),
                         website: website.clone(),
+                        is_shop_profile,
+                        role_badge: role_badge.clone(),
+                        neighborhood_label: neighborhood_label.clone(),
+                        linked_owner_pubkey: linked_owner_pubkey.clone(),
                         event_id: ev.id.clone(),
                         updated_at_unix: ev.created_at,
                     },
@@ -3108,42 +3602,345 @@ impl AppRuntime {
         removed
     }
 
+    /// Hydrates own `LocalCommunity` `kind:3` NIP-02 follow list when authored by `self_pk` with newer timestamp (`H5`).
+    fn ingest_synced_follow_list_kind3(
+        &self,
+        scope: RelayScope,
+        ev: &NostrEventEnvelope,
+        trace_id: &str,
+    ) -> Result<bool, DomainError> {
+        if scope != RelayScope::LocalCommunity
+            || ev.kind != KIND_FOLLOW_LIST
+            || !ev.has_nip70_protected_tag()
+            || !is_canonical_hex64(&ev.pubkey)
+        {
+            return Ok(false);
+        }
+        let Ok(own_pk) = self.security.loaded_vault_pubkey(trace_id) else {
+            return Ok(false);
+        };
+        if ev.pubkey != own_pk {
+            return Ok(false);
+        }
+        let active_comm_id = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active()
+            .community_id;
+        if active_comm_id.is_empty() {
+            return Ok(false);
+        }
+        let mut unique = BTreeSet::new();
+        for p in ev.tag_values("p") {
+            let clean = p.trim();
+            if is_canonical_hex64(clean) && clean != own_pk {
+                unique.insert(clean.to_string());
+                if unique.len() >= MAX_FOLLOWED_PUBKEYS {
+                    break;
+                }
+            }
+        }
+        let updated = {
+            let mut guard = self.followed_pubkeys.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            if guard.community_id == active_comm_id && ev.created_at <= guard.updated_at_unix {
+                false
+            } else {
+                guard.community_id = active_comm_id;
+                guard.pubkeys = unique.into_iter().collect();
+                guard.updated_at_unix = ev.created_at;
+                true
+            }
+        };
+        if updated {
+            self.persist_followed_pubkeys_if_configured(trace_id)?;
+        }
+        Ok(updated)
+    }
+
+    /// Unwraps and dispatches an authenticated `LocalCommunity` `kind:1059` NIP-59 Gift Wrap (`CRIT-02`):
+    /// - Strictly requires single `p`-tag equal to `self_pk` (otherwise dropped silently).
+    /// - Unwraps via `self.security.unwrap_nip59_gift_wrap` (verifying outer wrap sig, NIP-44 v2 MAC,
+    ///   inner `kind:13` seal sig + empty tags, and `rumor.pubkey == seal.pubkey` anti-impersonation).
+    /// - Enforces Zero-GPS + raw HTML/script & control/BiDi hygiene on inner rumor.
+    /// - Dispatches `kind:14` (Private E2EE group when `h`-tag present; otherwise 1-on-1 DM persisted!)
+    ///   and `kind:1984` (double-ephemeral confidential abuse report into Steward queue).
+    fn ingest_synced_gift_wrap_1059(
+        &self,
+        ev: &NostrEventEnvelope,
+        trace_id: &str,
+    ) -> Result<bool, DomainError> {
+        if ev.kind != KIND_GIFT_WRAP || !ev.has_nip70_protected_tag() {
+            return Ok(false);
+        }
+        let Ok(self_pk) = self.security.loaded_vault_pubkey(trace_id) else {
+            return Ok(false);
+        };
+        let p_tags = ev.tag_values("p");
+        if p_tags.len() != 1 || p_tags[0] != self_pk.as_str() {
+            return Ok(false);
+        }
+
+        // Fail softly on decryption/signature/impersonation errors so sync loop never crashes
+        let Ok(mut unwrapped) = self.security.unwrap_nip59_gift_wrap(ev, trace_id) else {
+            return Ok(false);
+        };
+
+        // SEC-SB-04: Reject inner NIP-59 rumors with non-positive or far-future `created_at`
+        // (`> now + 600s`) so a malicious peer cannot pin `chat_last_read_unix` or distort ordering.
+        let now_unix = self.security.now_unix();
+        if unwrapped.rumor.created_at <= 0
+            || unwrapped.rumor.created_at
+                > now_unix.saturating_add(outbox::MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS)
+        {
+            zeroize_envelope(&mut unwrapped.rumor);
+            return Ok(false);
+        }
+
+        if enforce_zero_gps_on_event(&unwrapped.rumor, trace_id).is_err() {
+            zeroize_envelope(&mut unwrapped.rumor);
+            return Ok(false);
+        }
+        let norm_body = unwrapped.rumor.content.replace(['\r', '\t'], " ");
+        if reject_raw_html_or_script(&norm_body, trace_id).is_err()
+            || has_forbidden_control_or_bidi(&norm_body, true)
+        {
+            zeroize_envelope(&mut unwrapped.rumor);
+            return Ok(false);
+        }
+
+        let res = match unwrapped.rumor.kind {
+            14 => {
+                if let Some(raw_h) = unwrapped.rumor.first_tag_value("h") {
+                    self.ingest_unwrapped_e2ee_group_rumor_14(
+                        ev,
+                        &unwrapped.rumor,
+                        &self_pk,
+                        raw_h,
+                        trace_id,
+                    )
+                } else {
+                    let trimmed = unwrapped.rumor.content.trim();
+                    if trimmed.is_empty() || trimmed.len() > MAX_PRIVATE_DM_BYTES {
+                        Ok(false)
+                    } else {
+                        let is_outgoing = unwrapped.rumor.pubkey == self_pk;
+                        let peer_and_rcpt = if is_outgoing {
+                            unwrapped
+                                .rumor
+                                .first_tag_value("p")
+                                .map(str::trim)
+                                .filter(|pk| is_canonical_hex64(pk))
+                                .map(|pk| (pk.to_string(), pk.to_string()))
+                        } else if is_canonical_hex64(&unwrapped.rumor.pubkey) {
+                            Some((unwrapped.rumor.pubkey.clone(), self_pk.clone()))
+                        } else {
+                            None
+                        };
+                        if let Some((peer_pubkey, recipient_pubkey)) = peer_and_rcpt {
+                            let record = PrivateDmRecordDto {
+                                id: ev.id.clone(),
+                                sender_pubkey: unwrapped.rumor.pubkey.clone(),
+                                recipient_pubkey,
+                                peer_pubkey: peer_pubkey.clone(),
+                                is_outgoing,
+                                content: trimmed.to_string(),
+                                created_at_unix: unwrapped.rumor.created_at,
+                                timestamp_unix: unwrapped.rumor.created_at,
+                                protocol: "nip17".to_string(),
+                                inner_kind: 14,
+                                wrap_kind: KIND_GIFT_WRAP,
+                                gift_wrap_event: ev.clone(),
+                            };
+                            let inserted = {
+                                let mut dm_guard = self.private_dms.lock().map_err(|_| {
+                                    DomainError::new(
+                                        ErrorCode::KeystoreUnavailable,
+                                        "app-runtime",
+                                        trace_id,
+                                    )
+                                })?;
+                                let is_dup = dm_guard.iter().any(|existing| {
+                                    existing.id == record.id
+                                        || (existing.sender_pubkey == record.sender_pubkey
+                                            && existing.peer_pubkey == peer_pubkey
+                                            && existing.created_at_unix == record.created_at_unix
+                                            && existing.content == record.content)
+                                });
+                                if is_dup {
+                                    false
+                                } else {
+                                    dm_guard.push(record);
+                                    while dm_guard.len() > MAX_PRIVATE_DMS_IN_RAM {
+                                        let mut evicted = dm_guard.remove(0);
+                                        evicted.id.zeroize();
+                                        evicted.sender_pubkey.zeroize();
+                                        evicted.recipient_pubkey.zeroize();
+                                        evicted.peer_pubkey.zeroize();
+                                        evicted.content.zeroize();
+                                        evicted.protocol.zeroize();
+                                        zeroize_envelope(&mut evicted.gift_wrap_event);
+                                    }
+                                    true
+                                }
+                            };
+                            if inserted {
+                                self.persist_private_dms_if_configured(trace_id)?;
+                            }
+                            Ok(inserted)
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                }
+            }
+            KIND_CONFIDENTIAL_REPORT_RUMOR => {
+                let nonce = unwrapped
+                    .rumor
+                    .first_tag_value("report_nonce")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 128 && !has_forbidden_control_or_bidi(s, false));
+                let target = unwrapped
+                    .rumor
+                    .first_tag_value("target")
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 256
+                            && !has_forbidden_control_or_bidi(s, false)
+                            && reject_raw_html_or_script(s, trace_id).is_ok()
+                            && !contains_gps_pattern(&s.to_ascii_lowercase())
+                    });
+                let category_raw = unwrapped
+                    .rumor
+                    .first_tag_value("category")
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 64
+                            && !has_forbidden_control_or_bidi(s, false)
+                            && reject_raw_html_or_script(s, trace_id).is_ok()
+                    });
+                if let (Some(report_nonce), Some(target_ref), Some(category_str)) =
+                    (nonce, target, category_raw)
+                {
+                    let is_p0_urgent = matches!(
+                        category_str.to_ascii_lowercase().as_str(),
+                        "scam_or_phishing"
+                            | "scam_payment"
+                            | "csam_or_illegal"
+                            | "illegal_csam"
+                            | "physical_safety"
+                            | "doxxing_pii"
+                    );
+                    let dto = ReceivedConfidentialReportDto {
+                        report_id: report_nonce.to_string(),
+                        report_nonce: report_nonce.to_string(),
+                        target_ref: target_ref.to_string(),
+                        category: category_str.to_string(),
+                        is_p0_urgent,
+                        received_at_unix: unwrapped.rumor.created_at,
+                        gift_wrap_event_id: ev.id.clone(),
+                    };
+                    let mut guard = self.received_confidential_reports.lock().map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    })?;
+                    if guard.iter().any(|r| {
+                        r.report_nonce == dto.report_nonce
+                            || r.gift_wrap_event_id == dto.gift_wrap_event_id
+                    }) {
+                        Ok(false)
+                    } else {
+                        guard.push(dto);
+                        while guard.len() > MAX_RECEIVED_CONFIDENTIAL_REPORTS {
+                            let mut evicted = guard.remove(0);
+                            evicted.report_id.zeroize();
+                            evicted.report_nonce.zeroize();
+                            evicted.target_ref.zeroize();
+                            evicted.category.zeroize();
+                            evicted.gift_wrap_event_id.zeroize();
+                        }
+                        Ok(true)
+                    }
+                } else {
+                    Ok(false)
+                }
+            }
+            _ => Ok(false),
+        };
+        zeroize_envelope(&mut unwrapped.rumor);
+        res
+    }
+
     /// Kind-router for inbound validated relay events (`join_community_live_inner` & `sync_active_community_inner`):
     /// - `kind == 0`: sanitizes and upserts into `self.profiles` (own slot + neighbor map), NEVER Townsquare.
-    /// - `kind == 5`: removes matching author-owned `kind: 30402` market listings locally.
+    /// - `kind == 3`: hydrates own `LocalCommunity` NIP-02 follow list (`followed_pubkeys_v1`).
+    /// - `kind == 5`: removes matching author-owned `kind: 30402` market listings & Townsquare posts/reactions/reposts locally.
+    /// - `kind == 30078`: routes by `d`-tag (`kijiji-workshop-tools`, `kijiji/group/<slug>`, `kijiji/townsquare-moderation`).
     /// - `kind == 30402`: ingests valid catalog listings into `self.market_listings`; ONLY `["t","discount"]`
     ///   events also enter Townsquare.
-    /// - `kind == 1059`: NEVER leaks encrypted DM gift-wraps into Townsquare.
+    /// - `kind == 1059`: unwraps authenticated `NIP-44 v2 / NIP-59` wraps addressed to `self_pk` (`kind:14` DMs/groups & `kind:1984` reports), NEVER leaks into Townsquare.
     /// - Townsquare allowlist (`1`, `11`, `1111`, `30023`, `31922`, `31923`, or `30402` with `["t","discount"]`):
     ///   admitted into bounded `self.townsquare_feed`.
-    /// - All other kinds (`7`, `9734`, `9735`, plain `30402`, governance/draft kinds): ignored for Townsquare.
+    #[cfg(test)]
     fn ingest_synced_event_bounded(
         &self,
         scope: RelayScope,
-        mut ev: NostrEventEnvelope,
+        ev: NostrEventEnvelope,
         trace_id: &str,
     ) -> Result<bool, DomainError> {
-        match ev.kind {
+        let should_persist_cache =
+            scope == RelayScope::LocalCommunity && ev.kind != KIND_GIFT_WRAP;
+        let accepted = self.ingest_synced_event_bounded_internal(scope, ev, true, trace_id)?;
+        if accepted && should_persist_cache {
+            self.persist_synced_local_events_if_configured(trace_id)?;
+        }
+        Ok(accepted)
+    }
+
+    fn ingest_synced_event_bounded_internal(
+        &self,
+        scope: RelayScope,
+        mut ev: NostrEventEnvelope,
+        record_in_local_cache: bool,
+        trace_id: &str,
+    ) -> Result<bool, DomainError> {
+        let raw_for_cache = if record_in_local_cache
+            && scope == RelayScope::LocalCommunity
+            && ev.kind != KIND_GIFT_WRAP
+        {
+            Some(ev.clone())
+        } else {
+            None
+        };
+        let accepted = match ev.kind {
             KIND_METADATA => {
                 let res = self.ingest_synced_profile_metadata_kind0(scope, &ev, trace_id);
                 zeroize_envelope(&mut ev);
-                res
+                res?
+            }
+            KIND_FOLLOW_LIST => {
+                let res = self.ingest_synced_follow_list_kind3(scope, &ev, trace_id);
+                zeroize_envelope(&mut ev);
+                res?
             }
             5 => {
                 let removed_market = self.ingest_synced_market_deletion_kind5(scope, &ev);
                 let removed_ts = self.ingest_synced_townsquare_deletion_kind5(scope, &ev, trace_id);
                 zeroize_envelope(&mut ev);
-                Ok(removed_market || removed_ts)
+                removed_market || removed_ts
             }
             6 => {
                 let ingested = self.ingest_synced_repost_kind6(scope, &ev, trace_id);
                 zeroize_envelope(&mut ev);
-                Ok(ingested)
+                ingested
             }
             7 => {
                 let ingested = self.ingest_synced_reaction_kind7(scope, &ev, trace_id);
                 zeroize_envelope(&mut ev);
-                Ok(ingested)
+                ingested
             }
             9 => {
                 let ingested = if scope == RelayScope::LocalCommunity {
@@ -3152,7 +3949,7 @@ impl AppRuntime {
                     false
                 };
                 zeroize_envelope(&mut ev);
-                Ok(ingested)
+                ingested
             }
             31925 => {
                 let ingested = if scope == RelayScope::LocalCommunity {
@@ -3161,16 +3958,16 @@ impl AppRuntime {
                     false
                 };
                 zeroize_envelope(&mut ev);
-                Ok(ingested)
+                ingested
             }
             30402 => {
                 let ingested_market = self.ingest_synced_market_listing_30402(scope, &ev, trace_id);
                 if is_townsquare_feed_event(&ev) {
                     let pushed = self.push_feed_event_bounded(scope, ev, trace_id)?;
-                    Ok(ingested_market || pushed)
+                    ingested_market || pushed
                 } else {
                     zeroize_envelope(&mut ev);
-                    Ok(ingested_market)
+                    ingested_market
                 }
             }
             KIND_CLASSROOM_SYLLABUS => {
@@ -3180,20 +3977,36 @@ impl AppRuntime {
                     false
                 };
                 zeroize_envelope(&mut ev);
-                Ok(ingested)
+                ingested
             }
             core_protocol_engine::workshop::KIND_WORKSHOP_MANIFEST => {
                 let ingested = if scope == RelayScope::LocalCommunity {
-                    self.ingest_synced_workshop_manifest_30078(&ev, trace_id)
+                    match ev.first_tag_value("d") {
+                        Some(d) if d == core_protocol_engine::workshop::WORKSHOP_MANIFEST_D_TAG => {
+                            self.ingest_synced_workshop_manifest_30078(&ev, trace_id)
+                        }
+                        Some(d) if d.starts_with(townsquare_chat::GROUP_METADATA_D_TAG_PREFIX) => {
+                            self.ingest_synced_nip29_group_metadata_30078(&ev, trace_id)
+                        }
+                        Some(d) if d == townsquare_chat::TOWNSQUARE_MODERATION_D_TAG => {
+                            self.ingest_synced_townsquare_moderation_30078(&ev, trace_id)
+                        }
+                        _ => false,
+                    }
                 } else {
                     false
                 };
                 zeroize_envelope(&mut ev);
-                Ok(ingested)
+                ingested
             }
             KIND_GIFT_WRAP => {
+                let ingested = if scope == RelayScope::LocalCommunity {
+                    self.ingest_synced_gift_wrap_1059(&ev, trace_id)?
+                } else {
+                    false
+                };
                 zeroize_envelope(&mut ev);
-                Ok(false)
+                ingested
             }
             1 if ev.first_tag_value("e").is_some() => {
                 let ingested = if scope == RelayScope::PublicInternational
@@ -3204,19 +4017,25 @@ impl AppRuntime {
                     self.ingest_synced_reply_kind1(scope, &ev, trace_id)
                 };
                 zeroize_envelope(&mut ev);
-                Ok(ingested)
+                ingested
             }
             _ if is_townsquare_feed_event(&ev) => {
                 if scope == RelayScope::LocalCommunity && ev.kind == KIND_CLASSROOM_LESSON {
                     let _ = self.ingest_classroom_lesson_30023(&ev, trace_id);
                 }
-                self.push_feed_event_bounded(scope, ev, trace_id)
+                self.push_feed_event_bounded(scope, ev, trace_id)?
             }
             _ => {
                 zeroize_envelope(&mut ev);
-                Ok(false)
+                false
+            }
+        };
+        if accepted {
+            if let Some(cached_ev) = raw_for_cache {
+                self.record_local_event_in_ram_cache(&cached_ev);
             }
         }
+        Ok(accepted)
     }
 
     fn persistence_port(&self) -> Arc<dyn LocalPersistencePort> {
@@ -3648,6 +4467,66 @@ impl AppRuntime {
             None => None,
         };
 
+        let hydrated_followed_pubkeys = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_FOLLOWED_PUBKEYS)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedFollowedPubkeys =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted followed_pubkeys_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        let hydrated_wallet_contacts = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_WALLET_CONTACTS)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedWalletContacts =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted wallet_contacts_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        let hydrated_synced_local_events = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_SYNCED_LOCAL_EVENTS)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedSyncedLocalEvents =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted synced_local_events_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        let hydrated_private_dms = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_PRIVATE_DMS)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedPrivateDms =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted private_dms_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
         let canon_root = std::fs::canonicalize(storage_root_dir).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                 .with_detail("failed to canonicalize storage root directory")
@@ -3797,6 +4676,110 @@ impl AppRuntime {
             self.hydrate_settings_prefs(settings, trace_id)?;
         }
 
+        let active_comm_id_for_cache = self
+            .communities
+            .lock()
+            .map(|g| g.active().community_id)
+            .unwrap_or_default();
+
+        // SEC-SB-03: Only hydrate `followed_pubkeys_v1` when `community_id` strictly matches active community!
+        if let Some(followed) = hydrated_followed_pubkeys {
+            if !active_comm_id_for_cache.is_empty()
+                && !followed.community_id.is_empty()
+                && followed.community_id == active_comm_id_for_cache
+            {
+                let mut clean_pks = Vec::new();
+                for pk in followed.pubkeys {
+                    let norm = pk.trim().to_ascii_lowercase();
+                    if is_canonical_hex64(&norm) && !clean_pks.contains(&norm) {
+                        clean_pks.push(norm);
+                        if clean_pks.len() >= MAX_FOLLOWED_PUBKEYS {
+                            break;
+                        }
+                    }
+                }
+                let mut guard = self.followed_pubkeys.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                guard.community_id = followed.community_id;
+                guard.pubkeys = clean_pks;
+                guard.updated_at_unix = followed.updated_at_unix;
+            }
+        }
+
+        if let Some(contacts_state) = hydrated_wallet_contacts {
+            let mut guard = self.wallet_contacts.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            guard.clear();
+            for contact in contacts_state.contacts.into_iter().take(MAX_WALLET_CONTACTS) {
+                if !contact.id.trim().is_empty()
+                    && !contact.display_name.trim().is_empty()
+                    && validate_lud16_format(&contact.lud16, trace_id).is_ok()
+                {
+                    guard.push(contact);
+                }
+            }
+        }
+
+        if let Some(cached_events) = hydrated_synced_local_events {
+            if !active_comm_id_for_cache.is_empty()
+                && cached_events.community_id == active_comm_id_for_cache
+            {
+                let mut verified_cached: Vec<NostrEventEnvelope> = cached_events
+                    .events
+                    .into_iter()
+                    .filter(|ev| {
+                        ev.kind != KIND_GIFT_WRAP
+                            && outbox::is_allowed_sync_or_outbox_kind(
+                                RelayScope::LocalCommunity,
+                                ev.kind,
+                            )
+                            && (ev.kind == 9735 || ev.has_nip70_protected_tag())
+                            && enforce_zero_gps_on_event(ev, trace_id).is_ok()
+                            && verify_nostr_event_signature(ev, trace_id).is_ok()
+                    })
+                    .take(MAX_PERSISTED_LOCAL_EVENTS)
+                    .collect();
+                // Deterministic replay order (`SEC-SB-02`): kind:0 -> kind:30078 -> normal -> kind:5,
+                // tie-breaking `(created_at ASC, id ASC)`.
+                sort_local_community_events_deterministic(&mut verified_cached);
+                {
+                    let mut c_guard = self.cached_local_events.lock().map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    })?;
+                    *c_guard = verified_cached.clone();
+                }
+                for ev in verified_cached {
+                    let _ = self.ingest_synced_event_bounded_internal(
+                        RelayScope::LocalCommunity,
+                        ev,
+                        false,
+                        trace_id,
+                    );
+                }
+            }
+        }
+
+        if let Some(cached_dms) = hydrated_private_dms {
+            if !active_comm_id_for_cache.is_empty()
+                && cached_dms.community_id == active_comm_id_for_cache
+            {
+                let mut dm_guard = self.private_dms.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                dm_guard.clear();
+                for dm in cached_dms.dms.into_iter().take(MAX_PERSISTED_PRIVATE_DMS) {
+                    if is_canonical_hex64(&dm.sender_pubkey)
+                        && is_canonical_hex64(&dm.recipient_pubkey)
+                        && !dm.content.trim().is_empty()
+                    {
+                        dm_guard.push(dm);
+                    }
+                }
+            }
+        }
+
         // SEC-M22-SPEC-03: Unconditionally purge Class B-1 private cache & staging leftovers on cold start!
         purge_private_media_b1_and_staging(&canon_root);
         {
@@ -3859,6 +4842,11 @@ impl AppRuntime {
         self.wipe_classroom_state();
         self.wipe_townsquare_and_chat_state();
         self.wipe_workshop_and_settings_state();
+        self.wipe_map_merchants_cache();
+        self.wipe_received_confidential_reports();
+        self.wipe_cached_local_events();
+        self.wipe_followed_pubkeys();
+        self.wipe_wallet_contacts();
 
         {
             let mut prefs = self
@@ -4195,9 +5183,21 @@ impl AppRuntime {
             .with_detail("pubkey must be canonical 64-char hex"));
         }
 
+        let active_comm = self
+            .communities
+            .lock()
+            .map(|g| g.active())
+            .unwrap_or_else(|_| self.default_communities_state().active());
         let private_hosts = self.known_private_hosts_snapshot();
         let own_personal_pk = self.security.loaded_vault_pubkey(trace_id).ok();
         let own_shop_pk = self.security.loaded_shop_vault_pubkey();
+        let (verified_merchants, community_stewards) = self.collect_authoritative_trust_sets(
+            &active_comm,
+            own_personal_pk.as_deref(),
+            own_shop_pk.as_deref(),
+        );
+        let auth_is_merchant = verified_merchants.contains(&pubkey);
+        let auth_is_steward = community_stewards.contains(&pubkey);
 
         let resolved: Option<ProfileByPubkeyDto> = {
             let p_guard = self.profiles.lock().map_err(|_| {
@@ -4242,6 +5242,8 @@ impl AppRuntime {
                                 website: meta.website.clone(),
                                 updated_at_unix: ev_opt.as_ref().map_or(0, |e| e.created_at),
                                 is_international: false,
+                                is_verified_merchant: auth_is_merchant,
+                                is_community_steward: auth_is_steward,
                             });
                         }
                     }
@@ -4260,6 +5262,8 @@ impl AppRuntime {
                             website: rec.website.clone(),
                             updated_at_unix: rec.updated_at_unix,
                             is_international: false,
+                            is_verified_merchant: auth_is_merchant,
+                            is_community_steward: auth_is_steward,
                         });
                     }
                 }
@@ -4290,6 +5294,8 @@ impl AppRuntime {
                         website,
                         updated_at_unix: rec.updated_at_unix,
                         is_international: true,
+                        is_verified_merchant: false,
+                        is_community_steward: false,
                     }
                 })
             } else {
@@ -4701,6 +5707,123 @@ impl AppRuntime {
         }
     }
 
+    /// Computes authoritative `(verified_merchant_pubkeys, community_steward_pubkeys)` strictly from
+    /// trusted Rust runtime sources (`SEC-SB-01` / `CR-SB-01` — NEVER from untrusted remote `kind:0`!).
+    /// Locks are acquired sequentially (never nested) so callers may safely invoke this before locking `self.profiles`.
+    fn collect_authoritative_trust_sets(
+        &self,
+        active_comm: &CommunityStateDto,
+        own_personal_pk: Option<&str>,
+        own_shop_pk: Option<&str>,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut merchants = BTreeSet::new();
+        let mut stewards = BTreeSet::new();
+        if active_comm.community_id.is_empty() {
+            return (merchants, stewards);
+        }
+
+        // 1. Authoritative community-verified merchant pins from `map_merchants_cache` (`ADR-0007`)
+        if let Ok(map_guard) = self.map_merchants_cache.lock() {
+            if let Some(ref cached) = *map_guard {
+                for pin in &cached.merchants {
+                    if pin.verified_by_community {
+                        if let Some(pk) = pin.merchant_pubkey.as_deref().filter(|s| is_canonical_hex64(s)) {
+                            merchants.insert(pk.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Active-community verified merchant `kind:30402` catalog / discount listings
+        if let Ok(listings) = self.market_listings.lock() {
+            for item in listings.iter() {
+                if item.community_id == active_comm.community_id
+                    && matches!(
+                        item.listing_type,
+                        ListingType::VerifiedMerchant | ListingType::VerifiedMerchantDiscount
+                    )
+                    && is_canonical_hex64(&item.author_pubkey)
+                {
+                    merchants.insert(item.author_pubkey.clone());
+                }
+            }
+        }
+
+        // 3. Relay-enforced LocalCommunity channel posts (`#merchants`/`#discounts` -> merchant;
+        //    `#board-private` strictly -> steward; `#announcements` excluded since Educators may post there)
+        if let Ok(feed) = self.townsquare_feed.lock() {
+            for (scope, ev) in feed.iter() {
+                if *scope != RelayScope::LocalCommunity || !is_canonical_hex64(&ev.pubkey) {
+                    continue;
+                }
+                for h in ev.tag_values("h") {
+                    match h.trim_start_matches('#') {
+                        "merchants" | "discounts" => {
+                            merchants.insert(ev.pubkey.clone());
+                        }
+                        "board-private" => {
+                            stewards.insert(ev.pubkey.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 4. Relay-enforced role group messages (`#merchants`, `#board-private`)
+        if let Ok(st) = self.townsquare_chat.lock() {
+            if let Some(msgs) = st.group_messages.get("merchants") {
+                for m in msgs {
+                    if is_canonical_hex64(&m.sender_pubkey) {
+                        merchants.insert(m.sender_pubkey.clone());
+                    }
+                }
+            }
+            if let Some(msgs) = st.group_messages.get("board-private") {
+                for m in msgs {
+                    if is_canonical_hex64(&m.sender_pubkey) {
+                        stewards.insert(m.sender_pubkey.clone());
+                    }
+                }
+            }
+        }
+
+        // 5. Board/Owner-verified Stewards from authenticated Workshop manifest & active community relay keys
+        if let Ok(ws) = self.workshop.lock() {
+            for s in &ws.stewards {
+                if is_canonical_hex64(&s.pubkey) {
+                    stewards.insert(s.pubkey.clone());
+                }
+            }
+        }
+        if let Some(pk) = active_comm.relay_pubkey.as_deref().filter(|s| is_canonical_hex64(s)) {
+            stewards.insert(pk.to_string());
+        }
+        if let Some(pk) = active_comm
+            .authoritative_lnurl_nostr_pubkey
+            .as_deref()
+            .filter(|s| is_canonical_hex64(s))
+        {
+            stewards.insert(pk.to_string());
+        }
+
+        // 6. Own provisioned Shop vault & own authoritative community role
+        if let Some(shop_pk) = own_shop_pk.filter(|s| is_canonical_hex64(s)) {
+            merchants.insert(shop_pk.to_string());
+        }
+        if let Some(own_pk) = own_personal_pk.filter(|s| is_canonical_hex64(s)) {
+            if active_comm.role == CommunityRole::VerifiedMerchant {
+                merchants.insert(own_pk.to_string());
+            }
+            if active_comm.role.is_steward() {
+                stewards.insert(own_pk.to_string());
+            }
+        }
+
+        (merchants, stewards)
+    }
+
     /// Projects a read-only Profile & Multi-Community state snapshot for `pca_runtime_query_profile_state_json`.
     #[must_use]
     pub fn query_profile_state(&self) -> ProfileStateSnapshotDto {
@@ -4721,6 +5844,13 @@ impl AppRuntime {
         );
         let shop_profile =
             self.build_profile_slot_snapshot(ProfileSlot::Shop, &active_community, now);
+        let own_personal_pk = self.security.loaded_vault_pubkey("q-prof-trust").ok();
+        let own_shop_pk = self.security.loaded_shop_vault_pubkey();
+        let (verified_merchants, community_stewards) = self.collect_authoritative_trust_sets(
+            &active_community,
+            own_personal_pk.as_deref(),
+            own_shop_pk.as_deref(),
+        );
         let synced_profiles: Vec<SyncedProfileSnapshotDto> = self
             .profiles
             .lock()
@@ -4736,6 +5866,12 @@ impl AppRuntime {
                         banner: rec.banner.clone(),
                         lud16: rec.lud16.clone(),
                         nip05: rec.nip05.clone(),
+                        is_shop_profile: rec.is_shop_profile,
+                        is_verified_merchant: verified_merchants.contains(pubkey),
+                        is_community_steward: community_stewards.contains(pubkey),
+                        role_badge: rec.role_badge.clone(),
+                        neighborhood_label: rec.neighborhood_label.clone(),
+                        linked_owner_pubkey: rec.linked_owner_pubkey.clone(),
                         updated_at_unix: rec.updated_at_unix,
                     })
                     .collect()
@@ -5963,6 +7099,8 @@ impl AppRuntime {
                 quiet_start_hour,
                 quiet_end_hour,
                 auto_lock_seconds,
+                language_code,
+                show_dock_labels,
             } => self.update_settings_preferences_inner(
                 UpdateSettingsPreferencesParams {
                     notifications_enabled,
@@ -5976,6 +7114,8 @@ impl AppRuntime {
                     quiet_start_hour,
                     quiet_end_hour,
                     auto_lock_seconds,
+                    language_code,
+                    show_dock_labels,
                 },
                 trace_id,
             ),
@@ -6048,6 +7188,48 @@ impl AppRuntime {
                 pubkey.zeroize();
                 outcome
             }
+            RuntimeCommand::QueryReceivedConfidentialReports => {
+                self.query_received_confidential_reports_inner(trace_id)
+            }
+            RuntimeCommand::FetchMapMerchants => self.fetch_map_merchants_inner(trace_id),
+            RuntimeCommand::QueryCachedMapMerchants => {
+                self.query_cached_map_merchants_inner(trace_id)
+            }
+            RuntimeCommand::ToggleFollowPubkey { mut pubkey } => {
+                let outcome = self.toggle_follow_pubkey_inner(&pubkey, trace_id);
+                pubkey.zeroize();
+                outcome
+            }
+            RuntimeCommand::QueryFollowedPubkeys => self.query_followed_pubkeys_inner(trace_id),
+            RuntimeCommand::AddWalletContact {
+                mut display_name,
+                mut lud16,
+                mut role_badge,
+                mut pubkey,
+            } => {
+                let outcome = self.add_wallet_contact_inner(
+                    &display_name,
+                    &lud16,
+                    role_badge.as_deref(),
+                    pubkey.as_deref(),
+                    trace_id,
+                );
+                display_name.zeroize();
+                lud16.zeroize();
+                if let Some(ref mut rb) = role_badge {
+                    rb.zeroize();
+                }
+                if let Some(ref mut pk) = pubkey {
+                    pk.zeroize();
+                }
+                outcome
+            }
+            RuntimeCommand::RemoveWalletContact { mut contact_id } => {
+                let outcome = self.remove_wallet_contact_inner(&contact_id, trace_id);
+                contact_id.zeroize();
+                outcome
+            }
+            RuntimeCommand::QueryWalletContacts => self.query_wallet_contacts_inner(trace_id),
             RuntimeCommand::LockAndWipeSession => {
                 self.wipe_all_volatile_state();
                 Ok("session-wiped".to_string())
@@ -6466,6 +7648,7 @@ impl AppRuntime {
         )?;
 
         self.upsert_local_market_listing(dto.clone(), trace_id)?;
+        self.record_and_persist_local_event_cache(&dto.event, trace_id)?;
 
         serde_json::to_string(&dto).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -6652,6 +7835,7 @@ impl AppRuntime {
             trace_id,
         )?;
         self.upsert_local_market_listing(dto.clone(), trace_id)?;
+        self.record_and_persist_local_event_cache(&dto.event, trace_id)?;
         serde_json::to_string(&dto).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                 .with_detail("failed to encode MarketListingDto JSON")
@@ -6756,6 +7940,7 @@ impl AppRuntime {
             trace_id,
         )?;
         self.upsert_local_market_listing(dto.clone(), trace_id)?;
+        self.record_and_persist_local_event_cache(&dto.event, trace_id)?;
         serde_json::to_string(&dto).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                 .with_detail("failed to encode MarketListingDto JSON")
@@ -6798,6 +7983,13 @@ impl AppRuntime {
             RelayScope::LocalCommunity,
             &active_comm.relay_url,
             envelope.clone(),
+            trace_id,
+        )?;
+        let listing_coord = format!("30402:{}:{}", existing.author_pubkey, existing.listing_id);
+        self.record_local_deletion_and_prune_cache(
+            &envelope,
+            &[existing.id.as_str()],
+            &[listing_coord.as_str()],
             trace_id,
         )?;
         {
@@ -6964,7 +8156,31 @@ impl AppRuntime {
             trace_id,
         )?;
 
-        let content_json = serde_json::to_string(&meta).map_err(|_| {
+        let mut content_val = serde_json::to_value(&meta).map_err(|_| {
+            DomainError::new(ErrorCode::ProfileMetadataInvalid, "app-runtime", trace_id)
+        })?;
+        let mut tags = vec![vec!["-".to_string()]];
+        if slot == ProfileSlot::Shop {
+            tags.push(vec!["kijiji_slot".to_string(), "shop".to_string()]);
+            if let Some(obj) = content_val.as_object_mut() {
+                obj.insert(
+                    "kijiji_slot".to_string(),
+                    serde_json::Value::String("shop".to_string()),
+                );
+                obj.insert("is_shop_profile".to_string(), serde_json::Value::Bool(true));
+                if !obj.contains_key("linked_owner_pubkey") {
+                    if let Ok(owner_pk) = self.security.loaded_vault_pubkey(trace_id) {
+                        if owner_pk != caller_pk {
+                            obj.insert(
+                                "linked_owner_pubkey".to_string(),
+                                serde_json::Value::String(owner_pk),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let content_json = serde_json::to_string(&content_val).map_err(|_| {
             DomainError::new(ErrorCode::ProfileMetadataInvalid, "app-runtime", trace_id)
         })?;
         let envelope = self.security.sign_and_validate_egress_event_for_slot(
@@ -6973,7 +8189,7 @@ impl AppRuntime {
             RelayScope::LocalCommunity,
             &[],
             0,
-            vec![vec!["-".to_string()]],
+            tags,
             content_json,
             self.entropy.as_ref(),
             trace_id,
@@ -6994,6 +8210,7 @@ impl AppRuntime {
                 envelope.clone(),
                 trace_id,
             )?;
+            self.record_and_persist_local_event_cache(&envelope, trace_id)?;
         }
         self.persist_profiles_state_if_configured(trace_id)?;
 
@@ -7041,6 +8258,7 @@ impl AppRuntime {
                         blossom_url: format!("https://media.{host}"),
                         lnurl_domain: DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(),
                         address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
+                        relay_pubkey: None,
                         authoritative_lnurl_nostr_pubkey: None,
                         fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
                         city_weather_code: CityWeatherCode::Sunny,
@@ -7064,6 +8282,7 @@ impl AppRuntime {
             dto
         };
         self.purge_private_media_if_configured();
+        self.purge_persisted_community_caches_if_configured();
         if let Ok(mut tr) = self.sync_tracker.lock() {
             tr.revoked_or_closed = false;
             tr.last_error_code = None;
@@ -7106,8 +8325,9 @@ impl AppRuntime {
             c_guard.active_community_id = found.community_id.clone();
             found
         };
-        // SEC-M22-SPEC-03: Unconditionally purge Class B-1 private media cache on community switch!
+        // SEC-M22-SPEC-03: Unconditionally purge Class B-1 private media cache & persisted community caches on community switch!
         self.purge_private_media_if_configured();
+        self.purge_persisted_community_caches_if_configured();
         if let Ok(mut tr) = self.sync_tracker.lock() {
             tr.revoked_or_closed = false;
             tr.last_error_code = None;
@@ -7184,40 +8404,48 @@ impl AppRuntime {
         }
 
         let now = self.security.now_unix();
-        // Enforce Zero-GPS on plaintext rumor before wrapping
-        let rumor = NostrEventEnvelope {
-            id: String::new(),
-            pubkey: sender_pk.clone(),
-            created_at: now,
-            kind: 14,
-            tags: vec![vec!["p".to_string(), recipient_pubkey.to_string()]],
-            content: trimmed.to_string(),
-            sig: String::new(),
-        };
-        enforce_zero_gps_on_event(&rumor, trace_id)?;
-
-        // Sign real BIP-340 ephemeral outer NIP-59 kind:1059 gift wrap (`ephemeral_pk != sender_pk`)
-        let wrap_nonce = hex::encode(self.entropy.random_32_bytes());
-        let wrapped_cipher_stub = format!("nip44v2:sealed:{wrap_nonce}");
-        let gift_wrap = sign_ephemeral_nostr_event(
-            self.entropy.as_ref(),
+        // Build canonical unsigned NIP-17 kind:14 rumor & enforce Zero-GPS before wrapping (`CRIT-02`)
+        let rumor = build_unsigned_nip59_rumor(
             &sender_pk,
             now,
-            1059,
-            vec![
-                vec!["-".to_string()],
-                vec!["p".to_string(), recipient_pubkey.to_string()],
-            ],
-            wrapped_cipher_stub,
+            14,
+            vec![vec!["p".to_string(), recipient_pubkey.to_string()]],
+            trimmed.to_string(),
+        );
+        enforce_zero_gps_on_event(&rumor, trace_id)?;
+
+        // Real NIP-44 v2 + NIP-59 kind:1059 Gift Wrap addressed strictly to recipient (`CRIT-02`)
+        let gift_wrap = self.security.create_nip59_gift_wrap(
+            &rumor,
+            recipient_pubkey,
+            now,
+            self.entropy.as_ref(),
             trace_id,
         )?;
-
         let _ = self.enqueue_signed_event_to_outbox(
             RelayScope::LocalCommunity,
             &active_comm.relay_url,
             gift_wrap.clone(),
             trace_id,
         )?;
+
+        // Also create and enqueue a self-copy wrap addressed to `sender_pk` when messaging a peer
+        // so the user's own sent DMs sync back cleanly across cold restarts!
+        if recipient_pubkey != sender_pk {
+            let self_wrap = self.security.create_nip59_gift_wrap(
+                &rumor,
+                &sender_pk,
+                now,
+                self.entropy.as_ref(),
+                trace_id,
+            )?;
+            let _ = self.enqueue_signed_event_to_outbox(
+                RelayScope::LocalCommunity,
+                &active_comm.relay_url,
+                self_wrap,
+                trace_id,
+            )?;
+        }
 
         let record = PrivateDmRecordDto {
             id: gift_wrap.id.clone(),
@@ -7239,11 +8467,39 @@ impl AppRuntime {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
             dm_guard.push(record.clone());
+            while dm_guard.len() > MAX_PRIVATE_DMS_IN_RAM {
+                let mut evicted = dm_guard.remove(0);
+                evicted.id.zeroize();
+                evicted.sender_pubkey.zeroize();
+                evicted.recipient_pubkey.zeroize();
+                evicted.peer_pubkey.zeroize();
+                evicted.content.zeroize();
+                evicted.protocol.zeroize();
+                zeroize_envelope(&mut evicted.gift_wrap_event);
+            }
         }
+        self.persist_private_dms_if_configured(trace_id)?;
 
         serde_json::to_string(&record).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
         })
+    }
+
+    fn derive_offline_steward_pubkey(seed_label: &str, trace_id: &str) -> Result<String, DomainError> {
+        let mut digest: [u8; 32] =
+            Sha256::digest(format!("kijiji:offline-steward:v1:{seed_label}").as_bytes()).into();
+        if let Ok(sk) = SigningKey::from_bytes(&digest) {
+            let pk = hex::encode(sk.verifying_key().to_bytes());
+            digest.zeroize();
+            return Ok(pk);
+        }
+        digest.zeroize();
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        let sk = SigningKey::from_bytes(&one).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })?;
+        Ok(hex::encode(sk.verifying_key().to_bytes()))
     }
 
     fn submit_confidential_report_inner(
@@ -7253,15 +8509,15 @@ impl AppRuntime {
         trace_id: &str,
     ) -> Result<String, DomainError> {
         let reporter_real_pk = self.security.loaded_vault_pubkey(trace_id)?;
-        let category = match category_raw.trim().to_ascii_lowercase().as_str() {
-            "spam" => ReportCategory::Spam,
-            "scam_or_phishing" | "scam_payment" => ReportCategory::ScamPayment,
-            "harassment" => ReportCategory::Harassment,
-            "csam_or_illegal" | "illegal_csam" => ReportCategory::IllegalCsam,
-            "impersonation" => ReportCategory::Impersonation,
-            "physical_safety" => ReportCategory::PhysicalSafety,
-            "doxxing_pii" => ReportCategory::DoxxingPii,
-            "misleading_offer" => ReportCategory::MisleadingOffer,
+        let (category, category_tag) = match category_raw.trim().to_ascii_lowercase().as_str() {
+            "spam" => (ReportCategory::Spam, "spam"),
+            "scam_or_phishing" | "scam_payment" => (ReportCategory::ScamPayment, "scam_payment"),
+            "harassment" => (ReportCategory::Harassment, "harassment"),
+            "csam_or_illegal" | "illegal_csam" => (ReportCategory::IllegalCsam, "illegal_csam"),
+            "impersonation" => (ReportCategory::Impersonation, "impersonation"),
+            "physical_safety" => (ReportCategory::PhysicalSafety, "physical_safety"),
+            "doxxing_pii" => (ReportCategory::DoxxingPii, "doxxing_pii"),
+            "misleading_offer" => (ReportCategory::MisleadingOffer, "misleading_offer"),
             _ => {
                 return Err(DomainError::new(
                     ErrorCode::ProfileMetadataInvalid,
@@ -7284,33 +8540,94 @@ impl AppRuntime {
             )
             .with_detail("invalid report target_ref"));
         }
+        // SEC-P4S5-CODE-07 #4: Strictly enforce Zero-GPS on confidential report target_ref BEFORE wrapping!
+        if contains_gps_pattern(&clean_target.to_ascii_lowercase()) {
+            return Err(DomainError::new(
+                ErrorCode::ZeroGpsViolation,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("confidential report target_ref violates Zero-GPS policy"));
+        }
+
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        let workshop_steward_pk = self
+            .workshop
+            .lock()
+            .ok()
+            .and_then(|ws| {
+                ws.stewards
+                    .iter()
+                    .find(|s| is_canonical_hex64(&s.pubkey))
+                    .map(|s| s.pubkey.clone())
+            });
+
+        let (steward_pk, should_enqueue_outbox) = if let Some(pk) = active_comm
+            .relay_pubkey
+            .as_deref()
+            .filter(|p| is_canonical_hex64(p))
+        {
+            (pk.to_string(), !active_comm.relay_url.is_empty())
+        } else if let Some(pk) = active_comm
+            .authoritative_lnurl_nostr_pubkey
+            .as_deref()
+            .filter(|p| is_canonical_hex64(p))
+        {
+            (pk.to_string(), !active_comm.relay_url.is_empty())
+        } else if let Some(pk) = workshop_steward_pk {
+            (pk, !active_comm.relay_url.is_empty())
+        } else if active_comm.relay_url.is_empty() || is_example_demo_relay(&active_comm.relay_url)
+        {
+            (
+                Self::derive_offline_steward_pubkey(&active_comm.community_id, trace_id)?,
+                false,
+            )
+        } else {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail(
+                "joined community relay lacks verified relay_pubkey/steward pubkey for confidential report encryption",
+            ));
+        };
 
         let now = self.security.now_unix();
         let report_nonce = hex::encode(self.entropy.random_32_bytes());
-        // Double-ephemeral NIP-56 (kind:1984) + NIP-59 (kind:1059) keys: ZERO reporter_real_pk!
-        let seal_ev = sign_ephemeral_nostr_event(
-            self.entropy.as_ref(),
-            &reporter_real_pk,
-            now,
-            1984,
-            vec![
-                vec!["-".to_string()],
-                vec!["report_nonce".to_string(), report_nonce.clone()],
-                vec!["target".to_string(), clean_target.to_string()],
-            ],
-            format!("confidential-report:{category_raw}"),
-            trace_id,
-        )?;
-        enforce_zero_gps_on_event(&seal_ev, trace_id)?;
-        let outer_ev = sign_ephemeral_nostr_event(
-            self.entropy.as_ref(),
-            &reporter_real_pk,
-            now,
-            1059,
-            vec![vec!["-".to_string()]],
-            format!("nip59:double-ephemeral:{report_nonce}"),
-            trace_id,
-        )?;
+        // Real NIP-44 v2 + double-ephemeral NIP-59 (kind:1059 -> kind:13 -> kind:1984): ZERO reporter_real_pk!
+        let (gift_wrap, ephemeral_outer_pk, ephemeral_seal_pk) =
+            create_double_ephemeral_confidential_report_gift_wrap(
+                category_tag,
+                &report_nonce,
+                clean_target,
+                &steward_pk,
+                &reporter_real_pk,
+                now,
+                self.entropy.as_ref(),
+                trace_id,
+            )?;
+
+        let gift_wrap_json = serde_json::to_string(&gift_wrap).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })?;
+        // SEC-P2-002 Vector A + SEC-SB-06 invariant: NEITHER hex pubkey NOR Bech32 `npub1...` of
+        // `reporter_real_pk` may ever appear in `gift_wrap` OR `wire_json`!
+        let reporter_real_npub =
+            core_custody::encode_pubkey_hex_to_npub(&reporter_real_pk).ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::TelemetryRedactionBreach,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("failed to derive reporter npub for blindness assertion")
+            })?;
+        assert_reporter_blind_wire_json(&gift_wrap_json, &reporter_real_pk, trace_id)?;
+        assert_reporter_blind_wire_json(&gift_wrap_json, &reporter_real_npub, trace_id)?;
 
         let payload = serde_json::json!({
             "report_id": report_nonce,
@@ -7318,18 +8635,449 @@ impl AppRuntime {
             "category": category,
             "is_p0_urgent": category.is_p0_urgent(),
             "target_ref": clean_target,
-            "outer_kind": outer_ev.kind,
-            "inner_kind": seal_ev.kind,
-            "ephemeral_outer_pubkey": outer_ev.pubkey,
-            "ephemeral_seal_pubkey": seal_ev.pubkey,
+            "outer_kind": gift_wrap.kind,
+            "inner_kind": KIND_CONFIDENTIAL_REPORT_RUMOR,
+            "ephemeral_outer_pubkey": ephemeral_outer_pk,
+            "ephemeral_seal_pubkey": ephemeral_seal_pk,
             "created_at_unix": now,
         });
         let wire_json = serde_json::to_string(&payload).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
         })?;
-        // SEC-P2-002 Vector A invariant: reporter_real_pk appears 0 times!
         assert_reporter_blind_wire_json(&wire_json, &reporter_real_pk, trace_id)?;
+        assert_reporter_blind_wire_json(&wire_json, &reporter_real_npub, trace_id)?;
+
+        if should_enqueue_outbox {
+            let _ = self.enqueue_signed_event_to_outbox(
+                RelayScope::LocalCommunity,
+                &active_comm.relay_url,
+                gift_wrap,
+                trace_id,
+            )?;
+        }
+
         Ok(wire_json)
+    }
+
+    fn query_received_confidential_reports_inner(
+        &self,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        if active_comm.community_id.is_empty() || !active_comm.role.is_steward() {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("confidential abuse report queue is restricted strictly to Stewards"));
+        }
+        let reports = self
+            .received_confidential_reports
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .clone();
+        serde_json::to_string(&serde_json::json!({ "reports": reports })).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    /// Fetches `GET https://<relay_host>/api/v1/map/merchants` authenticated with NIP-98 (`kind:27235`),
+    /// caches the verified `MapMerchantsWireResponse` (ZERO `tile_url_template`, `SEC-ADR07-01`),
+    /// and returns its JSON (`C7b`, `ADR-0007`).
+    fn fetch_map_merchants_inner(&self, trace_id: &str) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        if active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before fetching community map merchants"));
+        }
+        let (canonical_wss, relay_host) =
+            validate_relay_origin_for_https(&active_comm.relay_url, trace_id)?;
+        let map_url = format!("https://{relay_host}/api/v1/map/merchants");
+        let auth_json = self.sign_nip98_http_auth_json("GET", &map_url, None, false, trace_id)?;
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss.clone();
+        let tid = trace_id.to_string();
+        let response = self.run_async(trace_id, async move {
+            net.fetch_map_merchants(&wss_owned, &auth_json, cancel_rx, &tid)
+                .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        // Ensure active community didn't switch while request was in flight
+        let still_same_comm = self
+            .communities
+            .lock()
+            .map(|g| g.active().relay_url == active_comm.relay_url)
+            .unwrap_or(false);
+        if still_same_comm {
+            let mut cache = self.map_merchants_cache.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            *cache = Some(response.clone());
+        }
+        serde_json::to_string(&response).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode MapMerchantsWireResponse JSON")
+        })
+    }
+
+    fn query_cached_map_merchants_inner(&self, trace_id: &str) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let cached = self
+            .map_merchants_cache
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .clone();
+        serde_json::to_string(&cached).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    fn refresh_map_merchants_best_effort(&self, active_relay_url: &str, epoch: u64, trace_id: &str) {
+        if !self.network.is_live_enabled() || active_relay_url.is_empty() {
+            return;
+        }
+        let Ok((canonical_wss, relay_host)) =
+            validate_relay_origin_for_https(active_relay_url, trace_id)
+        else {
+            return;
+        };
+        let map_url = format!("https://{relay_host}/api/v1/map/merchants");
+        let Ok(auth_json) = self.sign_nip98_http_auth_json("GET", &map_url, None, false, trace_id)
+        else {
+            return;
+        };
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let tid = trace_id.to_string();
+        if let Ok(response) = self.run_async(trace_id, async move {
+            net.fetch_map_merchants(&wss_owned, &auth_json, cancel_rx, &tid)
+                .await
+        }) {
+            if self.session_epoch.load(Ordering::SeqCst) == epoch {
+                let still_same_comm = self
+                    .communities
+                    .lock()
+                    .map(|g| g.active().relay_url == active_relay_url)
+                    .unwrap_or(false);
+                if still_same_comm {
+                    if let Ok(mut cache) = self.map_merchants_cache.lock() {
+                        *cache = Some(response);
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle_follow_pubkey_inner(
+        &self,
+        pubkey_raw: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let own_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let clean_pk = pubkey_raw.trim().to_ascii_lowercase();
+        if !is_canonical_hex64(&clean_pk) {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("followed pubkey must be canonical 64-char lowercase hex"));
+        }
+        if clean_pk == own_pk {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("cannot follow own pubkey"));
+        }
+
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        let now = self.security.now_unix();
+        let (following, followed_pubkeys) = {
+            let mut guard = self.followed_pubkeys.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            if guard.community_id != active_comm.community_id {
+                for pk in &mut guard.pubkeys {
+                    pk.zeroize();
+                }
+                guard.pubkeys.clear();
+                guard.community_id = active_comm.community_id.clone();
+            }
+            let following = if let Some(pos) = guard.pubkeys.iter().position(|pk| pk == &clean_pk) {
+                guard.pubkeys.remove(pos);
+                false
+            } else {
+                if guard.pubkeys.len() >= MAX_FOLLOWED_PUBKEYS {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayRateLimited,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("maximum of 500 followed pubkeys reached"));
+                }
+                guard.pubkeys.push(clean_pk.clone());
+                guard.pubkeys.sort();
+                guard.pubkeys.dedup();
+                true
+            };
+            guard.updated_at_unix = now;
+            (following, guard.pubkeys.clone())
+        };
+        self.persist_followed_pubkeys_if_configured(trace_id)?;
+
+        // Sign & enqueue NIP-02 kind:3 contact list STRICTLY to LocalCommunity (NEVER public relays!)
+        if !active_comm.relay_url.is_empty() {
+            let mut tags = Vec::with_capacity(followed_pubkeys.len().saturating_add(1));
+            tags.push(vec!["-".to_string()]);
+            for pk in &followed_pubkeys {
+                tags.push(vec!["p".to_string(), pk.clone()]);
+            }
+            let kind3_ev = self.security.sign_and_validate_egress_event(
+                RelayScope::LocalCommunity,
+                RelayScope::LocalCommunity,
+                &[],
+                KIND_FOLLOW_LIST,
+                tags,
+                String::new(),
+                self.entropy.as_ref(),
+                trace_id,
+            )?;
+            let _ = self.enqueue_signed_event_to_outbox(
+                RelayScope::LocalCommunity,
+                &active_comm.relay_url,
+                kind3_ev,
+                trace_id,
+            )?;
+        }
+
+        serde_json::to_string(&serde_json::json!({
+            "pubkey": clean_pk,
+            "following": following,
+            "followed_pubkeys": followed_pubkeys,
+        }))
+        .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+    }
+
+    fn query_followed_pubkeys_inner(&self, trace_id: &str) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let pubkeys = self
+            .followed_pubkeys
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .pubkeys
+            .clone();
+        serde_json::to_string(&serde_json::json!({ "pubkeys": pubkeys })).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    fn add_wallet_contact_inner(
+        &self,
+        display_name_raw: &str,
+        lud16_raw: &str,
+        role_badge_opt: Option<&str>,
+        pubkey_opt: Option<&str>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let clean_name = display_name_raw.trim();
+        if clean_name.is_empty()
+            || clean_name.chars().count() > 64
+            || has_forbidden_control_or_bidi(clean_name, false)
+        {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("wallet contact display_name must be 1..=64 clean plain-text chars"));
+        }
+        reject_raw_html_or_script(clean_name, trace_id)?;
+        if contains_gps_pattern(&clean_name.to_ascii_lowercase()) {
+            return Err(DomainError::new(
+                ErrorCode::ZeroGpsViolation,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("wallet contact display_name violates Zero-GPS policy"));
+        }
+
+        let clean_lud16 = validate_lud16_format(lud16_raw, trace_id)?;
+        if contains_gps_pattern(&clean_lud16.to_ascii_lowercase()) {
+            return Err(DomainError::new(
+                ErrorCode::ZeroGpsViolation,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("wallet contact lud16 violates Zero-GPS policy"));
+        }
+
+        let clean_role_badge = match role_badge_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(rb) => {
+                if rb.chars().count() > 40 || has_forbidden_control_or_bidi(rb, false) {
+                    return Err(DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("wallet contact role_badge must be <= 40 plain-text chars"));
+                }
+                reject_raw_html_or_script(rb, trace_id)?;
+                if contains_gps_pattern(&rb.to_ascii_lowercase()) {
+                    return Err(DomainError::new(
+                        ErrorCode::ZeroGpsViolation,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("wallet contact role_badge violates Zero-GPS policy"));
+                }
+                Some(rb.to_string())
+            }
+            None => None,
+        };
+
+        let clean_pubkey = match pubkey_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pk_raw) => {
+                let norm = pk_raw.to_ascii_lowercase();
+                if !is_canonical_hex64(&norm) {
+                    return Err(DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("wallet contact pubkey must be canonical 64-char lowercase hex"));
+                }
+                Some(norm)
+            }
+            None => None,
+        };
+
+        let now = self.security.now_unix();
+        let mut id_bytes = [0u8; 8];
+        self.entropy.fill_bytes(&mut id_bytes);
+        let new_id = format!("wc_{}", hex::encode(id_bytes));
+
+        let saved = {
+            let mut guard = self.wallet_contacts.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            if let Some(existing) = guard.iter_mut().find(|c| c.lud16 == clean_lud16) {
+                existing.display_name = clean_name.to_string();
+                existing.role_badge = clean_role_badge;
+                existing.pubkey = clean_pubkey;
+                existing.clone()
+            } else {
+                if guard.len() >= MAX_WALLET_CONTACTS {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayRateLimited,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("maximum of 256 wallet contacts reached"));
+                }
+                let contact = WalletContactDto {
+                    id: new_id,
+                    display_name: clean_name.to_string(),
+                    lud16: clean_lud16,
+                    role_badge: clean_role_badge,
+                    pubkey: clean_pubkey,
+                    created_at_unix: now,
+                };
+                guard.push(contact.clone());
+                contact
+            }
+        };
+        self.persist_wallet_contacts_if_configured(trace_id)?;
+
+        serde_json::to_string(&saved).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    fn remove_wallet_contact_inner(
+        &self,
+        contact_id_raw: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let clean_id = contact_id_raw.trim();
+        if clean_id.is_empty()
+            || clean_id.len() > 128
+            || has_forbidden_control_or_bidi(clean_id, false)
+        {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("invalid wallet contact_id"));
+        }
+        let removed = {
+            let mut guard = self.wallet_contacts.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            if let Some(pos) = guard.iter().position(|c| c.id == clean_id) {
+                let mut old = guard.remove(pos);
+                old.id.zeroize();
+                old.display_name.zeroize();
+                old.lud16.zeroize();
+                if let Some(ref mut rb) = old.role_badge {
+                    rb.zeroize();
+                }
+                if let Some(ref mut pk) = old.pubkey {
+                    pk.zeroize();
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.persist_wallet_contacts_if_configured(trace_id)?;
+        }
+        serde_json::to_string(&serde_json::json!({
+            "removed": removed,
+            "contact_id": clean_id,
+        }))
+        .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+    }
+
+    fn query_wallet_contacts_inner(&self, trace_id: &str) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let contacts = self
+            .wallet_contacts
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .clone();
+        serde_json::to_string(&serde_json::json!({ "contacts": contacts })).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
     }
 
     // =========================================================================
@@ -7551,6 +9299,7 @@ impl AppRuntime {
                         blossom_url: format!("https://media.{relay_host}"),
                         lnurl_domain: DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(),
                         address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
+                        relay_pubkey: None,
                         authoritative_lnurl_nostr_pubkey: None,
                         fiat_currency: DEFAULT_FIAT_CURRENCY.to_string(),
                         city_weather_code: CityWeatherCode::Sunny,
@@ -7593,6 +9342,7 @@ impl AppRuntime {
                 (comm, card)
             };
             self.purge_private_media_if_configured();
+            self.purge_persisted_community_caches_if_configured();
             self.prune_colliding_public_relays_for_origins(
                 &[dto.relay_url.as_str(), dto.blossom_url.as_str()],
                 trace_id,
@@ -7740,6 +9490,12 @@ impl AppRuntime {
             .as_ref()
             .map(|lp| lp.authoritative_lnurl_nostr_pubkey.clone());
         let comm_id = fetched.relay_host.replace('.', "-");
+        let validated_relay_pubkey = fetched
+            .pubkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|pk| is_canonical_hex64(pk))
+            .map(ToString::to_string);
         let comm_dto = CommunityStateDto {
             community_id: comm_id.clone(),
             name: card.name.clone(),
@@ -7747,6 +9503,7 @@ impl AppRuntime {
             blossom_url: fetched.canonical_blossom_url.clone(),
             lnurl_domain,
             address_rail_mode,
+            relay_pubkey: validated_relay_pubkey,
             authoritative_lnurl_nostr_pubkey: authoritative_pk,
             fiat_currency: card.local_currency.clone(),
             city_weather_code: CityWeatherCode::Sunny,
@@ -7781,16 +9538,28 @@ impl AppRuntime {
             c_guard.active_community_id = comm_dto.community_id.clone();
         }
 
-        // Purge prior community's Class B-1 private cache & synced neighbor profiles BEFORE
+        // Purge prior community's Class B-1 private cache, persisted community caches & synced neighbor profiles BEFORE
         // ingesting the newly joined community's events (`SEC-M22-SPEC-03` / `COND-01` / `SEC-B1-02`).
         self.purge_private_media_if_configured();
+        self.purge_persisted_community_caches_if_configured();
         self.apply_automatic_safe_fallback_for_active_community(trace_id);
 
+        // SEC-SB-02: Sort inbound community batch deterministically (`kind:0 -> 30078 -> normal -> kind:5`,
+        // tie-breaking `(created_at ASC, id ASC)`) before ingestion!
+        sort_local_community_events_deterministic(&mut valid_events);
         let mut synced_event_count: u32 = 0;
         for ev in valid_events {
-            if self.ingest_synced_event_bounded(RelayScope::LocalCommunity, ev, trace_id)? {
+            if self.ingest_synced_event_bounded_internal(
+                RelayScope::LocalCommunity,
+                ev,
+                true,
+                trace_id,
+            )? {
                 synced_event_count = synced_event_count.saturating_add(1);
             }
+        }
+        if synced_event_count > 0 {
+            self.persist_synced_local_events_if_configured(trace_id)?;
         }
         {
             let mut cur_guard = self.sync_cursors.lock().map_err(|_| {
@@ -7892,6 +9661,7 @@ impl AppRuntime {
 
         let mut flushed_count: u32 = 0;
         let mut dropped_rejected_count: u32 = 0;
+        let mut first_public_err: Option<DomainError> = None;
 
         for entry in snapshot_entries {
             self.ensure_epoch_unchanged(epoch, trace_id)?;
@@ -7912,7 +9682,7 @@ impl AppRuntime {
                             trace_id,
                         );
                         if let Ok(mut ob) = self.outbox.lock() {
-                            ob.remove_by_event_id(&entry.event.id);
+                            ob.remove_by_event_id_and_relay(&entry.event.id, &entry.origin_relay_url);
                         }
                         dropped_rejected_count = dropped_rejected_count.saturating_add(1);
                         continue;
@@ -7926,7 +9696,7 @@ impl AppRuntime {
                         trace_id,
                     ) {
                         if let Ok(mut ob) = self.outbox.lock() {
-                            ob.remove_by_event_id(&entry.event.id);
+                            ob.remove_by_event_id_and_relay(&entry.event.id, &entry.origin_relay_url);
                         }
                         if let Ok(mut tr) = self.sync_tracker.lock() {
                             tr.last_error_code = Some(err.code.as_str().to_string());
@@ -7950,6 +9720,8 @@ impl AppRuntime {
                     match pub_res {
                         Ok(res) if res.revoked_or_closed => {
                             self.purge_private_media_if_configured();
+                            self.purge_persisted_community_caches_if_configured();
+                            let _ = self.persist_townsquare_chat_state_if_configured(trace_id);
                             if let Ok(mut tr) = self.sync_tracker.lock() {
                                 tr.revoked_or_closed = true;
                                 tr.connectivity = SyncConnectivity::Disconnected;
@@ -7966,13 +9738,13 @@ impl AppRuntime {
                         }
                         Ok(res) if res.accepted || res.message.to_ascii_lowercase().contains("duplicate") => {
                             if let Ok(mut ob) = self.outbox.lock() {
-                                ob.remove_by_event_id(&entry.event.id);
+                                ob.remove_by_event_id_and_relay(&entry.event.id, &entry.origin_relay_url);
                             }
                             flushed_count = flushed_count.saturating_add(1);
                         }
                         Ok(_) => {
                             if let Ok(mut ob) = self.outbox.lock() {
-                                ob.remove_by_event_id(&entry.event.id);
+                                ob.remove_by_event_id_and_relay(&entry.event.id, &entry.origin_relay_url);
                             }
                             dropped_rejected_count = dropped_rejected_count.saturating_add(1);
                         }
@@ -7982,6 +9754,8 @@ impl AppRuntime {
                                 ErrorCode::RelayMembershipDenied | ErrorCode::RelayChannelAclDenied
                             ) {
                                 self.purge_private_media_if_configured();
+                                self.purge_persisted_community_caches_if_configured();
+                                let _ = self.persist_townsquare_chat_state_if_configured(trace_id);
                                 if let Ok(mut tr) = self.sync_tracker.lock() {
                                     tr.revoked_or_closed = true;
                                     tr.connectivity = SyncConnectivity::Disconnected;
@@ -8007,7 +9781,7 @@ impl AppRuntime {
                         trace_id,
                     ) {
                         if let Ok(mut ob) = self.outbox.lock() {
-                            ob.remove_by_event_id(&entry.event.id);
+                            ob.remove_by_event_id_and_relay(&entry.event.id, &entry.origin_relay_url);
                         }
                         if let Ok(mut tr) = self.sync_tracker.lock() {
                             tr.last_error_code = Some(err.code.as_str().to_string());
@@ -8040,7 +9814,7 @@ impl AppRuntime {
                     match pub_res {
                         Ok((accepted, msg)) => {
                             if let Ok(mut ob) = self.outbox.lock() {
-                                ob.remove_by_event_id(&entry.event.id);
+                                ob.remove_by_event_id_and_relay(&entry.event.id, &entry.origin_relay_url);
                             }
                             if accepted || msg.to_ascii_lowercase().contains("duplicate") {
                                 flushed_count = flushed_count.saturating_add(1);
@@ -8049,11 +9823,12 @@ impl AppRuntime {
                             }
                         }
                         Err(err) => {
+                            // CR-SB-04: Record first transient public relay error and continue flushing
+                            // remaining relay entries instead of short-circuiting healthy relays!
                             if let Ok(mut tr) = self.sync_tracker.lock() {
                                 tr.last_error_code = Some(err.code.as_str().to_string());
                             }
-                            self.persist_outbox_state_if_configured(trace_id)?;
-                            return Err(err);
+                            first_public_err = first_public_err.or(Some(err));
                         }
                     }
                 }
@@ -8062,6 +9837,9 @@ impl AppRuntime {
 
         self.ensure_epoch_unchanged(epoch, trace_id)?;
         self.persist_outbox_state_if_configured(trace_id)?;
+        if let Some(err) = first_public_err {
+            return Err(err);
+        }
         let remaining_count = self
             .outbox
             .lock()
@@ -8207,8 +9985,11 @@ impl AppRuntime {
                 Ok(comm_batch) => {
                     self.ensure_epoch_unchanged(epoch, trace_id)?;
                     if comm_batch.revoked_or_closed {
-                        // SEC-M22-SPEC-03 / NEG-13: Immediate teardown + B-1 cache purge + pause local outbox!
+                        // SEC-M22-SPEC-03 / NEG-13 / SEC-SB-05: Immediate teardown + B-1 cache, persisted community cache,
+                        // and `townsquare_chat_v1` SQLite scrub + pause local outbox!
                         self.purge_private_media_if_configured();
+                        self.purge_persisted_community_caches_if_configured();
+                        let _ = self.persist_townsquare_chat_state_if_configured(trace_id);
                         if let Ok(mut tr) = self.sync_tracker.lock() {
                             tr.revoked_or_closed = true;
                             tr.connectivity = SyncConnectivity::Disconnected;
@@ -8245,8 +10026,10 @@ impl AppRuntime {
                         err.code,
                         ErrorCode::RelayMembershipDenied | ErrorCode::RelayChannelAclDenied
                     ) {
-                        // SEC-M22-SPEC-03 / NEG-13: Strict fail-closed on joined-relay revocation!
+                        // SEC-M22-SPEC-03 / NEG-13 / SEC-SB-05: Strict fail-closed on joined-relay revocation!
                         self.purge_private_media_if_configured();
+                        self.purge_persisted_community_caches_if_configured();
+                        let _ = self.persist_townsquare_chat_state_if_configured(trace_id);
                         if let Ok(mut tr) = self.sync_tracker.lock() {
                             tr.revoked_or_closed = true;
                             tr.connectivity = SyncConnectivity::Disconnected;
@@ -8331,18 +10114,30 @@ impl AppRuntime {
         // SEC-M22-SPEC-04: Re-verify session_epoch strictly BEFORE committing pulled events or cursors!
         self.ensure_epoch_unchanged(epoch, trace_id)?;
 
+        // SEC-SB-02: Sort inbound community batch deterministically (`kind:0 -> 30078 -> normal -> kind:5`,
+        // tie-breaking `(created_at ASC, id ASC)`) before ingestion!
+        sort_local_community_events_deterministic(&mut valid_comm_events);
         let mut pulled_community_events: u32 = 0;
         for ev in valid_comm_events {
-            if self.ingest_synced_event_bounded(RelayScope::LocalCommunity, ev, trace_id)? {
+            if self.ingest_synced_event_bounded_internal(
+                RelayScope::LocalCommunity,
+                ev,
+                true,
+                trace_id,
+            )? {
                 pulled_community_events = pulled_community_events.saturating_add(1);
             }
+        }
+        if pulled_community_events > 0 {
+            self.persist_synced_local_events_if_configured(trace_id)?;
         }
         let mut pulled_public_events: u32 = 0;
         for (pub_url, p_events, p_ts) in valid_pub_batches {
             for ev in p_events {
-                if self.ingest_synced_event_bounded(
+                if self.ingest_synced_event_bounded_internal(
                     RelayScope::PublicInternational,
                     ev,
+                    false,
                     trace_id,
                 )? {
                     pulled_public_events = pulled_public_events.saturating_add(1);
@@ -8386,6 +10181,8 @@ impl AppRuntime {
                     tr.last_error_code = None;
                 }
                 self.persist_sync_cursors_if_configured(trace_id)?;
+                // C7b / ADR-0007: Best-effort refresh of community map merchant pins after WS sync succeeds
+                self.refresh_map_merchants_best_effort(&active_comm.relay_url, epoch, trace_id);
             }
             Some(err) => {
                 let effective_err = if active_comm.relay_url.is_empty()
@@ -8410,6 +10207,8 @@ impl AppRuntime {
                     return Err(effective_err);
                 }
                 self.persist_sync_cursors_if_configured(trace_id)?;
+                // C7b / ADR-0007: Best-effort refresh of community map merchant pins after WS sync succeeds
+                self.refresh_map_merchants_best_effort(&active_comm.relay_url, epoch, trace_id);
             }
         }
 
@@ -11333,23 +13132,36 @@ impl AppRuntime {
             Vec::new()
         };
 
-        // Queue encrypted NIP-17/NIP-44 (kind:1059) progress receipt per verified local educator!
+        // Queue real NIP-44 v2 / NIP-59 (`kind:1059`) progress receipt per verified local educator (`CR-SB-08`)!
         let mut progress_recipient_count: u32 = 0;
         if !target_educators.is_empty() {
             let learner_pk = self.security.loaded_vault_pubkey(trace_id)?;
+            let progress_body = serde_json::json!({
+                "type": "classroom_progress",
+                "course_id": clean_course_id,
+                "lesson_id": clean_lesson_id,
+                "completed_at_unix": now_unix,
+            })
+            .to_string();
             for educator_pk in &target_educators {
-                let wrap_nonce = hex::encode(self.entropy.random_32_bytes());
-                let sealed_payload = format!("nip44v2:sealed:progress:{wrap_nonce}");
-                let gift_wrap = sign_ephemeral_nostr_event(
-                    self.entropy.as_ref(),
+                let rumor = build_unsigned_nip59_rumor(
                     &learner_pk,
                     now_unix,
-                    KIND_GIFT_WRAP,
+                    14,
                     vec![
-                        vec!["-".to_string()],
                         vec!["p".to_string(), educator_pk.clone()],
+                        vec!["t".to_string(), "classroom-progress".to_string()],
+                        vec!["course".to_string(), clean_course_id.clone()],
+                        vec!["lesson".to_string(), clean_lesson_id.clone()],
                     ],
-                    sealed_payload,
+                    progress_body.clone(),
+                );
+                enforce_zero_gps_on_event(&rumor, trace_id)?;
+                let gift_wrap = self.security.create_nip59_gift_wrap(
+                    &rumor,
+                    educator_pk,
+                    now_unix,
+                    self.entropy.as_ref(),
                     trace_id,
                 )?;
                 let _ = self.enqueue_signed_event_to_outbox(
@@ -11605,18 +13417,28 @@ impl AppRuntime {
 
         let mut envelope_count: u32 = 0;
         for educator_pk in &target_educators {
-            let wrap_nonce = hex::encode(self.entropy.random_32_bytes());
-            let sealed_payload = format!("nip44v2:sealed:homework:{wrap_nonce}");
-            let gift_wrap = sign_ephemeral_nostr_event(
-                self.entropy.as_ref(),
+            let mut rumor_tags = vec![
+                vec!["p".to_string(), educator_pk.clone()],
+                vec!["t".to_string(), "classroom-homework".to_string()],
+                vec!["course".to_string(), clean_course_id.clone()],
+                vec!["lesson".to_string(), clean_lesson_id.clone()],
+            ];
+            if let Some(digest) = attachment_sha256 {
+                rumor_tags.push(vec!["x".to_string(), digest.to_string()]);
+            }
+            let rumor = build_unsigned_nip59_rumor(
                 &learner_pk,
                 now_unix,
-                KIND_GIFT_WRAP,
-                vec![
-                    vec!["-".to_string()],
-                    vec!["p".to_string(), educator_pk.clone()],
-                ],
-                sealed_payload,
+                14,
+                rumor_tags,
+                trimmed.to_string(),
+            );
+            enforce_zero_gps_on_event(&rumor, trace_id)?;
+            let gift_wrap = self.security.create_nip59_gift_wrap(
+                &rumor,
+                educator_pk,
+                now_unix,
+                self.entropy.as_ref(),
                 trace_id,
             )?;
             let _ = self.enqueue_signed_event_to_outbox(
@@ -11877,46 +13699,48 @@ fn percent_encode_rfc3986(input: &str) -> String {
     out
 }
 
-fn sign_ephemeral_nostr_event(
-    entropy: &dyn EntropyPort,
-    forbidden_pubkey: &str,
-    created_at: i64,
-    kind: u16,
-    tags: Vec<Vec<String>>,
-    content: String,
-    trace_id: &str,
-) -> Result<NostrEventEnvelope, DomainError> {
-    for _ in 0..16 {
-        let raw_sk = Zeroizing::new(entropy.random_32_bytes());
-        let Ok(sk) = SigningKey::from_bytes(&*raw_sk) else {
-            continue;
+/// Returns `true` iff `raw` matches a reserved community trust title (`SEC-SB-01` / `CR-SB-01`)
+/// that untrusted remote `kind:0` metadata MUST NEVER self-assert as `role_badge`.
+fn is_reserved_trust_role_badge(raw: &str) -> bool {
+    let collapsed = raw
+        .trim()
+        .to_ascii_lowercase()
+        .split(|c: char| c.is_whitespace() || c == '_' || c == '-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    matches!(
+        collapsed.as_str(),
+        "owner"
+            | "board admin"
+            | "moderator"
+            | "steward"
+            | "community steward"
+            | "verified merchant"
+            | "shop profile"
+            | "merchant"
+            | "admin"
+            | "educator"
+    )
+}
+
+/// Deterministic priority sort for `LocalCommunity` event batches (`SEC-SB-02`):
+/// `kind:0 -> kind:30078 -> normal -> kind:5`, tie-breaking strictly by `(created_at ASC, id ASC)`.
+fn sort_local_community_events_deterministic(events: &mut [NostrEventEnvelope]) {
+    events.sort_by(|a, b| {
+        let prio = |kind: u16| -> u8 {
+            match kind {
+                0 => 0,
+                30078 => 1,
+                5 => 3,
+                _ => 2,
+            }
         };
-        let pubkey = hex::encode(sk.verifying_key().to_bytes());
-        if pubkey == forbidden_pubkey {
-            continue;
-        }
-        let serialized = serde_json::json!([0, pubkey, created_at, kind, tags, content]).to_string();
-        let id_bytes: [u8; 32] = Sha256::digest(serialized.as_bytes()).into();
-        let id = hex::encode(id_bytes);
-        let aux = Zeroizing::new(entropy.random_32_bytes());
-        let sig = sk
-            .sign_prehash_with_aux_rand(&id_bytes, &aux)
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?;
-        return Ok(NostrEventEnvelope {
-            id,
-            pubkey,
-            created_at,
-            kind,
-            tags,
-            content,
-            sig: hex::encode(sig.to_bytes()),
-        });
-    }
-    Err(DomainError::new(
-        ErrorCode::KeystoreUnavailable,
-        "app-runtime",
-        trace_id,
-    ))
+        prio(a.kind)
+            .cmp(&prio(b.kind))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 fn zeroize_market_listing(item: &mut MarketListingDto) {
@@ -12564,6 +14388,7 @@ mod tests {
                         blossom_url: "https://media.local.example".to_string(),
                         lnurl_domain: DEFAULT_FALLBACK_LNURL_DOMAIN.to_string(),
                         address_rail_mode: CommunityLnurlMode::SharedFallbackDomain,
+                        relay_pubkey: None,
                         authoritative_lnurl_nostr_pubkey: None,
                         fiat_currency: "KES".to_string(),
                         city_weather_code: CityWeatherCode::Rainy,
@@ -12578,6 +14403,7 @@ mod tests {
                         blossom_url: "https://media.kijiji-live.org".to_string(),
                         lnurl_domain: "kijiji-live.org".to_string(),
                         address_rail_mode: CommunityLnurlMode::SelfHostedCommunityLnurl,
+                        relay_pubkey: None,
                         authoritative_lnurl_nostr_pubkey: None,
                         fiat_currency: "KES".to_string(),
                         city_weather_code: CityWeatherCode::Sunny,
@@ -14901,7 +16727,8 @@ mod tests {
                 }
             }
         };
-        let local_educator_pk = "a".repeat(64);
+        let local_educator_pk =
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_string();
         let untrusted_origin_pk = "f".repeat(64);
 
         let quiz_json = serde_json::json!({
@@ -15197,6 +17024,7 @@ mod tests {
             vec![local_educator_pk.as_str()]
         );
         assert_ne!(ob1.entries[0].event.pubkey, learner_pk);
+        assert!(!ob1.entries[0].event.content.contains("nip44v2:sealed:"));
         assert!(verify_nostr_event_signature(&ob1.entries[0].event, "t-sig1").is_ok());
 
         // 7. Pass quiz on lesson 2 -> 100% completion unlocks certificate + PendingEducatorApproval!
@@ -16321,5 +18149,2739 @@ mod tests {
             .find(|g| g["group_id"] == quiet_group_id)
             .unwrap();
         assert_eq!(quiet_after["unread_count"], 1);
+    }
+
+    // =========================================================================
+    // Sprint B2 Comprehensive Deterministic Unit & Integration Tests
+    // =========================================================================
+
+    fn seed_test_community(rt: &AppRuntime) {
+        let mut cg = rt.communities.lock().unwrap();
+        *cg = CommunityRegistryState::seeded();
+    }
+
+    #[test]
+    fn sprint_b2_nip44_nip59_dm_send_self_copy_inbound_unwrap_and_tamper_impersonation_drop() {
+        let now = 1_799_100_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let alice_rng = Arc::new(SeededDeterministicRng::new(91_001));
+        let bob_rng = Arc::new(SeededDeterministicRng::new(91_002));
+        let mallory_rng = Arc::new(SeededDeterministicRng::new(91_003));
+
+        let alice = AppRuntime::new_with_entropy(false, clock.clone(), alice_rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let alice_pk = alice
+            .provision_native_account(alice_rng.as_ref(), "123456", "t-b2-alice")
+            .unwrap();
+        seed_test_community(&alice);
+
+        let bob = AppRuntime::new_with_entropy(false, clock.clone(), bob_rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let bob_pk = bob
+            .provision_native_account(bob_rng.as_ref(), "654321", "t-b2-bob")
+            .unwrap();
+        seed_test_community(&bob);
+
+        // 1. Alice sends 1-on-1 NIP-17 DM to Bob
+        let dm_json = match alice.execute_command(
+            RuntimeCommand::SendPrivateDm {
+                recipient_pubkey: bob_pk.clone(),
+                content: "Fresh coffee ready at East Stall!".to_string(),
+                protocol: "nip17".to_string(),
+            },
+            "t-b2-dm-send",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected SendPrivateDm Ok, got {other:?}"),
+        };
+        let dm_dto: PrivateDmRecordDto = serde_json::from_str(&dm_json).unwrap();
+        assert_eq!(dm_dto.sender_pubkey, alice_pk);
+        assert_eq!(dm_dto.recipient_pubkey, bob_pk);
+        assert!(dm_dto.is_outgoing);
+        assert!(!dm_dto.gift_wrap_event.content.contains("nip44v2:sealed:"));
+        assert!(!dm_dto.gift_wrap_event.content.contains("Fresh coffee"));
+
+        // Verify 2 kind:1059 wraps queued in LocalCommunity outbox (recipient + self-copy)
+        let outbox = alice.query_outbox_snapshot().entries;
+        assert_eq!(outbox.len(), 2);
+        let bob_wrap = outbox
+            .iter()
+            .find(|e| e.event.tag_values("p") == vec![bob_pk.as_str()])
+            .expect("missing recipient kind:1059 wrap")
+            .event
+            .clone();
+        let alice_self_wrap = outbox
+            .iter()
+            .find(|e| e.event.tag_values("p") == vec![alice_pk.as_str()])
+            .expect("missing self-copy kind:1059 wrap")
+            .event
+            .clone();
+        for w in [&bob_wrap, &alice_self_wrap] {
+            assert_eq!(w.kind, KIND_GIFT_WRAP);
+            assert!(w.has_nip70_protected_tag());
+            assert_eq!(w.tag_values("p").len(), 1);
+            assert!(w.created_at <= now);
+            assert!(w.created_at >= now - 172_800);
+            assert_ne!(w.pubkey, alice_pk);
+            assert_ne!(w.pubkey, bob_pk);
+            verify_nostr_event_signature(w, "t-b2-wrap-sig").unwrap();
+        }
+
+        // 2. Bob ingests Alice's wrap -> unwraps cleanly into Bob's DM inbox!
+        assert!(bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, bob_wrap.clone(), "t-b2-bob-in")
+            .unwrap());
+        let bob_dms = bob.query_private_dms();
+        assert_eq!(bob_dms.len(), 1);
+        assert_eq!(bob_dms[0].sender_pubkey, alice_pk);
+        assert_eq!(bob_dms[0].recipient_pubkey, bob_pk);
+        assert_eq!(bob_dms[0].peer_pubkey, alice_pk);
+        assert!(!bob_dms[0].is_outgoing);
+        assert_eq!(bob_dms[0].content, "Fresh coffee ready at East Stall!");
+
+        // Deduplicates cleanly on re-ingest
+        assert!(!bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, bob_wrap.clone(), "t-b2-bob-dup")
+            .unwrap());
+        assert_eq!(bob.query_private_dms().len(), 1);
+
+        // 3. Alice's self-copy wrap unwraps cleanly on a fresh runtime with Alice's key (simulating sync restore!)
+        assert!(alice.query_private_dms().len() == 1);
+        alice.wipe_private_dms_only();
+        assert!(alice.query_private_dms().is_empty());
+        assert!(alice
+            .ingest_synced_event_bounded(
+                RelayScope::LocalCommunity,
+                alice_self_wrap.clone(),
+                "t-b2-alice-self"
+            )
+            .unwrap());
+        let alice_restored = alice.query_private_dms();
+        assert_eq!(alice_restored.len(), 1);
+        assert!(alice_restored[0].is_outgoing);
+        assert_eq!(alice_restored[0].peer_pubkey, bob_pk);
+        assert_eq!(alice_restored[0].content, "Fresh coffee ready at East Stall!");
+
+        // 4. Wrong-recipient wrap & PublicInternational wrap silently dropped
+        assert!(!bob
+            .ingest_synced_event_bounded(
+                RelayScope::LocalCommunity,
+                alice_self_wrap.clone(),
+                "t-b2-wrong-rcpt"
+            )
+            .unwrap());
+        assert!(!bob
+            .ingest_synced_event_bounded(
+                RelayScope::PublicInternational,
+                bob_wrap.clone(),
+                "t-b2-pub-drop"
+            )
+            .unwrap());
+
+        // 5. Tampered ciphertext wrap silently dropped (does NOT crash sync!)
+        let mut tampered_wrap = bob_wrap.clone();
+        tampered_wrap.content.push('A');
+        assert!(!bob
+            .ingest_synced_event_bounded(
+                RelayScope::LocalCommunity,
+                tampered_wrap,
+                "t-b2-tampered"
+            )
+            .unwrap());
+
+        // 6. Impersonation attack: Mallory seals a rumor claiming `rumor.pubkey == alice_pk`!
+        let mallory_vault =
+            SeparatedKeyVault::generate_new(mallory_rng.as_ref(), "123456", "t-b2-mal").unwrap();
+        let forged_rumor = build_unsigned_nip59_rumor(
+            &alice_pk,
+            now,
+            14,
+            vec![vec!["p".to_string(), bob_pk.clone()]],
+            "Impersonated message from Mallory!".to_string(),
+        );
+        // Encrypt forged rumor using Mallory's vault key -> Bob (seal.pubkey == mallory_pk != rumor.pubkey == alice_pk)
+        let mallory_conv = core_custody::nip44_v2_conversation_key(
+            &mallory_vault
+                .to_persisted_record_with_trace("t-mal-rec")
+                .unwrap()
+                .nostr_secret_bytes,
+            &bob_pk,
+            "t-mal-conv",
+        )
+        .unwrap();
+        let seal_ct = core_custody::nip44_v2_encrypt(
+            &mallory_conv,
+            &serde_json::to_string(&forged_rumor).unwrap(),
+            &mallory_rng.random_32_bytes(),
+            "t-mal-enc",
+        )
+        .unwrap();
+        let forged_seal = mallory_vault
+            .sign_nostr_event_with_aux(now - 50, 13, vec![], seal_ct, mallory_rng.as_ref(), "t-mal-s")
+            .unwrap();
+        let eph_sk = mallory_rng.random_32_bytes();
+        let eph_signing = SigningKey::from_bytes(&eph_sk).unwrap();
+        let eph_pk = hex::encode(eph_signing.verifying_key().to_bytes());
+        let wrap_conv =
+            core_custody::nip44_v2_conversation_key(&eph_sk, &bob_pk, "t-mal-wconv").unwrap();
+        let wrap_ct = core_custody::nip44_v2_encrypt(
+            &wrap_conv,
+            &serde_json::to_string(&forged_seal).unwrap(),
+            &mallory_rng.random_32_bytes(),
+            "t-mal-wenc",
+        )
+        .unwrap();
+        let wrap_tags = vec![vec!["-".to_string()], vec!["p".to_string(), bob_pk.clone()]];
+        let wrap_ser = serde_json::json!([0, eph_pk, now - 10, 1059, wrap_tags, wrap_ct]).to_string();
+        let wrap_id_bytes: [u8; 32] = Sha256::digest(wrap_ser.as_bytes()).into();
+        let wrap_sig = eph_signing
+            .sign_prehash_with_aux_rand(&wrap_id_bytes, &mallory_rng.random_32_bytes())
+            .unwrap();
+        let forged_wrap = NostrEventEnvelope {
+            id: hex::encode(wrap_id_bytes),
+            pubkey: eph_pk,
+            created_at: now - 10,
+            kind: 1059,
+            tags: wrap_tags,
+            content: wrap_ct,
+            sig: hex::encode(wrap_sig.to_bytes()),
+        };
+        assert!(!bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, forged_wrap, "t-b2-imp")
+            .unwrap());
+        assert_eq!(bob.query_private_dms().len(), 1);
+    }
+
+    #[test]
+    fn sprint_b2_nip44_nip59_private_e2ee_group_send_and_member_unwrap_projection() {
+        let now = 1_799_200_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let alice_rng = Arc::new(SeededDeterministicRng::new(92_001));
+        let bob_rng = Arc::new(SeededDeterministicRng::new(92_002));
+        let carol_rng = Arc::new(SeededDeterministicRng::new(92_003));
+
+        let alice = AppRuntime::new_with_entropy(false, clock.clone(), alice_rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let alice_pk = alice
+            .provision_native_account(alice_rng.as_ref(), "123456", "t-grp-a")
+            .unwrap();
+        seed_test_community(&alice);
+        let bob = AppRuntime::new_with_entropy(false, clock.clone(), bob_rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let bob_pk = bob
+            .provision_native_account(bob_rng.as_ref(), "123456", "t-grp-b")
+            .unwrap();
+        seed_test_community(&bob);
+        let carol_pk = SeparatedKeyVault::generate_new(carol_rng.as_ref(), "123456", "t-grp-c")
+            .unwrap()
+            .nostr_pubkey_hex64()
+            .to_string();
+
+        // Alice creates 3-person E2EE group and sends message
+        let grp_val: serde_json::Value = match alice.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "create_chat_group",
+                "name": "Market Organizers",
+                "kind": "private_e2ee",
+                "member_pubkeys": [bob_pk, carol_pk]
+            }))
+            .unwrap(),
+            "t-grp-create",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected create_chat_group Ok, got {other:?}"),
+        };
+        let group_id = grp_val["group_id"].as_str().unwrap().to_string();
+
+        let msg_val: serde_json::Value = match alice.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "send_group_chat_message",
+                "group_id": group_id,
+                "content": "Tables arrive at 7am Saturday!"
+            }))
+            .unwrap(),
+            "t-grp-send",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected send_group_chat_message Ok, got {other:?}"),
+        };
+        let wraps = msg_val["gift_wraps"].as_array().unwrap();
+        assert_eq!(wraps.len(), 3);
+        let bob_wrap: NostrEventEnvelope = wraps
+            .iter()
+            .map(|v| serde_json::from_value::<NostrEventEnvelope>(v.clone()).unwrap())
+            .find(|w| w.tag_values("p") == vec![bob_pk.as_str()])
+            .expect("missing Bob's E2EE group wrap");
+        assert!(!bob_wrap.content.contains("nip44v2:sealed"));
+        assert!(!bob_wrap.content.contains("Tables arrive"));
+
+        // Bob has NOT created the group locally -> ingesting wrap auto-creates group + projects message!
+        assert!(bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, bob_wrap.clone(), "t-grp-bob")
+            .unwrap());
+        let bob_groups: serde_json::Value = match bob.execute_command(RuntimeCommand::LoadChatGroups, "t-grp-bload") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected LoadChatGroups Ok, got {other:?}"),
+        };
+        let found_grp = bob_groups["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["group_id"] == group_id)
+            .expect("Bob should auto-create E2EE group from unwrapped rumor");
+        assert_eq!(found_grp["name"], "Market Organizers");
+        assert_eq!(found_grp["kind"], "private_e2ee");
+        assert_eq!(found_grp["member_count"], 3);
+
+        let bob_msgs: serde_json::Value = match bob.execute_command(
+            RuntimeCommand::LoadGroupChatMessages {
+                group_id: group_id.clone(),
+            },
+            "t-grp-bmsgs",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected LoadGroupChatMessages Ok, got {other:?}"),
+        };
+        let arr = bob_msgs["messages"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["sender_pubkey"], alice_pk);
+        assert_eq!(arr[0]["content"], "Tables arrive at 7am Saturday!");
+
+        // Re-ingest dedupes cleanly
+        assert!(!bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, bob_wrap, "t-grp-bob-dup")
+            .unwrap());
+
+        // Muting Alice drops subsequent E2EE group messages from Alice
+        assert!(matches!(
+            bob.execute_command(
+                RuntimeCommand::ToggleMutePubkey {
+                    pubkey: alice_pk,
+                    muted: true,
+                },
+                "t-grp-mute"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        clock.advance_seconds(10);
+        let msg2_val: serde_json::Value = match alice.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "send_group_chat_message",
+                "group_id": group_id,
+                "content": "Should be ignored by Bob while muted"
+            }))
+            .unwrap(),
+            "t-grp-send2",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected send_group_chat_message Ok, got {other:?}"),
+        };
+        let bob_wrap2: NostrEventEnvelope = msg2_val["gift_wraps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| serde_json::from_value::<NostrEventEnvelope>(v.clone()).unwrap())
+            .find(|w| w.tag_values("p") == vec![bob_pk.as_str()])
+            .unwrap();
+        assert!(!bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, bob_wrap2, "t-grp-muted")
+            .unwrap());
+    }
+
+    #[test]
+    fn sprint_b2_confidential_report_double_ephemeral_outbox_steward_unwrap_and_acl() {
+        let now = 1_799_300_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rep_rng = Arc::new(SeededDeterministicRng::new(93_001));
+        let stw_rng = Arc::new(SeededDeterministicRng::new(93_002));
+
+        let steward = AppRuntime::new_with_entropy(false, clock.clone(), stw_rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let steward_pk = steward
+            .provision_native_account(stw_rng.as_ref(), "123456", "t-rep-stw")
+            .unwrap();
+        seed_test_community(&steward);
+        {
+            let mut cg = steward.communities.lock().unwrap();
+            let aid = cg.active_community_id.clone();
+            for c in &mut cg.joined {
+                if c.community_id == aid {
+                    c.role = CommunityRole::Moderator;
+                    c.relay_pubkey = Some(steward_pk.clone());
+                }
+            }
+        }
+
+        let reporter = AppRuntime::new_with_entropy(false, clock.clone(), rep_rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let reporter_pk = reporter
+            .provision_native_account(rep_rng.as_ref(), "123456", "t-rep-usr")
+            .unwrap();
+        seed_test_community(&reporter);
+        {
+            let mut cg = reporter.communities.lock().unwrap();
+            let aid = cg.active_community_id.clone();
+            for c in &mut cg.joined {
+                if c.community_id == aid {
+                    c.role = CommunityRole::Neighbor;
+                    c.relay_pubkey = Some(steward_pk.clone());
+                }
+            }
+        }
+
+        // Reporter submits confidential report -> encrypted to steward_pk & queued in LocalCommunity outbox!
+        let wire_json = match reporter.execute_command(
+            RuntimeCommand::SubmitConfidentialReport {
+                category: "scam_or_phishing".to_string(),
+                target_ref: "ev_scam_target_42".to_string(),
+            },
+            "t-rep-sub",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected SubmitConfidentialReport Ok, got {other:?}"),
+        };
+        assert!(!wire_json.contains(&reporter_pk));
+        let wire_val: serde_json::Value = serde_json::from_str(&wire_json).unwrap();
+        assert_ne!(
+            wire_val["ephemeral_outer_pubkey"],
+            wire_val["ephemeral_seal_pubkey"]
+        );
+        let ob = reporter.query_outbox_snapshot().entries;
+        assert_eq!(ob.len(), 1);
+        let report_wrap = ob[0].event.clone();
+        assert_eq!(report_wrap.kind, KIND_GIFT_WRAP);
+        assert_eq!(report_wrap.tag_values("p"), vec![steward_pk.as_str()]);
+        assert!(!serde_json::to_string(&report_wrap).unwrap().contains(&reporter_pk));
+
+        // Non-steward (Neighbor) DENIED `query_received_confidential_reports`!
+        assert!(matches!(
+            reporter.execute_command(RuntimeCommand::QueryReceivedConfidentialReports, "t-rep-deny"),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayChannelAclDenied
+        ));
+
+        // Steward unwraps report_wrap -> lands in `query_received_confidential_reports` with ZERO reporter_pk!
+        let unwrapped_raw = steward
+            .security
+            .unwrap_nip59_gift_wrap(&report_wrap, "t-rep-raw")
+            .unwrap();
+        assert!(!serde_json::to_string(&unwrapped_raw.rumor)
+            .unwrap()
+            .contains(&reporter_pk));
+        assert_ne!(unwrapped_raw.seal_pubkey, reporter_pk);
+        assert_ne!(unwrapped_raw.outer_pubkey, reporter_pk);
+        assert_ne!(unwrapped_raw.seal_pubkey, unwrapped_raw.outer_pubkey);
+
+        assert!(steward
+            .ingest_synced_event_bounded(
+                RelayScope::LocalCommunity,
+                report_wrap,
+                "t-rep-stw-ingest"
+            )
+            .unwrap());
+        let stw_json = match steward.execute_command(
+            RuntimeCommand::QueryReceivedConfidentialReports,
+            "t-rep-stw-q",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected QueryReceivedConfidentialReports Ok, got {other:?}"),
+        };
+        assert!(!stw_json.contains(&reporter_pk));
+        let stw_val: serde_json::Value = serde_json::from_str(&stw_json).unwrap();
+        let reports = stw_val["reports"].as_array().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["target_ref"], "ev_scam_target_42");
+        assert_eq!(reports[0]["category"], "scam_payment");
+        assert_eq!(reports[0]["is_p0_urgent"], true);
+
+        // LockAndWipeSession wipes confidential reports cleanly
+        assert!(matches!(
+            steward.execute_command(RuntimeCommand::LockAndWipeSession, "t-rep-wipe"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(steward.received_confidential_reports.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sprint_b2_nip29_group_metadata_and_steward_moderation_30078_broadcast_ingest_and_anti_spoof() {
+        let now = 1_799_400_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let alice_rng = Arc::new(SeededDeterministicRng::new(94_001));
+        let bob_rng = Arc::new(SeededDeterministicRng::new(94_002));
+        let steward_rng = Arc::new(SeededDeterministicRng::new(94_003));
+        let spoof_rng = Arc::new(SeededDeterministicRng::new(94_004));
+
+        let steward = AppRuntime::new_with_entropy(false, clock.clone(), steward_rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let steward_pk = steward
+            .provision_native_account(steward_rng.as_ref(), "123456", "t-c6-stw")
+            .unwrap();
+        let alice = AppRuntime::new_with_entropy(false, clock.clone(), alice_rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let alice_pk = alice
+            .provision_native_account(alice_rng.as_ref(), "123456", "t-c6-a")
+            .unwrap();
+        let bob = AppRuntime::new_with_entropy(false, clock.clone(), bob_rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let _bob_pk = bob
+            .provision_native_account(bob_rng.as_ref(), "123456", "t-c6-b")
+            .unwrap();
+        let spoofer = SeparatedKeyVault::generate_new(spoof_rng.as_ref(), "123456", "t-c6-sp").unwrap();
+
+        for (rt, role) in [
+            (&steward, CommunityRole::Owner),
+            (&alice, CommunityRole::Neighbor),
+            (&bob, CommunityRole::Neighbor),
+        ] {
+            seed_test_community(rt);
+            let mut cg = rt.communities.lock().unwrap();
+            let aid = cg.active_community_id.clone();
+            for c in &mut cg.joined {
+                if c.community_id == aid {
+                    c.role = role;
+                    c.relay_pubkey = Some(steward_pk.clone());
+                }
+            }
+        }
+
+        // 1. Alice (non-steward Neighbor) creates NIP-29 group -> creator-bound slug
+        //    `group-solar-<20hex>` and `kind:30078` (`d = kijiji/group/<slug>/<alice_pk>`) queued!
+        let created_solar: serde_json::Value = match alice.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "create_chat_group",
+                "name": "Solar Co-op",
+                "kind": "community_nip29",
+                "description": "Neighborhood solar installs",
+                "slug": "group-solar"
+            }))
+            .unwrap(),
+            "t-c6-grp",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected create_chat_group Ok, got {other:?}"),
+        };
+        let solar_slug = created_solar["group_id"].as_str().unwrap().to_string();
+        let expected_solar_slug = format!(
+            "group-solar-{}",
+            townsquare_chat::creator_slug_tag(&alice_pk)
+        );
+        assert_eq!(solar_slug, expected_solar_slug);
+
+        let grp_ev = alice
+            .query_outbox_snapshot()
+            .entries
+            .into_iter()
+            .find(|e| e.event.kind == 30078)
+            .expect("expected kind:30078 group metadata in outbox")
+            .event;
+        let expected_d_tag = format!("kijiji/group/{solar_slug}/{alice_pk}");
+        assert_eq!(grp_ev.first_tag_value("d"), Some(expected_d_tag.as_str()));
+        assert!(grp_ev.has_nip70_protected_tag());
+
+        // Bob ingests group metadata -> sees Alice's creator-bound `solar_slug`!
+        assert!(bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, grp_ev, "t-c6-bob-grp")
+            .unwrap());
+
+        // Spoofer attempts to archive Alice's group -> REJECTED!
+        let spoof_archive = spoofer
+            .sign_nostr_event_with_aux(
+                now + 5,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/{solar_slug}")],
+                ],
+                serde_json::json!({
+                    "slug": solar_slug,
+                    "name": "Hijacked",
+                    "access_mode": "open_community",
+                    "archived": true,
+                    "archive_reason": "Malicious takeover"
+                })
+                .to_string(),
+                spoof_rng.as_ref(),
+                "t-c6-sp-arch",
+            )
+            .unwrap();
+        assert!(!bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, spoof_archive, "t-c6-sp-drop")
+            .unwrap());
+
+        // Creator Alice archives group -> Bob accepts archive!
+        clock.advance_seconds(10);
+        assert!(matches!(
+            alice.execute_command(
+                RuntimeCommand::ArchiveChatGroup {
+                    group_id: solar_slug.clone(),
+                    reason: "Completed seasonal install".to_string(),
+                },
+                "t-c6-arch"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let arch_ev = alice
+            .query_outbox_snapshot()
+            .entries
+            .into_iter()
+            .rev()
+            .find(|e| e.event.kind == 30078)
+            .unwrap()
+            .event;
+        assert!(bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, arch_ev, "t-c6-bob-arch")
+            .unwrap());
+        let bob_groups: serde_json::Value = match bob.execute_command(RuntimeCommand::LoadChatGroups, "t-c6-bg") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected LoadChatGroups Ok, got {other:?}"),
+        };
+        let solar = bob_groups["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["group_id"] == solar_slug)
+            .unwrap();
+        assert_eq!(solar["is_archived"], true);
+
+        // 2. Steward publishes post & moderates (pin + hide) -> kind:30078 (`d = kijiji/townsquare-moderation`)!
+        let post1: NostrEventEnvelope = match steward.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "publish_townsquare_post",
+                "scope": "local_community",
+                "channel_h": "general",
+                "content": "Pinned community update"
+            }))
+            .unwrap(),
+            "t-c6-p1",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected post1 Ok, got {other:?}"),
+        };
+        let post2: NostrEventEnvelope = match steward.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "publish_townsquare_post",
+                "scope": "local_community",
+                "channel_h": "general",
+                "content": "Spam post to hide"
+            }))
+            .unwrap(),
+            "t-c6-p2",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected post2 Ok, got {other:?}"),
+        };
+        assert!(matches!(
+            steward.execute_command(
+                RuntimeCommand::ModerateTownsquarePost {
+                    post_id: post1.id.clone(),
+                    action: "pin".to_string(),
+                    reason: None,
+                },
+                "t-c6-pin"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        clock.advance_seconds(2);
+        assert!(matches!(
+            steward.execute_command(
+                RuntimeCommand::ModerateTownsquarePost {
+                    post_id: post2.id.clone(),
+                    action: "hide".to_string(),
+                    reason: Some("Off-topic spam".to_string()),
+                },
+                "t-c6-hide"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let mod_ev = steward
+            .query_outbox_snapshot()
+            .entries
+            .into_iter()
+            .rev()
+            .find(|e| {
+                e.event.kind == 30078
+                    && e.event.first_tag_value("d") == Some("kijiji/townsquare-moderation")
+            })
+            .expect("expected steward moderation kind:30078 in outbox")
+            .event;
+
+        // Spoofer attempts to broadcast `kijiji/townsquare-moderation` -> REJECTED!
+        let spoof_mod = spoofer
+            .sign_nostr_event_with_aux(
+                now + 50,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "kijiji/townsquare-moderation".to_string()],
+                ],
+                serde_json::json!({
+                    "pinned_post_ids": [post2.id],
+                    "hidden_post_ids": [post1.id],
+                    "updated_at_unix": now + 50
+                })
+                .to_string(),
+                spoof_rng.as_ref(),
+                "t-c6-sp-mod",
+            )
+            .unwrap();
+        assert!(!bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, spoof_mod, "t-c6-sp-mod-drop")
+            .unwrap());
+
+        // Authoritative steward moderation event accepted on Bob!
+        assert!(bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, mod_ev, "t-c6-bob-mod")
+            .unwrap());
+        let bob_ts: TownsquareStateDto = match bob.execute_command(RuntimeCommand::LoadTownsquareState, "t-c6-ts") {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected LoadTownsquareState Ok, got {other:?}"),
+        };
+        assert_eq!(bob_ts.pinned_post_ids, vec![post1.id]);
+        assert!(bob_ts.hidden_post_ids.contains(&post2.id));
+    }
+
+    #[test]
+    fn sprint_b2_sqlite_persistence_follows_contacts_ui_prefs_dms_local_events_and_wipes() {
+        let now = 1_799_500_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(95_001));
+        let peer_pk = SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(95_002),
+            "123456",
+            "t-b2-p1",
+        )
+        .unwrap()
+        .nostr_pubkey_hex64()
+        .to_string();
+        let peer2_pk = SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(95_003),
+            "123456",
+            "t-b2-p2",
+        )
+        .unwrap()
+        .nostr_pubkey_hex64()
+        .to_string();
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join(format!("pca_b2_sqlite_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("kijiji_vault.db");
+        let msk = "a7".repeat(32);
+
+        let (post_id, contact_id, s1_react_id, s1_repost_id) = {
+            let rt1 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt1.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: dir.to_string_lossy().to_string(),
+                        db_path: db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-s5-cfg1",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let _pk = rt1
+                .provision_native_account(rng.as_ref(), "123456", "t-s5-prov")
+                .unwrap();
+            seed_test_community(&rt1);
+            // Seed communities into SQLite
+            rt1.persist_communities_state_if_configured("t-s5-comm")
+                .unwrap();
+
+            // 1. Toggle follow -> persists & queues kind:3 strictly on LocalCommunity!
+            let f_resp: serde_json::Value = match rt1.execute_command(
+                RuntimeCommand::ToggleFollowPubkey {
+                    pubkey: peer_pk.clone(),
+                },
+                "t-s5-fol",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected ToggleFollowPubkey Ok, got {other:?}"),
+            };
+            assert_eq!(f_resp["following"], true);
+            assert!(rt1.query_outbox_snapshot().entries.iter().any(|e| {
+                e.origin_scope == RelayScope::LocalCommunity
+                    && e.event.kind == 3
+                    && e.event.has_nip70_protected_tag()
+                    && e.event.tag_values("p").contains(&peer_pk.as_str())
+            }));
+
+            // 2. Wallet contacts: GPS rejected, valid contact persisted!
+            assert!(matches!(
+                rt1.execute_command(
+                    RuntimeCommand::AddWalletContact {
+                        display_name: "Shop -1.2921, 36.8219".to_string(),
+                        lud16: "mama@kijiji.app".to_string(),
+                        role_badge: None,
+                        pubkey: None,
+                    },
+                    "t-s5-wc-gps"
+                ),
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::ZeroGpsViolation
+            ));
+            let wc: WalletContactDto = match rt1.execute_command(
+                RuntimeCommand::AddWalletContact {
+                    display_name: "Mama Njeri".to_string(),
+                    lud16: "mama@kijiji.app".to_string(),
+                    role_badge: Some("Verified Merchant".to_string()),
+                    pubkey: Some(peer_pk.clone()),
+                },
+                "t-s5-wc-ok",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected AddWalletContact Ok, got {other:?}"),
+            };
+            assert_eq!(wc.lud16, "mama@kijiji.app");
+
+            // 3. UI Prefs (`language_code`, `show_dock_labels`): defaults are `"en"` + `false` (Pubky icon-only dock),
+            // unknown language rejected fail-closed, update to `"sw"` + `true` persists!
+            let prefs_init: SettingsPreferencesDto =
+                match rt1.execute_command(RuntimeCommand::LoadSettingsPreferences, "t-s5-sp-init") {
+                    RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                    other => panic!("expected initial LoadSettingsPreferences Ok, got {other:?}"),
+                };
+            assert_eq!(prefs_init.language_code, "en");
+            assert!(!prefs_init.show_dock_labels);
+            assert!(matches!(
+                rt1.execute_command(
+                    serde_json::from_value(serde_json::json!({
+                        "command": "update_settings_preferences",
+                        "language_code": "xx"
+                    }))
+                    .unwrap(),
+                    "t-s5-lang-bad",
+                ),
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::ProfileMetadataInvalid
+            ));
+            let prefs_ok: SettingsPreferencesDto = match rt1.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "update_settings_preferences",
+                    "language_code": "sw",
+                    "show_dock_labels": true
+                }))
+                .unwrap(),
+                "t-s5-lang-ok",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected UpdateSettingsPreferences Ok, got {other:?}"),
+            };
+            assert_eq!(prefs_ok.language_code, "sw");
+            assert!(prefs_ok.show_dock_labels);
+
+            // 4. Local post, M3 like+repost tracking, & 1-on-1 DM persisted for offline cold-restart hydration!
+            let post_ev: NostrEventEnvelope = match rt1.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "publish_townsquare_post",
+                    "scope": "local_community",
+                    "channel_h": "general",
+                    "content": "Offline-cached community announcement"
+                }))
+                .unwrap(),
+                "t-s5-post",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected post Ok, got {other:?}"),
+            };
+            let s1_like: serde_json::Value = match rt1.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "toggle_like_townsquare_post",
+                    "scope": "local_community",
+                    "post_id": post_ev.id
+                }))
+                .unwrap(),
+                "t-s5-like",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected like Ok, got {other:?}"),
+            };
+            let s1_react_id = s1_like["reaction_event"]["id"].as_str().unwrap().to_string();
+            let s1_repost: serde_json::Value = match rt1.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "repost_townsquare_post",
+                    "scope": "local_community",
+                    "post_id": post_ev.id
+                }))
+                .unwrap(),
+                "t-s5-repost",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected repost Ok, got {other:?}"),
+            };
+            let s1_repost_id = s1_repost["repost_event"]["id"].as_str().unwrap().to_string();
+            assert!(matches!(
+                rt1.execute_command(
+                    RuntimeCommand::SendPrivateDm {
+                        recipient_pubkey: peer_pk.clone(),
+                        content: "Encrypted cached DM".to_string(),
+                        protocol: "nip17".to_string(),
+                    },
+                    "t-s5-dm"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            // LockAndWipeSession clears RAM while keeping encrypted SQLite intact!
+            assert!(matches!(
+                rt1.execute_command(RuntimeCommand::LockAndWipeSession, "t-s5-lock"),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert!(rt1.query_private_dms().is_empty());
+            assert!(rt1.query_townsquare_feed(RelayScope::LocalCommunity).is_empty());
+            assert!(rt1.followed_pubkeys.lock().unwrap().pubkeys.is_empty());
+            assert!(rt1.wallet_contacts.lock().unwrap().is_empty());
+            rt1.wal_checkpoint_full_if_configured("t-s5-ckpt").unwrap();
+            (post_ev.id, wc.id, s1_react_id, s1_repost_id)
+        };
+
+        // Session 2 (Cold Restart!): ALL persisted state hydrates immediately offline!
+        {
+            let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: dir.to_string_lossy().to_string(),
+                        db_path: db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-s5-cfg2",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let fol_q: serde_json::Value = match rt2.execute_command(RuntimeCommand::QueryFollowedPubkeys, "t-s5-fq") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryFollowedPubkeys Ok, got {other:?}"),
+            };
+            assert_eq!(fol_q["pubkeys"], serde_json::json!([peer_pk]));
+
+            // Inbound newer kind:3 authored by self hydrates followed_pubkeys!
+            clock.advance_seconds(30);
+            let newer_k3_real = rt2
+                .security
+                .sign_and_validate_egress_event(
+                    RelayScope::LocalCommunity,
+                    RelayScope::LocalCommunity,
+                    &[],
+                    3,
+                    vec![
+                        vec!["-".to_string()],
+                        vec!["p".to_string(), peer_pk.clone()],
+                        vec!["p".to_string(), peer2_pk.clone()],
+                    ],
+                    String::new(),
+                    rng.as_ref(),
+                    "t-s5-k3-2",
+                )
+                .unwrap();
+            assert!(rt2
+                .ingest_synced_event_bounded(RelayScope::LocalCommunity, newer_k3_real, "t-s5-k3-in")
+                .unwrap());
+            let fol_q2: serde_json::Value = match rt2.execute_command(RuntimeCommand::QueryFollowedPubkeys, "t-s5-fq2") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryFollowedPubkeys Ok, got {other:?}"),
+            };
+            assert_eq!(fol_q2["pubkeys"].as_array().unwrap().len(), 2);
+
+            let wc_q: serde_json::Value = match rt2.execute_command(RuntimeCommand::QueryWalletContacts, "t-s5-wcq") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryWalletContacts Ok, got {other:?}"),
+            };
+            assert_eq!(wc_q["contacts"].as_array().unwrap().len(), 1);
+            assert_eq!(wc_q["contacts"][0]["id"], contact_id);
+
+            let prefs2: SettingsPreferencesDto = match rt2.execute_command(RuntimeCommand::LoadSettingsPreferences, "t-s5-sp2") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected LoadSettingsPreferences Ok, got {other:?}"),
+            };
+            assert_eq!(prefs2.language_code, "sw");
+            assert!(prefs2.show_dock_labels);
+
+            // Offline local event cache, M3 like/repost event IDs, & DM cache hydrated cleanly
+            // while `hydrated_relays_this_session` stays empty!
+            assert!(rt2.hydrated_relays_this_session.lock().unwrap().is_empty());
+            assert!(rt2
+                .query_townsquare_feed(RelayScope::LocalCommunity)
+                .iter()
+                .any(|e| e.id == post_id));
+            let s2_unlike: serde_json::Value = match rt2.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "toggle_like_townsquare_post",
+                    "scope": "local_community",
+                    "post_id": post_id
+                }))
+                .unwrap(),
+                "t-s5-s2-unlike",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected post-restart unlike Ok, got {other:?}"),
+            };
+            assert_eq!(s2_unlike["liked"], false);
+            assert_eq!(s2_unlike["deletion_event"]["kind"], 5);
+            assert_eq!(
+                s2_unlike["deletion_event"]["tags"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t[0] == "e")
+                    .unwrap()[1],
+                s1_react_id
+            );
+            let s2_unrepost: serde_json::Value = match rt2.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "repost_townsquare_post",
+                    "scope": "local_community",
+                    "post_id": post_id
+                }))
+                .unwrap(),
+                "t-s5-s2-unrepost",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected post-restart unrepost Ok, got {other:?}"),
+            };
+            assert_eq!(s2_unrepost["reposted"], false);
+            assert_eq!(s2_unrepost["deletion_event"]["kind"], 5);
+            assert_eq!(
+                s2_unrepost["deletion_event"]["tags"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t[0] == "e")
+                    .unwrap()[1],
+                s1_repost_id
+            );
+            let dms2 = rt2.query_private_dms();
+            assert_eq!(dms2.len(), 1);
+            assert_eq!(dms2[0].content, "Encrypted cached DM");
+
+            // Remove wallet contact persists
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::RemoveWalletContact {
+                        contact_id: contact_id.clone(),
+                    },
+                    "t-s5-wcdel"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            // Switching to a 2nd joined community unconditionally wipes `synced_local_events_v1` & `private_dms_v1`!
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::JoinCommunityWithInvite {
+                        relay_url: KILIFI_COMMUNITY_RELAY_URL.to_string(),
+                        invite_code: DEFAULT_KILIFI_INVITE_CODE.to_string(),
+                    },
+                    "t-s5-join2"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert!(rt2.query_townsquare_feed(RelayScope::LocalCommunity).is_empty());
+            assert!(rt2.query_private_dms().is_empty());
+            rt2.wal_checkpoint_full_if_configured("t-s5-ckpt2").unwrap();
+        }
+
+        // Session 3: Verify community switch wiped persisted community caches & contact removal persisted!
+        {
+            let rt3 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt3.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: dir.to_string_lossy().to_string(),
+                        db_path: db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-s5-cfg3",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert!(rt3.query_townsquare_feed(RelayScope::LocalCommunity).is_empty());
+            assert!(rt3.query_private_dms().is_empty());
+            let wc_q3: serde_json::Value = match rt3.execute_command(RuntimeCommand::QueryWalletContacts, "t-s5-wcq3") {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected QueryWalletContacts Ok, got {other:?}"),
+            };
+            assert!(wc_q3["contacts"].as_array().unwrap().is_empty());
+
+            // ResetDeviceToOnboarding wipes EVERYTHING cleanly!
+            assert!(matches!(
+                rt3.execute_command(
+                    RuntimeCommand::ResetDeviceToOnboarding {
+                        confirm_backup_acknowledged: true,
+                        confirm_wipe_phrase: "RESET".to_string(),
+                        spend_pin: Some(RedactedPin::new("123456")),
+                    },
+                    "t-s5-reset"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sprint_b2_map_merchants_shop_kind0_multi_relay_fanout_and_m3_unlike_unrepost_kind5() {
+        let now = 1_799_600_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(96_001));
+        let merchant_pk = SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(96_002),
+            "123456",
+            "t-b2-merch",
+        )
+        .unwrap()
+        .nostr_pubkey_hex64()
+        .to_string();
+        let fake_badge_pk = SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(96_003),
+            "123456",
+            "t-b2-fake",
+        )
+        .unwrap()
+        .nostr_pubkey_hex64()
+        .to_string();
+
+        struct MockMapTransport {
+            response: MapMerchantsWireResponse,
+            captured_auth: Mutex<Option<String>>,
+        }
+        impl LiveNetworkTransport for MockMapTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _r: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _r: &'a str,
+                _i: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::AdmissionRedeemWireResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _r: &'a str,
+                _s: Option<i64>,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _r: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _p: &'a str,
+                _s: Option<i64>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _p: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _kp: &'a [String],
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, (bool, String)> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sc: MediaClass,
+                _m: &'a str,
+                _b: &'a [u8],
+                _sha: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomUploadWireResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sha: &'a str,
+                _sc: MediaClass,
+                _a: Option<&'a str>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn fetch_map_merchants<'a>(
+                &'a self,
+                _relay_wss_url: &'a str,
+                nip98_auth_json: &'a str,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                _trace_id: &'a str,
+            ) -> network::TransportFuture<'a, MapMerchantsWireResponse> {
+                if let Ok(mut g) = self.captured_auth.lock() {
+                    *g = Some(nip98_auth_json.to_string());
+                }
+                let resp = self.response.clone();
+                Box::pin(async move { Ok(resp) })
+            }
+        }
+
+        let map_wire = MapMerchantsWireResponse {
+            tile_proxy_enabled: true,
+            bbox: Some(MapBoundingBoxWire {
+                min_lat: -4.1,
+                min_lon: 39.6,
+                max_lat: -3.5,
+                max_lon: 40.0,
+                center_lat: -3.63,
+                center_lon: 39.85,
+                min_zoom: 11,
+                max_zoom: 16,
+            }),
+            merchants: vec![MapMerchantPinWire {
+                id: "pin-coffee-1".to_string(),
+                name: "Kilifi Coffee Co-op".to_string(),
+                category: "cafe".to_string(),
+                landmark_label: "Old Ferry Road".to_string(),
+                lat: -3.631,
+                lon: 39.851,
+                source: "community_verified".to_string(),
+                verified_by_community: true,
+                merchant_pubkey: Some(merchant_pk.clone()),
+                osm_node_id: None,
+                updated_at_unix: now,
+            }],
+        };
+        let transport = Arc::new(MockMapTransport {
+            response: map_wire,
+            captured_auth: Mutex::new(None),
+        });
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        let owner_pk = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-m-own")
+            .unwrap();
+        let shop_pk = rt
+            .provision_shop_account(rng.as_ref(), "654321", "t-m-shop")
+            .unwrap();
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            *cg = CommunityRegistryState::seeded();
+        }
+
+        // 1. QueryCachedMapMerchants returns "null" initially, then FetchMapMerchants caches & omits tile_url_template!
+        let cached_before = match rt.execute_command(RuntimeCommand::QueryCachedMapMerchants, "t-map-0") {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected QueryCachedMapMerchants Ok, got {other:?}"),
+        };
+        assert_eq!(cached_before, "null");
+
+        let fetched_json = match rt.execute_command(RuntimeCommand::FetchMapMerchants, "t-map-1") {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected FetchMapMerchants Ok, got {other:?}"),
+        };
+        assert!(!fetched_json.contains("tile_url_template"));
+        let auth_raw = transport.captured_auth.lock().unwrap().clone().unwrap();
+        let auth_ev: NostrEventEnvelope = serde_json::from_str(&auth_raw).unwrap();
+        assert_eq!(auth_ev.kind, 27235);
+        assert_eq!(auth_ev.first_tag_value("method"), Some("GET"));
+        assert_eq!(
+            auth_ev.first_tag_value("u"),
+            Some("https://relay.kijiji.example/api/v1/map/merchants")
+        );
+        verify_nostr_event_signature(&auth_ev, "t-map-auth-sig").unwrap();
+
+        let cached_after = match rt.execute_command(RuntimeCommand::QueryCachedMapMerchants, "t-map-2") {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected QueryCachedMapMerchants Ok, got {other:?}"),
+        };
+        assert_eq!(cached_after, fetched_json);
+
+        // 2. Synced Shop kind:0 metadata propagation (`H2`) + anti-spoof role_badge check!
+        let shop_ev: NostrEventEnvelope = match rt.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "publish_profile_metadata",
+                "slot": "shop",
+                "display_name": "Sunrise Bakery",
+                "about": "Fresh sourdough daily",
+                "neighborhood_label": "Kilifi Town"
+            }))
+            .unwrap(),
+            "t-shop-k0",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Shop publish_profile_metadata Ok, got {other:?}"),
+        };
+        assert!(shop_ev.content.contains("\"kijiji_slot\":\"shop\""));
+        assert!(shop_ev.content.contains("\"is_shop_profile\":true"));
+        assert!(shop_ev.content.contains(&owner_pk));
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, shop_ev, "t-shop-in")
+            .unwrap());
+        let prof_snap = rt.query_profile_state();
+        let synced_shop = prof_snap
+            .synced_profiles
+            .iter()
+            .find(|p| p.pubkey == shop_pk)
+            .expect("expected synced shop profile");
+        assert!(synced_shop.is_shop_profile);
+        assert_eq!(synced_shop.linked_owner_pubkey.as_deref(), Some(owner_pk.as_str()));
+        assert_eq!(synced_shop.neighborhood_label.as_deref(), Some("Kilifi Town"));
+
+        // Self-asserted `role_badge: "verified_merchant"` in kind:0 MUST NOT grant Tourist DM authorization!
+        let fake_vault = SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(96_003),
+            "123456",
+            "t-fake-v",
+        )
+        .unwrap();
+        let fake_k0 = fake_vault
+            .sign_nostr_event_with_aux(
+                now + 5,
+                0,
+                vec![vec!["-".to_string()]],
+                serde_json::json!({
+                    "name": "imposter",
+                    "display_name": "Fake Merchant",
+                    "role_badge": "verified_merchant",
+                    "neighborhood_label": "-1.2921, 36.8219"
+                })
+                .to_string(),
+                rng.as_ref(),
+                "t-fake-k0",
+            )
+            .unwrap();
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, fake_k0, "t-fake-in")
+            .unwrap());
+        let synced_fake = rt
+            .query_profile_state()
+            .synced_profiles
+            .into_iter()
+            .find(|p| p.pubkey == fake_badge_pk)
+            .unwrap();
+        assert!(
+            synced_fake.role_badge.is_none(),
+            "SEC-SB-01: reserved trust role_badge from untrusted kind:0 MUST be stripped to None"
+        );
+        assert!(!synced_fake.is_verified_merchant);
+        assert!(!synced_fake.is_community_steward);
+        assert!(synced_fake.neighborhood_label.is_none(), "Zero-GPS must strip GPS neighborhood_label");
+
+        // Switch role to Tourist -> verified map_merchants_cache pin ALLOWED for DM, fake kind:0 role_badge DENIED!
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            let aid = cg.active_community_id.clone();
+            for c in &mut cg.joined {
+                if c.community_id == aid {
+                    c.role = CommunityRole::Tourist;
+                }
+            }
+        }
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SendPrivateDm {
+                    recipient_pubkey: merchant_pk,
+                    content: "Are you open today?".to_string(),
+                    protocol: "nip17".to_string(),
+                },
+                "t-tour-ok"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SendPrivateDm {
+                    recipient_pubkey: fake_badge_pk,
+                    content: "Must fail closed!".to_string(),
+                    protocol: "nip17".to_string(),
+                },
+                "t-tour-deny"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayChannelAclDenied
+        ));
+
+        // Restore Neighbor role for M2 & M3 tests
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            let aid = cg.active_community_id.clone();
+            for c in &mut cg.joined {
+                if c.community_id == aid {
+                    c.role = CommunityRole::Neighbor;
+                }
+            }
+        }
+
+        // 3. Multi-relay International publish fan-out (`M2`) + unlike/un-repost kind:5 (`M3`)!
+        rt.configure_public_relays(
+            vec![
+                "wss://pub1.global.example".to_string(),
+                "wss://pub2.global.example".to_string(),
+                "wss://pub3.global.example".to_string(),
+            ],
+            "t-m2-rel",
+        )
+        .unwrap();
+        let pub_note: NostrEventEnvelope = match rt.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "publish_townsquare_post",
+                "scope": "public_international",
+                "channel_h": "general",
+                "content": "Hello Bitcoin world across 3 public relays!"
+            }))
+            .unwrap(),
+            "t-m2-post",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected public post Ok, got {other:?}"),
+        };
+        let pub_note_entries: Vec<_> = rt
+            .query_outbox_snapshot()
+            .entries
+            .into_iter()
+            .filter(|e| e.event.id == pub_note.id)
+            .collect();
+        assert_eq!(pub_note_entries.len(), 3, "M2: public note MUST fan out to all 3 public relays");
+
+        // Like ON -> 3 kind:7 entries; Like OFF -> 3 kind:5 deletion entries targeting prior kind:7!
+        let like_on: serde_json::Value = match rt.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "toggle_like_townsquare_post",
+                "scope": "public_international",
+                "post_id": pub_note.id
+            }))
+            .unwrap(),
+            "t-m3-like-on",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected like ON Ok, got {other:?}"),
+        };
+        let react_id = like_on["reaction_event"]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            rt.query_outbox_snapshot()
+                .entries
+                .iter()
+                .filter(|e| e.event.id == react_id)
+                .count(),
+            3
+        );
+        let like_off: serde_json::Value = match rt.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "toggle_like_townsquare_post",
+                "scope": "public_international",
+                "post_id": pub_note.id
+            }))
+            .unwrap(),
+            "t-m3-like-off",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected like OFF Ok, got {other:?}"),
+        };
+        let unlike_del_id = like_off["deletion_event"]["id"].as_str().unwrap().to_string();
+        let del_entries: Vec<_> = rt
+            .query_outbox_snapshot()
+            .entries
+            .into_iter()
+            .filter(|e| e.event.id == unlike_del_id)
+            .collect();
+        assert_eq!(del_entries.len(), 3, "M2+M3: unlike kind:5 MUST fan out to all 3 public relays");
+        assert_eq!(del_entries[0].event.kind, 5);
+        assert_eq!(del_entries[0].event.first_tag_value("e"), Some(react_id.as_str()));
+        assert_eq!(del_entries[0].event.first_tag_value("k"), Some("7"));
+
+        // LockAndWipeSession clears map_merchants_cache cleanly
+        assert!(matches!(
+            rt.execute_command(RuntimeCommand::LockAndWipeSession, "t-map-wipe"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(rt.map_merchants_cache.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn sprint_b2_nip59_sync_filters_separate_giftwraps_with_48h_plus_600s_lookback() {
+        let pk = "c".repeat(64);
+        let since = 1_799_600_000_i64;
+        let (primary, gw) = network::build_community_sync_filters(Some(since), Some(&pk));
+        let p_kinds = primary["kinds"].as_array().unwrap();
+        assert!(!p_kinds.contains(&serde_json::json!(1059)));
+        assert!(p_kinds.contains(&serde_json::json!(3)));
+        assert_eq!(primary["since"], since);
+        assert_eq!(gw["kinds"], serde_json::json!([1059]));
+        assert_eq!(gw["#p"], serde_json::json!([pk]));
+        assert_eq!(gw["since"], since - 173_400);
+        assert_eq!(gw["limit"], 100);
+    }
+
+    // =========================================================================
+    // Sprint B Independent Security & Code-Review Remediation Tests
+    // (`SEC-SB-01`..`06`, `CR-SB-01`, `CR-SB-03`, `CR-SB-04`, `CR-SB-08`)
+    // =========================================================================
+
+    #[test]
+    fn sec_sb_01_forged_kind0_role_badge_stripped_and_authoritative_trust_flags_enforced() {
+        let now = 1_800_100_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(97_001));
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let own_pk = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-sb01-own")
+            .unwrap();
+        seed_test_community(&rt);
+
+        let steward_vault =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(97_002), "123456", "t-sb01-s")
+                .unwrap();
+        let steward_pk = steward_vault.nostr_pubkey_hex64().to_string();
+        let attacker_vault =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(97_003), "123456", "t-sb01-a")
+                .unwrap();
+        let attacker_pk = attacker_vault.nostr_pubkey_hex64().to_string();
+        let merchant_vault =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(97_004), "123456", "t-sb01-m")
+                .unwrap();
+        let merchant_pk = merchant_vault.nostr_pubkey_hex64().to_string();
+
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            let aid = cg.active_community_id.clone();
+            for c in &mut cg.joined {
+                if c.community_id == aid {
+                    c.relay_pubkey = Some(steward_pk.clone());
+                }
+            }
+        }
+        // Populate authoritative map pin for `merchant_pk`
+        {
+            let mut mc = rt.map_merchants_cache.lock().unwrap();
+            *mc = Some(MapMerchantsWireResponse {
+                tile_proxy_enabled: true,
+                bbox: None,
+                merchants: vec![MapMerchantPinWire {
+                    id: "pin-auth-1".to_string(),
+                    name: "Verified Roastery".to_string(),
+                    category: "cafe".to_string(),
+                    landmark_label: "Market Square".to_string(),
+                    lat: -3.63,
+                    lon: 39.85,
+                    source: "community_verified".to_string(),
+                    verified_by_community: true,
+                    merchant_pubkey: Some(merchant_pk.clone()),
+                    osm_node_id: None,
+                    updated_at_unix: now,
+                }],
+            });
+        }
+
+        // Attacker broadcasts forged `kind:0` claiming `is_shop_profile: true` & reserved trust titles
+        for (idx, bad_badge) in ["Verified Merchant", "Owner", "Board_Admin", "Community Steward"].iter().enumerate() {
+            let forged_k0 = attacker_vault
+                .sign_nostr_event_with_aux(
+                    now + i64::try_from(idx).unwrap() + 1,
+                    0,
+                    vec![vec!["-".to_string()]],
+                    serde_json::json!({
+                        "name": "imposter",
+                        "display_name": "Imposter Shop",
+                        "is_shop_profile": true,
+                        "role_badge": bad_badge
+                    })
+                    .to_string(),
+                    rng.as_ref(),
+                    "t-sb01-forge",
+                )
+                .unwrap();
+            assert!(rt
+                .ingest_synced_event_bounded(RelayScope::LocalCommunity, forged_k0, "t-sb01-ing")
+                .unwrap());
+            let snap = rt.query_profile_state();
+            let att = snap
+                .synced_profiles
+                .iter()
+                .find(|p| p.pubkey == attacker_pk)
+                .unwrap();
+            assert!(
+                att.role_badge.is_none(),
+                "reserved trust title `{bad_badge}` MUST be stripped to None"
+            );
+            assert!(!att.is_verified_merchant);
+            assert!(!att.is_community_steward);
+        }
+
+        // QueryProfileByPubkey ALSO reports authoritative flags = false for attacker!
+        let att_q: QueryProfileByPubkeyResponseDto = match rt.execute_command(
+            RuntimeCommand::QueryProfileByPubkey {
+                pubkey: attacker_pk.clone(),
+                scope: Some(RelayScope::LocalCommunity),
+            },
+            "t-sb01-qatt",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        let att_prof = att_q.profile.unwrap();
+        assert!(!att_prof.is_verified_merchant);
+        assert!(!att_prof.is_community_steward);
+
+        // Authoritative merchant & steward profiles get `is_verified_merchant` / `is_community_steward` = true!
+        let merch_k0 = merchant_vault
+            .sign_nostr_event_with_aux(
+                now + 10,
+                0,
+                vec![vec!["-".to_string()]],
+                serde_json::json!({"name": "roastery", "display_name": "Roastery", "role_badge": "Coffee Artisan"}).to_string(),
+                rng.as_ref(),
+                "t-sb01-mk0",
+            )
+            .unwrap();
+        let stw_k0 = steward_vault
+            .sign_nostr_event_with_aux(
+                now + 11,
+                0,
+                vec![vec!["-".to_string()]],
+                serde_json::json!({"name": "steward", "display_name": "Relay Steward"}).to_string(),
+                rng.as_ref(),
+                "t-sb01-sk0",
+            )
+            .unwrap();
+        assert!(rt.ingest_synced_event_bounded(RelayScope::LocalCommunity, merch_k0, "t-sb01-mi").unwrap());
+        assert!(rt.ingest_synced_event_bounded(RelayScope::LocalCommunity, stw_k0, "t-sb01-si").unwrap());
+
+        let snap2 = rt.query_profile_state();
+        let m_dto = snap2.synced_profiles.iter().find(|p| p.pubkey == merchant_pk).unwrap();
+        assert!(m_dto.is_verified_merchant);
+        assert!(!m_dto.is_community_steward);
+        assert_eq!(m_dto.role_badge.as_deref(), Some("Coffee Artisan"));
+
+        let s_dto = snap2.synced_profiles.iter().find(|p| p.pubkey == steward_pk).unwrap();
+        assert!(s_dto.is_community_steward);
+        assert!(!s_dto.is_verified_merchant);
+
+        // On PublicInternational scope, flags are ALWAYS forced false even for a verified local merchant!
+        let pub_k0 = merchant_vault
+            .sign_nostr_event_with_aux(
+                now + 12,
+                0,
+                vec![],
+                serde_json::json!({"name": "global_roaster", "display_name": "Global Roaster"}).to_string(),
+                rng.as_ref(),
+                "t-sb01-pubk0",
+            )
+            .unwrap();
+        assert!(rt.ingest_synced_event_bounded(RelayScope::PublicInternational, pub_k0, "t-sb01-pi").unwrap());
+        let pub_q: QueryProfileByPubkeyResponseDto = match rt.execute_command(
+            RuntimeCommand::QueryProfileByPubkey {
+                pubkey: merchant_pk,
+                scope: Some(RelayScope::PublicInternational),
+            },
+            "t-sb01-qpub",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        let pub_prof = pub_q.profile.unwrap();
+        assert!(pub_prof.is_international);
+        assert!(!pub_prof.is_verified_merchant);
+        assert!(!pub_prof.is_community_steward);
+        assert_ne!(own_pk, attacker_pk);
+    }
+
+    #[test]
+    fn sec_sb_02_nip29_group_30078_rejects_newest_first_and_backdated_hijacks_and_preserves_creator_on_steward_archive() {
+        let now = 1_800_200_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(97_101));
+
+        let victim_vault =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(97_102), "123456", "t-sb02-v")
+                .unwrap();
+        let victim_pk = victim_vault.nostr_pubkey_hex64().to_string();
+        let attacker_vault =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(97_103), "123456", "t-sb02-a")
+                .unwrap();
+        let steward_vault =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(97_104), "123456", "t-sb02-s")
+                .unwrap();
+        let steward_pk = steward_vault.nostr_pubkey_hex64().to_string();
+
+        let bob = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let _bob_pk = bob.provision_native_account(rng.as_ref(), "123456", "t-sb02-b").unwrap();
+        seed_test_community(&bob);
+        {
+            let mut cg = bob.communities.lock().unwrap();
+            let aid = cg.active_community_id.clone();
+            for c in &mut cg.joined {
+                if c.community_id == aid {
+                    c.relay_pubkey = Some(steward_pk.clone());
+                }
+            }
+        }
+
+        // 1. Non-owner attacker tries BOTH newest-first (`now + 100`) AND backdated (`created_at = 1`)
+        //    forged bound `kijiji/group/group-bikes/<victim_pk>` AND legacy unbound `kijiji/group/group-bikes`:
+        //    ALL MUST fail closed!
+        for (ts, d_tag) in [
+            (now + 100, format!("kijiji/group/group-bikes/{victim_pk}")),
+            (1_i64, format!("kijiji/group/group-bikes/{victim_pk}")),
+            (now + 100, "kijiji/group/group-bikes".to_string()),
+            (1_i64, "kijiji/group/group-bikes".to_string()),
+        ] {
+            let forged = attacker_vault
+                .sign_nostr_event_with_aux(
+                    ts,
+                    30078,
+                    vec![vec!["-".to_string()], vec!["d".to_string(), d_tag]],
+                    serde_json::json!({
+                        "slug": "group-bikes",
+                        "name": "Hijacked Bikes",
+                        "access_mode": "open_community",
+                        "archived": false
+                    })
+                    .to_string(),
+                    rng.as_ref(),
+                    "t-sb02-forge",
+                )
+                .unwrap();
+            assert!(
+                !bob.ingest_synced_event_bounded(RelayScope::LocalCommunity, forged, "t-sb02-drop")
+                    .unwrap(),
+                "SEC-SB-02: forged group metadata MUST be rejected fail-closed"
+            );
+        }
+
+        // 2. Steward archives victim's bound group BEFORE victim's create event is even seen:
+        //    `creator_pubkey` MUST remain `victim_pk` (NOT overwritten with `steward_pk`!)
+        let steward_arch = steward_vault
+            .sign_nostr_event_with_aux(
+                now + 20,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/group-bikes/{victim_pk}")],
+                ],
+                serde_json::json!({
+                    "slug": "group-bikes",
+                    "name": "Community Bikes",
+                    "access_mode": "open_community",
+                    "archived": true,
+                    "archive_reason": "Seasonal pause"
+                })
+                .to_string(),
+                rng.as_ref(),
+                "t-sb02-stw-arch",
+            )
+            .unwrap();
+        assert!(bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, steward_arch, "t-sb02-stw-in")
+            .unwrap());
+        let st = bob.townsquare_chat.lock().unwrap();
+        let grp = st.groups.get("group-bikes").expect("group must exist");
+        assert_eq!(grp.creator_pubkey, victim_pk);
+        assert!(grp.is_archived);
+        drop(st);
+
+        // 3. Attacker trying to mint their OWN bound d-tag `kijiji/group/group-bikes/<attacker_pk>`
+        //    with a newer timestamp CANNOT overwrite victim's existing group!
+        let attacker_pk = attacker_vault.nostr_pubkey_hex64().to_string();
+        let cross_owner_hijack = attacker_vault
+            .sign_nostr_event_with_aux(
+                now + 50,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/group-bikes/{attacker_pk}")],
+                ],
+                serde_json::json!({
+                    "slug": "group-bikes",
+                    "name": "Stolen Bikes",
+                    "access_mode": "open_community",
+                    "archived": false
+                })
+                .to_string(),
+                rng.as_ref(),
+                "t-sb02-cross",
+            )
+            .unwrap();
+        assert!(!bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, cross_owner_hijack, "t-sb02-cdrop")
+            .unwrap());
+    }
+
+    #[test]
+    fn sec_sb_03_followed_pubkeys_community_scoped_and_wiped_across_switch() {
+        let now = 1_800_300_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(97_201));
+        let peer_a = SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(97_202), "123456", "t-sb03-a")
+            .unwrap()
+            .nostr_pubkey_hex64()
+            .to_string();
+        let peer_b = SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(97_203), "123456", "t-sb03-b")
+            .unwrap()
+            .nostr_pubkey_hex64()
+            .to_string();
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join(format!("pca_sb03_follows_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("sb03.db");
+        let msk = "b3".repeat(32);
+
+        {
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: dir.to_string_lossy().to_string(),
+                        db_path: db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-sb03-cfg1",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let _ = rt.provision_native_account(rng.as_ref(), "123456", "t-sb03-p").unwrap();
+            seed_test_community(&rt);
+            rt.persist_communities_state_if_configured("t-sb03-pc").unwrap();
+
+            // Follow `peer_a` in Community A
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ToggleFollowPubkey { pubkey: peer_a.clone() },
+                    "t-sb03-fa",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            // Join/switch to Community B (Kilifi) -> RAM & SQLite follows from Community A MUST be wiped!
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::JoinCommunityWithInvite {
+                        relay_url: KILIFI_COMMUNITY_RELAY_URL.to_string(),
+                        invite_code: DEFAULT_KILIFI_INVITE_CODE.to_string(),
+                    },
+                    "t-sb03-joinb",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let fol_after_switch: serde_json::Value = match rt.execute_command(
+                RuntimeCommand::QueryFollowedPubkeys,
+                "t-sb03-qb",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok, got {other:?}"),
+            };
+            assert!(
+                fol_after_switch["pubkeys"].as_array().unwrap().is_empty(),
+                "SEC-SB-03: Community A follows MUST be empty after switching to Community B"
+            );
+
+            // Follow `peer_b` in Community B -> outbound kind:3 for Community B MUST contain ZERO pubkeys from Community A!
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ToggleFollowPubkey { pubkey: peer_b.clone() },
+                    "t-sb03-fb",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let k3_b = rt
+                .query_outbox_snapshot()
+                .entries
+                .into_iter()
+                .find(|e| e.origin_relay_url == KILIFI_COMMUNITY_RELAY_URL && e.event.kind == 3)
+                .expect("expected kind:3 for Community B")
+                .event;
+            assert_eq!(k3_b.tag_values("p"), vec![peer_b.as_str()]);
+            assert!(!k3_b.tag_values("p").contains(&peer_a.as_str()));
+            rt.wal_checkpoint_full_if_configured("t-sb03-ck").unwrap();
+        }
+
+        // Cold restart verifies Community B persists ONLY `peer_b` (ZERO leak of `peer_a`)
+        {
+            let rt2 = AppRuntime::new_with_entropy(false, clock, rng)
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: dir.to_string_lossy().to_string(),
+                        db_path: db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-sb03-cfg2",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let fol2: serde_json::Value = match rt2.execute_command(
+                RuntimeCommand::QueryFollowedPubkeys,
+                "t-sb03-q2",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok, got {other:?}"),
+            };
+            assert_eq!(fol2["pubkeys"], serde_json::json!([peer_b]));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec_sb_04_nip59_future_rumor_rejected_and_mark_chat_read_clamped() {
+        let now = 1_800_400_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let alice_rng = Arc::new(SeededDeterministicRng::new(97_301));
+        let bob_rng = Arc::new(SeededDeterministicRng::new(97_302));
+
+        let alice = AppRuntime::new_with_entropy(false, clock.clone(), alice_rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let alice_pk = alice.provision_native_account(alice_rng.as_ref(), "123456", "t-sb04-a").unwrap();
+        seed_test_community(&alice);
+
+        let bob = AppRuntime::new_with_entropy(false, clock, bob_rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let bob_pk = bob.provision_native_account(bob_rng.as_ref(), "123456", "t-sb04-b").unwrap();
+        seed_test_community(&bob);
+
+        // Malicious inner rumor with `created_at = i64::MAX` wrapped inside a valid `kind:1059`
+        let bad_rumor = build_unsigned_nip59_rumor(
+            &alice_pk,
+            i64::MAX,
+            14,
+            vec![vec!["p".to_string(), bob_pk.clone()]],
+            "Future timestamp DoS".to_string(),
+        );
+        let bad_wrap = alice
+            .security
+            .create_nip59_gift_wrap(&bad_rumor, &bob_pk, now, alice_rng.as_ref(), "t-sb04-wrap")
+            .unwrap();
+        assert!(
+            !bob.ingest_synced_event_bounded(RelayScope::LocalCommunity, bad_wrap, "t-sb04-in")
+                .unwrap(),
+            "SEC-SB-04: inner rumor with created_at > now + 600 MUST be rejected"
+        );
+        assert!(bob.query_private_dms().is_empty());
+
+        // Even if a future timestamp existed in RAM, `mark_chat_read_inner` clamps `chat_last_read_unix <= now + 600`!
+        {
+            let mut dms = bob.private_dms.lock().unwrap();
+            dms.push(PrivateDmRecordDto {
+                id: "synthetic-future".to_string(),
+                sender_pubkey: alice_pk.clone(),
+                recipient_pubkey: bob_pk,
+                peer_pubkey: alice_pk.clone(),
+                is_outgoing: false,
+                content: "Skew test".to_string(),
+                created_at_unix: i64::MAX,
+                timestamp_unix: i64::MAX,
+                protocol: "nip17".to_string(),
+                inner_kind: 14,
+                wrap_kind: KIND_GIFT_WRAP,
+                gift_wrap_event: bad_rumor,
+            });
+        }
+        assert!(matches!(
+            bob.execute_command(
+                RuntimeCommand::MarkChatRead {
+                    thread_id: alice_pk.clone(),
+                    read_at_unix: None,
+                },
+                "t-sb04-read"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let clamped_cursor = bob
+            .townsquare_chat
+            .lock()
+            .unwrap()
+            .chat_last_read_unix
+            .get(&alice_pk)
+            .copied()
+            .unwrap();
+        assert!(
+            clamped_cursor <= now + outbox::MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS,
+            "SEC-SB-04: chat_last_read_unix MUST be clamped <= now + 600, got {clamped_cursor}"
+        );
+    }
+
+    #[test]
+    fn sec_sb_05_closed_revocation_scrubs_townsquare_chat_v1_in_sqlite() {
+        let now = 1_800_500_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(97_401));
+
+        struct RevokingSyncTransport;
+        impl LiveNetworkTransport for RevokingSyncTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _r: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _r: &'a str,
+                _i: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::AdmissionRedeemWireResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _r: &'a str,
+                _s: Option<i64>,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                _t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+                Box::pin(async move {
+                    Ok(network::RelaySyncBatchResult {
+                        events: Vec::new(),
+                        revoked_or_closed: true,
+                    })
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _r: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _p: &'a str,
+                _s: Option<i64>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _p: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _kp: &'a [String],
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, (bool, String)> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sc: MediaClass,
+                _m: &'a str,
+                _b: &'a [u8],
+                _sha: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomUploadWireResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sha: &'a str,
+                _sc: MediaClass,
+                _a: Option<&'a str>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+        }
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join(format!("pca_sb05_closed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("sb05.db");
+        let msk = "c5".repeat(32);
+
+        {
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(RevokingSyncTransport));
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: dir.to_string_lossy().to_string(),
+                        db_path: db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-sb05-cfg1",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let _ = rt.provision_native_account(rng.as_ref(), "123456", "t-sb05-p").unwrap();
+            seed_test_community(&rt);
+            {
+                let mut cg = rt.communities.lock().unwrap();
+                let aid = cg.active_community_id.clone();
+                for c in &mut cg.joined {
+                    if c.community_id == aid {
+                        c.relay_url = "wss://relay.revoked-hub.org".to_string();
+                        c.blossom_url = "https://media.revoked-hub.org".to_string();
+                        c.role = CommunityRole::Owner;
+                    }
+                }
+            }
+            rt.persist_communities_state_if_configured("t-sb05-pc").unwrap();
+
+            // Create group + pin post so `townsquare_chat_v1` in SQLite holds active community state
+            assert!(matches!(
+                rt.execute_command(
+                    serde_json::from_value(serde_json::json!({
+                        "command": "create_chat_group",
+                        "name": "Revoked Group",
+                        "kind": "community_nip29",
+                        "slug": "group-revoked"
+                    }))
+                    .unwrap(),
+                    "t-sb05-grp"
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let post_ev: NostrEventEnvelope = match rt.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "publish_townsquare_post",
+                    "scope": "local_community",
+                    "channel_h": "announcements",
+                    "post_kind": "announcement",
+                    "content": "Pinned before revocation",
+                    "pin_announcement": true
+                }))
+                .unwrap(),
+                "t-sb05-post",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok, got {other:?}"),
+            };
+            assert!(rt.townsquare_chat.lock().unwrap().pinned_post_ids.contains(&post_ev.id));
+
+            // Sync hits `CLOSED` revocation -> MUST scrub `townsquare_chat_v1` in SQLite!
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::SyncActiveCommunity {
+                        include_public_international: false,
+                        flush_outbox_first: false,
+                    },
+                    "t-sb05-sync",
+                ),
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayChannelAclDenied
+            ));
+            rt.wal_checkpoint_full_if_configured("t-sb05-ck").unwrap();
+        }
+
+        // Reopen SQLite -> revoked groups & pins MUST NOT re-hydrate!
+        {
+            let rt2 = AppRuntime::new_with_entropy(false, clock, rng)
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: dir.to_string_lossy().to_string(),
+                        db_path: db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-sb05-cfg2",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let st2 = rt2.townsquare_chat.lock().unwrap();
+            assert!(st2.groups.is_empty(), "SEC-SB-05: revoked groups MUST NOT re-hydrate from SQLite");
+            assert!(st2.pinned_post_ids.is_empty(), "SEC-SB-05: revoked pins MUST NOT re-hydrate from SQLite");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cr_sb_03_deleted_posts_listings_unlikes_unreposts_do_not_resurrect_after_cold_restart() {
+        let now = 1_800_600_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(97_501));
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join(format!("pca_crsb03_del_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("crsb03.db");
+        let msk = "d4".repeat(32);
+
+        let (kept_post_id, deleted_post_id, deleted_listing_id) = {
+            let rt1 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt1.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: dir.to_string_lossy().to_string(),
+                        db_path: db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-cr03-cfg1",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let _ = rt1.provision_native_account(rng.as_ref(), "123456", "t-cr03-p").unwrap();
+            seed_test_community(&rt1);
+            rt1.persist_communities_state_if_configured("t-cr03-pc").unwrap();
+
+            // 1. Publish two Townsquare posts: delete one, keep one (and like+unlike & repost+unrepost kept post)
+            let kept_post: NostrEventEnvelope = match rt1.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "publish_townsquare_post",
+                    "scope": "local_community",
+                    "channel_h": "general",
+                    "content": "Kept post for interaction deletion test"
+                }))
+                .unwrap(),
+                "t-cr03-p1",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok, got {other:?}"),
+            };
+            let del_post: NostrEventEnvelope = match rt1.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "publish_townsquare_post",
+                    "scope": "local_community",
+                    "channel_h": "general",
+                    "content": "Post that will be deleted before cold restart"
+                }))
+                .unwrap(),
+                "t-cr03-p2",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok, got {other:?}"),
+            };
+
+            // Like ON -> also insert reaction into cached_local_events (simulating relay echo) -> Like OFF!
+            let like_on: serde_json::Value = match rt1.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "toggle_like_townsquare_post",
+                    "scope": "local_community",
+                    "post_id": kept_post.id
+                }))
+                .unwrap(),
+                "t-cr03-lon",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok, got {other:?}"),
+            };
+            let react_ev: NostrEventEnvelope =
+                serde_json::from_value(like_on["reaction_event"].clone()).unwrap();
+            rt1.record_and_persist_local_event_cache(&react_ev, "t-cr03-rcache")
+                .unwrap();
+            assert!(matches!(
+                rt1.execute_command(
+                    serde_json::from_value(serde_json::json!({
+                        "command": "toggle_like_townsquare_post",
+                        "scope": "local_community",
+                        "post_id": kept_post.id
+                    }))
+                    .unwrap(),
+                    "t-cr03-loff",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            // Repost ON -> simulate relay echo in cached_local_events -> Repost OFF!
+            let rep_on: serde_json::Value = match rt1.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "repost_townsquare_post",
+                    "scope": "local_community",
+                    "post_id": kept_post.id
+                }))
+                .unwrap(),
+                "t-cr03-ron",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok, got {other:?}"),
+            };
+            let rep_ev: NostrEventEnvelope =
+                serde_json::from_value(rep_on["repost_event"].clone()).unwrap();
+            rt1.record_and_persist_local_event_cache(&rep_ev, "t-cr03-rpcache")
+                .unwrap();
+            assert!(matches!(
+                rt1.execute_command(
+                    serde_json::from_value(serde_json::json!({
+                        "command": "repost_townsquare_post",
+                        "scope": "local_community",
+                        "post_id": kept_post.id
+                    }))
+                    .unwrap(),
+                    "t-cr03-roff",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            // Delete second Townsquare post!
+            assert!(matches!(
+                rt1.execute_command(
+                    RuntimeCommand::DeleteTownsquarePost {
+                        scope: RelayScope::LocalCommunity,
+                        post_id: del_post.id.clone(),
+                    },
+                    "t-cr03-delp",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            // 2. Publish and delete a local Market listing (`kind:30402`)!
+            let listing: MarketListingDto = match rt1.execute_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "publish_market_listing",
+                    "listing_id": "item-del-1",
+                    "author_slot": "personal",
+                    "title": "Used Bicycle",
+                    "description": "Good condition commuter bike",
+                    "price_sats": 15000,
+                    "category": "Electronics"
+                }))
+                .unwrap(),
+                "t-cr03-mlist",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok, got {other:?}"),
+            };
+            assert!(matches!(
+                rt1.execute_command(
+                    RuntimeCommand::DeleteMarketListing {
+                        listing_id: listing.listing_id.clone(),
+                    },
+                    "t-cr03-mdel",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+
+            rt1.wal_checkpoint_full_if_configured("t-cr03-ck").unwrap();
+            (kept_post.id, del_post.id, listing.listing_id)
+        };
+
+        // Cold restart: deleted post, deleted listing, unliked reaction, and un-reposted repost MUST NOT resurrect!
+        {
+            let rt2 = AppRuntime::new_with_entropy(false, clock, rng)
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: dir.to_string_lossy().to_string(),
+                        db_path: db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                    },
+                    "t-cr03-cfg2",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let feed = rt2.query_townsquare_feed(RelayScope::LocalCommunity);
+            assert!(feed.iter().any(|e| e.id == kept_post_id));
+            assert!(
+                !feed.iter().any(|e| e.id == deleted_post_id),
+                "CR-SB-03: deleted Townsquare post MUST NOT resurrect after cold restart"
+            );
+            assert!(
+                !rt2.query_market_listings()
+                    .iter()
+                    .any(|l| l.listing_id == deleted_listing_id),
+                "CR-SB-03: deleted Market listing MUST NOT resurrect after cold restart"
+            );
+            let ts: TownsquareStateDto = match rt2.execute_command(
+                RuntimeCommand::LoadTownsquareState,
+                "t-cr03-ts2",
+            ) {
+                RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+                other => panic!("expected Ok, got {other:?}"),
+            };
+            assert!(
+                !ts.liked_post_ids.contains(&kept_post_id),
+                "CR-SB-03: unliked reaction MUST NOT resurrect after cold restart"
+            );
+            assert_eq!(ts.like_counts.get(&kept_post_id).copied().unwrap_or(0), 0);
+            assert!(
+                !ts.reposted_post_ids.contains(&kept_post_id),
+                "CR-SB-03: un-reposted repost MUST NOT resurrect after cold restart"
+            );
+            assert_eq!(ts.repost_counts.get(&kept_post_id).copied().unwrap_or(0), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec_sb_02a_backdated_cross_owner_slug_hijack_fails_closed_in_sorted_sync_batch() {
+        let now = 1_800_700_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(98_001));
+
+        let alice_vault =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(98_002), "123456", "t-02a-a")
+                .unwrap();
+        let alice_pk = alice_vault.nostr_pubkey_hex64().to_string();
+        let mallory_vault =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(98_003), "123456", "t-02a-m")
+                .unwrap();
+        let mallory_pk = mallory_vault.nostr_pubkey_hex64().to_string();
+        let steward_pk =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(98_004), "123456", "t-02a-s")
+                .unwrap()
+                .nostr_pubkey_hex64()
+                .to_string();
+
+        let bob = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let _bob_pk = bob.provision_native_account(rng.as_ref(), "123456", "t-02a-b").unwrap();
+        seed_test_community(&bob);
+        {
+            let mut cg = bob.communities.lock().unwrap();
+            let aid = cg.active_community_id.clone();
+            for c in &mut cg.joined {
+                if c.community_id == aid {
+                    c.relay_pubkey = Some(steward_pk.clone());
+                }
+            }
+        }
+
+        let alice_slug = format!("group-solar-{}", townsquare_chat::creator_slug_tag(&alice_pk));
+        let alice_ev = alice_vault
+            .sign_nostr_event_with_aux(
+                now,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/{alice_slug}/{alice_pk}")],
+                ],
+                serde_json::json!({
+                    "slug": alice_slug,
+                    "name": "Alice Solar Co-op",
+                    "access_mode": "open_community",
+                    "archived": false,
+                    "creator_pubkey": alice_pk
+                })
+                .to_string(),
+                rng.as_ref(),
+                "t-02a-alice-ev",
+            )
+            .unwrap();
+        // Mallory publishes a backdated (`created_at = 1`) cross-owner hijack attempting to claim
+        // Alice's creator-bound slug under `d = kijiji/group/<alice_slug>/<mallory_pk>`!
+        let mallory_ev = mallory_vault
+            .sign_nostr_event_with_aux(
+                1,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/{alice_slug}/{mallory_pk}")],
+                ],
+                serde_json::json!({
+                    "slug": alice_slug,
+                    "name": "Mallory Hijack",
+                    "access_mode": "open_community",
+                    "archived": false,
+                    "creator_pubkey": mallory_pk
+                })
+                .to_string(),
+                rng.as_ref(),
+                "t-02a-mal-ev",
+            )
+            .unwrap();
+        // Mallory also tries to squat a Steward vanity slug `group-official`!
+        let mallory_vanity_ev = mallory_vault
+            .sign_nostr_event_with_aux(
+                1,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/group-official/{mallory_pk}")],
+                ],
+                serde_json::json!({
+                    "slug": "group-official",
+                    "name": "Fake Official",
+                    "access_mode": "open_community",
+                    "archived": false
+                })
+                .to_string(),
+                rng.as_ref(),
+                "t-02a-mal-vanity",
+            )
+            .unwrap();
+
+        let mut batch = vec![alice_ev, mallory_ev, mallory_vanity_ev];
+        sort_local_community_events_deterministic(&mut batch);
+        // Mallory's `t = 1` events sort BEFORE Alice's `t = now` event, yet MUST fail closed!
+        assert_eq!(batch[0].created_at, 1);
+        assert_eq!(batch[2].created_at, now);
+
+        let mut results = Vec::new();
+        for ev in batch {
+            results.push(
+                bob.ingest_synced_event_bounded(RelayScope::LocalCommunity, ev, "t-02a-ing")
+                    .unwrap(),
+            );
+        }
+        assert_eq!(results, vec![false, false, true]);
+
+        let st = bob.townsquare_chat.lock().unwrap();
+        assert!(!st.groups.contains_key("group-official"));
+        let grp = st.groups.get(&alice_slug).expect("Alice group must survive intact");
+        assert_eq!(grp.creator_pubkey, alice_pk);
+        assert_eq!(grp.name, "Alice Solar Co-op");
+        assert!(!grp.is_archived);
+    }
+
+    #[test]
+    fn sec_sb_02b_steward_archival_is_monotonic_against_non_steward_creator_unarchive() {
+        let now = 1_800_750_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(98_101));
+
+        let alice_vault =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(98_102), "123456", "t-02b-a")
+                .unwrap();
+        let alice_pk = alice_vault.nostr_pubkey_hex64().to_string();
+        let steward_vault =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(98_103), "123456", "t-02b-s")
+                .unwrap();
+        let steward_pk = steward_vault.nostr_pubkey_hex64().to_string();
+
+        let bob = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let _bob_pk = bob.provision_native_account(rng.as_ref(), "123456", "t-02b-b").unwrap();
+        seed_test_community(&bob);
+        {
+            let mut cg = bob.communities.lock().unwrap();
+            let aid = cg.active_community_id.clone();
+            for c in &mut cg.joined {
+                if c.community_id == aid {
+                    c.relay_pubkey = Some(steward_pk.clone());
+                }
+            }
+        }
+
+        let alice_slug = format!("group-garden-{}", townsquare_chat::creator_slug_tag(&alice_pk));
+        let d_tag = format!("kijiji/group/{alice_slug}/{alice_pk}");
+
+        // 1. Alice creates group at `t = now`
+        let alice_create = alice_vault
+            .sign_nostr_event_with_aux(
+                now,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), d_tag.clone()]],
+                serde_json::json!({
+                    "slug": alice_slug,
+                    "name": "Garden Club",
+                    "access_mode": "open_community",
+                    "archived": false
+                })
+                .to_string(),
+                rng.as_ref(),
+                "t-02b-c",
+            )
+            .unwrap();
+        assert!(bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, alice_create, "t-02b-c-in")
+            .unwrap());
+
+        // 2. Steward archives Alice's group at `t = now + 5`
+        let steward_archive = steward_vault
+            .sign_nostr_event_with_aux(
+                now + 5,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), d_tag.clone()]],
+                serde_json::json!({
+                    "slug": alice_slug,
+                    "name": "Garden Club",
+                    "access_mode": "open_community",
+                    "archived": true,
+                    "archive_reason": "Policy violation"
+                })
+                .to_string(),
+                rng.as_ref(),
+                "t-02b-arch",
+            )
+            .unwrap();
+        assert!(bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, steward_archive, "t-02b-arch-in")
+            .unwrap());
+
+        // 3. Alice publishes newer `t = now + 15` attempting `archived: false` -> MUST fail closed!
+        let alice_unarchive = alice_vault
+            .sign_nostr_event_with_aux(
+                now + 15,
+                30078,
+                vec![vec!["-".to_string()], vec!["d".to_string(), d_tag]],
+                serde_json::json!({
+                    "slug": alice_slug,
+                    "name": "Garden Club Reopened",
+                    "access_mode": "open_community",
+                    "archived": false
+                })
+                .to_string(),
+                rng.as_ref(),
+                "t-02b-unarch",
+            )
+            .unwrap();
+        assert!(
+            !bob.ingest_synced_event_bounded(
+                RelayScope::LocalCommunity,
+                alice_unarchive,
+                "t-02b-unarch-drop"
+            )
+            .unwrap(),
+            "SEC-SB-02B: non-steward creator MUST NEVER un-archive a Steward-archived group"
+        );
+        let st = bob.townsquare_chat.lock().unwrap();
+        let grp = st.groups.get(&alice_slug).unwrap();
+        assert!(grp.is_archived);
+        assert_eq!(grp.name, "Garden Club");
+        assert_eq!(grp.archive_reason.as_deref(), Some("Policy violation"));
+    }
+
+    #[test]
+    fn sec_sb_02a_steward_corrective_update_repairs_group_creator_pubkey() {
+        let now = 1_800_800_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(98_201));
+
+        let alice_pk =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(98_202), "123456", "t-02r-a")
+                .unwrap()
+                .nostr_pubkey_hex64()
+                .to_string();
+        let wrong_owner_pk =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(98_203), "123456", "t-02r-w")
+                .unwrap()
+                .nostr_pubkey_hex64()
+                .to_string();
+        let steward_vault =
+            SeparatedKeyVault::generate_new(&SeededDeterministicRng::new(98_204), "123456", "t-02r-s")
+                .unwrap();
+        let steward_pk = steward_vault.nostr_pubkey_hex64().to_string();
+
+        let bob = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let _bob_pk = bob.provision_native_account(rng.as_ref(), "123456", "t-02r-b").unwrap();
+        seed_test_community(&bob);
+        {
+            let mut cg = bob.communities.lock().unwrap();
+            let aid = cg.active_community_id.clone();
+            for c in &mut cg.joined {
+                if c.community_id == aid {
+                    c.relay_pubkey = Some(steward_pk.clone());
+                }
+            }
+        }
+
+        // Seed existing vanity group initially owned by `wrong_owner_pk`
+        let initial_ev = steward_vault
+            .sign_nostr_event_with_aux(
+                now,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/group-market/{wrong_owner_pk}")],
+                ],
+                serde_json::json!({
+                    "slug": "group-market",
+                    "name": "Market Stallholders",
+                    "access_mode": "open_community",
+                    "archived": false
+                })
+                .to_string(),
+                rng.as_ref(),
+                "t-02r-init",
+            )
+            .unwrap();
+        assert!(bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, initial_ev, "t-02r-init-in")
+            .unwrap());
+        assert_eq!(
+            bob.townsquare_chat
+                .lock()
+                .unwrap()
+                .groups
+                .get("group-market")
+                .unwrap()
+                .creator_pubkey,
+            wrong_owner_pk
+        );
+
+        // Steward issues corrective update with `d = kijiji/group/group-market/<alice_pk>` -> repairs `creator_pubkey`!
+        let repair_ev = steward_vault
+            .sign_nostr_event_with_aux(
+                now + 10,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/group-market/{alice_pk}")],
+                ],
+                serde_json::json!({
+                    "slug": "group-market",
+                    "name": "Market Stallholders",
+                    "access_mode": "open_community",
+                    "archived": false
+                })
+                .to_string(),
+                rng.as_ref(),
+                "t-02r-fix",
+            )
+            .unwrap();
+        assert!(bob
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, repair_ev, "t-02r-fix-in")
+            .unwrap());
+        let st = bob.townsquare_chat.lock().unwrap();
+        let grp = st.groups.get("group-market").unwrap();
+        assert_eq!(grp.creator_pubkey, alice_pk);
+        assert!(grp.member_pubkeys.contains(&alice_pk));
     }
 }

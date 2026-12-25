@@ -137,11 +137,26 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
       );
       return;
     }
-    widget.facade.addWalletContact(
-      displayName: name,
-      lud16: lud16,
-      roleBadge: _selectedRole,
-    );
+    try {
+      widget.facade.addWalletContact(
+        displayName: name,
+        lud16: lud16,
+        roleBadge: _selectedRole,
+      );
+    } on FormatException catch (e) {
+      setState(
+        () => _error = e.message.trim().isNotEmpty
+            ? e.message.trim()
+            : 'Could not save contact. Please verify the name and Lightning address.',
+      );
+      return;
+    } on Object {
+      setState(
+        () => _error =
+            'Could not save contact. Please verify the name and Lightning address.',
+      );
+      return;
+    }
     _nameController.clear();
     _lud16Controller.clear();
     setState(() {
@@ -431,7 +446,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 6),
                       FilledButton(
                         key: Key('contact_pay_btn_${contact.id}'),
                         onPressed: () {
@@ -452,6 +467,26 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                           maxLines: 1,
                           softWrap: false,
                         ),
+                      ),
+                      IconButton(
+                        key: Key('contact_remove_btn_${contact.id}'),
+                        tooltip: 'Remove contact',
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        padding: EdgeInsets.zero,
+                        icon: const KijijiStiftIcon(
+                          StiftIconId.trash,
+                          size: 18,
+                          color: KijijiTokens.inkMuted,
+                        ),
+                        onPressed: () {
+                          if (widget.facade.removeWalletContact(contact.id)) {
+                            widget.onContactsChanged();
+                            setState(() {});
+                          }
+                        },
                       ),
                     ],
                   ),

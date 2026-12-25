@@ -44,6 +44,7 @@ class MarketTabBody extends StatefulWidget {
     this.allowedBlossomOriginUrl,
     this.isLiveCommunityMode = false,
     this.isLiveNetworkEnabled = false,
+    this.onRefreshMerchants,
   });
 
   final AppRuntimeFacade? facade;
@@ -65,6 +66,7 @@ class MarketTabBody extends StatefulWidget {
   final String? allowedBlossomOriginUrl;
   final bool isLiveCommunityMode;
   final bool isLiveNetworkEnabled;
+  final VoidCallback? onRefreshMerchants;
 
   @override
   State<MarketTabBody> createState() => _MarketTabBodyState();
@@ -393,6 +395,20 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                   'Try another search term or view all verified shops in ${widget.snapshot.communityShortName}.',
               ctaLabel: 'Show All Merchants',
               onCtaPressed: widget.onClearSearch,
+              imageSize: 120,
+            ),
+          )
+        else if (filteredMerchants.isEmpty && widget.isLiveCommunityMode)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: EmptyStateStickerView(
+              key: const Key('market_merchants_live_empty_state'),
+              assetPath: 'assets/stickers/discounts_empty.png',
+              title: 'No verified merchants yet',
+              subtitle:
+                  'Verified community shops accepting instant Bitcoin will appear here once added.',
+              ctaLabel: widget.onRefreshMerchants != null ? 'Refresh' : null,
+              onCtaPressed: widget.onRefreshMerchants,
               imageSize: 120,
             ),
           )

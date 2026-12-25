@@ -1440,9 +1440,12 @@ void main() {
         isTrue,
       );
 
-      // 7. send_private_dm: nip04 permanently rejected (RELAY_NIP04_FORBIDDEN); nip17 succeeds + query_private_dms
-      const String peerPubkey =
+      // 7. send_private_dm: nip04 permanently rejected (RELAY_NIP04_FORBIDDEN);
+      //    off-curve invalid hex rejected fail-closed; valid secp256k1 nip17 succeeds + query_private_dms
+      const String offCurveInvalidPeer =
           'c2d3e4f5061728394a5b6c7d8e9f01a2c2d3e4f5061728394a5b6c7d8e9f01a2';
+      const String peerPubkey =
+          '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
       final DmOperationResult nip04Blocked = facade.sendPrivateDm(
         recipientPubkey: peerPubkey,
         content: 'Legacy NIP-04 must be blocked',
@@ -1451,12 +1454,19 @@ void main() {
       expect(nip04Blocked.success, isFalse);
       expect(nip04Blocked.errorCode, equals('RELAY_NIP04_FORBIDDEN'));
 
+      final DmOperationResult offCurveBlocked = facade.sendPrivateDm(
+        recipientPubkey: offCurveInvalidPeer,
+        content: 'Off-curve secp256k1 pubkey must fail closed',
+        protocol: 'nip17',
+      );
+      expect(offCurveBlocked.success, isFalse);
+
       final DmOperationResult nip17Sent = facade.sendPrivateDm(
         recipientPubkey: peerPubkey,
         content: 'Encrypted NIP-17 hello from Kimbo!',
         protocol: 'nip17',
       );
-      expect(nip17Sent.success, isTrue);
+      expect(nip17Sent.success, isTrue, reason: nip17Sent.message);
 
       final Map<String, dynamic> rawDms = facade.queryRawPrivateDms();
       expect(rawDms['status'], equals('ok'));
@@ -4593,6 +4603,297 @@ void main() {
       expect(nulInMnemonic.errorCode, equals('KEYSTORE_UNAVAILABLE'));
     } finally {
       await unprov.disposeAndDrain();
+    }
+  });
+
+  test(
+      'Sprint B Live Rust cdylib FFI parity: real NIP-44 v2 / NIP-59 gift-wrap DM, double-ephemeral confidential report, encrypted SQLite persistence for follows/contacts/prefs (language_code + show_dock_labels), map cache & non-steward report ACL',
+      () async {
+    const int kNowUnix = 1700990000;
+    // Valid secp256k1 x-only pubkeys (2*G and 3*G) + invalid off-curve hex canary.
+    const String peer2G =
+        'c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5';
+    const String peer3G =
+        'f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9';
+    const String offCurveInvalid =
+        'c2d3e4f5061728394a5b6c7d8e9f01a2c2d3e4f5061728394a5b6c7d8e9f01a2';
+
+    final String sandboxDir = _allocateM21TestSandboxDir('sprint_b_ffi_parity');
+    final String dbPath = '$sandboxDir${Platform.pathSeparator}kijiji_sb.db';
+    late final String ownerPubkey;
+    late final String keptContactId;
+    late final String removedContactId;
+
+    // 1. Open persistent encrypted SQLite runtime, provision vault, exercise Sprint B2+B3 commands!
+    final RustFfiRuntimeFacade h1 = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: kNowUnix,
+    );
+    try {
+      final NativeStorageInitResult init1 = h1.configureNativeStorage(
+        storageRootDir: sandboxDir,
+        dbPath: dbPath,
+        masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x5B),
+      );
+      expect(init1.success, isTrue, reason: init1.message);
+      expect(init1.hasPersonalVault, isFalse);
+
+      final Map<String, dynamic> prov = h1.provisionNativeAccount('246810');
+      expect(prov['status'], equals('ok'));
+      ownerPubkey = prov['message'] as String;
+      expect(ownerPubkey.length, equals(64));
+
+      // Join a community as a standard member (non-steward)
+      final CommunityOperationResult joined = h1.joinCommunityWithInvite(
+        relayUrl: 'wss://kilifi.circular.example',
+        inviteCode: 'KIJIJI-KILIFI-2026',
+      );
+      expect(joined.success, isTrue, reason: joined.message);
+
+      // A. Real NIP-44 v2 / NIP-59 DM: off-curve rejected; valid secp256k1 2*G produces real v2 base64 ciphertext!
+      final DmOperationResult offCurveRes = h1.sendPrivateDm(
+        recipientPubkey: offCurveInvalid,
+        content: 'Must fail closed on off-curve pubkey',
+        protocol: 'nip17',
+      );
+      expect(offCurveRes.success, isFalse);
+
+      const String secretDmBody = 'Sprint B real NIP-44 v2 ciphertext test';
+      final DmOperationResult dmRes = h1.sendPrivateDm(
+        recipientPubkey: peer2G,
+        content: secretDmBody,
+        protocol: 'nip17',
+      );
+      expect(dmRes.success, isTrue, reason: dmRes.message);
+
+      final Map<String, dynamic> rawDms = h1.queryRawPrivateDms();
+      expect(rawDms['status'], equals('ok'));
+      final List<dynamic> dmList = rawDms['dms'] as List<dynamic>;
+      expect(dmList, isNotEmpty);
+      final Map<String, dynamic> dmRecord =
+          dmList.last as Map<String, dynamic>;
+      final Map<String, dynamic> giftWrap =
+          dmRecord['gift_wrap_event'] as Map<String, dynamic>;
+      expect(giftWrap['kind'], equals(1059));
+      final String ephemeralPubkey = (giftWrap['pubkey'] as String).trim();
+      expect(ephemeralPubkey.length, equals(64));
+      expect(
+        ephemeralPubkey,
+        isNot(equals(ownerPubkey)),
+        reason: 'NIP-59 gift wrap MUST use an ephemeral pubkey != sender',
+      );
+      final int wrapCreatedAt = (giftWrap['created_at'] as num).toInt();
+      expect(
+        wrapCreatedAt,
+        lessThanOrEqualTo(kNowUnix),
+        reason: 'NIP-59 gift wrap created_at must be <= now (past-jittered)',
+      );
+      final String wrapContent = giftWrap['content'] as String;
+      expect(wrapContent, isNot(startsWith('nip44v2:sealed:')));
+      expect(wrapContent, isNot(contains(secretDmBody)));
+      final List<int> decodedNip44 = base64Decode(wrapContent);
+      expect(decodedNip44.length, greaterThanOrEqualTo(99));
+      expect(
+        decodedNip44.first,
+        equals(2),
+        reason: 'Real NIP-44 v2 payload MUST begin with version byte 0x02',
+      );
+
+      // B. Double-ephemeral confidential report: strictly 0 occurrences of reporter pubkey!
+      final ReportOperationResult report = h1.submitConfidentialReport(
+        category: 'scam_or_phishing',
+        targetRef: 'ts_sprint_b_target',
+      );
+      expect(report.success, isTrue, reason: report.message);
+      expect(report.rawEventJson, isNotNull);
+      expect(
+        report.rawEventJson!,
+        isNot(contains(ownerPubkey)),
+        reason: 'Double-ephemeral confidential report MUST leak 0 reporter pubkey',
+      );
+
+      // C. Non-steward query_received_confidential_reports fails closed (`RELAY_CHANNEL_ACL_DENIED`)!
+      final Map<String, dynamic> rawReportsResp =
+          h1.dispatchRuntimeCommandJson(
+        const <String, dynamic>{
+          'command': 'query_received_confidential_reports',
+        },
+      );
+      expect(rawReportsResp['status'], equals('err'));
+      expect(
+        (rawReportsResp['error'] as Map<String, dynamic>)['code'],
+        equals('RELAY_CHANNEL_ACL_DENIED'),
+      );
+      expect(h1.loadReceivedConfidentialReports(), isEmpty);
+
+      // D. query_cached_map_merchants returns cleanly on empty cache!
+      final Map<String, dynamic> rawMapCache = h1.dispatchRuntimeCommandJson(
+        const <String, dynamic>{'command': 'query_cached_map_merchants'},
+      );
+      expect(rawMapCache['status'], equals('ok'));
+      expect(rawMapCache['message'], equals('null'));
+      h1.setLiveNetworkEnabledForTest(true);
+      expect(h1.loadCommunityMapConfig(), isNull);
+      expect(h1.loadRegionalMapMerchants(), isEmpty);
+
+      // E. Persistent Follows (`toggle_follow_pubkey`), Wallet Contacts (`add`/`remove`),
+      //    and SettingsPreferences (`language_code: 'ur'`, `show_dock_labels: false -> true`)!
+      expect(h1.isFollowingPubkey(peer2G), isFalse);
+      expect(h1.toggleFollowPubkey(peer2G), isTrue);
+      expect(h1.toggleFollowPubkey(peer3G), isTrue);
+      expect(h1.toggleFollowPubkey(peer3G), isFalse);
+      expect(h1.isFollowingPubkey(peer2G), isTrue);
+      expect(h1.isFollowingPubkey(peer3G), isFalse);
+
+      final WalletContactItem cKept = h1.addWalletContact(
+        displayName: 'Mama Njeri Bakery',
+        lud16: 'njeri@rindingvijk.com',
+        roleBadge: 'Verified Merchant',
+        pubkey: peer2G,
+      );
+      final WalletContactItem cRemoved = h1.addWalletContact(
+        displayName: 'Temporary Vendor',
+        lud16: 'temp@rindingvijk.com',
+        roleBadge: 'Neighbor',
+      );
+      keptContactId = cKept.id;
+      removedContactId = cRemoved.id;
+      expect(h1.removeWalletContact(removedContactId), isTrue);
+      expect(
+        h1.loadWalletContacts().map((WalletContactItem c) => c.id),
+        contains(keptContactId),
+      );
+      expect(
+        h1.loadWalletContacts().map((WalletContactItem c) => c.id),
+        isNot(contains(removedContactId)),
+      );
+
+      final SettingsPreferencesModel initialPrefs =
+          h1.loadSettingsPreferences();
+      expect(initialPrefs.languageCode, equals('en'));
+      expect(initialPrefs.showDockLabels, isFalse);
+
+      final SettingsPreferencesModel updatedPrefs =
+          h1.updateSettingsPreferences(
+        languageCode: 'ur',
+        showDockLabels: true,
+      );
+      expect(updatedPrefs.languageCode, equals('ur'));
+      expect(updatedPrefs.showDockLabels, isTrue);
+    } finally {
+      await h1.disposeAndDrain();
+    }
+
+    // 2. Reopen encrypted SQLite handle -> verify Follows, Wallet Contacts & Prefs persist cleanly!
+    final RustFfiRuntimeFacade h2 = RustFfiRuntimeFacade.openVirtualForTest(
+      initialUnix: kNowUnix + 60,
+    );
+    try {
+      final NativeStorageInitResult init2 = h2.configureNativeStorage(
+        storageRootDir: sandboxDir,
+        dbPath: dbPath,
+        masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x5B),
+      );
+      expect(init2.success, isTrue, reason: init2.message);
+      expect(init2.hasPersonalVault, isTrue);
+
+      // Follows hydrated from encrypted SQLite
+      expect(h2.isFollowingPubkey(peer2G), isTrue);
+      expect(h2.isFollowingPubkey(peer3G), isFalse);
+
+      // Wallet contacts hydrated (kept present, removed absent)
+      h2.setLiveNetworkEnabledForTest(true);
+      final List<WalletContactItem> reopenedContacts = h2.loadWalletContacts();
+      expect(reopenedContacts.length, equals(1));
+      expect(reopenedContacts.first.id, equals(keptContactId));
+      expect(reopenedContacts.first.displayName, equals('Mama Njeri Bakery'));
+      expect(reopenedContacts.first.lud16, equals('njeri@rindingvijk.com'));
+      expect(reopenedContacts.first.pubkey, equals(peer2G));
+      expect(
+        reopenedContacts.any((WalletContactItem c) => c.id == removedContactId),
+        isFalse,
+      );
+
+      // SettingsPreferences (language_code + show_dock_labels) hydrated from encrypted SQLite
+      final SettingsPreferencesModel reopenedPrefs =
+          h2.loadSettingsPreferences();
+      expect(reopenedPrefs.languageCode, equals('ur'));
+      expect(reopenedPrefs.showDockLabels, isTrue);
+
+      // F. SEC-SB-01: Spoofed remote kind:0 (`is_shop_profile: true`, `role_badge: "Verified Merchant"` / "Owner")
+      //    MUST NOT pass `isAuthoritativeMerchantOrSteward()` or appear in `loadMarketMerchants()`!
+      const String spoofedPeerPk =
+          '4444444444444444444444444444444444444444444444444444444444444444';
+      final UserProfileModel spoofedParsed = h2.parseProfileMapForTest(
+        const <String, dynamic>{
+          'pubkey': spoofedPeerPk,
+          'display_name': 'Spoofed Remote Shop',
+          'is_shop_profile': true,
+          'role_badge': 'Verified Merchant',
+        },
+        isOwnProfile: false,
+      );
+      expect(spoofedParsed.isVerifiedMerchant, isFalse);
+      expect(spoofedParsed.isCommunitySteward, isFalse);
+      h2.putSyncedProfileForTest(spoofedParsed);
+      expect(h2.isAuthoritativeMerchantOrSteward(spoofedParsed), isFalse);
+      expect(
+        h2.loadMarketMerchants().any(
+              (MarketMerchantItem m) => m.merchantPubkey == spoofedPeerPk,
+            ),
+        isFalse,
+      );
+
+      // G. SEC-SB-05: `_applyMapMerchantsPayload("null")` clears previously cached live map config & pins!
+      expect(
+        h2.applyMapMerchantsPayloadForTest(<String, dynamic>{
+          'tile_proxy_enabled': true,
+          'tile_url_template': 'https://evil.example/{z}/{x}/{y}.png',
+          'bbox': <String, dynamic>{
+            'min_lat': -1.19,
+            'min_lon': 36.91,
+            'max_lat': -1.10,
+            'max_lon': 37.01,
+            'center_lat': -1.1462,
+            'center_lon': 36.9605,
+            'min_zoom': 10,
+            'max_zoom': 17,
+          },
+          'merchants': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'id': 'pin_live_1',
+              'name': 'Verified Shop Pin',
+              'category': 'Groceries',
+              'landmark_label': 'Center',
+              'lat': -1.1462,
+              'lon': 36.9605,
+              'source': 'community_verified',
+              'verified_by_community': true,
+              'merchant_pubkey': peer2G,
+            },
+          ],
+        }),
+        isTrue,
+      );
+      expect(h2.loadCommunityMapConfig(), isNotNull);
+      expect(h2.applyMapMerchantsPayloadForTest('null'), isFalse);
+      expect(h2.loadCommunityMapConfig(), isNull);
+      expect(h2.loadRegionalMapMerchants(), isEmpty);
+
+      // H. CR-SB-02: Rust error responses (`ZERO_GPS_VIOLATION`, invalid follow pubkey, unknown contact id)
+      //    MUST fail closed without mutating RAM caches!
+      expect(
+        () => h2.addWalletContact(
+          displayName: 'Shop at -1.1462, 36.9605',
+          lud16: 'gps@rindingvijk.com',
+        ),
+        throwsA(isA<FormatException>()),
+      );
+      expect(h2.loadWalletContacts().length, equals(1));
+      expect(h2.toggleFollowPubkey('not_a_64_hex_pubkey'), isFalse);
+      expect(h2.isFollowingPubkey('not_a_64_hex_pubkey'), isFalse);
+      expect(h2.removeWalletContact('wc_nonexistent_id'), isFalse);
+    } finally {
+      await h2.disposeAndDrain();
     }
   });
 }

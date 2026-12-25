@@ -1056,7 +1056,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   ];
   final List<String> _publicRelays = <String>[];
   bool _publicRelaysSyncedToRust = false;
+  bool _followedHydratedFromRust = false;
+  bool _walletContactsHydratedFromRust = false;
   final List<WalletContactItem> _walletContacts = <WalletContactItem>[];
+  CommunityMapConfig? _cachedLiveMapConfig;
+  final List<MarketMerchantItem> _cachedLiveCommunityMapMerchants =
+      <MarketMerchantItem>[];
+  final List<MarketMerchantItem> _cachedLiveRegionalMapMerchants =
+      <MarketMerchantItem>[];
+  final Set<String> _cachedVerifiedDiscountMerchantPubkeys = <String>{};
+  bool _liveMapHydratedFromRust = false;
+  static final RegExp _canonicalHex64Pattern = RegExp(r'^[0-9a-f]{64}$');
   final Map<String, String> _localProfilePictureAssets = <String, String>{};
   final Map<String, String> _localProfileBannerAssets = <String, String>{};
   SettingsPreferencesModel _cachedSettingsPreferences =
@@ -1359,6 +1369,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       _cachedPrivateDms.length +
       _followedPubkeys.length +
       _walletContacts.length +
+      (_cachedLiveMapConfig != null ? 1 : 0) +
+      _cachedLiveCommunityMapMerchants.length +
+      _cachedLiveRegionalMapMerchants.length +
       _localProfilePictureAssets.length +
       _localProfileBannerAssets.length +
       _localProfilePictureBytes.length +
@@ -1389,6 +1402,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedPrivateDms.clear();
     _rustPostZapDeltas.clear();
     _inFlightBlossomHydrations.clear();
+    _cachedLiveMapConfig = null;
+    _cachedLiveCommunityMapMerchants.clear();
+    _cachedLiveRegionalMapMerchants.clear();
+    _cachedVerifiedDiscountMerchantPubkeys.clear();
+    _liveMapHydratedFromRust = false;
+    _followedPubkeys.clear();
+    _followedHydratedFromRust = false;
   }
 
   void _clearSlice5Caches() {
@@ -1441,7 +1461,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedShowInternationalImages = true;
     _publicRelays.clear();
     _publicRelaysSyncedToRust = false;
+    _followedHydratedFromRust = false;
+    _walletContactsHydratedFromRust = false;
     _walletContacts.clear();
+    _cachedSettingsPreferences = SettingsPreferencesModel.defaults;
     _localProfilePictureAssets.clear();
     _localProfileBannerAssets.clear();
   }
@@ -1677,6 +1700,26 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _refreshProfileStateFromRust();
     if (hasPersonalVault) {
       _hydrateOrSeedPublicRelaysFromRust();
+      try {
+        _hydrateFollowedPubkeysFromRust();
+      } on Object {
+        // Non-fatal; lazy hydration retries on access or sync.
+      }
+      try {
+        _hydrateWalletContactsFromRust();
+      } on Object {
+        // Non-fatal; lazy hydration retries on access or sync.
+      }
+      try {
+        loadSettingsPreferences();
+      } on Object {
+        // Non-fatal; defaults remain intact until vault opens.
+      }
+    }
+    try {
+      _hydrateCachedMapMerchantsFromRustSync();
+    } on Object {
+      // Non-fatal; live map sheet refreshes on open.
     }
     _queryRawWalletSnapshot();
   }
@@ -3046,10 +3089,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     } else if (!isInternational &&
         _cachedSyncedProfiles[pubkey] != null &&
         _cachedSyncedProfiles[pubkey]!.displayName.trim().isNotEmpty) {
-      resolvedAuthorName = _cachedSyncedProfiles[pubkey]!.displayName;
+      final UserProfileModel peerProfile = _cachedSyncedProfiles[pubkey]!;
+      resolvedAuthorName = peerProfile.displayName;
       resolvedAuthorPictureUrl =
-          _cachedSyncedProfiles[pubkey]!.pictureUrl ?? envAuthorPictureSanitized;
-      if (_cachedSyncedProfiles[pubkey]!.isShopProfile) {
+          peerProfile.pictureUrl ?? envAuthorPictureSanitized;
+      if (peerProfile.isShopProfile &&
+          _isAuthoritativeMerchantProfile(peerProfile)) {
         isShopSlot = true;
       }
     } else if (envAuthorName != null) {
@@ -3874,7 +3919,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (resp['status'] == 'ok') {
       final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
       final int? count = (dto?['count'] as num?)?.toInt() ??
-          (dto?['reposts_count'] as num?)?.toInt();
+          (dto?['reposts_count'] as num?)?.toInt() ??
+          (dto?['repost_count'] as num?)?.toInt();
+      final bool wasActive = _cachedRepostedPostIds.contains(postId);
       final bool active = (dto?['reposted'] as bool?) ??
           (dto?['active'] as bool?) ??
           true;
@@ -3884,12 +3931,16 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _cachedRepostedPostIds.remove(postId);
       }
       if (count != null) {
-        _cachedRepostCounts[postId] = count;
+        _cachedRepostCounts[postId] = count < 0 ? 0 : count;
+      } else if (active != wasActive) {
+        final int prev = _cachedRepostCounts[postId] ?? 0;
+        _cachedRepostCounts[postId] =
+            active ? prev + 1 : (prev > 0 ? prev - 1 : 0);
       }
       return TownsquareActionResult(
         success: true,
         message: active ? 'Reposted.' : 'Repost removed.',
-        count: count,
+        count: _cachedRepostCounts[postId] ?? count,
         active: active,
         traceId: traceId,
       );
@@ -3928,22 +3979,28 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (resp['status'] == 'ok') {
       final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
       final int? count = (dto?['likes_count'] as num?)?.toInt() ??
+          (dto?['like_count'] as num?)?.toInt() ??
           (dto?['count'] as num?)?.toInt();
+      final bool wasActive = _cachedLikedPostIds.contains(postId);
       final bool active = (dto?['liked'] as bool?) ??
           (dto?['active'] as bool?) ??
-          !_cachedLikedPostIds.contains(postId);
+          !wasActive;
       if (active) {
         _cachedLikedPostIds.add(postId);
       } else {
         _cachedLikedPostIds.remove(postId);
       }
       if (count != null) {
-        _cachedLikeCounts[postId] = count;
+        _cachedLikeCounts[postId] = count < 0 ? 0 : count;
+      } else if (active != wasActive) {
+        final int prev = _cachedLikeCounts[postId] ?? 0;
+        _cachedLikeCounts[postId] =
+            active ? prev + 1 : (prev > 0 ? prev - 1 : 0);
       }
       return TownsquareActionResult(
         success: true,
         message: active ? 'Liked.' : 'Like removed.',
-        count: count,
+        count: _cachedLikeCounts[postId] ?? count,
         active: active,
         traceId: traceId,
       );
@@ -4960,6 +5017,14 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       }
     }
 
+    final bool isVerifiedDiscountListing =
+        listingType == 'verified_merchant_discount';
+    if (isVerifiedDiscountListing) {
+      final String authorPkLower = authorPubkey.trim().toLowerCase();
+      if (_canonicalHex64Pattern.hasMatch(authorPkLower)) {
+        _cachedVerifiedDiscountMerchantPubkeys.add(authorPkLower);
+      }
+    }
     return MarketProductItem(
       id: id,
       listingId: listingId,
@@ -4986,7 +5051,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       authorSlot: authorSlot,
       isOwnListing: isOwnListing,
       isVerifiedMerchant: isVerifiedMerchant,
-      isVerifiedMerchantDiscount: listingType == 'verified_merchant_discount',
+      isVerifiedMerchantDiscount: isVerifiedDiscountListing,
     );
   }
 
@@ -5519,18 +5584,129 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
+  /// Parses a Sprint B2 map merchants payload (`fetch_map_merchants` / `query_cached_map_merchants`).
+  ///
+  /// Strictly enforces `ADR-0007` `SEC-ADR07-01`: NEVER reads or accepts any
+  /// server-supplied `tile_url_template`. Tile URLs are always built locally via `MapTileService`.
+  @visibleForTesting
+  bool applyMapMerchantsPayloadForTest(Object? rawPayload) =>
+      _applyMapMerchantsPayload(rawPayload);
+
+  bool _applyMapMerchantsPayload(Object? rawPayload) {
+    final LiveMapMerchantsCache parser = LiveMapMerchantsCache();
+    final bool ok = parser.applyPayload(
+      rawPayload,
+      fallbackNeighborhood: _cachedActiveCommunity?.shortName ?? 'Local Area',
+    );
+    _liveMapHydratedFromRust = true;
+    if (!ok) {
+      if (rawPayload == null ||
+          (rawPayload is String &&
+              (rawPayload.trim().isEmpty || rawPayload.trim() == 'null'))) {
+        _cachedLiveMapConfig = null;
+        _cachedLiveCommunityMapMerchants.clear();
+        _cachedLiveRegionalMapMerchants.clear();
+      }
+      return false;
+    }
+    _cachedLiveMapConfig = parser.config;
+    _cachedLiveCommunityMapMerchants
+      ..clear()
+      ..addAll(parser.communityMerchants);
+    _cachedLiveRegionalMapMerchants
+      ..clear()
+      ..addAll(parser.regionalMerchants);
+    return true;
+  }
+
+  void _hydrateCachedMapMerchantsFromRustSync() {
+    if (_disposed || _disposing || _handle == nullptr) return;
+    _liveMapHydratedFromRust = true;
+    final String traceId = 'dart-ffi-map-cache-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      const <String, dynamic>{'command': 'query_cached_map_merchants'},
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      _applyMapMerchantsPayload(resp['message']);
+    }
+  }
+
+  @override
+  Future<bool> refreshCommunityMapMerchants() async {
+    if (!isLiveCommunityMode) {
+      return true;
+    }
+    _ensureOpen();
+    final String traceId = 'dart-ffi-map-fetch-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        const <String, dynamic>{'command': 'fetch_map_merchants'},
+        traceId,
+      );
+      if (resp['status'] == 'ok') {
+        _applyMapMerchantsPayload(resp['message']);
+        return true;
+      }
+      _hydrateCachedMapMerchantsFromRustSync();
+      return false;
+    } on Object {
+      try {
+        _hydrateCachedMapMerchantsFromRustSync();
+      } on Object {
+        // Ignore fallback error if handle was disposed concurrently.
+      }
+      return false;
+    }
+  }
+
+  UserProfileModel? _findSyncedOrOwnProfileByPubkey(String pubkeyLower) {
+    if (_cachedShopProfile != null &&
+        _cachedShopProfile!.pubkey.trim().toLowerCase() == pubkeyLower) {
+      return _cachedShopProfile;
+    }
+    if (_cachedPersonalProfile != null &&
+        _cachedPersonalProfile!.pubkey.trim().toLowerCase() == pubkeyLower) {
+      return _cachedPersonalProfile;
+    }
+    final UserProfileModel? direct = _cachedSyncedProfiles[pubkeyLower];
+    if (direct != null) return direct;
+    for (final UserProfileModel p in _cachedSyncedProfiles.values) {
+      if (p.pubkey.trim().toLowerCase() == pubkeyLower) {
+        return p;
+      }
+    }
+    return null;
+  }
+
   @override
   List<MarketMerchantItem> loadMarketMerchants() {
     if (!isLiveCommunityMode) {
       return _contentDelegate.loadMarketMerchants();
     }
+    if (!_liveMapHydratedFromRust) {
+      try {
+        _hydrateCachedMapMerchantsFromRustSync();
+      } on Object {
+        // Non-fatal if cache command unavailable.
+      }
+    }
     final List<MarketProductItem> listings = loadMarketListings();
-    int countForPubkey(String pk) => listings
-        .where((MarketProductItem p) => p.merchantPubkey == pk)
-        .length;
+    int countForPubkey(String pk) {
+      final String lower = pk.trim().toLowerCase();
+      return listings
+          .where(
+            (MarketProductItem p) =>
+                (p.merchantPubkey ?? '').trim().toLowerCase() == lower,
+          )
+          .length;
+    }
+
     String? discountForPubkey(String pk) {
+      final String lower = pk.trim().toLowerCase();
       for (final MarketProductItem p in listings) {
-        if (p.merchantPubkey == pk &&
+        if ((p.merchantPubkey ?? '').trim().toLowerCase() == lower &&
             p.discountTag != null &&
             p.discountTag!.trim().isNotEmpty) {
           return p.discountTag!.trim();
@@ -5542,43 +5718,98 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String? blossomOrigin = activeBlossomOriginUrl;
     final List<MarketMerchantItem> liveMerchants = <MarketMerchantItem>[];
     final Set<String> seenPubkeys = <String>{};
-    if (_isMerchantOrStaffRole(_cachedActiveCommunityRole) &&
-        _cachedShopProfile != null &&
-        _cachedShopProfile!.pubkey.isNotEmpty) {
-      final UserProfileModel shop = _cachedShopProfile!;
-      seenPubkeys.add(shop.pubkey);
+    final Set<String> seenIds = <String>{};
+
+    // 1. Verified community storefronts from live map payload (preserving exact coordinates + enriching avatar/listings).
+    for (final MarketMerchantItem pin in _cachedLiveCommunityMapMerchants) {
+      final String? pkLower = pin.merchantPubkey?.trim().toLowerCase();
+      if (pkLower != null && pkLower.isNotEmpty && !seenPubkeys.add(pkLower)) {
+        continue;
+      }
+      if (!seenIds.add(pin.id)) continue;
+      final UserProfileModel? linked =
+          pkLower != null ? _findSyncedOrOwnProfileByPubkey(pkLower) : null;
+      final String? pinnedAvatar = linked != null
+          ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+              linked.pictureUrl,
+              allowedBlossomOriginUrl: blossomOrigin,
+            )
+          : pin.avatarUrl;
       liveMerchants.add(
-        MarketMerchantItem(
-          id: 'merch_${shop.pubkey.substring(0, shop.pubkey.length >= 12 ? 12 : shop.pubkey.length)}',
-          name: shop.displayName,
-          merchantPubkey: shop.pubkey,
-          specialty: shop.about.trim().isNotEmpty
-              ? shop.about.trim()
-              : 'Verified Community Merchant',
-          neighborhood: shop.neighborhoodLabel ??
-              _cachedActiveCommunity?.shortName ??
-              'Community',
-          acceptsSpark: true,
+        pin.copyWith(
+          avatarUrl: pinnedAvatar,
+          activeDiscountBadge:
+              pkLower != null ? discountForPubkey(pkLower) : null,
+          productCount: pkLower != null ? countForPubkey(pkLower) : 0,
           verified: true,
-          avatarUrl: AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
-            shop.pictureUrl,
-            allowedBlossomOriginUrl: blossomOrigin,
-          ),
-          activeDiscountBadge: discountForPubkey(shop.pubkey),
-          hasPublicMapPin: shop.neighborhoodLabel != null &&
-              shop.neighborhoodLabel!.trim().isNotEmpty,
-          productCount: countForPubkey(shop.pubkey),
+          verifiedByCommunity: true,
         ),
       );
     }
+
+    // 2. Own Shop profile if created (never emit unprovisioned placeholder shop!).
+    final bool hasOwnCreatedShop = _cachedShopProfile != null &&
+        _cachedShopProfile!.pubkey.trim().isNotEmpty &&
+        _cachedShopProfile!.pubkey.trim().toLowerCase() !=
+            FakeAppRuntimeFacade.defaultShopPubkey &&
+        (_cachedHasShopVault ||
+            (_provisionedShopPubkey != null &&
+                _provisionedShopPubkey!.trim().isNotEmpty) ||
+            _isMerchantOrStaffRole(_cachedActiveCommunityRole));
+    if (hasOwnCreatedShop) {
+      final UserProfileModel shop = _cachedShopProfile!;
+      final String shopPkLower = shop.pubkey.trim().toLowerCase();
+      final String shopId =
+          'merch_${shopPkLower.substring(0, shopPkLower.length >= 12 ? 12 : shopPkLower.length)}';
+      if (seenPubkeys.add(shopPkLower) && seenIds.add(shopId)) {
+        liveMerchants.add(
+          MarketMerchantItem(
+            id: shopId,
+            name: shop.displayName,
+            merchantPubkey: shop.pubkey,
+            specialty: shop.about.trim().isNotEmpty
+                ? shop.about.trim()
+                : 'Verified Community Merchant',
+            neighborhood: shop.neighborhoodLabel ??
+                _cachedActiveCommunity?.shortName ??
+                'Community',
+            acceptsSpark: true,
+            verified: true,
+            verifiedByCommunity: true,
+            avatarUrl: AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+              shop.pictureUrl,
+              allowedBlossomOriginUrl: blossomOrigin,
+            ),
+            activeDiscountBadge: discountForPubkey(shopPkLower),
+            hasPublicMapPin: shop.neighborhoodLabel != null &&
+                shop.neighborhoodLabel!.trim().isNotEmpty,
+            productCount: countForPubkey(shopPkLower),
+          ),
+        );
+      }
+    }
+
+    // 3. Synced community profiles corroborated as authoritative merchants (`SEC-SB-01` — NEVER raw `is_shop_profile`!).
+    for (final MarketProductItem listing in listings) {
+      if (listing.isVerifiedMerchantDiscount) {
+        final String? pk = listing.merchantPubkey?.trim().toLowerCase();
+        if (pk != null && _canonicalHex64Pattern.hasMatch(pk)) {
+          _cachedVerifiedDiscountMerchantPubkeys.add(pk);
+        }
+      }
+    }
     for (final UserProfileModel p in _cachedSyncedProfiles.values) {
       final bool isMerchant = _isAuthoritativeMerchantProfile(p);
-      if (!isMerchant || p.pubkey.isEmpty || !seenPubkeys.add(p.pubkey)) {
+      final String pkLower = p.pubkey.trim().toLowerCase();
+      if (!isMerchant || pkLower.isEmpty || !seenPubkeys.add(pkLower)) {
         continue;
       }
+      final String merchId =
+          'merch_${pkLower.substring(0, pkLower.length >= 12 ? 12 : pkLower.length)}';
+      if (!seenIds.add(merchId)) continue;
       liveMerchants.add(
         MarketMerchantItem(
-          id: 'merch_${p.pubkey.substring(0, p.pubkey.length >= 12 ? 12 : p.pubkey.length)}',
+          id: merchId,
           name: p.displayName,
           merchantPubkey: p.pubkey,
           specialty: p.about.trim().isNotEmpty
@@ -5589,24 +5820,85 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               'Community',
           acceptsSpark: true,
           verified: true,
+          verifiedByCommunity: true,
           avatarUrl: AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
             p.pictureUrl,
             allowedBlossomOriginUrl: blossomOrigin,
           ),
-          activeDiscountBadge: discountForPubkey(p.pubkey),
+          activeDiscountBadge: discountForPubkey(pkLower),
           hasPublicMapPin: p.neighborhoodLabel != null &&
               p.neighborhoodLabel!.trim().isNotEmpty,
-          productCount: countForPubkey(p.pubkey),
+          productCount: countForPubkey(pkLower),
         ),
       );
     }
+
+    // 4. Merchant pubkeys referenced by synced `verified_merchant_discount` Market listings.
+    for (final MarketProductItem listing in listings) {
+      if (!listing.isVerifiedMerchantDiscount) continue;
+      final String? rawPk = listing.merchantPubkey?.trim().toLowerCase();
+      if (rawPk == null ||
+          !_canonicalHex64Pattern.hasMatch(rawPk) ||
+          !seenPubkeys.add(rawPk)) {
+        continue;
+      }
+      final String merchId = 'merch_${rawPk.substring(0, 12)}';
+      if (!seenIds.add(merchId)) continue;
+      final UserProfileModel? linked = _findSyncedOrOwnProfileByPubkey(rawPk);
+      final String merchantName = linked?.displayName.trim().isNotEmpty == true
+          ? linked!.displayName
+          : (listing.merchantName.trim().isNotEmpty
+              ? listing.merchantName.trim()
+              : 'Verified Merchant');
+      liveMerchants.add(
+        MarketMerchantItem(
+          id: merchId,
+          name: merchantName,
+          merchantPubkey: rawPk,
+          specialty: linked?.about.trim().isNotEmpty == true
+              ? linked!.about.trim()
+              : (listing.category?.trim().isNotEmpty == true
+                  ? listing.category!.trim()
+                  : 'Verified Community Merchant'),
+          neighborhood: linked?.neighborhoodLabel ??
+              listing.pickupArea ??
+              _cachedActiveCommunity?.shortName ??
+              'Community',
+          acceptsSpark: true,
+          verified: true,
+          verifiedByCommunity: true,
+          avatarUrl: linked != null
+              ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+                  linked.pictureUrl,
+                  allowedBlossomOriginUrl: blossomOrigin,
+                )
+              : null,
+          activeDiscountBadge: discountForPubkey(rawPk) ?? listing.discountTag,
+          hasPublicMapPin: false,
+          productCount: countForPubkey(rawPk),
+        ),
+      );
+    }
+
     return List<MarketMerchantItem>.unmodifiable(liveMerchants);
   }
 
   @override
-  List<MarketMerchantItem> loadRegionalMapMerchants() => isLiveCommunityMode
-      ? const <MarketMerchantItem>[]
-      : _contentDelegate.loadRegionalMapMerchants();
+  List<MarketMerchantItem> loadRegionalMapMerchants() {
+    if (!isLiveCommunityMode) {
+      return _contentDelegate.loadRegionalMapMerchants();
+    }
+    if (!_liveMapHydratedFromRust) {
+      try {
+        _hydrateCachedMapMerchantsFromRustSync();
+      } on Object {
+        // Non-fatal if cache command unavailable.
+      }
+    }
+    return List<MarketMerchantItem>.unmodifiable(
+      _cachedLiveRegionalMapMerchants,
+    );
+  }
 
   @override
   List<MarketMerchantItem> loadAllMapMerchants() => <MarketMerchantItem>[
@@ -5615,9 +5907,19 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       ];
 
   @override
-  CommunityMapConfig? loadCommunityMapConfig() => isLiveCommunityMode
-      ? null
-      : _contentDelegate.loadCommunityMapConfig();
+  CommunityMapConfig? loadCommunityMapConfig() {
+    if (!isLiveCommunityMode) {
+      return _contentDelegate.loadCommunityMapConfig();
+    }
+    if (_cachedLiveMapConfig == null && !_liveMapHydratedFromRust) {
+      try {
+        _hydrateCachedMapMerchantsFromRustSync();
+      } on Object {
+        // Non-fatal if cache command unavailable.
+      }
+    }
+    return _cachedLiveMapConfig;
+  }
 
   /// Dispatches an arbitrary structured `RuntimeCommand` JSON object through
   /// `pca_runtime_dispatch_json` (`0` new C-ABI exports).
@@ -6528,6 +6830,27 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     return null;
   }
 
+  @visibleForTesting
+  UserProfileModel parseProfileMapForTest(
+    Map<String, dynamic> map, {
+    bool isShopFallback = false,
+    bool isOwnProfile = false,
+    bool isInternational = false,
+  }) =>
+      _parseProfileMap(
+        map,
+        isShopFallback: isShopFallback,
+        isOwnProfile: isOwnProfile,
+        isInternational: isInternational,
+      );
+
+  @visibleForTesting
+  void putSyncedProfileForTest(UserProfileModel profile) {
+    if (profile.pubkey.trim().isNotEmpty) {
+      _cachedSyncedProfiles[profile.pubkey.trim()] = profile;
+    }
+  }
+
   UserProfileModel _parseProfileMap(
     Map<String, dynamic> map, {
     required bool isShopFallback,
@@ -6621,10 +6944,22 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _nonEmptyString(map['community_role']) ??
         _nonEmptyString(map['role']) ??
         (isOwnProfile && !isShop ? _cachedActiveCommunityRole : null);
+    final String pkLower = pubkey.trim().toLowerCase();
+    final bool ownVerifiedShopSlot = isOwnProfile &&
+        isShop &&
+        (_cachedHasShopVault ||
+            (_provisionedShopPubkey != null &&
+                _provisionedShopPubkey!.trim().isNotEmpty) ||
+            _isMerchantOrStaffRole(_cachedActiveCommunityRole));
+    // SEC-SB-01: NEVER trust unverified remote `kind:0` `is_shop_profile` or `role_badge`
+    // as authoritative merchant/steward verification!
     final bool parsedIsVerifiedMerchant =
         (map['is_verified_merchant'] as bool?) == true ||
-            isShop ||
-            AppRuntimeFacade.isAuthoritativeMerchantRoleTag(parsedAuthRole);
+            ownVerifiedShopSlot ||
+            AppRuntimeFacade.isAuthoritativeMerchantRoleTag(parsedAuthRole) ||
+            (!isOwnProfile &&
+                pkLower.isNotEmpty &&
+                _isPubkeyCorroboratedVerifiedMerchant(pkLower));
     final bool parsedIsCommunitySteward =
         (map['is_community_steward'] as bool?) == true ||
             AppRuntimeFacade.isAuthoritativeStewardRoleTag(parsedAuthRole);
@@ -6660,7 +6995,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       neighborhoodLabel: _nonEmptyString(map['neighborhood_label']) ??
           _nonEmptyString(map['neighborhood']),
       roleBadge: _nonEmptyString(map['role_badge']) ??
-          (isShop
+          (parsedIsVerifiedMerchant
               ? 'Verified Merchant'
               : (effectiveInternational ? 'Nostr Member' : 'Community Member')),
       authoritativeRole: parsedAuthRole,
@@ -7294,13 +7629,108 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     return List<UserProfileModel>.unmodifiable(byPubkey.values);
   }
 
+  void _hydrateFollowedPubkeysFromRust() {
+    if (_disposed || _disposing || _handle == nullptr) return;
+    _followedHydratedFromRust = true;
+    final String traceId = 'dart-ffi-follows-query-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      const <String, dynamic>{'command': 'query_followed_pubkeys'},
+      traceId,
+    );
+    if (resp['status'] != 'ok') return;
+    final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+    if (dto == null) return;
+    final dynamic rawList = dto['pubkeys'] ?? dto['followed_pubkeys'];
+    if (rawList is List<dynamic>) {
+      _followedPubkeys
+        ..clear()
+        ..addAll(
+          rawList
+              .map((dynamic e) => e.toString().trim().toLowerCase())
+              .where((String s) => s.isNotEmpty),
+        );
+    }
+  }
+
   @override
-  bool isFollowingPubkey(String pubkey) => _followedPubkeys.contains(pubkey);
+  bool isFollowingPubkey(String pubkey) {
+    if (!_followedHydratedFromRust &&
+        !_disposed &&
+        !_disposing &&
+        _handle != nullptr) {
+      try {
+        _hydrateFollowedPubkeysFromRust();
+      } on Object {
+        // Non-fatal fallback.
+      }
+    }
+    final String clean = pubkey.trim();
+    return _followedPubkeys.contains(clean) ||
+        _followedPubkeys.contains(clean.toLowerCase());
+  }
+
+  static bool _isUnsupportedRustCommandResponse(Map<String, dynamic> resp) {
+    if (resp['status'] != 'err') return false;
+    final dynamic err = resp['error'];
+    final String msg = err is Map<dynamic, dynamic>
+        ? '${err['message'] ?? ''} ${err['detail'] ?? ''}'.toLowerCase()
+        : (resp['message'] ?? '').toString().toLowerCase();
+    return msg.contains('unknown variant');
+  }
 
   @override
   bool toggleFollowPubkey(String pubkey) {
-    if (!_followedPubkeys.add(pubkey)) {
-      _followedPubkeys.remove(pubkey);
+    final String clean = pubkey.trim().toLowerCase();
+    if (clean.isEmpty) return false;
+    if (!_disposed && !_disposing && _handle != nullptr) {
+      try {
+        _guardNoNul(clean, 'pubkey');
+        final String traceId = 'dart-ffi-follow-toggle-${_cmdCounter++}';
+        final Map<String, dynamic> resp = _lib.dispatch(
+          _handle,
+          <String, dynamic>{
+            'command': 'toggle_follow_pubkey',
+            'pubkey': clean,
+          },
+          traceId,
+        );
+        if (resp['status'] == 'ok') {
+          final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+          final dynamic rawList = dto?['followed_pubkeys'] ?? dto?['pubkeys'];
+          if (rawList is List<dynamic>) {
+            _followedPubkeys
+              ..clear()
+              ..addAll(
+                rawList
+                    .map((dynamic e) => e.toString().trim().toLowerCase())
+                    .where((String s) => s.isNotEmpty),
+              );
+          }
+          final bool following = (dto?['following'] as bool?) ??
+              _followedPubkeys.contains(clean);
+          if (following) {
+            _followedPubkeys.add(clean);
+          } else {
+            _followedPubkeys.remove(clean);
+          }
+          _followedHydratedFromRust = true;
+          return following;
+        }
+        // CR-SB-02: Fail closed on any valid Rust error response — NEVER mutate RAM cache!
+        if (resp['status'] == 'err' &&
+            !_isUnsupportedRustCommandResponse(resp)) {
+          return _followedPubkeys.contains(clean);
+        }
+      } on ArgumentError {
+        // NUL byte or invalid input guard -> fail closed without mutating cache.
+        return _followedPubkeys.contains(clean);
+      } on Object {
+        // Fall through ONLY when FFI command is unavailable on a pre-B2 DLL.
+      }
+    }
+    if (!_followedPubkeys.add(clean)) {
+      _followedPubkeys.remove(clean);
       return false;
     }
     return true;
@@ -8329,13 +8759,73 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
+  WalletContactItem? _parseWalletContactMap(Map<String, dynamic> m) {
+    final String id = _nonEmptyString(m['id']) ?? '';
+    final String displayName = _nonEmptyString(m['display_name']) ?? '';
+    final String lud16 = _nonEmptyString(m['lud16']) ?? '';
+    if (id.isEmpty || displayName.isEmpty || lud16.isEmpty) return null;
+    return WalletContactItem(
+      id: id,
+      pubkey: _nonEmptyString(m['pubkey']),
+      displayName: displayName,
+      roleBadge: _nonEmptyString(m['role_badge']) ?? 'Neighbor',
+      lud16: lud16.toLowerCase(),
+      neighborhoodLabel: _cachedActiveCommunity?.shortName ?? 'Local Hub',
+    );
+  }
+
+  void _hydrateWalletContactsFromRust() {
+    if (_disposed || _disposing || _handle == nullptr) return;
+    _walletContactsHydratedFromRust = true;
+    final String traceId = 'dart-ffi-contacts-query-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      const <String, dynamic>{'command': 'query_wallet_contacts'},
+      traceId,
+    );
+    if (resp['status'] != 'ok') return;
+    final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+    final dynamic rawContacts = dto?['contacts'];
+    if (rawContacts is List<dynamic>) {
+      final List<WalletContactItem> parsed = <WalletContactItem>[];
+      final Set<String> seen = <String>{};
+      for (final dynamic raw in rawContacts) {
+        final Map<String, dynamic>? m = _tryDecodeJsonMap(raw);
+        if (m == null) continue;
+        final WalletContactItem? item = _parseWalletContactMap(m);
+        if (item != null && seen.add(item.id)) {
+          parsed.add(item);
+        }
+      }
+      _walletContacts
+        ..clear()
+        ..addAll(parsed);
+    }
+  }
+
   @override
-  List<WalletContactItem> loadWalletContacts() => isLiveCommunityMode
-      ? List<WalletContactItem>.unmodifiable(_walletContacts)
-      : List<WalletContactItem>.unmodifiable(<WalletContactItem>[
-          ..._walletContacts,
-          ..._contentDelegate.loadWalletContacts(),
-        ]);
+  List<WalletContactItem> loadWalletContacts() {
+    if (!_walletContactsHydratedFromRust &&
+        !_disposed &&
+        !_disposing &&
+        _handle != nullptr) {
+      try {
+        _hydrateWalletContactsFromRust();
+      } on Object {
+        // Non-fatal fallback.
+      }
+    }
+    if (isLiveCommunityMode) {
+      return List<WalletContactItem>.unmodifiable(_walletContacts);
+    }
+    final Set<String> seenIds = _walletContacts.map((WalletContactItem c) => c.id).toSet();
+    return List<WalletContactItem>.unmodifiable(<WalletContactItem>[
+      ..._walletContacts,
+      ..._contentDelegate
+          .loadWalletContacts()
+          .where((WalletContactItem c) => seenIds.add(c.id)),
+    ]);
+  }
 
   @override
   WalletContactItem addWalletContact({
@@ -8344,18 +8834,179 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     String roleBadge = 'Neighbor',
     String? pubkey,
   }) {
+    final String cleanName = displayName.trim();
+    final String cleanLud16 = lud16.trim().toLowerCase();
+    final String cleanRole =
+        roleBadge.trim().isEmpty ? 'Neighbor' : roleBadge.trim();
+    final String? cleanPubkey =
+        (pubkey != null && pubkey.trim().isNotEmpty) ? pubkey.trim() : null;
+
+    if (!_disposed && !_disposing && _handle != nullptr) {
+      try {
+        _guardNoNul(cleanName, 'displayName');
+        _guardNoNul(cleanLud16, 'lud16');
+        _guardNoNul(cleanRole, 'roleBadge');
+        if (cleanPubkey != null) {
+          _guardNoNul(cleanPubkey, 'pubkey');
+        }
+        final String traceId = 'dart-ffi-contact-add-${_cmdCounter++}';
+        final Map<String, dynamic> resp = _lib.dispatch(
+          _handle,
+          <String, dynamic>{
+            'command': 'add_wallet_contact',
+            'display_name': cleanName,
+            'lud16': cleanLud16,
+            'role_badge': cleanRole,
+            if (cleanPubkey != null) 'pubkey': cleanPubkey,
+          },
+          traceId,
+        );
+        if (resp['status'] == 'ok') {
+          final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+          final Map<String, dynamic>? contactMap =
+              _tryDecodeJsonMap(dto?['contact']) ?? dto;
+          final WalletContactItem? parsed =
+              contactMap != null ? _parseWalletContactMap(contactMap) : null;
+          _hydrateWalletContactsFromRust();
+          if (parsed != null) {
+            if (!_walletContacts.any((WalletContactItem c) => c.id == parsed.id)) {
+              _walletContacts.insert(0, parsed);
+            }
+            return parsed;
+          }
+          if (_walletContacts.isNotEmpty) {
+            return _walletContacts.first;
+          }
+        }
+        // CR-SB-02: Fail closed on any valid Rust error response — NEVER insert into RAM!
+        if (resp['status'] == 'err' &&
+            !_isUnsupportedRustCommandResponse(resp)) {
+          final ({
+            String code,
+            String message,
+            String? traceId,
+            String? pendingConfirmTargetSha256,
+          }) err = _extractError(resp);
+          throw FormatException(
+            err.message.trim().isNotEmpty
+                ? err.message.trim()
+                : 'Could not save contact (${err.code}).',
+          );
+        }
+      } on FormatException {
+        rethrow;
+      } on ArgumentError catch (e) {
+        throw FormatException(e.message?.toString() ?? 'Invalid contact field.');
+      } on Object {
+        // Fall through ONLY when FFI command is unavailable on a pre-B2 DLL.
+      }
+    }
+
     final WalletContactItem item = WalletContactItem(
       id: 'contact_ffi_${_contactCounter++}',
-      pubkey: pubkey,
-      displayName: displayName.trim(),
-      roleBadge: roleBadge.trim().isEmpty ? 'Neighbor' : roleBadge.trim(),
-      lud16: lud16.trim().toLowerCase(),
-      neighborhoodLabel:
-          _cachedActiveCommunity?.shortName ?? 'Local Hub',
+      pubkey: cleanPubkey,
+      displayName: cleanName,
+      roleBadge: cleanRole,
+      lud16: cleanLud16,
+      neighborhoodLabel: _cachedActiveCommunity?.shortName ?? 'Local Hub',
     );
     _walletContacts.insert(0, item);
     return item;
   }
+
+  @override
+  bool removeWalletContact(String contactId) {
+    final String cleanId = contactId.trim();
+    if (cleanId.isEmpty) return false;
+    if (!_disposed && !_disposing && _handle != nullptr) {
+      try {
+        _guardNoNul(cleanId, 'contactId');
+        final String traceId = 'dart-ffi-contact-rm-${_cmdCounter++}';
+        final Map<String, dynamic> resp = _lib.dispatch(
+          _handle,
+          <String, dynamic>{
+            'command': 'remove_wallet_contact',
+            'contact_id': cleanId,
+          },
+          traceId,
+        );
+        if (resp['status'] == 'ok') {
+          final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+          final bool removed = dto?['removed'] == true;
+          _hydrateWalletContactsFromRust();
+          return removed;
+        } else if (resp['status'] == 'err' &&
+            !_isUnsupportedRustCommandResponse(resp)) {
+          // CR-SB-02: Fail closed — NEVER mutate local cache when Rust rejects removal!
+          return false;
+        }
+      } on ArgumentError {
+        return false;
+      } on Object {
+        // Fall through ONLY when FFI command is unavailable on a pre-B2 DLL.
+      }
+    }
+    final int before = _walletContacts.length;
+    _walletContacts.removeWhere((WalletContactItem c) => c.id == cleanId);
+    return _walletContacts.length < before;
+  }
+
+  @override
+  List<ConfidentialReportSummary> loadReceivedConfidentialReports() {
+    if (!isActiveMemberSteward ||
+        _disposed ||
+        _disposing ||
+        _handle == nullptr) {
+      return const <ConfidentialReportSummary>[];
+    }
+    try {
+      final String traceId = 'dart-ffi-reports-query-${_cmdCounter++}';
+      final Map<String, dynamic> resp = _lib.dispatch(
+        _handle,
+        const <String, dynamic>{
+          'command': 'query_received_confidential_reports',
+        },
+        traceId,
+      );
+      if (resp['status'] != 'ok') {
+        return const <ConfidentialReportSummary>[];
+      }
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final dynamic rawReports = dto?['reports'];
+      if (rawReports is! List<dynamic>) {
+        return const <ConfidentialReportSummary>[];
+      }
+      final List<ConfidentialReportSummary> parsed =
+          <ConfidentialReportSummary>[];
+      final Set<String> seenIds = <String>{};
+      for (int i = 0; i < rawReports.length && parsed.length < 40; i++) {
+        final Map<String, dynamic>? m = _tryDecodeJsonMap(rawReports[i]);
+        if (m == null) continue;
+        final String id = _nonEmptyString(m['report_id']) ??
+            _nonEmptyString(m['report_nonce']) ??
+            'rpt_$i';
+        if (!seenIds.add(id)) continue;
+        parsed.add(
+          ConfidentialReportSummary(
+            reportId: id,
+            category: _nonEmptyString(m['category']) ?? 'community',
+            targetRef: _nonEmptyString(m['target_ref']) ?? '',
+            isP0Urgent: (m['is_p0_urgent'] as bool?) ?? false,
+            createdAtUnix: (m['received_at_unix'] as num?)?.toInt() ??
+                (m['created_at_unix'] as num?)?.toInt() ??
+                0,
+          ),
+        );
+      }
+      return List<ConfidentialReportSummary>.unmodifiable(parsed);
+    } on Object {
+      return const <ConfidentialReportSummary>[];
+    }
+  }
+
+  @override
+  List<AppNotificationItem> loadNotifications() =>
+      AppRuntimeFacade.deriveNotifications(this);
 
   @override
   ReportOperationResult submitConfidentialReport({
@@ -9033,6 +9684,14 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
   }
 
+  static bool _isRevocationErrorCode(String code) =>
+      code == 'RELAY_MEMBERSHIP_DENIED' || code == 'RELAY_CHANNEL_ACL_DENIED';
+
+  void _teardownRevokedCommunityCaches() {
+    _cachedSyncedProfiles.clear();
+    _clearCommunityScopedTownsquareAndChatCaches();
+  }
+
   @override
   Future<SyncActiveCommunityResultDto> syncActiveCommunity({
     bool includePublicInternational = true,
@@ -9055,6 +9714,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       },
       traceId,
     );
+    if (resp['status'] == 'err') {
+      final ({
+        String code,
+        String message,
+        String? traceId,
+        String? pendingConfirmTargetSha256,
+      }) err = _extractError(resp);
+      if (_isRevocationErrorCode(err.code)) {
+        _teardownRevokedCommunityCaches();
+      }
+    }
     final SyncActiveCommunityResultDto dto =
         SyncActiveCommunityResultDto.fromJson(
       _parseOkJsonPayload(resp, traceId),
@@ -9064,10 +9734,45 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       _cachedActiveBlossomUrl = dto.status.activeBlossomUrl.trim();
     }
     if (!_disposing && !_disposed) {
+      if (dto.status.revokedOrClosed) {
+        // SEC-SB-05: Immediately tear down all community-scoped RAM caches on CLOSED/revoked!
+        _teardownRevokedCommunityCaches();
+        return dto;
+      }
       try {
         _refreshProfileStateFromRust();
       } on StateError {
         // Ignore if disposed concurrently.
+      }
+      try {
+        _refreshTownsquareStateFromRust();
+      } on Object {
+        // Non-fatal; feed queries still succeed.
+      }
+      try {
+        _hydrateFollowedPubkeysFromRust();
+      } on Object {
+        // Non-fatal.
+      }
+      try {
+        _hydrateWalletContactsFromRust();
+      } on Object {
+        // Non-fatal.
+      }
+      try {
+        _hydrateCachedMapMerchantsFromRustSync();
+      } on Object {
+        // Non-fatal.
+      }
+      // CR-SB-06: Skip redundant fetch_map_merchants if Rust sync already populated cache.
+      if (isLiveCommunityMode &&
+          dto.status.isLiveNetworkEnabled &&
+          _cachedLiveMapConfig == null) {
+        try {
+          await refreshCommunityMapMerchants();
+        } on Object {
+          // Non-fatal; cached map pins remain available.
+        }
       }
     }
     return dto;
@@ -9081,6 +9786,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       <String, dynamic>{'command': 'flush_outbox'},
       traceId,
     );
+    if (resp['status'] == 'err') {
+      final ({
+        String code,
+        String message,
+        String? traceId,
+        String? pendingConfirmTargetSha256,
+      }) err = _extractError(resp);
+      if (_isRevocationErrorCode(err.code)) {
+        _teardownRevokedCommunityCaches();
+      }
+    }
     return FlushOutboxResultDto.fromJson(_parseOkJsonPayload(resp, traceId));
   }
 
@@ -9633,21 +10349,44 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
+  bool _isPubkeyCorroboratedVerifiedMerchant(String pkLower) {
+    if (pkLower.isEmpty) return false;
+    if (_cachedVerifiedDiscountMerchantPubkeys.contains(pkLower)) {
+      return true;
+    }
+    for (final MarketMerchantItem pin in _cachedLiveCommunityMapMerchants) {
+      if (pin.verifiedByCommunity &&
+          pin.merchantPubkey != null &&
+          pin.merchantPubkey!.trim().toLowerCase() == pkLower) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   bool _isAuthoritativeMerchantProfile(UserProfileModel profile) {
-    if (profile.isShopProfile || profile.isVerifiedMerchant) {
+    // SEC-SB-01: Strictly trust ONLY authoritative verification flags/roles,
+    // own verified shop vault, or corroborated verified community map/discount records.
+    // NEVER trust unverified remote `profile.isShopProfile` or `profile.roleBadge`!
+    if (profile.isVerifiedMerchant) {
       return true;
     }
     final String pkLower = profile.pubkey.trim().toLowerCase();
     if (pkLower.isNotEmpty) {
-      if ((_provisionedShopPubkey != null &&
-              _provisionedShopPubkey!.toLowerCase() == pkLower) ||
-          (_cachedShopProfile != null &&
-              _cachedShopProfile!.pubkey.isNotEmpty &&
-              _cachedShopProfile!.pubkey.toLowerCase() == pkLower)) {
+      final bool isOwnProvisionedShop = (_provisionedShopPubkey != null &&
+              _provisionedShopPubkey!.trim().toLowerCase() == pkLower) ||
+          (_cachedHasShopVault &&
+              _cachedShopProfile != null &&
+              _cachedShopProfile!.pubkey.trim().isNotEmpty &&
+              _cachedShopProfile!.pubkey.trim().toLowerCase() == pkLower);
+      if (isOwnProvisionedShop) {
         return true;
       }
       if (_isOwnPersonalPubkey(pkLower) &&
           _isMerchantOrStaffRole(_cachedActiveCommunityRole)) {
+        return true;
+      }
+      if (_isPubkeyCorroboratedVerifiedMerchant(pkLower)) {
         return true;
       }
     }
@@ -9655,8 +10394,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (authRole != null && authRole.isNotEmpty) {
       return AppRuntimeFacade.isAuthoritativeMerchantRoleTag(authRole);
     }
-    final String exactBadge = profile.roleBadge.trim().toLowerCase();
-    return exactBadge == 'verified merchant' || exactBadge == 'shop profile';
+    return false;
   }
 
   bool _isOwnPersonalPubkey(String pkLower) {
@@ -10362,7 +11100,16 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (resp['status'] == 'ok') {
       final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
       if (dto != null) {
-        _cachedSettingsPreferences = SettingsPreferencesModel.fromJson(dto);
+        final SettingsPreferencesModel parsed =
+            SettingsPreferencesModel.fromJson(dto);
+        _cachedSettingsPreferences = parsed.copyWith(
+          languageCode: dto.containsKey('language_code')
+              ? parsed.languageCode
+              : _cachedSettingsPreferences.languageCode,
+          showDockLabels: dto.containsKey('show_dock_labels')
+              ? parsed.showDockLabels
+              : _cachedSettingsPreferences.showDockLabels,
+        );
       }
     }
     return _cachedSettingsPreferences;
@@ -10381,8 +11128,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     int? quietStartHour,
     int? quietEndHour,
     int? autoLockSeconds,
+    String? languageCode,
+    bool? showDockLabels,
   }) {
     _ensureOpen();
+    final String? normalizedLang = languageCode != null
+        ? SettingsPreferencesModel.normalizeLanguageCode(languageCode)
+        : null;
     final String traceId = 'dart-ffi-settings-upd-${_cmdCounter++}';
     final Map<String, dynamic> cmd = <String, dynamic>{
       'command': 'update_settings_preferences',
@@ -10400,12 +11152,51 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       if (quietStartHour != null) 'quiet_start_hour': quietStartHour,
       if (quietEndHour != null) 'quiet_end_hour': quietEndHour,
       if (autoLockSeconds != null) 'auto_lock_seconds': autoLockSeconds,
+      if (normalizedLang != null) 'language_code': normalizedLang,
+      if (showDockLabels != null) 'show_dock_labels': showDockLabels,
     };
     final Map<String, dynamic> resp = _lib.dispatch(_handle, cmd, traceId);
     if (resp['status'] == 'ok') {
       final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
       if (dto != null) {
-        _cachedSettingsPreferences = SettingsPreferencesModel.fromJson(dto);
+        final SettingsPreferencesModel parsed =
+            SettingsPreferencesModel.fromJson(dto);
+        _cachedSettingsPreferences = parsed.copyWith(
+          languageCode: dto.containsKey('language_code')
+              ? parsed.languageCode
+              : (normalizedLang ?? _cachedSettingsPreferences.languageCode),
+          showDockLabels: dto.containsKey('show_dock_labels')
+              ? parsed.showDockLabels
+              : (showDockLabels ?? _cachedSettingsPreferences.showDockLabels),
+        );
+      }
+    } else if (normalizedLang != null || showDockLabels != null) {
+      // Graceful compatibility when running against a pre-B2 DLL that rejects
+      // new optional fields via serde(deny_unknown_fields).
+      _cachedSettingsPreferences = _cachedSettingsPreferences.copyWith(
+        languageCode: normalizedLang,
+        showDockLabels: showDockLabels,
+      );
+      final Map<String, dynamic> legacyCmd = Map<String, dynamic>.of(cmd)
+        ..remove('language_code')
+        ..remove('show_dock_labels');
+      if (legacyCmd.length > 1) {
+        final Map<String, dynamic> legacyResp = _lib.dispatch(
+          _handle,
+          legacyCmd,
+          'dart-ffi-settings-upd-legacy-${_cmdCounter++}',
+        );
+        if (legacyResp['status'] == 'ok') {
+          final Map<String, dynamic>? dto =
+              _tryDecodeJsonMap(legacyResp['message']);
+          if (dto != null) {
+            _cachedSettingsPreferences =
+                SettingsPreferencesModel.fromJson(dto).copyWith(
+              languageCode: _cachedSettingsPreferences.languageCode,
+              showDockLabels: _cachedSettingsPreferences.showDockLabels,
+            );
+          }
+        }
       }
     }
     return _cachedSettingsPreferences;

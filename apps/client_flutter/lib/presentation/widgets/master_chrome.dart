@@ -273,6 +273,7 @@ class EspressoMasterHeader extends StatelessWidget {
     this.onTapSyncStatus,
     this.onSyncPressed,
     this.isShopWalletTheme = false,
+    this.unreadNotificationsCount = 0,
   });
 
   final AppTab activeTab;
@@ -298,6 +299,9 @@ class EspressoMasterHeader extends StatelessWidget {
   /// When `true` (Shop Wallet active on Wallet tab), switches header surface to
   /// Sun-Gold (`#F9C53D`) with dark Espresso (`#1E1512`) WCAG AAA ink (`ARCH-M2S3-001` §4.1).
   final bool isShopWalletTheme;
+
+  /// Count of unread in-app notifications; renders a subtle dot on the header bell when `> 0`.
+  final int unreadNotificationsCount;
 
   @override
   Widget build(BuildContext context) {
@@ -369,10 +373,35 @@ class EspressoMasterHeader extends StatelessWidget {
                           minWidth: 44,
                           minHeight: 44,
                         ),
-                        icon: KijijiStiftIcon(
-                          StiftIconId.bell,
-                          size: 23,
-                          color: headerFg,
+                        icon: Stack(
+                          clipBehavior: Clip.none,
+                          children: <Widget>[
+                            KijijiStiftIcon(
+                              StiftIconId.bell,
+                              size: 23,
+                              color: headerFg,
+                            ),
+                            if (unreadNotificationsCount > 0)
+                              Positioned(
+                                top: -1,
+                                right: -1,
+                                child: Container(
+                                  key: const Key(
+                                    'header_notifications_unread_dot',
+                                  ),
+                                  width: 9,
+                                  height: 9,
+                                  decoration: BoxDecoration(
+                                    color: KijijiTokens.accentBitcoin,
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: headerBg,
+                                      width: 1.5,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                         onPressed: onNotificationsPressed,
                       ),

@@ -65,8 +65,6 @@ enum ViewState {
 
 enum ConnectivityState { online, degraded, offline }
 
-enum AppTab { home, market, classroom, townsquare, workshop, wallet, settings }
-
 enum TownsquareScope { community, international, dms }
 
 class HomeSnapshot {
@@ -628,17 +626,6 @@ abstract class AppRuntimeFacade {
     'community_steward',
   };
 
-  /// Exact display badge fallback ONLY when structured [UserProfileModel.authoritativeRole]
-  /// is absent (strictly exact equality — ZERO substring `.contains(...)` matching, `MED-05`).
-  static const Set<String> _exactLegacyTrustedRoleBadges = <String>{
-    'verified merchant',
-    'shop profile',
-    'community steward',
-    'owner',
-    'board admin',
-    'moderator',
-  };
-
   static bool isAuthoritativeMerchantRoleTag(String? role) {
     final String norm = (role ?? '').trim().toLowerCase();
     return norm.isNotEmpty && authoritativeMerchantRoleTags.contains(norm);
@@ -651,14 +638,12 @@ abstract class AppRuntimeFacade {
 
   /// Returns `true` when [profile] represents an authoritative Verified Merchant / Shop
   /// or Community Steward (`Owner` / `BoardAdmin` / `Moderator`), enforcing the
-  /// `Tourist` direct-message recipient allowlist (`ADR-0006` §10.4, `SEC-T4-03`, `MED-05`).
+  /// `Tourist` direct-message recipient allowlist (`ADR-0006` §10.4, `SEC-T4-03`, `MED-05`, `SEC-SB-01`).
   ///
-  /// Uses structured slot/flag/role fields rather than fragile free-text `.contains()`
-  /// substring matching.
+  /// Strictly trusts ONLY authoritative verification flags / roles — NEVER self-asserted
+  /// remote `isShopProfile` or free-text `roleBadge` strings!
   static bool isVerifiedMerchantOrStewardProfile(UserProfileModel profile) {
-    if (profile.isShopProfile ||
-        profile.isVerifiedMerchant ||
-        profile.isCommunitySteward) {
+    if (profile.isVerifiedMerchant || profile.isCommunitySteward) {
       return true;
     }
     final String? authRole = profile.authoritativeRole?.trim().toLowerCase();
@@ -666,8 +651,7 @@ abstract class AppRuntimeFacade {
       return authoritativeMerchantRoleTags.contains(authRole) ||
           authoritativeStewardRoleTags.contains(authRole);
     }
-    final String exactBadge = profile.roleBadge.trim().toLowerCase();
-    return _exactLegacyTrustedRoleBadges.contains(exactBadge);
+    return false;
   }
 
   /// Returns `true` when [relayUrl] is empty or targets a reserved RFC 2606
@@ -1014,6 +998,11 @@ abstract class AppRuntimeFacade {
         ...loadRegionalMapMerchants(),
       ];
   CommunityMapConfig? loadCommunityMapConfig() => null;
+
+  /// Refreshes community & regional BTCMap merchant pins from the active relay
+  /// (`C7b`, `ADR-0007` — strictly zero GPS and zero server `tile_url_template`).
+  Future<bool> refreshCommunityMapMerchants() async => true;
+
   List<ClassroomTrackItem> loadClassroomTracks();
   void markClassroomLessonCompleted(String lessonId);
 
@@ -1651,8 +1640,9 @@ abstract class AppRuntimeFacade {
   UserProfileModel? loadVerifiedLinkedProfile(UserProfileModel profile);
   List<UserProfileModel> loadKnownProfiles();
 
-  /// Enforces strict bidirectional Shop <-> Owner reciprocity (`SEC-P4S5-CODE-02`)
-  /// before any UI surface may render `"Verified Linked Shop"` / `"Verified Shop Owner"`.
+  /// Enforces strict bidirectional Shop <-> Owner reciprocity (`SEC-P4S5-CODE-02`, `SEC-SB-01`)
+  /// AND requires the Shop side to be authoritatively verified before any UI surface may
+  /// render `"Verified Linked Shop"` / `"Verified Shop Owner"`.
   static UserProfileModel? resolveVerifiedLinkedProfile(
     AppRuntimeFacade facade,
     UserProfileModel profile,
@@ -1677,7 +1667,18 @@ abstract class AppRuntimeFacade {
     final bool reciprocalMatch = profile.isShopProfile
         ? linkedProfile.linkedShopPubkey?.trim() == profile.pubkey
         : linkedProfile.linkedOwnerPubkey?.trim() == profile.pubkey;
-    return reciprocalMatch ? linkedProfile : null;
+    if (!reciprocalMatch) {
+      return null;
+    }
+    final UserProfileModel shopSide =
+        profile.isShopProfile ? profile : linkedProfile;
+    final bool shopAuthoritativelyVerified = shopSide.isVerifiedMerchant ||
+        AppRuntimeFacade.isAuthoritativeMerchantRoleTag(
+          shopSide.authoritativeRole,
+        ) ||
+        (facade.isAuthoritativeMerchantOrSteward(shopSide) &&
+            !shopSide.isCommunitySteward);
+    return shopAuthoritativelyVerified ? linkedProfile : null;
   }
   bool isFollowingPubkey(String pubkey);
   bool toggleFollowPubkey(String pubkey);
@@ -1756,10 +1757,263 @@ abstract class AppRuntimeFacade {
     String roleBadge = 'Neighbor',
     String? pubkey,
   });
+  bool removeWalletContact(String contactId);
   ReportOperationResult submitConfidentialReport({
     required String category,
     required String targetRef,
   });
+
+  /// Steward-only received confidential moderation reports (`query_received_confidential_reports`).
+  List<ConfidentialReportSummary> loadReceivedConfidentialReports() =>
+      const <ConfidentialReportSummary>[];
+
+  /// Derives bounded (`<= 40`), newest-first, zero-PII in-app notifications from live facade state.
+  List<AppNotificationItem> loadNotifications() =>
+      AppRuntimeFacade.deriveNotifications(this);
+
+  /// Shared deterministic zero-PII Notification Center aggregator used by all facades.
+  static List<AppNotificationItem> deriveNotifications(
+    AppRuntimeFacade facade,
+  ) {
+    SettingsPreferencesModel prefs = SettingsPreferencesModel.defaults;
+    try {
+      prefs = facade.loadSettingsPreferences();
+    } on Object {
+      prefs = SettingsPreferencesModel.defaults;
+    }
+    if (!prefs.notificationsEnabled) {
+      return const <AppNotificationItem>[];
+    }
+
+    const int maxItems = 40;
+    final List<AppNotificationItem> items = <AppNotificationItem>[];
+    final HomeSnapshot snap = facade.loadHomeSnapshot();
+    final int nowUnix = snap.nowUnix;
+    final Set<String> muted = facade
+        .loadMutedPubkeys()
+        .map((String s) => s.trim().toLowerCase())
+        .where((String s) => s.isNotEmpty)
+        .toSet();
+
+    // 1. Unread / recent incoming 1-on-1 DMs (zero decrypted plaintext preview!).
+    if (prefs.notifyChats) {
+      final Map<String, PrivateDmMessage> latestDmByPeer =
+          <String, PrivateDmMessage>{};
+      for (final PrivateDmMessage dm in facade.loadPrivateDms()) {
+        if (dm.isOutgoing) continue;
+        final String peerKey = dm.peerPubkey.trim();
+        if (peerKey.isEmpty || muted.contains(peerKey.toLowerCase())) continue;
+        final PrivateDmMessage? existing = latestDmByPeer[peerKey];
+        final int dmTs = dm.createdAtUnix ?? 0;
+        final int existingTs = existing?.createdAtUnix ?? -1;
+        if (existing == null || dmTs >= existingTs) {
+          latestDmByPeer[peerKey] = dm;
+        }
+      }
+      for (final MapEntry<String, PrivateDmMessage> entry
+          in latestDmByPeer.entries) {
+        final String peerPubkey = entry.key;
+        final PrivateDmMessage latest = entry.value;
+        final int unreadCount = facade.getUnreadCountForThread(peerPubkey);
+        final String title = latest.peerName.trim().isNotEmpty
+            ? _clampNotificationText(latest.peerName.trim(), 56)
+            : 'Neighbor';
+        final String subtitle = unreadCount > 1
+            ? '$unreadCount new encrypted messages'
+            : (unreadCount == 1
+                ? 'New private encrypted message'
+                : 'Recent private encrypted message');
+        items.add(
+          AppNotificationItem(
+            id: 'notif_dm_${peerPubkey}_${latest.id}',
+            kind: AppNotificationKind.dm,
+            title: title,
+            subtitle: subtitle,
+            timestampUnix: latest.createdAtUnix ?? nowUnix,
+            unread: unreadCount > 0,
+            targetTab: AppTab.townsquare,
+            peerPubkey: peerPubkey,
+          ),
+        );
+      }
+
+      // 2. Unread Chat Group messages (respecting muted pubkeys).
+      for (final ChatGroupModel grp in facade.loadChatGroups()) {
+        if (!grp.isJoined || grp.isArchived) continue;
+        final int unreadCount = facade.getUnreadCountForThread(grp.id);
+        if (unreadCount <= 0) continue;
+        final List<GroupChatMessageModel> groupMsgs =
+            facade.loadGroupChatMessages(grp.id);
+        int latestUnix = grp.lastMessageUnix ?? nowUnix;
+        if (groupMsgs.isNotEmpty) {
+          int? nonMutedTs;
+          for (final GroupChatMessageModel msg in groupMsgs) {
+            if (msg.isOutgoing) continue;
+            if (muted.contains(msg.senderPubkey.trim().toLowerCase())) continue;
+            if (nonMutedTs == null || msg.createdAtUnix > nonMutedTs) {
+              nonMutedTs = msg.createdAtUnix;
+            }
+          }
+          if (nonMutedTs == null) continue;
+          latestUnix = nonMutedTs;
+        }
+        items.add(
+          AppNotificationItem(
+            id: 'notif_group_${grp.id}_$latestUnix',
+            kind: AppNotificationKind.groupMessage,
+            title: _clampNotificationText(grp.name.trim(), 56),
+            subtitle: unreadCount == 1
+                ? '1 new message in group'
+                : '$unreadCount new messages in group',
+            timestampUnix: latestUnix,
+            unread: true,
+            targetTab: AppTab.townsquare,
+            groupId: grp.id,
+          ),
+        );
+      }
+    }
+
+    // 3. Upcoming community events the user RSVP'd Going to.
+    if (prefs.notifyAnnouncements) {
+      for (final TownsquarePostItem post
+          in facade.loadTownsquareFeed(scope: TownsquareScope.community)) {
+        if (post.kind != TownsquarePostKind.event || !post.isGoing) continue;
+        final String authorPkLower =
+            (post.authorPubkey ?? '').trim().toLowerCase();
+        if (authorPkLower.isNotEmpty && muted.contains(authorPkLower)) continue;
+        final int evUnix =
+            (post.eventStartUnix != null && post.eventStartUnix! > 0)
+                ? post.eventStartUnix!
+                : post.createdAtUnix;
+        if (post.eventStartUnix != null &&
+            post.eventStartUnix! > 0 &&
+            evUnix < nowUnix - 3600) {
+          continue;
+        }
+        final String rawTitle = (post.eventTitle ?? post.body).trim();
+        final String title = rawTitle.isNotEmpty
+            ? _clampNotificationText(rawTitle, 64)
+            : 'Community Event';
+        final String whenLabel = (post.eventMeta ?? '').trim();
+        final String subtitle = whenLabel.isNotEmpty
+            ? "You RSVP'd Going · ${_clampNotificationText(whenLabel, 48)}"
+            : "You RSVP'd Going · Upcoming event";
+        items.add(
+          AppNotificationItem(
+            id: 'notif_event_${post.id}',
+            kind: AppNotificationKind.eventRsvp,
+            title: title,
+            subtitle: subtitle,
+            timestampUnix: evUnix > 0 ? evUnix : nowUnix,
+            unread: false,
+            targetTab: AppTab.townsquare,
+            eventId: post.id,
+          ),
+        );
+      }
+    }
+
+    // 4. Recent incoming Bitcoin/Lightning wallet payments (Personal + Shop).
+    if (prefs.notifyPayments) {
+      final Set<String> seenWalletIds = <String>{};
+      final List<WalletActivityItem> walletActivities = <WalletActivityItem>[
+        ...facade.loadWalletActivitiesForSlot(ProfileSlot.personal),
+        if (snap.hasShopVault || snap.isMerchantOrStaff)
+          ...facade.loadWalletActivitiesForSlot(ProfileSlot.shop),
+      ];
+      for (final WalletActivityItem act in walletActivities) {
+        if (!act.isIncoming || !seenWalletIds.add(act.id)) continue;
+        final String counterparty = act.counterparty.trim();
+        final String subtitle =
+            (!prefs.hideLockscreenPreview && counterparty.isNotEmpty)
+                ? 'From ${_clampNotificationText(counterparty, 48)}'
+                : 'Incoming Bitcoin payment';
+        items.add(
+          AppNotificationItem(
+            id: 'notif_wallet_${act.id}',
+            kind: AppNotificationKind.walletPayment,
+            title: 'Received ${act.amountSats} sats',
+            subtitle: subtitle,
+            timestampUnix: act.timestampUnix ?? nowUnix,
+            unread: true,
+            targetTab: AppTab.wallet,
+          ),
+        );
+      }
+    }
+
+    // 5. Confidential Steward moderation reports (Stewards only; strictly zero PII).
+    if (facade.isActiveMemberSteward) {
+      for (final ConfidentialReportSummary report
+          in facade.loadReceivedConfidentialReports()) {
+        final String catLabel = safeReportCategoryLabel(report.category);
+        items.add(
+          AppNotificationItem(
+            id: 'notif_report_${report.reportId}',
+            kind: AppNotificationKind.moderationReport,
+            title: report.isP0Urgent
+                ? 'Urgent confidential report'
+                : 'Confidential moderation report',
+            subtitle: 'Category: $catLabel · Review in Workshop',
+            timestampUnix:
+                report.createdAtUnix > 0 ? report.createdAtUnix : nowUnix,
+            unread: true,
+            targetTab: AppTab.workshop,
+          ),
+        );
+      }
+    }
+
+    items.sort((AppNotificationItem a, AppNotificationItem b) {
+      final int cmp = b.timestampUnix.compareTo(a.timestampUnix);
+      return cmp != 0 ? cmp : a.id.compareTo(b.id);
+    });
+    if (items.length > maxItems) {
+      return List<AppNotificationItem>.unmodifiable(items.sublist(0, maxItems));
+    }
+    return List<AppNotificationItem>.unmodifiable(items);
+  }
+
+  static String _clampNotificationText(String raw, int maxChars) {
+    final String singleLine = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (singleLine.length <= maxChars) return singleLine;
+    return '${singleLine.substring(0, maxChars - 1)}…';
+  }
+
+  /// Maps all 8 Rust confidential report wire category tags to safe display labels (`CR-SB-05`).
+  static String safeReportCategoryLabel(String rawCategory) {
+    switch (rawCategory.trim().toLowerCase()) {
+      case 'spam':
+        return 'Spam';
+      case 'scam_payment':
+      case 'scam_or_phishing':
+      case 'scam':
+      case 'fraud':
+        return 'Scam / Phishing';
+      case 'harassment':
+      case 'abuse':
+        return 'Harassment';
+      case 'illegal_csam':
+      case 'csam_or_illegal':
+      case 'illegal':
+      case 'csam':
+      case 'nudity':
+        return 'Critical Safety';
+      case 'impersonation':
+        return 'Impersonation';
+      case 'physical_safety':
+      case 'safety':
+      case 'p0_safety':
+        return 'Physical Safety';
+      case 'doxxing_pii':
+        return 'Privacy / Doxxing';
+      case 'misleading_offer':
+        return 'Misleading Offer';
+      default:
+        return 'Community Report';
+    }
+  }
 
   /// ADR-0006 §11 — Tab 5 Workshop Toolbox & Tab 6 Samsung-Style Settings.
   WorkshopSnapshot loadWorkshopTools();
@@ -1778,6 +2032,8 @@ abstract class AppRuntimeFacade {
     int? quietStartHour,
     int? quietEndHour,
     int? autoLockSeconds,
+    String? languageCode,
+    bool? showDockLabels,
   });
   SimpleActionResult changeSpendPin({
     required String currentPin,
@@ -2016,6 +2272,11 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     String bitcoinNetwork = 'mainnet',
     List<String>? initialMarketCategories,
     CommunityMapConfig? mapConfigOverride,
+    List<MarketMerchantItem>? initialLiveCommunityMapMerchants,
+    List<MarketMerchantItem>? initialLiveRegionalMapMerchants,
+    Future<bool> Function()? refreshMapOverride,
+    List<ConfidentialReportSummary>? initialConfidentialReports,
+    SettingsPreferencesModel? initialSettingsPreferences,
     List<String>? activeMemberRoles,
     List<ClassroomCourseModel>? initialCourses,
     List<ClassroomCertificateModel>? initialCertificates,
@@ -2027,6 +2288,18 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         _preferredCurrencyOverride = preferredCurrencyOverride,
         _quickZapDefaultSats = quickZapDefaultSats,
         _mapConfigOverride = mapConfigOverride,
+        _liveCommunityMapMerchants = List<MarketMerchantItem>.of(
+          initialLiveCommunityMapMerchants ?? const <MarketMerchantItem>[],
+        ),
+        _liveRegionalMapMerchants = List<MarketMerchantItem>.of(
+          initialLiveRegionalMapMerchants ?? const <MarketMerchantItem>[],
+        ),
+        _refreshMapOverride = refreshMapOverride,
+        _receivedConfidentialReports = List<ConfidentialReportSummary>.of(
+          initialConfidentialReports ?? const <ConfidentialReportSummary>[],
+        ),
+        _settingsPreferences =
+            initialSettingsPreferences ?? SettingsPreferencesModel.defaults,
         _touristCanPostGeneral = touristCanPostGeneral,
         _activeMemberRoles = List<String>.of(
           activeMemberRoles ??
@@ -2339,7 +2612,11 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final String _platformLnurlDomain;
   bool _hasShopVault;
   final String _bitcoinNetwork;
-  final CommunityMapConfig? _mapConfigOverride;
+  CommunityMapConfig? _mapConfigOverride;
+  final List<MarketMerchantItem> _liveCommunityMapMerchants;
+  final List<MarketMerchantItem> _liveRegionalMapMerchants;
+  final Future<bool> Function()? _refreshMapOverride;
+  final List<ConfidentialReportSummary> _receivedConfidentialReports;
   ProfileSlot _activeWalletSlot = ProfileSlot.personal;
   String? _preferredCurrencyOverride;
   int _quickZapDefaultSats;
@@ -7470,7 +7747,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   @override
   List<MarketMerchantItem> loadMarketMerchants() {
     if (_isLiveCommunityMode) {
-      return const <MarketMerchantItem>[];
+      return List<MarketMerchantItem>.unmodifiable(_liveCommunityMapMerchants);
     }
     int countForPubkey(String pk) => _products
         .where((MarketProductItem p) => p.merchantPubkey == pk)
@@ -7543,7 +7820,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   @override
   List<MarketMerchantItem> loadRegionalMapMerchants() {
     if (_isLiveCommunityMode) {
-      return const <MarketMerchantItem>[];
+      return List<MarketMerchantItem>.unmodifiable(_liveRegionalMapMerchants);
     }
     return const <MarketMerchantItem>[
       MarketMerchantItem(
@@ -7588,6 +7865,72 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       northLat: -1.10,
       eastLon: 37.01,
     );
+  }
+
+  @override
+  Future<bool> refreshCommunityMapMerchants() async {
+    if (_refreshMapOverride != null) {
+      return _refreshMapOverride();
+    }
+    return true;
+  }
+
+  /// Test helper: updates live map config & pins deterministically in offline tests.
+  void setLiveMapDataForTest({
+    CommunityMapConfig? mapConfig,
+    bool clearMapConfig = false,
+    List<MarketMerchantItem>? communityMerchants,
+    List<MarketMerchantItem>? regionalMerchants,
+  }) {
+    if (clearMapConfig) {
+      _mapConfigOverride = null;
+    } else if (mapConfig != null) {
+      _mapConfigOverride = mapConfig;
+    }
+    if (communityMerchants != null) {
+      _liveCommunityMapMerchants
+        ..clear()
+        ..addAll(communityMerchants);
+    }
+    if (regionalMerchants != null) {
+      _liveRegionalMapMerchants
+        ..clear()
+        ..addAll(regionalMerchants);
+    }
+  }
+
+  /// Test helper: appends an unread incoming group chat message for notification tests.
+  void addIncomingGroupMessageForTest({
+    required String groupId,
+    required String senderPubkey,
+    required String senderName,
+    required String body,
+    int? createdAtUnix,
+  }) {
+    final List<GroupChatMessageModel> list = _groupChatMessages.putIfAbsent(
+      groupId,
+      () => <GroupChatMessageModel>[],
+    );
+    final int ts = createdAtUnix ?? nowUnix;
+    list.add(
+      GroupChatMessageModel(
+        id: 'gmsg_in_${_groupMsgCounter++}',
+        groupId: groupId,
+        senderPubkey: senderPubkey,
+        senderName: senderName,
+        senderInitials: _initialsForDisplayName(senderName),
+        body: body,
+        timestampLabel: formatDmClockTime(ts),
+        createdAtUnix: ts,
+        isOutgoing: false,
+        protocolLabel: 'Community Group',
+      ),
+    );
+  }
+
+  /// Test helper: seeds a Steward-visible confidential moderation report.
+  void addReceivedConfidentialReportForTest(ConfidentialReportSummary report) {
+    _receivedConfidentialReports.insert(0, report);
   }
 
   /// Test helper: updates active member roles dynamically for role-access testing.
@@ -9505,6 +9848,29 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   }
 
   @override
+  bool removeWalletContact(String contactId) {
+    final String clean = contactId.trim();
+    if (clean.isEmpty) return false;
+    final int before = _walletContacts.length;
+    _walletContacts.removeWhere((WalletContactItem c) => c.id == clean);
+    return _walletContacts.length < before;
+  }
+
+  @override
+  List<ConfidentialReportSummary> loadReceivedConfidentialReports() {
+    if (!isActiveMemberSteward) {
+      return const <ConfidentialReportSummary>[];
+    }
+    return List<ConfidentialReportSummary>.unmodifiable(
+      _receivedConfidentialReports,
+    );
+  }
+
+  @override
+  List<AppNotificationItem> loadNotifications() =>
+      AppRuntimeFacade.deriveNotifications(this);
+
+  @override
   ReportOperationResult submitConfidentialReport({
     required String category,
     required String targetRef,
@@ -9548,8 +9914,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   int _failedPersonalPinAttempts = 0;
   int _failedShopPinAttempts = 0;
   int _physicalQrCounter = 1;
-  SettingsPreferencesModel _settingsPreferences =
-      SettingsPreferencesModel.defaults;
+  SettingsPreferencesModel _settingsPreferences;
   bool _accountProvisioned;
   SyncStatusDto _syncStatus;
 
@@ -10197,9 +10562,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
 
   @override
   bool isAuthoritativeMerchantOrSteward(UserProfileModel profile) {
-    if (profile.isShopProfile ||
-        profile.isVerifiedMerchant ||
-        profile.isCommunitySteward) {
+    if (profile.isVerifiedMerchant || profile.isCommunitySteward) {
       return true;
     }
     final String pkLower = profile.pubkey.trim().toLowerCase();
@@ -10210,6 +10573,13 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       if (pkLower == _personalProfile.pubkey.toLowerCase() &&
           (isActiveMemberSteward || canPublishMerchantDeals)) {
         return true;
+      }
+      for (final MarketMerchantItem pin in _liveCommunityMapMerchants) {
+        if (pin.verifiedByCommunity &&
+            pin.merchantPubkey != null &&
+            pin.merchantPubkey!.trim().toLowerCase() == pkLower) {
+          return true;
+        }
       }
     }
     return AppRuntimeFacade.isVerifiedMerchantOrStewardProfile(profile);
@@ -11370,6 +11740,8 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     int? quietStartHour,
     int? quietEndHour,
     int? autoLockSeconds,
+    String? languageCode,
+    bool? showDockLabels,
   }) {
     final int? validatedAutoLock = (autoLockSeconds == 60 ||
             autoLockSeconds == 300 ||
@@ -11388,6 +11760,8 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       quietStartHour: quietStartHour,
       quietEndHour: quietEndHour,
       autoLockSeconds: validatedAutoLock,
+      languageCode: languageCode,
+      showDockLabels: showDockLabels,
     );
     return _settingsPreferences;
   }

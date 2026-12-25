@@ -12,7 +12,9 @@ pub use sqlite_persistence::{
     NS_VAULT_SHOP,
 };
 
-use core_custody::{PersistedVaultRecord, SeparatedKeyVault, WalletMnemonicWords};
+use core_custody::{
+    PersistedVaultRecord, SeparatedKeyVault, UnwrappedNip59Rumor, WalletMnemonicWords,
+};
 use core_ports::{AiAssistantRequest, ClockPort, EntropyPort, SignerAndKeyCustodyPort};
 use core_protocol_engine::{
     commerce::{
@@ -1176,6 +1178,76 @@ impl RuntimeSecurityBoundary {
         )?;
         enforce_zero_gps_on_event(&unsigned_candidate, trace_id)?;
         vault.sign_nostr_event_with_aux(now, kind, tags, content, entropy, trace_id)
+    }
+
+    /// Creates a spec-compliant `NIP-59` Gift Wrap (`kind:1059` -> `kind:13` Seal -> unsigned `rumor`)
+    /// encrypted under `NIP-44 v2`, strictly failing closed on Web or when the vault is locked/unloaded (`CRIT-02`).
+    pub fn create_nip59_gift_wrap(
+        &self,
+        rumor: &NostrEventEnvelope,
+        recipient_pubkey: &str,
+        now_unix: i64,
+        entropy: &dyn EntropyPort,
+        trace_id: &str,
+    ) -> Result<NostrEventEnvelope, DomainError> {
+        if self.is_web_surface {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Web Companion has zero local key custody for NIP-59 gift wrap"));
+        }
+        let slot = self.vault.lock().map_err(|_| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+        })?;
+        let vault = slot.as_ref().ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("native key vault is locked or unloaded")
+        })?;
+        vault.create_nip59_gift_wrap_with_trace(rumor, recipient_pubkey, now_unix, entropy, trace_id)
+    }
+
+    /// Unwraps and cryptographically verifies an inbound `NIP-59` Gift Wrap (`kind:1059`) addressed
+    /// to the loaded Personal vault, failing closed on Web, locked/unloaded vault, tampered HMAC/sig,
+    /// or `rumor.pubkey != seal.pubkey` impersonation (`CRIT-02`).
+    pub fn unwrap_nip59_gift_wrap(
+        &self,
+        gift_wrap: &NostrEventEnvelope,
+        trace_id: &str,
+    ) -> Result<UnwrappedNip59Rumor, DomainError> {
+        if self.is_web_surface {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("Web Companion has zero local key custody for NIP-59 unwrap"));
+        }
+        let slot = self.vault.lock().map_err(|_| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+        })?;
+        let vault = slot.as_ref().ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime::security",
+                trace_id,
+            )
+            .with_detail("native key vault is locked or unloaded")
+        })?;
+        vault.unwrap_nip59_gift_wrap_with_trace(gift_wrap, trace_id)
     }
 
     /// Delegates Merchant POS action guard (`NEG-06`/`NEG-08`).
