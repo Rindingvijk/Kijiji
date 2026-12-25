@@ -31,6 +31,7 @@ import 'screens/create_group_chat_sheet.dart';
 import 'screens/group_chat_sheet.dart';
 import 'screens/local_merchant_map_sheet.dart';
 import 'screens/market_product_detail_sheet.dart';
+import 'screens/merchant_claim_sheet.dart';
 import 'screens/merchant_pos_sheet.dart';
 import 'screens/notifications_screen.dart';
 import 'screens/private_dms_sheet.dart';
@@ -147,6 +148,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       context: context,
       facade: widget.facade,
       initialInput: initialInput,
+      onClassroomEventSigned: () {
+        if (!mounted) return;
+        setState(() {});
+        _triggerPostPublishSync();
+      },
     ).whenComplete(() {
       _adminLoginSheetOpen = false;
     });
@@ -2179,6 +2185,13 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             ),
             onPayMerchant: (MarketMerchantItem merchant) =>
                 _payMappedMerchant(context, merchant, snapshot),
+            onClaimOsmShop: widget.facade.canClaimMerchantShop
+                ? (MarketMerchantItem merchant) =>
+                    _openMerchantClaimSheet(context, osmMerchant: merchant)
+                : null,
+            onRequestNewShop: widget.facade.canClaimMerchantShop
+                ? () => _openMerchantClaimSheet(context)
+                : null,
             onClearSearch: () {
               _marketSearchController.clear();
               setState(() => _marketQuery = '');
@@ -2895,6 +2908,24 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       ),
       onPayMerchant: (MarketMerchantItem merchant) =>
           _payMappedMerchant(context, merchant, snapshot),
+      onClaimOsmShop: widget.facade.canClaimMerchantShop
+          ? (MarketMerchantItem merchant) =>
+              _openMerchantClaimSheet(context, osmMerchant: merchant)
+          : null,
+    ).ignore();
+  }
+
+  void _openMerchantClaimSheet(
+    BuildContext context, {
+    MarketMerchantItem? osmMerchant,
+  }) {
+    showMerchantClaimSheet(
+      context: context,
+      facade: widget.facade,
+      osmMerchant: osmMerchant,
+      onClaimChanged: () {
+        if (mounted) setState(() {});
+      },
     ).ignore();
   }
 

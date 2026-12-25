@@ -593,3 +593,13 @@ test("SEC-SE-04: verifyAdminWebBundle enforces SHA-384 SRI, strict /admin/* CSP,
     }
   }
 });
+
+test("NB-R2-02: live tracked apps/admin_web bundle passes verifyAdminWebBundle(REPO_ROOT)", () => {
+  const res = verifyAdminWebBundle(REPO_ROOT);
+  assert.equal(
+    res.ok,
+    true,
+    `Expected tracked apps/admin_web bundle to pass verifyAdminWebBundle: ${res.errors.join(" | ")}`,
+  );
+  assert.deepEqual(res.errors, []);
+});

@@ -53,6 +53,14 @@ pub const MAP_MERCHANTS_MAX_BODY_BYTES: usize = 512 * 1024;
 pub const FIAT_RATES_MAX_BODY_BYTES: usize = 64 * 1024;
 /// Maximum HTTP response body size for `GET /api/v1/member/me` (`64 KiB`).
 pub const MEMBER_SELF_PROFILE_MAX_BODY_BYTES: usize = 64 * 1024;
+/// Maximum HTTP request body size for `POST /api/v1/merchants/claims` (`4 KiB`, `ADR-0007` §10.3).
+pub const MERCHANT_CLAIM_MAX_REQUEST_BYTES: usize = 4 * 1024;
+/// Maximum HTTP request body size for Classroom Admin `/complete` (`64 KiB`, `ADR-0006` §13.1).
+pub const CLASSROOM_ADMIN_MAX_BODY_BYTES: usize = 64 * 1024;
+/// Maximum HTTP response body size for `GET /api/v1/admin/classroom/sign-requests/pending` (`512 KiB`, `ADR-0006` §13.3).
+pub const ADMIN_SIGN_REQUESTS_PENDING_MAX_BODY_BYTES: usize = 512 * 1024;
+/// Maximum pending phone signing requests accepted per educator/admin (`16`, `ADR-0006` §13.3).
+pub const MAX_PENDING_ADMIN_SIGN_REQUESTS: usize = 16;
 /// Maximum number of roles accepted in `GET /api/v1/member/me`.
 const MAX_MEMBER_SELF_ROLES: usize = 32;
 /// Maximum number of enrolled cohorts accepted in `GET /api/v1/member/me`.
@@ -83,6 +91,10 @@ pub const MAP_MERCHANTS_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MEMBER_SELF_PROFILE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for `POST /api/v1/admin/auth/qr-{resolve,approve}` (`10 s`, `ADR-0006` §12).
 pub const ADMIN_QR_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Single end-to-end deadline for `/api/v1/merchants/claims{,/me}` (`10 s`, `ADR-0007` §10.3).
+pub const MERCHANT_CLAIMS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Single end-to-end deadline for `/api/v1/admin/classroom/sign-requests/*` (`10 s`, `ADR-0006` §13.3).
+pub const ADMIN_SIGN_REQUESTS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for public BTC fiat exchange rates (`6 s`, `H1`).
 pub const FIAT_RATES_TIMEOUT: Duration = Duration::from_secs(6);
 /// Single end-to-end deadline for Blossom upload/download (`30 s`, `SEC-M22-04`).
@@ -282,6 +294,147 @@ pub struct AdminQrApproveWireResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roles: Option<Vec<CommunityRole>>,
     pub expires_at_unix: i64,
+}
+
+/// Strictly typed canonical Member Shop Verification Claim wire DTO (`ADR-0007` §10.3 #1).
+///
+/// Manual `fmt::Debug` redacts `claim_id`, `claimant_pubkey`, `reviewed_by_pubkey`, and
+/// `steward_note` so private verification notes and claim IDs (`mcl_*`) NEVER leak into logs!
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MerchantVerificationClaimWire {
+    pub claim_id: String,
+    pub claimant_pubkey: String,
+    #[serde(default)]
+    pub osm_node_id: Option<i64>,
+    pub requested_shop_name: String,
+    pub requested_category: String,
+    pub requested_landmark: String,
+    #[serde(default)]
+    pub requested_lat_e5: Option<i32>,
+    #[serde(default)]
+    pub requested_lon_e5: Option<i32>,
+    #[serde(default)]
+    pub steward_note: String,
+    pub status: String,
+    #[serde(default)]
+    pub reviewed_by_pubkey: Option<String>,
+    #[serde(default)]
+    pub review_reason: String,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+impl std::fmt::Debug for MerchantVerificationClaimWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MerchantVerificationClaimWire")
+            .field("claim_id", &"<REDACTED_CLAIM_ID>")
+            .field("claimant_pubkey", &"<REDACTED_PUBKEY>")
+            .field("osm_node_id", &self.osm_node_id)
+            .field("requested_shop_name", &self.requested_shop_name)
+            .field("requested_category", &self.requested_category)
+            .field("requested_landmark", &self.requested_landmark)
+            .field("has_requested_coords", &(self.requested_lat_e5.is_some() && self.requested_lon_e5.is_some()))
+            .field("steward_note", &"<REDACTED_STEWARD_NOTE>")
+            .field("status", &self.status)
+            .field(
+                "reviewed_by_pubkey",
+                &self.reviewed_by_pubkey.as_ref().map(|_| "<REDACTED_PUBKEY>"),
+            )
+            .field("has_review_reason", &(!self.review_reason.is_empty()))
+            .field("created_at_unix", &self.created_at_unix)
+            .field("updated_at_unix", &self.updated_at_unix)
+            .finish()
+    }
+}
+
+/// Strictly typed `GET /api/v1/merchants/claims/me` response (`ADR-0007` §10.3 #2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MerchantClaimMeWireResponse {
+    pub claim: Option<MerchantVerificationClaimWire>,
+}
+
+/// Strictly typed `DELETE /api/v1/merchants/claims/me` & `201 Created` `POST /api/v1/merchants/claims`
+/// response (`ADR-0007` §10.3 #2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MerchantClaimWithdrawWireResponse {
+    pub claim: MerchantVerificationClaimWire,
+}
+
+/// Typed `POST /api/v1/merchants/claims` outcome preserving stable Sprint F conflict/rate-limit
+/// codes (`MERCHANT_SHOP_ALREADY_CLAIMED`, `MERCHANT_CLAIM_ALREADY_PENDING`, `MERCHANT_CLAIM_RATE_LIMITED`)
+/// across the FFI JSON boundary (`ADR-0007` §10.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MerchantClaimSubmitWireOutcome {
+    pub claim: Option<MerchantVerificationClaimWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
+/// Strictly typed pending Classroom phone signing request wire DTO (`ADR-0006` §13.3 #2).
+///
+/// Manual `fmt::Debug` redacts `req_id` (`srq_*`) and `content`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingAdminSignRequestWire {
+    pub req_id: String,
+    pub kind: u16,
+    pub summary_label: String,
+    pub d_slug: String,
+    pub tags: Vec<Vec<String>>,
+    pub content: String,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+}
+
+impl std::fmt::Debug for PendingAdminSignRequestWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingAdminSignRequestWire")
+            .field("req_id", &"<REDACTED_SIGN_REQ_ID>")
+            .field("kind", &self.kind)
+            .field("summary_label", &self.summary_label)
+            .field("d_slug", &self.d_slug)
+            .field("tags_len", &self.tags.len())
+            .field("content", &"<REDACTED_CONTENT>")
+            .field("created_at_unix", &self.created_at_unix)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish()
+    }
+}
+
+/// Strictly typed `GET /api/v1/admin/classroom/sign-requests/pending` response (`ADR-0006` §13.3 #2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingAdminSignRequestsWireResponse {
+    pub requests: Vec<PendingAdminSignRequestWire>,
+}
+
+/// Strictly typed `POST /api/v1/admin/classroom/sign-requests/{req_id}/complete` response (`ADR-0006` §13.3 #2).
+///
+/// Manual `fmt::Debug` redacts `req_id` (`srq_*`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteAdminSignRequestWireResponse {
+    pub req_id: String,
+    pub status: String,
+    pub event_id: String,
+    pub kind: u16,
+    pub d_slug: String,
+}
+
+impl std::fmt::Debug for CompleteAdminSignRequestWireResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompleteAdminSignRequestWireResponse")
+            .field("req_id", &"<REDACTED_SIGN_REQ_ID>")
+            .field("status", &self.status)
+            .field("event_id", &self.event_id)
+            .field("kind", &self.kind)
+            .field("d_slug", &self.d_slug)
+            .finish()
+    }
 }
 
 /// Strictly typed `PUT /api/v1/handles/{slot}` wire response matching
@@ -1798,8 +1951,604 @@ pub fn parse_admin_qr_approve_http_response(
 
 fn extract_server_error_code(body: &[u8]) -> Option<ErrorCode> {
     let val: Value = serde_json::from_slice(body).ok()?;
-    let code_str = val.get("error")?.as_str()?;
+    let code_str = val
+        .get("error")
+        .or_else(|| val.get("error_code"))
+        .or_else(|| val.get("code"))?
+        .as_str()?;
     serde_json::from_value::<ErrorCode>(Value::String(code_str.to_string())).ok()
+}
+
+fn extract_raw_server_error_code_str(body: &[u8]) -> Option<String> {
+    let val: Value = serde_json::from_slice(body).ok()?;
+    let code_str = val
+        .get("error")
+        .or_else(|| val.get("error_code"))
+        .or_else(|| val.get("code"))?
+        .as_str()?
+        .trim();
+    if code_str.is_empty()
+        || code_str.len() > 64
+        || !code_str
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    Some(code_str.to_string())
+}
+
+/// Validates a canonical Member Merchant Verification Claim ID (`mcl_<24lowerhex>`, `ADR-0007` §10.1 #2).
+#[must_use]
+pub fn is_valid_merchant_claim_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 28
+        && trimmed.starts_with("mcl_")
+        && trimmed[4..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validates a canonical Classroom Phone Signing Request ID (`srq_<24lowerhex>`, `ADR-0006` §13.3 #1).
+#[must_use]
+pub fn is_valid_admin_sign_request_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 28
+        && trimmed.starts_with("srq_")
+        && trimmed[4..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validates a canonical Classroom `d`-slug (`1..=128` chars, `^[a-z0-9][a-z0-9_-]{0,127}$`, `ADR-0006` §13.2 #2).
+#[must_use]
+pub fn is_valid_classroom_d_slug(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let first_ok = matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9');
+    first_ok
+        && bytes
+            .iter()
+            .all(|&b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// Builds the canonical compact JSON body for `POST /api/v1/merchants/claims` matching `ADR-0007` §10.3 #2
+/// byte-for-byte so NIP-98 `payload` SHA-256 digests match outbound wire bytes identically.
+/// Strictly omits `requested_lat_e5` / `requested_lon_e5` (Zero-GPS client invariant).
+#[must_use]
+pub fn build_merchant_claim_request_body(
+    osm_node_id: Option<i64>,
+    requested_shop_name: Option<&str>,
+    requested_category: Option<&str>,
+    requested_landmark: Option<&str>,
+    steward_note: Option<&str>,
+) -> String {
+    let mut map = serde_json::Map::new();
+    if let Some(id) = osm_node_id {
+        map.insert("osm_node_id".to_string(), Value::from(id));
+    }
+    if let Some(name) = requested_shop_name.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("requested_shop_name".to_string(), Value::from(name));
+    }
+    if let Some(cat) = requested_category.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("requested_category".to_string(), Value::from(cat));
+    }
+    if let Some(lm) = requested_landmark.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("requested_landmark".to_string(), Value::from(lm));
+    }
+    if let Some(note) = steward_note.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("steward_note".to_string(), Value::from(note));
+    }
+    Value::Object(map).to_string()
+}
+
+/// Builds the exact compact JSON body `{"signed_event":<envelope>}` for
+/// `POST /api/v1/admin/classroom/sign-requests/{req_id}/complete` (`ADR-0006` §13.3 #2)
+/// so NIP-98 `payload` SHA-256 digests match outbound wire bytes identically.
+#[must_use]
+pub fn build_complete_admin_sign_request_body(signed_event_json: &str) -> String {
+    let trimmed = signed_event_json.trim();
+    if trimmed.starts_with("{\"signed_event\":") {
+        trimmed.to_string()
+    } else {
+        format!("{{\"signed_event\":{trimmed}}}")
+    }
+}
+
+fn validate_merchant_verification_claim(
+    claim: &MerchantVerificationClaimWire,
+    trace_id: &str,
+) -> Result<(), DomainError> {
+    if !is_valid_merchant_claim_id(&claim.claim_id)
+        || !is_canonical_hex64(&claim.claimant_pubkey)
+        || !matches!(
+            claim.status.as_str(),
+            "pending" | "approved" | "rejected" | "withdrawn"
+        )
+        || claim.requested_shop_name.trim().is_empty()
+        || claim.requested_shop_name.chars().count() > 64
+        || claim.requested_category.trim().is_empty()
+        || claim.requested_category.chars().count() > 32
+        || claim.requested_landmark.trim().is_empty()
+        || claim.requested_landmark.chars().count() > 96
+        || claim.steward_note.chars().count() > 280
+        || claim.review_reason.chars().count() > 280
+        || claim.created_at_unix <= 0
+        || claim.updated_at_unix < claim.created_at_unix
+        || has_forbidden_control_or_bidi(&claim.requested_shop_name, false)
+        || has_forbidden_control_or_bidi(&claim.requested_category, false)
+        || has_forbidden_control_or_bidi(&claim.requested_landmark, false)
+        || has_forbidden_control_or_bidi(&claim.steward_note, true)
+        || has_forbidden_control_or_bidi(&claim.review_reason, true)
+    {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("merchant verification claim payload failed strict ADR-0007 validation"));
+    }
+    if let Some(ref reviewer) = claim.reviewed_by_pubkey {
+        if !is_canonical_hex64(reviewer) {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("merchant verification claim reviewed_by_pubkey must be 64-hex"));
+        }
+    }
+    if let Some(lat) = claim.requested_lat_e5 {
+        if !(-8_505_110..=8_505_110).contains(&lat) {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("merchant verification claim requested_lat_e5 out of Web Mercator bounds"));
+        }
+    }
+    if let Some(lon) = claim.requested_lon_e5 {
+        if !(-18_000_000..=18_000_000).contains(&lon) {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("merchant verification claim requested_lon_e5 out of WGS-84 bounds"));
+        }
+    }
+    Ok(())
+}
+
+/// Maps HTTP status & validates `POST /api/v1/merchants/claims` response fail-closed (`ADR-0007` §10.3–§10.4).
+/// Preserves stable Sprint F conflict/rate-limit codes (`MERCHANT_SHOP_ALREADY_CLAIMED`,
+/// `MERCHANT_CLAIM_ALREADY_PENDING`, `MERCHANT_CLAIM_RATE_LIMITED`) in `MerchantClaimSubmitWireOutcome.error_code`.
+pub fn parse_submit_merchant_claim_http_response(
+    status: u16,
+    body: &[u8],
+    trace_id: &str,
+) -> Result<MerchantClaimSubmitWireOutcome, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 | 201 => {
+            if body.is_empty() || body.len() > JSON_API_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("merchant claim submit response empty or exceeded 16 KiB cap"));
+            }
+            let parsed: MerchantClaimWithdrawWireResponse =
+                serde_json::from_slice(body).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("merchant claim submit 2xx response failed strict schema validation")
+                })?;
+            validate_merchant_verification_claim(&parsed.claim, trace_id)?;
+            Ok(MerchantClaimSubmitWireOutcome {
+                claim: Some(parsed.claim),
+                error_code: None,
+            })
+        }
+        409 => {
+            if let Some(raw_code) = extract_raw_server_error_code_str(body) {
+                if matches!(
+                    raw_code.as_str(),
+                    "MERCHANT_SHOP_ALREADY_CLAIMED" | "MERCHANT_CLAIM_ALREADY_PENDING"
+                ) {
+                    return Ok(MerchantClaimSubmitWireOutcome {
+                        claim: None,
+                        error_code: Some(raw_code),
+                    });
+                }
+            }
+            Err(DomainError::new(
+                extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied),
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("merchant shop verification claim conflicted with existing state"))
+        }
+        429 => {
+            let raw_code = extract_raw_server_error_code_str(body);
+            if raw_code.as_deref() == Some("MERCHANT_CLAIM_RATE_LIMITED") {
+                return Ok(MerchantClaimSubmitWireOutcome {
+                    claim: None,
+                    error_code: Some("MERCHANT_CLAIM_RATE_LIMITED".to_string()),
+                });
+            }
+            Err(DomainError::new(
+                ErrorCode::RelayRateLimited,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("merchant shop verification claim rate-limited"))
+        }
+        400 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::ProfileMetadataInvalid),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("merchant shop verification claim rejected as invalid input")),
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("merchant claim NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("merchant shop verification claim denied by community RBAC policy")),
+        404 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::AdmissionInviteInvalid),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("referenced OpenStreetMap shop was not found on this community server")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("merchant claim submit endpoint returned unexpected HTTP status"),
+        ),
+    }
+}
+
+/// Maps HTTP status & validates `GET /api/v1/merchants/claims/me` response fail-closed (`ADR-0007` §10.3 #2).
+pub fn parse_my_merchant_claim_http_response(
+    status: u16,
+    body: &[u8],
+    trace_id: &str,
+) -> Result<MerchantClaimMeWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 => {
+            if body.is_empty() || body.len() > JSON_API_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("my merchant claim response empty or exceeded 16 KiB cap"));
+            }
+            let parsed: MerchantClaimMeWireResponse =
+                serde_json::from_slice(body).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("my merchant claim response failed strict schema validation")
+                })?;
+            if let Some(ref claim) = parsed.claim {
+                validate_merchant_verification_claim(claim, trace_id)?;
+            }
+            Ok(parsed)
+        }
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("my merchant claim NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("my merchant claim access denied")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("my merchant claim endpoint rate-limited")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("my merchant claim endpoint returned unexpected HTTP status"),
+        ),
+    }
+}
+
+/// Maps HTTP status & validates `DELETE /api/v1/merchants/claims/me` response fail-closed (`ADR-0007` §10.3 #2).
+pub fn parse_withdraw_merchant_claim_http_response(
+    status: u16,
+    body: &[u8],
+    trace_id: &str,
+) -> Result<MerchantClaimWithdrawWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 => {
+            if body.is_empty() || body.len() > JSON_API_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("withdraw merchant claim response empty or exceeded 16 KiB cap"));
+            }
+            let parsed: MerchantClaimWithdrawWireResponse =
+                serde_json::from_slice(body).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("withdraw merchant claim response failed strict schema validation")
+                })?;
+            validate_merchant_verification_claim(&parsed.claim, trace_id)?;
+            if parsed.claim.status != "withdrawn" {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("withdraw merchant claim response status must be 'withdrawn'"));
+            }
+            Ok(parsed)
+        }
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("withdraw merchant claim NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("withdraw merchant claim denied")),
+        404 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::AdmissionInviteInvalid),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("no pending merchant verification claim found to withdraw")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("withdraw merchant claim endpoint rate-limited")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("withdraw merchant claim endpoint returned unexpected HTTP status"),
+        ),
+    }
+}
+
+/// Maps HTTP status & strictly validates `GET /api/v1/admin/classroom/sign-requests/pending` (`ADR-0006` §13.3 #2).
+pub fn parse_pending_admin_sign_requests_http_response(
+    status: u16,
+    body: &[u8],
+    trace_id: &str,
+) -> Result<PendingAdminSignRequestsWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 => {
+            if body.is_empty() || body.len() > ADMIN_SIGN_REQUESTS_PENDING_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("pending admin sign requests response empty or exceeded 512 KiB cap"));
+            }
+            let parsed: PendingAdminSignRequestsWireResponse =
+                serde_json::from_slice(body).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("pending admin sign requests response failed strict schema validation")
+                })?;
+            if parsed.requests.len() > MAX_PENDING_ADMIN_SIGN_REQUESTS {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("pending admin sign requests exceeded 16-item ceiling"));
+            }
+            for req in &parsed.requests {
+                let has_protected = req.tags.iter().any(|t| t.len() == 1 && t[0] == "-");
+                let has_matching_d = req
+                    .tags
+                    .iter()
+                    .any(|t| t.len() >= 2 && t[0] == "d" && t[1] == req.d_slug);
+                if !is_valid_admin_sign_request_id(&req.req_id)
+                    || !matches!(req.kind, 30004 | 30023)
+                    || !is_valid_classroom_d_slug(&req.d_slug)
+                    || req.summary_label.trim().is_empty()
+                    || req.summary_label.chars().count() > 128
+                    || has_forbidden_control_or_bidi(&req.summary_label, false)
+                    || req.created_at_unix <= 0
+                    || req.expires_at_unix <= req.created_at_unix
+                    || !has_protected
+                    || !has_matching_d
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail(
+                        "pending admin sign request failed strict ADR-0006 §13.3 invariant validation",
+                    ));
+                }
+            }
+            Ok(parsed)
+        }
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("pending admin sign requests NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("pending admin sign requests denied by Classroom RBAC policy")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("pending admin sign requests rate-limited")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("pending admin sign requests endpoint returned unexpected HTTP status"),
+        ),
+    }
+}
+
+/// Maps HTTP status & strictly validates `POST /api/v1/admin/classroom/sign-requests/{req_id}/complete`
+/// (`ADR-0006` §13.3 #2).
+pub fn parse_complete_admin_sign_request_http_response(
+    status: u16,
+    body: &[u8],
+    expected_req_id: &str,
+    trace_id: &str,
+) -> Result<CompleteAdminSignRequestWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 | 201 => {
+            if body.is_empty() || body.len() > JSON_API_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("complete admin sign request response empty or exceeded 16 KiB cap"));
+            }
+            let parsed: CompleteAdminSignRequestWireResponse =
+                serde_json::from_slice(body).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("complete admin sign request response failed strict schema validation")
+                })?;
+            if parsed.req_id != expected_req_id
+                || parsed.status != "completed"
+                || !is_canonical_hex64(&parsed.event_id)
+                || !matches!(parsed.kind, 30004 | 30023)
+                || !is_valid_classroom_d_slug(&parsed.d_slug)
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail(
+                    "complete admin sign request returned mismatched req_id, status, event_id, kind, or d_slug",
+                ));
+            }
+            Ok(parsed)
+        }
+        400 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::ClassroomRawHtmlRejected),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("signed Classroom event rejected by server validator")),
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("complete admin sign request NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("complete admin sign request denied by Classroom RBAC or author isolation")),
+        404 | 409 | 410 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::AdmissionInviteInvalid),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin sign request was not found, already completed, or expired")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("complete admin sign request rate-limited")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("complete admin sign request endpoint returned unexpected HTTP status"),
+        ),
+    }
 }
 
 /// Pure-Rust SSRF-pinned HTTPS client for NIP-11, Admission Redeem, and Blossom (`ARCH-M2S2-001` §1.1–§1.3).
@@ -2895,6 +3644,371 @@ impl PinnedRelayHttpsClient {
         }
     }
 
+    /// Submits a member shop verification claim via `POST https://<relay_host>/api/v1/merchants/claims`
+    /// (`ADR-0007` §10.3 #2, SSRF-pinned post-DNS, `max_redirects = 0`, `<= 4 KiB` request body, `10 s` deadline).
+    pub async fn submit_merchant_claim(
+        &self,
+        relay_wss_url: &str,
+        request_json: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<MerchantClaimSubmitWireOutcome, DomainError> {
+        let (host, authorization_header, raw_x_nostr_auth) =
+            validate_merchant_claim_submit_args(relay_wss_url, request_json, nip98_auth_json, trace_id)?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (&host, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.submit_merchant_claim_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    request_json.as_bytes(),
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(MERCHANT_CLAIMS_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("merchant claim submit HTTPS request exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline SSRF / DNS-rebind tests
+    /// against `POST /api/v1/merchants/claims`.
+    pub async fn submit_merchant_claim_with_resolved_ips(
+        &self,
+        relay_wss_url: &str,
+        resolved_ips: &[IpAddr],
+        request_json: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<MerchantClaimSubmitWireOutcome, DomainError> {
+        let (host, authorization_header, raw_x_nostr_auth) =
+            validate_merchant_claim_submit_args(relay_wss_url, request_json, nip98_auth_json, trace_id)?;
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (pinned_addr, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                MERCHANT_CLAIMS_TIMEOUT,
+                self.submit_merchant_claim_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    request_json.as_bytes(),
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("merchant claim submit HTTPS request exceeded 10s deadline")
+            })?
+        }
+    }
+
+    /// Fetches the authenticated member's active or most recent shop verification claim via
+    /// `GET https://<relay_host>/api/v1/merchants/claims/me` (`ADR-0007` §10.3 #2).
+    pub async fn fetch_my_merchant_claim(
+        &self,
+        relay_wss_url: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<MerchantClaimMeWireResponse, DomainError> {
+        let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+        let (authorization_header, raw_x_nostr_auth) =
+            build_nip98_authorization_headers(nip98_auth_json, trace_id)?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (&host, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.fetch_my_merchant_claim_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(MERCHANT_CLAIMS_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("my merchant claim HTTPS fetch exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Withdraws the authenticated member's active pending shop verification claim via
+    /// `DELETE https://<relay_host>/api/v1/merchants/claims/me` (`ADR-0007` §10.3 #2).
+    pub async fn withdraw_my_merchant_claim(
+        &self,
+        relay_wss_url: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<MerchantClaimWithdrawWireResponse, DomainError> {
+        let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+        let (authorization_header, raw_x_nostr_auth) =
+            build_nip98_authorization_headers(nip98_auth_json, trace_id)?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (&host, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.withdraw_my_merchant_claim_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(MERCHANT_CLAIMS_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("withdraw merchant claim HTTPS request exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Fetches pending unexpired Classroom phone signing requests for the authenticated educator/admin
+    /// via `GET https://<relay_host>/api/v1/admin/classroom/sign-requests/pending` (`ADR-0006` §13.3 #2).
+    pub async fn fetch_pending_admin_sign_requests(
+        &self,
+        relay_wss_url: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<PendingAdminSignRequestsWireResponse, DomainError> {
+        let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+        let (authorization_header, raw_x_nostr_auth) =
+            build_nip98_authorization_headers(nip98_auth_json, trace_id)?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (&host, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.fetch_pending_admin_sign_requests_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(ADMIN_SIGN_REQUESTS_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("pending admin sign requests HTTPS fetch exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Completes a Classroom phone signing request by submitting the locally BIP-340-signed event to
+    /// `POST https://<relay_host>/api/v1/admin/classroom/sign-requests/{req_id}/complete` (`ADR-0006` §13.3 #2).
+    pub async fn complete_admin_sign_request(
+        &self,
+        relay_wss_url: &str,
+        req_id: &str,
+        signed_event_json: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<CompleteAdminSignRequestWireResponse, DomainError> {
+        let validated = validate_complete_admin_sign_request_args(
+            relay_wss_url,
+            req_id,
+            signed_event_json,
+            nip98_auth_json,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = validated;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let ValidatedCompleteSignArgs {
+                host,
+                clean_req_id,
+                request_body,
+                authorization_header,
+                raw_x_nostr_auth,
+            } = validated;
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.complete_admin_sign_request_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    clean_req_id,
+                    request_body.as_bytes(),
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(ADMIN_SIGN_REQUESTS_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("complete admin sign request HTTPS POST exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline SSRF / DNS-rebind tests
+    /// against `POST /api/v1/admin/classroom/sign-requests/{req_id}/complete`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_admin_sign_request_with_resolved_ips(
+        &self,
+        relay_wss_url: &str,
+        resolved_ips: &[IpAddr],
+        req_id: &str,
+        signed_event_json: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<CompleteAdminSignRequestWireResponse, DomainError> {
+        let ValidatedCompleteSignArgs {
+            host,
+            clean_req_id,
+            request_body,
+            authorization_header,
+            raw_x_nostr_auth,
+        } = validate_complete_admin_sign_request_args(
+            relay_wss_url,
+            req_id,
+            signed_event_json,
+            nip98_auth_json,
+            trace_id,
+        )?;
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (
+                pinned_addr,
+                clean_req_id,
+                &request_body,
+                &authorization_header,
+                raw_x_nostr_auth,
+            );
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                ADMIN_SIGN_REQUESTS_TIMEOUT,
+                self.complete_admin_sign_request_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    clean_req_id,
+                    request_body.as_bytes(),
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("complete admin sign request HTTPS POST exceeded 10s deadline")
+            })?
+        }
+    }
+
     #[cfg(feature = "live-relay-tls")]
     async fn connect_tls_pinned(
         &self,
@@ -3414,6 +4528,351 @@ impl PinnedRelayHttpsClient {
         }
         parse_admin_qr_approve_http_response(resp.status, &resp.body, trace_id)
     }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn submit_merchant_claim_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        body: &[u8],
+        authorization_header: &str,
+        raw_x_nostr_auth: Option<&str>,
+        trace_id: &str,
+    ) -> Result<MerchantClaimSubmitWireOutcome, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let origin_header = format!("https://{host}");
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(6);
+        headers.push(("Content-Type", "application/json"));
+        headers.push(("Accept", "application/json"));
+        headers.push(("Origin", &origin_header));
+        headers.push(("Sec-Fetch-Site", "same-origin"));
+        headers.push(("Authorization", authorization_header));
+        if let Some(raw_json) = raw_x_nostr_auth {
+            headers.push(("X-Nostr-Auth", raw_json));
+        }
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "POST",
+            host,
+            "/api/v1/merchants/claims",
+            &headers,
+            body,
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if matches!(resp.status, 200 | 201) {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("merchant claim submit 2xx Content-Type must be application/json"));
+            }
+        }
+        parse_submit_merchant_claim_http_response(resp.status, &resp.body, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn fetch_my_merchant_claim_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        authorization_header: &str,
+        raw_x_nostr_auth: Option<&str>,
+        trace_id: &str,
+    ) -> Result<MerchantClaimMeWireResponse, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let origin_header = format!("https://{host}");
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(5);
+        headers.push(("Accept", "application/json"));
+        headers.push(("Origin", &origin_header));
+        headers.push(("Sec-Fetch-Site", "same-origin"));
+        headers.push(("Authorization", authorization_header));
+        if let Some(raw_json) = raw_x_nostr_auth {
+            headers.push(("X-Nostr-Auth", raw_json));
+        }
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "GET",
+            host,
+            "/api/v1/merchants/claims/me",
+            &headers,
+            &[],
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if resp.status == 200 {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("my merchant claim 200 Content-Type must be application/json"));
+            }
+        }
+        parse_my_merchant_claim_http_response(resp.status, &resp.body, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn withdraw_my_merchant_claim_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        authorization_header: &str,
+        raw_x_nostr_auth: Option<&str>,
+        trace_id: &str,
+    ) -> Result<MerchantClaimWithdrawWireResponse, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let origin_header = format!("https://{host}");
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(5);
+        headers.push(("Accept", "application/json"));
+        headers.push(("Origin", &origin_header));
+        headers.push(("Sec-Fetch-Site", "same-origin"));
+        headers.push(("Authorization", authorization_header));
+        if let Some(raw_json) = raw_x_nostr_auth {
+            headers.push(("X-Nostr-Auth", raw_json));
+        }
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "DELETE",
+            host,
+            "/api/v1/merchants/claims/me",
+            &headers,
+            &[],
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if resp.status == 200 {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("withdraw merchant claim 200 Content-Type must be application/json"));
+            }
+        }
+        parse_withdraw_merchant_claim_http_response(resp.status, &resp.body, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn fetch_pending_admin_sign_requests_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        authorization_header: &str,
+        raw_x_nostr_auth: Option<&str>,
+        trace_id: &str,
+    ) -> Result<PendingAdminSignRequestsWireResponse, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let origin_header = format!("https://{host}");
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(5);
+        headers.push(("Accept", "application/json"));
+        headers.push(("Origin", &origin_header));
+        headers.push(("Sec-Fetch-Site", "same-origin"));
+        headers.push(("Authorization", authorization_header));
+        if let Some(raw_json) = raw_x_nostr_auth {
+            headers.push(("X-Nostr-Auth", raw_json));
+        }
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "GET",
+            host,
+            "/api/v1/admin/classroom/sign-requests/pending",
+            &headers,
+            &[],
+            ADMIN_SIGN_REQUESTS_PENDING_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if resp.status == 200 {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("pending admin sign requests 200 Content-Type must be application/json"));
+            }
+        }
+        parse_pending_admin_sign_requests_http_response(resp.status, &resp.body, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_admin_sign_request_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        req_id: &str,
+        body: &[u8],
+        authorization_header: &str,
+        raw_x_nostr_auth: Option<&str>,
+        trace_id: &str,
+    ) -> Result<CompleteAdminSignRequestWireResponse, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let origin_header = format!("https://{host}");
+        let path = format!("/api/v1/admin/classroom/sign-requests/{req_id}/complete");
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(6);
+        headers.push(("Content-Type", "application/json"));
+        headers.push(("Accept", "application/json"));
+        headers.push(("Origin", &origin_header));
+        headers.push(("Sec-Fetch-Site", "same-origin"));
+        headers.push(("Authorization", authorization_header));
+        if let Some(raw_json) = raw_x_nostr_auth {
+            headers.push(("X-Nostr-Auth", raw_json));
+        }
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "POST",
+            host,
+            &path,
+            &headers,
+            body,
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if matches!(resp.status, 200 | 201) {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("complete admin sign request 2xx Content-Type must be application/json"));
+            }
+        }
+        parse_complete_admin_sign_request_http_response(resp.status, &resp.body, req_id, trace_id)
+    }
+}
+
+fn validate_merchant_claim_submit_args<'a>(
+    relay_wss_url: &str,
+    request_json: &str,
+    nip98_auth_json: &'a str,
+    trace_id: &str,
+) -> Result<(String, String, Option<&'a str>), DomainError> {
+    let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+    let bytes = request_json.as_bytes();
+    if bytes.is_empty() || bytes.len() > MERCHANT_CLAIM_MAX_REQUEST_BYTES {
+        return Err(DomainError::new(
+            ErrorCode::ProfileMetadataInvalid,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("merchant claim request body must be within 1..=4096 bytes"));
+    }
+    let val: Value = serde_json::from_slice(bytes).map_err(|_| {
+        DomainError::new(ErrorCode::ProfileMetadataInvalid, MODULE_BOUNDARY, trace_id)
+            .with_detail("merchant claim request body must be valid JSON")
+    })?;
+    if !val.is_object() {
+        return Err(DomainError::new(
+            ErrorCode::ProfileMetadataInvalid,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("merchant claim request body must be a JSON object"));
+    }
+    let (auth_hdr, raw_opt) = build_nip98_authorization_headers(nip98_auth_json, trace_id)?;
+    Ok((host, auth_hdr, raw_opt))
+}
+
+struct ValidatedCompleteSignArgs<'a> {
+    host: String,
+    clean_req_id: &'a str,
+    request_body: Zeroizing<String>,
+    authorization_header: String,
+    raw_x_nostr_auth: Option<&'a str>,
+}
+
+fn validate_complete_admin_sign_request_args<'a>(
+    relay_wss_url: &str,
+    req_id: &'a str,
+    signed_event_json: &str,
+    nip98_auth_json: &'a str,
+    trace_id: &str,
+) -> Result<ValidatedCompleteSignArgs<'a>, DomainError> {
+    let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+    let clean_req_id = req_id.trim();
+    if !is_valid_admin_sign_request_id(clean_req_id) {
+        return Err(DomainError::new(
+            ErrorCode::AdmissionInviteMalformed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin sign request req_id must match srq_<24lowerhex>"));
+    }
+    let request_body = Zeroizing::new(build_complete_admin_sign_request_body(signed_event_json));
+    if request_body.is_empty() || request_body.len() > CLASSROOM_ADMIN_MAX_BODY_BYTES {
+        return Err(DomainError::new(
+            ErrorCode::ClassroomRawHtmlRejected,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("signed Classroom event payload exceeded 64 KiB cap"));
+    }
+    let val: Value = serde_json::from_str(&request_body).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ClassroomRawHtmlRejected,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("signed Classroom event payload must be valid JSON")
+    })?;
+    if !val.get("signed_event").is_some_and(Value::is_object) {
+        return Err(DomainError::new(
+            ErrorCode::ClassroomRawHtmlRejected,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("complete admin sign request payload must wrap signed_event object"));
+    }
+    let (authorization_header, raw_x_nostr_auth) =
+        build_nip98_authorization_headers(nip98_auth_json, trace_id)?;
+    Ok(ValidatedCompleteSignArgs {
+        host,
+        clean_req_id,
+        request_body,
+        authorization_header,
+        raw_x_nostr_auth,
+    })
 }
 
 fn validate_admin_qr_resolve_args<'a>(
@@ -6472,5 +7931,300 @@ mod tests {
             srv_task.abort();
             redir_task.abort();
         }
+
+        #[tokio::test]
+        async fn tls13_sprint_f_merchant_claim_and_classroom_sign_complete_send_exact_headers() {
+            let (roots, acc) = make_ephemeral_pki("relay.sprint-f.example", 0xA1, 0xA2);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let captured_srv = Arc::clone(&captured);
+            let pk = "e".repeat(64);
+            let ev_id = "f".repeat(64);
+            let claim_id = format!("mcl_{}", "a1".repeat(12));
+            let req_id = format!("srq_{}", "b2".repeat(12));
+            let claim_id_srv = claim_id.clone();
+            let req_id_srv = req_id.clone();
+            let pk_srv = pk.clone();
+            let ev_id_srv = ev_id.clone();
+
+            let srv_task = tokio::spawn(async move {
+                for idx in 0..2 {
+                    if let Ok((tcp, _)) = listener.accept().await {
+                        if let Ok(mut tls) = acc.accept(tcp).await {
+                            let mut buf = [0u8; 8192];
+                            let n = tls.read(&mut buf).await.unwrap_or(0);
+                            if let Ok(mut g) = captured_srv.lock() {
+                                g.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                            }
+                            let (status_line, body) = if idx == 0 {
+                                (
+                                    "HTTP/1.1 201 Created",
+                                    serde_json::json!({
+                                        "claim": {
+                                            "claim_id": claim_id_srv,
+                                            "claimant_pubkey": pk_srv,
+                                            "osm_node_id": 9001001,
+                                            "requested_shop_name": "Ruiru Roastery",
+                                            "requested_category": "cafe",
+                                            "requested_landmark": "Kimbo Stage",
+                                            "requested_lat_e5": -114980,
+                                            "requested_lon_e5": 3696480,
+                                            "steward_note": "Ask for Faith",
+                                            "status": "pending",
+                                            "reviewed_by_pubkey": null,
+                                            "review_reason": "",
+                                            "created_at_unix": 1798500000,
+                                            "updated_at_unix": 1798500000
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                            } else {
+                                (
+                                    "HTTP/1.1 200 OK",
+                                    serde_json::json!({
+                                        "req_id": req_id_srv,
+                                        "status": "completed",
+                                        "event_id": ev_id_srv,
+                                        "kind": 30004,
+                                        "d_slug": "community-tour"
+                                    })
+                                    .to_string(),
+                                )
+                            };
+                            let resp = format!(
+                                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = tls.write_all(resp.as_bytes()).await;
+                            let _ = tls.shutdown().await;
+                        }
+                    }
+                }
+            });
+
+            let client = PinnedRelayHttpsClient::with_root_store(roots).unwrap();
+            let raw_auth = r#"{"id":"1111","kind":27235,"tags":[["method","POST"]]}"#;
+            let (auth_hdr, raw_opt) = build_nip98_authorization_headers(raw_auth, "t-sf-h").unwrap();
+
+            let claim_body = build_merchant_claim_request_body(
+                Some(9001001),
+                Some("Ruiru Roastery"),
+                Some("cafe"),
+                Some("Kimbo Stage"),
+                Some("Ask for Faith"),
+            );
+            let claim_res = client
+                .submit_merchant_claim_pinned_addr(
+                    addr,
+                    "relay.sprint-f.example",
+                    claim_body.as_bytes(),
+                    &auth_hdr,
+                    raw_opt,
+                    "t-sf-claim",
+                )
+                .await
+                .unwrap();
+            assert_eq!(claim_res.error_code, None);
+            assert_eq!(claim_res.claim.as_ref().unwrap().claim_id, claim_id);
+            assert_eq!(claim_res.claim.as_ref().unwrap().osm_node_id, Some(9001001));
+
+            let complete_body = build_complete_admin_sign_request_body(
+                r#"{"id":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","kind":30004}"#,
+            );
+            let complete_res = client
+                .complete_admin_sign_request_pinned_addr(
+                    addr,
+                    "relay.sprint-f.example",
+                    &req_id,
+                    complete_body.as_bytes(),
+                    &auth_hdr,
+                    raw_opt,
+                    "t-sf-complete",
+                )
+                .await
+                .unwrap();
+            assert_eq!(complete_res.req_id, req_id);
+            assert_eq!(complete_res.status, "completed");
+            assert_eq!(complete_res.event_id, ev_id);
+
+            let reqs = captured.lock().unwrap().clone();
+            assert_eq!(reqs.len(), 2);
+            assert!(reqs[0].starts_with("POST /api/v1/merchants/claims HTTP/1.1\r\n"));
+            assert!(reqs[0].contains("Origin: https://relay.sprint-f.example\r\n"));
+            assert!(reqs[0].contains("Sec-Fetch-Site: same-origin\r\n"));
+            assert!(reqs[0].contains("Authorization: Nostr "));
+            assert!(reqs[0].contains("X-Nostr-Auth: "));
+
+            assert!(reqs[1].starts_with(&format!(
+                "POST /api/v1/admin/classroom/sign-requests/{req_id}/complete HTTP/1.1\r\n"
+            )));
+            assert!(reqs[1].contains("Origin: https://relay.sprint-f.example\r\n"));
+            assert!(reqs[1].contains("Sec-Fetch-Site: same-origin\r\n"));
+            assert!(reqs[1].contains("Authorization: Nostr "));
+
+            srv_task.abort();
+        }
+    }
+
+    #[test]
+    fn sprint_f_merchant_claims_and_sign_queue_parsers_fail_closed_and_redact_debug() {
+        let pk = "a".repeat(64);
+        let valid_claim_id = format!("mcl_{}", "12".repeat(12));
+        let valid_req_id = format!("srq_{}", "34".repeat(12));
+        let ev_id = "c".repeat(64);
+
+        let claim_json = serde_json::json!({
+            "claim": {
+                "claim_id": valid_claim_id,
+                "claimant_pubkey": pk,
+                "osm_node_id": 4242,
+                "requested_shop_name": "Kimbo Bakery",
+                "requested_category": "bakery",
+                "requested_landmark": "Main Market Street",
+                "requested_lat_e5": -114620,
+                "requested_lon_e5": 3696050,
+                "steward_note": "Ask for Faith at front desk",
+                "status": "pending",
+                "reviewed_by_pubkey": null,
+                "review_reason": "",
+                "created_at_unix": 1798500000,
+                "updated_at_unix": 1798500000
+            }
+        })
+        .to_string();
+
+        // 201 Created parses cleanly & Debug redacts steward_note + mcl_ claim_id + pubkey!
+        let ok = parse_submit_merchant_claim_http_response(201, claim_json.as_bytes(), "t-sf-1")
+            .unwrap();
+        let claim = ok.claim.unwrap();
+        assert_eq!(ok.error_code, None);
+        assert_eq!(claim.osm_node_id, Some(4242));
+        let dbg = format!("{claim:?}");
+        assert!(!dbg.contains("Ask for Faith"));
+        assert!(!dbg.contains(&valid_claim_id));
+        assert!(!dbg.contains(&pk));
+        assert!(dbg.contains("<REDACTED_STEWARD_NOTE>"));
+
+        // Unknown field rejected fail-closed (`#[serde(deny_unknown_fields)]`)
+        let bad_unknown = serde_json::json!({
+            "claim": {
+                "claim_id": valid_claim_id,
+                "claimant_pubkey": pk,
+                "osm_node_id": 4242,
+                "requested_shop_name": "Kimbo Bakery",
+                "requested_category": "bakery",
+                "requested_landmark": "Main Market Street",
+                "steward_note": "",
+                "status": "pending",
+                "review_reason": "",
+                "created_at_unix": 1798500000,
+                "updated_at_unix": 1798500000,
+                "extra_evil_field": true
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_submit_merchant_claim_http_response(201, bad_unknown.as_bytes(), "t-sf-unk")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // 409 / 429 Sprint F stable error codes surface verbatim!
+        for (status, code) in [
+            (409u16, "MERCHANT_SHOP_ALREADY_CLAIMED"),
+            (409u16, "MERCHANT_CLAIM_ALREADY_PENDING"),
+            (429u16, "MERCHANT_CLAIM_RATE_LIMITED"),
+        ] {
+            let err_body = serde_json::json!({ "error": code }).to_string();
+            let outcome =
+                parse_submit_merchant_claim_http_response(status, err_body.as_bytes(), "t-sf-err")
+                    .unwrap();
+            assert!(outcome.claim.is_none());
+            assert_eq!(outcome.error_code.as_deref(), Some(code));
+        }
+
+        // Redirects fail closed
+        assert_eq!(
+            parse_submit_merchant_claim_http_response(302, b"", "t-sf-302")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // Pending admin sign requests parser validates NIP-70 `-`, matching `d`, `srq_*`, and redacts Debug
+        let pending_json = serde_json::json!({
+            "requests": [{
+                "req_id": valid_req_id,
+                "kind": 30004,
+                "summary_label": "Community Tour",
+                "d_slug": "community-tour",
+                "tags": [["-"], ["d", "community-tour"], ["title", "Community Tour"], ["role", "tourist"]],
+                "content": "Welcome tour",
+                "created_at_unix": 1798500000,
+                "expires_at_unix": 1798500600
+            }]
+        })
+        .to_string();
+        let pending =
+            parse_pending_admin_sign_requests_http_response(200, pending_json.as_bytes(), "t-srq")
+                .unwrap();
+        assert_eq!(pending.requests.len(), 1);
+        let req_dbg = format!("{:?}", pending.requests[0]);
+        assert!(!req_dbg.contains(&valid_req_id));
+        assert!(!req_dbg.contains("Welcome tour"));
+
+        // Missing NIP-70 `-` tag MUST fail closed!
+        let bad_pending = serde_json::json!({
+            "requests": [{
+                "req_id": valid_req_id,
+                "kind": 30004,
+                "summary_label": "Community Tour",
+                "d_slug": "community-tour",
+                "tags": [["d", "community-tour"], ["role", "tourist"]],
+                "content": "Welcome tour",
+                "created_at_unix": 1798500000,
+                "expires_at_unix": 1798500600
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            parse_pending_admin_sign_requests_http_response(200, bad_pending.as_bytes(), "t-srq-no-nip70")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // Complete admin sign request verifies exact req_id, status="completed", event_id
+        let complete_json = serde_json::json!({
+            "req_id": valid_req_id,
+            "status": "completed",
+            "event_id": ev_id,
+            "kind": 30004,
+            "d_slug": "community-tour"
+        })
+        .to_string();
+        let completed = parse_complete_admin_sign_request_http_response(
+            200,
+            complete_json.as_bytes(),
+            &valid_req_id,
+            "t-srq-ok",
+        )
+        .unwrap();
+        assert_eq!(completed.event_id, ev_id);
+        assert_eq!(
+            parse_complete_admin_sign_request_http_response(
+                200,
+                complete_json.as_bytes(),
+                &format!("srq_{}", "99".repeat(12)),
+                "t-srq-mismatch",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
     }
 }

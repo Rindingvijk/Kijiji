@@ -21,12 +21,15 @@ pub use workshop_settings::{
     WorkshopStewardDto, WorkshopToolDto,
 };
 pub use network::{
-    AdminQrApproveWireResponse, AdminQrResolveWireResponse, FetchBlossomImageResponseDto,
-    FlushOutboxResponseDto, HandlePutWireResponse, JoinCommunityLiveResponseDto,
-    LiveNetworkTransport, MapBoundingBoxWire, MapMerchantPinWire, MapMerchantSourceWire,
-    MapMerchantsWireResponse, MemberSelfProfileWireResult, Nip11PreviewResponseDto,
-    PublicBtcFiatRateQuote, RedactedInviteCode, SyncActiveCommunityResponseDto, SyncConnectivity,
-    SyncStatusDto, UploadBlossomImageResponseDto,
+    AdminQrApproveWireResponse, AdminQrResolveWireResponse, CompleteAdminSignRequestWireResponse,
+    FetchBlossomImageResponseDto, FlushOutboxResponseDto, HandlePutWireResponse,
+    JoinCommunityLiveResponseDto, LiveNetworkTransport, MapBoundingBoxWire, MapMerchantPinWire,
+    MapMerchantSourceWire, MapMerchantsWireResponse, MemberSelfProfileWireResult,
+    MerchantClaimMeWireResponse, MerchantClaimSubmitWireOutcome,
+    MerchantClaimWithdrawWireResponse, MerchantVerificationClaimWire, Nip11PreviewResponseDto,
+    PendingAdminSignRequestWire, PendingAdminSignRequestsWireResponse, PublicBtcFiatRateQuote,
+    RedactedInviteCode, SyncActiveCommunityResponseDto, SyncConnectivity, SyncStatusDto,
+    UploadBlossomImageResponseDto,
 };
 use adapter_admission::AdmissionAdapter;
 use adapter_blossom_security::strip_image_metadata_strict;
@@ -1172,6 +1175,39 @@ pub enum RuntimeCommand {
         challenge_id: String,
         sas_code: String,
     },
+    /// Submits a member shop verification claim via `POST /api/v1/merchants/claims`
+    /// (`ADR-0007` §10.3, `0` new C-ABI exports!). Rejects `Tourist` fail-closed before network,
+    /// zeroizes `steward_note` after dispatch, and redacts `steward_note` in `Debug`.
+    SubmitMerchantClaim {
+        #[serde(default)]
+        osm_node_id: Option<i64>,
+        #[serde(default)]
+        shop_name: String,
+        #[serde(default)]
+        shop_category: Option<String>,
+        #[serde(default)]
+        landmark_label: String,
+        #[serde(default)]
+        steward_note: Option<String>,
+    },
+    /// Loads the caller's active or most recent shop verification claim via
+    /// `GET /api/v1/merchants/claims/me` (`ADR-0007` §10.3, `0` new C-ABI exports!).
+    LoadMyMerchantClaim,
+    /// Withdraws the caller's active pending shop verification claim via
+    /// `DELETE /api/v1/merchants/claims/me` (`ADR-0007` §10.3, `0` new C-ABI exports!).
+    WithdrawMyMerchantClaim,
+    /// Loads pending Classroom phone signing requests belonging strictly to the caller via
+    /// `GET /api/v1/admin/classroom/sign-requests/pending` (`ADR-0006` §13.3, `0` new C-ABI exports!).
+    LoadPendingAdminSignRequests,
+    /// Validates, locally BIP-340 signs (zero key leaves device!), and submits a pending Classroom
+    /// event to `POST /api/v1/admin/classroom/sign-requests/{req_id}/complete`
+    /// (`ADR-0006` §13.3, `0` new C-ABI exports!).
+    ApproveAndSignAdminRequest {
+        req_id: String,
+        kind: u16,
+        tags: Vec<Vec<String>>,
+        content: String,
+    },
     LockAndWipeSession,
 }
 
@@ -1774,6 +1810,30 @@ impl fmt::Debug for RuntimeCommand {
                 .debug_struct("ApproveAdminQrLogin")
                 .field("challenge_id", &"<REDACTED_CHALLENGE_ID>")
                 .field("sas_code", &"<REDACTED_SAS_CODE>")
+                .finish(),
+            Self::SubmitMerchantClaim {
+                osm_node_id,
+                shop_category,
+                steward_note,
+                ..
+            } => f
+                .debug_struct("SubmitMerchantClaim")
+                .field("osm_node_id", osm_node_id)
+                .field("shop_name", &"<REDACTED_SHOP_NAME>")
+                .field("has_shop_category", &shop_category.is_some())
+                .field("landmark_label", &"<REDACTED_LANDMARK>")
+                .field("steward_note", &"<REDACTED_STEWARD_NOTE>")
+                .field("has_steward_note", &steward_note.is_some())
+                .finish(),
+            Self::LoadMyMerchantClaim => f.write_str("LoadMyMerchantClaim"),
+            Self::WithdrawMyMerchantClaim => f.write_str("WithdrawMyMerchantClaim"),
+            Self::LoadPendingAdminSignRequests => f.write_str("LoadPendingAdminSignRequests"),
+            Self::ApproveAndSignAdminRequest { kind, tags, .. } => f
+                .debug_struct("ApproveAndSignAdminRequest")
+                .field("req_id", &"<REDACTED_SIGN_REQ_ID>")
+                .field("kind", kind)
+                .field("tags_len", &tags.len())
+                .field("content", &"<REDACTED_CONTENT>")
                 .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
@@ -8056,6 +8116,49 @@ impl AppRuntime {
                     self.approve_admin_qr_login_inner(&challenge_id, &sas_code, trace_id);
                 challenge_id.zeroize();
                 sas_code.zeroize();
+                outcome
+            }
+            RuntimeCommand::SubmitMerchantClaim {
+                osm_node_id,
+                mut shop_name,
+                mut shop_category,
+                mut landmark_label,
+                mut steward_note,
+            } => {
+                let outcome = self.submit_merchant_claim_inner(
+                    osm_node_id,
+                    &shop_name,
+                    shop_category.as_deref(),
+                    &landmark_label,
+                    steward_note.as_deref(),
+                    trace_id,
+                );
+                shop_name.zeroize();
+                if let Some(ref mut cat) = shop_category {
+                    cat.zeroize();
+                }
+                landmark_label.zeroize();
+                if let Some(ref mut note) = steward_note {
+                    note.zeroize();
+                }
+                outcome
+            }
+            RuntimeCommand::LoadMyMerchantClaim => self.load_my_merchant_claim_inner(trace_id),
+            RuntimeCommand::WithdrawMyMerchantClaim => {
+                self.withdraw_my_merchant_claim_inner(trace_id)
+            }
+            RuntimeCommand::LoadPendingAdminSignRequests => {
+                self.load_pending_admin_sign_requests_inner(trace_id)
+            }
+            RuntimeCommand::ApproveAndSignAdminRequest {
+                mut req_id,
+                kind,
+                tags,
+                content,
+            } => {
+                let outcome =
+                    self.approve_and_sign_admin_request_inner(&req_id, kind, tags, content, trace_id);
+                req_id.zeroize();
                 outcome
             }
             RuntimeCommand::LockAndWipeSession => {

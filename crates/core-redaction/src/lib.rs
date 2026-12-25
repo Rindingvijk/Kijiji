@@ -251,6 +251,7 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "profile_about",
             "picture_url",
             "banner_url",
+            "steward_note",
         ],
     ) {
         return Some(RedactionClass::MemberPersonalPii);
@@ -430,6 +431,8 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_hex_prefixed_token(&lower, "adm_", 16)
         || contains_hex_prefixed_token(&lower, "qps_", 16)
         || contains_hex_prefixed_token(&lower, "qch_", 16)
+        || contains_hex_prefixed_token(&lower, "mcl_", 24)
+        || contains_hex_prefixed_token(&lower, "srq_", 24)
     {
         push_unique(&mut matched, RedactionClass::InviteOrPosPairingCode);
         non_uri_match = true;
@@ -496,10 +499,11 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         non_uri_match = true;
     }
 
-    // Class 14: Email addresses, international phone numbers, or NIP-05 lookup query strings (`SEC-P4S5-06`)
+    // Class 14: Email addresses, international phone numbers, NIP-05 lookup query strings, or private merchant steward_note (`SEC-P4S5-06`, `ADR-0007` §10.4)
     if contains_email(scan_target)
         || contains_phone_number(scan_target)
         || lower.contains("/.well-known/nostr.json?name=")
+        || contains_key_value_marker(&lower, "steward_note")
     {
         push_unique(&mut matched, RedactionClass::MemberPersonalPii);
         non_uri_match = true;
@@ -1549,5 +1553,85 @@ mod tests {
                 .contains(&RedactionClass::InviteOrPosPairingCode));
             assert_eq!(out.scrubbed, REDACTED_TOKEN);
         }
+    }
+
+    #[test]
+    fn sprint_f_steward_note_mcl_srq_two_stage_r33_redaction_parity() {
+        // 1. Stage-1 key classification + RedactionGate halt on `steward_note`
+        for key in ["steward_note", "STEWARD_NOTE", "claim.steward_note"] {
+            assert_eq!(
+                classify_forbidden_key(key),
+                Some(RedactionClass::MemberPersonalPii),
+                "expected MemberPersonalPii for {key}"
+            );
+            let gate = RedactionGate::new();
+            let err = gate
+                .emit(sample_record(key, "Ask for Maria behind the red kiosk"))
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+            assert!(gate.assert_zero_deny_list_leaks().is_ok());
+        }
+
+        // 2. Stage-1 free-text & JSON scrubbing for `steward_note`
+        for sample in [
+            "steward_note=Ask for Maria on Tuesday",
+            "STEWARD_NOTE: private shop ownership hint",
+            r#"{"steward_note":"Shop next to blue gate"}"#,
+            r#"{"steward_note": "Call after 14:00"}"#,
+        ] {
+            let out = scrub_text_value(sample);
+            assert!(out.had_leak(), "expected leak for {sample}");
+            assert!(out
+                .matched_classes
+                .contains(&RedactionClass::MemberPersonalPii));
+            assert_eq!(out.scrubbed, REDACTED_TOKEN);
+        }
+
+        // 3. Stage-1 Class 7 scrubbing for `mcl_<24hex>` and `srq_<24hex>`
+        for token_sample in [
+            "mcl_0123456789abcdef01234567",
+            "claim_id=MCL_FEDCBA9876543210FEDCBA98",
+            "srq_0123456789abcdef01234567",
+            r#"{"req_id":"srq_abcdef0123456789abcdef01"}"#,
+        ] {
+            let out = scrub_text_value(token_sample);
+            assert!(out.had_leak(), "expected Class 7 leak for {token_sample}");
+            assert!(out
+                .matched_classes
+                .contains(&RedactionClass::InviteOrPosPairingCode));
+            assert_eq!(out.scrubbed, REDACTED_TOKEN);
+        }
+
+        // Benign non-matching strings must not false-positive
+        for benign in [
+            "claim_status=pending",
+            "sign_queue_depth=3",
+            "mcl_short",
+            "srq_short",
+        ] {
+            let out = scrub_text_value(benign);
+            assert!(!out.had_leak(), "unexpected false positive on {benign:?}");
+            assert_eq!(out.scrubbed, benign);
+        }
+
+        // 4. Stage-2 `infra/compose/otel-collector.yaml` parity verification (zero runtime FS I/O per DAG-01)
+        let otel_yaml = include_str!("../../../infra/compose/otel-collector.yaml");
+        assert!(
+            otel_yaml.contains("|steward_note|"),
+            "Stage-2 otel-collector.yaml delete_matching_keys must drop steward_note"
+        );
+        assert!(
+            otel_yaml.contains("steward_note\\\\s*\\\"?\\\\s*[:=]"),
+            "Stage-2 otel-collector.yaml must scrub inline/JSON steward_note values"
+        );
+        assert!(
+            otel_yaml.contains("mcl_[0-9a-f]{24}"),
+            "Stage-2 otel-collector.yaml must scrub mcl_<24hex> claim IDs"
+        );
+        assert!(
+            otel_yaml.contains("srq_[0-9a-f]{24}"),
+            "Stage-2 otel-collector.yaml must scrub srq_<24hex> sign request IDs"
+        );
     }
 }

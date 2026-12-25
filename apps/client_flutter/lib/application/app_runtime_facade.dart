@@ -2111,6 +2111,55 @@ abstract class AppRuntimeFacade {
     required String challengeId,
     required String sasCode,
   });
+
+  /// True when the active community member is eligible to submit a shop verification claim
+  /// (`ADR-0007` §10.3, `SEC-SF-02`): non-`Tourist`, non-delegated shop staff (`shop_manager` /
+  /// `cashier_pos`), and does not already own a verified community shop.
+  bool get canClaimMerchantShop {
+    final Set<String> roles = loadActiveMemberRoles()
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    if (roles.isEmpty) return false;
+    if (roles.every((String r) => r == 'tourist')) return false;
+    final bool barredRole = roles.any(
+      (String r) =>
+          r == 'verified_merchant' ||
+          r == 'merchant_owner' ||
+          r == 'shop_manager' ||
+          r == 'cashier_pos',
+    );
+    return !barredRole;
+  }
+
+  /// True when the active community member is eligible to sign & publish Module 3 Classroom
+  /// courses/lessons (`ADR-0006` §13.1): strictly `Owner | BoardAdmin | Educator` (`Moderator` denied).
+  bool get canSignClassroomAdminRequests {
+    final Set<String> roles = loadActiveMemberRoles()
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    return roles.contains('owner') ||
+        roles.contains('board_admin') ||
+        roles.contains('educator');
+  }
+
+  /// ADR-0007 §10.3 — Anti-Hijack Member Shop Verification Claims.
+  Future<MerchantClaimSubmitResult> submitMerchantClaim({
+    int? osmNodeId,
+    required String shopName,
+    String? shopCategory,
+    required String landmarkLabel,
+    String? stewardNote,
+  });
+  Future<MerchantVerificationClaimModel?> loadMyMerchantClaim();
+  Future<MerchantClaimSubmitResult> withdrawMyMerchantClaim();
+
+  /// ADR-0006 §13.3 — Zero-Custody Phone Signing Queue for Classroom (`Owner | BoardAdmin | Educator`).
+  Future<List<PendingAdminSignRequestModel>> loadPendingAdminSignRequests();
+  Future<AdminSignCompleteResult> approveAndSignAdminRequest(
+    PendingAdminSignRequestModel request,
+  );
   SettingsPreferencesModel loadSettingsPreferences();
   SettingsPreferencesModel updateSettingsPreferences({
     bool? notificationsEnabled,
@@ -2375,6 +2424,9 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     List<ClassroomCourseModel>? initialCourses,
     List<ClassroomCertificateModel>? initialCertificates,
     bool touristCanPostGeneral = false,
+    MerchantVerificationClaimModel? initialMerchantClaim,
+    List<PendingAdminSignRequestModel>? initialPendingAdminSignRequests,
+    Set<int>? alreadyClaimedOsmNodeIds,
   })  : _isLiveCommunityMode = isLiveCommunityMode,
         _platformLnurlDomain = platformLnurlDomain,
         _hasShopVault = hasShopVault ?? isMerchantOrStaff,
@@ -2397,6 +2449,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         _settingsPreferences =
             initialSettingsPreferences ?? SettingsPreferencesModel.defaults,
         _touristCanPostGeneral = touristCanPostGeneral,
+        _myMerchantClaim = initialMerchantClaim,
+        _pendingAdminSignRequests = List<PendingAdminSignRequestModel>.of(
+          initialPendingAdminSignRequests ??
+              const <PendingAdminSignRequestModel>[],
+        ),
+        _claimedOsmNodeIds = Set<int>.of(
+          alreadyClaimedOsmNodeIds ?? const <int>{},
+        ),
         _activeMemberRoles = List<String>.of(
           activeMemberRoles ??
               (isMerchantOrStaff
@@ -2728,6 +2788,11 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final List<MarketProductItem> _products;
   final List<String> _activeMemberRoles;
   bool _touristCanPostGeneral;
+  MerchantVerificationClaimModel? _myMerchantClaim;
+  final List<int> _merchantClaimSubmissionTimestamps = <int>[];
+  final Set<int> _claimedOsmNodeIds;
+  final List<PendingAdminSignRequestModel> _pendingAdminSignRequests;
+  int _merchantClaimCounter = 1;
   final Map<String, List<TownsquareReplyItem>> _townsquareReplies =
       <String, List<TownsquareReplyItem>>{};
   final Set<String> _savedTownsquarePostIds = <String>{};
@@ -7941,6 +8006,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         verified: false,
         verifiedByCommunity: false,
         source: 'osm_external',
+        osmNodeId: 9001001,
         lat: -1.1498,
         lon: 36.9648,
         hasPublicMapPin: true,
@@ -12326,6 +12392,8 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     );
   }
 
+  static String scrubDiagnosticsR33(String raw) => _scrubDiagnosticsR33(raw);
+
   static String _scrubDiagnosticsR33(String raw) {
     return raw
         .replaceAll(
@@ -12342,10 +12410,24 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         )
         .replaceAll(
           RegExp(
-            r'\b(?:pqr|pop|adm|inv|pos|qch|qps)_[0-9a-zA-Z_\-]{4,}\b',
+            r'\b(?:pqr|pop|adm|inv|pos|qch|qps|mcl|srq)_[0-9a-zA-Z_\-]{4,}\b',
             caseSensitive: false,
           ),
           '<REDACTED_R3_3>',
+        )
+        .replaceAll(
+          RegExp(
+            r'"steward_note"\s*:\s*"(?:[^"\\]|\\.)*"',
+            caseSensitive: false,
+          ),
+          '"steward_note":"<REDACTED_R3_3>"',
+        )
+        .replaceAll(
+          RegExp(
+            r'\bsteward_note\s*[:=]\s*[^\r\n,;}]+',
+            caseSensitive: false,
+          ),
+          'steward_note=<REDACTED_R3_3>',
         )
         .replaceAll(
           RegExp(r'[0-9a-fA-F]{64,}'),
@@ -12355,6 +12437,371 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
           RegExp(r'[^\s@]+@[^\s@]+\.[^\s@]+'),
           '<REDACTED_R3_3>',
         );
+  }
+
+  @override
+  bool get canClaimMerchantShop {
+    final Set<String> roles = _activeMemberRoles
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    if (roles.isEmpty) return false;
+    if (roles.every((String r) => r == 'tourist')) return false;
+    return !roles.any(
+      (String r) =>
+          r == 'verified_merchant' ||
+          r == 'merchant_owner' ||
+          r == 'shop_manager' ||
+          r == 'cashier_pos',
+    );
+  }
+
+  @override
+  bool get canSignClassroomAdminRequests {
+    final Set<String> roles = _activeMemberRoles
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    return roles.contains('owner') ||
+        roles.contains('board_admin') ||
+        roles.contains('educator');
+  }
+
+  static final RegExp _fakeRawHtmlPattern = RegExp(
+    r'<\s*/?\s*(?:script|svg|iframe|object|embed|img|style|form|html|body|a\b)|javascript:|vbscript:|data:text/html|\bon[a-z]+\s*=',
+    caseSensitive: false,
+  );
+  static final RegExp _fakeGpsPattern = RegExp(
+    r'(?:^|[^0-9])-?\d{1,2}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}',
+  );
+
+  bool get _isClaimDeniedRole {
+    final Set<String> roles = _activeMemberRoles
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    if (roles.isEmpty || roles.every((String r) => r == 'tourist')) {
+      return true;
+    }
+    return roles.any((String r) => r == 'shop_manager' || r == 'cashier_pos');
+  }
+
+  bool get _isAlreadyVerifiedMerchantRole {
+    return _activeMemberRoles.any((String r) {
+      final String n = r.trim().toLowerCase();
+      return n == 'verified_merchant' || n == 'merchant_owner';
+    });
+  }
+
+  @override
+  Future<MerchantClaimSubmitResult> submitMerchantClaim({
+    int? osmNodeId,
+    required String shopName,
+    String? shopCategory,
+    required String landmarkLabel,
+    String? stewardNote,
+  }) async {
+    final String traceId = _nextTrace('merchant-claim-submit');
+    if (_isClaimDeniedRole) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Community membership is required to request shop verification.',
+        traceId: traceId,
+      );
+    }
+    if (_isAlreadyVerifiedMerchantRole) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'MERCHANT_SHOP_ALREADY_CLAIMED',
+        message: 'You already own a verified community shop.',
+        traceId: traceId,
+      );
+    }
+    if (_myMerchantClaim != null && _myMerchantClaim!.isPending) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'MERCHANT_CLAIM_ALREADY_PENDING',
+        message:
+            'You already have a shop verification request waiting for steward review.',
+        traceId: traceId,
+      );
+    }
+    final int windowStart = nowUnix - (30 * 86400);
+    final int recentCount = _merchantClaimSubmissionTimestamps
+        .where((int ts) => ts >= windowStart)
+        .length;
+    if (recentCount >= 3) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'MERCHANT_CLAIM_RATE_LIMITED',
+        message:
+            'You have reached the 30-day limit for shop verification requests. Please try again later.',
+        traceId: traceId,
+      );
+    }
+    if (osmNodeId != null) {
+      if (osmNodeId <= 0) {
+        return MerchantClaimSubmitResult(
+          success: false,
+          errorCode: 'PROFILE_METADATA_INVALID',
+          message: 'Invalid OpenStreetMap shop reference.',
+          traceId: traceId,
+        );
+      }
+      if (_claimedOsmNodeIds.contains(osmNodeId)) {
+        return MerchantClaimSubmitResult(
+          success: false,
+          errorCode: 'MERCHANT_SHOP_ALREADY_CLAIMED',
+          message:
+              'This OpenStreetMap shop is already verified to an active Kijiji merchant.',
+          traceId: traceId,
+        );
+      }
+    }
+    final String cleanName = shopName.trim();
+    final String cleanCat = (shopCategory ?? '').trim().isEmpty
+        ? 'merchant'
+        : shopCategory!.trim();
+    final String cleanLandmark = landmarkLabel.trim();
+    final String cleanNote = (stewardNote ?? '').trim();
+    if (cleanName.isEmpty || cleanName.length > 64) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'PROFILE_METADATA_INVALID',
+        message: 'Enter a shop name (1–64 characters).',
+        traceId: traceId,
+      );
+    }
+    if (cleanLandmark.isEmpty || cleanLandmark.length > 96) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'PROFILE_METADATA_INVALID',
+        message: 'Enter a public street or landmark description (1–96 characters).',
+        traceId: traceId,
+      );
+    }
+    if (cleanNote.length > 280) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'PROFILE_METADATA_INVALID',
+        message: 'Steward note must be 280 characters or fewer.',
+        traceId: traceId,
+      );
+    }
+    if (_fakeRawHtmlPattern.hasMatch(cleanName) ||
+        _fakeRawHtmlPattern.hasMatch(cleanCat) ||
+        _fakeRawHtmlPattern.hasMatch(cleanLandmark) ||
+        _fakeRawHtmlPattern.hasMatch(cleanNote)) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'CLASSROOM_RAW_HTML_REJECTED',
+        message: 'Plain text only — HTML or script tags are not permitted.',
+        traceId: traceId,
+      );
+    }
+    if (_fakeGpsPattern.hasMatch(cleanName) ||
+        _fakeGpsPattern.hasMatch(cleanLandmark) ||
+        _fakeGpsPattern.hasMatch(cleanNote)) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'ZERO_GPS_VIOLATION',
+        message: 'Do not include raw GPS coordinates; use a public street or landmark.',
+        traceId: traceId,
+      );
+    }
+    final String claimHex =
+        (_merchantClaimCounter++).toRadixString(16).padLeft(24, '0');
+    final MerchantVerificationClaimModel created =
+        MerchantVerificationClaimModel(
+      claimId: 'mcl_$claimHex',
+      claimantPubkey: _personalProfile.pubkey,
+      osmNodeId: osmNodeId,
+      requestedShopName: cleanName,
+      requestedCategory: cleanCat,
+      requestedLandmark: cleanLandmark,
+      stewardNote: cleanNote,
+      status: 'pending',
+      createdAtUnix: nowUnix,
+      updatedAtUnix: nowUnix,
+    );
+    _myMerchantClaim = created;
+    _merchantClaimSubmissionTimestamps.add(nowUnix);
+    return MerchantClaimSubmitResult(
+      success: true,
+      claim: created,
+      message:
+          'Verification request submitted. A community steward will confirm your ownership in person.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  Future<MerchantVerificationClaimModel?> loadMyMerchantClaim() async {
+    if (_isClaimDeniedRole) {
+      return null;
+    }
+    return _myMerchantClaim;
+  }
+
+  @override
+  Future<MerchantClaimSubmitResult> withdrawMyMerchantClaim() async {
+    final String traceId = _nextTrace('merchant-claim-withdraw');
+    if (_isClaimDeniedRole) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Community membership is required.',
+        traceId: traceId,
+      );
+    }
+    final MerchantVerificationClaimModel? current = _myMerchantClaim;
+    if (current == null || !current.isPending) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'ADMISSION_INVITE_INVALID',
+        message: 'No pending verification request to withdraw.',
+        traceId: traceId,
+      );
+    }
+    final MerchantVerificationClaimModel withdrawn =
+        MerchantVerificationClaimModel(
+      claimId: current.claimId,
+      claimantPubkey: current.claimantPubkey,
+      osmNodeId: current.osmNodeId,
+      requestedShopName: current.requestedShopName,
+      requestedCategory: current.requestedCategory,
+      requestedLandmark: current.requestedLandmark,
+      requestedLatE5: current.requestedLatE5,
+      requestedLonE5: current.requestedLonE5,
+      stewardNote: current.stewardNote,
+      status: 'withdrawn',
+      reviewedByPubkey: current.reviewedByPubkey,
+      reviewReason: current.reviewReason,
+      createdAtUnix: current.createdAtUnix,
+      updatedAtUnix: nowUnix,
+    );
+    _myMerchantClaim = withdrawn;
+    return MerchantClaimSubmitResult(
+      success: true,
+      claim: withdrawn,
+      message: 'Your shop verification request has been withdrawn.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  Future<List<PendingAdminSignRequestModel>> loadPendingAdminSignRequests() async {
+    if (!canSignClassroomAdminRequests) {
+      return const <PendingAdminSignRequestModel>[];
+    }
+    return List<PendingAdminSignRequestModel>.unmodifiable(
+      _pendingAdminSignRequests,
+    );
+  }
+
+  @override
+  Future<AdminSignCompleteResult> approveAndSignAdminRequest(
+    PendingAdminSignRequestModel request,
+  ) async {
+    final String traceId = _nextTrace('admin-sign-complete');
+    if (!canSignClassroomAdminRequests) {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message:
+            'Only community owners, board admins, or educators can sign Classroom items.',
+        traceId: traceId,
+      );
+    }
+    if (!RegExp(r'^srq_[0-9a-f]{24}$').hasMatch(request.reqId)) {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: 'ADMISSION_INVITE_MALFORMED',
+        message: 'Invalid signing request identifier.',
+        traceId: traceId,
+      );
+    }
+    final bool hasProtected = request.tags.any(
+      (List<String> t) => t.length == 1 && t[0] == '-',
+    );
+    if (!hasProtected || (request.kind != 30004 && request.kind != 30023)) {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+        message: 'Signing request failed Classroom protected scope checks.',
+        traceId: traceId,
+      );
+    }
+    if (_fakeRawHtmlPattern.hasMatch(request.content) ||
+        _fakeRawHtmlPattern.hasMatch(request.summaryLabel)) {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: 'CLASSROOM_RAW_HTML_REJECTED',
+        message: 'Raw HTML or script content is blocked in Classroom.',
+        traceId: traceId,
+      );
+    }
+
+    _pendingAdminSignRequests.removeWhere(
+      (PendingAdminSignRequestModel r) => r.reqId == request.reqId,
+    );
+
+    // Project newly signed kind:30004 course straight into local Classroom catalog!
+    if (request.kind == 30004) {
+      String title = request.summaryLabel;
+      String description = request.content.trim();
+      for (final List<String> t in request.tags) {
+        if (t.length >= 2 && t[0] == 'title' && t[1].trim().isNotEmpty) {
+          title = t[1].trim();
+        } else if (t.length >= 2 &&
+            t[0] == 'description' &&
+            t[1].trim().isNotEmpty) {
+          description = t[1].trim();
+        }
+      }
+      final List<String> allowedRoles = request.rawRoleTags.isNotEmpty
+          ? request.rawRoleTags
+          : const <String>['neighbor'];
+      final ClassroomCourseModel publishedCourse = ClassroomCourseModel(
+        id: request.dSlug,
+        title: title,
+        description: description.isEmpty
+            ? 'Community Classroom course signed on device.'
+            : description,
+        allowedRoles: allowedRoles,
+        originCommunity: communityShortName,
+        educatorPubkeys: <String>[_personalProfile.pubkey],
+        lessons: <ClassroomLessonModel>[
+          ClassroomLessonModel(
+            id: '${request.dSlug}_intro',
+            courseId: request.dSlug,
+            title: title,
+            summary: description.isEmpty ? title : description,
+            durationLabel: '5 min',
+            formatLabel: 'Guide',
+            markdownBody: description.isEmpty ? title : description,
+          ),
+        ],
+      );
+      _classroomCourses.removeWhere(
+        (ClassroomCourseModel c) => c.id == publishedCourse.id,
+      );
+      _classroomCourses.insert(0, publishedCourse);
+    }
+
+    final String syntheticEventId =
+        '${request.reqId.substring(4)}${'0' * 40}';
+    return AdminSignCompleteResult(
+      success: true,
+      reqId: request.reqId,
+      status: 'completed',
+      eventId: syntheticEventId,
+      kind: request.kind,
+      dSlug: request.dSlug,
+      message: 'Signed & published to Classroom!',
+      traceId: traceId,
+    );
   }
 
   @override

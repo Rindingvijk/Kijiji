@@ -20,14 +20,14 @@
 //!   `#[serde(alias = "btcmap_regional")]`), and **strict drop** of out-of-bbox records.
 
 use crate::{
-    db::{BindParam, RelayDbPool},
+    db::{BindParam, RelayDbPool, RelayRow},
     map_tiles::{
         MapBoundingBox, MapBoundingBoxDto, DEFAULT_OSM_OVERPASS_URL, MAP_LAT_E5_MAX,
         MAP_LAT_E5_MIN, MAP_LON_E5_MAX, MAP_LON_E5_MIN,
     },
     ws_transport::{
-        authenticate_nip98_for_map_reader, authenticate_nip98_for_origin_pub,
-        record_nip98_auth_err_pub, RelayAppState,
+        authenticate_nip98_for_map_reader, authenticate_nip98_for_merchant_claim_member_pub,
+        authenticate_nip98_for_origin_pub, record_nip98_auth_err_pub, RelayAppState,
     },
 };
 use axum::{
@@ -61,6 +61,12 @@ use tokio::net::TcpStream;
 
 /// Maximum request body size for `PUT /api/v1/merchants/me/storefront` (`4 KiB`).
 pub const MAP_STOREFRONT_MAX_BODY_BYTES: usize = 4 * 1024;
+/// Maximum request body size for `POST /api/v1/merchants/claims` (`4 KiB`, `ADR-0007` §10.3).
+pub const MERCHANT_CLAIM_MAX_BODY_BYTES: usize = 4 * 1024;
+/// Rolling window for member merchant verification claim submissions (`30 d` via `ClockPort`).
+pub const MERCHANT_CLAIM_RATE_WINDOW_SECONDS: i64 = 30 * 86_400;
+/// Maximum merchant verification claims a member may submit per rolling `30 d` window (`ADR-0007` §10.3).
+pub const MERCHANT_CLAIM_MAX_PER_30_DAYS: i64 = 3;
 /// Maximum cached external OSM/regional merchant rows per community (`ADR-0007` §4.4 #3, §9.1).
 pub const MAX_BTCMAP_CACHED_MERCHANTS: usize = 500;
 /// Maximum raw upstream JSON payload size (`2 MiB`, `ADR-0007` §4.4 #3, §9.1).
@@ -1770,6 +1776,664 @@ pub async fn delete_my_storefront_handler(
             json_err(StatusCode::INTERNAL_SERVER_ERROR, "RELAY_UNREACHABLE")
         }
     }
+}
+
+/// Canonical Merchant Verification Claim DTO (`ADR-0007` §10.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MerchantVerificationClaimDto {
+    pub claim_id: String,
+    pub claimant_pubkey: String,
+    pub osm_node_id: Option<i64>,
+    pub requested_shop_name: String,
+    pub requested_category: String,
+    pub requested_landmark: String,
+    pub requested_lat_e5: Option<i32>,
+    pub requested_lon_e5: Option<i32>,
+    pub steward_note: String,
+    pub status: String,
+    pub reviewed_by_pubkey: Option<String>,
+    pub review_reason: String,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+/// Request payload for `POST /api/v1/merchants/claims` (`ADR-0007` §10.3).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MerchantClaimSubmitRequest {
+    #[serde(default)]
+    pub osm_node_id: Option<i64>,
+    #[serde(default)]
+    pub requested_shop_name: Option<String>,
+    #[serde(default)]
+    pub requested_category: Option<String>,
+    #[serde(default)]
+    pub requested_landmark: Option<String>,
+    #[serde(default)]
+    pub requested_lat_e5: Option<i32>,
+    #[serde(default)]
+    pub requested_lon_e5: Option<i32>,
+    #[serde(default)]
+    pub steward_note: Option<String>,
+}
+
+/// Returns `true` strictly for active non-banned member roles permitted to access
+/// `/api/v1/merchants/claims*` (`ADR-0007` §10.3: excludes `Tourist`, `ShopManager`, `CashierPos`,
+/// which fail closed with `403 RELAY_CHANNEL_ACL_DENIED`).
+/// Note: `VerifiedMerchant` is allowed through auth so `GET /me` returns their approved claim
+/// while `POST /api/v1/merchants/claims` fails closed with `409 MERCHANT_SHOP_ALREADY_CLAIMED`.
+#[must_use]
+pub fn is_allowed_merchant_claim_member(roles: &[CommunityRole]) -> bool {
+    roles.iter().any(|r| {
+        matches!(
+            r,
+            CommunityRole::Owner
+                | CommunityRole::BoardAdmin
+                | CommunityRole::Moderator
+                | CommunityRole::Educator
+                | CommunityRole::VerifiedMerchant
+                | CommunityRole::ProgramMember
+                | CommunityRole::Neighbor
+                | CommunityRole::ProbationMember
+        )
+    })
+}
+
+/// Returns `true` strictly for active non-banned members eligible to SUBMIT a new merchant
+/// verification claim (`SEC-SF-02`: excludes `Tourist`, `ShopManager`, `CashierPos` -> `403`,
+/// AND excludes existing `VerifiedMerchant` -> `409 MERCHANT_SHOP_ALREADY_CLAIMED`).
+#[must_use]
+pub fn is_eligible_merchant_claimant(roles: &[CommunityRole]) -> bool {
+    is_allowed_merchant_claim_member(roles) && !roles.contains(&CommunityRole::VerifiedMerchant)
+}
+
+pub(crate) fn decode_merchant_claim_row(row: &RelayRow) -> Option<MerchantVerificationClaimDto> {
+    Some(MerchantVerificationClaimDto {
+        claim_id: row.try_get_string("claim_id").ok()?,
+        claimant_pubkey: row.try_get_string("claimant_pubkey").ok()?,
+        osm_node_id: row.try_get_opt_i64("osm_node_id").ok()?,
+        requested_shop_name: row.try_get_string("requested_shop_name").ok()?,
+        requested_category: row.try_get_string("requested_category").ok()?,
+        requested_landmark: row.try_get_string("requested_landmark").ok()?,
+        requested_lat_e5: row.try_get_opt_i32("requested_lat_e5").ok()?,
+        requested_lon_e5: row.try_get_opt_i32("requested_lon_e5").ok()?,
+        steward_note: row.try_get_string("steward_note").ok()?,
+        status: row.try_get_string("status").ok()?,
+        reviewed_by_pubkey: row.try_get_opt_string("reviewed_by_pubkey").ok()?,
+        review_reason: row.try_get_string("review_reason").ok()?,
+        created_at_unix: row.try_get_i64("created_at_unix").ok()?,
+        updated_at_unix: row.try_get_i64("updated_at_unix").ok()?,
+    })
+}
+
+pub(crate) fn validate_steward_note(raw: Option<&str>) -> Option<String> {
+    let Some(s) = raw else {
+        return Some(String::new());
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    validate_plain_text_field(trimmed, 1, 280, false)
+}
+
+fn mint_merchant_claim_id(entropy: &dyn core_ports::EntropyPort) -> String {
+    let mut raw = [0u8; 12];
+    entropy.fill_bytes(&mut raw);
+    format!("mcl_{}", hex::encode(raw))
+}
+
+fn claim_json_ok<T: Serialize>(status: StatusCode, body: &T) -> Response {
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        Json(body),
+    )
+        .into_response()
+}
+
+fn attach_no_store_headers(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+/// Authenticated `POST /api/v1/merchants/claims` (`ADR-0007` §10.3):
+/// - Active non-banned members ONLY (`Tourist` denied `403 RELAY_CHANNEL_ACL_DENIED`).
+/// - Max `1` pending claim per `claimant_pubkey` (`409 MERCHANT_CLAIM_ALREADY_PENDING`).
+/// - Max `3` claims in trailing `30 d` (`429 MERCHANT_CLAIM_RATE_LIMITED`).
+/// - Authoritatively pre-populates coords & shop fields from `regional_btcmap_merchants` for OSM claims.
+pub async fn post_merchant_claim_handler(
+    State(state): State<Arc<RelayAppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body_sha = sha256_hex(&body);
+    let (caller_pk, _roles) = match authenticate_nip98_for_merchant_claim_member_pub(
+        &headers,
+        &state,
+        "POST",
+        "/api/v1/merchants/claims",
+        Some(&body_sha),
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            record_nip98_auth_err_pub(&state, MODULE_BOUNDARY, err.0);
+            return attach_no_store_headers(err.into_response());
+        }
+    };
+
+    let Ok(req) = serde_json::from_slice::<MerchantClaimSubmitRequest>(&body) else {
+        return json_err(StatusCode::BAD_REQUEST, "MERCHANT_CLAIM_INVALID_PAYLOAD");
+    };
+
+    let Some(steward_note) = validate_steward_note(req.steward_note.as_deref()) else {
+        return json_err(StatusCode::BAD_REQUEST, "MERCHANT_CLAIM_INVALID_NOTE");
+    };
+    if let Some(nid) = req.osm_node_id {
+        if nid <= 0 {
+            return json_err(StatusCode::BAD_REQUEST, "MERCHANT_CLAIM_INVALID_PAYLOAD");
+        }
+    }
+
+    let now = state.clock.now_unix();
+    let window_cutoff = now.saturating_sub(MERCHANT_CLAIM_RATE_WINDOW_SECONDS);
+    let effective = state.effective_map_config_snapshot();
+
+    let _write_guard = state.audit_log_write_lock.lock().await;
+    let mut tx = match state.pool.begin_write_tx().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            drop(_write_guard);
+            state
+                .metrics
+                .record_error(MODULE_BOUNDARY, ErrorCode::RelayUnreachable);
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+
+    // Re-verify active non-banned member standing inside write tx
+    let member_row = match tx
+        .fetch_optional(
+            "SELECT roles_json, is_banned FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
+            &[BindParam::Text(&caller_pk)],
+        )
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::FORBIDDEN, ErrorCode::RelayMembershipDenied.as_str());
+        }
+        Err(_) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+    if member_row.try_get_i32("is_banned").unwrap_or(1) != 0 {
+        let _ = tx.rollback().await;
+        drop(_write_guard);
+        return json_err(StatusCode::FORBIDDEN, ErrorCode::RelayMembershipDenied.as_str());
+    }
+    let live_roles: Vec<CommunityRole> = member_row
+        .try_get_string("roles_json")
+        .ok()
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
+    if !is_allowed_merchant_claim_member(&live_roles) {
+        let _ = tx.rollback().await;
+        drop(_write_guard);
+        return json_err(StatusCode::FORBIDDEN, ErrorCode::RelayChannelAclDenied.as_str());
+    }
+
+    // 0. SEC-SF-02: Existing VerifiedMerchant or storefront owner CANNOT submit a second claim (`409`)
+    let already_owns_storefront = match tx
+        .fetch_optional(
+            "SELECT 1 FROM verified_merchant_storefronts WHERE merchant_pubkey = ?1 LIMIT 1",
+            &[BindParam::Text(&caller_pk)],
+        )
+        .await
+    {
+        Ok(opt) => opt.is_some(),
+        Err(_) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+    if !is_eligible_merchant_claimant(&live_roles) || already_owns_storefront {
+        let _ = tx.rollback().await;
+        drop(_write_guard);
+        state
+            .metrics
+            .record_error(MODULE_BOUNDARY, ErrorCode::MerchantShopAlreadyClaimed);
+        return json_err(
+            StatusCode::CONFLICT,
+            ErrorCode::MerchantShopAlreadyClaimed.as_str(),
+        );
+    }
+
+    // 1. Anti-spam: max 1 active pending claim per claimant_pubkey
+    let pending_exists = match tx
+        .fetch_optional(
+            "SELECT 1 FROM merchant_verification_claims WHERE claimant_pubkey = ?1 AND status = 'pending' LIMIT 1",
+            &[BindParam::Text(&caller_pk)],
+        )
+        .await
+    {
+        Ok(opt) => opt.is_some(),
+        Err(_) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+    if pending_exists {
+        let _ = tx.rollback().await;
+        drop(_write_guard);
+        state
+            .metrics
+            .record_error(MODULE_BOUNDARY, ErrorCode::MerchantClaimAlreadyPending);
+        return json_err(
+            StatusCode::CONFLICT,
+            ErrorCode::MerchantClaimAlreadyPending.as_str(),
+        );
+    }
+
+    // 2. Anti-spam: max 3 claims in trailing 30d window
+    let recent_count = match tx
+        .fetch_scalar_i64(
+            "SELECT COUNT(*) FROM merchant_verification_claims \
+             WHERE claimant_pubkey = ?1 AND created_at_unix >= ?2",
+            &[BindParam::Text(&caller_pk), BindParam::I64(window_cutoff)],
+        )
+        .await
+    {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+    if recent_count >= MERCHANT_CLAIM_MAX_PER_30_DAYS {
+        let _ = tx.rollback().await;
+        drop(_write_guard);
+        state
+            .metrics
+            .record_error(MODULE_BOUNDARY, ErrorCode::MerchantClaimRateLimited);
+        return json_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::MerchantClaimRateLimited.as_str(),
+        );
+    }
+
+    // 3. Resolve authoritative shop fields (OSM DB row vs new non-OSM shop)
+    let (
+        requested_shop_name,
+        requested_category,
+        requested_landmark,
+        requested_lat_e5,
+        requested_lon_e5,
+    ) = if let Some(nid) = req.osm_node_id {
+        let osm_row = match tx
+            .fetch_optional(
+                "SELECT name, category, lat_e5, lon_e5, neighborhood \
+                 FROM regional_btcmap_merchants WHERE osm_node_id = ?1 LIMIT 1",
+                &[BindParam::I64(nid)],
+            )
+            .await
+        {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                drop(_write_guard);
+                return json_err(StatusCode::NOT_FOUND, "MERCHANT_OSM_SHOP_NOT_FOUND");
+            }
+            Err(_) => {
+                let _ = tx.rollback().await;
+                drop(_write_guard);
+                return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+            }
+        };
+
+        let already_claimed = match tx
+            .fetch_optional(
+                "SELECT 1 FROM verified_merchant_storefronts WHERE osm_node_id = ?1 LIMIT 1",
+                &[BindParam::I64(nid)],
+            )
+            .await
+        {
+            Ok(opt) => opt.is_some(),
+            Err(_) => {
+                let _ = tx.rollback().await;
+                drop(_write_guard);
+                return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+            }
+        };
+        if already_claimed {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            state
+                .metrics
+                .record_error(MODULE_BOUNDARY, ErrorCode::MerchantShopAlreadyClaimed);
+            return json_err(
+                StatusCode::CONFLICT,
+                ErrorCode::MerchantShopAlreadyClaimed.as_str(),
+            );
+        }
+
+        let osm_name_raw = osm_row.try_get_string("name").unwrap_or_default();
+        let osm_name_trunc: String = osm_name_raw.trim().chars().take(64).collect();
+        let shop_name = validate_plain_text_field(&osm_name_trunc, 1, 64, false)
+            .unwrap_or_else(|| "Bitcoin Merchant".to_string());
+        let osm_cat_raw = osm_row
+            .try_get_string("category")
+            .unwrap_or_else(|_| "merchant".to_string());
+        let shop_category =
+            validate_shop_category(Some(&osm_cat_raw)).unwrap_or_else(|| "merchant".to_string());
+        let osm_nb_raw = osm_row.try_get_string("neighborhood").unwrap_or_default();
+        let osm_nb_trunc: String = osm_nb_raw.trim().chars().take(96).collect();
+        let landmark = if osm_nb_trunc.is_empty() {
+            "OpenStreetMap location".to_string()
+        } else {
+            validate_plain_text_field(&osm_nb_trunc, 1, 96, false)
+                .unwrap_or_else(|| "OpenStreetMap location".to_string())
+        };
+        let (Ok(lat_e5), Ok(lon_e5)) = (
+            osm_row.try_get_i32("lat_e5"),
+            osm_row.try_get_i32("lon_e5"),
+        ) else {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        };
+        // SEC-SF-07: Enforce active bbox containment on OSM claims at POST time (zero clamping!)
+        let Some(bbox) = effective.bbox else {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::BAD_REQUEST, "MAP_TILE_OUT_OF_BOUNDS");
+        };
+        if !bbox.contains_e5(lat_e5, lon_e5) {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::BAD_REQUEST, "MAP_TILE_OUT_OF_BOUNDS");
+        }
+        (shop_name, shop_category, landmark, Some(lat_e5), Some(lon_e5))
+    } else {
+        let Some(raw_name) = req.requested_shop_name.as_deref() else {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::BAD_REQUEST, "MAP_STOREFRONT_INVALID_NAME");
+        };
+        let Some(shop_name) = validate_plain_text_field(raw_name, 1, 64, true) else {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::BAD_REQUEST, "MAP_STOREFRONT_INVALID_NAME");
+        };
+        let Some(shop_category) = validate_shop_category(req.requested_category.as_deref()) else {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::BAD_REQUEST, "MAP_STOREFRONT_INVALID_CATEGORY");
+        };
+        let Some(raw_landmark) = req.requested_landmark.as_deref() else {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::BAD_REQUEST, "MAP_STOREFRONT_INVALID_LABEL");
+        };
+        let Some(landmark) = validate_plain_text_field(raw_landmark, 1, 96, true) else {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::BAD_REQUEST, "MAP_STOREFRONT_INVALID_LABEL");
+        };
+
+        let (lat_opt, lon_opt) = match (req.requested_lat_e5, req.requested_lon_e5) {
+            (None, None) => (None, None),
+            (Some(lat), Some(lon)) => {
+                let Some(bbox) = effective.bbox else {
+                    let _ = tx.rollback().await;
+                    drop(_write_guard);
+                    return json_err(StatusCode::BAD_REQUEST, "MAP_TILE_OUT_OF_BOUNDS");
+                };
+                if !bbox.contains_e5(lat, lon) {
+                    let _ = tx.rollback().await;
+                    drop(_write_guard);
+                    return json_err(StatusCode::BAD_REQUEST, "MAP_TILE_OUT_OF_BOUNDS");
+                }
+                (Some(lat), Some(lon))
+            }
+            _ => {
+                let _ = tx.rollback().await;
+                drop(_write_guard);
+                return json_err(StatusCode::BAD_REQUEST, "MAP_TILE_OUT_OF_BOUNDS");
+            }
+        };
+        (shop_name, shop_category, landmark, lat_opt, lon_opt)
+    };
+
+    let claim_id = mint_merchant_claim_id(state.entropy.as_ref());
+    if let Err(err) = tx
+        .execute(
+            "INSERT INTO merchant_verification_claims \
+             (claim_id, claimant_pubkey, osm_node_id, requested_shop_name, requested_category, \
+              requested_landmark, requested_lat_e5, requested_lon_e5, steward_note, status, \
+              reviewed_by_pubkey, review_reason, created_at_unix, updated_at_unix) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, '', ?10, ?10)",
+            &[
+                BindParam::Text(&claim_id),
+                BindParam::Text(&caller_pk),
+                BindParam::OptI64(req.osm_node_id),
+                BindParam::Text(&requested_shop_name),
+                BindParam::Text(&requested_category),
+                BindParam::Text(&requested_landmark),
+                BindParam::OptI32(requested_lat_e5),
+                BindParam::OptI32(requested_lon_e5),
+                BindParam::Text(&steward_note),
+                BindParam::I64(now),
+            ],
+        )
+        .await
+    {
+        let _ = tx.rollback().await;
+        drop(_write_guard);
+        let lower = err.to_string().to_ascii_lowercase();
+        if lower.contains("unique") || lower.contains("duplicate") {
+            return json_err(
+                StatusCode::CONFLICT,
+                ErrorCode::MerchantClaimAlreadyPending.as_str(),
+            );
+        }
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+    }
+
+    if tx.commit().await.is_err() {
+        drop(_write_guard);
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+    }
+    drop(_write_guard);
+
+    let dto = MerchantVerificationClaimDto {
+        claim_id,
+        claimant_pubkey: caller_pk,
+        osm_node_id: req.osm_node_id,
+        requested_shop_name,
+        requested_category,
+        requested_landmark,
+        requested_lat_e5,
+        requested_lon_e5,
+        steward_note,
+        status: "pending".to_string(),
+        reviewed_by_pubkey: None,
+        review_reason: String::new(),
+        created_at_unix: now,
+        updated_at_unix: now,
+    };
+
+    claim_json_ok(StatusCode::CREATED, &serde_json::json!({ "claim": dto }))
+}
+
+/// Authenticated `GET /api/v1/merchants/claims/me` (`ADR-0007` §10.3):
+/// returns caller's active `pending` claim or most recent claim (`{ "claim": MerchantVerificationClaimDto | null }`).
+pub async fn get_my_merchant_claim_handler(
+    State(state): State<Arc<RelayAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let (caller_pk, _roles) = match authenticate_nip98_for_merchant_claim_member_pub(
+        &headers,
+        &state,
+        "GET",
+        "/api/v1/merchants/claims/me",
+        None,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            record_nip98_auth_err_pub(&state, MODULE_BOUNDARY, err.0);
+            return attach_no_store_headers(err.into_response());
+        }
+    };
+
+    let row_opt = match state
+        .pool
+        .fetch_optional(
+            "SELECT claim_id, claimant_pubkey, osm_node_id, requested_shop_name, requested_category, \
+                    requested_landmark, requested_lat_e5, requested_lon_e5, steward_note, status, \
+                    reviewed_by_pubkey, review_reason, created_at_unix, updated_at_unix \
+             FROM merchant_verification_claims \
+             WHERE claimant_pubkey = ?1 \
+             ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END ASC, created_at_unix DESC, claim_id DESC \
+             LIMIT 1",
+            &[BindParam::Text(&caller_pk)],
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            state
+                .metrics
+                .record_error(MODULE_BOUNDARY, ErrorCode::RelayUnreachable);
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+
+    let claim = row_opt.as_ref().and_then(decode_merchant_claim_row);
+    claim_json_ok(StatusCode::OK, &serde_json::json!({ "claim": claim }))
+}
+
+/// Authenticated `DELETE /api/v1/merchants/claims/me` (`ADR-0007` §10.3):
+/// withdraws caller's active `pending` claim (`status = 'withdrawn'`), returning `200 OK { "claim": ... }`
+/// or `404` if none is pending.
+pub async fn delete_my_merchant_claim_handler(
+    State(state): State<Arc<RelayAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let (caller_pk, _roles) = match authenticate_nip98_for_merchant_claim_member_pub(
+        &headers,
+        &state,
+        "DELETE",
+        "/api/v1/merchants/claims/me",
+        None,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            record_nip98_auth_err_pub(&state, MODULE_BOUNDARY, err.0);
+            return attach_no_store_headers(err.into_response());
+        }
+    };
+
+    let now = state.clock.now_unix();
+    let _write_guard = state.audit_log_write_lock.lock().await;
+    let mut tx = match state.pool.begin_write_tx().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            drop(_write_guard);
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+
+    let existing_row = match tx
+        .fetch_optional(
+            "SELECT claim_id, claimant_pubkey, osm_node_id, requested_shop_name, requested_category, \
+                    requested_landmark, requested_lat_e5, requested_lon_e5, steward_note, status, \
+                    reviewed_by_pubkey, review_reason, created_at_unix, updated_at_unix \
+             FROM merchant_verification_claims \
+             WHERE claimant_pubkey = ?1 AND status = 'pending' LIMIT 1",
+            &[BindParam::Text(&caller_pk)],
+        )
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::NOT_FOUND, "MERCHANT_CLAIM_NOT_FOUND");
+        }
+        Err(_) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+
+    let Some(mut claim) = decode_merchant_claim_row(&existing_row) else {
+        let _ = tx.rollback().await;
+        drop(_write_guard);
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+    };
+
+    let updated = match tx
+        .execute(
+            "UPDATE merchant_verification_claims \
+             SET status = 'withdrawn', updated_at_unix = ?1 \
+             WHERE claim_id = ?2 AND claimant_pubkey = ?3 AND status = 'pending'",
+            &[
+                BindParam::I64(now),
+                BindParam::Text(&claim.claim_id),
+                BindParam::Text(&caller_pk),
+            ],
+        )
+        .await
+    {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+    if updated != 1 {
+        let _ = tx.rollback().await;
+        drop(_write_guard);
+        return json_err(StatusCode::NOT_FOUND, "MERCHANT_CLAIM_NOT_FOUND");
+    }
+
+    if tx.commit().await.is_err() {
+        drop(_write_guard);
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+    }
+    drop(_write_guard);
+
+    claim.status = "withdrawn".to_string();
+    claim.updated_at_unix = now;
+    claim_json_ok(StatusCode::OK, &serde_json::json!({ "claim": claim }))
 }
 
 #[cfg(test)]

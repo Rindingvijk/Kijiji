@@ -1,6 +1,6 @@
 # ADR-0006: Kijiji Neutral Platform Separation, Proof-of-Presence Without GPS, Self-Hosted Admin Dashboard, Federated Classroom & Sovereignty Packaging
 
-- **Status:** `Accepted` *(Unanimous 4/4 Round 2 Gate PASS archived in `docs/reviews/{sec,qa,ops,cr}-adr0006-alignment-gate.md`, commit `4fc516e`; Approved by Human Operator Ramon Korpel with Interim Domain Split — 2026-12-17; Amended via `§8 Amendment 1` Approved by Founder Ramon Korpel — 2026-12-19; Amended via `§9 Amendment 2` Approved by Founder / Human Operator Ramon Korpel — 2026-12-20; Amended via `§10 Amendment 3` Approved by Founder / Human Operator Ramon Korpel — 2026-12-23; Amended via `§11 Amendment 4` Approved by Founder / Human Operator Ramon Korpel — 2026-12-24; Amended via `§12 Amendment 5` Approved by Founder / Human Operator Ramon Korpel — 2026-12-25)*
+- **Status:** `Accepted` *(Unanimous 4/4 Round 2 Gate PASS archived in `docs/reviews/{sec,qa,ops,cr}-adr0006-alignment-gate.md`, commit `4fc516e`; Approved by Human Operator Ramon Korpel with Interim Domain Split — 2026-12-17; Amended via `§8 Amendment 1` Approved by Founder Ramon Korpel — 2026-12-19; Amended via `§9 Amendment 2` Approved by Founder / Human Operator Ramon Korpel — 2026-12-20; Amended via `§10 Amendment 3` Approved by Founder / Human Operator Ramon Korpel — 2026-12-23; Amended via `§11 Amendment 4` Approved by Founder / Human Operator Ramon Korpel — 2026-12-24; Amended via `§12 Amendment 5` Approved by Founder / Human Operator Ramon Korpel — 2026-12-25; Amended via `§13 Amendment 6` Approved by Founder / Human Operator Ramon Korpel — 2026-12-25)*
 - **Date:** `2026-12-17`
 - **Authors:** `architect`
 - **Reviewers:** `security-auditor`, `qa-strategist`, `deploy-ops`, `code-reviewer`, `design`
@@ -579,3 +579,111 @@ All endpoints reside in Tier-1 `services/relay-server/src/admin_api/**`; all rol
 ### 12.4 Governance, R3.3 Redaction & Verification Delta
 1. **Hard Platform & Tier-Map Invariants:** Adds **`0` new C-ABI exports** (`17 prod / 0 test` locked), **`0` new Cargo/Dart dependencies**, **`0` GPS permissions**, and **`0` cookies/`localStorage`/`IndexedDB`**. All paths stay strictly aligned with [`BOUNDED_CONTEXTS_AND_TIER_MAP.md`](../architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md) (Tier 1: `services/relay-server/src/{auth_nip98.rs,admin_api/**,db.rs,live_revocation.rs}`, `apps/admin_web/**`, `infra/caddy/**`, `scripts/verify_web_sri_and_csp.mjs`, `crates/core-redaction/**`, `infra/compose/otel-collector.yaml`, `tests/neg_suites/**`; Tier 2: `apps/client_flutter/lib/application/**`, `apps/client_flutter/lib/features/workshop/**`; Tier 3: `apps/client_flutter/lib/presentation/**`). Synchronizes `poll_secret`, `qr_poll_secret`, `csrf_token`, `x_kijiji_csrf`, `admin_session_token`, `admin_bearer_token`, and `adm_<32lowerhex>` across BOTH Stage-1 `crates/core-redaction` and Stage-2 `infra/compose/otel-collector.yaml`.
 2. **Verification Delta (`NEG-21` + Flutter Workshop QR Tests):** Deterministic offline tests (`VirtualClock`, `SeededDeterministicRng`, `0` wall-clock sleeps) verify: `qr-challenge` IP rate limit, `<= 32` cap (`429`), `90 s` TTL, and `poll_secret` omission from `qr_uri`; client origin-pinning failure on mismatched `relay` before SAS confirmation; `qr-approve` active role-gate (`Owner`/`BoardAdmin`/`Moderator`/`Educator` allowed incl. non-owner stewards; lower/banned roles `403`), SHA-256-hashed `adm_<32hex>` + 128-bit `csrf_token` binding, and `ADMIN_SESSION_APPROVED_QR` audit entry; `qr-poll` constant-time secret check and atomic single-use consumption; dual mutating auth (`NIP-98` -> `auth_method = "nip07"` OR `Bearer adm_...` + `X-Kijiji-Csrf` -> `auth_method = "qr_app"`), `Origin` + `Sec-Fetch-Site: same-origin`, zero query params, live RBAC/ban re-check, `Cache-Control: no-store`, and hash-chained `moderation_audit_log`; Caddy `/admin/*` tight CSP, SHA-384 SRI, `0` DOM-XSS sinks in `apps/admin_web/**`, `404` on `{$PCA_MEDIA_HOST}/admin/*`; and full RBAC matrix across Map, OSM Sync, Merchants (`osm_node_id` linking), Members/Roles/Bans, Invites, and Audit Log.
+
+---
+
+## 13. Amendment 6 — Admin Dashboard Slice 2: Classroom Authoring, Per-Course Role Gating & Zero-Custody Phone Signing Queue (Approved 2026-12-25)
+
+- **Approval:** Explicitly approved by Founder / Human Operator **Ramon Korpel** (`2026-12-25`, Sprint F Tier-1 HITL).
+- **Scope:** Materializes Admin Dashboard Slice 2 (Module 3 Classroom authoring for `kind:30004` courses and `kind:30023` lessons, per-course role gating including opt-in `tourist` courses per `§9.1`, and the Zero-Custody Phone Signing Queue enabling Workshop-QR-authenticated educators/admins to sign drafts on their Kijiji phone with **zero `NIP-07` extension and zero server key custody**). Preserves all `§4.3`, `§12`, `SEC-P2-001`, `OQ-008`, DOM-XSS, and [`BOUNDED_CONTEXTS_AND_TIER_MAP.md`](../architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md) Tier 1–3 invariants.
+
+### 13.1 Module 3 RBAC, Capabilities & Zero Server Key Custody
+1. **Strict Module 3 RBAC (`§4.3` Matrix):** All endpoints in `§§13.2–13.3` are strictly restricted to active non-banned **`Owner` | `BoardAdmin` | `Educator`**. **`Moderator`** and all lower roles (`VerifiedMerchant`..`Tourist`) are **DENIED `403`**. `AdminCapabilities` (returned by `GET /api/v1/admin/me` and `qr-poll`/`login`) extends with backwards-compatible `#[serde(default)]` booleans **`classroom_read: bool`** and **`classroom_write: bool`** (`true` strictly for `Owner | BoardAdmin | Educator`).
+2. **Zero Server Key Custody (`SEC-P2-001`):** `services/relay-server` NEVER generates, stores, or holds any educator or community signing key. Every published `kind:30004`/`kind:30023` event is signed strictly client-side by `caller_pubkey`'s own key via browser `NIP-07` OR via the Kijiji mobile/desktop app (`§13.3`).
+3. **Transport & Anti-CSRF Controls:** All mutating Classroom endpoints enforce `FF_ADMIN_API_WRITES_ENABLED`, zero query params, `Origin` + `Sec-Fetch-Site: same-origin` (on browser requests), `Cache-Control: no-store`, hash-chained `moderation_audit_log`, and a route-scoped **`CLASSROOM_ADMIN_MAX_BODY_BYTES = 64 * 1024` (`64 KiB`)** body limit (all non-Classroom `/api/v1/admin/*` endpoints retain `16 KiB`).
+
+### 13.2 Classroom Read & Direct/Signed Publish Wire Contracts
+1. **`GET /api/v1/admin/classroom`** (`Owner` | `BoardAdmin` | `Educator` ONLY; `NIP-98` or active QR Bearer session; `Cache-Control: no-store`):
+   - Reads the latest parameterized replaceable `kind:30004` courses and `kind:30023` lessons from `nostr_events`, plus active unexpired `pending_sign_requests` belonging strictly to `caller_pubkey`.
+   - **Exact Response JSON (`200 OK`):**
+     ```json
+     {
+       "courses": [
+         {
+           "d_slug": "string",
+           "title": "string",
+           "description": "string",
+           "allowed_roles": ["tourist", "neighbor"],
+           "lesson_refs": ["30023:<64hex>:<lesson_d_slug>"],
+           "author_pubkey": "<64hex>",
+           "created_at": 1700000000,
+           "event_id": "<64hex>"
+         }
+       ],
+       "lessons": [
+         {
+           "d_slug": "string",
+           "title": "string",
+           "summary": "string",
+           "course_slug": "string",
+           "duration": "string",
+           "format": "string",
+           "content": "string",
+           "has_quiz": true,
+           "quiz_json": "string | null",
+           "author_pubkey": "<64hex>",
+           "created_at": 1700000000,
+           "event_id": "<64hex>"
+         }
+       ],
+       "pending_sign_requests": [
+         {
+           "req_id": "srq_<24hex>",
+           "kind": 30023,
+           "summary_label": "string",
+           "d_slug": "string",
+           "tags": [["d", "..."], ["-"]],
+           "content": "string",
+           "created_at_unix": 1700000000,
+           "expires_at_unix": 1700000600
+         }
+       ]
+     }
+     ```
+2. **`POST /api/v1/admin/classroom/publish`** (`Owner` | `BoardAdmin` | `Educator` ONLY; dual `NIP-98` or QR `Bearer + X-Kijiji-Csrf`, `<= 64 KiB`):
+   - **Exact Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "event": NostrEventEnvelope }` *(canonical fields `id`, `pubkey`, `created_at`, `kind`, `tags`, `content`, `sig`)*.
+   - **Shared 6-Point Fail-Closed Validator *(enforced identically by `/publish` AND `/sign-requests/{req_id}/complete`*):**
+     1. **`event.kind ∈ {30004, 30023}`** (`400` on any other kind).
+     2. **`event.pubkey == caller_pubkey`** (`403` on any pubkey mismatch — zero impersonation, zero server custody!).
+     3. **Cryptographic Integrity:** Canonical NIP-01 SHA-256 `event.id` recomputed and verified AND BIP-340 Schnorr `event.sig` verified (`400` on failure).
+     4. **Protected Scope, Slug & Zero Channel-Scope Tag (`SEC-SF-01`):** Mandatory `NIP-70` protected tag **`["-"]`** present, non-empty `["d", "<d_slug>"]` tag (`1..=128` chars, `^[a-z0-9][a-z0-9_-]{0,127}$`), AND **strictly ZERO `["h", ...]` channel-scope tags permitted** — any `kind:30004`/`kind:30023` draft or signed event carrying an `"h"` tag fails closed with **`400` (`RELAY_CHANNEL_ACL_DENIED`)** on both relay validation and client pre-sign verification, preventing Educator channel-ACL bypass or Steward/Merchant trust-badge spoofing (`SEC-SF-01`).
+     5. **Zero Raw HTML/Script & Valid Quiz (`NEG-04A`):** `core_protocol_engine::classroom::reject_raw_html_or_script` passes on `event.content`, `title`, `summary`, `description`, AND all text fields inside optional `quiz_json` (`400` `CLASSROOM_RAW_HTML_REJECTED`); if `quiz_json` is present, validates strictly against `QuizSchemaV1` (`#[serde(deny_unknown_fields)]`, valid `pass_threshold_pct`, valid `correct_choice_id`, non-empty choices; `400` `CLASSROOM_QUIZ_SCHEMA_INVALID`).
+     6. **Per-Course Role Gating (`kind:30004`):** MUST carry **`>= 1`** valid `["role", "<role>"]` tag drawn strictly from the 9-role allowlist **`tourist`, `probation_member`, `neighbor`, `program_member`, `verified_merchant`, `educator`, `moderator`, `board_admin`, `owner`** (`400` if empty or invalid — enabling opt-in **`tourist`** courses such as *Community Tour* per `§9.1`!).
+   - **Persistence, Broadcast & Audit:** Persists into `nostr_events` using replaceable parameterized `(pubkey, kind, d-tag)` semantics with strictly monotonic `created_at` (rejecting stale older `created_at` with `409`), broadcasts live to matching active WebSocket subscribers, and appends **`ADMIN_CLASSROOM_EVENT_PUBLISHED`** (recording `auth_method`) to hash-chained `moderation_audit_log`.
+   - **Exact Response JSON (`200 OK`):** `{ "event_id": "<64hex>", "kind": 30004 | 30023, "d_slug": "string", "created_at": i64 }`.
+
+### 13.3 Zero-Custody Phone Signing Queue (`admin_sign_requests` Table + Endpoints)
+1. **Schema Table `admin_sign_requests` (in paired SQLite/PG Migration `0006_merchant_claims_shop_invites_and_sign_queue.sql` + `.down.sql`):**
+   - `req_id TEXT PRIMARY KEY NOT NULL CHECK (length(req_id) >= 8 AND length(req_id) <= 64)` *(prefix `srq_<24lowerhex>`)*
+   - `author_pubkey TEXT NOT NULL CHECK (length(author_pubkey) = 64)`
+   - `kind INTEGER NOT NULL CHECK (kind IN (30004, 30023))`
+   - `d_slug TEXT NOT NULL CHECK (length(d_slug) >= 1 AND length(d_slug) <= 128)`
+   - `summary_label TEXT NOT NULL CHECK (length(summary_label) >= 1 AND length(summary_label) <= 128)`
+   - `tags_json TEXT NOT NULL`
+   - `content TEXT NOT NULL`
+   - `status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'cancelled', 'expired'))`
+   - `published_event_id TEXT CHECK (published_event_id IS NULL OR length(published_event_id) = 64)`
+   - `created_at_unix INTEGER` *(SQLite)* / `BIGINT` *(PG)* `NOT NULL`
+   - `expires_at_unix INTEGER` *(SQLite)* / `BIGINT` *(PG)* `NOT NULL CHECK (expires_at_unix > created_at_unix)`
+   - `updated_at_unix INTEGER` *(SQLite)* / `BIGINT` *(PG)* `NOT NULL`
+   - Index: `CREATE INDEX IF NOT EXISTS idx_admin_sign_requests_author_status ON admin_sign_requests (author_pubkey, status, created_at_unix DESC);`
+   - **TTL, Cap & Export Exclusion:** **`ADMIN_SIGN_REQUEST_TTL_SECONDS = 600` (`10 min`, `ClockPort`)**, hard cap **`MAX_PENDING_SIGN_REQUESTS_PER_PUBKEY = 16`** (`429` on overflow after pruning expired rows). Explicitly **excluded** from `sovereign_export.rs` bundles.
+2. **Exact Phone Signing Queue Wire Contracts (`Owner` | `BoardAdmin` | `Educator` ONLY; `Cache-Control: no-store`):**
+   - **`POST /api/v1/admin/classroom/sign-requests`** *(Admin `NIP-98` or QR `Bearer + X-Kijiji-Csrf`, `<= 64 KiB`)*:
+     - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "kind": 30004 | 30023, "tags": [[string, ...]], "content": "string", "summary_label": "string" }` (`summary_label` `1..=128` chars, plain-text sanitized).
+     - **Pre-Storage Validation:** Validates `kind ∈ {30004, 30023}`, valid `["d", d_slug]`, mandatory `["-"]` `NIP-70` tag, **zero `["h", ...]` channel-scope tags (`400` `RELAY_CHANNEL_ACL_DENIED`, `SEC-SF-01`)**, `reject_raw_html_or_script` across `content` + `title`/`summary`/`description`/`summary_label`/`quiz_json`, valid `QuizSchemaV1` if present, valid allowlisted `["role", ...]` tags on `kind:30004`, and `<= 16` pending cap per `caller_pubkey` BEFORE storing! Generates `req_id = "srq_<24lowerhex>"` via `EntropyPort`, binds strictly to `author_pubkey = caller_pubkey`, `expires_at_unix = now + 600`, `status = 'pending'`.
+     - **Response JSON (`201 Created`):** `{ "req_id": "srq_<24hex>", "kind": 30004 | 30023, "d_slug": "string", "summary_label": "string", "status": "pending", "created_at_unix": i64, "expires_at_unix": i64 }`.
+   - **`GET /api/v1/admin/classroom/sign-requests/pending`** *(Fresh `NIP-98` from Kijiji app **Workshop → Admin Dashboard Login / Pending Signatures** OR active Admin Bearer session)*:
+     - Strictly returns `pending`, unexpired requests where **`author_pubkey == caller_pubkey`** — a user can NEVER view or sign another educator's drafts!
+     - **Response JSON (`200 OK`):** `{ "requests": [{ "req_id": "srq_<24hex>", "kind": 30004 | 30023, "summary_label": "string", "d_slug": "string", "tags": [[string, ...]], "content": "string", "created_at_unix": i64, "expires_at_unix": i64 }] }`.
+   - **`POST /api/v1/admin/classroom/sign-requests/{req_id}/complete`** *(Fresh `NIP-98` from Kijiji mobile/desktop app, `<= 64 KiB`, `FF_ADMIN_API_WRITES_ENABLED`)*:
+     - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "signed_event": NostrEventEnvelope }`.
+     - **Atomic Verification & Publish (`audit_log_write_lock`):** (1) verifies `req_id` belongs strictly to `caller_pubkey`, is `pending`, and `expires_at_unix > now` (`403`/`404`/`410`), (2) verifies **`signed_event.kind == stored.kind`**, **`signed_event.tags == stored.tags`**, AND **`signed_event.content == stored.content`** byte-for-byte (`400` on any mismatch!), (3) runs the exact 6-point validator from `§13.2` #2 (BIP-340 signature, `pubkey == caller_pubkey`, `["-"]`, **zero `["h", ...]` channel-scope tags -> `400` `RELAY_CHANNEL_ACL_DENIED` per `SEC-SF-01`**, zero raw HTML/script, `QuizSchemaV1`, `kind:30004` role allowlist; client pre-sign check also rejects any `["h", ...]` tag fail-closed before signing), (4) persists/replaces into `nostr_events` and broadcasts live to matching WS subscribers, (5) marks `admin_sign_requests` `status = 'completed'`, `published_event_id = signed_event.id`, `updated_at_unix = now`, and (6) appends **`ADMIN_CLASSROOM_PHONE_SIGNED`** to hash-chained `moderation_audit_log`.
+     - **Response JSON (`200 OK`):** `{ "req_id": "srq_<24hex>", "status": "completed", "event_id": "<64hex>", "kind": 30004 | 30023, "d_slug": "string" }`.
+   - **`DELETE /api/v1/admin/classroom/sign-requests/{req_id}`** *(Admin `NIP-98`, QR `Bearer + X-Kijiji-Csrf`, or Mobile `NIP-98`)*:
+     - Verifies `author_pubkey == caller_pubkey` and `status == 'pending'`, marks `status = 'cancelled'`, `updated_at_unix = now`, returns `200 OK` `{ "req_id": "srq_<24hex>", "status": "cancelled" }` (`404` if missing/not owned/not pending).
+
+### 13.4 Two-Stage R3.3 Redaction, Governance & Verification Delta
+1. **Two-Stage R3.3 Redaction Parity (`crates/core-redaction` + `infra/compose/otel-collector.yaml`):** Synchronize **`steward_note`**, **`mcl_`** (`ADR-0007` §10), and **`srq_`** (`admin_sign_requests` prefix) across BOTH Stage-1 Rust and Stage-2 OTTL scrubbers so private verification notes and queue identifiers never leak into telemetry.
+2. **Hard Platform & Tier-Map Invariants:** Adds **`0` new C-ABI exports** (`17 prod / 0 test` locked via `pca_runtime_dispatch_json`), **`0` new Cargo/Dart dependencies**, **`0` GPS permissions**, **`0` `/admin/*` CSP weakenings**, and **`0` `innerHTML` DOM-XSS sinks** in `apps/admin_web/**`. All files remain within existing Blast-Radius Tiers in [`BOUNDED_CONTEXTS_AND_TIER_MAP.md`](../architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md).
+3. **Verification Delta (`NEG-21` + `NEG-22` + Stage-6 Parity):** Offline & dual-storage tests (`VirtualClock`, `SeededDeterministicRng`, `just test-storage-parity`) prove: `Owner`/`BoardAdmin`/`Educator`-only RBAC (`Moderator`/`VerifiedMerchant`/`Tourist` -> `403`); `GET /api/v1/admin/classroom` exact JSON shape; `/publish` 6-point validator (BIP-340 sig, `pubkey == caller_pubkey`, `["-"]`, **zero `["h", ...]` channel-scope tags -> `400` `RELAY_CHANNEL_ACL_DENIED` on both relay & client pre-sign per `SEC-SF-01`**, `reject_raw_html_or_script`, `QuizSchemaV1`, `kind:30004` allowlisted `role` tags incl. `tourist`, replaceable `(pubkey, kind, d-tag)` monotonic update, live WS fan-out, `ADMIN_CLASSROOM_EVENT_PUBLISHED`); `admin_sign_requests` `10 min` TTL & `<= 16` pending cap (`429`), strict `author_pubkey == caller_pubkey` isolation on `/pending`, `/complete`, and `DELETE`, byte-for-byte `(kind, tags, content)` verification on `/complete`, `ADMIN_CLASSROOM_PHONE_SIGNED` audit chain, and two-stage R3.3 zero-leak verification for `steward_note`, `mcl_`, and `srq_`.

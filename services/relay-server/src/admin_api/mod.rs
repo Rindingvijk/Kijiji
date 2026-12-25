@@ -14,6 +14,14 @@
 //!   strict `Origin` + `Sec-Fetch-Site: same-origin` CSRF check (`403`), `Cache-Control: no-store`,
 //!   `X-Content-Type-Options: nosniff`, and hash-chained `moderation_audit_log` on every mutation.
 
+mod classroom;
+mod merchant_claims;
+
+pub use classroom::{
+    ADMIN_SIGN_REQUEST_TTL_SECONDS, CLASSROOM_ADMIN_MAX_BODY_BYTES,
+    MAX_PENDING_SIGN_REQUESTS_PER_PUBKEY,
+};
+
 use crate::{
     admission::{
         append_audit_log_in_tx, issue_invite_in_tx, parse_grantable_role_str,
@@ -110,7 +118,7 @@ impl AdminAuthMethod {
     }
 }
 
-/// Per-module capability flags derived live from active `community_members` roles (`ADR-0006` §4.3).
+/// Per-module capability flags derived live from active `community_members` roles (`ADR-0006` §4.3, §13.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminCapabilities {
     pub map_read: bool,
@@ -124,6 +132,10 @@ pub struct AdminCapabilities {
     pub invites_read: bool,
     pub invites_write: bool,
     pub audit_log_read: bool,
+    #[serde(default)]
+    pub classroom_read: bool,
+    #[serde(default)]
+    pub classroom_write: bool,
 }
 
 /// Returns `true` strictly for the 4 Admin Dashboard eligible roles (`ADR-0006` §4.3, §12.3).
@@ -151,7 +163,9 @@ pub fn is_owner_or_board(roles: &[CommunityRole]) -> bool {
 pub fn capabilities_for_roles(roles: &[CommunityRole]) -> AdminCapabilities {
     let owner_or_board = is_owner_or_board(roles);
     let moderator = roles.contains(&CommunityRole::Moderator);
+    let educator = roles.contains(&CommunityRole::Educator);
     let eligible = is_admin_dashboard_eligible(roles);
+    let classroom_eligible = owner_or_board || educator;
     AdminCapabilities {
         map_read: eligible,
         map_write: owner_or_board,
@@ -164,6 +178,8 @@ pub fn capabilities_for_roles(roles: &[CommunityRole]) -> AdminCapabilities {
         invites_read: owner_or_board || moderator,
         invites_write: owner_or_board,
         audit_log_read: owner_or_board || moderator,
+        classroom_read: classroom_eligible,
+        classroom_write: classroom_eligible,
     }
 }
 
@@ -2275,7 +2291,37 @@ async fn admin_merchant_storefront_put_handler(
         }
     };
 
-    if tx
+    if let Some(nid) = req.osm_node_id {
+        let already_owner = match tx
+            .fetch_optional(
+                "SELECT merchant_pubkey FROM verified_merchant_storefronts WHERE osm_node_id = ?1 LIMIT 1",
+                &[BindParam::I64(nid)],
+            )
+            .await
+        {
+            Ok(opt) => opt.and_then(|r| r.try_get_string("merchant_pubkey").ok()),
+            Err(_) => {
+                let _ = tx.rollback().await;
+                drop(_write_guard);
+                return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+            }
+        };
+        if let Some(owner_pk) = already_owner {
+            if owner_pk != shop_pubkey {
+                let _ = tx.rollback().await;
+                drop(_write_guard);
+                state
+                    .metrics
+                    .record_error(MODULE_BOUNDARY, ErrorCode::MerchantShopAlreadyClaimed);
+                return admin_json_err(
+                    StatusCode::CONFLICT,
+                    ErrorCode::MerchantShopAlreadyClaimed.as_str(),
+                );
+            }
+        }
+    }
+
+    if let Err(err) = tx
         .execute(
             "INSERT INTO verified_merchant_storefronts \
              (merchant_pubkey, community_slug, public_shop_lat_e5, public_shop_lon_e5, \
@@ -2308,10 +2354,19 @@ async fn admin_merchant_storefront_put_handler(
             ],
         )
         .await
-        .is_err()
     {
         let _ = tx.rollback().await;
         drop(_write_guard);
+        let lower = err.to_string().to_ascii_lowercase();
+        if lower.contains("unique") || lower.contains("duplicate") {
+            state
+                .metrics
+                .record_error(MODULE_BOUNDARY, ErrorCode::MerchantShopAlreadyClaimed);
+            return admin_json_err(
+                StatusCode::CONFLICT,
+                ErrorCode::MerchantShopAlreadyClaimed.as_str(),
+            );
+        }
         return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
     }
 
@@ -3362,9 +3417,11 @@ async fn admin_audit_log_get_handler(
     admin_json_ok(StatusCode::OK, &serde_json::json!({ "entries": entries }))
 }
 
-/// Mounts all 21 Slice-1 `/api/v1/admin/*` routes with bounded `16 KiB` body limit onto the primary Axum router.
+/// Mounts all Slice-1 & Slice-2 `/api/v1/admin/*` routes (`16 KiB` default body limit;
+/// route-scoped `64 KiB` strictly for Classroom authoring & phone-signing endpoints).
 pub fn mount_admin_routes(router: Router<Arc<RelayAppState>>) -> Router<Arc<RelayAppState>> {
     let limit = DefaultBodyLimit::max(ADMIN_API_MAX_BODY_BYTES);
+    let classroom_limit = DefaultBodyLimit::max(CLASSROOM_ADMIN_MAX_BODY_BYTES);
     router
         .route(
             "/api/v1/admin/auth/challenge",
@@ -3407,6 +3464,22 @@ pub fn mount_admin_routes(router: Router<Arc<RelayAppState>>) -> Router<Arc<Rela
         )
         .route("/api/v1/admin/merchants", get(admin_merchants_list_handler))
         .route(
+            "/api/v1/admin/merchants/shop-invite",
+            post(merchant_claims::admin_merchant_shop_invite_handler).layer(limit),
+        )
+        .route(
+            "/api/v1/admin/merchants/claims",
+            get(merchant_claims::admin_merchant_claims_list_handler),
+        )
+        .route(
+            "/api/v1/admin/merchants/claims/{claim_id}/approve",
+            post(merchant_claims::admin_merchant_claim_approve_handler).layer(limit),
+        )
+        .route(
+            "/api/v1/admin/merchants/claims/{claim_id}/reject",
+            post(merchant_claims::admin_merchant_claim_reject_handler).layer(limit),
+        )
+        .route(
             "/api/v1/admin/map/merchants/{shop_pubkey}",
             put(admin_merchant_storefront_put_handler)
                 .delete(admin_merchant_storefront_delete_handler)
@@ -3434,6 +3507,30 @@ pub fn mount_admin_routes(router: Router<Arc<RelayAppState>>) -> Router<Arc<Rela
         .route(
             "/api/v1/admin/audit-log",
             get(admin_audit_log_get_handler),
+        )
+        .route(
+            "/api/v1/admin/classroom",
+            get(classroom::admin_classroom_get_handler),
+        )
+        .route(
+            "/api/v1/admin/classroom/publish",
+            post(classroom::admin_classroom_publish_handler).layer(classroom_limit),
+        )
+        .route(
+            "/api/v1/admin/classroom/sign-requests",
+            post(classroom::admin_classroom_sign_request_create_handler).layer(classroom_limit),
+        )
+        .route(
+            "/api/v1/admin/classroom/sign-requests/pending",
+            get(classroom::admin_classroom_sign_requests_pending_handler),
+        )
+        .route(
+            "/api/v1/admin/classroom/sign-requests/{req_id}/complete",
+            post(classroom::admin_classroom_sign_request_complete_handler).layer(classroom_limit),
+        )
+        .route(
+            "/api/v1/admin/classroom/sign-requests/{req_id}",
+            delete(classroom::admin_classroom_sign_request_delete_handler),
         )
 }
 
@@ -4439,5 +4536,1529 @@ mod tests {
         assert!(chain.iter().any(|e| e.action == "ADMIN_MAP_CONFIG_UPDATED" && e.reason_code.contains("AUTH_METHOD_QR_APP")));
         assert!(chain.iter().any(|e| e.action == "ADMIN_MAP_OSM_SYNC"));
         assert!(chain.iter().any(|e| e.action == "INVITE_REVOKED" && e.reason_code.contains("AUTH_METHOD_QR_APP")));
+    }
+
+    async fn verify_full_audit_chain(state: &RelayAppState) -> Vec<AuditLogEntry> {
+        let rows = state
+            .pool
+            .fetch_all(
+                "SELECT seq, prev_hash, steward_pubkey, action, target_ref, reason_code, timestamp_unix, entry_hash \
+                 FROM moderation_audit_log ORDER BY seq ASC",
+                &[],
+            )
+            .await
+            .unwrap();
+        let chain: Vec<AuditLogEntry> = rows
+            .into_iter()
+            .map(|r| AuditLogEntry {
+                seq: r.try_get_i64("seq").unwrap() as u64,
+                prev_hash: r.try_get_string("prev_hash").unwrap(),
+                steward_pubkey: r.try_get_string("steward_pubkey").unwrap(),
+                action: r.try_get_string("action").unwrap(),
+                target_ref: r.try_get_string("target_ref").unwrap(),
+                reason_code: r.try_get_string("reason_code").unwrap(),
+                timestamp_unix: r.try_get_i64("timestamp_unix").unwrap(),
+                entry_hash: r.try_get_string("entry_hash").unwrap(),
+            })
+            .collect();
+        assert!(verify_audit_chain(&chain, "t-sprint-f-chain").is_ok());
+        chain
+    }
+
+    #[tokio::test]
+    async fn sprint_f_shop_linked_invites_atomic_redeem_race_guard_and_osm_dedup() {
+        let osm_payload = serde_json::json!({
+            "elements": [
+                {
+                    "type": "node",
+                    "id": 88001,
+                    "lat": -1.15010,
+                    "lon": 36.95020,
+                    "tags": {
+                        "name": "Kimbo Bitcoin Bakery",
+                        "shop": "bakery",
+                        "addr:suburb": "Kimbo",
+                        "payment:lightning": "yes",
+                        "currency:XBT": "yes"
+                    }
+                }
+            ]
+        });
+        let (state, app, clock, rng, _tiles, owner, board, moderator, educator, _merchant, neighbor, _banned) =
+            build_sprint_e_harness(osm_payload).await;
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 41));
+
+        let (own_tok, own_csrf, _) = qr_login_helper(&app, &clock, &owner, "sf-si-own", ip).await;
+        let (ba_tok, ba_csrf, _) = qr_login_helper(&app, &clock, &board, "sf-si-ba", ip).await;
+        let (mod_tok, mod_csrf, _) = qr_login_helper(&app, &clock, &moderator, "sf-si-mod", ip).await;
+        let (edu_tok, edu_csrf, _) = qr_login_helper(&app, &clock, &educator, "sf-si-edu", ip).await;
+        let own_b = format!("Bearer {own_tok}");
+        let ba_b = format!("Bearer {ba_tok}");
+        let mod_b = format!("Bearer {mod_tok}");
+        let edu_b = format!("Bearer {edu_tok}");
+
+        // Configure map center + sync OSM shop 88001
+        let cfg_body = r#"{"center_lat_e5":-115000,"center_lon_e5":3695000,"radius_meters":5000,"tile_proxy_enabled":true,"osm_sync_enabled":true}"#;
+        assert_eq!(
+            send_admin_req(&app, Method::PUT, "/api/v1/admin/map/config", Some(&own_b), Some(&own_csrf), Some(TEST_ORIGIN), Some("same-origin"), cfg_body, ip).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_admin_req(&app, Method::POST, "/api/v1/admin/map/osm-sync", Some(&own_b), Some(&own_csrf), Some(TEST_ORIGIN), Some("same-origin"), "", ip).await.0,
+            StatusCode::OK
+        );
+
+        let valid_shop_invite = r#"{
+            "osm_node_id": 88001,
+            "shop_name": "Kimbo Bitcoin Bakery",
+            "shop_category": "bakery",
+            "public_shop_lat_e5": -115010,
+            "public_shop_lon_e5": 3695020,
+            "landmark_label": "Next to Kimbo stage",
+            "ttl_seconds": 3600
+        }"#;
+
+        // 1. Moderator & Educator DENIED 403 on shop-invite
+        assert_eq!(
+            send_admin_req(&app, Method::POST, "/api/v1/admin/merchants/shop-invite", Some(&mod_b), Some(&mod_csrf), Some(TEST_ORIGIN), Some("same-origin"), valid_shop_invite, ip).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send_admin_req(&app, Method::POST, "/api/v1/admin/merchants/shop-invite", Some(&edu_b), Some(&edu_csrf), Some(TEST_ORIGIN), Some("same-origin"), valid_shop_invite, ip).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 2. Out-of-bbox coords rejected 400 MAP_TILE_OUT_OF_BOUNDS (zero clamping!)
+        let oob_invite = r#"{
+            "osm_node_id": 88001,
+            "shop_name": "Far Away Shop",
+            "public_shop_lat_e5": -404347,
+            "public_shop_lon_e5": 3966821,
+            "landmark_label": "Mombasa"
+        }"#;
+        let (st_oob, j_oob) = send_admin_req(&app, Method::POST, "/api/v1/admin/merchants/shop-invite", Some(&ba_b), Some(&ba_csrf), Some(TEST_ORIGIN), Some("same-origin"), oob_invite, ip).await;
+        assert_eq!(st_oob, StatusCode::BAD_REQUEST);
+        assert_eq!(j_oob["error"], "MAP_TILE_OUT_OF_BOUNDS");
+
+        // 3. Issue TWO competing shop-linked invites for OSM node 88001 before either is redeemed
+        let (st_i1, j_i1) = send_admin_req(&app, Method::POST, "/api/v1/admin/merchants/shop-invite", Some(&ba_b), Some(&ba_csrf), Some(TEST_ORIGIN), Some("same-origin"), valid_shop_invite, ip).await;
+        assert_eq!(st_i1, StatusCode::CREATED);
+        let code_1 = j_i1["invite_code"].as_str().unwrap().to_string();
+        assert!(code_1.starts_with("inv_"));
+        assert_eq!(j_i1["osm_node_id"], 88001);
+        assert_eq!(j_i1["shop_name"], "Kimbo Bitcoin Bakery");
+        assert!(j_i1["invite_uri"].as_str().unwrap().starts_with("nostr+community://"));
+
+        let (st_i2, j_i2) = send_admin_req(&app, Method::POST, "/api/v1/admin/merchants/shop-invite", Some(&own_b), Some(&own_csrf), Some(TEST_ORIGIN), Some("same-origin"), valid_shop_invite, ip).await;
+        assert_eq!(st_i2, StatusCode::CREATED);
+        let code_2 = j_i2["invite_code"].as_str().unwrap().to_string();
+        let code_2_sha = j_i2["code_sha256"].as_str().unwrap().to_string();
+
+        // 4. First shop owner redeems code_1 -> 200 OK, role merged, storefront upserted, OSM deduplicated!
+        let new_shop_owner = SeparatedKeyVault::generate_new(rng.as_ref(), "881111", "t-so1").unwrap();
+        let racing_claimant = SeparatedKeyVault::generate_new(rng.as_ref(), "882222", "t-so2").unwrap();
+        let redeem_body_1 = serde_json::json!({ "invite_code": code_1 }).to_string();
+        let redeem_auth_1 = sign_nip98_bearer_header(
+            &new_shop_owner,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/admission/redeem",
+            Some(redeem_body_1.as_bytes()),
+            "sf-redeem-1",
+            clock.now_unix(),
+        );
+        let resp_r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admission/redeem")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, redeem_auth_1)
+                    .extension(ConnectInfo(SocketAddr::new(ip, 51300)))
+                    .body(Body::from(redeem_body_1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_r1.status(), StatusCode::OK);
+
+        // Verify instant OSM deduplication on GET /api/v1/map/merchants (appears ONCE as verified!)
+        let map_auth = sign_nip98_bearer_header(
+            &neighbor,
+            TEST_ORIGIN,
+            "GET",
+            "/api/v1/map/merchants",
+            None,
+            "sf-map-1",
+            clock.now_unix(),
+        );
+        let map_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/map/merchants")
+                    .header(header::AUTHORIZATION, map_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(map_resp.status(), StatusCode::OK);
+        let map_bytes = map_resp.into_body().collect().await.unwrap().to_bytes();
+        let map_dto: MapMerchantsResponseDto = serde_json::from_slice(&map_bytes).unwrap();
+        assert_eq!(map_dto.merchants.len(), 1);
+        assert_eq!(map_dto.merchants[0].source, crate::map_merchants::MapMerchantSource::CommunityVerified);
+        assert!(map_dto.merchants[0].verified_by_community);
+        assert_eq!(map_dto.merchants[0].merchant_pubkey.as_deref(), Some(new_shop_owner.nostr_pubkey_hex64()));
+        assert_eq!(map_dto.merchants[0].osm_node_id, Some(88001));
+
+        // 5. Racing second claimant redeems code_2 for same osm_node_id -> 409 MERCHANT_SHOP_ALREADY_CLAIMED!
+        //    Transaction MUST roll back so invite `uses` remains 0 and racing_claimant is NOT admitted!
+        let redeem_body_2 = serde_json::json!({ "invite_code": code_2 }).to_string();
+        let redeem_auth_2 = sign_nip98_bearer_header(
+            &racing_claimant,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/admission/redeem",
+            Some(redeem_body_2.as_bytes()),
+            "sf-redeem-2",
+            clock.now_unix(),
+        );
+        let resp_r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admission/redeem")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, redeem_auth_2)
+                    .extension(ConnectInfo(SocketAddr::new(ip, 51301)))
+                    .body(Body::from(redeem_body_2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_r2.status(), StatusCode::CONFLICT);
+        let r2_json: Value = serde_json::from_slice(&resp_r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(r2_json["error"], "MERCHANT_SHOP_ALREADY_CLAIMED");
+
+        let uses_after_race = state
+            .pool
+            .fetch_scalar_i32(
+                "SELECT uses FROM admission_invites WHERE code_sha256 = ?1",
+                &[BindParam::Text(&code_2_sha)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(uses_after_race, 0, "rolled-back race must NOT consume invite");
+        assert!(
+            state.subscriptions.get_member_acl(racing_claimant.nostr_pubkey_hex64()).is_none(),
+            "rolled-back race must NOT admit racing claimant"
+        );
+
+        // 6. Issuing a new shop-invite for already-claimed osm_node_id -> 409 MERCHANT_SHOP_ALREADY_CLAIMED!
+        let (st_dup, j_dup) = send_admin_req(&app, Method::POST, "/api/v1/admin/merchants/shop-invite", Some(&ba_b), Some(&ba_csrf), Some(TEST_ORIGIN), Some("same-origin"), valid_shop_invite, ip).await;
+        assert_eq!(st_dup, StatusCode::CONFLICT);
+        assert_eq!(j_dup["error"], "MERCHANT_SHOP_ALREADY_CLAIMED");
+
+        // 7. Verify intact hash-chained audit log includes ADMIN_SHOP_INVITE_ISSUED & INVITE_REDEEMED_SHOP_LINKED
+        let chain = verify_full_audit_chain(&state).await;
+        assert!(chain.iter().any(|e| e.action == "ADMIN_SHOP_INVITE_ISSUED"));
+        assert!(chain.iter().any(|e| e.action == "INVITE_REDEEMED_SHOP_LINKED"));
+    }
+
+    #[tokio::test]
+    async fn sprint_f_merchant_verification_claims_anti_hijack_lifecycle_and_audit_chain() {
+        let osm_payload = serde_json::json!({
+            "elements": [
+                {
+                    "type": "node",
+                    "id": 99001,
+                    "lat": -1.15020,
+                    "lon": 36.95030,
+                    "tags": {
+                        "name": "Ruiru Sats Grocer",
+                        "shop": "supermarket",
+                        "addr:suburb": "Ruiru Town",
+                        "payment:lightning": "yes"
+                    }
+                }
+            ]
+        });
+        let (state, app, clock, rng, _tiles, owner, board, moderator, educator, _merchant, neighbor_a, _banned) =
+            build_sprint_e_harness(osm_payload).await;
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+
+        // Additional actors: competing Neighbor B, DB Tourist, and volatile Tourist
+        let neighbor_b = SeparatedKeyVault::generate_new(rng.as_ref(), "883333", "t-nb").unwrap();
+        let db_tourist = SeparatedKeyVault::generate_new(rng.as_ref(), "884444", "t-dt").unwrap();
+        let vol_tourist = SeparatedKeyVault::generate_new(rng.as_ref(), "885555", "t-vt").unwrap();
+        state
+            .upsert_member(neighbor_b.nostr_pubkey_hex64(), &[CommunityRole::Neighbor], &[], false, "t")
+            .await
+            .unwrap();
+        state
+            .upsert_member(db_tourist.nostr_pubkey_hex64(), &[CommunityRole::Tourist], &[], false, "t")
+            .await
+            .unwrap();
+        state.register_active_tourist(vol_tourist.nostr_pubkey_hex64());
+
+        let (own_tok, own_csrf, _) = qr_login_helper(&app, &clock, &owner, "sf-mc-own", ip).await;
+        let own_b = format!("Bearer {own_tok}");
+
+        // Configure map bbox & sync OSM shop 99001
+        let cfg_body = r#"{"center_lat_e5":-115000,"center_lon_e5":3695000,"radius_meters":5000,"tile_proxy_enabled":true,"osm_sync_enabled":true}"#;
+        assert_eq!(
+            send_admin_req(&app, Method::PUT, "/api/v1/admin/map/config", Some(&own_b), Some(&own_csrf), Some(TEST_ORIGIN), Some("same-origin"), cfg_body, ip).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_admin_req(&app, Method::POST, "/api/v1/admin/map/osm-sync", Some(&own_b), Some(&own_csrf), Some(TEST_ORIGIN), Some("same-origin"), "", ip).await.0,
+            StatusCode::OK
+        );
+
+        let submit_claim = |vault: &SeparatedKeyVault, body_str: &str, nonce: &str, ts: i64| {
+            let app = app.clone();
+            let auth = sign_nip98_bearer_header(
+                vault,
+                TEST_ORIGIN,
+                "POST",
+                "/api/v1/merchants/claims",
+                Some(body_str.as_bytes()),
+                nonce,
+                ts,
+            );
+            let body_owned = body_str.to_string();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/api/v1/merchants/claims")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::AUTHORIZATION, auth)
+                            .body(Body::from(body_owned))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_admin_security_headers(&resp);
+                let st = resp.status();
+                let j: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+                (st, j)
+            }
+        };
+
+        // 1. Both DB Tourist and volatile Tourist DENIED 403 RELAY_CHANNEL_ACL_DENIED!
+        let osm_claim_spoofed = r#"{
+            "osm_node_id": 99001,
+            "requested_shop_name": "SPOOFED NAME",
+            "requested_lat_e5": 123456,
+            "requested_lon_e5": 654321,
+            "steward_note": "Ask for Grace behind the green counter"
+        }"#;
+        for (idx, t_vault) in [&db_tourist, &vol_tourist].iter().enumerate() {
+            let (st, j) = submit_claim(t_vault, osm_claim_spoofed, &format!("tour-{idx}"), clock.now_unix()).await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+            assert_eq!(j["error"], "RELAY_CHANNEL_ACL_DENIED");
+        }
+
+        // 2. Non-existent OSM node -> 404; HTML steward_note -> 400
+        assert_eq!(
+            submit_claim(&neighbor_a, r#"{"osm_node_id":999999}"#, "bad-osm", clock.now_unix()).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            submit_claim(&neighbor_a, r#"{"osm_node_id":99001,"steward_note":"<script>x</script>"}"#, "bad-html", clock.now_unix()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // 3. Neighbor A submits OSM claim with spoofed coords -> 201 with AUTHORITATIVE OSM DB coords/name/landmark!
+        let (st_c1, j_c1) = submit_claim(&neighbor_a, osm_claim_spoofed, "na-1", clock.now_unix()).await;
+        assert_eq!(st_c1, StatusCode::CREATED);
+        let claim_a_id = j_c1["claim"]["claim_id"].as_str().unwrap().to_string();
+        assert!(claim_a_id.starts_with("mcl_") && claim_a_id.len() == 28);
+        assert_eq!(j_c1["claim"]["requested_shop_name"], "Ruiru Sats Grocer");
+        assert_eq!(j_c1["claim"]["requested_category"], "supermarket");
+        assert_eq!(j_c1["claim"]["requested_landmark"], "Ruiru Town");
+        assert_eq!(j_c1["claim"]["requested_lat_e5"], -115020);
+        assert_eq!(j_c1["claim"]["requested_lon_e5"], 3695030);
+        assert_eq!(j_c1["claim"]["status"], "pending");
+
+        // Zero public visibility while pending: shop remains external OSM with merchant_pubkey = null!
+        let map_auth = sign_nip98_bearer_header(&neighbor_a, TEST_ORIGIN, "GET", "/api/v1/map/merchants", None, "mc-map-0", clock.now_unix());
+        let map_resp = app
+            .clone()
+            .oneshot(Request::builder().method(Method::GET).uri("/api/v1/map/merchants").header(header::AUTHORIZATION, map_auth).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let map_dto: MapMerchantsResponseDto = serde_json::from_slice(&map_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(map_dto.merchants.len(), 1);
+        assert!(!map_dto.merchants[0].verified_by_community);
+        assert_eq!(map_dto.merchants[0].merchant_pubkey, None);
+
+        // 4. Duplicate pending claim by Neighbor A -> 409 MERCHANT_CLAIM_ALREADY_PENDING!
+        let (st_dup, j_dup) = submit_claim(&neighbor_a, osm_claim_spoofed, "na-dup", clock.now_unix()).await;
+        assert_eq!(st_dup, StatusCode::CONFLICT);
+        assert_eq!(j_dup["error"], "MERCHANT_CLAIM_ALREADY_PENDING");
+
+        // 5. GET /me & DELETE /me withdraw -> 200 { claim: { status: "withdrawn" } }; 2nd DELETE -> 404
+        let get_me_auth = sign_nip98_bearer_header(&neighbor_a, TEST_ORIGIN, "GET", "/api/v1/merchants/claims/me", None, "me-get-1", clock.now_unix());
+        let get_me_resp = app.clone().oneshot(Request::builder().method(Method::GET).uri("/api/v1/merchants/claims/me").header(header::AUTHORIZATION, get_me_auth).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(get_me_resp.status(), StatusCode::OK);
+        let get_me_j: Value = serde_json::from_slice(&get_me_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(get_me_j["claim"]["claim_id"], claim_a_id);
+
+        let del_me_auth = sign_nip98_bearer_header(&neighbor_a, TEST_ORIGIN, "DELETE", "/api/v1/merchants/claims/me", None, "me-del-1", clock.now_unix());
+        let del_me_resp = app.clone().oneshot(Request::builder().method(Method::DELETE).uri("/api/v1/merchants/claims/me").header(header::AUTHORIZATION, del_me_auth).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(del_me_resp.status(), StatusCode::OK);
+        let del_me_j: Value = serde_json::from_slice(&del_me_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(del_me_j["claim"]["status"], "withdrawn");
+
+        let del_me_auth2 = sign_nip98_bearer_header(&neighbor_a, TEST_ORIGIN, "DELETE", "/api/v1/merchants/claims/me", None, "me-del-2", clock.now_unix());
+        let del_me_resp2 = app.clone().oneshot(Request::builder().method(Method::DELETE).uri("/api/v1/merchants/claims/me").header(header::AUTHORIZATION, del_me_auth2).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(del_me_resp2.status(), StatusCode::NOT_FOUND);
+
+        // 6. Rolling 3-per-30d anti-spam limit: claims #2 and #3 succeed; #4 -> 429 MERCHANT_CLAIM_RATE_LIMITED!
+        for n in 2..=3 {
+            assert_eq!(submit_claim(&neighbor_a, osm_claim_spoofed, &format!("na-{n}"), clock.now_unix()).await.0, StatusCode::CREATED);
+            let del_auth = sign_nip98_bearer_header(&neighbor_a, TEST_ORIGIN, "DELETE", "/api/v1/merchants/claims/me", None, &format!("na-del-{n}"), clock.now_unix());
+            assert_eq!(app.clone().oneshot(Request::builder().method(Method::DELETE).uri("/api/v1/merchants/claims/me").header(header::AUTHORIZATION, del_auth).body(Body::empty()).unwrap()).await.unwrap().status(), StatusCode::OK);
+        }
+        let (st_429, j_429) = submit_claim(&neighbor_a, osm_claim_spoofed, "na-4", clock.now_unix()).await;
+        assert_eq!(st_429, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(j_429["error"], "MERCHANT_CLAIM_RATE_LIMITED");
+
+        // Advance clock past 30 days -> Neighbor A can claim again! Also re-login admins after 30d expiry.
+        clock.advance_seconds(30 * 86_400 + 5);
+        let (ba_tok, ba_csrf, _) = qr_login_helper(&app, &clock, &board, "sf-mc-ba2", ip).await;
+        let (mod_tok, mod_csrf, _) = qr_login_helper(&app, &clock, &moderator, "sf-mc-mod2", ip).await;
+        let (edu_tok, edu_csrf, _) = qr_login_helper(&app, &clock, &educator, "sf-mc-edu2", ip).await;
+        let ba_b = format!("Bearer {ba_tok}");
+        let mod_b = format!("Bearer {mod_tok}");
+        let edu_b = format!("Bearer {edu_tok}");
+
+        // 7. Competing claims for OSM node 99001 from Neighbor A & Neighbor B
+        let (st_ca, j_ca) = submit_claim(&neighbor_a, osm_claim_spoofed, "na-final", clock.now_unix()).await;
+        assert_eq!(st_ca, StatusCode::CREATED);
+        let win_claim_id = j_ca["claim"]["claim_id"].as_str().unwrap().to_string();
+
+        let (st_cb, j_cb) = submit_claim(&neighbor_b, osm_claim_spoofed, "nb-comp", clock.now_unix()).await;
+        assert_eq!(st_cb, StatusCode::CREATED);
+        let lose_claim_id = j_cb["claim"]["claim_id"].as_str().unwrap().to_string();
+
+        // Moderator & Educator DENIED 403 on list, approve, reject!
+        let approve_uri = format!("/api/v1/admin/merchants/claims/{win_claim_id}/approve");
+        let reject_uri = format!("/api/v1/admin/merchants/claims/{lose_claim_id}/reject");
+        for (tok, csrf) in [(&mod_b, &mod_csrf), (&edu_b, &edu_csrf)] {
+            assert_eq!(send_admin_req(&app, Method::GET, "/api/v1/admin/merchants/claims", Some(tok), None, None, None, "", ip).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(send_admin_req(&app, Method::POST, &approve_uri, Some(tok), Some(csrf), Some(TEST_ORIGIN), Some("same-origin"), "{}", ip).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(send_admin_req(&app, Method::POST, &reject_uri, Some(tok), Some(csrf), Some(TEST_ORIGIN), Some("same-origin"), r#"{"review_reason":"nope"}"#, ip).await.0, StatusCode::FORBIDDEN);
+        }
+
+        // BoardAdmin lists claims -> pending first!
+        let (st_list, j_list) = send_admin_req(&app, Method::GET, "/api/v1/admin/merchants/claims", Some(&ba_b), None, None, None, "", ip).await;
+        assert_eq!(st_list, StatusCode::OK);
+        let claims_arr = j_list["claims"].as_array().unwrap();
+        assert_eq!(claims_arr[0]["status"], "pending");
+        assert_eq!(claims_arr[1]["status"], "pending");
+
+        // BoardAdmin approves Neighbor A's claim -> role merge + storefront upsert + competing claim auto-rejected!
+        let (st_ap, j_ap) = send_admin_req(&app, Method::POST, &approve_uri, Some(&ba_b), Some(&ba_csrf), Some(TEST_ORIGIN), Some("same-origin"), r#"{"review_reason":"Verified in person"}"#, ip).await;
+        assert_eq!(st_ap, StatusCode::OK);
+        assert_eq!(j_ap["claim"]["status"], "approved");
+        assert_eq!(j_ap["competing_rejected_count"], 1);
+
+        // Neighbor A keeps Neighbor AND gained VerifiedMerchant!
+        let (na_roles, _) = state.subscriptions.get_member_acl(neighbor_a.nostr_pubkey_hex64()).unwrap();
+        assert!(na_roles.contains(&CommunityRole::Neighbor));
+        assert!(na_roles.contains(&CommunityRole::VerifiedMerchant));
+
+        // Neighbor B's competing claim was auto-rejected with exact reason!
+        let nb_get_auth = sign_nip98_bearer_header(&neighbor_b, TEST_ORIGIN, "GET", "/api/v1/merchants/claims/me", None, "nb-me", clock.now_unix());
+        let nb_resp = app.clone().oneshot(Request::builder().method(Method::GET).uri("/api/v1/merchants/claims/me").header(header::AUTHORIZATION, nb_get_auth).body(Body::empty()).unwrap()).await.unwrap();
+        let nb_j: Value = serde_json::from_slice(&nb_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(nb_j["claim"]["claim_id"], lose_claim_id);
+        assert_eq!(nb_j["claim"]["status"], "rejected");
+        assert_eq!(nb_j["claim"]["review_reason"], "Already verified to another owner");
+
+        // New non-OSM shop claim by Neighbor B -> rejected cleanly by BoardAdmin with review_reason
+        let non_osm_body = r#"{
+            "requested_shop_name": "Boda Workshop",
+            "requested_category": "services",
+            "requested_landmark": "Behind Shell Station",
+            "steward_note": "Open Mon-Sat"
+        }"#;
+        let (st_new, j_new) = submit_claim(&neighbor_b, non_osm_body, "nb-non-osm", clock.now_unix()).await;
+        assert_eq!(st_new, StatusCode::CREATED);
+        let new_claim_id = j_new["claim"]["claim_id"].as_str().unwrap().to_string();
+        assert!(j_new["claim"]["requested_lat_e5"].is_null());
+
+        // Approving a non-OSM claim without coords -> 400 MAP_TILE_OUT_OF_BOUNDS
+        let new_ap_uri = format!("/api/v1/admin/merchants/claims/{new_claim_id}/approve");
+        assert_eq!(send_admin_req(&app, Method::POST, &new_ap_uri, Some(&ba_b), Some(&ba_csrf), Some(TEST_ORIGIN), Some("same-origin"), "{}", ip).await.0, StatusCode::BAD_REQUEST);
+
+        // Reject requires non-empty plain-text review_reason
+        let new_rej_uri = format!("/api/v1/admin/merchants/claims/{new_claim_id}/reject");
+        assert_eq!(send_admin_req(&app, Method::POST, &new_rej_uri, Some(&ba_b), Some(&ba_csrf), Some(TEST_ORIGIN), Some("same-origin"), r#"{"review_reason":""}"#, ip).await.0, StatusCode::BAD_REQUEST);
+        let (st_rej, j_rej) = send_admin_req(&app, Method::POST, &new_rej_uri, Some(&ba_b), Some(&ba_csrf), Some(TEST_ORIGIN), Some("same-origin"), r#"{"review_reason":"Could not verify shop address yet"}"#, ip).await;
+        assert_eq!(st_rej, StatusCode::OK);
+        assert_eq!(j_rej["claim"]["status"], "rejected");
+        assert_eq!(j_rej["claim"]["review_reason"], "Could not verify shop address yet");
+
+        // Verify intact hash-chained audit log includes MERCHANT_CLAIM_APPROVED & MERCHANT_CLAIM_REJECTED
+        let chain = verify_full_audit_chain(&state).await;
+        assert!(chain.iter().any(|e| e.action == "MERCHANT_CLAIM_APPROVED" && e.reason_code.contains("AUTH_METHOD_QR_APP")));
+        assert!(chain.iter().any(|e| e.action == "MERCHANT_CLAIM_REJECTED" && e.reason_code.contains("AUTH_METHOD_QR_APP")));
+    }
+
+    #[tokio::test]
+    async fn sprint_f_classroom_authoring_6point_validator_and_zero_custody_phone_sign_queue() {
+        let (state, app, clock, _rng, _tiles, owner, board, moderator, educator, _merchant, _neighbor, _banned) =
+            build_sprint_e_harness(serde_json::json!({ "elements": [] })).await;
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 43));
+
+        let (own_tok, own_csrf, own_login) = qr_login_helper(&app, &clock, &owner, "sf-cl-own", ip).await;
+        let (_ba_tok, _ba_csrf, ba_login) = qr_login_helper(&app, &clock, &board, "sf-cl-ba", ip).await;
+        let (mod_tok, mod_csrf, mod_login) = qr_login_helper(&app, &clock, &moderator, "sf-cl-mod", ip).await;
+        let (edu_tok, edu_csrf, edu_login) = qr_login_helper(&app, &clock, &educator, "sf-cl-edu", ip).await;
+        let own_b = format!("Bearer {own_tok}");
+        let mod_b = format!("Bearer {mod_tok}");
+        let edu_b = format!("Bearer {edu_tok}");
+
+        // 1. AdminCapabilities classroom_read / classroom_write RBAC matrix
+        assert_eq!(own_login["capabilities"]["classroom_read"], true);
+        assert_eq!(own_login["capabilities"]["classroom_write"], true);
+        assert_eq!(ba_login["capabilities"]["classroom_read"], true);
+        assert_eq!(ba_login["capabilities"]["classroom_write"], true);
+        assert_eq!(edu_login["capabilities"]["classroom_read"], true);
+        assert_eq!(edu_login["capabilities"]["classroom_write"], true);
+        assert_eq!(mod_login["capabilities"]["classroom_read"], false);
+        assert_eq!(mod_login["capabilities"]["classroom_write"], false);
+
+        // Moderator DENIED 403 on ALL Classroom endpoints
+        assert_eq!(send_admin_req(&app, Method::GET, "/api/v1/admin/classroom", Some(&mod_b), None, None, None, "", ip).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/publish", Some(&mod_b), Some(&mod_csrf), Some(TEST_ORIGIN), Some("same-origin"), "{}", ip).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/sign-requests", Some(&mod_b), Some(&mod_csrf), Some(TEST_ORIGIN), Some("same-origin"), "{}", ip).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(send_admin_req(&app, Method::GET, "/api/v1/admin/classroom/sign-requests/pending", Some(&mod_b), None, None, None, "", ip).await.0, StatusCode::FORBIDDEN);
+
+        // 2. Direct NIP-07 signed publish: kind:30023 lesson with valid QuizSchemaV1 + kind:30004 course with tourist role
+        let valid_quiz = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "quiz-btc-101",
+            "pass_threshold_pct": 80,
+            "questions": [{
+                "id": "q1",
+                "prompt_plain_text": "How many sats are in 1 BTC?",
+                "choices": [
+                    { "id": "a", "text_plain_text": "100,000,000" },
+                    { "id": "b", "text_plain_text": "1,000" }
+                ],
+                "correct_choice_id": "a",
+                "explanation_plain_text": "100 million satoshis."
+            }]
+        })
+        .to_string();
+
+        let lesson_tags = vec![
+            vec!["d".to_string(), "btc-101-l1".to_string()],
+            vec!["-".to_string()],
+            vec!["title".to_string(), "Welcome to Sats".to_string()],
+            vec!["summary".to_string(), "Short intro".to_string()],
+            vec!["course".to_string(), "community-tour".to_string()],
+            vec!["duration".to_string(), "5 min".to_string()],
+            vec!["format".to_string(), "Quiz".to_string()],
+            vec!["quiz_json".to_string(), valid_quiz.clone()],
+        ];
+        let lesson_ev_v1 = educator
+            .sign_nostr_event(
+                clock.now_unix(),
+                30023,
+                lesson_tags.clone(),
+                "# Welcome\nLearn Bitcoin safely.".to_string(),
+                "t-cl-l1",
+            )
+            .unwrap();
+        let pub_body_1 = serde_json::json!({ "event": lesson_ev_v1 }).to_string();
+        let nip98_pub_1 = sign_nip98_bearer_header(
+            &educator,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/admin/classroom/publish",
+            Some(pub_body_1.as_bytes()),
+            "cl-pub-1",
+            clock.now_unix(),
+        );
+        let (st_p1, j_p1) = send_admin_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/publish",
+            Some(&nip98_pub_1),
+            None,
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &pub_body_1,
+            ip,
+        )
+        .await;
+        assert_eq!(st_p1, StatusCode::OK);
+        assert_eq!(j_p1["event_id"], lesson_ev_v1.id);
+        assert_eq!(j_p1["kind"], 30023);
+        assert_eq!(j_p1["d_slug"], "btc-101-l1");
+
+        // Stale / equal created_at on replaceable update -> 409 CONFLICT!
+        let stale_ev = educator
+            .sign_nostr_event(
+                clock.now_unix(),
+                30023,
+                lesson_tags.clone(),
+                "# Stale".to_string(),
+                "t-cl-stale",
+            )
+            .unwrap();
+        let stale_body = serde_json::json!({ "event": stale_ev }).to_string();
+        let nip98_stale = sign_nip98_bearer_header(
+            &educator,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/admin/classroom/publish",
+            Some(stale_body.as_bytes()),
+            "cl-pub-stale",
+            clock.now_unix(),
+        );
+        assert_eq!(
+            send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/publish", Some(&nip98_stale), None, Some(TEST_ORIGIN), Some("same-origin"), &stale_body, ip).await.0,
+            StatusCode::CONFLICT
+        );
+
+        // Publish kind:30004 course with ["role", "tourist"] and ["role", "neighbor"]
+        let course_tags = vec![
+            vec!["d".to_string(), "community-tour".to_string()],
+            vec!["-".to_string()],
+            vec!["title".to_string(), "Community Tour".to_string()],
+            vec!["description".to_string(), "Open for tourists and neighbors.".to_string()],
+            vec!["role".to_string(), "tourist".to_string()],
+            vec!["role".to_string(), "neighbor".to_string()],
+            vec!["a".to_string(), format!("30023:{}:btc-101-l1", educator.nostr_pubkey_hex64())],
+        ];
+        let course_ev = educator
+            .sign_nostr_event(clock.now_unix(), 30004, course_tags, String::new(), "t-cl-c1")
+            .unwrap();
+        let course_body = serde_json::json!({ "event": course_ev }).to_string();
+        let nip98_course = sign_nip98_bearer_header(
+            &educator,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/admin/classroom/publish",
+            Some(course_body.as_bytes()),
+            "cl-pub-course",
+            clock.now_unix(),
+        );
+        assert_eq!(
+            send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/publish", Some(&nip98_course), None, Some(TEST_ORIGIN), Some("same-origin"), &course_body, ip).await.0,
+            StatusCode::OK
+        );
+
+        // 3. 6-Point Validator Negative Checks on /publish:
+        //    (a) Raw HTML <script> -> 400 CLASSROOM_RAW_HTML_REJECTED
+        let html_ev = educator
+            .sign_nostr_event(
+                clock.now_unix(),
+                30023,
+                vec![vec!["d".to_string(), "bad-html".to_string()], vec!["-".to_string()]],
+                "<script>alert(1)</script>".to_string(),
+                "t-bad-html",
+            )
+            .unwrap();
+        let html_body = serde_json::json!({ "event": html_ev }).to_string();
+        let nip98_html = sign_nip98_bearer_header(&educator, TEST_ORIGIN, "POST", "/api/v1/admin/classroom/publish", Some(html_body.as_bytes()), "cl-bad-html", clock.now_unix());
+        let (st_html, j_html) = send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/publish", Some(&nip98_html), None, Some(TEST_ORIGIN), Some("same-origin"), &html_body, ip).await;
+        assert_eq!(st_html, StatusCode::BAD_REQUEST);
+        assert_eq!(j_html["error"], "CLASSROOM_RAW_HTML_REJECTED");
+
+        //    (b) Impersonation (Owner signs event, Educator tries to publish) -> 403!
+        let owner_ev = owner
+            .sign_nostr_event(
+                clock.now_unix(),
+                30023,
+                vec![vec!["d".to_string(), "impersonate".to_string()], vec!["-".to_string()]],
+                "Clean".to_string(),
+                "t-imp",
+            )
+            .unwrap();
+        let imp_body = serde_json::json!({ "event": owner_ev }).to_string();
+        let nip98_imp = sign_nip98_bearer_header(&educator, TEST_ORIGIN, "POST", "/api/v1/admin/classroom/publish", Some(imp_body.as_bytes()), "cl-imp", clock.now_unix());
+        assert_eq!(
+            send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/publish", Some(&nip98_imp), None, Some(TEST_ORIGIN), Some("same-origin"), &imp_body, ip).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        //    (c) kind:30004 missing role tags OR unallowlisted role -> 400!
+        let no_role_ev = educator
+            .sign_nostr_event(
+                clock.now_unix(),
+                30004,
+                vec![vec!["d".to_string(), "no-roles".to_string()], vec!["-".to_string()]],
+                String::new(),
+                "t-nr",
+            )
+            .unwrap();
+        let nr_body = serde_json::json!({ "event": no_role_ev }).to_string();
+        let nip98_nr = sign_nip98_bearer_header(&educator, TEST_ORIGIN, "POST", "/api/v1/admin/classroom/publish", Some(nr_body.as_bytes()), "cl-nr", clock.now_unix());
+        assert_eq!(
+            send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/publish", Some(&nip98_nr), None, Some(TEST_ORIGIN), Some("same-origin"), &nr_body, ip).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        //    (d) Invalid QuizSchemaV1 (correct_choice_id not in choices) -> 400 CLASSROOM_QUIZ_SCHEMA_INVALID!
+        let bad_quiz = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "bad-q",
+            "pass_threshold_pct": 80,
+            "questions": [{
+                "id": "q1",
+                "prompt_plain_text": "Pick one",
+                "choices": [
+                    { "id": "a", "text_plain_text": "A" },
+                    { "id": "b", "text_plain_text": "B" }
+                ],
+                "correct_choice_id": "z",
+                "explanation_plain_text": null
+            }]
+        })
+        .to_string();
+        let bq_ev = educator
+            .sign_nostr_event(
+                clock.now_unix(),
+                30023,
+                vec![
+                    vec!["d".to_string(), "bad-quiz".to_string()],
+                    vec!["-".to_string()],
+                    vec!["quiz_json".to_string(), bad_quiz],
+                ],
+                "Lesson".to_string(),
+                "t-bq",
+            )
+            .unwrap();
+        let bq_body = serde_json::json!({ "event": bq_ev }).to_string();
+        let nip98_bq = sign_nip98_bearer_header(&educator, TEST_ORIGIN, "POST", "/api/v1/admin/classroom/publish", Some(bq_body.as_bytes()), "cl-bq", clock.now_unix());
+        let (st_bq, j_bq) = send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/publish", Some(&nip98_bq), None, Some(TEST_ORIGIN), Some("same-origin"), &bq_body, ip).await;
+        assert_eq!(st_bq, StatusCode::BAD_REQUEST);
+        assert_eq!(j_bq["error"], "CLASSROOM_QUIZ_SCHEMA_INVALID");
+
+        // 4. Zero-Custody Phone Signing Queue lifecycle (`sign-requests` -> `pending` -> tamper `400` -> `complete` -> `cancel`)
+        let draft_tags = vec![
+            vec!["d".to_string(), "phone-signed-l2".to_string()],
+            vec!["-".to_string()],
+            vec!["title".to_string(), "Lightning Backups".to_string()],
+            vec!["summary".to_string(), "Write down 12 words".to_string()],
+            vec!["course".to_string(), "community-tour".to_string()],
+            vec!["duration".to_string(), "8 min".to_string()],
+            vec!["format".to_string(), "Reading".to_string()],
+        ];
+        let draft_content = "# Backups\nNever share your seed phrase.".to_string();
+        let draft_body = serde_json::json!({
+            "kind": 30023,
+            "tags": draft_tags,
+            "content": draft_content,
+            "summary_label": "Publish lesson: Lightning Backups",
+        })
+        .to_string();
+
+        // Educator creates draft using QR Bearer + CSRF (zero NIP-07 required!)
+        let (st_sr, j_sr) = send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/sign-requests", Some(&edu_b), Some(&edu_csrf), Some(TEST_ORIGIN), Some("same-origin"), &draft_body, ip).await;
+        assert_eq!(st_sr, StatusCode::CREATED);
+        let req_id = j_sr["req_id"].as_str().unwrap().to_string();
+        assert!(req_id.starts_with("srq_") && req_id.len() == 28);
+        assert_eq!(j_sr["status"], "pending");
+        assert_eq!(j_sr["expires_at_unix"], clock.now_unix() + 600);
+
+        // Strict owner isolation: Owner calling /pending MUST NOT see Educator's draft!
+        let (st_own_p, j_own_p) = send_admin_req(&app, Method::GET, "/api/v1/admin/classroom/sign-requests/pending", Some(&own_b), None, None, None, "", ip).await;
+        assert_eq!(st_own_p, StatusCode::OK);
+        assert_eq!(j_own_p["requests"].as_array().unwrap().len(), 0);
+
+        // Educator calling /pending with Mobile NIP-98 sees their exact draft!
+        let edu_mob_pend_auth = sign_nip98_bearer_header(&educator, TEST_ORIGIN, "GET", "/api/v1/admin/classroom/sign-requests/pending", None, "mob-pend-1", clock.now_unix());
+        let (st_ep, j_ep) = send_admin_req(&app, Method::GET, "/api/v1/admin/classroom/sign-requests/pending", Some(&edu_mob_pend_auth), None, None, None, "", ip).await;
+        assert_eq!(st_ep, StatusCode::OK);
+        assert_eq!(j_ep["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(j_ep["requests"][0]["req_id"], req_id);
+
+        // Owner CANNOT cancel or complete Educator's draft!
+        let del_sr_uri = format!("/api/v1/admin/classroom/sign-requests/{req_id}");
+        let comp_sr_uri = format!("/api/v1/admin/classroom/sign-requests/{req_id}/complete");
+        assert_eq!(send_admin_req(&app, Method::DELETE, &del_sr_uri, Some(&own_b), Some(&own_csrf), Some(TEST_ORIGIN), Some("same-origin"), "", ip).await.0, StatusCode::NOT_FOUND);
+        let own_hijack_ev = owner.sign_nostr_event(clock.now_unix(), 30023, draft_tags.clone(), draft_content.clone(), "t-hj").unwrap();
+        let own_hj_body = serde_json::json!({ "signed_event": own_hijack_ev }).to_string();
+        let own_hj_auth = sign_nip98_bearer_header(&owner, TEST_ORIGIN, "POST", &comp_sr_uri, Some(own_hj_body.as_bytes()), "own-hj", clock.now_unix());
+        assert_eq!(send_admin_req(&app, Method::POST, &comp_sr_uri, Some(&own_hj_auth), None, None, None, &own_hj_body, ip).await.0, StatusCode::FORBIDDEN);
+
+        // Byte-for-byte tamper guard on /complete: altered content -> 400 ADMIN_SIGN_REQUEST_TAMPERED!
+        let tampered_ev = educator.sign_nostr_event(clock.now_unix(), 30023, draft_tags.clone(), "TAMPERED!".to_string(), "t-tamp").unwrap();
+        let tamp_body = serde_json::json!({ "signed_event": tampered_ev }).to_string();
+        let tamp_auth = sign_nip98_bearer_header(&educator, TEST_ORIGIN, "POST", &comp_sr_uri, Some(tamp_body.as_bytes()), "mob-tamp", clock.now_unix());
+        let (st_tamp, j_tamp) = send_admin_req(&app, Method::POST, &comp_sr_uri, Some(&tamp_auth), None, None, None, &tamp_body, ip).await;
+        assert_eq!(st_tamp, StatusCode::BAD_REQUEST);
+        assert_eq!(j_tamp["error"], "ADMIN_SIGN_REQUEST_TAMPERED");
+
+        // QR Bearer alone (no fresh NIP-98) DENIED 401 on /complete!
+        let exact_ev = educator.sign_nostr_event(clock.now_unix(), 30023, draft_tags.clone(), draft_content.clone(), "t-ok-phone").unwrap();
+        let exact_body = serde_json::json!({ "signed_event": exact_ev }).to_string();
+        assert_eq!(send_admin_req(&app, Method::POST, &comp_sr_uri, Some(&edu_b), Some(&edu_csrf), Some(TEST_ORIGIN), Some("same-origin"), &exact_body, ip).await.0, StatusCode::UNAUTHORIZED);
+
+        // Valid Mobile NIP-98 /complete publishes exact phone-signed event -> 200 OK!
+        let ok_comp_auth = sign_nip98_bearer_header(&educator, TEST_ORIGIN, "POST", &comp_sr_uri, Some(exact_body.as_bytes()), "mob-comp-1", clock.now_unix());
+        let (st_comp, j_comp) = send_admin_req(&app, Method::POST, &comp_sr_uri, Some(&ok_comp_auth), None, None, None, &exact_body, ip).await;
+        assert_eq!(st_comp, StatusCode::OK);
+        assert_eq!(j_comp["req_id"], req_id);
+        assert_eq!(j_comp["status"], "completed");
+        assert_eq!(j_comp["event_id"], exact_ev.id);
+        assert_eq!(j_comp["kind"], 30023);
+        assert_eq!(j_comp["d_slug"], "phone-signed-l2");
+
+        // Re-completing same req_id -> 409 CONFLICT!
+        let re_comp_auth = sign_nip98_bearer_header(&educator, TEST_ORIGIN, "POST", &comp_sr_uri, Some(exact_body.as_bytes()), "mob-comp-2", clock.now_unix());
+        assert_eq!(send_admin_req(&app, Method::POST, &comp_sr_uri, Some(&re_comp_auth), None, None, None, &exact_body, ip).await.0, StatusCode::CONFLICT);
+
+        // 5. GET /api/v1/admin/classroom reflects 1 course + 2 lessons + 0 pending sign requests!
+        let (st_cl, j_cl) = send_admin_req(&app, Method::GET, "/api/v1/admin/classroom", Some(&edu_b), None, None, None, "", ip).await;
+        assert_eq!(st_cl, StatusCode::OK);
+        assert_eq!(j_cl["courses"].as_array().unwrap().len(), 1);
+        assert_eq!(j_cl["courses"][0]["allowed_roles"], serde_json::json!(["tourist", "neighbor"]));
+        assert_eq!(j_cl["lessons"].as_array().unwrap().len(), 2);
+        assert_eq!(j_cl["pending_sign_requests"].as_array().unwrap().len(), 0);
+
+        // 6. Cancel flow + 16-cap + 600s TTL expiry (`410 GONE`)
+        let (st_c_req, j_c_req) = send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/sign-requests", Some(&edu_b), Some(&edu_csrf), Some(TEST_ORIGIN), Some("same-origin"), &draft_body, ip).await;
+        assert_eq!(st_c_req, StatusCode::CREATED);
+        let cancel_id = j_c_req["req_id"].as_str().unwrap().to_string();
+        let cancel_uri = format!("/api/v1/admin/classroom/sign-requests/{cancel_id}");
+        let (st_can, j_can) = send_admin_req(&app, Method::DELETE, &cancel_uri, Some(&edu_b), Some(&edu_csrf), Some(TEST_ORIGIN), Some("same-origin"), "", ip).await;
+        assert_eq!(st_can, StatusCode::OK);
+        assert_eq!(j_can["req_id"], cancel_id);
+        assert_eq!(j_can["status"], "cancelled");
+        assert_eq!(send_admin_req(&app, Method::DELETE, &cancel_uri, Some(&edu_b), Some(&edu_csrf), Some(TEST_ORIGIN), Some("same-origin"), "", ip).await.0, StatusCode::NOT_FOUND);
+
+        // Queue cap 16 -> 17th returns 429 RELAY_RATE_LIMITED
+        let mut first_expiring_id = String::new();
+        for idx in 0..16 {
+            let (st_q, j_q) = send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/sign-requests", Some(&edu_b), Some(&edu_csrf), Some(TEST_ORIGIN), Some("same-origin"), &draft_body, ip).await;
+            assert_eq!(st_q, StatusCode::CREATED, "draft #{idx} should succeed");
+            if idx == 0 {
+                first_expiring_id = j_q["req_id"].as_str().unwrap().to_string();
+            }
+        }
+        assert_eq!(
+            send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/sign-requests", Some(&edu_b), Some(&edu_csrf), Some(TEST_ORIGIN), Some("same-origin"), &draft_body, ip).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Advance clock > 600s -> expired request returns 410 GONE on /complete!
+        clock.advance_seconds(601);
+        let exp_comp_uri = format!("/api/v1/admin/classroom/sign-requests/{first_expiring_id}/complete");
+        let exp_ev = educator.sign_nostr_event(clock.now_unix(), 30023, draft_tags, draft_content, "t-exp-phone").unwrap();
+        let exp_body = serde_json::json!({ "signed_event": exp_ev }).to_string();
+        let exp_auth = sign_nip98_bearer_header(&educator, TEST_ORIGIN, "POST", &exp_comp_uri, Some(exp_body.as_bytes()), "mob-exp", clock.now_unix());
+        assert_eq!(
+            send_admin_req(&app, Method::POST, &exp_comp_uri, Some(&exp_auth), None, None, None, &exp_body, ip).await.0,
+            StatusCode::GONE
+        );
+
+        // Verify audit log chain integrity includes both direct publish & phone-signed actions!
+        let chain = verify_full_audit_chain(&state).await;
+        assert!(chain.iter().any(|e| e.action == "ADMIN_CLASSROOM_EVENT_PUBLISHED"));
+        assert!(chain.iter().any(|e| e.action == "ADMIN_CLASSROOM_PHONE_SIGNED"));
+    }
+
+    #[tokio::test]
+    async fn sprint_f_r2_sec_sf_01_classroom_forbids_channel_h_tags_for_educator_and_owner() {
+        let (state, app, clock, _rng, _tiles, owner, _board, _moderator, educator, _merchant, _neighbor, _banned) =
+            build_sprint_e_harness(serde_json::json!({ "elements": [] })).await;
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 71));
+
+        let (own_tok, own_csrf, _) = qr_login_helper(&app, &clock, &owner, "sf-r2-h-own", ip).await;
+        let (edu_tok, edu_csrf, _) = qr_login_helper(&app, &clock, &educator, "sf-r2-h-edu", ip).await;
+        let own_b = format!("Bearer {own_tok}");
+        let edu_b = format!("Bearer {edu_tok}");
+
+        let actors = [
+            ("educator", &educator, &edu_b, &edu_csrf),
+            ("owner", &owner, &own_b, &own_csrf),
+        ];
+        let channels = ["board-private", "merchants"];
+
+        for (label, vault, bearer, csrf) in actors {
+            for channel in channels {
+                let tags = vec![
+                    vec!["d".to_string(), format!("hijack-{label}-{channel}")],
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), channel.to_string()],
+                    vec!["title".to_string(), "Scoped Injection".to_string()],
+                ];
+                let ev = vault
+                    .sign_nostr_event(
+                        clock.now_unix(),
+                        30023,
+                        tags.clone(),
+                        "Attempted channel injection".to_string(),
+                        "t-h-pub",
+                    )
+                    .unwrap();
+                let pub_body = serde_json::json!({ "event": ev }).to_string();
+                let pub_auth = sign_nip98_bearer_header(
+                    vault,
+                    TEST_ORIGIN,
+                    "POST",
+                    "/api/v1/admin/classroom/publish",
+                    Some(pub_body.as_bytes()),
+                    &format!("h-pub-{label}-{channel}"),
+                    clock.now_unix(),
+                );
+                let (st_pub, j_pub) = send_admin_req(
+                    &app,
+                    Method::POST,
+                    "/api/v1/admin/classroom/publish",
+                    Some(&pub_auth),
+                    None,
+                    Some(TEST_ORIGIN),
+                    Some("same-origin"),
+                    &pub_body,
+                    ip,
+                )
+                .await;
+                assert_eq!(
+                    st_pub,
+                    StatusCode::BAD_REQUEST,
+                    "{label} publishing ['h', '{channel}'] MUST fail closed 400"
+                );
+                assert_eq!(j_pub["error"], "RELAY_CHANNEL_ACL_DENIED");
+
+                let sr_body = serde_json::json!({
+                    "kind": 30023,
+                    "tags": tags,
+                    "content": "Attempted channel injection draft",
+                    "summary_label": "Bad channel draft",
+                })
+                .to_string();
+                let (st_sr, j_sr) = send_admin_req(
+                    &app,
+                    Method::POST,
+                    "/api/v1/admin/classroom/sign-requests",
+                    Some(bearer),
+                    Some(csrf),
+                    Some(TEST_ORIGIN),
+                    Some("same-origin"),
+                    &sr_body,
+                    ip,
+                )
+                .await;
+                assert_eq!(
+                    st_sr,
+                    StatusCode::BAD_REQUEST,
+                    "{label} queuing ['h', '{channel}'] MUST fail closed 400"
+                );
+                assert_eq!(j_sr["error"], "RELAY_CHANNEL_ACL_DENIED");
+            }
+        }
+
+        // Confirm zero rows leaked into nostr_events or admin_sign_requests
+        let ev_count = state
+            .pool
+            .fetch_scalar_i64(
+                "SELECT COUNT(*) FROM nostr_events WHERE kind IN (30004, 30023)",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ev_count, 0);
+        let sr_count = state
+            .pool
+            .fetch_scalar_i64("SELECT COUNT(*) FROM admin_sign_requests", &[])
+            .await
+            .unwrap();
+        assert_eq!(sr_count, 0);
+    }
+
+    #[tokio::test]
+    async fn sprint_f_r2_sec_sf_02_zero_storefront_overwrite_across_claims_approve_and_shop_invites() {
+        let osm_payload = serde_json::json!({
+            "elements": [
+                {
+                    "type": "node",
+                    "id": 99101,
+                    "lat": -1.15010,
+                    "lon": 36.95010,
+                    "tags": { "name": "Original Shop A", "shop": "bakery", "payment:lightning": "yes" }
+                },
+                {
+                    "type": "node",
+                    "id": 99102,
+                    "lat": -1.15020,
+                    "lon": 36.95020,
+                    "tags": { "name": "Target Shop B", "amenity": "cafe", "payment:lightning": "yes" }
+                },
+                {
+                    "type": "node",
+                    "id": 99103,
+                    "lat": -1.15030,
+                    "lon": 36.95030,
+                    "tags": { "name": "Target Shop C", "shop": "supermarket", "payment:lightning": "yes" }
+                }
+            ]
+        });
+        let (state, app, clock, rng, _tiles, owner, _board, _moderator, _educator, merchant, neighbor, _banned) =
+            build_sprint_e_harness(osm_payload).await;
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 72));
+
+        let (own_tok, own_csrf, _) = qr_login_helper(&app, &clock, &owner, "sf-r2-ow-own", ip).await;
+        let own_b = format!("Bearer {own_tok}");
+
+        // Configure bbox & sync OSM nodes 99101, 99102, 99103
+        let cfg_body = r#"{"center_lat_e5":-115000,"center_lon_e5":3695000,"radius_meters":5000,"tile_proxy_enabled":true,"osm_sync_enabled":true}"#;
+        assert_eq!(
+            send_admin_req(&app, Method::PUT, "/api/v1/admin/map/config", Some(&own_b), Some(&own_csrf), Some(TEST_ORIGIN), Some("same-origin"), cfg_body, ip).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_admin_req(&app, Method::POST, "/api/v1/admin/map/osm-sync", Some(&own_b), Some(&own_csrf), Some(TEST_ORIGIN), Some("same-origin"), "", ip).await.0,
+            StatusCode::OK
+        );
+
+        // Seed ShopManager & CashierPos actors to confirm 403 RELAY_CHANNEL_ACL_DENIED remains intact
+        let shop_mgr = SeparatedKeyVault::generate_new(rng.as_ref(), "886101", "t-sm").unwrap();
+        let cashier = SeparatedKeyVault::generate_new(rng.as_ref(), "886102", "t-cp").unwrap();
+        state
+            .upsert_member(shop_mgr.nostr_pubkey_hex64(), &[CommunityRole::ShopManager], &[], false, "t")
+            .await
+            .unwrap();
+        state
+            .upsert_member(cashier.nostr_pubkey_hex64(), &[CommunityRole::CashierPos], &[], false, "t")
+            .await
+            .unwrap();
+
+        let claim_b_body = serde_json::json!({
+            "osm_node_id": 99102,
+            "steward_note": "Trying to claim second shop"
+        })
+        .to_string();
+
+        for (label, actor) in [("ShopManager", &shop_mgr), ("CashierPos", &cashier)] {
+            let auth = sign_nip98_bearer_header(
+                actor,
+                TEST_ORIGIN,
+                "POST",
+                "/api/v1/merchants/claims",
+                Some(claim_b_body.as_bytes()),
+                &format!("r2-deny-{label}"),
+                clock.now_unix(),
+            );
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/merchants/claims")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::AUTHORIZATION, auth)
+                        .body(Body::from(claim_b_body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label} must be 403");
+            let j: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert_eq!(j["error"], "RELAY_CHANNEL_ACL_DENIED");
+        }
+
+        // Part A: Existing VerifiedMerchant (even before owning a storefront) calling POST /api/v1/merchants/claims -> 409 MERCHANT_SHOP_ALREADY_CLAIMED!
+        let m_claim_auth = sign_nip98_bearer_header(
+            &merchant,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/merchants/claims",
+            Some(claim_b_body.as_bytes()),
+            "r2-vm-claim-1",
+            clock.now_unix(),
+        );
+        let resp_vm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/merchants/claims")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, m_claim_auth)
+                    .body(Body::from(claim_b_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_vm.status(), StatusCode::CONFLICT);
+        let j_vm: Value = serde_json::from_slice(&resp_vm.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j_vm["error"], "MERCHANT_SHOP_ALREADY_CLAIMED");
+
+        // VerifiedMerchant can STILL read GET /api/v1/merchants/claims/me (200 OK)
+        let m_get_auth = sign_nip98_bearer_header(
+            &merchant,
+            TEST_ORIGIN,
+            "GET",
+            "/api/v1/merchants/claims/me",
+            None,
+            "r2-vm-get-me",
+            clock.now_unix(),
+        );
+        let resp_vm_me = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/merchants/claims/me")
+                    .header(header::AUTHORIZATION, m_get_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_vm_me.status(), StatusCode::OK);
+
+        // Give `merchant` Original Shop A (`osm_node_id = 99101`)
+        let m_sf_uri = format!("/api/v1/admin/map/merchants/{}", merchant.nostr_pubkey_hex64());
+        let orig_shop_a = serde_json::json!({
+            "public_shop_lat_e5": -115_010,
+            "public_shop_lon_e5": 3_695_010,
+            "landmark_label": "Original A Corner",
+            "shop_name": "Original Shop A",
+            "shop_category": "bakery",
+            "publish_public_pin": true,
+            "osm_node_id": 99101
+        })
+        .to_string();
+        assert_eq!(
+            send_admin_req(&app, Method::PUT, &m_sf_uri, Some(&own_b), Some(&own_csrf), Some(TEST_ORIGIN), Some("same-origin"), &orig_shop_a, ip).await.0,
+            StatusCode::OK
+        );
+
+        // Part B: Neighbor submits valid pending claim for Shop B (99102), then acquires a storefront before admin approves ->
+        //         Approving MUST fail with 409 MERCHANT_SHOP_ALREADY_CLAIMED without overwriting existing storefront!
+        let n_claim_auth = sign_nip98_bearer_header(
+            &neighbor,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/merchants/claims",
+            Some(claim_b_body.as_bytes()),
+            "r2-n-claim-b",
+            clock.now_unix(),
+        );
+        let resp_nc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/merchants/claims")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, n_claim_auth)
+                    .body(Body::from(claim_b_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_nc.status(), StatusCode::CREATED);
+        let j_nc: Value = serde_json::from_slice(&resp_nc.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let pending_claim_id = j_nc["claim"]["claim_id"].as_str().unwrap().to_string();
+
+        // Neighbor acquires an existing non-OSM storefront before claim approval
+        state
+            .pool
+            .execute(
+                "INSERT INTO verified_merchant_storefronts \
+                 (merchant_pubkey, community_slug, public_shop_lat_e5, public_shop_lon_e5, \
+                  landmark_label, shop_name, shop_category, publish_public_pin, osm_node_id, \
+                  osm_sync_consent, updated_at_unix) \
+                 VALUES (?1, ?2, -115015, 3695015, 'Neighbor Existing Stall', 'Neighbor Original Shop', 'grocer', 1, NULL, 0, ?3)",
+                &[
+                    BindParam::Text(neighbor.nostr_pubkey_hex64()),
+                    BindParam::Text(&state.config.community_slug),
+                    BindParam::I64(clock.now_unix()),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let approve_uri = format!("/api/v1/admin/merchants/claims/{pending_claim_id}/approve");
+        let (st_app, j_app) = send_admin_req(
+            &app,
+            Method::POST,
+            &approve_uri,
+            Some(&own_b),
+            Some(&own_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            "{}",
+            ip,
+        )
+        .await;
+        assert_eq!(st_app, StatusCode::CONFLICT);
+        assert_eq!(j_app["error"], "MERCHANT_SHOP_ALREADY_CLAIMED");
+
+        // Verify neighbor's existing storefront was NOT overwritten & claim remains pending
+        let n_shop_row = state
+            .pool
+            .fetch_optional(
+                "SELECT shop_name, osm_node_id FROM verified_merchant_storefronts WHERE merchant_pubkey = ?1",
+                &[BindParam::Text(neighbor.nostr_pubkey_hex64())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n_shop_row.try_get_string("shop_name").unwrap(), "Neighbor Original Shop");
+        assert_eq!(n_shop_row.try_get_opt_i64("osm_node_id").unwrap(), None);
+        let claim_status = state
+            .pool
+            .fetch_optional(
+                "SELECT status FROM merchant_verification_claims WHERE claim_id = ?1",
+                &[BindParam::Text(&pending_claim_id)],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_string("status")
+            .unwrap();
+        assert_eq!(claim_status, "pending");
+
+        // Part C: Existing VerifiedMerchant / storefront owner (`merchant`, owning Original Shop A / 99101)
+        //         redeeming a shop-linked invite for Shop C (99103) -> 409 MERCHANT_SHOP_ALREADY_CLAIMED,
+        //         tx rolls back without burning `uses`, and Original Shop A remains completely untouched!
+        let shop_c_invite_body = serde_json::json!({
+            "osm_node_id": 99103,
+            "shop_name": "Target Shop C",
+            "shop_category": "supermarket",
+            "public_shop_lat_e5": -115_030,
+            "public_shop_lon_e5": 3_695_030,
+            "landmark_label": "Shop C Plaza",
+            "ttl_seconds": 3600
+        })
+        .to_string();
+        let (st_si, j_si) = send_admin_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/merchants/shop-invite",
+            Some(&own_b),
+            Some(&own_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &shop_c_invite_body,
+            ip,
+        )
+        .await;
+        assert_eq!(st_si, StatusCode::CREATED);
+        let inv_code_c = j_si["invite_code"].as_str().unwrap().to_string();
+        let inv_sha_c = j_si["code_sha256"].as_str().unwrap().to_string();
+
+        let redeem_body = serde_json::json!({ "invite_code": inv_code_c }).to_string();
+        let redeem_auth = sign_nip98_bearer_header(
+            &merchant,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/admission/redeem",
+            Some(redeem_body.as_bytes()),
+            "r2-vm-redeem-c",
+            clock.now_unix(),
+        );
+        let resp_red = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admission/redeem")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, redeem_auth)
+                    .extension(ConnectInfo(SocketAddr::new(ip, 51400)))
+                    .body(Body::from(redeem_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_red.status(), StatusCode::CONFLICT);
+        let j_red: Value = serde_json::from_slice(&resp_red.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j_red["error"], "MERCHANT_SHOP_ALREADY_CLAIMED");
+
+        // Confirm invite uses remained 0 AND merchant's Original Shop A (99101) is untouched!
+        let uses_c = state
+            .pool
+            .fetch_scalar_i32(
+                "SELECT uses FROM admission_invites WHERE code_sha256 = ?1",
+                &[BindParam::Text(&inv_sha_c)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(uses_c, 0, "rolled-back conflict must NOT burn invite uses");
+
+        let m_shop_row = state
+            .pool
+            .fetch_optional(
+                "SELECT shop_name, osm_node_id FROM verified_merchant_storefronts WHERE merchant_pubkey = ?1",
+                &[BindParam::Text(merchant.nostr_pubkey_hex64())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m_shop_row.try_get_string("shop_name").unwrap(), "Original Shop A");
+        assert_eq!(m_shop_row.try_get_opt_i64("osm_node_id").unwrap(), Some(99101));
+    }
+
+    #[tokio::test]
+    async fn sprint_f_r2_sec_sf_03_05_06_07_defense_in_depth_classroom_osm_bbox_otel_and_tourist_revoke() {
+        let (state, app, clock, rng, _tiles, owner, _board, _moderator, educator, _merchant, neighbor, _banned) =
+            build_sprint_e_harness(serde_json::json!({ "elements": [] })).await;
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 73));
+
+        let (own_tok, own_csrf, _) = qr_login_helper(&app, &clock, &owner, "sf-r2-did-own", ip).await;
+        let (edu_tok, edu_csrf, _) = qr_login_helper(&app, &clock, &educator, "sf-r2-did-edu", ip).await;
+        let own_b = format!("Bearer {own_tok}");
+        let edu_b = format!("Bearer {edu_tok}");
+
+        // Configure bbox around Ruiru (-1.15, 36.95, 5km)
+        let cfg_body = r#"{"center_lat_e5":-115000,"center_lon_e5":3695000,"radius_meters":5000,"tile_proxy_enabled":true,"osm_sync_enabled":true}"#;
+        assert_eq!(
+            send_admin_req(&app, Method::PUT, "/api/v1/admin/map/config", Some(&own_b), Some(&own_csrf), Some(TEST_ORIGIN), Some("same-origin"), cfg_body, ip).await.0,
+            StatusCode::OK
+        );
+
+        // 1. SEC-SF-03: Zero-GPS across ALL draft tag values AND summary_label on /sign-requests
+        let gps_in_tag_body = serde_json::json!({
+            "kind": 30023,
+            "tags": [
+                ["d", "gps-tag-test"],
+                ["-"],
+                ["title", "Workshop at -1.1501, 36.9502"]
+            ],
+            "content": "Safe body text",
+            "summary_label": "Publish workshop"
+        })
+        .to_string();
+        let (st_gt, j_gt) = send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/sign-requests", Some(&edu_b), Some(&edu_csrf), Some(TEST_ORIGIN), Some("same-origin"), &gps_in_tag_body, ip).await;
+        assert_eq!(st_gt, StatusCode::BAD_REQUEST);
+        assert_eq!(j_gt["error"], "ZERO_GPS_VIOLATION");
+
+        let gps_in_label_body = serde_json::json!({
+            "kind": 30023,
+            "tags": [
+                ["d", "gps-label-test"],
+                ["-"],
+                ["title", "Safe Workshop Title"]
+            ],
+            "content": "Safe body text",
+            "summary_label": "Meet at geo:-1.1501,36.9502"
+        })
+        .to_string();
+        let (st_gl, j_gl) = send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/sign-requests", Some(&edu_b), Some(&edu_csrf), Some(TEST_ORIGIN), Some("same-origin"), &gps_in_label_body, ip).await;
+        assert_eq!(st_gl, StatusCode::BAD_REQUEST);
+        assert_eq!(j_gl["error"], "ZERO_GPS_VIOLATION");
+
+        // 2. SEC-SF-05: Already-expired NIP-40 event rejected 400 AND tombstoned event.id rejected 409!
+        let expired_ev = educator
+            .sign_nostr_event(
+                clock.now_unix(),
+                30023,
+                vec![
+                    vec!["d".to_string(), "expired-lesson".to_string()],
+                    vec!["-".to_string()],
+                    vec!["expiration".to_string(), (clock.now_unix() - 1).to_string()],
+                ],
+                "Already expired".to_string(),
+                "t-exp-ev",
+            )
+            .unwrap();
+        let exp_body = serde_json::json!({ "event": expired_ev }).to_string();
+        let exp_auth = sign_nip98_bearer_header(&educator, TEST_ORIGIN, "POST", "/api/v1/admin/classroom/publish", Some(exp_body.as_bytes()), "r2-exp-pub", clock.now_unix());
+        let (st_exp, j_exp) = send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/publish", Some(&exp_auth), None, Some(TEST_ORIGIN), Some("same-origin"), &exp_body, ip).await;
+        assert_eq!(st_exp, StatusCode::BAD_REQUEST);
+        assert_eq!(j_exp["error"], "ADMIN_CLASSROOM_EXPIRED_EVENT");
+
+        let tomb_ev = educator
+            .sign_nostr_event(
+                clock.now_unix(),
+                30023,
+                vec![
+                    vec!["d".to_string(), "tombstoned-lesson".to_string()],
+                    vec!["-".to_string()],
+                ],
+                "Purged lesson".to_string(),
+                "t-tomb-ev",
+            )
+            .unwrap();
+        crate::tombstone_ledger::record_tombstone(
+            &state.pool,
+            crate::tombstone_ledger::TombstoneArtifactType::Event,
+            &tomb_ev.id,
+            clock.now_unix(),
+            "MODERATION_PURGE",
+            "t-tomb",
+        )
+        .await
+        .unwrap();
+        let tomb_body = serde_json::json!({ "event": tomb_ev }).to_string();
+        let tomb_auth = sign_nip98_bearer_header(&educator, TEST_ORIGIN, "POST", "/api/v1/admin/classroom/publish", Some(tomb_body.as_bytes()), "r2-tomb-pub", clock.now_unix());
+        let (st_tomb, j_tomb) = send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/publish", Some(&tomb_auth), None, Some(TEST_ORIGIN), Some("same-origin"), &tomb_body, ip).await;
+        assert_eq!(st_tomb, StatusCode::CONFLICT);
+        assert_eq!(j_tomb["error"], "ADMIN_CLASSROOM_EVENT_TOMBSTONED");
+
+        // 3. SEC-SF-07 (Quiz q.id & c.id HTML + BiDi rejection)
+        let quiz_html_qid = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "quiz-ok",
+            "pass_threshold_pct": 80,
+            "questions": [{
+                "id": "<script>alert(1)</script>",
+                "prompt_plain_text": "Pick one",
+                "choices": [
+                    { "id": "a", "text_plain_text": "A" },
+                    { "id": "b", "text_plain_text": "B" }
+                ],
+                "correct_choice_id": "a",
+                "explanation_plain_text": null
+            }]
+        })
+        .to_string();
+        let qh_body = serde_json::json!({
+            "kind": 30023,
+            "tags": [["d", "quiz-html-qid"], ["-"], ["quiz_json", quiz_html_qid]],
+            "content": "Safe",
+            "summary_label": "Bad qid"
+        })
+        .to_string();
+        let (st_qh, j_qh) = send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/sign-requests", Some(&edu_b), Some(&edu_csrf), Some(TEST_ORIGIN), Some("same-origin"), &qh_body, ip).await;
+        assert_eq!(st_qh, StatusCode::BAD_REQUEST);
+        assert_eq!(j_qh["error"], "CLASSROOM_RAW_HTML_REJECTED");
+
+        let quiz_bidi_cid = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "quiz-ok-2",
+            "pass_threshold_pct": 80,
+            "questions": [{
+                "id": "q1",
+                "prompt_plain_text": "Pick one",
+                "choices": [
+                    { "id": "a\u{202E}evil", "text_plain_text": "A" },
+                    { "id": "b", "text_plain_text": "B" }
+                ],
+                "correct_choice_id": "a\u{202E}evil",
+                "explanation_plain_text": null
+            }]
+        })
+        .to_string();
+        let qb_body = serde_json::json!({
+            "kind": 30023,
+            "tags": [["d", "quiz-bidi-cid"], ["-"], ["quiz_json", quiz_bidi_cid]],
+            "content": "Safe",
+            "summary_label": "Bad cid"
+        })
+        .to_string();
+        let (st_qb, j_qb) = send_admin_req(&app, Method::POST, "/api/v1/admin/classroom/sign-requests", Some(&edu_b), Some(&edu_csrf), Some(TEST_ORIGIN), Some("same-origin"), &qb_body, ip).await;
+        assert_eq!(st_qb, StatusCode::BAD_REQUEST);
+        assert_eq!(j_qb["error"], "CLASSROOM_QUIZ_SCHEMA_INVALID");
+
+        // 4. SEC-SF-07 (OSM out-of-bbox row rejected 400 MAP_TILE_OUT_OF_BOUNDS on POST /api/v1/merchants/claims)
+        state
+            .pool
+            .execute(
+                "INSERT INTO regional_btcmap_merchants \
+                 (btcmap_id, name, category, lat_e5, lon_e5, osm_node_id, verified_by_community, \
+                  synced_at_unix, neighborhood, opening_hours, accepts_lightning, accepts_onchain) \
+                 VALUES ('osm:node:99555', 'Mombasa Far Shop', 'cafe', -404347, 3966821, 99555, 0, \
+                         ?1, 'Mombasa', '', 1, 0)",
+                &[BindParam::I64(clock.now_unix())],
+            )
+            .await
+            .unwrap();
+        let oob_claim_body = serde_json::json!({ "osm_node_id": 99555 }).to_string();
+        let oob_claim_auth = sign_nip98_bearer_header(
+            &neighbor,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/merchants/claims",
+            Some(oob_claim_body.as_bytes()),
+            "r2-oob-osm-claim",
+            clock.now_unix(),
+        );
+        let resp_oob = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/merchants/claims")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, oob_claim_auth)
+                    .body(Body::from(oob_claim_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_oob.status(), StatusCode::BAD_REQUEST);
+        let j_oob: Value = serde_json::from_slice(&resp_oob.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j_oob["error"], "MAP_TILE_OUT_OF_BOUNDS");
+
+        // 5. SEC-SF-07 (Volatile tourist redeeming invite is eagerly revoked from active_tourists)
+        let upgrading_tourist = SeparatedKeyVault::generate_new(rng.as_ref(), "887777", "t-up-t").unwrap();
+        state.register_active_tourist(upgrading_tourist.nostr_pubkey_hex64());
+        assert!(state.has_volatile_tourist_entry(upgrading_tourist.nostr_pubkey_hex64()));
+
+        let (st_inv, j_inv) = send_admin_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/invites",
+            Some(&own_b),
+            Some(&own_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            r#"{"role":"neighbor","max_uses":1,"ttl_seconds":3600}"#,
+            ip,
+        )
+        .await;
+        assert_eq!(st_inv, StatusCode::CREATED);
+        let inv_code = j_inv["invite_code"].as_str().unwrap().to_string();
+        let redeem_body = serde_json::json!({ "invite_code": inv_code }).to_string();
+        let redeem_auth = sign_nip98_bearer_header(
+            &upgrading_tourist,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/admission/redeem",
+            Some(redeem_body.as_bytes()),
+            "r2-up-t-redeem",
+            clock.now_unix(),
+        );
+        let resp_up = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admission/redeem")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, redeem_auth)
+                    .extension(ConnectInfo(SocketAddr::new(ip, 51401)))
+                    .body(Body::from(redeem_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_up.status(), StatusCode::OK);
+        assert!(
+            !state.has_volatile_tourist_entry(upgrading_tourist.nostr_pubkey_hex64()),
+            "admission_redeem_handler MUST eagerly revoke active_tourists entry"
+        );
+
+        // 6. SEC-SF-06: Verify otel-collector.yaml runs JSON double-quoted steward_note rule BEFORE unquoted fallback
+        let otel_yaml = include_str!("../../../../infra/compose/otel-collector.yaml");
+        let quoted_pat = r#"\"steward_note\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\""#;
+        let fallback_pat = r#"steward_note\\s*\"?\\s*[:=]\\s*\"?[^\\r\\n\"''{}]+"#;
+        let quoted_pos = otel_yaml.find(quoted_pat).expect("JSON quoted steward_note OTTL rule missing");
+        let fallback_pos = otel_yaml.find(fallback_pat).expect("unquoted steward_note OTTL fallback missing");
+        assert!(
+            quoted_pos < fallback_pos,
+            "JSON double-quoted steward_note OTTL rule MUST run before unquoted fallback"
+        );
     }
 }

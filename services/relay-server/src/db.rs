@@ -32,6 +32,9 @@ const SQLITE_ADR07_STOREFRONTS_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_sqlite/0004_merchant_storefronts.sql");
 const SQLITE_ADR07_A1_MAP_CONFIG_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_sqlite/0005_admin_map_config_and_osm_fields.sql");
+const SQLITE_SPRINT_F_MIGRATION_SQL: &str = include_str!(
+    "../../../migrations/relay_sqlite/0006_merchant_claims_shop_invites_and_sign_queue.sql"
+);
 
 const PG_INITIAL_SCHEMA_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0001_initial_schema.sql");
@@ -43,6 +46,9 @@ const PG_ADR07_STOREFRONTS_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0004_merchant_storefronts.sql");
 const PG_ADR07_A1_MAP_CONFIG_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0005_admin_map_config_and_osm_fields.sql");
+const PG_SPRINT_F_MIGRATION_SQL: &str = include_str!(
+    "../../../migrations/relay_postgres/0006_merchant_claims_shop_invites_and_sign_queue.sql"
+);
 
 const POSTGRES_MAX_CONNECTIONS: u32 = 16;
 const POSTGRES_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -148,6 +154,7 @@ pub enum BindParam<'a> {
     I64(i64),
     OptI64(Option<i64>),
     I32(i32),
+    OptI32(Option<i32>),
     Bytes(&'a [u8]),
 }
 
@@ -162,6 +169,7 @@ fn bind_sqlite<'q>(
             BindParam::I64(v) => q.bind(v),
             BindParam::OptI64(v) => q.bind(v),
             BindParam::I32(v) => q.bind(v),
+            BindParam::OptI32(v) => q.bind(v),
             BindParam::Bytes(v) => q.bind(v),
         };
     }
@@ -179,6 +187,7 @@ fn bind_postgres<'q>(
             BindParam::I64(v) => q.bind(v),
             BindParam::OptI64(v) => q.bind(v),
             BindParam::I32(v) => q.bind(v),
+            BindParam::OptI32(v) => q.bind(v),
             BindParam::Bytes(v) => q.bind(v),
         };
     }
@@ -196,6 +205,7 @@ fn bind_sqlite_scalar<'q, O>(
             BindParam::I64(v) => q.bind(v),
             BindParam::OptI64(v) => q.bind(v),
             BindParam::I32(v) => q.bind(v),
+            BindParam::OptI32(v) => q.bind(v),
             BindParam::Bytes(v) => q.bind(v),
         };
     }
@@ -213,6 +223,7 @@ fn bind_postgres_scalar<'q, O>(
             BindParam::I64(v) => q.bind(v),
             BindParam::OptI64(v) => q.bind(v),
             BindParam::I32(v) => q.bind(v),
+            BindParam::OptI32(v) => q.bind(v),
             BindParam::Bytes(v) => q.bind(v),
         };
     }
@@ -793,6 +804,13 @@ impl RelayRow {
     }
 
     pub fn try_get_i32(&self, col: &str) -> Result<i32, sqlx::Error> {
+        match self {
+            Self::Sqlite(r) => r.try_get(col),
+            Self::Postgres(r) => r.try_get(col),
+        }
+    }
+
+    pub fn try_get_opt_i32(&self, col: &str) -> Result<Option<i32>, sqlx::Error> {
         match self {
             Self::Sqlite(r) => r.try_get(col),
             Self::Postgres(r) => r.try_get(col),
@@ -1641,10 +1659,25 @@ pub async fn init_sqlite_pool(database_url: &str) -> Result<SqlitePool, DomainEr
             }
         }
     }
+
+    for raw_stmt in SQLITE_SPRINT_F_MIGRATION_SQL.split(';') {
+        let stmt = strip_leading_sql_comments(raw_stmt);
+        if stmt.is_empty() || stmt.to_ascii_uppercase().starts_with("PRAGMA ") {
+            continue;
+        }
+        sqlx::query(stmt).execute(&pool).await.map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "relay-server::sqlite",
+                "init-schema-0006",
+            )
+            .with_detail("failed applying relay_sqlite migration 0006")
+        })?;
+    }
     Ok(pool)
 }
 
-/// Idempotently applies PostgreSQL `0001`..`0005` forward migrations using `sqlx::raw_sql`
+/// Idempotently applies PostgreSQL `0001`..`0006` forward migrations using `sqlx::raw_sql`
 /// (PostgreSQL simple-query protocol). Never echoes SQL errors or DSN details.
 pub async fn apply_postgres_migrations(pool: &PgPool, trace_id: &str) -> Result<(), DomainError> {
     sqlx::raw_sql(PG_INITIAL_SCHEMA_SQL)
@@ -1705,6 +1738,18 @@ pub async fn apply_postgres_migrations(pool: &PgPool, trace_id: &str) -> Result<
                 trace_id,
             )
             .with_detail("failed applying relay_postgres migration 0005")
+        })?;
+
+    sqlx::raw_sql(PG_SPRINT_F_MIGRATION_SQL)
+        .execute(pool)
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "relay-server::postgres",
+                trace_id,
+            )
+            .with_detail("failed applying relay_postgres migration 0006")
         })?;
 
     Ok(())
@@ -2110,6 +2155,210 @@ mod tests {
         assert_eq!(row.try_get_string("opening_hours").unwrap(), "Mo-Fr 08:00-18:00");
         assert_eq!(row.try_get_i32("accepts_lightning").unwrap(), 1);
         assert_eq!(row.try_get_i32("accepts_onchain").unwrap(), 1);
+        pool2.close().await;
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn migration_0006_sqlite_idempotency_check_and_partial_unique_constraints() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pca_m0006_idemp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let db_file = tmp_dir.join("relay_0006.db");
+        let _ = std::fs::remove_file(&db_file);
+        let url = format!("sqlite://{}", db_file.to_string_lossy().replace('\\', "/"));
+
+        let p1 = init_sqlite_pool(&url).await.unwrap();
+        let pool1 = RelayDbPool::Sqlite(p1);
+        let pk_a = "a".repeat(64);
+        let pk_b = "b".repeat(64);
+        let code_sha = "c".repeat(64);
+
+        // 1. Seed parent admission_invites row -> valid admission_invite_shop_links succeeds
+        pool1
+            .execute(
+                "INSERT INTO admission_invites \
+                 (code_sha256, target_role, issued_by_pubkey, issued_at_unix, expires_at_unix, max_uses, uses, revoked) \
+                 VALUES (?1, 'verified_merchant', ?2, 1700000000, 1700003600, 1, 0, 0)",
+                &[BindParam::Text(&code_sha), BindParam::Text(&pk_a)],
+            )
+            .await
+            .unwrap();
+        pool1
+            .execute(
+                "INSERT INTO admission_invite_shop_links \
+                 (code_sha256, osm_node_id, shop_name, shop_category, public_shop_lat_e5, public_shop_lon_e5, landmark_label, created_at_unix) \
+                 VALUES (?1, 9001, 'Mombasa Roasters', 'cafe', -129206, 3682195, 'Near Blue Gate', 1700000000)",
+                &[BindParam::Text(&code_sha)],
+            )
+            .await
+            .unwrap();
+
+        // Out-of-range latitude CHECK rejected on admission_invite_shop_links
+        let code_sha2 = "d".repeat(64);
+        pool1
+            .execute(
+                "INSERT INTO admission_invites \
+                 (code_sha256, target_role, issued_by_pubkey, issued_at_unix, expires_at_unix, max_uses, uses, revoked) \
+                 VALUES (?1, 'verified_merchant', ?2, 1700000000, 1700003600, 1, 0, 0)",
+                &[BindParam::Text(&code_sha2), BindParam::Text(&pk_a)],
+            )
+            .await
+            .unwrap();
+        assert!(pool1
+            .execute(
+                "INSERT INTO admission_invite_shop_links \
+                 (code_sha256, osm_node_id, shop_name, shop_category, public_shop_lat_e5, public_shop_lon_e5, landmark_label, created_at_unix) \
+                 VALUES (?1, NULL, 'Bad Coords', 'cafe', 9000000, 0, 'Pole', 1700000000)",
+                &[BindParam::Text(&code_sha2)],
+            )
+            .await
+            .is_err());
+
+        // 2. Partial unique index idx_verified_merchant_storefronts_osm_node_unique:
+        //    Allows multiple NULL osm_node_id storefronts, rejects duplicate non-NULL osm_node_id!
+        pool1
+            .execute(
+                "INSERT INTO verified_merchant_storefronts \
+                 (merchant_pubkey, community_slug, public_shop_lat_e5, public_shop_lon_e5, landmark_label, \
+                  shop_name, shop_category, publish_public_pin, osm_node_id, osm_sync_consent, updated_at_unix) \
+                 VALUES (?1, 'test-slug', -129206, 3682195, 'Market', 'Shop A', 'cafe', 1, 777, 0, 1700000000)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .unwrap();
+        assert!(pool1
+            .execute(
+                "INSERT INTO verified_merchant_storefronts \
+                 (merchant_pubkey, community_slug, public_shop_lat_e5, public_shop_lon_e5, landmark_label, \
+                  shop_name, shop_category, publish_public_pin, osm_node_id, osm_sync_consent, updated_at_unix) \
+                 VALUES (?1, 'test-slug', -129206, 3682195, 'Market', 'Shop B', 'cafe', 1, 777, 0, 1700000000)",
+                &[BindParam::Text(&pk_b)],
+            )
+            .await
+            .is_err());
+        let pk_c = "e".repeat(64);
+        let pk_d = "f".repeat(64);
+        for pk in [&pk_c, &pk_d] {
+            pool1
+                .execute(
+                    "INSERT INTO verified_merchant_storefronts \
+                     (merchant_pubkey, community_slug, public_shop_lat_e5, public_shop_lon_e5, landmark_label, \
+                      shop_name, shop_category, publish_public_pin, osm_node_id, osm_sync_consent, updated_at_unix) \
+                     VALUES (?1, 'test-slug', -129206, 3682195, 'Market', 'Non-OSM', 'cafe', 1, NULL, 0, 1700000000)",
+                    &[BindParam::Text(pk)],
+                )
+                .await
+                .unwrap();
+        }
+
+        // 3. Partial unique index idx_merchant_claims_one_pending_per_claimant:
+        //    Allows 1 pending claim per claimant; rejects 2nd pending; allows 2nd after 1st is withdrawn!
+        pool1
+            .execute(
+                "INSERT INTO merchant_verification_claims \
+                 (claim_id, claimant_pubkey, osm_node_id, requested_shop_name, requested_category, \
+                  requested_landmark, requested_lat_e5, requested_lon_e5, steward_note, status, \
+                  reviewed_by_pubkey, review_reason, created_at_unix, updated_at_unix) \
+                 VALUES ('mcl_000000000000000000000001', ?1, NULL, 'Bakery', 'bakery', 'Corner', \
+                         ?2, ?3, 'Ask for me', 'pending', NULL, '', 1700000000, 1700000000)",
+                &[
+                    BindParam::Text(&pk_a),
+                    BindParam::OptI32(None),
+                    BindParam::OptI32(None),
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(pool1
+            .execute(
+                "INSERT INTO merchant_verification_claims \
+                 (claim_id, claimant_pubkey, osm_node_id, requested_shop_name, requested_category, \
+                  requested_landmark, requested_lat_e5, requested_lon_e5, steward_note, status, \
+                  reviewed_by_pubkey, review_reason, created_at_unix, updated_at_unix) \
+                 VALUES ('mcl_000000000000000000000002', ?1, NULL, 'Bakery 2', 'bakery', 'Corner', \
+                         NULL, NULL, '', 'pending', NULL, '', 1700000001, 1700000001)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .is_err());
+        pool1
+            .execute(
+                "UPDATE merchant_verification_claims SET status = 'withdrawn' \
+                 WHERE claim_id = 'mcl_000000000000000000000001'",
+                &[],
+            )
+            .await
+            .unwrap();
+        pool1
+            .execute(
+                "INSERT INTO merchant_verification_claims \
+                 (claim_id, claimant_pubkey, osm_node_id, requested_shop_name, requested_category, \
+                  requested_landmark, requested_lat_e5, requested_lon_e5, steward_note, status, \
+                  reviewed_by_pubkey, review_reason, created_at_unix, updated_at_unix) \
+                 VALUES ('mcl_000000000000000000000002', ?1, NULL, 'Bakery 2', 'bakery', 'Corner', \
+                         -129206, 3682195, '', 'pending', NULL, '', 1700000002, 1700000002)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .unwrap();
+
+        // 4. admin_sign_requests CHECK constraints (kind IN (30004, 30023), expires_at_unix > created_at_unix)
+        pool1
+            .execute(
+                "INSERT INTO admin_sign_requests \
+                 (req_id, author_pubkey, kind, d_slug, summary_label, tags_json, content, status, \
+                  published_event_id, created_at_unix, expires_at_unix, updated_at_unix) \
+                 VALUES ('srq_000000000000000000000001', ?1, 30023, 'btc-101', 'Lesson 1', '[[\"d\",\"btc-101\"],[\"-\"]]', \
+                         'Hello', 'pending', NULL, 1700000000, 1700000600, 1700000000)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .unwrap();
+        // Invalid kind = 1 rejected
+        assert!(pool1
+            .execute(
+                "INSERT INTO admin_sign_requests \
+                 (req_id, author_pubkey, kind, d_slug, summary_label, tags_json, content, status, \
+                  published_event_id, created_at_unix, expires_at_unix, updated_at_unix) \
+                 VALUES ('srq_000000000000000000000002', ?1, 1, 'bad', 'Bad', '[]', \
+                         'Hello', 'pending', NULL, 1700000000, 1700000600, 1700000000)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .is_err());
+        // expires_at_unix <= created_at_unix rejected
+        assert!(pool1
+            .execute(
+                "INSERT INTO admin_sign_requests \
+                 (req_id, author_pubkey, kind, d_slug, summary_label, tags_json, content, status, \
+                  published_event_id, created_at_unix, expires_at_unix, updated_at_unix) \
+                 VALUES ('srq_000000000000000000000003', ?1, 30004, 'bad-exp', 'Bad', '[]', \
+                         'Hello', 'pending', NULL, 1700000000, 1700000000, 1700000000)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .is_err());
+
+        pool1.close().await;
+
+        // 5. Re-opening existing DB applies 0006 idempotently and preserves OptI32 decoding!
+        let p2 = init_sqlite_pool(&url).await.unwrap();
+        let pool2 = RelayDbPool::Sqlite(p2);
+        let row = pool2
+            .fetch_optional(
+                "SELECT requested_lat_e5, requested_lon_e5 FROM merchant_verification_claims \
+                 WHERE claim_id = 'mcl_000000000000000000000001'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get_opt_i32("requested_lat_e5").unwrap(), None);
+        assert_eq!(row.try_get_opt_i32("requested_lon_e5").unwrap(), None);
         pool2.close().await;
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

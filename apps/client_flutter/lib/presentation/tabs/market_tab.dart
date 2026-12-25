@@ -19,6 +19,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../screens/local_merchant_map_sheet.dart';
+import '../screens/merchant_claim_sheet.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
@@ -47,6 +48,8 @@ class MarketTabBody extends StatefulWidget {
     this.isLiveCommunityMode = false,
     this.isLiveNetworkEnabled = false,
     this.onRefreshMerchants,
+    this.onClaimOsmShop,
+    this.onRequestNewShop,
   });
 
   final AppRuntimeFacade? facade;
@@ -69,6 +72,8 @@ class MarketTabBody extends StatefulWidget {
   final bool isLiveCommunityMode;
   final bool isLiveNetworkEnabled;
   final VoidCallback? onRefreshMerchants;
+  final ValueChanged<MarketMerchantItem>? onClaimOsmShop;
+  final VoidCallback? onRequestNewShop;
 
   @override
   State<MarketTabBody> createState() => _MarketTabBodyState();
@@ -85,6 +90,70 @@ class _MarketTabBodyState extends State<MarketTabBody> {
 
   String _selectedFilter = _kFilterAll;
   String _selectedMerchantFilter = _kMerchantFilterAll;
+  MerchantVerificationClaimModel? _myClaim;
+  bool _claimLoadedForMerchants = false;
+
+  bool get _canClaimShop =>
+      widget.facade?.canClaimMerchantShop ??
+      (widget.onClaimOsmShop != null || widget.onRequestNewShop != null);
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.section == MarketSection.merchants) {
+      _refreshMyClaim().ignore();
+    }
+  }
+
+  Future<void> _refreshMyClaim() async {
+    final AppRuntimeFacade? facade = widget.facade;
+    if (facade == null || !facade.canClaimMerchantShop) {
+      if (mounted && _myClaim != null) {
+        setState(() => _myClaim = null);
+      }
+      return;
+    }
+    _claimLoadedForMerchants = true;
+    try {
+      final MerchantVerificationClaimModel? claim =
+          await facade.loadMyMerchantClaim();
+      if (!mounted) return;
+      setState(() => _myClaim = claim);
+    } on Object {
+      // Non-fatal while offline or unauthenticated.
+    }
+  }
+
+  void _handleClaimOsmShop(BuildContext context, MarketMerchantItem merchant) {
+    if (!_canClaimShop) return;
+    if (widget.onClaimOsmShop != null) {
+      widget.onClaimOsmShop!(merchant);
+      return;
+    }
+    final AppRuntimeFacade? facade = widget.facade;
+    if (facade == null) return;
+    showMerchantClaimSheet(
+      context: context,
+      facade: facade,
+      osmMerchant: merchant,
+      onClaimChanged: () => _refreshMyClaim().ignore(),
+    ).ignore();
+  }
+
+  void _handleRequestNewShop(BuildContext context) {
+    if (!_canClaimShop) return;
+    if (widget.onRequestNewShop != null) {
+      widget.onRequestNewShop!();
+      return;
+    }
+    final AppRuntimeFacade? facade = widget.facade;
+    if (facade == null) return;
+    showMerchantClaimSheet(
+      context: context,
+      facade: facade,
+      onClaimChanged: () => _refreshMyClaim().ignore(),
+    ).ignore();
+  }
 
   List<({String id, String label, String keySuffix})> _buildFilterChips() {
     final List<({String id, String label, String keySuffix})> chips =
@@ -120,6 +189,12 @@ class _MarketTabBodyState extends State<MarketTabBody> {
         !widget.snapshot.effectiveMarketCategories.contains(_selectedFilter)) {
       _selectedFilter = _kFilterAll;
     }
+    if (widget.section == MarketSection.merchants &&
+        (!_claimLoadedForMerchants ||
+            oldWidget.section != MarketSection.merchants ||
+            !identical(oldWidget.facade, widget.facade))) {
+      _refreshMyClaim().ignore();
+    }
   }
 
   void _openMapSheet(BuildContext context, [MarketMerchantItem? focused]) {
@@ -134,6 +209,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
         widget.merchants,
         widget.regionalMapMerchants,
       ),
+      facade: widget.facade,
       focusedMerchant: focused,
       mapConfig: widget.mapConfig,
       activeRelayHost: widget.activeRelayHost,
@@ -142,6 +218,9 @@ class _MarketTabBodyState extends State<MarketTabBody> {
       isLiveNetworkEnabled: widget.isLiveNetworkEnabled,
       onOpenMerchantProfile: widget.onOpenProfile,
       onPayMerchant: widget.onPayMerchant,
+      onClaimOsmShop: _canClaimShop
+          ? (MarketMerchantItem m) => _handleClaimOsmShop(context, m)
+          : null,
     ).ignore();
   }
 
@@ -479,32 +558,116 @@ class _MarketTabBodyState extends State<MarketTabBody> {
             (MarketMerchantItem m) => _buildMerchantCard(context, m),
           ),
         const SizedBox(height: 8),
-        const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-          child: Row(
-            key: Key('market_non_merchant_footer'),
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              KijijiStiftIcon(
-                StiftIconId.info,
-                size: 15,
-                color: KijijiTokens.inkMuted,
-              ),
-              SizedBox(width: 7),
-              Expanded(
-                child: Text(
-                  'Run a local shop? Ask a community steward to verify your shop.',
-                  style: TextStyle(
-                    fontSize: 12,
-                    height: 1.35,
-                    color: KijijiTokens.inkMuted,
-                  ),
+        _buildMerchantsFooter(context),
+      ],
+    );
+  }
+
+  Widget _buildMerchantsFooter(BuildContext context) {
+    final bool canClaim = _canClaimShop;
+    final MerchantVerificationClaimModel? pendingClaim =
+        (_myClaim != null && _myClaim!.isPending) ? _myClaim : null;
+
+    if (!canClaim) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+        child: Row(
+          key: Key('market_non_merchant_footer'),
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            KijijiStiftIcon(
+              StiftIconId.info,
+              size: 15,
+              color: KijijiTokens.inkMuted,
+            ),
+            SizedBox(width: 7),
+            Expanded(
+              child: Text(
+                'Run a local shop? Ask a community steward to verify your shop.',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.35,
+                  color: KijijiTokens.inkMuted,
                 ),
               ),
-            ],
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: BorderlessCard(
+        key: const Key('market_non_merchant_footer'),
+        color: KijijiTokens.surfaceCardWhite,
+        padding: EdgeInsets.zero,
+        child: InkWell(
+          key: const Key('request_new_shop_verification_btn'),
+          borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+          onTap: () => _handleRequestNewShop(context),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+            child: Row(
+              children: <Widget>[
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: pendingClaim != null
+                        ? KijijiTokens.surfaceSunGold
+                        : KijijiTokens.surfacePaper,
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                  child: Center(
+                    child: KijijiStiftIcon(
+                      pendingClaim != null
+                          ? StiftIconId.hourglass
+                          : StiftIconId.marketStall,
+                      size: 18,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 11),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        pendingClaim != null
+                            ? 'Shop verification pending · ${pendingClaim.requestedShopName}'
+                            : 'Run a local shop? Request verification',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        pendingClaim != null
+                            ? 'Tap to view status or withdraw your request'
+                            : 'Get verified in person by a community steward',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                const KijijiStiftIcon(
+                  StiftIconId.chevronRight,
+                  size: 16,
+                  color: KijijiTokens.inkMuted,
+                ),
+              ],
+            ),
           ),
         ),
-      ],
+      ),
     );
   }
 
@@ -1030,6 +1193,37 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                             ),
                         ],
                       ),
+                      if (isExternalOsm && _canClaimShop) ...<Widget>[
+                        const SizedBox(height: 8),
+                        OutlinedButton.icon(
+                          key: Key('claim_osm_shop_${m.id}'),
+                          onPressed: () => _handleClaimOsmShop(context, m),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            minimumSize: const Size(0, 34),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            side: const BorderSide(
+                              color: KijijiTokens.surfaceCappuccino,
+                            ),
+                            foregroundColor: KijijiTokens.surfaceEspresso,
+                          ),
+                          icon: const KijijiStiftIcon(
+                            StiftIconId.verified,
+                            size: 13,
+                            color: KijijiTokens.surfaceEspresso,
+                          ),
+                          label: const Text(
+                            'Own this shop?',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),

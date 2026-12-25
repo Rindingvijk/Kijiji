@@ -30,6 +30,7 @@ import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
+import 'merchant_claim_sheet.dart';
 
 /// Opens the embedded Zero-GPS interactive Local Bitcoin Map inside an
 /// expandable `DraggableScrollableSheet` (`0.88 -> 1.0`, `28px -> 0px` radius).
@@ -52,6 +53,7 @@ Future<void> showLocalMerchantMapSheet({
   Future<bool> Function()? onRefreshMap,
   ValueChanged<String>? onOpenMerchantProfile,
   ValueChanged<MarketMerchantItem>? onPayMerchant,
+  ValueChanged<MarketMerchantItem>? onClaimOsmShop,
   TileProvider? tileProviderOverride,
   MapTileService? mapTileServiceOverride,
   bool? isWebOverride,
@@ -78,6 +80,7 @@ Future<void> showLocalMerchantMapSheet({
         onRefreshMap: onRefreshMap,
         onOpenMerchantProfile: onOpenMerchantProfile,
         onPayMerchant: onPayMerchant,
+        onClaimOsmShop: onClaimOsmShop,
         tileProviderOverride: tileProviderOverride,
         mapTileServiceOverride: mapTileServiceOverride,
         isWebOverride: isWebOverride,
@@ -106,6 +109,7 @@ class LocalMerchantMapSheet extends StatefulWidget {
     this.onRefreshMap,
     this.onOpenMerchantProfile,
     this.onPayMerchant,
+    this.onClaimOsmShop,
     this.tileProviderOverride,
     this.mapTileServiceOverride,
     this.isWebOverride,
@@ -128,6 +132,7 @@ class LocalMerchantMapSheet extends StatefulWidget {
   final Future<bool> Function()? onRefreshMap;
   final ValueChanged<String>? onOpenMerchantProfile;
   final ValueChanged<MarketMerchantItem>? onPayMerchant;
+  final ValueChanged<MarketMerchantItem>? onClaimOsmShop;
   final TileProvider? tileProviderOverride;
   final MapTileService? mapTileServiceOverride;
   final bool? isWebOverride;
@@ -618,6 +623,43 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
     final NavigatorState nav = Navigator.of(context);
     if (nav.canPop()) nav.pop();
     widget.onPayMerchant!(item);
+  }
+
+  bool get _canClaimExternalOsmShop =>
+      widget.onClaimOsmShop != null ||
+      (widget.facade?.canClaimMerchantShop ?? false);
+
+  void _handleClaimOsmPin(MerchantMapPinModel pin) {
+    if (!pin.isExternalOsmMerchant || !_canClaimExternalOsmShop) return;
+    final MarketMerchantItem item = _findMerchantById(pin.id) ??
+        MarketMerchantItem(
+          id: pin.id,
+          name: pin.name,
+          specialty: pin.specialty,
+          neighborhood: pin.neighborhood,
+          acceptsSpark: false,
+          verified: false,
+          verifiedByCommunity: false,
+          source: 'osm_external',
+          osmNodeId: pin.osmNodeId,
+          lat: pin.lat,
+          lon: pin.lon,
+          hasPublicMapPin: true,
+          openingHours: pin.openingHours,
+          acceptsLightning: pin.acceptsLightning,
+          acceptsOnchain: pin.acceptsOnchain,
+        );
+    if (widget.onClaimOsmShop != null) {
+      widget.onClaimOsmShop!(item);
+      return;
+    }
+    final AppRuntimeFacade? facade = widget.facade;
+    if (facade == null) return;
+    showMerchantClaimSheet(
+      context: context,
+      facade: facade,
+      osmMerchant: item,
+    ).ignore();
   }
 
   static String _initialsFor(String name) {
@@ -2022,6 +2064,26 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
                 ),
               ),
             ),
+            if (_canClaimExternalOsmShop) ...<Widget>[
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                key: Key('claim_osm_shop_${pin.id}'),
+                onPressed: () => _handleClaimOsmPin(pin),
+                style: OutlinedButton.styleFrom(
+                  side: const BorderSide(color: KijijiTokens.surfaceCappuccino),
+                  foregroundColor: KijijiTokens.surfaceEspresso,
+                ),
+                icon: const KijijiStiftIcon(
+                  StiftIconId.verified,
+                  size: 15,
+                  color: KijijiTokens.surfaceEspresso,
+                ),
+                label: const Text(
+                  'Own this shop?',
+                  style: TextStyle(fontWeight: FontWeight.w800),
+                ),
+              ),
+            ],
           ],
         ],
       ),

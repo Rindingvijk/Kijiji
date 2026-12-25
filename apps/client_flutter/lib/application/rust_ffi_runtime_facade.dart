@@ -12055,6 +12055,264 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
+  bool get canClaimMerchantShop {
+    final Set<String> roles = loadActiveMemberRoles()
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    if (roles.isEmpty) return false;
+    if (roles.every((String r) => r == 'tourist')) return false;
+    final bool barredRole = roles.any(
+      (String r) =>
+          r == 'verified_merchant' ||
+          r == 'merchant_owner' ||
+          r == 'shop_manager' ||
+          r == 'cashier_pos',
+    );
+    return !barredRole && !hasShopVault;
+  }
+
+  @override
+  bool get canSignClassroomAdminRequests {
+    final Set<String> roles = loadActiveMemberRoles()
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    return roles.contains('owner') ||
+        roles.contains('board_admin') ||
+        roles.contains('educator');
+  }
+
+  static String _friendlyMerchantClaimErrorMessage(String code) {
+    switch (code) {
+      case 'MERCHANT_SHOP_ALREADY_CLAIMED':
+        return 'This shop is already verified to an active Kijiji merchant.';
+      case 'MERCHANT_CLAIM_ALREADY_PENDING':
+        return 'You already have a shop verification request pending steward review.';
+      case 'MERCHANT_CLAIM_RATE_LIMITED':
+        return 'You have reached the 30-day limit for shop verification requests.';
+      case 'RELAY_CHANNEL_ACL_DENIED':
+        return 'Community membership is required to request shop verification.';
+      default:
+        return 'Could not submit your shop verification request right now.';
+    }
+  }
+
+  @override
+  Future<MerchantClaimSubmitResult> submitMerchantClaim({
+    int? osmNodeId,
+    required String shopName,
+    String? shopCategory,
+    required String landmarkLabel,
+    String? stewardNote,
+  }) async {
+    _ensureOpen();
+    _guardNoNul(shopName, 'shopName');
+    if (shopCategory != null) _guardNoNul(shopCategory, 'shopCategory');
+    _guardNoNul(landmarkLabel, 'landmarkLabel');
+    if (stewardNote != null) _guardNoNul(stewardNote, 'stewardNote');
+    final String traceId = 'dart-ffi-merchant-claim-submit-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'submit_merchant_claim',
+          if (osmNodeId != null) 'osm_node_id': osmNodeId,
+          'shop_name': shopName,
+          if (shopCategory != null && shopCategory.trim().isNotEmpty)
+            'shop_category': shopCategory.trim(),
+          'landmark_label': landmarkLabel,
+          if (stewardNote != null && stewardNote.trim().isNotEmpty)
+            'steward_note': stewardNote.trim(),
+        },
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final String? errCode = _nonEmptyString(dto['error_code']);
+      if (errCode != null) {
+        return MerchantClaimSubmitResult(
+          success: false,
+          errorCode: errCode,
+          message: _friendlyMerchantClaimErrorMessage(errCode),
+          traceId: traceId,
+        );
+      }
+      final MerchantVerificationClaimModel? claim =
+          MerchantVerificationClaimModel.fromJson(dto['claim']);
+      if (claim == null) {
+        return MerchantClaimSubmitResult(
+          success: false,
+          errorCode: 'RELAY_FAIL_CLOSED_MISCONFIGURED',
+          message: 'Incomplete shop verification response from community server.',
+          traceId: traceId,
+        );
+      }
+      return MerchantClaimSubmitResult(
+        success: true,
+        claim: claim,
+        message:
+            'Verification request submitted. A community steward will confirm your ownership in person.',
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not reach your community server to submit your request.',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
+  Future<MerchantVerificationClaimModel?> loadMyMerchantClaim() async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-merchant-claim-me-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        const <String, dynamic>{'command': 'load_my_merchant_claim'},
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      return MerchantVerificationClaimModel.fromJson(dto['claim']);
+    } on Object {
+      return null;
+    }
+  }
+
+  @override
+  Future<MerchantClaimSubmitResult> withdrawMyMerchantClaim() async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-merchant-claim-withdraw-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        const <String, dynamic>{'command': 'withdraw_my_merchant_claim'},
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final MerchantVerificationClaimModel? claim =
+          MerchantVerificationClaimModel.fromJson(dto['claim']);
+      return MerchantClaimSubmitResult(
+        success: claim != null,
+        claim: claim,
+        message: claim != null
+            ? 'Your shop verification request has been withdrawn.'
+            : 'No pending verification request to withdraw.',
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return MerchantClaimSubmitResult(
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not reach your community server to withdraw your request.',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
+  Future<List<PendingAdminSignRequestModel>> loadPendingAdminSignRequests() async {
+    _ensureOpen();
+    if (!canSignClassroomAdminRequests) {
+      return const <PendingAdminSignRequestModel>[];
+    }
+    final String traceId = 'dart-ffi-admin-sign-pending-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        const <String, dynamic>{'command': 'load_pending_admin_sign_requests'},
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final Object? rawList = dto['requests'];
+      if (rawList is! List<dynamic>) {
+        return const <PendingAdminSignRequestModel>[];
+      }
+      final List<PendingAdminSignRequestModel> out =
+          <PendingAdminSignRequestModel>[];
+      for (final dynamic item in rawList) {
+        final PendingAdminSignRequestModel? parsed =
+            PendingAdminSignRequestModel.fromJson(item);
+        if (parsed != null) {
+          out.add(parsed);
+        }
+      }
+      return List<PendingAdminSignRequestModel>.unmodifiable(out);
+    } on Object {
+      return const <PendingAdminSignRequestModel>[];
+    }
+  }
+
+  @override
+  Future<AdminSignCompleteResult> approveAndSignAdminRequest(
+    PendingAdminSignRequestModel request,
+  ) async {
+    _ensureOpen();
+    _guardNoNul(request.reqId, 'reqId');
+    _guardNoNul(request.content, 'content');
+    for (final List<String> tag in request.tags) {
+      for (final String elem in tag) {
+        _guardNoNul(elem, 'tags');
+      }
+    }
+    final String traceId = 'dart-ffi-admin-sign-complete-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'approve_and_sign_admin_request',
+          'req_id': request.reqId,
+          'kind': request.kind,
+          'tags': request.tags,
+          'content': request.content,
+        },
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final String status = _nonEmptyString(dto['status']) ?? '';
+      final String? eventId = _nonEmptyString(dto['event_id']);
+      final bool ok = status == 'completed' && eventId != null;
+      return AdminSignCompleteResult(
+        success: ok,
+        reqId: _nonEmptyString(dto['req_id']) ?? request.reqId,
+        status: status,
+        eventId: eventId,
+        kind: (dto['kind'] as num?)?.toInt() ?? request.kind,
+        dSlug: _nonEmptyString(dto['d_slug']) ?? request.dSlug,
+        message: ok
+            ? 'Signed & published to Classroom!'
+            : 'Could not complete Classroom signature.',
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not reach your community server to publish signature.',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
   SafeDiagnosticsResult buildSafeDiagnostics({
     String appVersion = '0.5.0-beta',
     String platform = 'client',

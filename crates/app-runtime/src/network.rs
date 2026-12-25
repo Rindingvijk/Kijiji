@@ -14,9 +14,12 @@
 //!   on `LockAndWipeSession`, community switch, `CLOSED` revocation, and cold start (`SEC-M22-SPEC-03`).
 
 pub use adapter_relay_sync::http_client::{
-    AdminQrApproveWireResponse, AdminQrResolveWireResponse, HandlePutWireResponse,
-    MapBoundingBoxWire, MapMerchantPinWire, MapMerchantSourceWire, MapMerchantsWireResponse,
-    MemberSelfProfileWireResult, PublicBtcFiatRateQuote,
+    AdminQrApproveWireResponse, AdminQrResolveWireResponse, CompleteAdminSignRequestWireResponse,
+    HandlePutWireResponse, MapBoundingBoxWire, MapMerchantPinWire, MapMerchantSourceWire,
+    MapMerchantsWireResponse, MemberSelfProfileWireResult, MerchantClaimMeWireResponse,
+    MerchantClaimSubmitWireOutcome, MerchantClaimWithdrawWireResponse,
+    MerchantVerificationClaimWire, PendingAdminSignRequestWire,
+    PendingAdminSignRequestsWireResponse, PublicBtcFiatRateQuote,
 };
 use adapter_relay_sync::http_client::{
     AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
@@ -720,6 +723,120 @@ pub trait LiveNetworkTransport: Send + Sync {
             )
         })
     }
+
+    /// Submits a member shop verification claim via `POST https://<relay_host>/api/v1/merchants/claims`
+    /// with fresh NIP-98 auth (`ADR-0007` §10.3).
+    fn submit_merchant_claim<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        request_json: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, MerchantClaimSubmitWireOutcome> {
+        let _ = (request_json, nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Fetches the authenticated member's active or most recent shop verification claim via
+    /// `GET https://<relay_host>/api/v1/merchants/claims/me` (`ADR-0007` §10.3).
+    fn fetch_my_merchant_claim<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, MerchantClaimMeWireResponse> {
+        let _ = (nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Withdraws the authenticated member's active pending shop verification claim via
+    /// `DELETE https://<relay_host>/api/v1/merchants/claims/me` (`ADR-0007` §10.3).
+    fn withdraw_my_merchant_claim<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, MerchantClaimWithdrawWireResponse> {
+        let _ = (nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Fetches pending Classroom phone signing requests belonging strictly to the caller via
+    /// `GET https://<relay_host>/api/v1/admin/classroom/sign-requests/pending` (`ADR-0006` §13.3).
+    fn fetch_pending_admin_sign_requests<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PendingAdminSignRequestsWireResponse> {
+        let _ = (nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Submits a locally BIP-340-signed Classroom event to complete a pending phone signing request via
+    /// `POST https://<relay_host>/api/v1/admin/classroom/sign-requests/{req_id}/complete` (`ADR-0006` §13.3).
+    #[allow(clippy::too_many_arguments)]
+    fn complete_admin_sign_request<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        req_id: &'a str,
+        signed_event_json: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, CompleteAdminSignRequestWireResponse> {
+        let _ = (req_id, signed_event_json, nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
 }
 
 /// Fail-closed default transport active whenever `live-network` is NOT compiled (`0` TLS crates!).
@@ -1381,6 +1498,111 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                     relay_wss_url,
                     challenge_id,
                     sas_code,
+                    nip98_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+
+    fn submit_merchant_claim<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        request_json: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, MerchantClaimSubmitWireOutcome> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.submit_merchant_claim(
+                    relay_wss_url,
+                    request_json,
+                    nip98_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+
+    fn fetch_my_merchant_claim<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, MerchantClaimMeWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https
+                    .fetch_my_merchant_claim(relay_wss_url, nip98_auth_json, trace_id),
+            )
+            .await
+        })
+    }
+
+    fn withdraw_my_merchant_claim<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, MerchantClaimWithdrawWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https
+                    .withdraw_my_merchant_claim(relay_wss_url, nip98_auth_json, trace_id),
+            )
+            .await
+        })
+    }
+
+    fn fetch_pending_admin_sign_requests<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PendingAdminSignRequestsWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.fetch_pending_admin_sign_requests(
+                    relay_wss_url,
+                    nip98_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+
+    fn complete_admin_sign_request<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        req_id: &'a str,
+        signed_event_json: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, CompleteAdminSignRequestWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.complete_admin_sign_request(
+                    relay_wss_url,
+                    req_id,
+                    signed_event_json,
                     nip98_auth_json,
                     trace_id,
                 ),

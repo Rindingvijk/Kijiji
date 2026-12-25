@@ -190,6 +190,7 @@ class MerchantMapPinModel {
     this.acceptsLightning = false,
     this.acceptsOnchain = false,
     this.source = 'community_verified',
+    this.osmNodeId,
   });
 
   /// Converts a [MarketMerchantItem] into a [MerchantMapPinModel] when valid
@@ -223,6 +224,7 @@ class MerchantMapPinModel {
       acceptsLightning: item.acceptsLightning,
       acceptsOnchain: item.acceptsOnchain,
       source: isVerified ? 'community_verified' : 'osm_external',
+      osmNodeId: item.osmNodeId,
     );
   }
 
@@ -242,6 +244,7 @@ class MerchantMapPinModel {
   final bool acceptsLightning;
   final bool acceptsOnchain;
   final String source;
+  final int? osmNodeId;
 
   bool get isExternalOsmMerchant =>
       !verifiedByCommunity ||

@@ -25,6 +25,7 @@ Future<void> showWorkshopAdminLoginSheet({
   required AppRuntimeFacade facade,
   String? initialInput,
   ScreenSecurityController? screenSecurity,
+  VoidCallback? onClassroomEventSigned,
 }) {
   final ScreenSecurityController? resolvedSecurity =
       screenSecurity ?? ScreenSecurityScope.readOf(context);
@@ -34,6 +35,7 @@ Future<void> showWorkshopAdminLoginSheet({
       facade: facade,
       initialInput: initialInput,
       screenSecurity: resolvedSecurity,
+      onClassroomEventSigned: onClassroomEventSigned,
     ),
   );
 }
@@ -50,11 +52,13 @@ class WorkshopAdminLoginSheet extends StatefulWidget {
     required this.facade,
     this.initialInput,
     this.screenSecurity,
+    this.onClassroomEventSigned,
   });
 
   final AppRuntimeFacade facade;
   final String? initialInput;
   final ScreenSecurityController? screenSecurity;
+  final VoidCallback? onClassroomEventSigned;
 
   @override
   State<WorkshopAdminLoginSheet> createState() =>
@@ -75,6 +79,14 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
   String? _errorMessage;
   AdminQrLoginPreview? _preview;
   AdminQrLoginResult? _approvalResult;
+
+  // Sprint F (`ADR-0006` §13.3): Zero-Custody Phone Signing Queue for Classroom
+  List<PendingAdminSignRequestModel> _pendingSignRequests =
+      const <PendingAdminSignRequestModel>[];
+  bool _isLoadingSignRequests = false;
+  String? _signingReqId;
+  String? _signSuccessMessage;
+  String? _signErrorMessage;
 
   ScreenSecurityController? _activeScreenSecurity;
   bool _securityLockHeld = false;
@@ -111,6 +123,88 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
           _resolveInput().ignore();
         }
       });
+    }
+    if (widget.facade.canSignClassroomAdminRequests) {
+      _loadPendingSignRequests().ignore();
+    }
+  }
+
+  Future<void> _loadPendingSignRequests() async {
+    if (!widget.facade.canSignClassroomAdminRequests || _isLoadingSignRequests) {
+      return;
+    }
+    setState(() {
+      _isLoadingSignRequests = true;
+      _signErrorMessage = null;
+    });
+    try {
+      final List<PendingAdminSignRequestModel> items =
+          await widget.facade.loadPendingAdminSignRequests();
+      if (!mounted) return;
+      setState(() {
+        _pendingSignRequests = items;
+        _isLoadingSignRequests = false;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _isLoadingSignRequests = false;
+        _signErrorMessage =
+            'Could not refresh pending Classroom signatures right now.';
+      });
+    }
+  }
+
+  Future<void> _signAndPublishRequest(PendingAdminSignRequestModel req) async {
+    if (_signingReqId != null) return;
+    setState(() {
+      _signingReqId = req.reqId;
+      _signErrorMessage = null;
+      _signSuccessMessage = null;
+    });
+    try {
+      final AdminSignCompleteResult res =
+          await widget.facade.approveAndSignAdminRequest(req);
+      if (!mounted) return;
+      if (res.success) {
+        setState(() {
+          _signingReqId = null;
+          _pendingSignRequests = _pendingSignRequests
+              .where((PendingAdminSignRequestModel r) => r.reqId != req.reqId)
+              .toList(growable: false);
+          _signSuccessMessage = 'Signed & published to Classroom!';
+          _signErrorMessage = null;
+        });
+        // Trigger community sync (best-effort) so Tab 3 Classroom reflects the published course immediately!
+        _syncClassroomAfterSign().ignore();
+        widget.onClassroomEventSigned?.call();
+      } else {
+        setState(() {
+          _signingReqId = null;
+          _signErrorMessage = res.message;
+        });
+      }
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _signingReqId = null;
+        _signErrorMessage =
+            'Could not reach your community server to publish signature.';
+      });
+    }
+  }
+
+  Future<void> _syncClassroomAfterSign() async {
+    try {
+      await widget.facade.syncActiveCommunity(
+        includePublicInternational: false,
+        flushOutboxFirst: false,
+      );
+    } on Object {
+      // Best-effort sync; signed event is already persisted on relay & local store.
+    }
+    if (mounted) {
+      widget.onClassroomEventSigned?.call();
     }
   }
 
@@ -309,6 +403,10 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                               _buildConfirmSasStep()
                             else
                               _buildApprovedStep(),
+                            if (widget.facade.canSignClassroomAdminRequests) ...<Widget>[
+                              const SizedBox(height: 18),
+                              _buildPendingClassroomSignaturesSection(),
+                            ],
                           ],
                         ),
                       ),
@@ -810,6 +908,312 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                   fontSize: 14.5,
                   fontWeight: FontWeight.w800,
                 ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPendingClassroomSignaturesSection() {
+    return Container(
+      key: const Key('pending_admin_sign_requests_section'),
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfaceCardWhite,
+        borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+        boxShadow: KijijiTokens.cardShadow,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfacePaper,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Center(
+                  child: KijijiStiftIcon(
+                    StiftIconId.graduationCap,
+                    size: 18,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      'Pending Admin Signatures (Classroom)',
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                    Text(
+                      'Signed locally on this phone · Zero server key custody',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: KijijiTokens.inkSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                key: const Key('refresh_pending_sign_requests_btn'),
+                tooltip: 'Refresh pending signatures',
+                onPressed: _isLoadingSignRequests
+                    ? null
+                    : () => _loadPendingSignRequests().ignore(),
+                icon: const KijijiStiftIcon(
+                  StiftIconId.refresh,
+                  size: 18,
+                  color: KijijiTokens.surfaceEspresso,
+                ),
+              ),
+            ],
+          ),
+          if (_signSuccessMessage != null) ...<Widget>[
+            const SizedBox(height: 12),
+            Container(
+              key: const Key('classroom_sign_success_banner'),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusPositiveTint,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: KijijiTokens.statusPositive.withAlpha(90),
+                ),
+              ),
+              child: Row(
+                children: <Widget>[
+                  const KijijiStiftIcon(
+                    StiftIconId.checkCircle,
+                    size: 18,
+                    color: KijijiTokens.statusPositive,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _signSuccessMessage!,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (_signErrorMessage != null) ...<Widget>[
+            const SizedBox(height: 12),
+            Container(
+              key: const Key('classroom_sign_error_banner'),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusDangerTint,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: KijijiTokens.statusDanger.withAlpha(90),
+                ),
+              ),
+              child: Row(
+                children: <Widget>[
+                  const KijijiStiftIcon(
+                    StiftIconId.alertCircle,
+                    size: 18,
+                    color: KijijiTokens.statusDanger,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _signErrorMessage!,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          if (_isLoadingSignRequests && _pendingSignRequests.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 16),
+              child: Center(
+                child: SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2.2,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                ),
+              ),
+            )
+          else if (_pendingSignRequests.isEmpty)
+            Container(
+              key: const Key('pending_admin_sign_requests_empty'),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: KijijiTokens.surfacePaper,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: const Text(
+                'No pending Classroom drafts waiting for your signature. Queue a course or lesson in your Web Admin Dashboard to sign it here in 1 tap.',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.4,
+                  color: KijijiTokens.inkSecondary,
+                ),
+              ),
+            )
+          else
+            ..._pendingSignRequests.map(_buildPendingSignRequestCard),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPendingSignRequestCard(PendingAdminSignRequestModel req) {
+    final bool isSigningThis = _signingReqId == req.reqId;
+    final List<String> roleLabels = req.roleDisplayLabels;
+
+    return Container(
+      key: Key('pending_sign_request_card_${req.reqId}'),
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfacePaper,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: KijijiTokens.surfaceCappuccino, width: 1),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                key: Key('pending_sign_kind_${req.reqId}'),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                decoration: BoxDecoration(
+                  color: req.isCourse
+                      ? KijijiTokens.surfaceSunGold
+                      : KijijiTokens.surfaceCardWhite,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    KijijiStiftIcon(
+                      req.isCourse ? StiftIconId.graduationCap : StiftIconId.book,
+                      size: 12,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      req.kindLabel,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  req.dSlug,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: KijijiTokens.inkMuted,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            req.summaryLabel,
+            style: const TextStyle(
+              fontSize: 14.5,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.inkPrimary,
+            ),
+          ),
+          if (roleLabels.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 6),
+            Row(
+              children: <Widget>[
+                const KijijiStiftIcon(
+                  StiftIconId.people,
+                  size: 13,
+                  color: KijijiTokens.inkSecondary,
+                ),
+                const SizedBox(width: 5),
+                Expanded(
+                  child: Text(
+                    roleLabels.join(' · '),
+                    key: Key('pending_sign_roles_${req.reqId}'),
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 44,
+            child: FilledButton.icon(
+              key: Key('sign_publish_admin_req_${req.reqId}'),
+              onPressed: _signingReqId != null
+                  ? null
+                  : () => _signAndPublishRequest(req).ignore(),
+              style: FilledButton.styleFrom(
+                backgroundColor: KijijiTokens.surfaceEspresso,
+                foregroundColor: const Color(0xFFFFFFFF),
+              ),
+              icon: isSigningThis
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Color(0xFFFFFFFF),
+                      ),
+                    )
+                  : const KijijiStiftIcon(
+                      StiftIconId.key,
+                      size: 16,
+                      color: KijijiTokens.surfaceSunGold,
+                    ),
+              label: const Text(
+                'Sign & Publish',
+                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
               ),
             ),
           ),

@@ -130,6 +130,11 @@ pub enum ErrorCode {
 
     // Paper Receipt & Isolated ESC/POS Printing (Milestone 2 · Slice M2.3, ADR-0006 §4.5 #2)
     ReceiptPiiViolation,
+
+    // Anti-Hijack Merchant Verification Claims & Shop-Linked Invites (ADR-0007 §10.4, Sprint F)
+    MerchantShopAlreadyClaimed,
+    MerchantClaimAlreadyPending,
+    MerchantClaimRateLimited,
 }
 
 impl ErrorCode {
@@ -240,6 +245,9 @@ impl ErrorCode {
             Self::HandleAlreadyTaken => "HANDLE_ALREADY_TAKEN",
             Self::ProfileMetadataInvalid => "PROFILE_METADATA_INVALID",
             Self::ReceiptPiiViolation => "RECEIPT_PII_VIOLATION",
+            Self::MerchantShopAlreadyClaimed => "MERCHANT_SHOP_ALREADY_CLAIMED",
+            Self::MerchantClaimAlreadyPending => "MERCHANT_CLAIM_ALREADY_PENDING",
+            Self::MerchantClaimRateLimited => "MERCHANT_CLAIM_RATE_LIMITED",
         }
     }
 }

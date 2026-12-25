@@ -19,8 +19,10 @@ use super::{
 };
 use adapter_relay_sync::http_client::{
     build_admin_qr_approve_request_body, build_admin_qr_resolve_request_body,
-    is_valid_admin_qr_challenge_id, is_valid_admin_qr_sas_code, sha256_hex,
-    validate_relay_origin_for_https, AdminQrResolveWireResponse,
+    build_complete_admin_sign_request_body, build_merchant_claim_request_body,
+    is_valid_admin_qr_challenge_id, is_valid_admin_qr_sas_code, is_valid_admin_sign_request_id,
+    is_valid_classroom_d_slug, sha256_hex, validate_relay_origin_for_https,
+    AdminQrResolveWireResponse,
 };
 use core_protocol_engine::{
     classroom::reject_raw_html_or_script,
@@ -37,12 +39,12 @@ use core_protocol_engine::{
 use core_redaction::{contains_gps_pattern, scrub_text_value};
 use core_types::{
     BitcoinNetwork, CommunityRole, DomainError, ErrorCode, NostrEventEnvelope, ProfileSlot,
-    SPEND_PIN_AUTOLOCK_SECONDS,
+    QuizSchemaV1, RelayScope, SPEND_PIN_AUTOLOCK_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{atomic::Ordering, Arc};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_TOOL_TITLE_CHARS: usize = 64;
 const MAX_TOOL_SUBTITLE_CHARS: usize = 120;
@@ -65,6 +67,128 @@ pub(crate) const fn is_admin_dashboard_eligible_role(role: CommunityRole) -> boo
             | CommunityRole::Moderator
             | CommunityRole::Educator
     )
+}
+
+/// Strict RBAC check for Module 3 Classroom Authoring & Phone Signing (`ADR-0006` §13.1):
+/// ONLY `Owner`, `BoardAdmin`, and `Educator` are permitted (`Moderator` & lower roles DENIED).
+#[must_use]
+pub(crate) const fn is_classroom_author_eligible_role(role: CommunityRole) -> bool {
+    matches!(
+        role,
+        CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
+    )
+}
+
+/// Strict 9-role allowlist for `kind:30004` per-course `["role", "<role>"]` tags (`ADR-0006` §13.2 #2).
+#[must_use]
+fn is_allowed_classroom_course_role_tag(raw: &str) -> bool {
+    matches!(
+        raw,
+        "tourist"
+            | "probation_member"
+            | "neighbor"
+            | "program_member"
+            | "verified_merchant"
+            | "educator"
+            | "moderator"
+            | "board_admin"
+            | "owner"
+    )
+}
+
+/// Roles strictly barred from claiming or managing member shop verification claims
+/// (`ADR-0007` §10.3, `SEC-SF-02`): `Tourist` and delegated shop staff (`ShopManager`, `CashierPos`).
+#[must_use]
+const fn is_merchant_claim_denied_role(role: CommunityRole) -> bool {
+    matches!(
+        role,
+        CommunityRole::Tourist | CommunityRole::ShopManager | CommunityRole::CashierPos
+    )
+}
+
+fn validate_classroom_quiz_json_strict(quiz_json: &str, trace_id: &str) -> Result<(), DomainError> {
+    let parsed: QuizSchemaV1 = serde_json::from_str(quiz_json).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ClassroomQuizSchemaInvalid,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("quiz_json failed strict QuizSchemaV1 deserialization")
+    })?;
+    if parsed.schema_version != "1"
+        || parsed.quiz_id.trim().is_empty()
+        || parsed.questions.is_empty()
+        || parsed.questions.len() > 20
+        || parsed.pass_threshold_pct > 100
+    {
+        return Err(DomainError::new(
+            ErrorCode::ClassroomQuizSchemaInvalid,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail(
+            "quiz_json must use schema_version='1', non-empty quiz_id, 1..=20 questions, threshold <= 100",
+        ));
+    }
+    reject_raw_html_or_script(&parsed.quiz_id, trace_id)?;
+    let mut seen_question_ids: BTreeSet<&str> = BTreeSet::new();
+    for q in &parsed.questions {
+        if q.id.trim().is_empty() || q.prompt_plain_text.trim().is_empty() || q.choices.len() < 2 {
+            return Err(DomainError::new(
+                ErrorCode::ClassroomQuizSchemaInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("quiz question missing id, prompt, or at least 2 choices"));
+        }
+        if !seen_question_ids.insert(q.id.as_str()) {
+            return Err(DomainError::new(
+                ErrorCode::ClassroomQuizSchemaInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("quiz_json contains duplicate question id"));
+        }
+        reject_raw_html_or_script(&q.id, trace_id)?;
+        reject_raw_html_or_script(&q.prompt_plain_text, trace_id)?;
+        if let Some(ref exp) = q.explanation_plain_text {
+            reject_raw_html_or_script(exp, trace_id)?;
+        }
+        let mut seen_choice_ids: BTreeSet<&str> = BTreeSet::new();
+        let mut found_correct = false;
+        for c in &q.choices {
+            if c.id.trim().is_empty() || c.text_plain_text.trim().is_empty() {
+                return Err(DomainError::new(
+                    ErrorCode::ClassroomQuizSchemaInvalid,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("quiz choice missing id or text"));
+            }
+            if !seen_choice_ids.insert(c.id.as_str()) {
+                return Err(DomainError::new(
+                    ErrorCode::ClassroomQuizSchemaInvalid,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("quiz question contains duplicate choice id"));
+            }
+            reject_raw_html_or_script(&c.id, trace_id)?;
+            reject_raw_html_or_script(&c.text_plain_text, trace_id)?;
+            if c.id == q.correct_choice_id {
+                found_correct = true;
+            }
+        }
+        if !found_correct {
+            return Err(DomainError::new(
+                ErrorCode::ClassroomQuizSchemaInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("quiz question correct_choice_id does not match any choice"));
+        }
+    }
+    Ok(())
 }
 
 /// Strict RFC-3986 percent decoder rejecting malformed escapes, non-UTF-8 bytes, and control/BiDi chars.
@@ -643,7 +767,7 @@ fn scrub_pubkeys_from_diagnostics(text: &str) -> String {
         for tok in line.split_whitespace() {
             let lower = tok.to_ascii_lowercase();
             let has_npub = lower.contains("npub1");
-            let has_token_prefix = ["pqr_", "pop_", "adm_", "pos_"]
+            let has_token_prefix = ["pqr_", "pop_", "adm_", "pos_", "mcl_", "srq_", "qch_", "qps_"]
                 .iter()
                 .any(|p| lower.contains(p));
             let has_hex64 = lower
@@ -1405,6 +1529,595 @@ impl AppRuntime {
         self.ensure_epoch_unchanged(epoch, trace_id)?;
 
         serde_json::to_string(&approved).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    // =========================================================================
+    // Sprint F: Anti-Hijack Member Shop Verification Claims (`ADR-0007` §10.3)
+    // =========================================================================
+
+    /// Submits a member shop verification claim via `POST https://<active_relay_host>/api/v1/merchants/claims`
+    /// (`ADR-0007` §10.3). Rejects `CommunityRole::Tourist` locally fail-closed (`RelayChannelAclDenied`)
+    /// BEFORE touching the network, enforces plain-text & Zero-GPS validation, signs a fresh single-use
+    /// NIP-98 payload hash, zeroizes the serialized `steward_note` body after dispatch, and returns
+    /// typed JSON `{ "claim": ..., "error_code"?: ... }`.
+    pub(crate) fn submit_merchant_claim_inner(
+        &self,
+        osm_node_id: Option<i64>,
+        shop_name: &str,
+        shop_category: Option<&str>,
+        landmark_label: &str,
+        steward_note: Option<&str>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before requesting shop verification"));
+        }
+        if is_merchant_claim_denied_role(active_comm.role) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Tourists and delegated shop staff cannot submit shop verification claims"));
+        }
+        if active_comm.role == CommunityRole::VerifiedMerchant {
+            return Err(DomainError::new(
+                ErrorCode::MerchantShopAlreadyClaimed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Verified merchants already own a verified community shop"));
+        }
+        if let Some(node_id) = osm_node_id {
+            if node_id <= 0 {
+                return Err(DomainError::new(
+                    ErrorCode::ProfileMetadataInvalid,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("osm_node_id must be a positive integer"));
+            }
+        }
+
+        let clean_name = shop_name.trim();
+        let clean_cat = shop_category.map(str::trim).filter(|s| !s.is_empty());
+        let clean_landmark = landmark_label.trim();
+        let clean_note = steward_note.map(str::trim).filter(|s| !s.is_empty());
+
+        if osm_node_id.is_none() && clean_name.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("shop_name is required when requesting verification for a new shop"));
+        }
+        if osm_node_id.is_none() && clean_landmark.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("landmark_label is required when requesting verification for a new shop"));
+        }
+        if clean_name.chars().count() > 64 || has_forbidden_control_or_bidi(clean_name, false) {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("shop_name must be <= 64 clean plain-text characters"));
+        }
+        if !clean_name.is_empty() {
+            reject_raw_html_or_script(clean_name, trace_id)?;
+            if contains_gps_pattern(&clean_name.to_ascii_lowercase()) {
+                return Err(DomainError::new(
+                    ErrorCode::ZeroGpsViolation,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("shop_name must not contain GPS coordinates"));
+            }
+        }
+        if let Some(cat) = clean_cat {
+            if cat.chars().count() > 32 || has_forbidden_control_or_bidi(cat, false) {
+                return Err(DomainError::new(
+                    ErrorCode::ProfileMetadataInvalid,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("shop_category must be <= 32 clean plain-text characters"));
+            }
+            reject_raw_html_or_script(cat, trace_id)?;
+            if contains_gps_pattern(&cat.to_ascii_lowercase()) {
+                return Err(DomainError::new(
+                    ErrorCode::ZeroGpsViolation,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("shop_category must not contain GPS coordinates"));
+            }
+        }
+        if clean_landmark.chars().count() > 96
+            || has_forbidden_control_or_bidi(clean_landmark, false)
+        {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("landmark_label must be <= 96 clean plain-text characters"));
+        }
+        if !clean_landmark.is_empty() {
+            reject_raw_html_or_script(clean_landmark, trace_id)?;
+            if contains_gps_pattern(&clean_landmark.to_ascii_lowercase()) {
+                return Err(DomainError::new(
+                    ErrorCode::ZeroGpsViolation,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("landmark_label must not contain GPS coordinates"));
+            }
+        }
+        let normalized_note_storage: Option<Zeroizing<String>> = if let Some(raw_note) = clean_note
+        {
+            let norm = Zeroizing::new(raw_note.replace(['\r', '\t'], " "));
+            if norm.chars().count() > 280 || has_forbidden_control_or_bidi(&norm, true) {
+                return Err(DomainError::new(
+                    ErrorCode::ProfileMetadataInvalid,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("steward_note must be <= 280 clean plain-text characters"));
+            }
+            reject_raw_html_or_script(&norm, trace_id)?;
+            if contains_gps_pattern(&norm.to_ascii_lowercase()) {
+                return Err(DomainError::new(
+                    ErrorCode::ZeroGpsViolation,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("steward_note must not contain GPS coordinates"));
+            }
+            Some(norm)
+        } else {
+            None
+        };
+
+        let (canonical_wss, active_host) =
+            validate_relay_origin_for_https(&active_comm.relay_url, trace_id)?;
+        let req_body = Zeroizing::new(build_merchant_claim_request_body(
+            osm_node_id,
+            (!clean_name.is_empty()).then_some(clean_name),
+            clean_cat,
+            (!clean_landmark.is_empty()).then_some(clean_landmark),
+            normalized_note_storage.as_deref().map(String::as_str),
+        ));
+        let body_sha = sha256_hex(req_body.as_bytes());
+        let url = format!("https://{active_host}/api/v1/merchants/claims");
+        let auth_json = Zeroizing::new(self.sign_nip98_http_auth_json(
+            "POST",
+            &url,
+            Some(&body_sha),
+            false,
+            trace_id,
+        )?);
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let body_owned = req_body;
+        let tid = trace_id.to_string();
+        let outcome = self.run_async(trace_id, async move {
+            net.submit_merchant_claim(&wss_owned, &body_owned, &auth_json, cancel_rx, &tid)
+                .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        serde_json::to_string(&outcome).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    /// Fetches the caller's active or most recent shop verification claim via
+    /// `GET https://<active_relay_host>/api/v1/merchants/claims/me` (`ADR-0007` §10.3).
+    pub(crate) fn load_my_merchant_claim_inner(&self, trace_id: &str) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before loading shop verification status"));
+        }
+        if is_merchant_claim_denied_role(active_comm.role) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Tourists and delegated shop staff cannot access shop verification claims"));
+        }
+        let (canonical_wss, active_host) =
+            validate_relay_origin_for_https(&active_comm.relay_url, trace_id)?;
+        let url = format!("https://{active_host}/api/v1/merchants/claims/me");
+        let auth_json =
+            Zeroizing::new(self.sign_nip98_http_auth_json("GET", &url, None, false, trace_id)?);
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let tid = trace_id.to_string();
+        let resp = self.run_async(trace_id, async move {
+            net.fetch_my_merchant_claim(&wss_owned, &auth_json, cancel_rx, &tid)
+                .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        serde_json::to_string(&resp).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    /// Withdraws the caller's active pending shop verification claim via
+    /// `DELETE https://<active_relay_host>/api/v1/merchants/claims/me` (`ADR-0007` §10.3).
+    pub(crate) fn withdraw_my_merchant_claim_inner(
+        &self,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before withdrawing a shop verification claim"));
+        }
+        if is_merchant_claim_denied_role(active_comm.role) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Tourists and delegated shop staff cannot withdraw shop verification claims"));
+        }
+        let (canonical_wss, active_host) =
+            validate_relay_origin_for_https(&active_comm.relay_url, trace_id)?;
+        let url = format!("https://{active_host}/api/v1/merchants/claims/me");
+        let auth_json = Zeroizing::new(
+            self.sign_nip98_http_auth_json("DELETE", &url, None, false, trace_id)?,
+        );
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let tid = trace_id.to_string();
+        let resp = self.run_async(trace_id, async move {
+            net.withdraw_my_merchant_claim(&wss_owned, &auth_json, cancel_rx, &tid)
+                .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        serde_json::to_string(&resp).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    // =========================================================================
+    // Sprint F: Zero-Custody Classroom Phone Signing Queue (`ADR-0006` §13.3)
+    // =========================================================================
+
+    /// Fetches pending unexpired Classroom phone signing requests belonging strictly to the caller via
+    /// `GET https://<active_relay_host>/api/v1/admin/classroom/sign-requests/pending` (`ADR-0006` §13.3).
+    /// Strictly requires `Owner | BoardAdmin | Educator` (`Moderator` & lower roles DENIED fail-closed!).
+    pub(crate) fn load_pending_admin_sign_requests_inner(
+        &self,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before loading pending Classroom signatures"));
+        }
+        if !is_classroom_author_eligible_role(active_comm.role) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Classroom signing requires Owner, BoardAdmin, or Educator role"));
+        }
+
+        let (canonical_wss, active_host) =
+            validate_relay_origin_for_https(&active_comm.relay_url, trace_id)?;
+        let url = format!("https://{active_host}/api/v1/admin/classroom/sign-requests/pending");
+        let auth_json =
+            Zeroizing::new(self.sign_nip98_http_auth_json("GET", &url, None, false, trace_id)?);
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let tid = trace_id.to_string();
+        let resp = self.run_async(trace_id, async move {
+            net.fetch_pending_admin_sign_requests(&wss_owned, &auth_json, cancel_rx, &tid)
+                .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        serde_json::to_string(&resp).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    /// Validates, locally BIP-340 signs (zero key leaves device!), and submits a Classroom course
+    /// (`kind:30004`) or lesson (`kind:30023`) to
+    /// `POST https://<active_relay_host>/api/v1/admin/classroom/sign-requests/{req_id}/complete`
+    /// (`ADR-0006` §13.3). Strictly requires `Owner | BoardAdmin | Educator`.
+    pub(crate) fn approve_and_sign_admin_request_inner(
+        &self,
+        req_id: &str,
+        kind: u16,
+        tags: Vec<Vec<String>>,
+        content: String,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        // SEC-SF-04: Wrap local tags/content strings in `Zeroizing` immediately so every
+        // error and post-sign exit scrubs transient event payloads from memory.
+        let tags_z: Vec<Vec<Zeroizing<String>>> = tags
+            .into_iter()
+            .map(|row| row.into_iter().map(Zeroizing::new).collect())
+            .collect();
+        let content_z = Zeroizing::new(content);
+
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let (active_comm, known_private_origins) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.known_private_origins())
+        };
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before signing Classroom requests"));
+        }
+        if !is_classroom_author_eligible_role(active_comm.role) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Classroom signing requires Owner, BoardAdmin, or Educator role"));
+        }
+
+        let clean_req_id = req_id.trim();
+        if !is_valid_admin_sign_request_id(clean_req_id) {
+            return Err(DomainError::new(
+                ErrorCode::AdmissionInviteMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("admin sign request req_id must match srq_<24lowerhex>"));
+        }
+        if !matches!(kind, 30004 | 30023) {
+            return Err(DomainError::new(
+                ErrorCode::RelayKindUnsupported,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Classroom phone signing only supports kind 30004 or 30023"));
+        }
+
+        // Enforce ADR-0006 §13.2 #2 & SEC-SF-01 pre-sign invariants BEFORE touching the Schnorr signing key!
+        let has_protected = tags_z
+            .iter()
+            .any(|t| t.len() == 1 && t[0].as_str() == "-");
+        if !has_protected {
+            return Err(DomainError::new(
+                ErrorCode::RelayScopeLeakBlocked,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Classroom event missing mandatory NIP-70 protected '-' tag"));
+        }
+        let d_tags: Vec<&Vec<Zeroizing<String>>> = tags_z
+            .iter()
+            .filter(|t| t.first().map(|s| s.as_str()) == Some("d"))
+            .collect();
+        if d_tags.len() != 1 {
+            return Err(DomainError::new(
+                ErrorCode::ClassroomCurriculumMissingLesson,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Classroom event must carry exactly one 'd' slug tag"));
+        }
+        let d_slug = d_tags[0]
+            .get(1)
+            .map(|s| s.as_str())
+            .ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::ClassroomCurriculumMissingLesson,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("Classroom event missing mandatory 'd' slug value")
+            })?;
+        if !is_valid_classroom_d_slug(d_slug) {
+            return Err(DomainError::new(
+                ErrorCode::ClassroomCurriculumMissingLesson,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Classroom event 'd' slug failed strict format validation"));
+        }
+
+        if has_forbidden_control_or_bidi(&content_z, true) {
+            return Err(DomainError::new(
+                ErrorCode::ClassroomRawHtmlRejected,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Classroom content contains forbidden control or BiDi characters"));
+        }
+        reject_raw_html_or_script(&content_z, trace_id)?;
+
+        let mut role_tag_count = 0usize;
+        for tag in &tags_z {
+            let Some(name) = tag.first().map(|s| s.as_str()) else {
+                continue;
+            };
+            // SEC-SF-01: Defense-in-depth — Classroom events MUST NEVER carry NIP-29 channel 'h' tags.
+            if name == "h" {
+                return Err(DomainError::new(
+                    ErrorCode::RelayChannelAclDenied,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("Classroom events must not carry restricted NIP-29 'h' channel tags"));
+            }
+            if let Some(val) = tag.get(1).map(|s| s.as_str()) {
+                if matches!(name, "title" | "summary" | "description") {
+                    if has_forbidden_control_or_bidi(val, name == "description" || name == "summary") {
+                        return Err(DomainError::new(
+                            ErrorCode::ClassroomRawHtmlRejected,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail("Classroom metadata tag contains forbidden control/BiDi characters"));
+                    }
+                    reject_raw_html_or_script(val, trace_id)?;
+                } else if name == "quiz_json" && !val.trim().is_empty() {
+                    validate_classroom_quiz_json_strict(val, trace_id)?;
+                } else if name == "role" {
+                    if !is_allowed_classroom_course_role_tag(val) {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayChannelAclDenied,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail("Classroom course role tag is not in the 9-role allowlist"));
+                    }
+                    role_tag_count += 1;
+                }
+            }
+        }
+        if kind == 30004 && role_tag_count == 0 {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Classroom course (kind:30004) must carry at least one valid role tag"));
+        }
+
+        // Local zero-custody signing on device vault (exact unmodified kind, tags, content!)
+        let known_private_refs: Vec<&str> =
+            known_private_origins.iter().map(String::as_str).collect();
+        let signing_tags: Vec<Vec<String>> = tags_z
+            .iter()
+            .map(|row| row.iter().map(|s| (**s).clone()).collect())
+            .collect();
+        let signed_ev = self.security.sign_and_validate_egress_event(
+            RelayScope::LocalCommunity,
+            RelayScope::LocalCommunity,
+            &known_private_refs,
+            kind,
+            signing_tags,
+            (*content_z).clone(),
+            self.entropy.as_ref(),
+            trace_id,
+        )?;
+        let signed_ev_json = Zeroizing::new(serde_json::to_string(&signed_ev).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed serializing signed Classroom event")
+        })?);
+        let request_body = Zeroizing::new(build_complete_admin_sign_request_body(&signed_ev_json));
+        let body_sha = sha256_hex(request_body.as_bytes());
+
+        let (canonical_wss, active_host) =
+            validate_relay_origin_for_https(&active_comm.relay_url, trace_id)?;
+        let url = format!(
+            "https://{active_host}/api/v1/admin/classroom/sign-requests/{clean_req_id}/complete"
+        );
+        let auth_json = Zeroizing::new(self.sign_nip98_http_auth_json(
+            "POST",
+            &url,
+            Some(&body_sha),
+            false,
+            trace_id,
+        )?);
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let req_id_owned = clean_req_id.to_string();
+        let ev_json_owned = signed_ev_json;
+        let tid = trace_id.to_string();
+        let completed = self.run_async(trace_id, async move {
+            net.complete_admin_sign_request(
+                &wss_owned,
+                &req_id_owned,
+                &ev_json_owned,
+                &auth_json,
+                cancel_rx,
+                &tid,
+            )
+            .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        // Best-effort local ingestion so Classroom UI reflects the newly signed event immediately
+        let _ = self.ingest_synced_event_bounded_internal(
+            RelayScope::LocalCommunity,
+            signed_ev,
+            true,
+            trace_id,
+        );
+
+        serde_json::to_string(&completed).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
         })
     }
@@ -3669,5 +4382,831 @@ mod tests {
         assert_eq!(cached_restarted["merchants"][0]["accepts_onchain"], true);
         drop(rt2);
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn sprint_f_merchant_claims_and_classroom_phone_signing_rbac_redaction_and_local_bip340() {
+        use crate::network::{
+            CompleteAdminSignRequestWireResponse, LiveNetworkTransport,
+            MerchantClaimMeWireResponse, MerchantClaimSubmitWireOutcome,
+            MerchantClaimWithdrawWireResponse, MerchantVerificationClaimWire, Nip42SignerFn,
+            PendingAdminSignRequestWire, PendingAdminSignRequestsWireResponse, RelayPublishResult,
+            RelaySyncBatchResult, TransportFuture,
+        };
+        use adapter_relay_sync::http_client::{
+            AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
+            Nip11FetchedDocument,
+        };
+        use core_custody::verify_nostr_event_signature;
+        use core_types::MediaClass;
+        use std::sync::Mutex;
+
+        struct SprintFMockTransport {
+            submit_calls: Mutex<usize>,
+            captured_claim_body: Mutex<Option<String>>,
+            captured_claim_auth: Mutex<Option<String>>,
+            next_submit_error_code: Mutex<Option<String>>,
+            captured_me_auth: Mutex<Option<String>>,
+            captured_withdraw_auth: Mutex<Option<String>>,
+            captured_pending_auth: Mutex<Option<String>>,
+            captured_complete_req_id: Mutex<Option<String>>,
+            captured_complete_ev_json: Mutex<Option<String>>,
+            captured_complete_auth: Mutex<Option<String>>,
+            claim_pk: String,
+        }
+
+        impl LiveNetworkTransport for SprintFMockTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, Nip11FetchedDocument> {
+                Box::pin(async move {
+                    Err(DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "mock",
+                        trace_id,
+                    ))
+                })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, AdmissionRedeemWireResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "mock",
+                        trace_id,
+                    ))
+                })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, RelaySyncBatchResult> {
+                Box::pin(async move {
+                    Ok(RelaySyncBatchResult {
+                        events: Vec::new(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, RelayPublishResult> {
+                Box::pin(async move {
+                    Ok(RelayPublishResult {
+                        accepted: true,
+                        message: String::new(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move { Ok(Vec::new()) })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: &'a [String],
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, (bool, String)> {
+                Box::pin(async move { Ok((true, String::new())) })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: MediaClass,
+                _: &'a str,
+                _: &'a [u8],
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, BlossomUploadWireResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "mock",
+                        trace_id,
+                    ))
+                })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: MediaClass,
+                _: Option<&'a str>,
+                _: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, BlossomFetchWireResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(
+                        ErrorCode::RelayUnreachable,
+                        "mock",
+                        trace_id,
+                    ))
+                })
+            }
+            fn submit_merchant_claim<'a>(
+                &'a self,
+                _relay_wss_url: &'a str,
+                request_json: &'a str,
+                nip98_auth_json: &'a str,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                _trace_id: &'a str,
+            ) -> TransportFuture<'a, MerchantClaimSubmitWireOutcome> {
+                *self.submit_calls.lock().unwrap() += 1;
+                *self.captured_claim_body.lock().unwrap() = Some(request_json.to_string());
+                *self.captured_claim_auth.lock().unwrap() = Some(nip98_auth_json.to_string());
+                let forced_err = self.next_submit_error_code.lock().unwrap().take();
+                let pk = self.claim_pk.clone();
+                Box::pin(async move {
+                    if let Some(code) = forced_err {
+                        return Ok(MerchantClaimSubmitWireOutcome {
+                            claim: None,
+                            error_code: Some(code),
+                        });
+                    }
+                    Ok(MerchantClaimSubmitWireOutcome {
+                        claim: Some(MerchantVerificationClaimWire {
+                            claim_id: format!("mcl_{}", "ab".repeat(12)),
+                            claimant_pubkey: pk,
+                            osm_node_id: Some(9001001),
+                            requested_shop_name: "Ruiru Bitcoin Roastery".to_string(),
+                            requested_category: "cafe".to_string(),
+                            requested_landmark: "Kimbo Bypass".to_string(),
+                            requested_lat_e5: Some(-114980),
+                            requested_lon_e5: Some(3696480),
+                            steward_note: "Ask for Faith at front desk".to_string(),
+                            status: "pending".to_string(),
+                            reviewed_by_pubkey: None,
+                            review_reason: String::new(),
+                            created_at_unix: 1_799_500_000,
+                            updated_at_unix: 1_799_500_000,
+                        }),
+                        error_code: None,
+                    })
+                })
+            }
+            fn fetch_my_merchant_claim<'a>(
+                &'a self,
+                _relay_wss_url: &'a str,
+                nip98_auth_json: &'a str,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                _trace_id: &'a str,
+            ) -> TransportFuture<'a, MerchantClaimMeWireResponse> {
+                *self.captured_me_auth.lock().unwrap() = Some(nip98_auth_json.to_string());
+                let pk = self.claim_pk.clone();
+                Box::pin(async move {
+                    Ok(MerchantClaimMeWireResponse {
+                        claim: Some(MerchantVerificationClaimWire {
+                            claim_id: format!("mcl_{}", "ab".repeat(12)),
+                            claimant_pubkey: pk,
+                            osm_node_id: Some(9001001),
+                            requested_shop_name: "Ruiru Bitcoin Roastery".to_string(),
+                            requested_category: "cafe".to_string(),
+                            requested_landmark: "Kimbo Bypass".to_string(),
+                            requested_lat_e5: Some(-114980),
+                            requested_lon_e5: Some(3696480),
+                            steward_note: "Ask for Faith at front desk".to_string(),
+                            status: "pending".to_string(),
+                            reviewed_by_pubkey: None,
+                            review_reason: String::new(),
+                            created_at_unix: 1_799_500_000,
+                            updated_at_unix: 1_799_500_000,
+                        }),
+                    })
+                })
+            }
+            fn withdraw_my_merchant_claim<'a>(
+                &'a self,
+                _relay_wss_url: &'a str,
+                nip98_auth_json: &'a str,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                _trace_id: &'a str,
+            ) -> TransportFuture<'a, MerchantClaimWithdrawWireResponse> {
+                *self.captured_withdraw_auth.lock().unwrap() = Some(nip98_auth_json.to_string());
+                let pk = self.claim_pk.clone();
+                Box::pin(async move {
+                    Ok(MerchantClaimWithdrawWireResponse {
+                        claim: MerchantVerificationClaimWire {
+                            claim_id: format!("mcl_{}", "ab".repeat(12)),
+                            claimant_pubkey: pk,
+                            osm_node_id: Some(9001001),
+                            requested_shop_name: "Ruiru Bitcoin Roastery".to_string(),
+                            requested_category: "cafe".to_string(),
+                            requested_landmark: "Kimbo Bypass".to_string(),
+                            requested_lat_e5: Some(-114980),
+                            requested_lon_e5: Some(3696480),
+                            steward_note: "Ask for Faith at front desk".to_string(),
+                            status: "withdrawn".to_string(),
+                            reviewed_by_pubkey: None,
+                            review_reason: String::new(),
+                            created_at_unix: 1_799_500_000,
+                            updated_at_unix: 1_799_500_050,
+                        },
+                    })
+                })
+            }
+            fn fetch_pending_admin_sign_requests<'a>(
+                &'a self,
+                _relay_wss_url: &'a str,
+                nip98_auth_json: &'a str,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                _trace_id: &'a str,
+            ) -> TransportFuture<'a, PendingAdminSignRequestsWireResponse> {
+                *self.captured_pending_auth.lock().unwrap() = Some(nip98_auth_json.to_string());
+                Box::pin(async move {
+                    Ok(PendingAdminSignRequestsWireResponse {
+                        requests: vec![PendingAdminSignRequestWire {
+                            req_id: format!("srq_{}", "cd".repeat(12)),
+                            kind: 30004,
+                            summary_label: "Community Tour".to_string(),
+                            d_slug: "community-tour".to_string(),
+                            tags: vec![
+                                vec!["-".to_string()],
+                                vec!["d".to_string(), "community-tour".to_string()],
+                                vec!["title".to_string(), "Community Tour".to_string()],
+                                vec!["role".to_string(), "tourist".to_string()],
+                                vec!["role".to_string(), "neighbor".to_string()],
+                            ],
+                            content: "Welcome to our local Bitcoin circular economy.".to_string(),
+                            created_at_unix: 1_799_500_000,
+                            expires_at_unix: 1_799_500_600,
+                        }],
+                    })
+                })
+            }
+            fn complete_admin_sign_request<'a>(
+                &'a self,
+                _relay_wss_url: &'a str,
+                req_id: &'a str,
+                signed_event_json: &'a str,
+                nip98_auth_json: &'a str,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                _trace_id: &'a str,
+            ) -> TransportFuture<'a, CompleteAdminSignRequestWireResponse> {
+                *self.captured_complete_req_id.lock().unwrap() = Some(req_id.to_string());
+                *self.captured_complete_ev_json.lock().unwrap() =
+                    Some(signed_event_json.to_string());
+                *self.captured_complete_auth.lock().unwrap() = Some(nip98_auth_json.to_string());
+                let ev: NostrEventEnvelope = serde_json::from_str(signed_event_json).unwrap();
+                let req_owned = req_id.to_string();
+                let d_slug = ev.first_tag_value("d").unwrap_or("community-tour").to_string();
+                let kind = ev.kind;
+                let event_id = ev.id;
+                Box::pin(async move {
+                    Ok(CompleteAdminSignRequestWireResponse {
+                        req_id: req_owned,
+                        status: "completed".to_string(),
+                        event_id,
+                        kind,
+                        d_slug,
+                    })
+                })
+            }
+        }
+
+        // 1. RuntimeCommand::SubmitMerchantClaim Debug MUST redact steward_note!
+        let cmd_dbg = format!(
+            "{:?}",
+            RuntimeCommand::SubmitMerchantClaim {
+                osm_node_id: Some(9001001),
+                shop_name: "Ruiru Bitcoin Roastery".to_string(),
+                shop_category: Some("cafe".to_string()),
+                landmark_label: "Kimbo Bypass".to_string(),
+                steward_note: Some("SECRET_FAITH_FRONT_DESK".to_string()),
+            }
+        );
+        assert!(!cmd_dbg.contains("SECRET_FAITH_FRONT_DESK"));
+        assert!(cmd_dbg.contains("<REDACTED_STEWARD_NOTE>"));
+
+        let now = 1_799_500_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(99_001));
+        let base_rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+        let own_pk = base_rt
+            .provision_native_account(rng.as_ref(), "246810", "t-sf-prov")
+            .unwrap();
+        drop(base_rt);
+
+        let transport = Arc::new(SprintFMockTransport {
+            submit_calls: Mutex::new(0),
+            captured_claim_body: Mutex::new(None),
+            captured_claim_auth: Mutex::new(None),
+            next_submit_error_code: Mutex::new(None),
+            captured_me_auth: Mutex::new(None),
+            captured_withdraw_auth: Mutex::new(None),
+            captured_pending_auth: Mutex::new(None),
+            captured_complete_req_id: Mutex::new(None),
+            captured_complete_ev_json: Mutex::new(None),
+            captured_complete_auth: Mutex::new(None),
+            claim_pk: own_pk.clone(),
+        });
+        let rng2 = Arc::new(SeededDeterministicRng::new(99_001));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng2.clone())
+            .with_network_transport(transport.clone());
+        let rt_pk = rt
+            .provision_native_account(rng2.as_ref(), "246810", "t-sf-prov2")
+            .unwrap();
+        assert_eq!(rt_pk, own_pk);
+
+        // 2. Tourist, ShopManager, CashierPos DENIED locally fail-closed BEFORE touching network!
+        for denied_claim_role in [
+            CommunityRole::Tourist,
+            CommunityRole::ShopManager,
+            CommunityRole::CashierPos,
+        ] {
+            set_active_role(&rt, denied_claim_role);
+            expect_err_code(
+                dispatch_json(
+                    &rt,
+                    serde_json::json!({
+                        "command": "submit_merchant_claim",
+                        "osm_node_id": 9001001,
+                        "shop_name": "Ruiru Bitcoin Roastery",
+                        "shop_category": "cafe",
+                        "landmark_label": "Kimbo Bypass",
+                        "steward_note": "Ask for Faith"
+                    }),
+                ),
+                ErrorCode::RelayChannelAclDenied,
+            );
+            expect_err_code(
+                dispatch_json(&rt, serde_json::json!({ "command": "load_my_merchant_claim" })),
+                ErrorCode::RelayChannelAclDenied,
+            );
+            expect_err_code(
+                dispatch_json(
+                    &rt,
+                    serde_json::json!({ "command": "withdraw_my_merchant_claim" }),
+                ),
+                ErrorCode::RelayChannelAclDenied,
+            );
+        }
+        // SEC-SF-02: VerifiedMerchant rejected locally with MerchantShopAlreadyClaimed (zero network calls!)
+        set_active_role(&rt, CommunityRole::VerifiedMerchant);
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "submit_merchant_claim",
+                    "osm_node_id": 9001001,
+                    "shop_name": "Ruiru Bitcoin Roastery",
+                    "shop_category": "cafe",
+                    "landmark_label": "Kimbo Bypass"
+                }),
+            ),
+            ErrorCode::MerchantShopAlreadyClaimed,
+        );
+        assert_eq!(*transport.submit_calls.lock().unwrap(), 0);
+
+        // 3. Neighbor submits OSM-linked claim with private steward_note -> fresh NIP-98 SHA-256 verified!
+        set_active_role(&rt, CommunityRole::Neighbor);
+        let claim_ok = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "submit_merchant_claim",
+                "osm_node_id": 9001001,
+                "shop_name": "Ruiru Bitcoin Roastery",
+                "shop_category": "cafe",
+                "landmark_label": "Kimbo Bypass",
+                "steward_note": "Ask for Faith at front desk"
+            }),
+        ));
+        assert_eq!(claim_ok["claim"]["status"], "pending");
+        assert_eq!(claim_ok["claim"]["osm_node_id"], 9001001);
+        assert!(claim_ok.get("error_code").is_none());
+
+        let sent_body = transport.captured_claim_body.lock().unwrap().clone().unwrap();
+        let sent_val: serde_json::Value = serde_json::from_str(&sent_body).unwrap();
+        assert_eq!(sent_val["osm_node_id"], 9001001);
+        assert_eq!(sent_val["requested_shop_name"], "Ruiru Bitcoin Roastery");
+        assert_eq!(sent_val["requested_category"], "cafe");
+        assert_eq!(sent_val["requested_landmark"], "Kimbo Bypass");
+        assert_eq!(sent_val["steward_note"], "Ask for Faith at front desk");
+        assert!(sent_val.get("requested_lat_e5").is_none());
+        let claim_auth: NostrEventEnvelope = serde_json::from_str(
+            transport.captured_claim_auth.lock().unwrap().as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claim_auth.first_tag_value("method"), Some("POST"));
+        assert_eq!(
+            claim_auth.first_tag_value("u"),
+            Some("https://relay.kijiji.example/api/v1/merchants/claims")
+        );
+        assert_eq!(
+            claim_auth.first_tag_value("payload"),
+            Some(sha256_hex(sent_body.as_bytes()).as_str())
+        );
+        verify_nostr_event_signature(&claim_auth, "t-sf-claim-sig").unwrap();
+
+        // Conflict code surfaces cleanly to Flutter!
+        *transport.next_submit_error_code.lock().unwrap() =
+            Some("MERCHANT_SHOP_ALREADY_CLAIMED".to_string());
+        let conflict = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "submit_merchant_claim",
+                "osm_node_id": 9001001,
+                "shop_name": "Ruiru Bitcoin Roastery",
+                "landmark_label": "Kimbo Bypass"
+            }),
+        ));
+        assert!(conflict["claim"].is_null());
+        assert_eq!(conflict["error_code"], "MERCHANT_SHOP_ALREADY_CLAIMED");
+
+        // LoadMyMerchantClaim & WithdrawMyMerchantClaim
+        let my_claim = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({ "command": "load_my_merchant_claim" }),
+        ));
+        assert_eq!(my_claim["claim"]["status"], "pending");
+        let withdrawn = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({ "command": "withdraw_my_merchant_claim" }),
+        ));
+        assert_eq!(withdrawn["claim"]["status"], "withdrawn");
+
+        // 4. Phone Signing Queue: Neighbor, Moderator, VerifiedMerchant, Tourist DENIED fail-closed!
+        let req_id = format!("srq_{}", "cd".repeat(12));
+        for denied in [
+            CommunityRole::Tourist,
+            CommunityRole::ProbationMember,
+            CommunityRole::Neighbor,
+            CommunityRole::VerifiedMerchant,
+            CommunityRole::Moderator,
+        ] {
+            set_active_role(&rt, denied);
+            expect_err_code(
+                dispatch_json(
+                    &rt,
+                    serde_json::json!({ "command": "load_pending_admin_sign_requests" }),
+                ),
+                ErrorCode::RelayChannelAclDenied,
+            );
+            expect_err_code(
+                dispatch_json(
+                    &rt,
+                    serde_json::json!({
+                        "command": "approve_and_sign_admin_request",
+                        "req_id": req_id,
+                        "kind": 30004,
+                        "tags": [["-"], ["d", "community-tour"], ["title", "Community Tour"], ["role", "tourist"]],
+                        "content": "Welcome"
+                    }),
+                ),
+                ErrorCode::RelayChannelAclDenied,
+            );
+        }
+
+        // 5. Educator & Owner allowed: rejects HTML/missing `-`, then locally BIP-340 signs exact event & submits to /complete!
+        set_active_role(&rt, CommunityRole::Educator);
+        let pending = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({ "command": "load_pending_admin_sign_requests" }),
+        ));
+        assert_eq!(pending["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(pending["requests"][0]["summary_label"], "Community Tour");
+
+        // Raw HTML blocked before signing
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30004,
+                    "tags": [["-"], ["d", "community-tour"], ["title", "Tour"], ["role", "tourist"]],
+                    "content": "<script>alert(1)</script>"
+                }),
+            ),
+            ErrorCode::ClassroomRawHtmlRejected,
+        );
+
+        // Missing NIP-70 `-` blocked before signing
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30004,
+                    "tags": [["d", "community-tour"], ["title", "Tour"], ["role", "tourist"]],
+                    "content": "Clean welcome"
+                }),
+            ),
+            ErrorCode::RelayScopeLeakBlocked,
+        );
+
+        // SEC-SF-01: NIP-29 channel `"h"` tag blocked fail-closed BEFORE signing!
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30004,
+                    "tags": [["-"], ["d", "community-tour"], ["h", "board-private"], ["title", "Tour"], ["role", "tourist"]],
+                    "content": "Clean welcome"
+                }),
+            ),
+            ErrorCode::RelayChannelAclDenied,
+        );
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30004,
+                    "tags": [["-"], ["d", "community-tour"], ["h"], ["title", "Tour"], ["role", "tourist"]],
+                    "content": "Clean welcome"
+                }),
+            ),
+            ErrorCode::RelayChannelAclDenied,
+        );
+
+        // NB-SF-03: Duplicate `"d"` tag blocked before signing!
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30004,
+                    "tags": [["-"], ["d", "community-tour"], ["d", "other-slug"], ["title", "Tour"], ["role", "tourist"]],
+                    "content": "Clean welcome"
+                }),
+            ),
+            ErrorCode::ClassroomCurriculumMissingLesson,
+        );
+
+        // NB-SF-03: Strict quiz_json parity (empty quiz_id, duplicate q.id / c.id, HTML in id, > 20 questions)
+        let dup_choice_quiz = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "quiz-1",
+            "pass_threshold_pct": 80,
+            "questions": [{
+                "id": "q1",
+                "prompt_plain_text": "What is Bitcoin?",
+                "choices": [
+                    { "id": "a", "text_plain_text": "Digital cash" },
+                    { "id": "a", "text_plain_text": "Duplicate id" }
+                ],
+                "correct_choice_id": "a"
+            }]
+        })
+        .to_string();
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30023,
+                    "tags": [["-"], ["d", "lesson-1"], ["title", "Lesson 1"], ["quiz_json", dup_choice_quiz]],
+                    "content": "Clean lesson"
+                }),
+            ),
+            ErrorCode::ClassroomQuizSchemaInvalid,
+        );
+
+        let html_in_qid_quiz = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "quiz-1",
+            "pass_threshold_pct": 80,
+            "questions": [{
+                "id": "<script>x</script>",
+                "prompt_plain_text": "What is Bitcoin?",
+                "choices": [
+                    { "id": "a", "text_plain_text": "Digital cash" },
+                    { "id": "b", "text_plain_text": "Bank token" }
+                ],
+                "correct_choice_id": "a"
+            }]
+        })
+        .to_string();
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30023,
+                    "tags": [["-"], ["d", "lesson-1"], ["title", "Lesson 1"], ["quiz_json", html_in_qid_quiz]],
+                    "content": "Clean lesson"
+                }),
+            ),
+            ErrorCode::ClassroomRawHtmlRejected,
+        );
+
+        let empty_quiz_id = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "   ",
+            "pass_threshold_pct": 80,
+            "questions": [{
+                "id": "q1",
+                "prompt_plain_text": "What is Bitcoin?",
+                "choices": [
+                    { "id": "a", "text_plain_text": "Digital cash" },
+                    { "id": "b", "text_plain_text": "Bank token" }
+                ],
+                "correct_choice_id": "a"
+            }]
+        })
+        .to_string();
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30023,
+                    "tags": [["-"], ["d", "lesson-1"], ["title", "Lesson 1"], ["quiz_json", empty_quiz_id]],
+                    "content": "Clean lesson"
+                }),
+            ),
+            ErrorCode::ClassroomQuizSchemaInvalid,
+        );
+        let dup_question_quiz = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "quiz-1",
+            "pass_threshold_pct": 80,
+            "questions": [
+                {
+                    "id": "q1",
+                    "prompt_plain_text": "Q1?",
+                    "choices": [
+                        { "id": "a", "text_plain_text": "Yes" },
+                        { "id": "b", "text_plain_text": "No" }
+                    ],
+                    "correct_choice_id": "a"
+                },
+                {
+                    "id": "q1",
+                    "prompt_plain_text": "Q2 duplicate id?",
+                    "choices": [
+                        { "id": "a", "text_plain_text": "Yes" },
+                        { "id": "b", "text_plain_text": "No" }
+                    ],
+                    "correct_choice_id": "a"
+                }
+            ]
+        })
+        .to_string();
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30023,
+                    "tags": [["-"], ["d", "lesson-1"], ["title", "Lesson 1"], ["quiz_json", dup_question_quiz]],
+                    "content": "Clean lesson"
+                }),
+            ),
+            ErrorCode::ClassroomQuizSchemaInvalid,
+        );
+        let too_many_questions: Vec<serde_json::Value> = (1..=21)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("q{i}"),
+                    "prompt_plain_text": format!("Question {i}?"),
+                    "choices": [
+                        { "id": "a", "text_plain_text": "Yes" },
+                        { "id": "b", "text_plain_text": "No" }
+                    ],
+                    "correct_choice_id": "a"
+                })
+            })
+            .collect();
+        let overflow_quiz = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "quiz-overflow",
+            "pass_threshold_pct": 80,
+            "questions": too_many_questions
+        })
+        .to_string();
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30023,
+                    "tags": [["-"], ["d", "lesson-1"], ["title", "Lesson 1"], ["quiz_json", overflow_quiz]],
+                    "content": "Clean lesson"
+                }),
+            ),
+            ErrorCode::ClassroomQuizSchemaInvalid,
+        );
+        assert!(transport.captured_complete_ev_json.lock().unwrap().is_none());
+
+        // Valid sign & complete for Educator -> local vault signs exact event!
+        set_active_role(&rt, CommunityRole::Owner);
+        let exact_tags = vec![
+            vec!["-".to_string()],
+            vec!["d".to_string(), "community-tour".to_string()],
+            vec!["title".to_string(), "Community Tour".to_string()],
+            vec!["role".to_string(), "tourist".to_string()],
+            vec!["role".to_string(), "neighbor".to_string()],
+        ];
+        let signed_resp = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "approve_and_sign_admin_request",
+                "req_id": req_id,
+                "kind": 30004,
+                "tags": exact_tags,
+                "content": "Welcome to our local Bitcoin circular economy."
+            }),
+        ));
+        assert_eq!(signed_resp["status"], "completed");
+        assert_eq!(signed_resp["req_id"], req_id);
+        assert_eq!(signed_resp["kind"], 30004);
+        assert_eq!(signed_resp["d_slug"], "community-tour");
+
+        let sent_ev_json = transport
+            .captured_complete_ev_json
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        let sent_ev: NostrEventEnvelope = serde_json::from_str(&sent_ev_json).unwrap();
+        assert_eq!(sent_ev.pubkey, own_pk);
+        assert_eq!(sent_ev.kind, 30004);
+        assert_eq!(sent_ev.tags, exact_tags);
+        assert_eq!(sent_ev.content, "Welcome to our local Bitcoin circular economy.");
+        verify_nostr_event_signature(&sent_ev, "t-sf-signed-ev").unwrap();
+        assert_eq!(signed_resp["event_id"], sent_ev.id);
+
+        let complete_auth: NostrEventEnvelope = serde_json::from_str(
+            transport.captured_complete_auth.lock().unwrap().as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(complete_auth.first_tag_value("method"), Some("POST"));
+        assert_eq!(
+            complete_auth.first_tag_value("u"),
+            Some(
+                format!(
+                    "https://relay.kijiji.example/api/v1/admin/classroom/sign-requests/{req_id}/complete"
+                )
+                .as_str()
+            )
+        );
+        let expected_complete_sha =
+            sha256_hex(build_complete_admin_sign_request_body(&sent_ev_json).as_bytes());
+        assert_eq!(
+            complete_auth.first_tag_value("payload"),
+            Some(expected_complete_sha.as_str())
+        );
+        verify_nostr_event_signature(&complete_auth, "t-sf-complete-auth").unwrap();
+
+        // 6. Safe diagnostics scrubs `mcl_` and `srq_` prefixes
+        let diag_mcl = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "build_safe_diagnostics",
+                "last_trace_id": format!("mcl_{}", "11".repeat(12))
+            }),
+        ));
+        assert!(!diag_mcl["diagnostics_text"].as_str().unwrap().contains("mcl_"));
+        let diag_srq = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "build_safe_diagnostics",
+                "last_trace_id": format!("srq_{}", "22".repeat(12))
+            }),
+        ));
+        assert!(!diag_srq["diagnostics_text"].as_str().unwrap().contains("srq_"));
     }
 }

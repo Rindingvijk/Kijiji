@@ -1,6 +1,6 @@
 # ADR-0007: Embedded Interactive Community Merchant Map, Privacy-First Tile Proxy & Admin-Mediated OpenStreetMap / BTCMap Integration
 
-- **Status:** `Accepted (Approved by Human Operator Ramon Korpel 2026-12-20 after 3/3 Round 2 independent verification: security-auditor PASS, code-reviewer PASS, qa-strategist PASS; Amended via §9 Amendment 1 Approved by Founder / Human Operator Ramon Korpel — 2026-12-25)`
+- **Status:** `Accepted (Approved by Human Operator Ramon Korpel 2026-12-20 after 3/3 Round 2 independent verification: security-auditor PASS, code-reviewer PASS, qa-strategist PASS; Amended via §9 Amendment 1 Approved by Founder / Human Operator Ramon Korpel — 2026-12-25; Amended via §10 Amendment 2 Approved by Founder / Human Operator Ramon Korpel — 2026-12-25)`
 - **Date:** `2026-12-20`
 - **Authors:** `architect`
 - **Reviewers:** `security-auditor`, `qa-strategist`, `deploy-ops`, `code-reviewer`, `design`
@@ -436,3 +436,92 @@ flowchart TD
 ### 9.4 Governance, R3.3 Redaction & Verification Delta
 1. **Hard Platform & Tier-Map Invariants:** Adds **`0` new C-ABI exports** (`17 prod / 0 test` locked), **`0` `reqwest`**, **`0` new Cargo/Dart dependencies**, and **`0` GPS permissions**. Every touched file remains strictly within existing Blast-Radius Tiers in [`BOUNDED_CONTEXTS_AND_TIER_MAP.md`](../architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md) (Tier 1: `migrations/relay_{sqlite,postgres}/0005_admin_map_config_and_osm_fields.sql`, `services/relay-server/src/{db.rs,admin_api/**,sovereign_export.rs}`, `crates/core-redaction/**`, `infra/compose/otel-collector.yaml`, `tests/neg_suites/**`; Tier 2: `services/relay-server/src/{map_tiles.rs,map_merchants.rs}`, `apps/client_flutter/lib/application/map/**`, `crates/test-doubles/**`; Tier 3: `apps/client_flutter/lib/presentation/**`, `apps/client_flutter/l10n/**`). Synchronizes `center_lat_e5` and `center_lon_e5` across both Stage-1 `crates/core-redaction` and Stage-2 `infra/compose/otel-collector.yaml`.
 2. **Verification Delta (`NEG-24` + Stage-6 Parity):** Extends offline Rust/Flutter tests (`OfflineTransparentTileProvider`, `VirtualClock`, Overpass mock double, `just test-storage-parity`) to verify: pinned `https://overpass-api.de/api/interpreter` (`ssrf.rs`, `max_redirects = 0`, `<= 2 MiB`, `<= 15 s`, `0` `api.btcmap.org` calls, `0` user-facing `"BTCMap"` copy); wire `source: "osm_external"` with `#[serde(alias = "btcmap_regional")]`; `0005_*` dual SQLite/PostgreSQL parity & `radius_meters IN (500, 1000, 5000, 10000)` `CHECK` enforcement; exact `500 m`/`1 km`/`5 km`/`10 km` zoom-lock table, `lat_delta`/`lon_delta` WGS-84 & `<= 1° × 1°` clamping, and `/tiles/*` `404` on `z < effective_min_zoom` or out-of-radius (`0` upstream calls); always-visible `FlutterMap` at `0` merchants with non-blocking bottom pill, `CameraConstraint.contain(bounds: bounds)`, and `minZoom = effective_min_zoom`; and hybrid `Verified · On Kijiji` vs. `OpenStreetMap · External` actions plus `osm_node_id` auto-deduplication.
+
+---
+
+## 10. Amendment 2 — Anti-Hijack Merchant Verification Queue & Steward Shop-Linked Invites (Approved 2026-12-25)
+
+- **Approval:** Explicitly approved by Founder / Human Operator **Ramon Korpel** (`2026-12-25`, Sprint F Tier-1 HITL).
+- **Scope:** Locks the exact database schema, anti-hijack invariants, and byte-for-byte JSON wire contracts for Steward Shop-Linked Invites and the Member Merchant Verification Claim Queue, preserving all Zero-GPS (`NEG-24A`/`NEG-24B`), single-authority `NIP-43` verification (`§4.3`), and Blast-Radius Tier 1–3 boundaries ([`BOUNDED_CONTEXTS_AND_TIER_MAP.md`](../architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md)).
+
+### 10.1 Expand-Only Dual Migration `0006_merchant_claims_shop_invites_and_sign_queue.sql` (+ Drill-Only `.down.sql`)
+Embedded monotonically via `include_str!` in `services/relay-server/src/db.rs` immediately after `0005_admin_map_config_and_osm_fields.sql` across BOTH `migrations/relay_sqlite/` and `migrations/relay_postgres/` (`INTEGER` timestamps/IDs in SQLite vs. `BIGINT` timestamps/`osm_node_id` in PostgreSQL; `INTEGER` for `*_lat_e5`/`*_lon_e5`; `0` `.sqlx/` macro caches; Tier 1). *(Paired with `admin_sign_requests` in [`ADR-0006` §13.3](ADR-0006-kijiji-neutral-platform-presence-admin-and-classroom.md) inside the same atomic `0006` migration.)*
+
+1. **`admission_invite_shop_links` (PK `code_sha256` FK -> `admission_invites(code_sha256)`):**
+   - `code_sha256 TEXT PRIMARY KEY NOT NULL CHECK (length(code_sha256) = 64)` *(FK `REFERENCES admission_invites(code_sha256)`)*
+   - `osm_node_id INTEGER` *(SQLite)* / `BIGINT` *(PG)* *(nullable for new non-OSM shops; unique-at-approval via `verified_merchant_storefronts`)*
+   - `shop_name TEXT NOT NULL CHECK (length(shop_name) >= 1 AND length(shop_name) <= 64)`
+   - `shop_category TEXT NOT NULL DEFAULT 'merchant' CHECK (length(shop_category) >= 1 AND length(shop_category) <= 32)`
+   - `public_shop_lat_e5 INTEGER NOT NULL CHECK (public_shop_lat_e5 >= -8505110 AND public_shop_lat_e5 <= 8505110)`
+   - `public_shop_lon_e5 INTEGER NOT NULL CHECK (public_shop_lon_e5 >= -18000000 AND public_shop_lon_e5 <= 18000000)`
+   - `landmark_label TEXT NOT NULL CHECK (length(landmark_label) >= 1 AND length(landmark_label) <= 96)`
+   - `created_at_unix INTEGER` *(SQLite)* / `BIGINT` *(PG)* `NOT NULL`
+2. **`merchant_verification_claims`:**
+   - `claim_id TEXT PRIMARY KEY NOT NULL CHECK (length(claim_id) >= 8 AND length(claim_id) <= 64)` *(prefix `mcl_<24lowerhex>`)*
+   - `claimant_pubkey TEXT NOT NULL CHECK (length(claimant_pubkey) = 64)`
+   - `osm_node_id INTEGER` *(SQLite)* / `BIGINT` *(PG)* *(nullable for new non-OSM shop verification requests)*
+   - `requested_shop_name TEXT NOT NULL CHECK (length(requested_shop_name) >= 1 AND length(requested_shop_name) <= 64)`
+   - `requested_category TEXT NOT NULL DEFAULT 'merchant' CHECK (length(requested_category) >= 1 AND length(requested_category) <= 32)`
+   - `requested_landmark TEXT NOT NULL CHECK (length(requested_landmark) >= 1 AND length(requested_landmark) <= 96)`
+   - `requested_lat_e5 INTEGER CHECK (requested_lat_e5 IS NULL OR (requested_lat_e5 >= -8505110 AND requested_lat_e5 <= 8505110))` *(nullable for new shops; Steward sets pin on approve)*
+   - `requested_lon_e5 INTEGER CHECK (requested_lon_e5 IS NULL OR (requested_lon_e5 >= -18000000 AND requested_lon_e5 <= 18000000))`
+   - `steward_note TEXT NOT NULL DEFAULT '' CHECK (length(steward_note) <= 280)` *(strictly private to Stewards + claimant; NEVER public; plain-text sanitized; scrubbed via `core-redaction` before any log)*
+   - `status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'withdrawn'))`
+   - `reviewed_by_pubkey TEXT CHECK (reviewed_by_pubkey IS NULL OR length(reviewed_by_pubkey) = 64)`
+   - `review_reason TEXT NOT NULL DEFAULT '' CHECK (length(review_reason) <= 280)`
+   - `created_at_unix INTEGER` *(SQLite)* / `BIGINT` *(PG)* `NOT NULL`
+   - `updated_at_unix INTEGER` *(SQLite)* / `BIGINT` *(PG)* `NOT NULL`
+3. **Storage-Engine Anti-Hijack Indexes (SQLite & PostgreSQL Parity):**
+   - `CREATE UNIQUE INDEX IF NOT EXISTS idx_verified_merchant_storefronts_osm_node_unique ON verified_merchant_storefronts (osm_node_id) WHERE osm_node_id IS NOT NULL;`
+   - `CREATE UNIQUE INDEX IF NOT EXISTS idx_merchant_claims_one_pending_per_claimant ON merchant_verification_claims (claimant_pubkey) WHERE status = 'pending';`
+   - `CREATE INDEX IF NOT EXISTS idx_merchant_claims_claimant_created ON merchant_verification_claims (claimant_pubkey, created_at_unix DESC);`
+   - `CREATE INDEX IF NOT EXISTS idx_merchant_claims_osm_status ON merchant_verification_claims (osm_node_id, status);`
+   - `sovereign_export.rs` explicitly **excludes** transient `admission_invite_shop_links` and `merchant_verification_claims` while continuing to export approved `verified_merchant_storefronts` and `community_map_config`.
+
+### 10.2 Steward Shop-Linked Invite Issuance & Atomic Redemption
+1. **`POST /api/v1/admin/merchants/shop-invite` (`Owner` / `BoardAdmin` ONLY; `Moderator`/`Educator` DENIED `403`; `FF_ADMIN_API_WRITES_ENABLED`; `Cache-Control: no-store`):**
+   - **Request JSON (`#[serde(deny_unknown_fields)]`):**
+     `{ "osm_node_id"?: i64 | null, "shop_name": string, "shop_category"?: string, "public_shop_lat_e5": i32, "public_shop_lon_e5": i32, "landmark_label": string, "ttl_seconds"?: u64 }` *(defaults: `shop_category = "merchant"`, `ttl_seconds = 3600` clamped `300..=604800`)*.
+   - **Invariants:** Strictly creates **`admission_invites.target_role = 'verified_merchant'`** AND **`max_uses = 1`** (single-use ONLY so a shop link can NEVER be redeemed by two different people!). Validates coordinates strictly inside active community `MapBoundingBox` (`400` out-of-bbox, zero clamping), sanitizes plain-text fields (zero HTML/control/BiDi), and when `osm_node_id` is supplied verifies it is NOT already claimed in `verified_merchant_storefronts` (`409` `MERCHANT_SHOP_ALREADY_CLAIMED`). Inserts both `admission_invites` and `admission_invite_shop_links` inside ONE `audit_log_write_lock` transaction and appends **`ADMIN_SHOP_INVITE_ISSUED`** to hash-chained `moderation_audit_log`.
+   - **Response JSON (`201 Created`):**
+     `{ "invite_code": string, "invite_uri": string, "code_sha256": string, "osm_node_id": i64 | null, "shop_name": string, "expires_at_unix": i64 }`.
+2. **Atomic Shop-Linked Redemption (`POST /api/v1/admission/redeem`):**
+   - Inside the **SAME `audit_log_write_lock` DB transaction** whenever the redeemed `code_sha256` has a row in `admission_invite_shop_links`:
+     1. Re-verifies `target_role == 'verified_merchant'` AND `max_uses == 1`.
+     2. Checks `osm_node_id` (if non-null) is NOT already claimed by another active `VerifiedMerchant` AND **`claimant_pubkey` does NOT already hold `VerifiedMerchant` or own a row in `verified_merchant_storefronts`** — if either check fails, aborts transaction and returns **`409` (`MERCHANT_SHOP_ALREADY_CLAIMED`, `SEC-SF-02`)**, guaranteeing zero silent overwrite or detachment of existing verified storefronts.
+     3. Admits/merges claimant into `community_members` with `verified_merchant` (`merge_admitted_roles`, preserving existing non-probation/non-tourist roles).
+     4. Atomically inserts `verified_merchant_storefronts` (`merchant_pubkey = claimant_pubkey`, `publish_public_pin = 1`, `osm_node_id`, `public_shop_lat_e5`, `public_shop_lon_e5`, `landmark_label`, `shop_name`, `shop_category`, `updated_at_unix = now`; never overwriting an existing storefront), instantly deduplicating the OSM listing on `GET /api/v1/map/merchants`.
+     5. Appends **`INVITE_REDEEMED_SHOP_LINKED`** to hash-chained `moderation_audit_log`.
+
+### 10.3 Anti-Hijack Merchant Verification Claims Wire Contract (`Member` + `Admin`)
+1. **Canonical Claim Object (`MerchantVerificationClaimDto`):**
+   `{ "claim_id": "mcl_<24hex>", "claimant_pubkey": "<64hex>", "osm_node_id": i64 | null, "requested_shop_name": string, "requested_category": string, "requested_landmark": string, "requested_lat_e5": i32 | null, "requested_lon_e5": i32 | null, "steward_note": string, "status": "pending" | "approved" | "rejected" | "withdrawn", "reviewed_by_pubkey": "<64hex>" | null, "review_reason": string, "created_at_unix": i64, "updated_at_unix": i64 }`
+2. **Member Claim Endpoints (Fresh Single-Use `NIP-98` via Tier-1 `auth_nip98.rs`, `<= 4 KiB` body, `Cache-Control: no-store`):**
+   - **`POST /api/v1/merchants/claims`** — Allowed strictly for active non-banned **`Neighbor | ProbationMember | ProgramMember | Educator`** *(plus `Owner`/`BoardAdmin`/`Moderator` without an existing verified storefront)*; **`CommunityRole::Tourist`, `CommunityRole::ShopManager`, and `CommunityRole::CashierPos` DENIED `403` (`RELAY_CHANNEL_ACL_DENIED`)**; **`CommunityRole::VerifiedMerchant` OR any caller already owning a row in `verified_merchant_storefronts` explicitly rejected fail-closed with `409` (`MERCHANT_SHOP_ALREADY_CLAIMED`, `SEC-SF-02`)** so existing verified storefronts can never be silently overwritten or detached:
+     - **Request JSON (`#[serde(deny_unknown_fields)]`):**
+       `{ "osm_node_id"?: i64 | null, "requested_shop_name"?: string, "requested_category"?: string, "requested_landmark"?: string, "requested_lat_e5"?: i32 | null, "requested_lon_e5"?: i32 | null, "steward_note"?: string }`.
+     - **Anti-Hijack & Anti-Spam Rules:**
+       - Enforces max **`1` active `pending` claim per `claimant_pubkey`** -> rejects **`409` (`MERCHANT_CLAIM_ALREADY_PENDING`)**.
+       - Enforces max **`3` claims per rolling `30 d` (`30 * 86_400 s`, `ClockPort`) per `claimant_pubkey`** -> rejects **`429` (`MERCHANT_CLAIM_RATE_LIMITED`)**.
+       - **OSM Claim Authority:** When `osm_node_id` is provided, verifies `osm_node_id` exists in `regional_btcmap_merchants` (`404` if missing) AND is NOT already linked in `verified_merchant_storefronts` (**`409` `MERCHANT_SHOP_ALREADY_CLAIMED`**), and **authoritatively pre-populates `requested_lat_e5`, `requested_lon_e5`, `requested_shop_name`, `requested_category`, and `requested_landmark` from the verified OSM row (NEVER trusting user-supplied coordinates for an OSM claim!)**.
+       - **New Non-OSM Shop Claim:** Validates `requested_shop_name` (`1..=64`), `requested_category` (default `"merchant"`), `requested_landmark` (`1..=96`, Zero-GPS plain text), and optional `requested_lat_e5`/`requested_lon_e5` inside active `MapBoundingBox` (`400` out-of-bbox, zero clamping).
+       - Sanitizes `steward_note` (`<= 280` chars, plain text, zero HTML/control/BiDi). **Zero public visibility while `pending`:** the shop remains `OpenStreetMap · No Kijiji account` with zero merchant badge until Steward approval!
+     - **Response JSON (`201 Created`):** `{ "claim": MerchantVerificationClaimDto }`.
+   - **`GET /api/v1/merchants/claims/me`:** Returns `200 OK` `{ "claim": MerchantVerificationClaimDto | null }` *(active `pending` claim or most recent claim for `caller_pubkey`)*.
+   - **`DELETE /api/v1/merchants/claims/me`:** Withdraws `caller_pubkey`'s active `pending` claim (`status = 'withdrawn'`), returning `200 OK` `{ "claim": MerchantVerificationClaimDto }` (`404` if none pending).
+3. **Admin Review Endpoints (`Owner` / `BoardAdmin` ONLY; `Moderator`/`Educator` DENIED `403`; dual `NIP-98` or QR `Bearer + X-Kijiji-Csrf`; `Origin` + `Sec-Fetch-Site: same-origin`; zero query params on writes; `FF_ADMIN_API_WRITES_ENABLED`; `Cache-Control: no-store`):**
+   - **`GET /api/v1/admin/merchants/claims`:** Returns `200 OK` `{ "claims": [MerchantVerificationClaimDto, ...] }` ordered `pending` first (`created_at_unix ASC`), then recently reviewed (`updated_at_unix DESC`).
+   - **`POST /api/v1/admin/merchants/claims/{claim_id}/approve`:**
+     - **Request JSON (`#[serde(deny_unknown_fields)]`):**
+       `{ "public_shop_lat_e5"?: i32 | null, "public_shop_lon_e5"?: i32 | null, "shop_name"?: string | null, "shop_category"?: string | null, "landmark_label"?: string | null, "review_reason"?: string | null }`.
+     - **Atomic Transaction (`audit_log_write_lock`):** (1) verifies `claim_id` is `pending` (`404`/`409`), (2) re-verifies `claimant_pubkey` is active & non-banned in `community_members` (`409` if banned/missing), (3) re-verifies **`claimant_pubkey` does NOT already hold `VerifiedMerchant` or own a row in `verified_merchant_storefronts`** AND `osm_node_id` (if set) is still unclaimed in `verified_merchant_storefronts` (**`409` `MERCHANT_SHOP_ALREADY_CLAIMED`, `SEC-SF-02`** on concurrent race or existing storefront ownership — zero silent overwrite or detachment!), (4) resolves and validates final coordinates inside active `MapBoundingBox` (`400` if missing/out-of-bbox, zero clamping) and final plain-text fields, (5) merges `verified_merchant` into `community_members.roles_json` via `merge_admitted_roles` (preserving all existing roles!), (6) inserts `verified_merchant_storefronts` (`publish_public_pin = 1`, `osm_node_id`; never overwriting an existing storefront), (7) marks claim `status = 'approved'` (`reviewed_by_pubkey`, `review_reason`, `updated_at_unix`), (8) auto-rejects all competing `pending` claims for the same `osm_node_id` with `review_reason = "Already verified to another owner"`, and (9) appends **`MERCHANT_CLAIM_APPROVED`** (recording `auth_method`) to hash-chained `moderation_audit_log`.
+     - **Response JSON (`200 OK`):** `{ "claim": MerchantVerificationClaimDto, "competing_rejected_count": u64 }`.
+   - **`POST /api/v1/admin/merchants/claims/{claim_id}/reject`:**
+     - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "review_reason": string }` (`1..=280` chars, plain-text sanitized).
+     - Marks `pending` claim `status = 'rejected'`, sets `reviewed_by_pubkey`/`review_reason`/`updated_at_unix`, and appends **`MERCHANT_CLAIM_REJECTED`** to hash-chained `moderation_audit_log`.
+     - **Response JSON (`200 OK`):** `{ "claim": MerchantVerificationClaimDto }`.
+
+### 10.4 Error Codes, Two-Stage R3.3 Redaction & Verification Delta
+1. **Stable Wire Error Codes:** `MERCHANT_SHOP_ALREADY_CLAIMED` (`409`), `MERCHANT_CLAIM_ALREADY_PENDING` (`409`), `MERCHANT_CLAIM_RATE_LIMITED` (`429`).
+2. **Two-Stage R3.3 Redaction Parity (`crates/core-redaction` + `infra/compose/otel-collector.yaml`):** Synchronize **`steward_note`** (private claimant verification note) and **`mcl_`** prefix (alongside `srq_` from `ADR-0006 §13`) across BOTH Stage-1 Rust and Stage-2 OTTL scrubbers so private notes never leak to logs or telemetry.
+3. **Invariants & Verification Delta (`NEG-24F` + Stage-6 Parity):** Preserves `0` new C-ABI exports (`17` locked), `0` `reqwest`, `0` new Cargo/Dart dependencies, `0` GPS permissions, and Tier-1 classification for `migrations/relay_{sqlite,postgres}/0006_*`, `services/relay-server/src/{admission.rs,admin_api/**,db.rs}`, `apps/admin_web/**`, `crates/core-redaction/**`, `infra/compose/otel-collector.yaml`, and `tests/neg_suites/**`. Offline & Stage-6 dual-storage tests prove `0006_*` SQLite/PG parity, single-use shop-linked invite issuance/redemption + `409` race & anti-overwrite protection (`SEC-SF-02`) + instant OSM deduplication, `Tourist`/`ShopManager`/`CashierPos` `403` / existing `VerifiedMerchant` or storefront owner `409 MERCHANT_SHOP_ALREADY_CLAIMED` (`SEC-SF-02`) / `1`-pending `409` / `3`-per-`30 d` `429` claim gates, authoritative OSM coordinate override, zero public visibility while `pending`, atomic `approve` role-merge + anti-overwrite `409` + competing-claim auto-rejection + `MERCHANT_CLAIM_APPROVED`/`MERCHANT_CLAIM_REJECTED` audit chain, and zero-leak `steward_note`/`mcl_` two-stage R3.3 redaction.

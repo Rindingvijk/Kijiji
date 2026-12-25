@@ -7,6 +7,7 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 import { computeSha384Sri, stampOrVerifyAdminWebSri } from "../scripts/build_admin_web_sri.mjs";
+import { verifyAdminWebBundle } from "../scripts/verify_web_sri_and_csp.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -187,18 +188,49 @@ test("Canonical stift SVG icons are copied verbatim and every referenced icon ex
     );
   }
 
+  // Verify every newly added Slice 2 canonical icon exists verbatim
+  const slice2Icons = [
+    "graduation-cap.svg",
+    "book.svg",
+    "quiz.svg",
+    "file.svg",
+    "send.svg",
+    "phone.svg",
+    "certificate.svg",
+    "arrow-up.svg",
+    "arrow-down.svg",
+    "checklist.svg",
+    "tourist.svg",
+    "eye.svg",
+    "warning.svg",
+  ];
+  for (const iconFile of slice2Icons) {
+    assert.ok(copiedIcons.includes(iconFile), `Expected Slice 2 canonical icon ${iconFile} in apps/admin_web/icons/`);
+  }
+
   // Verify every icon listed in app.js ALLOWED_ICONS exists on disk
   const appJs = fs.readFileSync(path.join(ADMIN_WEB_DIR, "js", "app.js"), "utf8");
   const allowedMatch = appJs.match(/ALLOWED_ICONS\s*=\s*new Set\(\[([\s\S]*?)\]\)/);
   assert.ok(allowedMatch, "Expected ALLOWED_ICONS set in js/app.js");
   const names = [...allowedMatch[1].matchAll(/"([a-z0-9-]+)"/g)].map((m) => m[1]);
-  assert.ok(names.length >= 20);
+  assert.ok(names.length >= 35);
   for (const name of names) {
     assert.ok(
       fs.existsSync(path.join(ADMIN_WEB_DIR, "icons", `${name}.svg`)),
       `Referenced icon "${name}.svg" missing from apps/admin_web/icons/`,
     );
   }
+
+  // Verify CI bundle verifier (scripts/verify_web_sri_and_csp.mjs) passes with zero errors
+  const ciRes = verifyAdminWebBundle(REPO_ROOT);
+  assert.equal(ciRes.ok, true, `verifyAdminWebBundle failed: ${ciRes.errors.join("; ")}`);
+
+  // NB-R2-03: Ban reason input maxlength must be "32" (matching server 1..=32 reason code)
+  assert.ok(
+    /banReasonDraft[\s\S]{0,400}maxlength:\s*"32"|maxlength:\s*"32"[\s\S]{0,400}banReasonDraft/.test(appJs),
+    "Expected ban reason input maxlength to be 32 (NB-R2-03)",
+  );
+  assert.equal(appJs.includes('maxlength: "160"'), false, "Legacy maxlength 160 must be removed");
 });
 
 // ==================== PURE-JS QR ENCODER VERIFICATION ====================
@@ -892,4 +924,540 @@ test("Wire-contract response normalizers match services/relay-server/src/admin_a
     { ...N.extractOsmSyncCounts({ synced_count: 4, filtered_out_count: 2 }) },
     { syncedCount: 4, droppedCount: 2 },
   );
+});
+
+// ==================== SLICE 2: CLAIMS, SHOP INVITES & CLASSROOM API CONTRACTS ====================
+
+test("ADR-0007 §10 & ADR-0006 §13: exact Slice 2 API payloads, ID validation, and NIP-07 event signing", async () => {
+  const captured = [];
+  const sandbox = loadScriptInSandbox("js/api.js", {
+    location: { origin: "https://relay.example.community" },
+    addEventListener() {},
+    nostr: {
+      async signEvent(ev) {
+        return {
+          ...ev,
+          pubkey: "aa".repeat(32),
+          id: "bb".repeat(32),
+          sig: "cc".repeat(64),
+        };
+      },
+    },
+    async fetch(url, opts) {
+      captured.push({ url, method: opts.method, headers: opts.headers, body: opts.body });
+      if (url === "/api/v1/admin/auth/qr-poll") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              status: "approved",
+              session_token: "adm_0123456789abcdef0123456789abcdef",
+              csrf_token: "csrf_slice2_token",
+              auth_method: "qr_app",
+              expires_at_unix: 1999999999,
+            });
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({ ok: true });
+        },
+      };
+    },
+  });
+
+  const api = sandbox.KijijiApi.createAdminApi();
+  await api.pollQrChallenge("ch_slice2", "poll_secret_slice2");
+
+  // 1. GET /api/v1/admin/merchants/claims
+  await api.getMerchantClaims();
+  assert.equal(captured.at(-1).method, "GET");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/merchants/claims");
+
+  // 2. POST /api/v1/admin/merchants/claims/{claim_id}/approve
+  const validClaimId = "mcl_0123456789abcdef01234567";
+  await api.approveMerchantClaim(validClaimId, {
+    public_shop_lat_e5: -114750,
+    public_shop_lon_e5: 3696050,
+    shop_name: "Mama Asha Bakery",
+    shop_category: "Bakery",
+    landmark_label: "Market Square",
+    review_reason: "Verified in person",
+    unknown_extra_field: "must_be_stripped",
+  });
+  const approveCall = captured.at(-1);
+  assert.equal(approveCall.method, "POST");
+  assert.equal(approveCall.url, `/api/v1/admin/merchants/claims/${validClaimId}/approve`);
+  assert.equal(approveCall.headers["X-Kijiji-Csrf"], "csrf_slice2_token");
+  assert.deepEqual(JSON.parse(approveCall.body), {
+    public_shop_lat_e5: -114750,
+    public_shop_lon_e5: 3696050,
+    shop_name: "Mama Asha Bakery",
+    shop_category: "bakery",
+    landmark_label: "Market Square",
+    review_reason: "Verified in person",
+  });
+
+  // 1-click OSM approve with empty payload sends {} cleanly
+  await api.approveMerchantClaim(validClaimId, {});
+  assert.deepEqual(JSON.parse(captured.at(-1).body), {});
+
+  // Rejects malformed claim_id fail-closed
+  await assert.rejects(
+    () => api.approveMerchantClaim("mcl_too_short", {}),
+    (err) => err.code === "INVALID_CLAIM_ID",
+  );
+  await assert.rejects(
+    () => api.approveMerchantClaim("srq_0123456789abcdef01234567", {}),
+    (err) => err.code === "INVALID_CLAIM_ID",
+  );
+
+  // 3. POST /api/v1/admin/merchants/claims/{claim_id}/reject
+  await api.rejectMerchantClaim(validClaimId, "Could not verify ownership in person");
+  const rejectCall = captured.at(-1);
+  assert.equal(rejectCall.method, "POST");
+  assert.equal(rejectCall.url, `/api/v1/admin/merchants/claims/${validClaimId}/reject`);
+  assert.deepEqual(JSON.parse(rejectCall.body), {
+    review_reason: "Could not verify ownership in person",
+  });
+
+  await assert.rejects(
+    () => api.rejectMerchantClaim(validClaimId, "   "),
+    (err) => err.code === "INVALID_REVIEW_REASON",
+  );
+
+  // 4. POST /api/v1/admin/merchants/shop-invite (OSM-linked + non-OSM + null-coord fail-closed)
+  await api.createShopInvite({
+    osm_node_id: 90012345,
+    shop_name: "Kimbo Coffee Roasters",
+    shop_category: "Cafe",
+    public_shop_lat_e5: -114900,
+    public_shop_lon_e5: 3696200,
+    landmark_label: "Main Market St",
+    ttl_hours: 48,
+  });
+  const osmShopInv = captured.at(-1);
+  assert.equal(osmShopInv.method, "POST");
+  assert.equal(osmShopInv.url, "/api/v1/admin/merchants/shop-invite");
+  assert.deepEqual(JSON.parse(osmShopInv.body), {
+    osm_node_id: 90012345,
+    shop_name: "Kimbo Coffee Roasters",
+    shop_category: "cafe",
+    public_shop_lat_e5: -114900,
+    public_shop_lon_e5: 3696200,
+    landmark_label: "Main Market St",
+    ttl_seconds: 172800,
+  });
+
+  // Non-OSM shop invite omits osm_node_id and clamps ttl_seconds strictly to 300..=604800
+  await api.createShopInvite({
+    shop_name: "Corner Tailors",
+    public_shop_lat_e5: -115000,
+    public_shop_lon_e5: 3696300,
+    landmark_label: "Next to Bus Stage",
+    ttl_seconds: 9999999,
+  });
+  assert.deepEqual(JSON.parse(captured.at(-1).body), {
+    shop_name: "Corner Tailors",
+    shop_category: "merchant",
+    public_shop_lat_e5: -115000,
+    public_shop_lon_e5: 3696300,
+    landmark_label: "Next to Bus Stage",
+    ttl_seconds: 604800,
+  });
+
+  await assert.rejects(
+    () =>
+      api.createShopInvite({
+        shop_name: "Bad Coords Shop",
+        public_shop_lat_e5: null,
+        public_shop_lon_e5: 3696300,
+        landmark_label: "Nowhere",
+      }),
+    (err) => err.code === "INVALID_COORDINATES",
+  );
+
+  // 5. GET /api/v1/admin/classroom
+  await api.getClassroom();
+  assert.equal(captured.at(-1).method, "GET");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/classroom");
+
+  // 6. signNostrEventNip07 + POST /api/v1/admin/classroom/publish
+  const signedCourse = await api.signNostrEventNip07({
+    kind: 30004,
+    created_at: 1735130000,
+    tags: [
+      ["-"],
+      ["d", "community-tour"],
+      ["title", "Community Tour"],
+      ["role", "tourist"],
+    ],
+    content: "Welcome visitors!",
+  });
+  assert.equal(signedCourse.kind, 30004);
+  assert.equal(signedCourse.pubkey, "aa".repeat(32));
+  assert.equal(signedCourse.sig, "cc".repeat(64));
+
+  await api.publishClassroomEvent({ ...signedCourse, unexpected_field: 123 });
+  const pubCall = captured.at(-1);
+  assert.equal(pubCall.method, "POST");
+  assert.equal(pubCall.url, "/api/v1/admin/classroom/publish");
+  assert.deepEqual(JSON.parse(pubCall.body), { event: JSON.parse(JSON.stringify(signedCourse)) });
+
+  await assert.rejects(
+    () => api.publishClassroomEvent({ ...signedCourse, kind: 1 }),
+    (err) => err.code === "INVALID_CLASSROOM_KIND",
+  );
+
+  // 7. POST /api/v1/admin/classroom/sign-requests
+  await api.createClassroomSignRequest({
+    kind: 30023,
+    tags: [
+      ["-"],
+      ["d", "wallet-backup-101"],
+      ["title", "Wallet Backup 101"],
+    ],
+    content: "# Backup Guide\n- Write down your 12 words on paper.",
+    summary_label: "Lesson: Wallet Backup 101",
+    extra_key: "stripped",
+  });
+  const srqCall = captured.at(-1);
+  assert.equal(srqCall.method, "POST");
+  assert.equal(srqCall.url, "/api/v1/admin/classroom/sign-requests");
+  assert.deepEqual(JSON.parse(srqCall.body), {
+    kind: 30023,
+    tags: [
+      ["-"],
+      ["d", "wallet-backup-101"],
+      ["title", "Wallet Backup 101"],
+    ],
+    content: "# Backup Guide\n- Write down your 12 words on paper.",
+    summary_label: "Lesson: Wallet Backup 101",
+  });
+
+  // 8. GET /api/v1/admin/classroom/sign-requests/pending
+  await api.getPendingSignRequests();
+  assert.equal(captured.at(-1).method, "GET");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/classroom/sign-requests/pending");
+
+  // 9. DELETE /api/v1/admin/classroom/sign-requests/{req_id}
+  const validReqId = "srq_fedcba9876543210fedcba98";
+  await api.cancelClassroomSignRequest(validReqId);
+  const cancelCall = captured.at(-1);
+  assert.equal(cancelCall.method, "DELETE");
+  assert.equal(cancelCall.url, `/api/v1/admin/classroom/sign-requests/${validReqId}`);
+
+  await assert.rejects(
+    () => api.cancelClassroomSignRequest("mcl_0123456789abcdef01234567"),
+    (err) => err.code === "INVALID_SIGN_REQUEST_ID",
+  );
+});
+
+// ==================== SLICE 2: KIND:30004, KIND:30023, QUIZSCHEMAV1 & SAFE MARKDOWN ====================
+
+test("ADR-0006 §13.2: kind:30004 role tags (incl. tourist), kind:30023 QuizSchemaV1, raw-HTML blocker & DOM-only Markdown preview", () => {
+  const createdNodes = [];
+  const makeMockEl = (tag) => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      children: [],
+      appendChild(ch) {
+        this.children.push(ch);
+        return ch;
+      },
+      replaceChildren(...next) {
+        this.children = next;
+      },
+    };
+    createdNodes.push(node);
+    return node;
+  };
+
+  const sandbox = loadScriptInSandbox("js/app.js", {
+    document: {
+      readyState: "complete",
+      getElementById() {
+        return null;
+      },
+      createElement: makeMockEl,
+      createTextNode(t) {
+        return { nodeType: 3, textContent: String(t) };
+      },
+    },
+  });
+  const N = sandbox.KijijiAdminNormalizers;
+
+  // 1. Exact 9-role Classroom allowlist matching ADR-0006 §13.2
+  assert.deepEqual(
+    Array.from(N.CLASSROOM_ROLES, (r) => r.id),
+    [
+      "tourist",
+      "probation_member",
+      "neighbor",
+      "program_member",
+      "verified_merchant",
+      "educator",
+      "moderator",
+      "board_admin",
+      "owner",
+    ],
+  );
+  assert.equal(N.CLASSROOM_ROLES[0].highlight, true, "Tourist role must be highlighted for Visitors Welcome");
+
+  // 2. kind:30004 Course builder emits ["-" ], ["d"], ["title"], ["description"], ["role", ...], ["educator"], ordered ["a", ...]
+  const educatorPk = "11".repeat(32);
+  const lessonRef1 = `30023:${educatorPk}:welcome-walk`;
+  const lessonRef2 = `30023:${educatorPk}:paying-with-lightning`;
+  const courseDraft = N.buildCourseEventDraft({
+    slug: "community-tour",
+    title: "Community Tour",
+    description: "An open walking guide for visiting tourists and neighbors.",
+    allowedRoles: new Set(["tourist", "neighbor", "unknown_ignored_role"]),
+    educatorPubkey: educatorPk,
+    lessonRefs: [lessonRef1, lessonRef2],
+    createdAt: 1735130100,
+  });
+
+  assert.equal(courseDraft.event.kind, 30004);
+  assert.equal(courseDraft.event.created_at, 1735130100);
+  assert.deepEqual(Array.from(courseDraft.event.tags, (t) => Array.from(t)), [
+    ["-"],
+    ["d", "community-tour"],
+    ["title", "Community Tour"],
+    ["description", "An open walking guide for visiting tourists and neighbors."],
+    ["role", "tourist"],
+    ["role", "neighbor"],
+    ["educator", educatorPk],
+    ["a", lessonRef1],
+    ["a", lessonRef2],
+  ]);
+  assert.equal(courseDraft.summary_label, "Course: Community Tour");
+
+  // Course with 0 valid roles fails closed
+  assert.throws(
+    () =>
+      N.buildCourseEventDraft({
+        slug: "no-roles",
+        title: "No Roles",
+        description: "Missing roles",
+        allowedRoles: [],
+      }),
+    /at least one allowed role/i,
+  );
+
+  // 3. kind:30023 Lesson builder with QuizSchemaV1 matching crates/core-types/src/models.rs
+  const lessonDraft = N.buildLessonEventDraft({
+    slug: "paying-with-lightning",
+    title: "Paying Local Shops with Lightning",
+    summary: "How to pay a local Kijiji merchant in seconds.",
+    courseSlug: "community-tour",
+    duration: "5 min",
+    format: "Quiz",
+    content: "# Paying Locally\n\n## Steps\n- Scan the shop QR code\n- Confirm the satoshi amount",
+    attachQuiz: true,
+    passThresholdPct: 80,
+    questions: [
+      {
+        id: "q1",
+        prompt_plain_text: "What should you check before paying a Lightning invoice?",
+        choices: [
+          { id: "a", text_plain_text: "The merchant name and exact amount" },
+          { id: "b", text_plain_text: "Nothing at all" },
+        ],
+        correct_choice_id: "a",
+        explanation_plain_text: "Always verify the amount and recipient before confirming.",
+      },
+      {
+        id: "q2",
+        prompt_plain_text: "Where do your private wallet keys live?",
+        choices: [
+          { id: "a", text_plain_text: "Strictly on your own device" },
+          { id: "b", text_plain_text: "On the community server" },
+        ],
+        correct_choice_id: "a",
+        explanation_plain_text: "",
+      },
+    ],
+    createdAt: 1735130200,
+  });
+
+  assert.equal(lessonDraft.event.kind, 30023);
+  const tagPairs = Array.from(lessonDraft.event.tags, (t) => Array.from(t));
+  assert.deepEqual(tagPairs.slice(0, 7), [
+    ["-"],
+    ["d", "paying-with-lightning"],
+    ["title", "Paying Local Shops with Lightning"],
+    ["summary", "How to pay a local Kijiji merchant in seconds."],
+    ["course", "community-tour"],
+    ["duration", "5 min"],
+    ["format", "Quiz"],
+  ]);
+  assert.equal(tagPairs[7][0], "quiz_json");
+
+  const parsedQuiz = JSON.parse(tagPairs[7][1]);
+  assert.deepEqual(parsedQuiz, {
+    schema_version: "1",
+    quiz_id: "quiz-paying-with-lightning",
+    pass_threshold_pct: 80,
+    questions: [
+      {
+        id: "q1",
+        prompt_plain_text: "What should you check before paying a Lightning invoice?",
+        choices: [
+          { id: "a", text_plain_text: "The merchant name and exact amount" },
+          { id: "b", text_plain_text: "Nothing at all" },
+        ],
+        correct_choice_id: "a",
+        explanation_plain_text: "Always verify the amount and recipient before confirming.",
+      },
+      {
+        id: "q2",
+        prompt_plain_text: "Where do your private wallet keys live?",
+        choices: [
+          { id: "a", text_plain_text: "Strictly on your own device" },
+          { id: "b", text_plain_text: "On the community server" },
+        ],
+        correct_choice_id: "a",
+      },
+    ],
+  });
+
+  // 4. Raw HTML / script injection rejected across Markdown, descriptions, and quiz text
+  for (const bad of [
+    "<script>alert(1)</script>",
+    "<img src=x onerror=alert(1)>",
+    "<b>raw html</b>",
+    "javascript:alert(1)",
+    "data:text/html,boom",
+    "onclick=steal()",
+  ]) {
+    assert.equal(N.detectRawHtmlOrScript(bad).ok, false, `Expected raw HTML/script rejection for "${bad}"`);
+  }
+  assert.equal(N.detectRawHtmlOrScript("# Safe Title\n- 2 < 5 sats\nData: 2026 summary").ok, true);
+
+  assert.throws(
+    () =>
+      N.buildLessonEventDraft({
+        slug: "xss-test",
+        title: "Safe Title",
+        content: "# Hello\n<img src=x onerror=alert(1)>",
+      }),
+    /Raw HTML/i,
+  );
+
+  // NB-SF-02: Bare angle brackets in benign titles (e.g. "Lightning Fees < 1 sat") produce clean <= 96-char summary_label
+  const angleLesson = N.buildLessonEventDraft({
+    slug: "lightning-fees-under-1-sat",
+    title: "Lightning Fees < 1 sat",
+    content: "# Low Fees\nLightning fees are often < 1 sat on local community hops.",
+    createdAt: 1735130300,
+  });
+  assert.equal(angleLesson.summary_label, "Lesson: Lightning Fees 1 sat");
+  assert.equal(/[<>]/.test(angleLesson.summary_label), false);
+  assert.ok(angleLesson.summary_label.length <= 96);
+
+  const angleCourse = N.buildCourseEventDraft({
+    slug: "fees-under-1-sat-course",
+    title: "Lightning Fees < 1 sat > 0 " + "x".repeat(90),
+    description: "Understanding tiny local routing fees.",
+    allowedRoles: ["neighbor"],
+    createdAt: 1735130300,
+  });
+  assert.equal(/[<>]/.test(angleCourse.summary_label), false);
+  assert.ok(angleCourse.summary_label.length <= 96);
+  assert.ok(angleCourse.summary_label.startsWith("Course: Lightning Fees 1 sat 0 "));
+
+  // 5. Safe DOM-only Markdown preview renders strictly via createElement + textContent (ZERO innerHTML)
+  const previewContainer = makeMockEl("div");
+  N.renderSafeMarkdownPreview(
+    previewContainer,
+    "# Main Heading\n\n## Section Two\n- Item A\n- <script>alert(1)</script>\n\nPlain paragraph line.",
+  );
+  assert.equal(previewContainer.children.length, 4);
+  assert.equal(previewContainer.children[0].tagName, "H2");
+  assert.equal(previewContainer.children[0].textContent, "Main Heading");
+  assert.equal(previewContainer.children[1].tagName, "H3");
+  assert.equal(previewContainer.children[1].textContent, "Section Two");
+  assert.equal(previewContainer.children[2].tagName, "UL");
+  assert.equal(previewContainer.children[2].children[0].textContent, "Item A");
+  assert.equal(previewContainer.children[2].children[1].textContent, "<script>alert(1)</script>");
+  assert.equal(previewContainer.children[3].tagName, "P");
+  assert.equal(previewContainer.children[3].textContent, "Plain paragraph line.");
+  assert.equal("innerHTML" in previewContainer, false, "Preview container must never touch innerHTML");
+
+  // 6. Merchant Claim & Classroom normalizers match exact ADR wire schemas
+  const claim = N.normalizeMerchantClaim({
+    claim_id: "mcl_0123456789abcdef01234567",
+    claimant_pubkey: "DD".repeat(32),
+    osm_node_id: 445566,
+    requested_shop_name: "Solar Tech Repair",
+    requested_category: "electronics",
+    requested_landmark: "Near Clock Tower",
+    requested_lat_e5: -114750,
+    requested_lon_e5: 3696050,
+    steward_note: "Ask for Juma at the counter",
+    status: "pending",
+    reviewed_by_pubkey: null,
+    review_reason: "",
+    created_at_unix: 1735130000,
+    updated_at_unix: 1735130000,
+  });
+  assert.equal(claim.claimant_pubkey, "dd".repeat(32));
+  assert.equal(claim.lat, -1.1475);
+  assert.equal(claim.lon, 36.9605);
+  assert.equal(claim.steward_note, "Ask for Juma at the counter");
+
+  const classroom = N.normalizeClassroomResponse({
+    courses: [
+      {
+        d_slug: "community-tour",
+        title: "Community Tour",
+        description: "Tour",
+        allowed_roles: ["tourist", "neighbor"],
+        lesson_refs: [lessonRef1],
+        author_pubkey: educatorPk,
+        created_at: 1735130100,
+        event_id: "ee".repeat(32),
+      },
+    ],
+    lessons: [
+      {
+        d_slug: "welcome-walk",
+        title: "Welcome Walk",
+        summary: "Walk around town",
+        course_slug: "community-tour",
+        duration: "5 min",
+        format: "Reading",
+        content: "# Welcome",
+        has_quiz: false,
+        quiz_json: null,
+        author_pubkey: educatorPk,
+        created_at: 1735130100,
+        event_id: "ff".repeat(32),
+      },
+    ],
+    pending_sign_requests: [
+      {
+        req_id: "srq_0123456789abcdef01234567",
+        kind: 30004,
+        summary_label: "Course: Community Tour",
+        d_slug: "community-tour",
+        tags: [["-"], ["d", "community-tour"]],
+        content: "Tour",
+        created_at_unix: 1735130100,
+        expires_at_unix: 1735130700,
+      },
+    ],
+  });
+  assert.equal(classroom.courses.length, 1);
+  assert.deepEqual(Array.from(classroom.courses[0].allowed_roles), ["tourist", "neighbor"]);
+  assert.equal(classroom.lessons.length, 1);
+  assert.equal(classroom.pending_sign_requests.length, 1);
+  assert.equal(classroom.pending_sign_requests[0].req_id, "srq_0123456789abcdef01234567");
 });

@@ -130,6 +130,36 @@ pub async fn record_tombstone<'a>(
     Ok(())
 }
 
+/// Returns `true` if the canonical lowercase artifact ID has been permanently tombstoned
+/// inside an active write transaction (`SEC-SF-05`).
+pub async fn is_tombstoned_in_tx(
+    tx: &mut RelayDbTx<'_>,
+    artifact_type: TombstoneArtifactType,
+    artifact_id: &str,
+    trace_id: &str,
+) -> Result<bool, DomainError> {
+    let norm_id = normalize_tombstone_id(artifact_id, trace_id)?;
+    let row = tx
+        .fetch_optional(
+            "SELECT 1 FROM backup_tombstone_ledger \
+             WHERE artifact_type = ?1 AND lower(artifact_id) = ?2 LIMIT 1",
+            &[
+                BindParam::Text(artifact_type.as_db_str()),
+                BindParam::Text(&norm_id),
+            ],
+        )
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::ExportBundleIntegrityFailed,
+                "relay-server::tombstone_ledger",
+                trace_id,
+            )
+            .with_detail("failed querying backup_tombstone_ledger inside transaction")
+        })?;
+    Ok(row.is_some())
+}
+
 /// Returns `true` if the canonical lowercase artifact ID has been permanently tombstoned.
 pub async fn is_tombstoned<'a>(
     pool: impl Into<RelayDbPoolRef<'a>>,

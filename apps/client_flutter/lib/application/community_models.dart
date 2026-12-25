@@ -847,6 +847,7 @@ class MarketMerchantItem {
     this.acceptsLightning = false,
     this.acceptsOnchain = false,
     this.source = 'community_verified',
+    this.osmNodeId,
   });
 
   final String id;
@@ -867,6 +868,7 @@ class MarketMerchantItem {
   final bool acceptsLightning;
   final bool acceptsOnchain;
   final String source;
+  final int? osmNodeId;
 
   /// True when this listing is an external OpenStreetMap Bitcoin merchant without
   /// a verified Kijiji community storefront account (`ADR-0007` §9.3).
@@ -907,6 +909,7 @@ class MarketMerchantItem {
     bool? acceptsLightning,
     bool? acceptsOnchain,
     String? source,
+    int? osmNodeId,
   }) {
     return MarketMerchantItem(
       id: id ?? this.id,
@@ -927,6 +930,7 @@ class MarketMerchantItem {
       acceptsLightning: acceptsLightning ?? this.acceptsLightning,
       acceptsOnchain: acceptsOnchain ?? this.acceptsOnchain,
       source: source ?? this.source,
+      osmNodeId: osmNodeId ?? this.osmNodeId,
     );
   }
 }
@@ -1122,6 +1126,7 @@ class LiveMapMerchantsCache {
           acceptsLightning: acceptsLightning,
           acceptsOnchain: acceptsOnchain,
           source: normalizedSource,
+          osmNodeId: osmNodeId,
         );
         if (isCommunityVerified) {
           if (seenCommunityIds.add(cleanId)) {
@@ -4322,6 +4327,220 @@ class AdminQrLoginResult {
   final bool approved;
   final String message;
   final int expiresAtUnix;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Canonical Member Shop Verification Claim model matching `ADR-0007` §10.3 #1 byte-for-byte.
+class MerchantVerificationClaimModel {
+  const MerchantVerificationClaimModel({
+    required this.claimId,
+    required this.claimantPubkey,
+    this.osmNodeId,
+    required this.requestedShopName,
+    required this.requestedCategory,
+    required this.requestedLandmark,
+    this.requestedLatE5,
+    this.requestedLonE5,
+    this.stewardNote = '',
+    required this.status,
+    this.reviewedByPubkey,
+    this.reviewReason = '',
+    required this.createdAtUnix,
+    required this.updatedAtUnix,
+  });
+
+  final String claimId;
+  final String claimantPubkey;
+  final int? osmNodeId;
+  final String requestedShopName;
+  final String requestedCategory;
+  final String requestedLandmark;
+  final int? requestedLatE5;
+  final int? requestedLonE5;
+  final String stewardNote;
+  final String status;
+  final String? reviewedByPubkey;
+  final String reviewReason;
+  final int createdAtUnix;
+  final int updatedAtUnix;
+
+  bool get isPending => status == 'pending';
+  bool get isApproved => status == 'approved';
+  bool get isRejected => status == 'rejected';
+  bool get isWithdrawn => status == 'withdrawn';
+  bool get isOsmLinked => osmNodeId != null && osmNodeId! > 0;
+
+  static MerchantVerificationClaimModel? fromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final Map<String, dynamic> m = Map<String, dynamic>.from(raw);
+    final String claimId = (m['claim_id'] ?? '').toString().trim();
+    final String claimantPubkey = (m['claimant_pubkey'] ?? '').toString().trim();
+    final String shopName = (m['requested_shop_name'] ?? '').toString().trim();
+    final String status = (m['status'] ?? '').toString().trim().toLowerCase();
+    if (claimId.isEmpty || claimantPubkey.isEmpty || shopName.isEmpty || status.isEmpty) {
+      return null;
+    }
+    return MerchantVerificationClaimModel(
+      claimId: claimId,
+      claimantPubkey: claimantPubkey,
+      osmNodeId: (m['osm_node_id'] as num?)?.toInt(),
+      requestedShopName: shopName,
+      requestedCategory: (m['requested_category'] ?? 'merchant').toString().trim(),
+      requestedLandmark: (m['requested_landmark'] ?? '').toString().trim(),
+      requestedLatE5: (m['requested_lat_e5'] as num?)?.toInt(),
+      requestedLonE5: (m['requested_lon_e5'] as num?)?.toInt(),
+      stewardNote: (m['steward_note'] ?? '').toString(),
+      status: status,
+      reviewedByPubkey: m['reviewed_by_pubkey']?.toString().trim(),
+      reviewReason: (m['review_reason'] ?? '').toString().trim(),
+      createdAtUnix: (m['created_at_unix'] as num?)?.toInt() ?? 0,
+      updatedAtUnix: (m['updated_at_unix'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// Typed outcome of submitting or withdrawing a Member Shop Verification Claim (`ADR-0007` §10.3).
+class MerchantClaimSubmitResult {
+  const MerchantClaimSubmitResult({
+    required this.success,
+    required this.message,
+    this.claim,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final MerchantVerificationClaimModel? claim;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Pending Zero-Custody Classroom Phone Signing Request matching `ADR-0006` §13.3 #2 byte-for-byte.
+class PendingAdminSignRequestModel {
+  const PendingAdminSignRequestModel({
+    required this.reqId,
+    required this.kind,
+    required this.summaryLabel,
+    required this.dSlug,
+    required this.tags,
+    required this.content,
+    required this.createdAtUnix,
+    required this.expiresAtUnix,
+  });
+
+  final String reqId;
+  final int kind;
+  final String summaryLabel;
+  final String dSlug;
+  final List<List<String>> tags;
+  final String content;
+  final int createdAtUnix;
+  final int expiresAtUnix;
+
+  bool get isCourse => kind == 30004;
+  bool get isLesson => kind == 30023;
+  String get kindLabel => isCourse ? 'Course' : 'Lesson';
+
+  /// Raw `["role", "<slug>"]` tag values on a `kind:30004` course draft.
+  List<String> get rawRoleTags {
+    final List<String> out = <String>[];
+    for (final List<String> t in tags) {
+      if (t.length >= 2 && t[0] == 'role') {
+        final String v = t[1].trim().toLowerCase();
+        if (v.isNotEmpty && !out.contains(v)) {
+          out.add(v);
+        }
+      }
+    }
+    return List<String>.unmodifiable(out);
+  }
+
+  /// Human-readable role tag labels (e.g. `'Tourist'`, `'Neighbor'`, `'Verified Merchant'`).
+  List<String> get roleDisplayLabels => rawRoleTags
+      .map((String slug) {
+        switch (slug) {
+          case 'tourist':
+            return 'Tourist';
+          case 'probation_member':
+            return 'Probation Member';
+          case 'neighbor':
+            return 'Neighbor';
+          case 'program_member':
+            return 'Program Member';
+          case 'verified_merchant':
+            return 'Verified Merchant';
+          case 'educator':
+            return 'Educator';
+          case 'moderator':
+            return 'Moderator';
+          case 'board_admin':
+            return 'Board Admin';
+          case 'owner':
+            return 'Owner';
+          default:
+            return slug;
+        }
+      })
+      .toList(growable: false);
+
+  static PendingAdminSignRequestModel? fromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final Map<String, dynamic> m = Map<String, dynamic>.from(raw);
+    final String reqId = (m['req_id'] ?? '').toString().trim();
+    final int kind = (m['kind'] as num?)?.toInt() ?? 0;
+    final String summaryLabel = (m['summary_label'] ?? '').toString().trim();
+    final String dSlug = (m['d_slug'] ?? '').toString().trim();
+    if (reqId.isEmpty ||
+        (kind != 30004 && kind != 30023) ||
+        summaryLabel.isEmpty ||
+        dSlug.isEmpty) {
+      return null;
+    }
+    final List<List<String>> parsedTags = <List<String>>[];
+    final Object? rawTags = m['tags'];
+    if (rawTags is List<dynamic>) {
+      for (final dynamic entry in rawTags) {
+        if (entry is List<dynamic>) {
+          parsedTags.add(entry.map((dynamic e) => e.toString()).toList());
+        }
+      }
+    }
+    return PendingAdminSignRequestModel(
+      reqId: reqId,
+      kind: kind,
+      summaryLabel: summaryLabel,
+      dSlug: dSlug,
+      tags: List<List<String>>.unmodifiable(parsedTags),
+      content: (m['content'] ?? '').toString(),
+      createdAtUnix: (m['created_at_unix'] as num?)?.toInt() ?? 0,
+      expiresAtUnix: (m['expires_at_unix'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// Typed outcome of locally BIP-340 signing & publishing a Classroom phone signing request (`ADR-0006` §13.3).
+class AdminSignCompleteResult {
+  const AdminSignCompleteResult({
+    required this.success,
+    required this.message,
+    this.reqId,
+    this.status,
+    this.eventId,
+    this.kind,
+    this.dSlug,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final String? reqId;
+  final String? status;
+  final String? eventId;
+  final int? kind;
+  final String? dSlug;
   final String? errorCode;
   final String? traceId;
 }

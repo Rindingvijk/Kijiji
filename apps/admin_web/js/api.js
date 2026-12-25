@@ -2,6 +2,9 @@
   "use strict";
 
   const HEX64_RE = /^[0-9a-f]{64}$/;
+  const HEX128_RE = /^[0-9a-f]{128}$/;
+  const CLAIM_ID_RE = /^mcl_[0-9a-f]{24}$/;
+  const SIGN_REQ_ID_RE = /^srq_[0-9a-f]{24}$/;
 
   class AdminApiError extends Error {
     constructor(message, status, code) {
@@ -21,6 +24,92 @@
       throw new AdminApiError(fieldLabel + " must be a 64-character hex string", 400, "INVALID_HEX64");
     }
     return clean;
+  }
+
+  function assertClaimId(raw) {
+    if (typeof raw !== "string") {
+      throw new AdminApiError("claim_id must match mcl_<24 lowercase hex>", 400, "INVALID_CLAIM_ID");
+    }
+    const clean = raw.trim().toLowerCase();
+    if (!CLAIM_ID_RE.test(clean)) {
+      throw new AdminApiError("claim_id must match mcl_<24 lowercase hex>", 400, "INVALID_CLAIM_ID");
+    }
+    return clean;
+  }
+
+  function assertSignRequestId(raw) {
+    if (typeof raw !== "string") {
+      throw new AdminApiError("req_id must match srq_<24 lowercase hex>", 400, "INVALID_SIGN_REQUEST_ID");
+    }
+    const clean = raw.trim().toLowerCase();
+    if (!SIGN_REQ_ID_RE.test(clean)) {
+      throw new AdminApiError("req_id must match srq_<24 lowercase hex>", 400, "INVALID_SIGN_REQUEST_ID");
+    }
+    return clean;
+  }
+
+  function assertCoordsE5(latE5, lonE5) {
+    if (
+      latE5 === null ||
+      latE5 === undefined ||
+      latE5 === "" ||
+      typeof latE5 === "boolean" ||
+      lonE5 === null ||
+      lonE5 === undefined ||
+      lonE5 === "" ||
+      typeof lonE5 === "boolean"
+    ) {
+      throw new AdminApiError("Shop coordinates (e5) must be finite integers", 400, "INVALID_COORDINATES");
+    }
+    const lat = Math.round(Number(latE5));
+    const lon = Math.round(Number(lonE5));
+    if (!Number.isFinite(lat) || lat < -8505110 || lat > 8505110) {
+      throw new AdminApiError("Shop latitude_e5 must be between -8505110 and 8505110", 400, "INVALID_COORDINATES");
+    }
+    if (!Number.isFinite(lon) || lon < -18000000 || lon > 18000000) {
+      throw new AdminApiError("Shop longitude_e5 must be between -18000000 and 18000000", 400, "INVALID_COORDINATES");
+    }
+    return { lat_e5: lat, lon_e5: lon };
+  }
+
+  function normalizeEventTags(rawTags) {
+    if (!Array.isArray(rawTags)) {
+      throw new AdminApiError("Event tags must be an array of string arrays", 400, "INVALID_EVENT_TAGS");
+    }
+    return rawTags.map((row) => {
+      if (!Array.isArray(row)) {
+        throw new AdminApiError("Each Nostr tag must be an array of strings", 400, "INVALID_EVENT_TAGS");
+      }
+      return row.map((v) => String(v));
+    });
+  }
+
+  function assertClassroomKind(rawKind) {
+    const k = Math.trunc(Number(rawKind));
+    if (k !== 30004 && k !== 30023) {
+      throw new AdminApiError("Classroom event kind must be 30004 (course) or 30023 (lesson)", 400, "INVALID_CLASSROOM_KIND");
+    }
+    return k;
+  }
+
+  function sanitizeSignedClassroomEvent(rawEvent) {
+    if (!rawEvent || typeof rawEvent !== "object") {
+      throw new AdminApiError("Signed Nostr event object is required", 400, "INVALID_SIGNED_EVENT");
+    }
+    const id = assertHex64(rawEvent.id, "event.id");
+    const pubkey = assertHex64(rawEvent.pubkey, "event.pubkey");
+    const sig = typeof rawEvent.sig === "string" ? rawEvent.sig.trim().toLowerCase() : "";
+    if (!HEX128_RE.test(sig)) {
+      throw new AdminApiError("event.sig must be a 128-character hex Schnorr signature", 400, "INVALID_SIGNED_EVENT");
+    }
+    const kind = assertClassroomKind(rawEvent.kind);
+    const createdAt = Math.trunc(Number(rawEvent.created_at));
+    if (!Number.isFinite(createdAt) || createdAt <= 0) {
+      throw new AdminApiError("event.created_at must be a positive Unix timestamp", 400, "INVALID_SIGNED_EVENT");
+    }
+    const tags = normalizeEventTags(rawEvent.tags);
+    const content = typeof rawEvent.content === "string" ? rawEvent.content : String(rawEvent.content ?? "");
+    return { id, pubkey, created_at: createdAt, kind, tags, content, sig };
   }
 
   function bytesToBase64(bytes) {
@@ -46,6 +135,42 @@
 
   function hasNip07Extension() {
     return Boolean(root.nostr && typeof root.nostr.signEvent === "function");
+  }
+
+  async function signNostrEventNip07(unsignedEvent) {
+    if (!hasNip07Extension()) {
+      throw new AdminApiError(
+        "No Nostr browser extension detected. Use Send to Kijiji Phone or install a NIP-07 extension.",
+        0,
+        "NO_NIP07_EXTENSION",
+      );
+    }
+    if (!unsignedEvent || typeof unsignedEvent !== "object") {
+      throw new AdminApiError("Unsigned Nostr event object is required", 400, "INVALID_UNSIGNED_EVENT");
+    }
+    const kind = Math.trunc(Number(unsignedEvent.kind));
+    if (!Number.isFinite(kind) || kind < 0) {
+      throw new AdminApiError("Unsigned Nostr event must specify a valid kind", 400, "INVALID_UNSIGNED_EVENT");
+    }
+    const rawTs = Number(unsignedEvent.created_at);
+    const created_at =
+      Number.isFinite(rawTs) && rawTs > 0 ? Math.trunc(rawTs) : Math.floor(Date.now() / 1000);
+    const tags = normalizeEventTags(unsignedEvent.tags || []);
+    const content = typeof unsignedEvent.content === "string" ? unsignedEvent.content : String(unsignedEvent.content ?? "");
+
+    const signed = await root.nostr.signEvent({ kind, created_at, tags, content });
+    if (!signed || typeof signed !== "object" || typeof signed.sig !== "string" || typeof signed.id !== "string") {
+      throw new AdminApiError("Nostr extension did not return a signed event", 0, "NIP07_SIGN_FAILED");
+    }
+    return {
+      id: assertHex64(signed.id, "signed.id"),
+      pubkey: assertHex64(signed.pubkey, "signed.pubkey"),
+      created_at: Math.trunc(Number(signed.created_at || created_at)),
+      kind: Math.trunc(Number(signed.kind ?? kind)),
+      tags: normalizeEventTags(signed.tags || tags),
+      content: typeof signed.content === "string" ? signed.content : content,
+      sig: String(signed.sig).trim().toLowerCase(),
+    };
   }
 
   async function signNip98Header(method, apiPath, bodyText) {
@@ -197,6 +322,7 @@
 
     return {
       hasNip07Extension,
+      signNostrEventNip07,
       isAuthenticated() {
         return Boolean(sessionToken);
       },
@@ -340,6 +466,132 @@
         return request("DELETE", "/api/v1/admin/map/merchants/" + cleanHex, null);
       },
 
+      // Merchant Verification Queue & Steward Shop-Linked Invites (ADR-0007 §10)
+      async getMerchantClaims() {
+        return request("GET", "/api/v1/admin/merchants/claims", null);
+      },
+
+      async approveMerchantClaim(claimId, payload) {
+        const cleanId = assertClaimId(claimId);
+        const src = payload && typeof payload === "object" ? payload : {};
+        const body = {};
+        const hasLat = src.public_shop_lat_e5 !== undefined && src.public_shop_lat_e5 !== null;
+        const hasLon = src.public_shop_lon_e5 !== undefined && src.public_shop_lon_e5 !== null;
+        if (hasLat || hasLon) {
+          const coords = assertCoordsE5(src.public_shop_lat_e5, src.public_shop_lon_e5);
+          body.public_shop_lat_e5 = coords.lat_e5;
+          body.public_shop_lon_e5 = coords.lon_e5;
+        }
+        if (typeof src.shop_name === "string" && src.shop_name.trim() !== "") {
+          body.shop_name = src.shop_name.trim();
+        }
+        if (typeof src.shop_category === "string" && src.shop_category.trim() !== "") {
+          body.shop_category = src.shop_category.trim().toLowerCase();
+        }
+        if (typeof src.landmark_label === "string" && src.landmark_label.trim() !== "") {
+          body.landmark_label = src.landmark_label.trim();
+        }
+        if (typeof src.review_reason === "string" && src.review_reason.trim() !== "") {
+          body.review_reason = src.review_reason.trim();
+        }
+        return request("POST", "/api/v1/admin/merchants/claims/" + cleanId + "/approve", body);
+      },
+
+      async rejectMerchantClaim(claimId, reviewReason) {
+        const cleanId = assertClaimId(claimId);
+        const cleanReason = String(reviewReason || "").trim();
+        if (!cleanReason || cleanReason.length > 280) {
+          throw new AdminApiError(
+            "Rejection review_reason is required (1 to 280 characters)",
+            400,
+            "INVALID_REVIEW_REASON",
+          );
+        }
+        return request("POST", "/api/v1/admin/merchants/claims/" + cleanId + "/reject", {
+          review_reason: cleanReason,
+        });
+      },
+
+      async createShopInvite(payload) {
+        const src = payload && typeof payload === "object" ? payload : {};
+        const shopName = String(src.shop_name || "").trim();
+        if (!shopName || shopName.length > 64) {
+          throw new AdminApiError("shop_name is required (1 to 64 characters)", 400, "INVALID_SHOP_NAME");
+        }
+        const shopCategory = String(src.shop_category || "merchant").trim().toLowerCase() || "merchant";
+        if (shopCategory.length > 32) {
+          throw new AdminApiError("shop_category must be at most 32 characters", 400, "INVALID_SHOP_CATEGORY");
+        }
+        const landmarkLabel = String(src.landmark_label || "").trim();
+        if (!landmarkLabel || landmarkLabel.length > 96) {
+          throw new AdminApiError("landmark_label is required (1 to 96 characters)", 400, "INVALID_LANDMARK");
+        }
+        const coords = assertCoordsE5(src.public_shop_lat_e5, src.public_shop_lon_e5);
+        const rawHours = Number(src.ttl_hours);
+        const rawSeconds =
+          typeof src.ttl_seconds === "number" && Number.isFinite(src.ttl_seconds)
+            ? src.ttl_seconds
+            : Number.isFinite(rawHours) && rawHours > 0
+              ? rawHours * 3600
+              : 3600;
+        const ttlSeconds = Math.min(604800, Math.max(300, Math.trunc(rawSeconds)));
+
+        const body = {
+          shop_name: shopName,
+          shop_category: shopCategory,
+          public_shop_lat_e5: coords.lat_e5,
+          public_shop_lon_e5: coords.lon_e5,
+          landmark_label: landmarkLabel,
+          ttl_seconds: ttlSeconds,
+        };
+        if (src.osm_node_id !== null && src.osm_node_id !== undefined && String(src.osm_node_id).trim() !== "") {
+          const parsedOsm = Number.parseInt(String(src.osm_node_id).trim(), 10);
+          if (!Number.isFinite(parsedOsm) || parsedOsm <= 0) {
+            throw new AdminApiError("OpenStreetMap Node ID must be a positive integer", 400, "INVALID_OSM_ID");
+          }
+          body.osm_node_id = parsedOsm;
+        }
+        return request("POST", "/api/v1/admin/merchants/shop-invite", body);
+      },
+
+      // Classroom Authoring & Zero-Custody Phone Signing Queue (ADR-0006 §13)
+      async getClassroom() {
+        return request("GET", "/api/v1/admin/classroom", null);
+      },
+
+      async publishClassroomEvent(signedEvent) {
+        const cleanEvent = sanitizeSignedClassroomEvent(signedEvent);
+        return request("POST", "/api/v1/admin/classroom/publish", {
+          event: cleanEvent,
+        });
+      },
+
+      async createClassroomSignRequest(draft) {
+        const src = draft && typeof draft === "object" ? draft : {};
+        const kind = assertClassroomKind(src.kind);
+        const tags = normalizeEventTags(src.tags);
+        const content = typeof src.content === "string" ? src.content : String(src.content ?? "");
+        const summaryLabel = String(src.summary_label || "").trim();
+        if (!summaryLabel || summaryLabel.length > 128) {
+          throw new AdminApiError("summary_label is required (1 to 128 characters)", 400, "INVALID_SUMMARY_LABEL");
+        }
+        return request("POST", "/api/v1/admin/classroom/sign-requests", {
+          kind,
+          tags,
+          content,
+          summary_label: summaryLabel,
+        });
+      },
+
+      async getPendingSignRequests() {
+        return request("GET", "/api/v1/admin/classroom/sign-requests/pending", null);
+      },
+
+      async cancelClassroomSignRequest(reqId) {
+        const cleanId = assertSignRequestId(reqId);
+        return request("DELETE", "/api/v1/admin/classroom/sign-requests/" + cleanId, null);
+      },
+
       // Members & Invites endpoints
       async getMembers() {
         return request("GET", "/api/v1/admin/members", null);
@@ -397,5 +649,6 @@
     AdminApiError,
     createAdminApi,
     hasNip07Extension,
+    signNostrEventNip07,
   });
 })(typeof globalThis !== "undefined" ? globalThis : window);

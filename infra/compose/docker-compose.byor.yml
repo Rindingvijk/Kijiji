@@ -72,6 +72,7 @@ services:
       PCA_TILE_CACHE_MAX_BYTES: "${PCA_TILE_CACHE_MAX_BYTES:-52428800}"
       PCA_TILE_CACHE_TTL_SECONDS: "${PCA_TILE_CACHE_TTL_SECONDS:-1209600}"
       PCA_MAP_BBOX:
+      PCA_ADMIN_EXTRA_ORIGINS:
     healthcheck:
       test: ["CMD", "/relay-server", "--healthcheck"]
       interval: 30s

@@ -368,8 +368,21 @@ pub struct RedeemedMemberUpdate {
 pub enum RedeemInviteError {
     /// Uniform wire `403 ADMISSION_INVITE_INVALID` (anti-enumeration).
     Invalid,
+    /// Shop-linked invite target `osm_node_id` was already claimed by another verified merchant (`409 MERCHANT_SHOP_ALREADY_CLAIMED`).
+    ShopAlreadyClaimed,
     /// Transient/storage error (`503 RELAY_UNREACHABLE`).
     DbUnavailable,
+}
+
+/// Optional shop storefront binding attached to a single-use `verified_merchant` invite (`ADR-0007` §10.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShopInviteLinkParams<'a> {
+    pub osm_node_id: Option<i64>,
+    pub shop_name: &'a str,
+    pub shop_category: &'a str,
+    pub public_shop_lat_e5: i32,
+    pub public_shop_lon_e5: i32,
+    pub landmark_label: &'a str,
 }
 
 /// Classified internal error from `revoke_invite_in_tx`.
@@ -593,13 +606,176 @@ pub async fn issue_invite_in_tx(
     })
 }
 
-/// Atomically redeems a hashed invite code inside an active write tx (`ARCH-M2S2B-001` §2.2 Steps 1–7).
-/// Caller MUST hold `audit_log_write_lock`, commit `tx`, and sync `subscriptions.apply_member_acl_update`
-/// BEFORE releasing `audit_log_write_lock` (`SEC-M22B-SPEC-03`).
+/// Issues a single-use (`max_uses = 1`, `target_role = 'verified_merchant'`) shop-linked invite
+/// inside an active write transaction, checking `osm_node_id` is unclaimed, inserting BOTH
+/// `admission_invites` and `admission_invite_shop_links`, and appending `ADMIN_SHOP_INVITE_ISSUED`
+/// to hash-chained `moderation_audit_log` (`ADR-0007` §10.2).
+#[allow(clippy::too_many_arguments)]
+pub async fn issue_shop_linked_invite_in_tx(
+    tx: &mut RelayDbTx<'_>,
+    issuer_pubkey: &str,
+    relay_host: &str,
+    ttl_seconds: u64,
+    shop: &ShopInviteLinkParams<'_>,
+    audit_reason_code: &str,
+    now_unix: i64,
+    entropy: &dyn EntropyPort,
+    trace_id: &str,
+) -> Result<IssuedInviteOutput, DomainError> {
+    if !(MIN_ADMISSION_INVITE_TTL_SECONDS..=MAX_ADMISSION_INVITE_TTL_SECONDS).contains(&ttl_seconds)
+    {
+        return Err(
+            DomainError::new(ErrorCode::AdmissionInviteMalformed, MODULE_BOUNDARY, trace_id)
+                .with_detail("ttl_seconds must be within 300..=604800"),
+        );
+    }
+    if !is_canonical_hex64(issuer_pubkey) {
+        return Err(
+            DomainError::new(ErrorCode::RelayMembershipDenied, MODULE_BOUNDARY, trace_id)
+                .with_detail("issuer_pubkey must be canonical 64-char lowercase hex"),
+        );
+    }
+
+    // Anti-hijack guard: verify osm_node_id is not already claimed in verified_merchant_storefronts
+    if let Some(nid) = shop.osm_node_id {
+        let already_claimed = tx
+            .fetch_optional(
+                "SELECT 1 FROM verified_merchant_storefronts WHERE osm_node_id = ?1 LIMIT 1",
+                &[BindParam::I64(nid)],
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("failed checking verified_merchant_storefronts osm_node_id")
+            })?;
+        if already_claimed.is_some() {
+            return Err(DomainError::new(
+                ErrorCode::MerchantShopAlreadyClaimed,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("OSM shop node is already linked to a verified merchant storefront"));
+        }
+    }
+
+    let ttl_i64 = i64::try_from(ttl_seconds).map_err(|_| {
+        DomainError::new(ErrorCode::AdmissionInviteMalformed, MODULE_BOUNDARY, trace_id)
+    })?;
+    let expires_at_unix = now_unix.checked_add(ttl_i64).ok_or_else(|| {
+        DomainError::new(ErrorCode::AdmissionInviteMalformed, MODULE_BOUNDARY, trace_id)
+            .with_detail("expires_at_unix timestamp overflow")
+    })?;
+
+    // SEC-M22B-SPEC-04: Enforce bounded active (unrevoked, unexpired) invite cap = 1_000
+    let active_count = tx
+        .fetch_scalar_i64(
+            "SELECT COUNT(*) FROM admission_invites WHERE revoked = 0 AND expires_at_unix > ?1",
+            &[BindParam::I64(now_unix)],
+        )
+        .await
+        .map_err(|_| {
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("failed counting active admission invites")
+        })?;
+    if active_count >= MAX_ACTIVE_ADMISSION_INVITES {
+        return Err(
+            DomainError::new(ErrorCode::RelayRateLimited, MODULE_BOUNDARY, trace_id)
+                .with_detail("active admission invite ceiling (1000) reached"),
+        );
+    }
+
+    let raw_code = mint_invite_code(entropy);
+    let code_sha256 = sha256_hex(raw_code.as_bytes());
+
+    // Strictly single-use (`max_uses = 1`) and `target_role = 'verified_merchant'`
+    tx.execute(
+        "INSERT INTO admission_invites \
+         (code_sha256, target_role, issued_by_pubkey, issued_at_unix, expires_at_unix, max_uses, uses, revoked) \
+         VALUES (?1, 'verified_merchant', ?2, ?3, ?4, 1, 0, 0)",
+        &[
+            BindParam::Text(&code_sha256),
+            BindParam::Text(issuer_pubkey),
+            BindParam::I64(now_unix),
+            BindParam::I64(expires_at_unix),
+        ],
+    )
+    .await
+    .map_err(|_| {
+        DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed inserting hashed shop-linked admission invite")
+    })?;
+
+    tx.execute(
+        "INSERT INTO admission_invite_shop_links \
+         (code_sha256, osm_node_id, shop_name, shop_category, public_shop_lat_e5, public_shop_lon_e5, landmark_label, created_at_unix) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        &[
+            BindParam::Text(&code_sha256),
+            BindParam::OptI64(shop.osm_node_id),
+            BindParam::Text(shop.shop_name),
+            BindParam::Text(shop.shop_category),
+            BindParam::I32(shop.public_shop_lat_e5),
+            BindParam::I32(shop.public_shop_lon_e5),
+            BindParam::Text(shop.landmark_label),
+            BindParam::I64(now_unix),
+        ],
+    )
+    .await
+    .map_err(|_| {
+        DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed inserting admission_invite_shop_links row")
+    })?;
+
+    let target_ref = format!("invite:{}", &code_sha256[..12]);
+    append_audit_log_in_tx(
+        tx,
+        issuer_pubkey,
+        "ADMIN_SHOP_INVITE_ISSUED",
+        &target_ref,
+        audit_reason_code,
+        now_unix,
+        trace_id,
+    )
+    .await?;
+
+    let invite_uri = format!("nostr+community://{relay_host}?invite={}", raw_code.as_str());
+    Ok(IssuedInviteOutput {
+        invite_code: raw_code.as_str().to_string(),
+        code_sha256,
+        target_role: CommunityRole::VerifiedMerchant,
+        max_uses: 1,
+        expires_at_unix,
+        invite_uri,
+    })
+}
+
+/// Atomically redeems a hashed invite code inside an active write tx (`ARCH-M2S2B-001` §2.2 Steps 1–7,
+/// `ADR-0007` §10.2). Caller MUST hold `audit_log_write_lock`, commit `tx`, and sync
+/// `subscriptions.apply_member_acl_update` BEFORE releasing `audit_log_write_lock` (`SEC-M22B-SPEC-03`).
 pub async fn redeem_invite_in_tx(
     tx: &mut RelayDbTx<'_>,
     claimant_pubkey: &str,
     code_sha256: &str,
+    now_unix: i64,
+    trace_id: &str,
+) -> Result<RedeemedMemberUpdate, RedeemInviteError> {
+    redeem_invite_in_tx_for_community(
+        tx,
+        claimant_pubkey,
+        code_sha256,
+        "default",
+        now_unix,
+        trace_id,
+    )
+    .await
+}
+
+/// Community-slug-aware atomic invite redemption supporting shop-linked invites (`ADR-0007` §10.2).
+pub async fn redeem_invite_in_tx_for_community(
+    tx: &mut RelayDbTx<'_>,
+    claimant_pubkey: &str,
+    code_sha256: &str,
+    community_slug: &str,
     now_unix: i64,
     trace_id: &str,
 ) -> Result<RedeemedMemberUpdate, RedeemInviteError> {
@@ -669,7 +845,7 @@ pub async fn redeem_invite_in_tx(
     // 4. Load invite & re-verify live issuer authority (`SEC-M22B-SPEC-02`)
     let invite_row = tx
         .fetch_optional(
-            "SELECT target_role, issued_by_pubkey FROM admission_invites \
+            "SELECT target_role, issued_by_pubkey, max_uses FROM admission_invites \
              WHERE code_sha256 = ?1 LIMIT 1",
             &[BindParam::Text(code_sha256)],
         )
@@ -684,6 +860,9 @@ pub async fn redeem_invite_in_tx(
         parse_grantable_role_str(&target_role_str).ok_or(RedeemInviteError::Invalid)?;
     let issued_by_pubkey = invite_row
         .try_get_string("issued_by_pubkey")
+        .map_err(|_| RedeemInviteError::DbUnavailable)?;
+    let max_uses = invite_row
+        .try_get_i32("max_uses")
         .map_err(|_| RedeemInviteError::DbUnavailable)?;
 
     let issuer_row = tx
@@ -710,6 +889,80 @@ pub async fn redeem_invite_in_tx(
     if !steward_can_issue_role(&issuer_roles, target_role) {
         return Err(RedeemInviteError::Invalid);
     }
+
+    // 4b. Check optional shop-linked storefront binding (`ADR-0007` §10.2)
+    let shop_link_row = tx
+        .fetch_optional(
+            "SELECT osm_node_id, shop_name, shop_category, public_shop_lat_e5, public_shop_lon_e5, landmark_label \
+             FROM admission_invite_shop_links WHERE code_sha256 = ?1 LIMIT 1",
+            &[BindParam::Text(code_sha256)],
+        )
+        .await
+        .map_err(|_| RedeemInviteError::DbUnavailable)?;
+
+    let shop_link = if let Some(row) = shop_link_row {
+        // Re-verify single-use verified_merchant invariant fail-closed
+        if target_role != CommunityRole::VerifiedMerchant || max_uses != 1 {
+            return Err(RedeemInviteError::Invalid);
+        }
+        let osm_node_id = row
+            .try_get_opt_i64("osm_node_id")
+            .map_err(|_| RedeemInviteError::DbUnavailable)?;
+        let shop_name = row
+            .try_get_string("shop_name")
+            .map_err(|_| RedeemInviteError::DbUnavailable)?;
+        let shop_category = row
+            .try_get_string("shop_category")
+            .map_err(|_| RedeemInviteError::DbUnavailable)?;
+        let public_shop_lat_e5 = row
+            .try_get_i32("public_shop_lat_e5")
+            .map_err(|_| RedeemInviteError::DbUnavailable)?;
+        let public_shop_lon_e5 = row
+            .try_get_i32("public_shop_lon_e5")
+            .map_err(|_| RedeemInviteError::DbUnavailable)?;
+        let landmark_label = row
+            .try_get_string("landmark_label")
+            .map_err(|_| RedeemInviteError::DbUnavailable)?;
+
+        // SEC-SF-02 Anti-hijack & zero-overwrite check: abort tx (without consuming invite!) if:
+        // (a) redeemer already owns ANY row in verified_merchant_storefronts, OR
+        // (b) osm_node_id (when Some) is already claimed by ANY merchant.
+        let redeemer_owns_storefront = tx
+            .fetch_optional(
+                "SELECT 1 FROM verified_merchant_storefronts WHERE merchant_pubkey = ?1 LIMIT 1",
+                &[BindParam::Text(claimant_pubkey)],
+            )
+            .await
+            .map_err(|_| RedeemInviteError::DbUnavailable)?
+            .is_some();
+        if redeemer_owns_storefront {
+            return Err(RedeemInviteError::ShopAlreadyClaimed);
+        }
+
+        if let Some(nid) = osm_node_id {
+            let claimed_row = tx
+                .fetch_optional(
+                    "SELECT merchant_pubkey FROM verified_merchant_storefronts WHERE osm_node_id = ?1 LIMIT 1",
+                    &[BindParam::I64(nid)],
+                )
+                .await
+                .map_err(|_| RedeemInviteError::DbUnavailable)?;
+            if claimed_row.is_some() {
+                return Err(RedeemInviteError::ShopAlreadyClaimed);
+            }
+        }
+
+        Some((
+            osm_node_id,
+            shop_name,
+            shop_category,
+            public_shop_lat_e5,
+            public_shop_lon_e5,
+            landmark_label,
+        ))
+    } else {
+        None
+    };
 
     // 5. Record claim row
     tx.execute(
@@ -768,13 +1021,64 @@ pub async fn redeem_invite_in_tx(
         }
     };
 
-    // 7. Append hash-chained `moderation_audit_log` (`NEG-12`)
+    // 6b. Atomically insert `verified_merchant_storefronts` if shop-linked (`ADR-0007` §10.2;
+    //     plain INSERT guarantees zero silent storefront overwrite or `osm_node_id` detachment, `SEC-SF-02`)
+    let is_shop_linked = if let Some((
+        osm_node_id,
+        shop_name,
+        shop_category,
+        public_shop_lat_e5,
+        public_shop_lon_e5,
+        landmark_label,
+    )) = shop_link
+    {
+        if let Err(err) = tx
+            .execute(
+                "INSERT INTO verified_merchant_storefronts \
+                 (merchant_pubkey, community_slug, public_shop_lat_e5, public_shop_lon_e5, \
+                  landmark_label, shop_name, shop_category, publish_public_pin, osm_node_id, \
+                  osm_sync_consent, updated_at_unix) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, 0, ?9)",
+                &[
+                    BindParam::Text(claimant_pubkey),
+                    BindParam::Text(community_slug),
+                    BindParam::I32(public_shop_lat_e5),
+                    BindParam::I32(public_shop_lon_e5),
+                    BindParam::Text(&landmark_label),
+                    BindParam::Text(&shop_name),
+                    BindParam::Text(&shop_category),
+                    BindParam::OptI64(osm_node_id),
+                    BindParam::I64(now_unix),
+                ],
+            )
+            .await
+        {
+            let lower = err.to_string().to_ascii_lowercase();
+            if lower.contains("unique")
+                || lower.contains("duplicate")
+                || lower.contains("primary key")
+            {
+                return Err(RedeemInviteError::ShopAlreadyClaimed);
+            }
+            return Err(RedeemInviteError::DbUnavailable);
+        }
+        true
+    } else {
+        false
+    };
+
+    // 7. Append hash-chained `moderation_audit_log` (`NEG-12`, `ADR-0007` §10.2)
     let target_ref = format!("member:{claimant_pubkey}:invite:{}", &code_sha256[..12]);
     let reason_code = format!("ADMITTED_ROLE_{}", role_to_audit_upper(target_role));
+    let audit_action = if is_shop_linked {
+        "INVITE_REDEEMED_SHOP_LINKED"
+    } else {
+        "INVITE_REDEEMED"
+    };
     append_audit_log_in_tx(
         tx,
         &issued_by_pubkey,
-        "INVITE_REDEEMED",
+        audit_action,
         &target_ref,
         &reason_code,
         now_unix,

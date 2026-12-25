@@ -16,9 +16,9 @@ use crate::{
     admin_api::{is_admin_dashboard_eligible, mount_admin_routes, AdminApiState},
     admission::{
         append_audit_log_in_tx, hash_validated_invite_code, issue_invite_in_tx,
-        parse_grantable_role_str, redeem_invite_in_tx, revoke_invite_in_tx, steward_can_issue_role,
-        AdmissionClaimRateLimiter, IssuedInviteOutput, RedeemInviteError, RevokeInviteError,
-        ADMISSION_MAX_BODY_BYTES, DEFAULT_ADMISSION_INVITE_MAX_USES,
+        parse_grantable_role_str, redeem_invite_in_tx_for_community, revoke_invite_in_tx,
+        steward_can_issue_role, AdmissionClaimRateLimiter, IssuedInviteOutput, RedeemInviteError,
+        RevokeInviteError, ADMISSION_MAX_BODY_BYTES, DEFAULT_ADMISSION_INVITE_MAX_USES,
         DEFAULT_ADMISSION_INVITE_TTL_SECONDS, MAX_ADMISSION_AUTH_REPLAY_ENTRIES,
         MAX_ADMISSION_INVITE_TTL_SECONDS, MAX_ADMISSION_INVITE_USES,
         MIN_ADMISSION_INVITE_TTL_SECONDS,
@@ -1138,6 +1138,13 @@ impl RelayAppState {
         if let Ok(mut g) = self.active_tourists.lock() {
             g.remove(pubkey_hex64);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_volatile_tourist_entry(&self, pubkey_hex64: &str) -> bool {
+        self.active_tourists
+            .lock()
+            .is_ok_and(|g| g.contains(pubkey_hex64))
     }
 
     /// Returns `true` iff `pubkey_hex64` holds an active non-banned `Tourist` standing (`SEC-ADR07-S1-01`).
@@ -3008,6 +3015,12 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
         .layer(DefaultBodyLimit::max(
             crate::map_merchants::MAP_STOREFRONT_MAX_BODY_BYTES,
         ));
+    let merchant_claims_route = post(crate::map_merchants::post_merchant_claim_handler)
+        .layer(DefaultBodyLimit::max(
+            crate::map_merchants::MERCHANT_CLAIM_MAX_BODY_BYTES,
+        ));
+    let merchant_claims_me_route = get(crate::map_merchants::get_my_merchant_claim_handler)
+        .delete(crate::map_merchants::delete_my_merchant_claim_handler);
     let router = Router::new()
         .route("/", get(root_nip11_or_ws))
         .route("/ws", get(ws_upgrade_handler))
@@ -3037,6 +3050,8 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
             get(crate::map_merchants::get_map_merchants_handler),
         )
         .route("/api/v1/merchants/me/storefront", storefront_me_route)
+        .route("/api/v1/merchants/claims", merchant_claims_route)
+        .route("/api/v1/merchants/claims/me", merchant_claims_me_route)
         .route("/api/v1/pos-display/sessions", pos_display_create_route)
         .route(
             "/api/v1/pos-display/sessions/{token}",
@@ -5008,6 +5023,70 @@ pub(crate) async fn authenticate_nip98_for_origin_pub(
         expected_body_sha256,
     )
     .await
+}
+
+/// Authenticates member Merchant Verification Claim endpoints (`ADR-0007` §10.3):
+/// - Fresh single-use `NIP-98` (`401 RELAY_AUTH_CHALLENGE_FAILED` if missing/invalid/replayed).
+/// - Active non-banned `Neighbor | ProbationMember | ProgramMember | Educator | VerifiedMerchant`
+///   (plus `Owner | BoardAdmin | Moderator`) ONLY.
+/// - `CommunityRole::Tourist` (whether DB-enrolled or volatile) DENIED `403 RELAY_CHANNEL_ACL_DENIED`.
+pub(crate) async fn authenticate_nip98_for_merchant_claim_member_pub(
+    headers: &HeaderMap,
+    state: &RelayAppState,
+    expected_method: &str,
+    expected_path: &str,
+    expected_body_sha256: Option<&str>,
+) -> Result<(String, Vec<CommunityRole>), (StatusCode, Json<Value>)> {
+    let now = state.clock.now_unix();
+    let auth_ev = verify_nip98_envelope_and_sig(
+        headers,
+        now,
+        &state.relay_https_origin,
+        expected_method,
+        expected_path,
+        expected_body_sha256,
+        ErrorCode::RelayAuthChallengeFailed,
+    )?;
+
+    let roles = match state.subscriptions.get_member_acl(&auth_ev.pubkey) {
+        Some((roles, _)) => {
+            if !crate::map_merchants::is_allowed_merchant_claim_member(&roles) {
+                return Err(auth_err(
+                    StatusCode::FORBIDDEN,
+                    ErrorCode::RelayChannelAclDenied,
+                ));
+            }
+            roles
+        }
+        None => {
+            if state.is_active_tourist(&auth_ev.pubkey).await {
+                return Err(auth_err(
+                    StatusCode::FORBIDDEN,
+                    ErrorCode::RelayChannelAclDenied,
+                ));
+            }
+            return Err(auth_err(
+                StatusCode::FORBIDDEN,
+                ErrorCode::RelayMembershipDenied,
+            ));
+        }
+    };
+
+    if !state.try_consume_blossom_http_quota(&auth_ev.pubkey, now) {
+        return Err(auth_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RelayRateLimited,
+        ));
+    }
+
+    if !state.try_record_blossom_auth_id(&auth_ev.id, now) {
+        return Err(auth_err(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::RelayAuthChallengeFailed,
+        ));
+    }
+
+    Ok((auth_ev.pubkey, roles))
 }
 
 /// Authenticates `GET /api/v1/map/merchants` (`ADR-0007` §4.4 #3, `NEG-24D`):
@@ -8405,10 +8484,11 @@ async fn admission_redeem_handler(
         }
     };
 
-    let update = match redeem_invite_in_tx(
+    let update = match redeem_invite_in_tx_for_community(
         &mut tx,
         &auth_ev.pubkey,
         &code_sha256,
+        &state.config.community_slug,
         now,
         "admission-redeem",
     )
@@ -8425,6 +8505,15 @@ async fn admission_redeem_handler(
                 &state,
                 StatusCode::FORBIDDEN,
                 ErrorCode::AdmissionInviteInvalid,
+            );
+        }
+        Err(RedeemInviteError::ShopAlreadyClaimed) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return admission_err_response(
+                &state,
+                StatusCode::CONFLICT,
+                ErrorCode::MerchantShopAlreadyClaimed,
             );
         }
         Err(RedeemInviteError::DbUnavailable) => {
@@ -8459,6 +8548,7 @@ async fn admission_redeem_handler(
         Some((update.merged_roles, next_policy)),
         None,
     );
+    state.revoke_tourist(&auth_ev.pubkey);
     drop(_write_guard);
 
     attach_admission_security_headers(

@@ -39,6 +39,30 @@
     { id: "crafts", label: "Artisan / Crafts" },
   ]);
 
+  // Exact 9-role per-course Classroom allowlist (`ADR-0006` §13.2)
+  const CLASSROOM_ROLES = Object.freeze([
+    {
+      id: "tourist",
+      label: "Tourist (Visitors Welcome \u2014 e.g. Community Tour)",
+      shortLabel: "Tourist \u00B7 Visitors Welcome",
+      highlight: true,
+    },
+    { id: "probation_member", label: "Probation Member", shortLabel: "Probation Member", highlight: false },
+    { id: "neighbor", label: "Neighbor", shortLabel: "Neighbor", highlight: false },
+    { id: "program_member", label: "Program Member", shortLabel: "Program Member", highlight: false },
+    { id: "verified_merchant", label: "Verified Merchant", shortLabel: "Verified Merchant", highlight: false },
+    { id: "educator", label: "Educator", shortLabel: "Educator", highlight: false },
+    { id: "moderator", label: "Moderator", shortLabel: "Moderator", highlight: false },
+    { id: "board_admin", label: "Board Admin", shortLabel: "Board Admin", highlight: false },
+    { id: "owner", label: "Owner", shortLabel: "Owner", highlight: false },
+  ]);
+
+  const CLASSROOM_ROLE_ID_SET = new Set(CLASSROOM_ROLES.map((r) => r.id));
+  const CLASSROOM_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
+  const LESSON_REF_RE = /^30023:[0-9a-f]{64}:[a-z0-9][a-z0-9_-]{0,127}$/;
+  const HEX64_RE = /^[0-9a-f]{64}$/;
+  const LESSON_FORMATS = Object.freeze(["Reading", "Quiz", "Audio + Reading", "Video + Reading"]);
+
   const ALLOWED_ICONS = new Set([
     "kijiji-k",
     "map",
@@ -68,6 +92,19 @@
     "clock",
     "close",
     "filter",
+    "graduation-cap",
+    "book",
+    "quiz",
+    "file",
+    "send",
+    "phone",
+    "certificate",
+    "arrow-up",
+    "arrow-down",
+    "checklist",
+    "tourist",
+    "eye",
+    "warning",
   ]);
 
   const SAFE_ATTRS = new Set([
@@ -92,6 +129,7 @@
     "colspan",
     "scope",
     "inputmode",
+    "rows",
   ]);
 
   function el(tag, attrs, children) {
@@ -410,6 +448,559 @@
     return pins;
   }
 
+  // ==================== SLICE 2 PURE NORMALIZERS, VALIDATORS & TAG BUILDERS ====================
+
+  function normalizeMerchantClaim(item) {
+    const src = item && typeof item === "object" ? item : {};
+    const latE5 =
+      typeof src.requested_lat_e5 === "number" && Number.isFinite(src.requested_lat_e5)
+        ? Math.round(src.requested_lat_e5)
+        : null;
+    const lonE5 =
+      typeof src.requested_lon_e5 === "number" && Number.isFinite(src.requested_lon_e5)
+        ? Math.round(src.requested_lon_e5)
+        : null;
+    return {
+      claim_id: String(src.claim_id || ""),
+      claimant_pubkey: String(src.claimant_pubkey || "").toLowerCase(),
+      osm_node_id:
+        src.osm_node_id !== null && src.osm_node_id !== undefined && Number.isFinite(Number(src.osm_node_id))
+          ? Number(src.osm_node_id)
+          : null,
+      requested_shop_name: String(src.requested_shop_name || ""),
+      requested_category: String(src.requested_category || "merchant"),
+      requested_landmark: String(src.requested_landmark || ""),
+      requested_lat_e5: latE5,
+      requested_lon_e5: lonE5,
+      lat: latE5 !== null ? latE5 / 100000 : null,
+      lon: lonE5 !== null ? lonE5 / 100000 : null,
+      steward_note: String(src.steward_note || ""),
+      status: String(src.status || "pending").toLowerCase(),
+      reviewed_by_pubkey: src.reviewed_by_pubkey ? String(src.reviewed_by_pubkey).toLowerCase() : null,
+      review_reason: String(src.review_reason || ""),
+      created_at_unix: Number(src.created_at_unix || 0),
+      updated_at_unix: Number(src.updated_at_unix || 0),
+    };
+  }
+
+  function normalizeClassroomCourse(item) {
+    const src = item && typeof item === "object" ? item : {};
+    const rolesRaw = Array.isArray(src.allowed_roles) ? src.allowed_roles : [];
+    const allowedRoles = [];
+    for (let i = 0; i < rolesRaw.length; i += 1) {
+      const r = normalizeRoleId(rolesRaw[i]);
+      if (CLASSROOM_ROLE_ID_SET.has(r) && !allowedRoles.includes(r)) {
+        allowedRoles.push(r);
+      }
+    }
+    const lessonRefs = Array.isArray(src.lesson_refs)
+      ? src.lesson_refs.map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+    return {
+      d_slug: String(src.d_slug || ""),
+      title: String(src.title || src.d_slug || "Untitled Course"),
+      description: String(src.description || ""),
+      allowed_roles: allowedRoles,
+      lesson_refs: lessonRefs,
+      author_pubkey: String(src.author_pubkey || "").toLowerCase(),
+      created_at: Number(src.created_at || 0),
+      event_id: String(src.event_id || "").toLowerCase(),
+    };
+  }
+
+  function normalizeClassroomLesson(item) {
+    const src = item && typeof item === "object" ? item : {};
+    const quizJson = typeof src.quiz_json === "string" && src.quiz_json.trim() !== "" ? src.quiz_json : null;
+    return {
+      d_slug: String(src.d_slug || ""),
+      title: String(src.title || src.d_slug || "Untitled Lesson"),
+      summary: String(src.summary || ""),
+      course_slug: String(src.course_slug || ""),
+      duration: String(src.duration || ""),
+      format: String(src.format || "Reading"),
+      content: String(src.content || ""),
+      has_quiz: Boolean(src.has_quiz || quizJson),
+      quiz_json: quizJson,
+      author_pubkey: String(src.author_pubkey || "").toLowerCase(),
+      created_at: Number(src.created_at || 0),
+      event_id: String(src.event_id || "").toLowerCase(),
+    };
+  }
+
+  function normalizeSignRequest(item) {
+    const src = item && typeof item === "object" ? item : {};
+    return {
+      req_id: String(src.req_id || ""),
+      kind: Number(src.kind || 30023),
+      summary_label: String(src.summary_label || ""),
+      d_slug: String(src.d_slug || ""),
+      tags: Array.isArray(src.tags) ? src.tags : [],
+      content: String(src.content || ""),
+      created_at_unix: Number(src.created_at_unix || 0),
+      expires_at_unix: Number(src.expires_at_unix || 0),
+    };
+  }
+
+  function normalizeClassroomResponse(res) {
+    const payload = res && typeof res === "object" ? res : {};
+    return {
+      courses: (Array.isArray(payload.courses) ? payload.courses : []).map(normalizeClassroomCourse),
+      lessons: (Array.isArray(payload.lessons) ? payload.lessons : []).map(normalizeClassroomLesson),
+      pending_sign_requests: (
+        Array.isArray(payload.pending_sign_requests) ? payload.pending_sign_requests : []
+      ).map(normalizeSignRequest),
+    };
+  }
+
+  function slugifyClassroomId(raw) {
+    const clean = String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^[^a-z0-9]+/, "")
+      .replace(/[-_]+$/, "")
+      .slice(0, 128);
+    return clean;
+  }
+
+  function isValidClassroomSlug(slug) {
+    return typeof slug === "string" && CLASSROOM_SLUG_RE.test(slug);
+  }
+
+  function detectRawHtmlOrScript(text) {
+    const raw = String(text || "");
+    if (!raw) return { ok: true, reason: null };
+    const lower = raw.toLowerCase();
+
+    if (/<\/?[a-z!][^>]*>/i.test(raw) || /<(?:script|svg|iframe|object|embed|img|video|audio|style|form|meta|link|base|math|html|body|a[\s/])/i.test(raw)) {
+      return {
+        ok: false,
+        reason: "Raw HTML tags (<...>) are not allowed in Classroom content. Use plain Markdown (#, ##, -, paragraphs).",
+      };
+    }
+
+    const forbiddenSchemes = ["java" + "script:", "vb" + "script:"];
+    for (let i = 0; i < forbiddenSchemes.length; i += 1) {
+      if (lower.includes(forbiddenSchemes[i])) {
+        return {
+          ok: false,
+          reason: "Script URI schemes are forbidden in Classroom content.",
+        };
+      }
+    }
+
+    const dangerousDataPrefixes = ["text/", "image/", "application/", "audio/", "video/", ",", ";", "base64"];
+    let searchIdx = lower.indexOf("data:");
+    while (searchIdx !== -1) {
+      const after = lower.slice(searchIdx + 5).replace(/^[ \t\n\r]+/, "");
+      for (let i = 0; i < dangerousDataPrefixes.length; i += 1) {
+        if (after.startsWith(dangerousDataPrefixes[i])) {
+          return {
+            ok: false,
+            reason: "Embedded data: URIs are forbidden in Classroom content.",
+          };
+        }
+      }
+      searchIdx = lower.indexOf("data:", searchIdx + 5);
+    }
+
+    if (/(?:^|[^a-z0-9])on[a-z]+\s*=/i.test(lower)) {
+      return {
+        ok: false,
+        reason: "Inline event handler patterns (on*=) are forbidden in Classroom content.",
+      };
+    }
+
+    return { ok: true, reason: null };
+  }
+
+  function parseSafeMarkdownBlocks(markdownText) {
+    const lines = String(markdownText || "").replace(/\r\n/g, "\n").split("\n");
+    const blocks = [];
+    let currentList = null;
+    let currentParagraph = [];
+
+    function flushParagraph() {
+      if (currentParagraph.length > 0) {
+        blocks.push({ type: "p", text: currentParagraph.join("\n") });
+        currentParagraph = [];
+      }
+    }
+    function flushList() {
+      if (currentList && currentList.length > 0) {
+        blocks.push({ type: "ul", items: currentList });
+        currentList = null;
+      }
+    }
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (trimmed === "") {
+        flushParagraph();
+        flushList();
+        continue;
+      }
+      if (trimmed.startsWith("### ")) {
+        flushParagraph();
+        flushList();
+        blocks.push({ type: "h3", text: trimmed.slice(4).trim() });
+      } else if (trimmed.startsWith("## ")) {
+        flushParagraph();
+        flushList();
+        blocks.push({ type: "h2", text: trimmed.slice(3).trim() });
+      } else if (trimmed.startsWith("# ")) {
+        flushParagraph();
+        flushList();
+        blocks.push({ type: "h1", text: trimmed.slice(2).trim() });
+      } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+        flushParagraph();
+        if (!currentList) currentList = [];
+        currentList.push(trimmed.slice(2).trim());
+      } else {
+        flushList();
+        currentParagraph.push(line);
+      }
+    }
+    flushParagraph();
+    flushList();
+    return blocks;
+  }
+
+  function renderSafeMarkdownPreview(container, markdownText) {
+    if (!container) return;
+    const blocks = parseSafeMarkdownBlocks(markdownText);
+    if (blocks.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "md-preview-empty";
+      empty.textContent = "Live safe preview appears here as you write Markdown (# headings, - bullet lists, paragraphs).";
+      container.replaceChildren(empty);
+      return;
+    }
+    const nodes = [];
+    for (let i = 0; i < blocks.length; i += 1) {
+      const b = blocks[i];
+      if (b.type === "h1") {
+        const h = document.createElement("h2");
+        h.textContent = b.text;
+        nodes.push(h);
+      } else if (b.type === "h2") {
+        const h = document.createElement("h3");
+        h.textContent = b.text;
+        nodes.push(h);
+      } else if (b.type === "h3") {
+        const h = document.createElement("h4");
+        h.textContent = b.text;
+        nodes.push(h);
+      } else if (b.type === "ul") {
+        const ul = document.createElement("ul");
+        for (let j = 0; j < b.items.length; j += 1) {
+          const li = document.createElement("li");
+          li.textContent = b.items[j];
+          ul.appendChild(li);
+        }
+        nodes.push(ul);
+      } else {
+        const p = document.createElement("p");
+        p.textContent = b.text;
+        nodes.push(p);
+      }
+    }
+    container.replaceChildren(...nodes);
+  }
+
+  function buildQuizSchemaV1(input) {
+    const src = input && typeof input === "object" ? input : {};
+    const quizId = slugifyClassroomId(src.quizId || src.quiz_id || "lesson-quiz") || "lesson-quiz";
+    const pct = Math.trunc(Number(src.passThresholdPct ?? src.pass_threshold_pct ?? 80));
+    if (!Number.isFinite(pct) || pct < 1 || pct > 100) {
+      throw new Error("Quiz pass threshold must be an integer between 1 and 100.");
+    }
+    const rawQuestions = Array.isArray(src.questions) ? src.questions : [];
+    if (rawQuestions.length === 0) {
+      throw new Error("Add at least one quiz question or turn off Attach Quiz.");
+    }
+    const questions = [];
+    for (let i = 0; i < rawQuestions.length; i += 1) {
+      const q = rawQuestions[i] || {};
+      const qId = String(q.id || "q" + String(i + 1)).trim() || "q" + String(i + 1);
+      const prompt = String(q.prompt_plain_text ?? q.prompt ?? "").trim();
+      if (!prompt) {
+        throw new Error("Question #" + String(i + 1) + " prompt is required.");
+      }
+      const promptHtmlCheck = detectRawHtmlOrScript(prompt);
+      if (!promptHtmlCheck.ok) {
+        throw new Error("Question #" + String(i + 1) + ": " + promptHtmlCheck.reason);
+      }
+      const rawChoices = Array.isArray(q.choices) ? q.choices : [];
+      if (rawChoices.length < 2 || rawChoices.length > 4) {
+        throw new Error("Question #" + String(i + 1) + " must have between 2 and 4 answer choices.");
+      }
+      const choices = [];
+      const choiceIds = new Set();
+      for (let cIdx = 0; cIdx < rawChoices.length; cIdx += 1) {
+        const c = rawChoices[cIdx] || {};
+        const cId = String(c.id || String.fromCharCode(97 + cIdx)).trim() || String.fromCharCode(97 + cIdx);
+        const cText = String(c.text_plain_text ?? c.text ?? "").trim();
+        if (!cText) {
+          throw new Error("Question #" + String(i + 1) + ", choice " + cId.toUpperCase() + " cannot be empty.");
+        }
+        const cHtml = detectRawHtmlOrScript(cText);
+        if (!cHtml.ok) {
+          throw new Error("Question #" + String(i + 1) + " choice: " + cHtml.reason);
+        }
+        if (choiceIds.has(cId)) {
+          throw new Error("Question #" + String(i + 1) + " has duplicate choice ID " + cId);
+        }
+        choiceIds.add(cId);
+        choices.push({ id: cId, text_plain_text: cText });
+      }
+      const correctChoiceId = String(q.correct_choice_id || "").trim();
+      if (!choiceIds.has(correctChoiceId)) {
+        throw new Error("Question #" + String(i + 1) + " must select a valid correct answer choice.");
+      }
+      const builtQ = {
+        id: qId,
+        prompt_plain_text: prompt,
+        choices,
+        correct_choice_id: correctChoiceId,
+      };
+      const explanation = String(q.explanation_plain_text ?? q.explanation ?? "").trim();
+      if (explanation) {
+        const expHtml = detectRawHtmlOrScript(explanation);
+        if (!expHtml.ok) {
+          throw new Error("Question #" + String(i + 1) + " explanation: " + expHtml.reason);
+        }
+        builtQ.explanation_plain_text = explanation;
+      }
+      questions.push(builtQ);
+    }
+
+    return {
+      schema_version: "1",
+      quiz_id: quizId,
+      pass_threshold_pct: pct,
+      questions,
+    };
+  }
+
+  function sanitizeSummaryLabel(prefix, rawTitle, fallbackSlug) {
+    const cleanBody = String(rawTitle || "")
+      .replace(/[<>]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const label = (prefix + (cleanBody || String(fallbackSlug || ""))).trim().slice(0, 96).trim();
+    return label || prefix.replace(/:\s*$/, "");
+  }
+
+  function buildCourseEventDraft(input) {
+    const src = input && typeof input === "object" ? input : {};
+    const slug = String(src.slug || "").trim().toLowerCase();
+    if (!isValidClassroomSlug(slug)) {
+      throw new Error("Course slug must start with a-z or 0-9 and use only lowercase letters, numbers, '-' or '_' (1-128 chars).");
+    }
+    const title = String(src.title || "").trim();
+    if (!title || title.length > 128) {
+      throw new Error("Course title is required (1 to 128 characters).");
+    }
+    const description = String(src.description || "").trim();
+    for (const [label, val] of [
+      ["Course title", title],
+      ["Course description", description],
+    ]) {
+      const check = detectRawHtmlOrScript(val);
+      if (!check.ok) {
+        throw new Error(label + ": " + check.reason);
+      }
+    }
+
+    const rawRoles = Array.isArray(src.allowedRoles)
+      ? src.allowedRoles
+      : src.allowedRoles &&
+          typeof src.allowedRoles !== "string" &&
+          typeof src.allowedRoles[Symbol.iterator] === "function"
+        ? Array.from(src.allowedRoles)
+        : [];
+    const allowedRoles = [];
+    for (let i = 0; i < rawRoles.length; i += 1) {
+      const r = normalizeRoleId(rawRoles[i]);
+      if (CLASSROOM_ROLE_ID_SET.has(r) && !allowedRoles.includes(r)) {
+        allowedRoles.push(r);
+      }
+    }
+    if (allowedRoles.length === 0) {
+      throw new Error("Select at least one allowed role for this course.");
+    }
+
+    const tags = [
+      ["-"],
+      ["d", slug],
+      ["title", title],
+      ["description", description],
+    ];
+    for (let i = 0; i < allowedRoles.length; i += 1) {
+      tags.push(["role", allowedRoles[i]]);
+    }
+    const educatorPk = String(src.educatorPubkey || "").trim().toLowerCase();
+    if (HEX64_RE.test(educatorPk)) {
+      tags.push(["educator", educatorPk]);
+    }
+
+    const rawRefs = Array.isArray(src.lessonRefs) ? src.lessonRefs : [];
+    const seenRefs = new Set();
+    for (let i = 0; i < rawRefs.length; i += 1) {
+      const ref = String(rawRefs[i] || "").trim().toLowerCase();
+      if (!LESSON_REF_RE.test(ref)) {
+        throw new Error("Invalid lesson reference: " + ref);
+      }
+      if (!seenRefs.has(ref)) {
+        seenRefs.add(ref);
+        tags.push(["a", ref]);
+      }
+    }
+
+    const createdAt =
+      typeof src.createdAt === "number" && Number.isFinite(src.createdAt) && src.createdAt > 0
+        ? Math.trunc(src.createdAt)
+        : Math.floor(Date.now() / 1000);
+    const summaryLabel = sanitizeSummaryLabel("Course: ", title, slug);
+
+    return {
+      event: {
+        kind: 30004,
+        created_at: createdAt,
+        tags,
+        content: description,
+      },
+      summary_label: summaryLabel,
+      d_slug: slug,
+    };
+  }
+
+  function buildLessonEventDraft(input) {
+    const src = input && typeof input === "object" ? input : {};
+    const slug = String(src.slug || "").trim().toLowerCase();
+    if (!isValidClassroomSlug(slug)) {
+      throw new Error("Lesson slug must start with a-z or 0-9 and use only lowercase letters, numbers, '-' or '_' (1-128 chars).");
+    }
+    const title = String(src.title || "").trim();
+    if (!title || title.length > 128) {
+      throw new Error("Lesson title is required (1 to 128 characters).");
+    }
+    const summary = String(src.summary || "").trim();
+    const courseSlug = String(src.courseSlug || "").trim().toLowerCase();
+    if (courseSlug && !isValidClassroomSlug(courseSlug)) {
+      throw new Error("Course slug tag must be a valid lowercase slug.");
+    }
+    const duration = String(src.duration || "").trim();
+    const format = String(src.format || "Reading").trim() || "Reading";
+    const content = String(src.content || "").trim();
+    if (!content) {
+      throw new Error("Lesson Markdown content cannot be empty.");
+    }
+
+    for (const [label, val] of [
+      ["Lesson title", title],
+      ["Lesson summary", summary],
+      ["Duration", duration],
+      ["Format", format],
+      ["Lesson content", content],
+    ]) {
+      const check = detectRawHtmlOrScript(val);
+      if (!check.ok) {
+        throw new Error(label + ": " + check.reason);
+      }
+    }
+
+    const tags = [
+      ["-"],
+      ["d", slug],
+      ["title", title],
+    ];
+    if (summary) tags.push(["summary", summary]);
+    if (courseSlug) tags.push(["course", courseSlug]);
+    if (duration) tags.push(["duration", duration]);
+    if (format) tags.push(["format", format]);
+
+    let quizObj = null;
+    if (src.attachQuiz) {
+      quizObj = buildQuizSchemaV1({
+        quizId: "quiz-" + slug,
+        passThresholdPct: src.passThresholdPct,
+        questions: src.questions,
+      });
+      tags.push(["quiz_json", JSON.stringify(quizObj)]);
+    }
+
+    const createdAt =
+      typeof src.createdAt === "number" && Number.isFinite(src.createdAt) && src.createdAt > 0
+        ? Math.trunc(src.createdAt)
+        : Math.floor(Date.now() / 1000);
+    const summaryLabel = sanitizeSummaryLabel("Lesson: ", title, slug);
+
+    return {
+      event: {
+        kind: 30023,
+        created_at: createdAt,
+        tags,
+        content,
+      },
+      summary_label: summaryLabel,
+      d_slug: slug,
+      quiz: quizObj,
+    };
+  }
+
+  function makeBlankQuizQuestion(index) {
+    return {
+      id: "q" + String(index),
+      prompt_plain_text: "",
+      choices: [
+        { id: "a", text_plain_text: "" },
+        { id: "b", text_plain_text: "" },
+      ],
+      correct_choice_id: "a",
+      explanation_plain_text: "",
+    };
+  }
+
+  function makeBlankCourseDraft() {
+    return {
+      editingSlug: null,
+      title: "",
+      slug: "",
+      slugTouched: false,
+      description: "",
+      allowedRoles: new Set(["neighbor"]),
+      lessonRefs: [],
+    };
+  }
+
+  function makeBlankLessonDraft() {
+    return {
+      editingSlug: null,
+      title: "",
+      slug: "",
+      slugTouched: false,
+      summary: "",
+      courseSlug: "",
+      duration: "5 min",
+      format: "Reading",
+      content: "",
+      attachQuiz: false,
+      passThresholdPct: 80,
+      questions: [makeBlankQuizQuestion(1)],
+    };
+  }
+
+  function formatCountdownSeconds(expiresAtUnix) {
+    const rem = Math.max(0, Math.floor(Number(expiresAtUnix || 0) - Date.now() / 1000));
+    const mins = Math.floor(rem / 60);
+    const secs = rem % 60;
+    return String(mins) + ":" + String(secs).padStart(2, "0");
+  }
+
   function initAdminApp() {
     const appRoot = document.getElementById("app-root");
     const toastStack = document.getElementById("toast-stack");
@@ -417,7 +1008,7 @@
 
     const state = {
       view: "login", // "login" | "dashboard"
-      activeTab: "map", // "map" | "merchants" | "members" | "audit"
+      activeTab: "map", // "map" | "merchants" | "classroom" | "members" | "audit"
       me: null,
       loginBanner: null,
 
@@ -439,6 +1030,8 @@
       selectedMapPin: null,
       mainMapPicker: null,
       miniMapPicker: null,
+      shopInviteMapPicker: null,
+      claimApproveMapPicker: null,
 
       verifiedMerchants: [],
       osmExternalMerchants: [],
@@ -452,6 +1045,30 @@
       linkingPubkey: "",
       linkingSaving: false,
       confirmDeleteMerchant: null,
+
+      // Merchant Verification Queue & Steward Shop-Linked Invite modal (ADR-0007 §10)
+      merchantClaims: [],
+      claimsLoaded: false,
+      claimsLoading: false,
+      claimsShowHistory: false,
+      approvingClaim: null,
+      rejectingClaimId: null,
+      rejectReasonDraft: "",
+      claimActionBusy: false,
+      shopInviteModal: null,
+
+      // Classroom Authoring & Zero-Custody Phone Signing Queue (ADR-0006 §13)
+      classroomSubTab: "courses", // "courses" | "lessons" | "pending"
+      classroomCourses: [],
+      classroomLessons: [],
+      pendingSignRequests: [],
+      classroomLoaded: false,
+      classroomLoading: false,
+      classroomPublishing: false,
+      courseDraft: makeBlankCourseDraft(),
+      lessonDraft: makeBlankLessonDraft(),
+      signPollTimer: null,
+      signTickTimer: null,
 
       members: [],
       membersLoaded: false,
@@ -531,6 +1148,17 @@
       }
     }
 
+    function stopSignPollTimers() {
+      if (state.signPollTimer) {
+        window.clearInterval(state.signPollTimer);
+        state.signPollTimer = null;
+      }
+      if (state.signTickTimer) {
+        window.clearInterval(state.signTickTimer);
+        state.signTickTimer = null;
+      }
+    }
+
     function destroyMapPickers() {
       if (state.mainMapPicker) {
         state.mainMapPicker.destroy();
@@ -540,9 +1168,18 @@
         state.miniMapPicker.destroy();
         state.miniMapPicker = null;
       }
+      if (state.shopInviteMapPicker) {
+        state.shopInviteMapPicker.destroy();
+        state.shopInviteMapPicker = null;
+      }
+      if (state.claimApproveMapPicker) {
+        state.claimApproveMapPicker.destroy();
+        state.claimApproveMapPicker = null;
+      }
     }
 
     function clearDashboardVolatileData() {
+      stopSignPollTimers();
       destroyMapPickers();
       state.qrChallenge = null;
       state.mapConfig = null;
@@ -555,6 +1192,20 @@
       state.storefrontFormOpen = false;
       state.storefrontDraft = null;
       state.linkingOsmId = null;
+      state.merchantClaims = [];
+      state.claimsLoaded = false;
+      state.claimsShowHistory = false;
+      state.approvingClaim = null;
+      state.rejectingClaimId = null;
+      state.rejectReasonDraft = "";
+      state.shopInviteModal = null;
+      state.classroomCourses = [];
+      state.classroomLessons = [];
+      state.pendingSignRequests = [];
+      state.classroomLoaded = false;
+      state.classroomSubTab = "courses";
+      state.courseDraft = makeBlankCourseDraft();
+      state.lessonDraft = makeBlankLessonDraft();
       state.members = [];
       state.membersLoaded = false;
       state.invites = [];
@@ -569,6 +1220,15 @@
       clearDashboardVolatileData();
     });
 
+    window.addEventListener("keydown", function (evt) {
+      if (evt.key !== "Escape") return;
+      if (state.shopInviteModal && !state.shopInviteModal.saving) {
+        closeShopInviteModal();
+      } else if (state.approvingClaim && !state.claimActionBusy) {
+        closeClaimApproveModal();
+      }
+    });
+
     function getPermissions() {
       const roles = Array.isArray(state.me && state.me.roles)
         ? state.me.roles.map(normalizeRoleId)
@@ -580,6 +1240,7 @@
       const isBoardAdmin = roles.includes("board_admin");
       const isModerator = roles.includes("moderator");
       const isEducator = roles.includes("educator");
+      const classroomFallback = isOwner || isBoardAdmin || isEducator;
       return {
         roles,
         isOwner,
@@ -588,6 +1249,10 @@
         isEducator,
         canWriteMap: caps ? Boolean(caps.map_write) : isOwner || isBoardAdmin,
         canWriteMerchants: caps ? Boolean(caps.merchants_write) : isOwner || isBoardAdmin,
+        canReadClassroom:
+          caps && typeof caps.classroom_read === "boolean" ? Boolean(caps.classroom_read) : classroomFallback,
+        canWriteClassroom:
+          caps && typeof caps.classroom_write === "boolean" ? Boolean(caps.classroom_write) : classroomFallback,
         canViewMembers: caps ? Boolean(caps.members_read) : isOwner || isBoardAdmin || isModerator,
         canManageRoles: caps ? Boolean(caps.members_manage_roles) : isOwner || isBoardAdmin,
         canViewInvites: caps ? Boolean(caps.invites_read) : isOwner || isBoardAdmin || isModerator,
@@ -595,6 +1260,24 @@
         canBanNonStewards: caps ? Boolean(caps.members_ban) : isOwner || isBoardAdmin || isModerator,
         canViewAudit: caps ? Boolean(caps.audit_log_read) : isOwner || isBoardAdmin || isModerator,
       };
+    }
+
+    function getPendingClaimsCount() {
+      let count = 0;
+      for (let i = 0; i < state.merchantClaims.length; i += 1) {
+        if (state.merchantClaims[i].status === "pending") count += 1;
+      }
+      return count;
+    }
+
+    function findMemberHandleByPubkey(pubkey) {
+      const clean = String(pubkey || "").toLowerCase();
+      for (let i = 0; i < state.members.length; i += 1) {
+        if (state.members[i].pubkey === clean && state.members[i].primary_handle) {
+          return state.members[i].primary_handle;
+        }
+      }
+      return null;
     }
 
     function getMapPins() {
@@ -610,7 +1293,13 @@
       state.activeTab = "map";
       state.loginBanner = null;
       render();
-      await loadTabData("map");
+      const perms = getPermissions();
+      const bootJobs = [loadTabData("map")];
+      if (perms.canReadClassroom) {
+        bootJobs.push(loadClassroom(true));
+      }
+      await Promise.all(bootJobs);
+      render();
     }
 
     async function startQrChallenge() {
@@ -738,8 +1427,131 @@
       startQrChallenge();
     }
 
+    async function loadMerchantClaims(silent) {
+      const perms = getPermissions();
+      if (!perms.canWriteMerchants) return;
+      state.claimsLoading = true;
+      try {
+        const res = await api.getMerchantClaims();
+        const rawClaims = Array.isArray(res && res.claims) ? res.claims : [];
+        state.merchantClaims = rawClaims.map(normalizeMerchantClaim);
+        state.claimsLoaded = true;
+      } catch (err) {
+        if (!silent) {
+          showToast(err ? err.message : "Could not load merchant verification claims", "danger");
+        }
+      } finally {
+        state.claimsLoading = false;
+      }
+    }
+
+    function syncClassroomPendingPolling() {
+      stopSignPollTimers();
+      if (
+        state.view !== "dashboard" ||
+        state.activeTab !== "classroom" ||
+        state.pendingSignRequests.length === 0
+      ) {
+        return;
+      }
+
+      state.signTickTimer = window.setInterval(function () {
+        if (state.view !== "dashboard" || state.activeTab !== "classroom") {
+          stopSignPollTimers();
+          return;
+        }
+        const nodes = document.querySelectorAll("[data-sign-expires]");
+        for (let i = 0; i < nodes.length; i += 1) {
+          const exp = Number(nodes[i].getAttribute("data-sign-expires") || 0);
+          nodes[i].textContent = "Expires in " + formatCountdownSeconds(exp);
+        }
+      }, 1000);
+
+      state.signPollTimer = window.setInterval(async function () {
+        if (state.view !== "dashboard" || state.activeTab !== "classroom") {
+          stopSignPollTimers();
+          return;
+        }
+        const prevMap = new Map(state.pendingSignRequests.map((r) => [r.req_id, r]));
+        try {
+          const res = await api.getPendingSignRequests();
+          const nextReqs = (Array.isArray(res && res.requests) ? res.requests : []).map(normalizeSignRequest);
+          const nextIds = new Set(nextReqs.map((r) => r.req_id));
+          let resolvedAny = false;
+          for (const prevId of prevMap.keys()) {
+            if (!nextIds.has(prevId)) {
+              resolvedAny = true;
+              break;
+            }
+          }
+          state.pendingSignRequests = nextReqs;
+          if (resolvedAny) {
+            const full = await api.getClassroom();
+            const norm = normalizeClassroomResponse(full);
+            state.classroomCourses = norm.courses;
+            state.classroomLessons = norm.lessons;
+            state.pendingSignRequests = norm.pending_sign_requests;
+            showToast("Phone signature received \u2014 Classroom updated!", "positive");
+            syncClassroomPendingPolling();
+            render();
+            return;
+          }
+          if (state.pendingSignRequests.length === 0) {
+            stopSignPollTimers();
+            render();
+            return;
+          }
+          // Update banner in place without disrupting active form typing
+          const slot = document.getElementById("classroom-pending-banner-slot");
+          if (slot) {
+            const banner = renderPendingSignBanner();
+            if (banner) {
+              slot.replaceChildren(banner);
+            } else {
+              slot.replaceChildren();
+            }
+          }
+          if (state.classroomSubTab === "pending") {
+            render();
+          }
+        } catch {
+          // Keep polling quietly on transient network hiccups; 401 triggers onSessionExpired
+        }
+      }, 3000);
+    }
+
+    async function loadClassroom(silent) {
+      const perms = getPermissions();
+      if (!perms.canReadClassroom) return;
+      state.classroomLoading = true;
+      try {
+        const res = await api.getClassroom();
+        const norm = normalizeClassroomResponse(res);
+        state.classroomCourses = norm.courses;
+        state.classroomLessons = norm.lessons;
+        state.pendingSignRequests = norm.pending_sign_requests;
+        state.classroomLoaded = true;
+      } catch (err) {
+        if (!silent) {
+          showToast(err ? err.message : "Could not load Classroom content", "danger");
+        }
+      } finally {
+        state.classroomLoading = false;
+        syncClassroomPendingPolling();
+      }
+    }
+
     async function loadMapAndMerchants() {
-      const [cfgRes, merchRes] = await Promise.allSettled([api.getMapConfig(), api.getMerchants()]);
+      const perms = getPermissions();
+      const jobs = [api.getMapConfig(), api.getMerchants()];
+      if (perms.canWriteMerchants) {
+        jobs.push(api.getMerchantClaims());
+      }
+      const results = await Promise.allSettled(jobs);
+      const cfgRes = results[0];
+      const merchRes = results[1];
+      const claimsRes = perms.canWriteMerchants ? results[2] : null;
+
       if (cfgRes.status === "fulfilled" && cfgRes.value) {
         const normCfg = normalizeMapConfig(cfgRes.value);
         state.mapConfig = normCfg;
@@ -761,6 +1573,12 @@
         state.merchantsLoaded = true;
       } else if (merchRes.status === "rejected") {
         showToast(merchRes.reason.message || "Could not load merchants", "danger");
+      }
+
+      if (claimsRes && claimsRes.status === "fulfilled" && claimsRes.value) {
+        const rawClaims = Array.isArray(claimsRes.value.claims) ? claimsRes.value.claims : [];
+        state.merchantClaims = rawClaims.map(normalizeMerchantClaim);
+        state.claimsLoaded = true;
       }
     }
 
@@ -829,6 +1647,9 @@
         }
         await Promise.all(jobs);
         render();
+      } else if (tab === "classroom" && perms.canReadClassroom) {
+        await loadClassroom(false);
+        render();
       } else if (tab === "members") {
         await loadMembersAndInvites();
         render();
@@ -840,6 +1661,7 @@
     function switchTab(tab) {
       if (state.activeTab === tab) return;
       destroyMapPickers();
+      stopSignPollTimers();
       state.activeTab = tab;
       render();
       loadTabData(tab);
@@ -1111,11 +1933,28 @@
     }
 
     function renderNavBar(perms) {
+      const pendingClaimsCount = perms.canWriteMerchants ? getPendingClaimsCount() : 0;
+      const pendingSignsCount = perms.canReadClassroom ? state.pendingSignRequests.length : 0;
       const tabs = [
-        { id: "map", label: "Map & Location", icon: "map", visible: true },
-        { id: "merchants", label: "Merchants", icon: "market-stall", visible: true },
-        { id: "members", label: "Members & Invites", icon: "people", visible: perms.canViewMembers },
-        { id: "audit", label: "Audit Log", icon: "history", visible: perms.canViewAudit },
+        { id: "map", label: "Map & Location", icon: "map", visible: true, badge: 0 },
+        {
+          id: "merchants",
+          label: "Merchants",
+          icon: "market-stall",
+          visible: true,
+          badge: pendingClaimsCount,
+          badgeLabel: "pending merchant claims",
+        },
+        {
+          id: "classroom",
+          label: "Classroom",
+          icon: "graduation-cap",
+          visible: perms.canReadClassroom,
+          badge: pendingSignsCount,
+          badgeLabel: "pending phone signatures",
+        },
+        { id: "members", label: "Members & Invites", icon: "people", visible: perms.canViewMembers, badge: 0 },
+        { id: "audit", label: "Audit Log", icon: "history", visible: perms.canViewAudit, badge: 0 },
       ];
 
       const inner = el("div", { className: "nav-bar-inner", role: "tablist" });
@@ -1123,6 +1962,16 @@
         const t = tabs[i];
         if (!t.visible) continue;
         const active = state.activeTab === t.id;
+        const btnChildren = [iconEl(t.icon, "icon-sm"), t.label];
+        if (t.badge > 0) {
+          btnChildren.push(
+            el("span", {
+              className: "nav-tab-badge",
+              "aria-label": String(t.badge) + " " + (t.badgeLabel || "pending"),
+              text: String(t.badge),
+            }),
+          );
+        }
         const btn = el(
           "button",
           {
@@ -1131,7 +1980,7 @@
             "aria-selected": active ? "true" : "false",
             className: active ? "nav-tab is-active" : "nav-tab",
           },
-          [iconEl(t.icon, "icon-sm"), t.label],
+          btnChildren,
         );
         btn.addEventListener("click", function () {
           switchTab(t.id);
@@ -1988,6 +2837,1052 @@
       return card;
     }
 
+    function closeShopInviteModal() {
+      if (state.shopInviteMapPicker) {
+        state.shopInviteMapPicker.destroy();
+        state.shopInviteMapPicker = null;
+      }
+      state.shopInviteModal = null;
+      render();
+    }
+
+    function openShopInviteModal(osmMerchant) {
+      const cfg = state.mapConfig || {
+        center_lat: DEFAULT_MAP_CENTER_LAT,
+        center_lon: DEFAULT_MAP_CENTER_LON,
+      };
+      const isOsm = Boolean(osmMerchant && osmMerchant.osm_node_id);
+      const lat =
+        isOsm && Number.isFinite(osmMerchant.lat) ? osmMerchant.lat : Number(cfg.center_lat);
+      const lon =
+        isOsm && Number.isFinite(osmMerchant.lon) ? osmMerchant.lon : Number(cfg.center_lon);
+      state.shopInviteModal = {
+        osm_node_id: isOsm ? osmMerchant.osm_node_id : null,
+        shop_name: isOsm ? String(osmMerchant.name || "").slice(0, 64) : "",
+        shop_category: isOsm ? String(osmMerchant.category || "merchant").toLowerCase().slice(0, 32) : "merchant",
+        landmark_label: isOsm ? String(osmMerchant.neighborhood || osmMerchant.name || "").slice(0, 96) : "",
+        lat,
+        lon,
+        ttl_hours: 24,
+        saving: false,
+        result: null,
+        error: null,
+      };
+      render();
+    }
+
+    function renderShopInviteModal(perms) {
+      const modal = state.shopInviteModal;
+      if (!perms.canWriteMerchants || !modal) return null;
+
+      const isOsm = modal.osm_node_id !== null && modal.osm_node_id !== undefined;
+      const cfg = state.mapConfig || {
+        center_lat: modal.lat,
+        center_lon: modal.lon,
+        radius_meters: 5000,
+        tile_proxy_enabled: true,
+      };
+      const preset = root.KijijiMapPicker.getRadiusPreset(cfg.radius_meters || 5000);
+
+      const backdrop = el("div", {
+        className: "modal-backdrop",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-label": isOsm ? "Create OpenStreetMap Shop Invite" : "Create New Shop Invite",
+      });
+      backdrop.addEventListener("click", function (evt) {
+        if (evt.target === backdrop && !modal.saving) {
+          closeShopInviteModal();
+        }
+      });
+
+      const dialog = el("div", { className: "modal-dialog" });
+      const closeBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+        iconEl("close", "icon-sm"),
+        "Close",
+      ]);
+      closeBtn.addEventListener("click", function () {
+        if (!modal.saving) closeShopInviteModal();
+      });
+
+      dialog.appendChild(
+        el("div", { className: "modal-header" }, [
+          el("div", null, [
+            el("h2", { className: "card-title" }, [
+              iconEl("qr-code"),
+              isOsm
+                ? "Create Shop Invite (OSM #" + String(modal.osm_node_id) + ")"
+                : "Create New Shop-Linked Invite",
+            ]),
+            el("p", {
+              className: "card-subtitle",
+              text: isOsm
+                ? "Mint a single-use VerifiedMerchant invite pre-bound to this OpenStreetMap shop."
+                : "Mint a single-use VerifiedMerchant invite with a pre-confirmed storefront map pin.",
+            }),
+          ]),
+          closeBtn,
+        ]),
+      );
+
+      if (modal.error) {
+        dialog.appendChild(
+          el("div", { className: "banner banner-danger", role: "alert" }, [
+            iconEl("alert-circle", "icon-sm icon-danger"),
+            el("span", { text: modal.error }),
+          ]),
+        );
+      }
+
+      if (modal.result) {
+        const res = modal.result;
+        dialog.appendChild(
+          el("div", { className: "banner banner-positive", role: "status" }, [
+            iconEl("check-circle", "icon-sm icon-positive"),
+            el("span", {
+              text: isOsm
+                ? "Single-use invite: when the real owner scans this, they become VerifiedMerchant and automatically replace this OpenStreetMap pin!"
+                : "Single-use invite: when the real owner scans this, they become VerifiedMerchant and automatically publish this verified storefront pin!",
+            }),
+          ]),
+        );
+
+        const qrWrap = [];
+        if (res.invite_uri && res.invite_uri.length <= 213) {
+          const qrCanvas = el("canvas", {
+            className: "qr-canvas",
+            "aria-label": "Shop-linked invite QR code",
+          });
+          try {
+            root.KijijiQr.renderToCanvas(qrCanvas, res.invite_uri, {
+              pixelSize: 220,
+              quietZone: 4,
+              darkColor: "#1E1512",
+              lightColor: "#FFFFFF",
+            });
+            qrWrap.push(el("div", { className: "qr-canvas-frame" }, qrCanvas));
+          } catch {
+            // Gracefully omit QR if URI exceeds V10 capacity
+          }
+        }
+
+        const copyCodeBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          iconEl("copy", "icon-sm"),
+          "Copy Code",
+        ]);
+        copyCodeBtn.addEventListener("click", function () {
+          copyText(res.invite_code || "", "Shop invite code");
+        });
+
+        const copyUriBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          iconEl("copy", "icon-sm"),
+          "Copy Invite URI",
+        ]);
+        copyUriBtn.addEventListener("click", function () {
+          copyText(res.invite_uri || "", "Shop invite URI");
+        });
+
+        dialog.appendChild(
+          el("div", { className: "invite-result" }, [
+            ...qrWrap,
+            el("div", { className: "invite-result-details" }, [
+              el("div", {
+                className: "toggle-title",
+                text:
+                  String(res.shop_name || modal.shop_name) +
+                  (res.osm_node_id ? " (OSM #" + String(res.osm_node_id) + ")" : "") +
+                  " \u00B7 Single-Use (1/1)",
+              }),
+              el("div", {
+                className: "field-hint",
+                text: "Expires " + formatUnixTime(res.expires_at_unix),
+              }),
+              el("div", { className: "code-copy-row" }, [
+                el("span", { className: "code-copy-text", text: String(res.invite_code || "") }),
+                copyCodeBtn,
+              ]),
+              el("div", { className: "code-copy-row" }, [
+                el("span", { className: "code-copy-text", text: String(res.invite_uri || "") }),
+                copyUriBtn,
+              ]),
+            ]),
+          ]),
+        );
+
+        const doneBtn = el("button", { type: "button", className: "btn btn-primary" }, [
+          iconEl("check-circle", "icon-sm"),
+          "Done",
+        ]);
+        doneBtn.addEventListener("click", closeShopInviteModal);
+        dialog.appendChild(el("div", { className: "btn-row" }, [doneBtn]));
+        backdrop.appendChild(dialog);
+        return backdrop;
+      }
+
+      const form = el("form", { className: "form-stack" });
+
+      if (isOsm) {
+        form.appendChild(
+          el("div", { className: "banner banner-info" }, [
+            iconEl("globe", "icon-sm"),
+            el("span", {
+              text:
+                "Bound to OpenStreetMap #" +
+                String(modal.osm_node_id) +
+                ". Single-use invite: when the real owner scans this, they become VerifiedMerchant and automatically replace this OpenStreetMap pin.",
+            }),
+          ]),
+        );
+      }
+
+      const shopNameInput = el("input", {
+        id: "si-shop-name",
+        className: "input",
+        type: "text",
+        maxlength: "64",
+        required: true,
+        placeholder: "e.g. Kimbo Coffee Roasters",
+        value: modal.shop_name,
+      });
+      shopNameInput.addEventListener("input", function () {
+        modal.shop_name = shopNameInput.value;
+      });
+
+      const catSelect = el("select", { id: "si-category", className: "select" });
+      let hasCurrentCat = false;
+      for (let i = 0; i < SHOP_CATEGORIES.length; i += 1) {
+        const c = SHOP_CATEGORIES[i];
+        if (c.id === modal.shop_category) hasCurrentCat = true;
+        catSelect.appendChild(
+          el("option", { value: c.id, selected: c.id === modal.shop_category, text: c.label }),
+        );
+      }
+      if (!hasCurrentCat && modal.shop_category) {
+        catSelect.appendChild(
+          el("option", { value: modal.shop_category, selected: true, text: modal.shop_category }),
+        );
+      }
+      catSelect.addEventListener("change", function () {
+        modal.shop_category = catSelect.value;
+      });
+
+      const landmarkInput = el("input", {
+        id: "si-landmark",
+        className: "input",
+        type: "text",
+        maxlength: "96",
+        required: true,
+        placeholder: "e.g. Main Market Street, near Bus Stage",
+        value: modal.landmark_label,
+      });
+      landmarkInput.addEventListener("input", function () {
+        modal.landmark_label = landmarkInput.value;
+      });
+
+      const ttlInput = el("input", {
+        id: "si-ttl-hours",
+        className: "input",
+        type: "number",
+        min: "1",
+        max: "168",
+        required: true,
+        value: String(modal.ttl_hours),
+      });
+      ttlInput.addEventListener("input", function () {
+        modal.ttl_hours = Math.min(168, Math.max(1, Number.parseInt(ttlInput.value, 10) || 24));
+      });
+
+      const latInput = el("input", {
+        id: "si-lat",
+        className: "input input-mono",
+        type: "number",
+        step: "0.00001",
+        required: true,
+        value: Number(modal.lat).toFixed(5),
+      });
+      const lonInput = el("input", {
+        id: "si-lon",
+        className: "input input-mono",
+        type: "number",
+        step: "0.00001",
+        required: true,
+        value: Number(modal.lon).toFixed(5),
+      });
+
+      function syncInviteMiniPin() {
+        if (state.shopInviteMapPicker) {
+          state.shopInviteMapPicker.setState({ pickedPin: { lat: modal.lat, lon: modal.lon } });
+        }
+      }
+      latInput.addEventListener("input", function () {
+        const v = Number.parseFloat(latInput.value);
+        if (Number.isFinite(v)) {
+          modal.lat = v;
+          syncInviteMiniPin();
+        }
+      });
+      lonInput.addEventListener("input", function () {
+        const v = Number.parseFloat(lonInput.value);
+        if (Number.isFinite(v)) {
+          modal.lon = v;
+          syncInviteMiniPin();
+        }
+      });
+
+      form.appendChild(
+        el("div", { className: "form-grid-2" }, [
+          el("div", { className: "field" }, [el("label", { for: "si-shop-name", text: "Shop Name" }), shopNameInput]),
+          el("div", { className: "field" }, [el("label", { for: "si-category", text: "Category" }), catSelect]),
+        ]),
+      );
+
+      form.appendChild(
+        el("div", { className: "form-grid-2" }, [
+          el("div", { className: "field" }, [
+            el("label", { for: "si-landmark", text: "Public Landmark / Street" }),
+            landmarkInput,
+          ]),
+          el("div", { className: "field" }, [
+            el("label", { for: "si-ttl-hours", text: "Invite Expiry (Hours, 1\u2013168)" }),
+            ttlInput,
+          ]),
+        ]),
+      );
+
+      form.appendChild(
+        el("div", { className: "form-grid-2" }, [
+          el("div", { className: "field" }, [el("label", { for: "si-lat", text: "Public Pin Latitude" }), latInput]),
+          el("div", { className: "field" }, [el("label", { for: "si-lon", text: "Public Pin Longitude" }), lonInput]),
+        ]),
+      );
+
+      if (!isOsm) {
+        form.appendChild(el("div", { id: "shop-invite-mini-map-host" }));
+      }
+
+      const submitBtn = el(
+        "button",
+        { type: "submit", className: "btn btn-primary", disabled: modal.saving },
+        [
+          iconEl("qr-code", "icon-sm"),
+          modal.saving ? "Minting Single-Use Invite\u2026" : "Generate Single-Use Shop Invite",
+        ],
+      );
+      const cancelBtn = el("button", { type: "button", className: "btn btn-ghost", text: "Cancel" });
+      cancelBtn.addEventListener("click", function () {
+        if (!modal.saving) closeShopInviteModal();
+      });
+
+      form.addEventListener("submit", async function (evt) {
+        evt.preventDefault();
+        if (modal.saving) return;
+        modal.saving = true;
+        modal.error = null;
+        render();
+        try {
+          const ttlSec = Math.min(604800, Math.max(300, Math.trunc(Number(modal.ttl_hours || 24) * 3600)));
+          const payload = {
+            shop_name: modal.shop_name,
+            shop_category: modal.shop_category,
+            public_shop_lat_e5: Math.round(Number(modal.lat) * 100000),
+            public_shop_lon_e5: Math.round(Number(modal.lon) * 100000),
+            landmark_label: modal.landmark_label,
+            ttl_seconds: ttlSec,
+          };
+          if (isOsm) {
+            payload.osm_node_id = modal.osm_node_id;
+          }
+          const created = await api.createShopInvite(payload);
+          modal.result = created;
+          showToast("Single-use shop invite created", "positive");
+          if (state.invitesLoaded) {
+            api
+              .getInvites()
+              .then((res) => {
+                state.invites = (Array.isArray(res && res.invites) ? res.invites : []).map(normalizeInvite);
+              })
+              .catch(() => {});
+          }
+        } catch (err) {
+          modal.error = err ? err.message : "Could not create shop invite";
+          showToast(modal.error, "danger");
+        } finally {
+          modal.saving = false;
+          render();
+        }
+      });
+
+      form.appendChild(el("div", { className: "btn-row" }, [submitBtn, cancelBtn]));
+      dialog.appendChild(form);
+      backdrop.appendChild(dialog);
+
+      if (!isOsm) {
+        window.setTimeout(function () {
+          const host = document.getElementById("shop-invite-mini-map-host");
+          if (!host || !state.shopInviteModal || state.shopInviteModal.result) return;
+          if (state.shopInviteMapPicker) {
+            state.shopInviteMapPicker.destroy();
+            state.shopInviteMapPicker = null;
+          }
+          state.shopInviteMapPicker = root.KijijiMapPicker.createMapPicker(host, {
+            mini: true,
+            centerLat: Number(cfg.center_lat || modal.lat),
+            centerLon: Number(cfg.center_lon || modal.lon),
+            radiusMeters: Number(cfg.radius_meters || 5000),
+            minZoom: preset.minZoom,
+            defaultZoom: preset.defaultZoom,
+            maxZoom: preset.maxZoom,
+            zoom: preset.defaultZoom,
+            tileProxyEnabled: cfg.tile_proxy_enabled !== false,
+            allowPick: true,
+            pickMode: "storefront",
+            pickedPin: { lat: modal.lat, lon: modal.lon },
+            pins: getMapPins(),
+            onPickLocation(lat, lon) {
+              modal.lat = lat;
+              modal.lon = lon;
+              const l1 = document.getElementById("si-lat");
+              const l2 = document.getElementById("si-lon");
+              if (l1) l1.value = lat.toFixed(5);
+              if (l2) l2.value = lon.toFixed(5);
+            },
+          });
+        }, 0);
+      }
+
+      return backdrop;
+    }
+
+    function closeClaimApproveModal() {
+      if (state.claimApproveMapPicker) {
+        state.claimApproveMapPicker.destroy();
+        state.claimApproveMapPicker = null;
+      }
+      state.approvingClaim = null;
+      render();
+    }
+
+    function openClaimApproveModal(claim) {
+      const cfg = state.mapConfig || {
+        center_lat: DEFAULT_MAP_CENTER_LAT,
+        center_lon: DEFAULT_MAP_CENTER_LON,
+      };
+      const hasCoords = Number.isFinite(claim.lat) && Number.isFinite(claim.lon);
+      state.rejectingClaimId = null;
+      state.approvingClaim = {
+        claim,
+        isOsm: claim.osm_node_id !== null && claim.osm_node_id !== undefined,
+        shop_name: claim.requested_shop_name,
+        shop_category: claim.requested_category || "merchant",
+        landmark_label: claim.requested_landmark,
+        lat: hasCoords ? claim.lat : Number(cfg.center_lat),
+        lon: hasCoords ? claim.lon : Number(cfg.center_lon),
+        review_reason: "",
+        error: null,
+      };
+      render();
+    }
+
+    function renderClaimApproveModal(perms) {
+      const ac = state.approvingClaim;
+      if (!perms.canWriteMerchants || !ac) return null;
+      const claim = ac.claim;
+      const cfg = state.mapConfig || {
+        center_lat: ac.lat,
+        center_lon: ac.lon,
+        radius_meters: 5000,
+        tile_proxy_enabled: true,
+      };
+      const preset = root.KijijiMapPicker.getRadiusPreset(cfg.radius_meters || 5000);
+
+      const backdrop = el("div", {
+        className: "modal-backdrop",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-label": "Approve Merchant Verification Claim",
+      });
+      backdrop.addEventListener("click", function (evt) {
+        if (evt.target === backdrop && !state.claimActionBusy) {
+          closeClaimApproveModal();
+        }
+      });
+
+      const dialog = el("div", { className: "modal-dialog" });
+      const closeBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+        iconEl("close", "icon-sm"),
+        "Cancel",
+      ]);
+      closeBtn.addEventListener("click", function () {
+        if (!state.claimActionBusy) closeClaimApproveModal();
+      });
+
+      dialog.appendChild(
+        el("div", { className: "modal-header" }, [
+          el("div", null, [
+            el("h2", { className: "card-title" }, [
+              iconEl("verified", "icon-bitcoin"),
+              ac.isOsm
+                ? "Confirm Approval \u2014 OpenStreetMap #" + String(claim.osm_node_id)
+                : "Confirm Pin & Approve New Shop",
+            ]),
+            el("p", {
+              className: "card-subtitle",
+              text:
+                "Claimant " +
+                shortHex(claim.claimant_pubkey, 10, 8) +
+                (findMemberHandleByPubkey(claim.claimant_pubkey)
+                  ? " (@" + findMemberHandleByPubkey(claim.claimant_pubkey) + ")"
+                  : ""),
+            }),
+          ]),
+          closeBtn,
+        ]),
+      );
+
+      dialog.appendChild(
+        el("div", { className: "banner banner-caution" }, [
+          iconEl("checklist", "icon-sm"),
+          el("span", {
+            text: "Anti-Hijack Confirmation: Have you verified in person or via a trusted channel that this member truly owns this shop? Approving grants VerifiedMerchant and publishes their storefront pin.",
+          }),
+        ]),
+      );
+
+      if (ac.error) {
+        dialog.appendChild(
+          el("div", { className: "banner banner-danger", role: "alert" }, [
+            iconEl("alert-circle", "icon-sm icon-danger"),
+            el("span", { text: ac.error }),
+          ]),
+        );
+      }
+
+      const form = el("form", { className: "form-stack" });
+
+      if (ac.isOsm) {
+        form.appendChild(
+          el("div", { className: "card card-compact" }, [
+            el("div", { className: "toggle-title", text: claim.requested_shop_name }),
+            el("div", {
+              className: "merchant-detail-line",
+              text:
+                "Category: " +
+                claim.requested_category +
+                " \u00B7 Landmark: " +
+                (claim.requested_landmark || "-"),
+            }),
+            el("div", {
+              className: "merchant-detail-line mono",
+              text:
+                "Verified OSM Pin: " +
+                (Number.isFinite(claim.lat) && Number.isFinite(claim.lon)
+                  ? claim.lat.toFixed(5) + ", " + claim.lon.toFixed(5)
+                  : "Authoritative OSM coordinates"),
+            }),
+          ]),
+        );
+      } else {
+        const nameInput = el("input", {
+          id: "ac-shop-name",
+          className: "input",
+          type: "text",
+          maxlength: "64",
+          required: true,
+          value: ac.shop_name,
+        });
+        nameInput.addEventListener("input", function () {
+          ac.shop_name = nameInput.value;
+        });
+
+        const catSel = el("select", { id: "ac-category", className: "select" });
+        let foundCat = false;
+        for (let i = 0; i < SHOP_CATEGORIES.length; i += 1) {
+          const c = SHOP_CATEGORIES[i];
+          if (c.id === ac.shop_category) foundCat = true;
+          catSel.appendChild(el("option", { value: c.id, selected: c.id === ac.shop_category, text: c.label }));
+        }
+        if (!foundCat && ac.shop_category) {
+          catSel.appendChild(el("option", { value: ac.shop_category, selected: true, text: ac.shop_category }));
+        }
+        catSel.addEventListener("change", function () {
+          ac.shop_category = catSel.value;
+        });
+
+        const lmInput = el("input", {
+          id: "ac-landmark",
+          className: "input",
+          type: "text",
+          maxlength: "96",
+          required: true,
+          value: ac.landmark_label,
+        });
+        lmInput.addEventListener("input", function () {
+          ac.landmark_label = lmInput.value;
+        });
+
+        const latIn = el("input", {
+          id: "ac-lat",
+          className: "input input-mono",
+          type: "number",
+          step: "0.00001",
+          required: true,
+          value: Number(ac.lat).toFixed(5),
+        });
+        const lonIn = el("input", {
+          id: "ac-lon",
+          className: "input input-mono",
+          type: "number",
+          step: "0.00001",
+          required: true,
+          value: Number(ac.lon).toFixed(5),
+        });
+        function syncApprovePin() {
+          if (state.claimApproveMapPicker) {
+            state.claimApproveMapPicker.setState({ pickedPin: { lat: ac.lat, lon: ac.lon } });
+          }
+        }
+        latIn.addEventListener("input", function () {
+          const v = Number.parseFloat(latIn.value);
+          if (Number.isFinite(v)) {
+            ac.lat = v;
+            syncApprovePin();
+          }
+        });
+        lonIn.addEventListener("input", function () {
+          const v = Number.parseFloat(lonIn.value);
+          if (Number.isFinite(v)) {
+            ac.lon = v;
+            syncApprovePin();
+          }
+        });
+
+        form.appendChild(
+          el("div", { className: "form-grid-2" }, [
+            el("div", { className: "field" }, [el("label", { for: "ac-shop-name", text: "Shop Name" }), nameInput]),
+            el("div", { className: "field" }, [el("label", { for: "ac-category", text: "Category" }), catSel]),
+          ]),
+        );
+        form.appendChild(
+          el("div", { className: "field" }, [
+            el("label", { for: "ac-landmark", text: "Public Landmark / Street" }),
+            lmInput,
+          ]),
+        );
+        form.appendChild(
+          el("div", { className: "form-grid-2" }, [
+            el("div", { className: "field" }, [el("label", { for: "ac-lat", text: "Confirmed Pin Latitude" }), latIn]),
+            el("div", { className: "field" }, [el("label", { for: "ac-lon", text: "Confirmed Pin Longitude" }), lonIn]),
+          ]),
+        );
+        form.appendChild(el("div", { id: "claim-approve-mini-map-host" }));
+      }
+
+      const noteIn = el("input", {
+        id: "ac-review-reason",
+        className: "input",
+        type: "text",
+        maxlength: "280",
+        placeholder: "Optional steward approval note (e.g. Verified in person at shop)",
+        value: ac.review_reason,
+      });
+      noteIn.addEventListener("input", function () {
+        ac.review_reason = noteIn.value;
+      });
+      form.appendChild(
+        el("div", { className: "field" }, [
+          el("label", { for: "ac-review-reason", text: "Review Note (Optional)" }),
+          noteIn,
+        ]),
+      );
+
+      const confirmBtn = el(
+        "button",
+        { type: "submit", className: "btn btn-primary", disabled: state.claimActionBusy },
+        [
+          iconEl("check-circle", "icon-sm"),
+          state.claimActionBusy ? "Approving\u2026" : "Confirm & Approve Verified Merchant",
+        ],
+      );
+      const cancelBtn = el("button", { type: "button", className: "btn btn-ghost", text: "Cancel" });
+      cancelBtn.addEventListener("click", function () {
+        if (!state.claimActionBusy) closeClaimApproveModal();
+      });
+
+      form.addEventListener("submit", async function (evt) {
+        evt.preventDefault();
+        if (state.claimActionBusy) return;
+        state.claimActionBusy = true;
+        ac.error = null;
+        render();
+        try {
+          const payload = {};
+          if (!ac.isOsm) {
+            payload.public_shop_lat_e5 = Math.round(Number(ac.lat) * 100000);
+            payload.public_shop_lon_e5 = Math.round(Number(ac.lon) * 100000);
+            payload.shop_name = ac.shop_name;
+            payload.shop_category = ac.shop_category;
+            payload.landmark_label = ac.landmark_label;
+          }
+          if (ac.review_reason && ac.review_reason.trim()) {
+            payload.review_reason = ac.review_reason.trim();
+          }
+          const res = await api.approveMerchantClaim(claim.claim_id, payload);
+          const competing = Number(res && res.competing_rejected_count) || 0;
+          showToast(
+            "Approved " +
+              (ac.shop_name || claim.requested_shop_name) +
+              (competing > 0 ? " (" + String(competing) + " competing claim(s) auto-rejected)" : ""),
+            "positive",
+          );
+          if (state.claimApproveMapPicker) {
+            state.claimApproveMapPicker.destroy();
+            state.claimApproveMapPicker = null;
+          }
+          state.approvingClaim = null;
+          const refreshJobs = [loadMapAndMerchants()];
+          if (perms.canViewMembers) {
+            refreshJobs.push(loadMembersAndInvites());
+          }
+          await Promise.all(refreshJobs);
+        } catch (err) {
+          ac.error = err ? err.message : "Could not approve merchant claim";
+          showToast(ac.error, "danger");
+        } finally {
+          state.claimActionBusy = false;
+          render();
+        }
+      });
+
+      form.appendChild(el("div", { className: "btn-row" }, [confirmBtn, cancelBtn]));
+      dialog.appendChild(form);
+      backdrop.appendChild(dialog);
+
+      if (!ac.isOsm) {
+        window.setTimeout(function () {
+          const host = document.getElementById("claim-approve-mini-map-host");
+          if (!host || !state.approvingClaim) return;
+          if (state.claimApproveMapPicker) {
+            state.claimApproveMapPicker.destroy();
+            state.claimApproveMapPicker = null;
+          }
+          state.claimApproveMapPicker = root.KijijiMapPicker.createMapPicker(host, {
+            mini: true,
+            centerLat: Number(cfg.center_lat || ac.lat),
+            centerLon: Number(cfg.center_lon || ac.lon),
+            radiusMeters: Number(cfg.radius_meters || 5000),
+            minZoom: preset.minZoom,
+            defaultZoom: preset.defaultZoom,
+            maxZoom: preset.maxZoom,
+            zoom: preset.defaultZoom,
+            tileProxyEnabled: cfg.tile_proxy_enabled !== false,
+            allowPick: true,
+            pickMode: "storefront",
+            pickedPin: { lat: ac.lat, lon: ac.lon },
+            pins: getMapPins(),
+            onPickLocation(lat, lon) {
+              ac.lat = lat;
+              ac.lon = lon;
+              const l1 = document.getElementById("ac-lat");
+              const l2 = document.getElementById("ac-lon");
+              if (l1) l1.value = lat.toFixed(5);
+              if (l2) l2.value = lon.toFixed(5);
+            },
+          });
+        }, 0);
+      }
+
+      return backdrop;
+    }
+
+    function renderVerificationQueueSection(perms) {
+      if (!perms.canWriteMerchants) return null;
+
+      const pendingClaims = state.merchantClaims.filter((c) => c.status === "pending");
+      const reviewedClaims = state.merchantClaims.filter((c) => c.status !== "pending");
+
+      const section = el("section", { className: "card" });
+      const refreshBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+        iconEl("refresh", "icon-sm"),
+        "Refresh Queue",
+      ]);
+      refreshBtn.addEventListener("click", function () {
+        loadMerchantClaims(false).then(render);
+      });
+
+      const headerBadges = [
+        el("span", {
+          className: pendingClaims.length > 0 ? "pill pill-gold" : "pill pill-neutral",
+          text: "Pending Claims: " + String(pendingClaims.length),
+        }),
+        refreshBtn,
+      ];
+
+      section.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h2", { className: "card-title" }, [iconEl("checklist"), "Merchant Verification Queue"]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Review member-submitted merchant claims before granting VerifiedMerchant badges or linking OpenStreetMap shops.",
+            }),
+          ]),
+          el("div", { className: "btn-row" }, headerBadges),
+        ]),
+      );
+
+      // Anti-Hijack Safety Checklist Reminder
+      section.appendChild(
+        el("div", { className: "banner banner-caution" }, [
+          iconEl("warning", "icon-sm"),
+          el("div", null, [
+            el("strong", { text: "Anti-Hijack Safety Checklist: " }),
+            el("span", {
+              text: "Verify in person or via a trusted channel that this member truly owns this shop before approving.",
+            }),
+          ]),
+        ]),
+      );
+
+      if (pendingClaims.length === 0) {
+        section.appendChild(
+          el("div", { className: "empty-state" }, [
+            iconEl("check-circle", "icon-xl icon-positive"),
+            el("p", { text: "No pending merchant verification claims right now." }),
+          ]),
+        );
+      } else {
+        const grid = el("div", { className: "claim-grid" });
+        for (let i = 0; i < pendingClaims.length; i += 1) {
+          const c = pendingClaims[i];
+          const isOsm = c.osm_node_id !== null && c.osm_node_id !== undefined;
+          const handle = findMemberHandleByPubkey(c.claimant_pubkey);
+          const card = el("article", { className: "claim-card claim-card-pending" });
+
+          card.appendChild(
+            el("div", { className: "merchant-head" }, [
+              el("h4", { className: "merchant-name", text: c.requested_shop_name || "Unnamed Shop" }),
+              isOsm
+                ? el("span", { className: "pill pill-positive" }, [
+                    iconEl("globe", "icon-sm icon-positive"),
+                    "OpenStreetMap #" + String(c.osm_node_id),
+                  ])
+                : el("span", { className: "pill pill-gold" }, [iconEl("market-stall", "icon-sm"), "New Shop"]),
+            ]),
+          );
+
+          const copyClaimantBtn = el(
+            "button",
+            { type: "button", className: "btn btn-ghost btn-sm mono", title: "Copy claimant pubkey" },
+            [
+              iconEl("copy", "icon-sm"),
+              shortHex(c.claimant_pubkey, 8, 6) + (handle ? " (@" + handle + ")" : ""),
+            ],
+          );
+          copyClaimantBtn.addEventListener("click", function () {
+            copyText(c.claimant_pubkey, "Claimant pubkey");
+          });
+
+          card.appendChild(
+            el("div", { className: "merchant-meta" }, [
+              el("span", { className: "pill pill-neutral", text: c.requested_category }),
+              copyClaimantBtn,
+            ]),
+          );
+
+          if (c.requested_landmark) {
+            card.appendChild(
+              el("div", { className: "merchant-detail-line" }, [
+                iconEl("location", "icon-sm"),
+                c.requested_landmark,
+              ]),
+            );
+          }
+
+          if (Number.isFinite(c.lat) && Number.isFinite(c.lon)) {
+            card.appendChild(
+              el("div", {
+                className: "merchant-detail-line mono",
+                text: "Coords: " + c.lat.toFixed(5) + ", " + c.lon.toFixed(5) + " \u00B7 Submitted " + formatUnixTime(c.created_at_unix),
+              }),
+            );
+          } else {
+            card.appendChild(
+              el("div", {
+                className: "merchant-detail-line",
+                text: "Pin not set yet (Steward confirms on approve) \u00B7 Submitted " + formatUnixTime(c.created_at_unix),
+              }),
+            );
+          }
+
+          // Private steward_note box (strictly textContent, never public)
+          card.appendChild(
+            el("div", { className: "steward-note-box" }, [
+              el("div", { className: "steward-note-label" }, [
+                iconEl("shield", "icon-sm"),
+                "Private note for Stewards only",
+              ]),
+              c.steward_note
+                ? el("div", { className: "steward-note-text", text: c.steward_note })
+                : el("div", { className: "steward-note-empty", text: "No private verification note provided." }),
+            ]),
+          );
+
+          const approveBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, [
+            iconEl("check-circle", "icon-sm"),
+            isOsm ? "Approve OSM Claim" : "Set Pin & Approve",
+          ]);
+          approveBtn.addEventListener("click", function () {
+            openClaimApproveModal(c);
+          });
+
+          const isRejecting = state.rejectingClaimId === c.claim_id;
+          const rejectBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+            iconEl("block", "icon-sm icon-danger"),
+            "Reject",
+          ]);
+          rejectBtn.addEventListener("click", function () {
+            if (isRejecting) {
+              state.rejectingClaimId = null;
+              state.rejectReasonDraft = "";
+            } else {
+              state.rejectingClaimId = c.claim_id;
+              state.rejectReasonDraft = "";
+            }
+            render();
+          });
+
+          card.appendChild(el("div", { className: "btn-row" }, [approveBtn, rejectBtn]));
+
+          if (isRejecting) {
+            const reasonIn = el("input", {
+              className: "input",
+              type: "text",
+              maxlength: "280",
+              placeholder: "Short reason required (e.g. Could not verify ownership in person)",
+              value: state.rejectReasonDraft,
+            });
+            reasonIn.addEventListener("input", function () {
+              state.rejectReasonDraft = reasonIn.value;
+            });
+
+            const confirmRejectBtn = el(
+              "button",
+              { type: "button", className: "btn btn-danger-solid btn-sm", disabled: state.claimActionBusy },
+              [
+                iconEl("block", "icon-sm icon-on-dark"),
+                state.claimActionBusy ? "Rejecting\u2026" : "Confirm Reject",
+              ],
+            );
+            confirmRejectBtn.addEventListener("click", async function () {
+              const reason = String(state.rejectReasonDraft || "").trim();
+              if (!reason) {
+                showToast("Enter a short rejection reason first", "danger");
+                return;
+              }
+              state.claimActionBusy = true;
+              render();
+              try {
+                await api.rejectMerchantClaim(c.claim_id, reason);
+                state.rejectingClaimId = null;
+                state.rejectReasonDraft = "";
+                showToast("Rejected claim for " + c.requested_shop_name, "positive");
+                await loadMerchantClaims(false);
+              } catch (err) {
+                showToast(err ? err.message : "Could not reject claim", "danger");
+              } finally {
+                state.claimActionBusy = false;
+                render();
+              }
+            });
+
+            const cancelRejectBtn = el("button", {
+              type: "button",
+              className: "btn btn-ghost btn-sm",
+              text: "Cancel",
+            });
+            cancelRejectBtn.addEventListener("click", function () {
+              state.rejectingClaimId = null;
+              state.rejectReasonDraft = "";
+              render();
+            });
+
+            card.appendChild(
+              el("div", { className: "inline-drawer" }, [
+                el("div", { className: "toggle-title", text: "Reject Claim" }),
+                reasonIn,
+                el("div", { className: "btn-row" }, [confirmRejectBtn, cancelRejectBtn]),
+              ]),
+            );
+          }
+
+          grid.appendChild(card);
+        }
+        section.appendChild(grid);
+      }
+
+      // Collapsible Recently Reviewed history
+      if (reviewedClaims.length > 0) {
+        section.appendChild(el("hr", { className: "divider" }));
+        const toggleHistBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+          iconEl("history", "icon-sm"),
+          (state.claimsShowHistory ? "Hide " : "Show ") +
+            "Recently Reviewed Claims (" +
+            String(reviewedClaims.length) +
+            ")",
+        ]);
+        toggleHistBtn.addEventListener("click", function () {
+          state.claimsShowHistory = !state.claimsShowHistory;
+          render();
+        });
+        section.appendChild(toggleHistBtn);
+
+        if (state.claimsShowHistory) {
+          const histGrid = el("div", { className: "claim-grid" });
+          for (let i = 0; i < reviewedClaims.length; i += 1) {
+            const c = reviewedClaims[i];
+            const statusCls =
+              c.status === "approved"
+                ? "pill pill-positive"
+                : c.status === "rejected"
+                  ? "pill pill-danger"
+                  : "pill pill-neutral";
+            const cardCls =
+              c.status === "approved"
+                ? "claim-card claim-card-approved"
+                : c.status === "rejected"
+                  ? "claim-card claim-card-rejected"
+                  : "claim-card claim-card-withdrawn";
+            const histCard = el("article", { className: cardCls }, [
+              el("div", { className: "merchant-head" }, [
+                el("h4", { className: "merchant-name", text: c.requested_shop_name || "Shop Claim" }),
+                el("span", { className: statusCls, text: c.status.charAt(0).toUpperCase() + c.status.slice(1) }),
+              ]),
+              el("div", { className: "merchant-meta" }, [
+                el("span", { className: "pill pill-neutral mono", text: shortHex(c.claimant_pubkey, 8, 6) }),
+                c.osm_node_id
+                  ? el("span", { className: "pill pill-neutral mono", text: "OSM #" + String(c.osm_node_id) })
+                  : el("span", { className: "pill pill-neutral", text: "New Shop" }),
+              ]),
+              c.review_reason
+                ? el("div", { className: "merchant-detail-line", text: "Reason: " + c.review_reason })
+                : null,
+              el("div", {
+                className: "field-hint",
+                text:
+                  "Updated " +
+                  formatUnixTime(c.updated_at_unix) +
+                  (c.reviewed_by_pubkey ? " \u00B7 Steward " + shortHex(c.reviewed_by_pubkey, 6, 4) : ""),
+              }),
+            ]);
+            histGrid.appendChild(histCard);
+          }
+          section.appendChild(el("div", { className: "stack-md" }, histGrid));
+        }
+      }
+
+      return section;
+    }
+
     function renderMerchantsTab(perms) {
       const wrap = el("div", { className: "stack-lg" });
 
@@ -1996,10 +3891,16 @@
           el("div", { className: "banner banner-info" }, [
             iconEl("shield", "icon-sm"),
             el("span", {
-              text: "Read-only view. Only Owner or Board Admin roles can add, edit, link, or remove merchant pins.",
+              text: "Read-only view. Only Owner or Board Admin roles can review claims, create shop invites, or edit merchant pins.",
             }),
           ]),
         );
+      }
+
+      // Sub-section A: Merchant Verification Queue (Owner / BoardAdmin)
+      const queueSection = renderVerificationQueueSection(perms);
+      if (queueSection) {
+        wrap.appendChild(queueSection);
       }
 
       const query = state.merchantSearch.trim().toLowerCase();
@@ -2075,6 +3976,15 @@
 
       const toolbarRight = [searchInput];
       if (perms.canWriteMerchants) {
+        const newShopInviteBtn = el("button", { type: "button", className: "btn btn-espresso" }, [
+          iconEl("qr-code", "icon-sm icon-on-dark"),
+          "Create New Shop Invite",
+        ]);
+        newShopInviteBtn.addEventListener("click", function () {
+          openShopInviteModal(null);
+        });
+        toolbarRight.push(newShopInviteBtn);
+
         const addBtn = el("button", { type: "button", className: "btn btn-primary" }, [
           iconEl("plus", "icon-sm"),
           "Add Verified Storefront Pin",
@@ -2329,16 +4239,24 @@
             } else if (perms.canWriteMerchants && m.osm_node_id) {
               const isLinking = state.linkingOsmId === m.osm_node_id;
               if (!isLinking) {
+                const shopInviteBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, [
+                  iconEl("qr-code", "icon-sm"),
+                  "Create Shop Invite",
+                ]);
+                shopInviteBtn.addEventListener("click", function () {
+                  openShopInviteModal(m);
+                });
+
                 const linkBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
                   iconEl("link", "icon-sm"),
-                  "Link to Kijiji Merchant",
+                  "Link to Existing Member",
                 ]);
                 linkBtn.addEventListener("click", function () {
                   state.linkingOsmId = m.osm_node_id;
                   state.linkingPubkey = verifiedMembers.length > 0 ? verifiedMembers[0].pubkey : "";
                   render();
                 });
-                card.appendChild(el("div", { className: "btn-row" }, [linkBtn]));
+                card.appendChild(el("div", { className: "btn-row" }, [shopInviteBtn, linkBtn]));
               } else {
                 const drawer = el("div", { className: "inline-drawer" });
                 drawer.appendChild(
@@ -2727,16 +4645,16 @@
             );
           }
 
-          // Inline Ban/Unban Row
+          // Inline Ban/Unban Row (NB-R2-03: maxlength 32 matching server 1..=32 reason code)
           if (state.banningPubkey === m.pubkey) {
             const targetBanned = !m.is_banned;
             const reasonInput = el("input", {
               className: "input",
               type: "text",
-              maxlength: "160",
+              maxlength: "32",
               placeholder: targetBanned
-                ? "Reason for banning member (recorded in audit log)"
-                : "Reason for unbanning member (recorded in audit log)",
+                ? "Short reason code (max 32 chars, e.g. spam_abuse)"
+                : "Short reason code (max 32 chars, e.g. appeal_approved)",
               value: state.banReasonDraft,
             });
             reasonInput.addEventListener("input", function () {
@@ -3174,11 +5092,1298 @@
       return card;
     }
 
+    // ==================== TAB 5: CLASSROOM (ADR-0006 §13) ====================
+
+    function canDirectNip07ClassroomSign() {
+      const authMeta = api.getAuthMeta();
+      const method = (state.me && state.me.auth_method) || authMeta.authMethod;
+      return method === "nip07" && api.hasNip07Extension();
+    }
+
+    async function publishOrQueueClassroomDraft(builtDraft, kindLabel) {
+      if (state.classroomPublishing) return false;
+      state.classroomPublishing = true;
+      render();
+      try {
+        if (canDirectNip07ClassroomSign()) {
+          const signed = await api.signNostrEventNip07(builtDraft.event);
+          await api.publishClassroomEvent(signed);
+          showToast(kindLabel + " signed with NIP-07 and published!", "positive");
+          await loadClassroom(false);
+          return true;
+        }
+        await api.createClassroomSignRequest({
+          kind: builtDraft.event.kind,
+          tags: builtDraft.event.tags,
+          content: builtDraft.event.content,
+          summary_label: builtDraft.summary_label,
+        });
+        showToast("Sent to your Kijiji phone for signature (Workshop \u2192 Admin Dashboard Login)", "positive");
+        await loadClassroom(false);
+        return true;
+      } catch (err) {
+        showToast(err ? err.message : "Could not publish " + kindLabel.toLowerCase(), "danger");
+        return false;
+      } finally {
+        state.classroomPublishing = false;
+        render();
+      }
+    }
+
+    async function cancelPendingSignReq(reqId) {
+      try {
+        await api.cancelClassroomSignRequest(reqId);
+        showToast("Cancelled pending signature request", "positive");
+        await loadClassroom(false);
+        render();
+      } catch (err) {
+        showToast(err ? err.message : "Could not cancel signature request", "danger");
+      }
+    }
+
+    function renderPendingSignBanner() {
+      if (state.pendingSignRequests.length === 0) return null;
+
+      const box = el("section", { className: "pending-sign-card", role: "status" });
+      const refreshBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+        iconEl("refresh", "icon-sm"),
+        "Check Now",
+      ]);
+      refreshBtn.addEventListener("click", function () {
+        loadClassroom(false).then(render);
+      });
+
+      box.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [
+              iconEl("phone"),
+              "Waiting for signature on your Kijiji phone (" + String(state.pendingSignRequests.length) + ")",
+            ]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Open Workshop \u2192 Admin Dashboard Login on your Kijiji phone to review and sign with your own key. Auto-checking every 3 seconds\u2026",
+            }),
+          ]),
+          refreshBtn,
+        ]),
+      );
+
+      for (let i = 0; i < state.pendingSignRequests.length; i += 1) {
+        const req = state.pendingSignRequests[i];
+        const kindLabel = req.kind === 30004 ? "Course (30004)" : "Lesson (30023)";
+        const cancelBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+          iconEl("close", "icon-sm icon-danger"),
+          "Cancel",
+        ]);
+        cancelBtn.addEventListener("click", function () {
+          cancelPendingSignReq(req.req_id);
+        });
+
+        box.appendChild(
+          el("div", { className: "pending-sign-item" }, [
+            el("div", null, [
+              el("div", { className: "merchant-meta" }, [
+                el("span", { className: "pill pill-gold", text: kindLabel }),
+                el("strong", { text: req.summary_label || req.d_slug }),
+                el("span", { className: "pill pill-neutral mono", text: req.d_slug }),
+              ]),
+              el("div", {
+                className: "field-hint mono",
+                "data-sign-expires": String(req.expires_at_unix),
+                text: "Expires in " + formatCountdownSeconds(req.expires_at_unix),
+              }),
+            ]),
+            cancelBtn,
+          ]),
+        );
+      }
+
+      return box;
+    }
+
+    function loadCourseIntoEditor(course) {
+      state.courseDraft = {
+        editingSlug: course.d_slug,
+        title: course.title,
+        slug: course.d_slug,
+        slugTouched: true,
+        description: course.description,
+        allowedRoles: new Set(course.allowed_roles.length > 0 ? course.allowed_roles : ["neighbor"]),
+        lessonRefs: course.lesson_refs.slice(),
+      };
+      state.classroomSubTab = "courses";
+      render();
+    }
+
+    function loadLessonIntoEditor(lesson) {
+      let attachQuiz = false;
+      let passThresholdPct = 80;
+      let questions = [makeBlankQuizQuestion(1)];
+      if (lesson.quiz_json) {
+        try {
+          const parsed = JSON.parse(lesson.quiz_json);
+          if (parsed && Array.isArray(parsed.questions) && parsed.questions.length > 0) {
+            attachQuiz = true;
+            passThresholdPct = Number(parsed.pass_threshold_pct) || 80;
+            questions = parsed.questions.map((q, idx) => ({
+              id: String(q.id || "q" + String(idx + 1)),
+              prompt_plain_text: String(q.prompt_plain_text || ""),
+              choices: Array.isArray(q.choices)
+                ? q.choices.map((c, cIdx) => ({
+                    id: String(c.id || String.fromCharCode(97 + cIdx)),
+                    text_plain_text: String(c.text_plain_text || ""),
+                  }))
+                : [
+                    { id: "a", text_plain_text: "" },
+                    { id: "b", text_plain_text: "" },
+                  ],
+              correct_choice_id: String(q.correct_choice_id || "a"),
+              explanation_plain_text: String(q.explanation_plain_text || ""),
+            }));
+          }
+        } catch {
+          // Keep clean blank quiz if existing JSON cannot be parsed
+        }
+      }
+      state.lessonDraft = {
+        editingSlug: lesson.d_slug,
+        title: lesson.title,
+        slug: lesson.d_slug,
+        slugTouched: true,
+        summary: lesson.summary,
+        courseSlug: lesson.course_slug,
+        duration: lesson.duration || "5 min",
+        format: lesson.format || "Reading",
+        content: lesson.content,
+        attachQuiz,
+        passThresholdPct,
+        questions,
+      };
+      state.classroomSubTab = "lessons";
+      render();
+    }
+
+    function renderClassroomCoursesPanel(perms) {
+      const split = el("div", { className: "classroom-split" });
+
+      // Left Panel: Published Courses List
+      const listCard = el("section", { className: "card" });
+      const newCourseBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+        iconEl("plus", "icon-sm"),
+        "New Course",
+      ]);
+      newCourseBtn.addEventListener("click", function () {
+        state.courseDraft = makeBlankCourseDraft();
+        render();
+      });
+
+      listCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [
+              iconEl("graduation-cap"),
+              "Published Courses (" + String(state.classroomCourses.length) + ")",
+            ]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Nostr kind:30004 syllabi with per-course role gating.",
+            }),
+          ]),
+          perms.canWriteClassroom ? newCourseBtn : null,
+        ]),
+      );
+
+      if (state.classroomCourses.length === 0) {
+        listCard.appendChild(
+          el("div", { className: "empty-state" }, [
+            iconEl("graduation-cap", "icon-xl"),
+            el("p", { text: "No published courses yet. Build your first course on the right." }),
+          ]),
+        );
+      } else {
+        const list = el("div", { className: "classroom-list" });
+        for (let i = 0; i < state.classroomCourses.length; i += 1) {
+          const c = state.classroomCourses[i];
+          const isEditing = state.courseDraft.editingSlug === c.d_slug;
+          const card = el("article", { className: isEditing ? "course-card is-editing" : "course-card" });
+
+          const editBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+            iconEl("edit", "icon-sm"),
+            isEditing ? "Editing" : "Edit",
+          ]);
+          editBtn.addEventListener("click", function () {
+            loadCourseIntoEditor(c);
+          });
+
+          card.appendChild(
+            el("div", { className: "merchant-head" }, [
+              el("div", null, [
+                el("h4", { className: "merchant-name", text: c.title }),
+                el("div", { className: "field-hint mono", text: "d:" + c.d_slug }),
+              ]),
+              perms.canWriteClassroom ? editBtn : null,
+            ]),
+          );
+
+          if (c.description) {
+            card.appendChild(el("div", { className: "merchant-detail-line", text: c.description }));
+          }
+
+          const roleChips = c.allowed_roles.map((r) => {
+            if (r === "tourist") {
+              return el("span", { className: "pill pill-gold" }, [
+                iconEl("tourist", "icon-sm"),
+                "Tourist \u00B7 Visitors Welcome",
+              ]);
+            }
+            return el("span", { className: roleBadgeClass(r), text: roleLabel(r) });
+          });
+          card.appendChild(el("div", { className: "merchant-meta" }, roleChips));
+
+          card.appendChild(
+            el("div", {
+              className: "field-hint",
+              text:
+                String(c.lesson_refs.length) +
+                " lesson(s) attached \u00B7 Updated " +
+                formatUnixTime(c.created_at),
+            }),
+          );
+          list.appendChild(card);
+        }
+        listCard.appendChild(list);
+      }
+
+      // Right Panel: Course Builder Form
+      const editorCard = el("section", { className: "card" });
+      const d = state.courseDraft;
+      const isDirectNip07 = canDirectNip07ClassroomSign();
+
+      editorCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [
+              iconEl("edit"),
+              d.editingSlug ? "Edit Course (" + d.editingSlug + ")" : "Course Builder (kind:30004)",
+            ]),
+            el("p", {
+              className: "card-subtitle",
+              text: d.editingSlug
+                ? "Publishing with the same slug cleanly replaces this course across the community relay."
+                : "Create a community course, select who can access it, and attach ordered lessons.",
+            }),
+          ]),
+          d.editingSlug
+            ? el("span", { className: "pill pill-bitcoin", text: "Replaceable Update" })
+            : el("span", { className: "pill pill-neutral", text: "New Course" }),
+        ]),
+      );
+
+      const form = el("form", { className: "form-stack" });
+
+      const htmlWarnSlot = el("div", { id: "course-html-warn-slot" });
+      function refreshCourseHtmlWarning() {
+        const tCheck = detectRawHtmlOrScript(d.title);
+        const dCheck = detectRawHtmlOrScript(d.description);
+        const msg = !tCheck.ok ? tCheck.reason : !dCheck.ok ? dCheck.reason : null;
+        if (msg) {
+          htmlWarnSlot.replaceChildren(
+            el("div", { className: "banner banner-danger", role: "alert" }, [
+              iconEl("warning", "icon-sm icon-danger"),
+              el("span", { text: msg }),
+            ]),
+          );
+        } else {
+          htmlWarnSlot.replaceChildren();
+        }
+      }
+
+      const titleInput = el("input", {
+        id: "course-title-input",
+        className: "input",
+        type: "text",
+        maxlength: "128",
+        required: true,
+        placeholder: "e.g. Community Tour & Local Bitcoin Basics",
+        value: d.title,
+      });
+      const slugInput = el("input", {
+        id: "course-slug-input",
+        className: "input input-mono",
+        type: "text",
+        maxlength: "128",
+        required: true,
+        readonly: Boolean(d.editingSlug),
+        placeholder: "e.g. community-tour-basics",
+        value: d.slug,
+      });
+
+      titleInput.addEventListener("input", function () {
+        d.title = titleInput.value;
+        if (!d.editingSlug && !d.slugTouched) {
+          d.slug = slugifyClassroomId(d.title);
+          slugInput.value = d.slug;
+        }
+        refreshCourseHtmlWarning();
+      });
+      slugInput.addEventListener("input", function () {
+        d.slugTouched = true;
+        d.slug = slugInput.value.trim().toLowerCase();
+      });
+
+      const descInput = el("textarea", {
+        id: "course-desc-input",
+        className: "textarea",
+        rows: "3",
+        placeholder: "Plain-text summary of what learners will cover (no raw HTML).",
+        value: d.description,
+      });
+      descInput.value = d.description;
+      descInput.addEventListener("input", function () {
+        d.description = descInput.value;
+        refreshCourseHtmlWarning();
+      });
+
+      form.appendChild(
+        el("div", { className: "form-grid-2" }, [
+          el("div", { className: "field" }, [el("label", { for: "course-title-input", text: "Course Title" }), titleInput]),
+          el("div", { className: "field" }, [
+            el("label", { for: "course-slug-input", text: "URL-Safe Slug (d tag)" }),
+            slugInput,
+          ]),
+        ]),
+      );
+      form.appendChild(
+        el("div", { className: "field" }, [
+          el("label", { for: "course-desc-input", text: "Course Description (Plain Text)" }),
+          descInput,
+        ]),
+      );
+      form.appendChild(htmlWarnSlot);
+      refreshCourseHtmlWarning();
+
+      // Per-Course Role Checkboxes (Tourist highlighted in warm Sun Gold!)
+      const rolesSection = el("div", { className: "field" }, [
+        el("label", { text: "Who Can Access This Course? (Select at least 1 role)" }),
+      ]);
+
+      const touristDef = CLASSROOM_ROLES[0];
+      const touristCb = el("input", {
+        type: "checkbox",
+        checked: d.allowedRoles.has(touristDef.id),
+      });
+      touristCb.addEventListener("change", function () {
+        if (touristCb.checked) {
+          d.allowedRoles.add(touristDef.id);
+        } else {
+          d.allowedRoles.delete(touristDef.id);
+        }
+      });
+      rolesSection.appendChild(
+        el("label", { className: "role-check-tourist" }, [
+          touristCb,
+          iconEl("tourist", "icon-sm"),
+          el("span", { text: touristDef.label }),
+        ]),
+      );
+
+      const otherRolesGrid = el("div", { className: "role-checkbox-grid" });
+      for (let i = 1; i < CLASSROOM_ROLES.length; i += 1) {
+        const rd = CLASSROOM_ROLES[i];
+        const cb = el("input", {
+          type: "checkbox",
+          checked: d.allowedRoles.has(rd.id),
+        });
+        cb.addEventListener("change", function () {
+          if (cb.checked) {
+            d.allowedRoles.add(rd.id);
+          } else {
+            d.allowedRoles.delete(rd.id);
+          }
+        });
+        otherRolesGrid.appendChild(el("label", { className: "role-check-item" }, [cb, rd.label]));
+      }
+      rolesSection.appendChild(otherRolesGrid);
+      form.appendChild(rolesSection);
+
+      // Ordered Lesson Picker (kind:30023 references)
+      const pickerField = el("div", { className: "field" }, [
+        el("label", { text: "Ordered Lessons (attaches [\"a\", \"30023:<author>:<slug>\"] tags)" }),
+      ]);
+
+      if (state.classroomLessons.length === 0) {
+        pickerField.appendChild(
+          el("div", {
+            className: "field-hint",
+            text: "Publish lessons in the Lessons sub-tab first, then attach and order them here.",
+          }),
+        );
+      } else {
+        const lessonByRef = new Map();
+        const allRefs = [];
+        for (let i = 0; i < state.classroomLessons.length; i += 1) {
+          const l = state.classroomLessons[i];
+          if (!HEX64_RE.test(l.author_pubkey) || !isValidClassroomSlug(l.d_slug)) continue;
+          const ref = "30023:" + l.author_pubkey + ":" + l.d_slug;
+          lessonByRef.set(ref, l);
+          allRefs.push(ref);
+        }
+
+        // Render selected lessons first in order, then unselected lessons
+        const orderedDisplayRefs = [];
+        const selectedSet = new Set(d.lessonRefs);
+        for (let i = 0; i < d.lessonRefs.length; i += 1) {
+          orderedDisplayRefs.push(d.lessonRefs[i]);
+        }
+        for (let i = 0; i < allRefs.length; i += 1) {
+          if (!selectedSet.has(allRefs[i])) orderedDisplayRefs.push(allRefs[i]);
+        }
+
+        const pickerList = el("div", { className: "lesson-picker-list" });
+        for (let i = 0; i < orderedDisplayRefs.length; i += 1) {
+          const ref = orderedDisplayRefs[i];
+          const lessonObj = lessonByRef.get(ref);
+          const selIdx = d.lessonRefs.indexOf(ref);
+          const isSelected = selIdx !== -1;
+
+          const cb = el("input", { type: "checkbox", checked: isSelected });
+          cb.addEventListener("change", function () {
+            if (cb.checked) {
+              if (!d.lessonRefs.includes(ref)) d.lessonRefs.push(ref);
+            } else {
+              d.lessonRefs = d.lessonRefs.filter((r) => r !== ref);
+            }
+            render();
+          });
+
+          const left = el("label", { className: "lesson-picker-left" }, [
+            cb,
+            isSelected ? el("span", { className: "lesson-order-badge", text: String(selIdx + 1) }) : null,
+            el("div", null, [
+              el("div", {
+                className: "toggle-title",
+                text: lessonObj ? lessonObj.title : ref,
+              }),
+              el("div", {
+                className: "field-hint mono",
+                text: lessonObj ? lessonObj.d_slug + (lessonObj.duration ? " \u00B7 " + lessonObj.duration : "") : ref,
+              }),
+            ]),
+          ]);
+
+          const rowChildren = [left];
+          if (isSelected) {
+            const upBtn = el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn-ghost btn-sm",
+                disabled: selIdx === 0,
+                "aria-label": "Move lesson up",
+              },
+              iconEl("arrow-up", "icon-sm"),
+            );
+            upBtn.addEventListener("click", function () {
+              if (selIdx <= 0) return;
+              const tmp = d.lessonRefs[selIdx - 1];
+              d.lessonRefs[selIdx - 1] = d.lessonRefs[selIdx];
+              d.lessonRefs[selIdx] = tmp;
+              render();
+            });
+
+            const downBtn = el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn-ghost btn-sm",
+                disabled: selIdx >= d.lessonRefs.length - 1,
+                "aria-label": "Move lesson down",
+              },
+              iconEl("arrow-down", "icon-sm"),
+            );
+            downBtn.addEventListener("click", function () {
+              if (selIdx >= d.lessonRefs.length - 1) return;
+              const tmp = d.lessonRefs[selIdx + 1];
+              d.lessonRefs[selIdx + 1] = d.lessonRefs[selIdx];
+              d.lessonRefs[selIdx] = tmp;
+              render();
+            });
+            rowChildren.push(el("div", { className: "btn-row" }, [upBtn, downBtn]));
+          }
+
+          pickerList.appendChild(
+            el("div", { className: isSelected ? "lesson-picker-row is-selected" : "lesson-picker-row" }, rowChildren),
+          );
+        }
+        pickerField.appendChild(pickerList);
+      }
+      form.appendChild(pickerField);
+
+      // Dual Zero-Custody Publish Action
+      const submitBtn = el(
+        "button",
+        {
+          type: "submit",
+          className: isDirectNip07 ? "btn btn-primary" : "btn btn-espresso",
+          disabled: !perms.canWriteClassroom || state.classroomPublishing,
+        },
+        [
+          iconEl(isDirectNip07 ? "key" : "send", isDirectNip07 ? "icon-sm" : "icon-sm icon-on-dark"),
+          state.classroomPublishing
+            ? "Publishing\u2026"
+            : isDirectNip07
+              ? "Sign & Publish Course (NIP-07)"
+              : "Send to Kijiji Phone to Sign & Publish",
+        ],
+      );
+
+      const resetBtn = el("button", { type: "button", className: "btn btn-ghost", text: "Reset Form" });
+      resetBtn.addEventListener("click", function () {
+        state.courseDraft = makeBlankCourseDraft();
+        render();
+      });
+
+      form.addEventListener("submit", async function (evt) {
+        evt.preventDefault();
+        if (!perms.canWriteClassroom || state.classroomPublishing) return;
+        let built;
+        try {
+          built = buildCourseEventDraft({
+            slug: d.slug,
+            title: d.title,
+            description: d.description,
+            allowedRoles: d.allowedRoles,
+            educatorPubkey: state.me ? state.me.pubkey : "",
+            lessonRefs: d.lessonRefs,
+          });
+        } catch (err) {
+          showToast(err ? err.message : "Invalid course fields", "danger");
+          return;
+        }
+        const ok = await publishOrQueueClassroomDraft(built, "Course");
+        if (ok && canDirectNip07ClassroomSign()) {
+          state.courseDraft = makeBlankCourseDraft();
+          render();
+        }
+      });
+
+      form.appendChild(
+        el("div", { className: "field-hint" }, [
+          isDirectNip07
+            ? "Zero server custody: your NIP-07 browser extension signs this kind:30004 course with your own key."
+            : "Zero server custody: your Kijiji phone (Workshop \u2192 Admin Dashboard Login) signs this kind:30004 course with your device key.",
+        ]),
+      );
+      form.appendChild(el("div", { className: "btn-row" }, [submitBtn, resetBtn]));
+      editorCard.appendChild(form);
+
+      split.appendChild(listCard);
+      split.appendChild(editorCard);
+      return split;
+    }
+
+    function renderClassroomLessonsPanel(perms) {
+      const split = el("div", { className: "classroom-split" });
+
+      // Left Panel: Published Lessons List
+      const listCard = el("section", { className: "card" });
+      const newLessonBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+        iconEl("plus", "icon-sm"),
+        "New Lesson",
+      ]);
+      newLessonBtn.addEventListener("click", function () {
+        state.lessonDraft = makeBlankLessonDraft();
+        render();
+      });
+
+      listCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [
+              iconEl("book"),
+              "Published Lessons (" + String(state.classroomLessons.length) + ")",
+            ]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Nostr kind:30023 Markdown lessons with optional QuizSchemaV1 checks.",
+            }),
+          ]),
+          perms.canWriteClassroom ? newLessonBtn : null,
+        ]),
+      );
+
+      if (state.classroomLessons.length === 0) {
+        listCard.appendChild(
+          el("div", { className: "empty-state" }, [
+            iconEl("book", "icon-xl"),
+            el("p", { text: "No published lessons yet. Write your first lesson on the right." }),
+          ]),
+        );
+      } else {
+        const list = el("div", { className: "classroom-list" });
+        for (let i = 0; i < state.classroomLessons.length; i += 1) {
+          const l = state.classroomLessons[i];
+          const isEditing = state.lessonDraft.editingSlug === l.d_slug;
+          const card = el("article", { className: isEditing ? "lesson-card is-editing" : "lesson-card" });
+
+          const editBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+            iconEl("edit", "icon-sm"),
+            isEditing ? "Editing" : "Edit",
+          ]);
+          editBtn.addEventListener("click", function () {
+            loadLessonIntoEditor(l);
+          });
+
+          card.appendChild(
+            el("div", { className: "merchant-head" }, [
+              el("div", null, [
+                el("h4", { className: "merchant-name", text: l.title }),
+                el("div", { className: "field-hint mono", text: "d:" + l.d_slug }),
+              ]),
+              perms.canWriteClassroom ? editBtn : null,
+            ]),
+          );
+
+          if (l.summary) {
+            card.appendChild(el("div", { className: "merchant-detail-line", text: l.summary }));
+          }
+
+          const pills = [];
+          if (l.format) pills.push(el("span", { className: "pill pill-neutral", text: l.format }));
+          if (l.duration) {
+            pills.push(el("span", { className: "pill pill-neutral" }, [iconEl("clock", "icon-sm"), l.duration]));
+          }
+          if (l.course_slug) {
+            pills.push(el("span", { className: "pill pill-neutral mono", text: "course:" + l.course_slug }));
+          }
+          if (l.has_quiz) {
+            pills.push(el("span", { className: "pill pill-gold" }, [iconEl("quiz", "icon-sm"), "Quiz Attached"]));
+          }
+          card.appendChild(el("div", { className: "merchant-meta" }, pills));
+          card.appendChild(el("div", { className: "field-hint", text: "Updated " + formatUnixTime(l.created_at) }));
+          list.appendChild(card);
+        }
+        listCard.appendChild(list);
+      }
+
+      // Right Panel: Lesson Editor + Live Safe Markdown Preview + QuizSchemaV1 Builder
+      const editorCard = el("section", { className: "card" });
+      const d = state.lessonDraft;
+      const isDirectNip07 = canDirectNip07ClassroomSign();
+
+      editorCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [
+              iconEl("file"),
+              d.editingSlug ? "Edit Lesson (" + d.editingSlug + ")" : "Lesson Editor (kind:30023)",
+            ]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Safe plain Markdown preview (zero HTML) with optional offline self-check quiz.",
+            }),
+          ]),
+          d.editingSlug
+            ? el("span", { className: "pill pill-bitcoin", text: "Replaceable Update" })
+            : el("span", { className: "pill pill-neutral", text: "New Lesson" }),
+        ]),
+      );
+
+      const form = el("form", { className: "form-stack" });
+
+      const htmlWarnSlot = el("div", { id: "lesson-html-warn-slot" });
+      function collectLessonHtmlWarning() {
+        const checks = [d.title, d.summary, d.duration, d.format, d.content];
+        if (d.attachQuiz) {
+          for (let i = 0; i < d.questions.length; i += 1) {
+            const q = d.questions[i];
+            checks.push(q.prompt_plain_text, q.explanation_plain_text);
+            for (let j = 0; j < q.choices.length; j += 1) {
+              checks.push(q.choices[j].text_plain_text);
+            }
+          }
+        }
+        for (let i = 0; i < checks.length; i += 1) {
+          const res = detectRawHtmlOrScript(checks[i]);
+          if (!res.ok) return res.reason;
+        }
+        return null;
+      }
+
+      let publishBtnRef = null;
+      function refreshLessonHtmlWarning() {
+        const msg = collectLessonHtmlWarning();
+        if (msg) {
+          htmlWarnSlot.replaceChildren(
+            el("div", { className: "banner banner-danger", role: "alert" }, [
+              iconEl("warning", "icon-sm icon-danger"),
+              el("span", { text: msg }),
+            ]),
+          );
+        } else {
+          htmlWarnSlot.replaceChildren();
+        }
+        if (publishBtnRef) {
+          publishBtnRef.disabled = !perms.canWriteClassroom || state.classroomPublishing || Boolean(msg);
+        }
+      }
+
+      const titleIn = el("input", {
+        id: "lesson-title-input",
+        className: "input",
+        type: "text",
+        maxlength: "128",
+        required: true,
+        placeholder: "e.g. Protecting Your 12-Word Backup",
+        value: d.title,
+      });
+      const slugIn = el("input", {
+        id: "lesson-slug-input",
+        className: "input input-mono",
+        type: "text",
+        maxlength: "128",
+        required: true,
+        readonly: Boolean(d.editingSlug),
+        placeholder: "e.g. protecting-12-word-backup",
+        value: d.slug,
+      });
+      titleIn.addEventListener("input", function () {
+        d.title = titleIn.value;
+        if (!d.editingSlug && !d.slugTouched) {
+          d.slug = slugifyClassroomId(d.title);
+          slugIn.value = d.slug;
+        }
+        refreshLessonHtmlWarning();
+      });
+      slugIn.addEventListener("input", function () {
+        d.slugTouched = true;
+        d.slug = slugIn.value.trim().toLowerCase();
+      });
+
+      const summaryIn = el("input", {
+        id: "lesson-summary-input",
+        className: "input",
+        type: "text",
+        maxlength: "240",
+        placeholder: "Short plain-text summary shown in lesson cards",
+        value: d.summary,
+      });
+      summaryIn.addEventListener("input", function () {
+        d.summary = summaryIn.value;
+        refreshLessonHtmlWarning();
+      });
+
+      const durationIn = el("input", {
+        id: "lesson-duration-input",
+        className: "input",
+        type: "text",
+        maxlength: "32",
+        placeholder: "e.g. 5 min",
+        value: d.duration,
+      });
+      durationIn.addEventListener("input", function () {
+        d.duration = durationIn.value;
+        refreshLessonHtmlWarning();
+      });
+
+      const formatSel = el("select", { id: "lesson-format-select", className: "select" });
+      let foundFormat = false;
+      for (let i = 0; i < LESSON_FORMATS.length; i += 1) {
+        const fmt = LESSON_FORMATS[i];
+        if (fmt === d.format) foundFormat = true;
+        formatSel.appendChild(el("option", { value: fmt, selected: fmt === d.format, text: fmt }));
+      }
+      if (!foundFormat && d.format) {
+        formatSel.appendChild(el("option", { value: d.format, selected: true, text: d.format }));
+      }
+      formatSel.addEventListener("change", function () {
+        d.format = formatSel.value;
+      });
+
+      const courseSlugIn = el("input", {
+        id: "lesson-course-slug-input",
+        className: "input input-mono",
+        type: "text",
+        maxlength: "128",
+        placeholder: "Optional course slug (e.g. community-tour)",
+        value: d.courseSlug,
+      });
+      courseSlugIn.addEventListener("input", function () {
+        d.courseSlug = courseSlugIn.value.trim().toLowerCase();
+      });
+
+      form.appendChild(
+        el("div", { className: "form-grid-2" }, [
+          el("div", { className: "field" }, [el("label", { for: "lesson-title-input", text: "Lesson Title" }), titleIn]),
+          el("div", { className: "field" }, [el("label", { for: "lesson-slug-input", text: "URL-Safe Slug (d tag)" }), slugIn]),
+        ]),
+      );
+
+      form.appendChild(
+        el("div", { className: "field" }, [el("label", { for: "lesson-summary-input", text: "Summary" }), summaryIn]),
+      );
+
+      const courseFieldChildren = [
+        el("label", { for: "lesson-course-slug-input", text: "Course Tag (Optional)" }),
+        courseSlugIn,
+      ];
+      if (state.classroomCourses.length > 0) {
+        const courseSel = el("select", { className: "select", "aria-label": "Pick existing course slug" });
+        courseSel.appendChild(el("option", { value: "", text: "-- Pick existing course --" }));
+        for (let i = 0; i < state.classroomCourses.length; i += 1) {
+          const c = state.classroomCourses[i];
+          courseSel.appendChild(
+            el("option", {
+              value: c.d_slug,
+              selected: d.courseSlug === c.d_slug,
+              text: c.title + " (" + c.d_slug + ")",
+            }),
+          );
+        }
+        courseSel.addEventListener("change", function () {
+          d.courseSlug = courseSel.value;
+          courseSlugIn.value = courseSel.value;
+        });
+        courseFieldChildren.splice(1, 0, courseSel);
+      }
+
+      form.appendChild(
+        el("div", { className: "form-grid-3" }, [
+          el("div", { className: "field" }, [el("label", { for: "lesson-duration-input", text: "Duration" }), durationIn]),
+          el("div", { className: "field" }, [el("label", { for: "lesson-format-select", text: "Format" }), formatSel]),
+          el("div", { className: "field" }, courseFieldChildren),
+        ]),
+      );
+
+      // Markdown Editor + 100% DOM-Safe Live Preview
+      const previewPane = el("div", { id: "lesson-md-preview", className: "md-preview" });
+      const mdTextarea = el("textarea", {
+        id: "lesson-content-md",
+        className: "textarea textarea-md",
+        rows: "10",
+        required: true,
+        placeholder: "# Heading\n\n## Key Steps\n- Write plain Markdown\n- Raw HTML tags (<...>) are blocked automatically",
+      });
+      mdTextarea.value = d.content;
+      mdTextarea.addEventListener("input", function () {
+        d.content = mdTextarea.value;
+        renderSafeMarkdownPreview(previewPane, d.content);
+        refreshLessonHtmlWarning();
+      });
+      renderSafeMarkdownPreview(previewPane, d.content);
+
+      form.appendChild(
+        el("div", { className: "md-editor-grid" }, [
+          el("div", { className: "field" }, [
+            el("label", { for: "lesson-content-md", text: "Markdown Content (Zero Raw HTML)" }),
+            mdTextarea,
+          ]),
+          el("div", { className: "field" }, [
+            el("label", null, [iconEl("eye", "icon-sm"), " Safe Live Preview (DOM-Only)"]),
+            previewPane,
+          ]),
+        ]),
+      );
+
+      form.appendChild(htmlWarnSlot);
+
+      // Optional Quiz Builder (QuizSchemaV1)
+      const quizToggle = el("input", {
+        id: "lesson-attach-quiz",
+        type: "checkbox",
+        checked: d.attachQuiz,
+      });
+      quizToggle.addEventListener("change", function () {
+        d.attachQuiz = quizToggle.checked;
+        if (d.attachQuiz && d.format === "Reading") {
+          d.format = "Quiz";
+        }
+        if (d.attachQuiz && d.questions.length === 0) {
+          d.questions = [makeBlankQuizQuestion(1)];
+        }
+        render();
+      });
+
+      form.appendChild(
+        el("label", { className: "toggle-row", for: "lesson-attach-quiz" }, [
+          el("div", null, [
+            el("div", { className: "toggle-title" }, [iconEl("quiz", "icon-sm"), " Attach Self-Check Quiz (QuizSchemaV1)"]),
+            el("div", {
+              className: "toggle-desc",
+              text: "Adds a structured offline multiple-choice quiz in the lesson's quiz_json tag.",
+            }),
+          ]),
+          quizToggle,
+        ]),
+      );
+
+      if (d.attachQuiz) {
+        const qb = el("div", { className: "quiz-builder" });
+        const pctInput = el("input", {
+          id: "quiz-pass-threshold",
+          className: "input",
+          type: "number",
+          min: "1",
+          max: "100",
+          value: String(d.passThresholdPct),
+        });
+        pctInput.addEventListener("input", function () {
+          const v = Number.parseInt(pctInput.value, 10);
+          if (Number.isFinite(v)) d.passThresholdPct = Math.min(100, Math.max(1, v));
+        });
+        qb.appendChild(
+          el("div", { className: "form-grid-2" }, [
+            el("div", { className: "field" }, [
+              el("label", { for: "quiz-pass-threshold", text: "Pass Threshold (%)" }),
+              pctInput,
+            ]),
+            el("div", { className: "field" }, [
+              el("label", { text: "Schema Version" }),
+              el("div", { className: "field-hint mono", text: "QuizSchemaV1 (schema_version: \"1\")" }),
+            ]),
+          ]),
+        );
+
+        for (let qIdx = 0; qIdx < d.questions.length; qIdx += 1) {
+          const q = d.questions[qIdx];
+          const qCard = el("div", { className: "quiz-question-card" });
+
+          const qHeaderRight = [];
+          if (d.questions.length > 1) {
+            const rmQBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+              iconEl("trash", "icon-sm icon-danger"),
+              "Remove",
+            ]);
+            rmQBtn.addEventListener("click", function () {
+              d.questions.splice(qIdx, 1);
+              render();
+            });
+            qHeaderRight.push(rmQBtn);
+          }
+
+          qCard.appendChild(
+            el("div", { className: "merchant-head" }, [
+              el("strong", { text: "Question " + String(qIdx + 1) }),
+              ...qHeaderRight,
+            ]),
+          );
+
+          const promptIn = el("input", {
+            className: "input",
+            type: "text",
+            placeholder: "Question prompt (plain text)",
+            value: q.prompt_plain_text,
+          });
+          promptIn.addEventListener("input", function () {
+            q.prompt_plain_text = promptIn.value;
+            refreshLessonHtmlWarning();
+          });
+          qCard.appendChild(promptIn);
+
+          const radioGroupName = "quiz-correct-q-" + String(qIdx);
+          for (let cIdx = 0; cIdx < q.choices.length; cIdx += 1) {
+            const ch = q.choices[cIdx];
+            const radio = el("input", {
+              type: "radio",
+              name: radioGroupName,
+              checked: q.correct_choice_id === ch.id,
+              title: "Mark as correct answer",
+              "aria-label": "Mark choice " + ch.id.toUpperCase() + " as correct",
+            });
+            radio.addEventListener("change", function () {
+              if (radio.checked) {
+                q.correct_choice_id = ch.id;
+              }
+            });
+
+            const chInput = el("input", {
+              className: "input",
+              type: "text",
+              placeholder: "Choice " + ch.id.toUpperCase() + " text (plain text)",
+              value: ch.text_plain_text,
+            });
+            chInput.addEventListener("input", function () {
+              ch.text_plain_text = chInput.value;
+              refreshLessonHtmlWarning();
+            });
+
+            const choiceRowChildren = [
+              radio,
+              el("span", { className: "pill pill-neutral mono", text: ch.id.toUpperCase() }),
+              chInput,
+            ];
+            if (q.choices.length > 2) {
+              const rmChBtn = el(
+                "button",
+                { type: "button", className: "btn btn-ghost btn-sm", "aria-label": "Remove choice" },
+                iconEl("close", "icon-sm"),
+              );
+              rmChBtn.addEventListener("click", function () {
+                const removedId = ch.id;
+                q.choices.splice(cIdx, 1);
+                if (q.correct_choice_id === removedId && q.choices.length > 0) {
+                  q.correct_choice_id = q.choices[0].id;
+                }
+                render();
+              });
+              choiceRowChildren.push(rmChBtn);
+            }
+            qCard.appendChild(el("div", { className: "quiz-choice-row" }, choiceRowChildren));
+          }
+
+          if (q.choices.length < 4) {
+            const addChBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+              iconEl("plus", "icon-sm"),
+              "Add Choice",
+            ]);
+            addChBtn.addEventListener("click", function () {
+              const used = new Set(q.choices.map((x) => x.id));
+              const nextId = ["a", "b", "c", "d"].find((id) => !used.has(id)) || "c" + String(q.choices.length + 1);
+              q.choices.push({ id: nextId, text_plain_text: "" });
+              render();
+            });
+            qCard.appendChild(el("div", { className: "btn-row" }, [addChBtn]));
+          }
+
+          const expIn = el("input", {
+            className: "input",
+            type: "text",
+            placeholder: "Optional explanation shown after answering (plain text)",
+            value: q.explanation_plain_text || "",
+          });
+          expIn.addEventListener("input", function () {
+            q.explanation_plain_text = expIn.value;
+            refreshLessonHtmlWarning();
+          });
+          qCard.appendChild(expIn);
+
+          qb.appendChild(qCard);
+        }
+
+        const addQBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          iconEl("plus", "icon-sm"),
+          "Add Question",
+        ]);
+        addQBtn.addEventListener("click", function () {
+          d.questions.push(makeBlankQuizQuestion(d.questions.length + 1));
+          render();
+        });
+        qb.appendChild(el("div", { className: "btn-row" }, [addQBtn]));
+        form.appendChild(qb);
+      }
+
+      const publishBtn = el(
+        "button",
+        {
+          type: "submit",
+          className: isDirectNip07 ? "btn btn-primary" : "btn btn-espresso",
+          disabled: !perms.canWriteClassroom || state.classroomPublishing,
+        },
+        [
+          iconEl(isDirectNip07 ? "key" : "send", isDirectNip07 ? "icon-sm" : "icon-sm icon-on-dark"),
+          state.classroomPublishing
+            ? "Publishing\u2026"
+            : isDirectNip07
+              ? "Sign & Publish Lesson (NIP-07)"
+              : "Send to Kijiji Phone to Sign & Publish",
+        ],
+      );
+      publishBtnRef = publishBtn;
+      refreshLessonHtmlWarning();
+
+      const resetBtn = el("button", { type: "button", className: "btn btn-ghost", text: "Reset Form" });
+      resetBtn.addEventListener("click", function () {
+        state.lessonDraft = makeBlankLessonDraft();
+        render();
+      });
+
+      form.addEventListener("submit", async function (evt) {
+        evt.preventDefault();
+        if (!perms.canWriteClassroom || state.classroomPublishing) return;
+        let built;
+        try {
+          built = buildLessonEventDraft({
+            slug: d.slug,
+            title: d.title,
+            summary: d.summary,
+            courseSlug: d.courseSlug,
+            duration: d.duration,
+            format: d.format,
+            content: d.content,
+            attachQuiz: d.attachQuiz,
+            passThresholdPct: d.passThresholdPct,
+            questions: d.questions,
+          });
+        } catch (err) {
+          showToast(err ? err.message : "Invalid lesson fields", "danger");
+          return;
+        }
+        const ok = await publishOrQueueClassroomDraft(built, "Lesson");
+        if (ok && canDirectNip07ClassroomSign()) {
+          state.lessonDraft = makeBlankLessonDraft();
+          render();
+        }
+      });
+
+      form.appendChild(el("div", { className: "btn-row" }, [publishBtn, resetBtn]));
+      editorCard.appendChild(form);
+
+      split.appendChild(listCard);
+      split.appendChild(editorCard);
+      return split;
+    }
+
+    function renderClassroomPendingPanel() {
+      const card = el("section", { className: "card" });
+      const refreshBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+        iconEl("refresh", "icon-sm"),
+        "Refresh Queue",
+      ]);
+      refreshBtn.addEventListener("click", function () {
+        loadClassroom(false).then(render);
+      });
+
+      card.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [
+              iconEl("phone"),
+              "Pending Phone Signatures (" + String(state.pendingSignRequests.length) + ")",
+            ]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Unsigned drafts queued strictly for your pubkey. Open Kijiji App \u2192 Workshop \u2192 Admin Dashboard Login to approve and sign on your phone.",
+            }),
+          ]),
+          refreshBtn,
+        ]),
+      );
+
+      if (state.pendingSignRequests.length === 0) {
+        card.appendChild(
+          el("div", { className: "empty-state" }, [
+            iconEl("check-circle", "icon-xl icon-positive"),
+            el("p", { text: "No pending drafts awaiting phone signature." }),
+          ]),
+        );
+        return card;
+      }
+
+      const list = el("div", { className: "stack-md" });
+      for (let i = 0; i < state.pendingSignRequests.length; i += 1) {
+        const req = state.pendingSignRequests[i];
+        const kindLabel = req.kind === 30004 ? "Course (kind:30004)" : "Lesson (kind:30023)";
+        const cancelBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+          iconEl("trash", "icon-sm icon-danger"),
+          "Cancel Draft",
+        ]);
+        cancelBtn.addEventListener("click", function () {
+          cancelPendingSignReq(req.req_id);
+        });
+
+        list.appendChild(
+          el("div", { className: "pending-sign-item" }, [
+            el("div", null, [
+              el("div", { className: "merchant-meta" }, [
+                el("span", { className: "pill pill-gold", text: kindLabel }),
+                el("strong", { text: req.summary_label || req.d_slug }),
+                el("span", { className: "pill pill-neutral mono", text: "d:" + req.d_slug }),
+              ]),
+              el("div", {
+                className: "field-hint mono",
+                text: "Request " + shortHex(req.req_id, 10, 6) + " \u00B7 Created " + formatUnixTime(req.created_at_unix),
+              }),
+              el("div", {
+                className: "field-hint mono",
+                "data-sign-expires": String(req.expires_at_unix),
+                text: "Expires in " + formatCountdownSeconds(req.expires_at_unix),
+              }),
+            ]),
+            cancelBtn,
+          ]),
+        );
+      }
+      card.appendChild(list);
+      return card;
+    }
+
+    function renderClassroomTab(perms) {
+      const wrap = el("div", { className: "stack-lg" });
+
+      // Live Pending Phone Signatures Banner slot (auto-updated every 3 s)
+      const pendingSlot = el("div", { id: "classroom-pending-banner-slot" });
+      const pendingBanner = renderPendingSignBanner();
+      if (pendingBanner) {
+        pendingSlot.appendChild(pendingBanner);
+      }
+      wrap.appendChild(pendingSlot);
+
+      // Sub-tab Toolbar
+      const subPills = el("div", { className: "pill-group", role: "tablist", "aria-label": "Classroom sections" });
+      const subTabs = [
+        {
+          id: "courses",
+          icon: "graduation-cap",
+          label: "Courses (" + String(state.classroomCourses.length) + ")",
+        },
+        {
+          id: "lessons",
+          icon: "book",
+          label: "Lessons (" + String(state.classroomLessons.length) + ")",
+        },
+        {
+          id: "pending",
+          icon: "phone",
+          label: "Pending Phone Signatures (" + String(state.pendingSignRequests.length) + ")",
+        },
+      ];
+      for (let i = 0; i < subTabs.length; i += 1) {
+        const st = subTabs[i];
+        const btn = el(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            "aria-selected": state.classroomSubTab === st.id ? "true" : "false",
+            className: state.classroomSubTab === st.id ? "filter-pill is-active" : "filter-pill",
+          },
+          [iconEl(st.icon, "icon-sm"), st.label],
+        );
+        btn.addEventListener("click", function () {
+          state.classroomSubTab = st.id;
+          render();
+        });
+        subPills.appendChild(btn);
+      }
+
+      const refreshBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+        iconEl("refresh", "icon-sm"),
+        state.classroomLoading ? "Refreshing\u2026" : "Refresh Classroom",
+      ]);
+      refreshBtn.addEventListener("click", function () {
+        loadClassroom(false).then(render);
+      });
+
+      wrap.appendChild(el("div", { className: "toolbar" }, [subPills, refreshBtn]));
+
+      if (state.classroomSubTab === "courses") {
+        wrap.appendChild(renderClassroomCoursesPanel(perms));
+      } else if (state.classroomSubTab === "lessons") {
+        wrap.appendChild(renderClassroomLessonsPanel(perms));
+      } else {
+        wrap.appendChild(renderClassroomPendingPanel());
+      }
+
+      return wrap;
+    }
+
     // ==================== MAIN RENDER ====================
 
     function render() {
       if (state.view === "login") {
         destroyMapPickers();
+        stopSignPollTimers();
         appRoot.replaceChildren(renderLoginView());
         return;
       }
@@ -3193,6 +6398,8 @@
         main.appendChild(renderMapTab(perms));
       } else if (state.activeTab === "merchants") {
         main.appendChild(renderMerchantsTab(perms));
+      } else if (state.activeTab === "classroom" && perms.canReadClassroom) {
+        main.appendChild(renderClassroomTab(perms));
       } else if (state.activeTab === "members" && perms.canViewMembers) {
         main.appendChild(renderMembersTab(perms));
       } else if (state.activeTab === "audit" && perms.canViewAudit) {
@@ -3202,6 +6409,13 @@
       }
 
       shell.appendChild(main);
+
+      const shopModal = renderShopInviteModal(perms);
+      if (shopModal) shell.appendChild(shopModal);
+
+      const claimModal = renderClaimApproveModal(perms);
+      if (claimModal) shell.appendChild(claimModal);
+
       appRoot.replaceChildren(shell);
     }
 
@@ -3212,14 +6426,28 @@
 
   root.KijijiAdminNormalizers = Object.freeze({
     INVITE_ROLES,
+    CLASSROOM_ROLES,
     normalizeMapConfig,
     normalizeVerifiedMerchant,
     normalizeOsmMerchant,
     normalizeMerchantsResponse,
     normalizeMember,
     normalizeInvite,
+    normalizeMerchantClaim,
+    normalizeClassroomCourse,
+    normalizeClassroomLesson,
+    normalizeSignRequest,
+    normalizeClassroomResponse,
     extractOsmSyncCounts,
     buildMapPins,
+    slugifyClassroomId,
+    isValidClassroomSlug,
+    detectRawHtmlOrScript,
+    parseSafeMarkdownBlocks,
+    renderSafeMarkdownPreview,
+    buildQuizSchemaV1,
+    buildCourseEventDraft,
+    buildLessonEventDraft,
   });
 
   if (typeof document !== "undefined") {
