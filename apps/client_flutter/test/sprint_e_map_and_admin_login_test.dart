@@ -12,10 +12,13 @@
 /// 5. Static invariant guard (`AndroidManifest.xml` strictly `INTERNET`-only + deep-link
 ///    intent filter, zero `BTCMap` text, zero `Icons.*`, zero `DAG-03` violations).
 
+import 'dart:async';
 import 'dart:io' show File;
+import 'dart:typed_data';
 
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
 import 'package:project_communty_app/application/app_runtime_facade.dart';
 import 'package:project_communty_app/application/map/map_tile_service.dart';
@@ -581,4 +584,216 @@ void main() {
       }
     });
   });
+
+  group('6. Live Tile Lifecycle, Concurrency Limiter & Transient 429/503 Retry (S24+ Bugfix)', () {
+    testWidgets(
+      '_runLiveRefresh returning identical tileProxyEnabled+origin preserves owned MapTileService, TileLayer revision, and in-flight tile fetches',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final Completer<bool> refreshCompleter = Completer<bool>();
+        final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
+          isLiveCommunityMode: true,
+          mapConfigOverride: _kimbo5kmConfig,
+          refreshMapOverride: () => refreshCompleter.future,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildKijijiTheme(),
+            home: Scaffold(
+              body: LocalMerchantMapSheet(
+                communityShortName: 'Kimbo, Ruiru',
+                merchants: const <MarketMerchantItem>[],
+                facade: facade,
+                mapConfig: _kimbo5kmConfig,
+                activeRelayHost: 'relay.kimbo.example',
+                isLiveNetworkEnabled: true,
+                autoRefreshOnOpen: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Capture owned MapTileService & TileLayer key BEFORE live refresh completes.
+        final TileLayer layerBefore = tester.widget<TileLayer>(
+          find.byType(TileLayer),
+        );
+        final KijijiMapTileProvider providerBefore =
+            layerBefore.tileProvider as KijijiMapTileProvider;
+        final MapTileService ownedServiceBefore = providerBefore.service;
+        expect(ownedServiceBefore.isDisposed, isFalse);
+
+        // Complete live refresh with the EXACT SAME tileProxyEnabled & relay origin.
+        refreshCompleter.complete(true);
+        await tester.pumpAndSettle();
+
+        final TileLayer layerAfter = tester.widget<TileLayer>(
+          find.byType(TileLayer),
+        );
+        final KijijiMapTileProvider providerAfter =
+            layerAfter.tileProvider as KijijiMapTileProvider;
+
+        // Owned MapTileService MUST NOT have been disposed or recreated!
+        expect(ownedServiceBefore.isDisposed, isFalse);
+        expect(identical(providerAfter.service, ownedServiceBefore), isTrue);
+        expect(layerAfter.key, equals(layerBefore.key));
+
+        // When live config ACTUALLY disables tileProxyEnabled, service IS disposed cleanly.
+        const CommunityMapConfig disabledCfg = CommunityMapConfig(
+          tileProxyEnabled: false,
+          centerLat: -1.1462,
+          centerLon: 36.9605,
+          defaultZoom: 12.0,
+          minZoom: 12.0,
+          maxZoom: 17.0,
+          southLat: -1.1912,
+          westLon: 36.9155,
+          northLat: -1.1012,
+          eastLon: 37.0055,
+          radiusMeters: 5000,
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildKijijiTheme(),
+            home: Scaffold(
+              body: LocalMerchantMapSheet(
+                communityShortName: 'Kimbo, Ruiru',
+                merchants: const <MarketMerchantItem>[],
+                facade: facade,
+                mapConfig: disabledCfg,
+                activeRelayHost: 'relay.kimbo.example',
+                isLiveNetworkEnabled: true,
+                autoRefreshOnOpen: false,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(ownedServiceBefore.isDisposed, isTrue);
+        expect(find.byKey(const Key('map_tiles_disabled_fallback')), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    test(
+      'MapTileService caps concurrent fetches at maxConcurrentFetches, retries transient 429/503 to valid PNG, and unblocks queued fetches immediately on dispose',
+      () async {
+        final _ConcurrencyRetryMockHttpClient mockClient =
+            _ConcurrencyRetryMockHttpClient(
+          pngBytes: kTransparent1x1PngBytes,
+        );
+        final MapTileService service = MapTileService(
+          tileProxyEnabled: true,
+          isWeb: false,
+          activeRelayHost: 'relay.kimbo.example',
+          maxConcurrentFetches: 4,
+          maxTransientRetries: 2,
+          retryDelay: Duration.zero,
+          httpClient: mockClient,
+        );
+
+        // Fire 24 simultaneous cold-open tile fetches (same burst pattern as S24+).
+        final List<Future<Uint8List?>> futures = List<Future<Uint8List?>>.generate(
+          24,
+          (int i) => service.fetchTileBytes(15, 19740 + i, 16480),
+        );
+        final List<Uint8List?> results = await Future.wait(futures);
+
+        // Every single tile MUST succeed after retrying 429 -> 503 -> 200!
+        for (int i = 0; i < results.length; i++) {
+          expect(results[i], isNotNull, reason: 'Tile $i must recover after 429/503');
+          expect(results[i], equals(kTransparent1x1PngBytes));
+        }
+        // Concurrency MUST NEVER exceed maxConcurrentFetches (4).
+        expect(mockClient.maxObservedConcurrency, lessThanOrEqualTo(4));
+        expect(mockClient.maxObservedConcurrency, equals(4));
+        // 24 tiles × 3 attempts (429, 503, 200) = 72 HTTP requests.
+        expect(mockClient.totalRequests, equals(72));
+        expect(service.cachedEntryCount, equals(24));
+        service.dispose();
+        expect(service.isDisposed, isTrue);
+
+        // Verify queued fetches exit cleanly with null (no hang) when disposed mid-flight.
+        final Completer<void> gate = Completer<void>();
+        final _BlockingMockHttpClient blockingClient =
+            _BlockingMockHttpClient(gate: gate);
+        final MapTileService disposableService = MapTileService(
+          tileProxyEnabled: true,
+          isWeb: false,
+          activeRelayHost: 'relay.kimbo.example',
+          maxConcurrentFetches: 1,
+          maxTransientRetries: 2,
+          retryDelay: const Duration(seconds: 30),
+          httpClient: blockingClient,
+        );
+
+        final Future<Uint8List?> first =
+            disposableService.fetchTileBytes(15, 19800, 16480);
+        final Future<Uint8List?> queued =
+            disposableService.fetchTileBytes(15, 19801, 16480);
+        await Future<void>.delayed(Duration.zero);
+
+        disposableService.dispose();
+        gate.complete();
+        expect(await queued, isNull);
+        expect(await first, isNull);
+      },
+    );
+  });
+}
+
+class _ConcurrencyRetryMockHttpClient extends http.BaseClient {
+  _ConcurrencyRetryMockHttpClient({required this.pngBytes});
+
+  final Uint8List pngBytes;
+  final Map<String, int> _attemptsByUrl = <String, int>{};
+  int _active = 0;
+  int maxObservedConcurrency = 0;
+  int totalRequests = 0;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    totalRequests++;
+    _active++;
+    if (_active > maxObservedConcurrency) {
+      maxObservedConcurrency = _active;
+    }
+    try {
+      // Yield to event loop so concurrent callers overlap measurably.
+      await Future<void>.delayed(Duration.zero);
+      final String url = request.url.toString();
+      final int attempt = (_attemptsByUrl[url] ?? 0) + 1;
+      _attemptsByUrl[url] = attempt;
+      if (attempt == 1) {
+        return http.StreamedResponse(const Stream<List<int>>.empty(), 429);
+      }
+      if (attempt == 2) {
+        return http.StreamedResponse(const Stream<List<int>>.empty(), 503);
+      }
+      return http.StreamedResponse(
+        Stream<List<int>>.value(pngBytes),
+        200,
+        contentLength: pngBytes.length,
+      );
+    } finally {
+      _active--;
+    }
+  }
+}
+
+class _BlockingMockHttpClient extends http.BaseClient {
+  _BlockingMockHttpClient({required this.gate});
+
+  final Completer<void> gate;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    await gate.future;
+    return http.StreamedResponse(const Stream<List<int>>.empty(), 503);
+  }
 }

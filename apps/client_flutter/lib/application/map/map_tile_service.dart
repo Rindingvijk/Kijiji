@@ -18,6 +18,7 @@
 ///   (`0` real HTTP/socket calls in `flutter test --no-pub`).
 
 import 'dart:async';
+import 'dart:collection' show Queue;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -288,6 +289,16 @@ class _CachedTileEntry {
   int get byteLength => bytes.length;
 }
 
+/// Default maximum simultaneous in-flight tile HTTP fetches per [MapTileService].
+/// Keeps cold high-DPI map opens well below the relay proxy's OSM-polite burst cap.
+const int kMapTileDefaultMaxConcurrentFetches = 4;
+
+/// Default bounded retry count for transient HTTP `429` / `503` tile proxy responses.
+const int kMapTileDefaultMaxTransientRetries = 2;
+
+/// Default base retry backoff delay for transient HTTP `429` / `503` responses.
+const Duration kMapTileDefaultRetryDelay = Duration(milliseconds: 650);
+
 /// Privacy-first, locally pinned tile URL resolver & bounded native LRU cache
 /// (`ADR-0007` §4.1 #3, `SEC-ADR07-01`, `QA-ADR07-03`).
 class MapTileService {
@@ -303,8 +314,14 @@ class MapTileService {
     this.maxCacheBytes = kMapTileCacheMaxBytes,
     this.cacheTtlSecs = kMapTileCacheTtlSecs,
     this.maxTileBytes = kMapTileMaxBytes,
+    int maxConcurrentFetches = kMapTileDefaultMaxConcurrentFetches,
+    int maxTransientRetries = kMapTileDefaultMaxTransientRetries,
+    this.retryDelay = kMapTileDefaultRetryDelay,
     http.Client? httpClient,
-  })  : _nowUnix = nowUnix ?? _defaultUnixClock,
+  })  : maxConcurrentFetches =
+            maxConcurrentFetches < 1 ? 1 : maxConcurrentFetches,
+        maxTransientRetries = maxTransientRetries < 0 ? 0 : maxTransientRetries,
+        _nowUnix = nowUnix ?? _defaultUnixClock,
         _byteFetcher = byteFetcher,
         _ownsHttpClient = byteFetcher == null && httpClient == null,
         _httpClient = httpClient,
@@ -321,6 +338,9 @@ class MapTileService {
   final int maxCacheBytes;
   final int cacheTtlSecs;
   final int maxTileBytes;
+  final int maxConcurrentFetches;
+  final int maxTransientRetries;
+  final Duration retryDelay;
 
   final MapUnixClock _nowUnix;
   final TileByteFetcher? _byteFetcher;
@@ -330,6 +350,15 @@ class MapTileService {
 
   final Map<String, _CachedTileEntry> _cache = <String, _CachedTileEntry>{};
   int _cachedBytes = 0;
+
+  bool _disposed = false;
+  int _inFlightFetches = 0;
+  final Queue<Completer<void>> _fetchWaitQueue = Queue<Completer<void>>();
+  final Completer<void> _disposeCompleter = Completer<void>();
+  final Set<Timer> _pendingRetryTimers = <Timer>{};
+
+  /// Whether [dispose] has been called on this service instance.
+  bool get isDisposed => _disposed;
 
   static int _defaultUnixClock() =>
       DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
@@ -456,6 +485,7 @@ class MapTileService {
   /// [cacheDir] when configured). On Web (`isWeb`), bypasses local persistence
   /// completely (`0` IndexedDB/localStorage writes) and validates fetched bytes.
   Future<Uint8List?> fetchTileBytes(int z, int x, int y) async {
+    if (_disposed) return null;
     final String? template = tileUrlTemplate;
     if (template == null) return null;
     final String? url = buildConcreteTileUrl(
@@ -479,6 +509,7 @@ class MapTileService {
         await _evictEntry(existing);
       } else if (_diskStore != null) {
         final Uint8List? diskBytes = await _diskStore.readTile(z, x, y);
+        if (_disposed) return null;
         if (diskBytes != null &&
             isValidPngTileBytes(diskBytes, maxBytes: maxTileBytes)) {
           await _storeInCache(key, diskBytes, now, writeDisk: false);
@@ -487,16 +518,24 @@ class MapTileService {
       }
     }
 
+    if (!await _acquireFetchSlot()) {
+      return null;
+    }
+
     Uint8List? fetched;
     try {
+      if (_disposed) return null;
       fetched = _byteFetcher != null
           ? await _byteFetcher(url)
           : await _defaultFetchTileBytes(url);
     } on Object {
       return null;
+    } finally {
+      _releaseFetchSlot();
     }
 
-    if (fetched == null ||
+    if (_disposed ||
+        fetched == null ||
         !isValidPngTileBytes(fetched, maxBytes: maxTileBytes)) {
       return null;
     }
@@ -505,6 +544,60 @@ class MapTileService {
       await _storeInCache(key, fetched, now, writeDisk: true);
     }
     return fetched;
+  }
+
+  Future<bool> _acquireFetchSlot() async {
+    if (_disposed) return false;
+    if (_inFlightFetches < maxConcurrentFetches) {
+      _inFlightFetches++;
+      return true;
+    }
+    final Completer<void> waiter = Completer<void>();
+    _fetchWaitQueue.addLast(waiter);
+    await waiter.future;
+    return !_disposed;
+  }
+
+  void _releaseFetchSlot() {
+    while (_fetchWaitQueue.isNotEmpty) {
+      final Completer<void> next = _fetchWaitQueue.removeFirst();
+      if (!next.isCompleted) {
+        if (_disposed) {
+          next.complete();
+        } else {
+          next.complete();
+          return;
+        }
+      }
+    }
+    if (_inFlightFetches > 0) {
+      _inFlightFetches--;
+    }
+  }
+
+  Future<void> _waitRetryDelay(Duration duration) {
+    if (_disposed || duration <= Duration.zero) {
+      return Future<void>.value();
+    }
+    final Completer<void> completer = Completer<void>();
+    late final Timer timer;
+    timer = Timer(duration, () {
+      _pendingRetryTimers.remove(timer);
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    });
+    _pendingRetryTimers.add(timer);
+    _disposeCompleter.future.then((_) {
+      if (timer.isActive) {
+        timer.cancel();
+      }
+      _pendingRetryTimers.remove(timer);
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    });
+    return completer.future;
   }
 
   Future<void> _storeInCache(
@@ -560,38 +653,53 @@ class MapTileService {
   }
 
   Future<Uint8List?> _defaultFetchTileBytes(String url) async {
-    final http.Client client = _httpClient ??= http.Client();
-
     final Uri? uri = Uri.tryParse(url);
-    if (uri == null) return null;
+    if (uri == null || _disposed) return null;
 
-    final http.Request request = http.Request('GET', uri)
-      ..followRedirects = false
-      ..maxRedirects = 0;
-    if (!isWeb) {
-      request.headers['User-Agent'] = 'KijijiClient/0.1.0 (org.kijiji.community)';
-    }
+    final int totalAttempts = maxTransientRetries + 1;
+    for (int attempt = 0; attempt < totalAttempts; attempt++) {
+      if (_disposed) return null;
+      final http.Client client = _httpClient ??= http.Client();
 
-    final http.StreamedResponse response =
-        await client.send(request).timeout(const Duration(seconds: 10));
-    if (response.statusCode != 200) {
-      await response.stream.drain<void>();
-      return null;
-    }
-    final int? contentLength = response.contentLength;
-    if (contentLength != null && contentLength > maxTileBytes) {
-      await response.stream.drain<void>();
-      return null;
-    }
+      final http.Request request = http.Request('GET', uri)
+        ..followRedirects = false
+        ..maxRedirects = 0;
+      if (!isWeb) {
+        request.headers['User-Agent'] =
+            'KijijiClient/0.1.0 (org.kijiji.community)';
+      }
 
-    final BytesBuilder builder = BytesBuilder(copy: false);
-    await for (final List<int> chunk in response.stream) {
-      if (builder.length + chunk.length > maxTileBytes) {
+      final http.StreamedResponse response =
+          await client.send(request).timeout(const Duration(seconds: 10));
+      if (response.statusCode == 429 || response.statusCode == 503) {
+        await response.stream.drain<void>();
+        if (_disposed || attempt + 1 >= totalAttempts) {
+          return null;
+        }
+        await _waitRetryDelay(retryDelay * (attempt + 1));
+        continue;
+      }
+      if (response.statusCode != 200) {
+        await response.stream.drain<void>();
         return null;
       }
-      builder.add(chunk);
+      final int? contentLength = response.contentLength;
+      if (contentLength != null && contentLength > maxTileBytes) {
+        await response.stream.drain<void>();
+        return null;
+      }
+
+      final BytesBuilder builder = BytesBuilder(copy: false);
+      await for (final List<int> chunk in response.stream) {
+        if (_disposed) return null;
+        if (builder.length + chunk.length > maxTileBytes) {
+          return null;
+        }
+        builder.add(chunk);
+      }
+      return builder.takeBytes();
     }
-    return builder.takeBytes();
+    return null;
   }
 
   /// Creates the [TileProvider] for [TileLayer], honoring [override] first.
@@ -601,6 +709,23 @@ class MapTileService {
   }
 
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    if (!_disposeCompleter.isCompleted) {
+      _disposeCompleter.complete();
+    }
+    for (final Timer timer in List<Timer>.of(_pendingRetryTimers)) {
+      if (timer.isActive) {
+        timer.cancel();
+      }
+    }
+    _pendingRetryTimers.clear();
+    while (_fetchWaitQueue.isNotEmpty) {
+      final Completer<void> waiter = _fetchWaitQueue.removeFirst();
+      if (!waiter.isCompleted) {
+        waiter.complete();
+      }
+    }
     if (_ownsHttpClient) {
       _httpClient?.close();
     }
